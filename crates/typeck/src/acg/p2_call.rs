@@ -3013,7 +3013,14 @@ impl Cx<'_> {
                 && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr.rsplit("::").next() == Some("TryInto"))
                 && let Some(source) = self.peek(recv)
             {
-                let destination = self.conversion_bound_target(recv, source, "TryInto");
+                // (else U of the expected `Result<U, E>`, also a reference: schemars' `impl<'a> TryFrom<&'a mut Value>
+                // for &'a mut Schema` and `i.try_into().ok()` with i: &mut Value)
+                let destination = self.conversion_bound_target(recv, source, "TryInto").or_else(|| match target {
+                    Some(Ty::Struct(rs)) if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result" => {
+                        self.prog.structs[rs as usize].args.first().copied().filter(|&u| u != source && !self.prog.has_param(u))
+                    }
+                    _ => None,
+                });
                 if self.prog.std_reflexive_try_error(source, "TryInto", &[source]).is_some()
                     && let Some(result) = self.result_of(source, "Infallible")
                     && (target == Some(result) || destination == Some(source))
@@ -10336,6 +10343,20 @@ impl Cx<'_> {
                             self.own_temp(sv, st);
                             v = Some(sv);
                             t = Ty::Ref(false, intern(st));
+                        }
+                    } else if self.std_struct_name(*ws) == "__CowStr" {
+                        // (a set or map keyed by `Cow<str>` (schemars' `allowed_formats.contains(format)`): std's
+                        // `Cow<str>: Borrow<str>`, the text as a `Cow::Borrowed` to look up with, which owns nothing)
+                        let text = Ty::Ref(false, intern(Ty::Str));
+                        let name = "__CowStr::from";
+                        let from = self.prog.index.get(name).into_iter().copied().chain(self.prog.overloads.get(name).into_iter().flatten().copied())
+                            .find(|&id| self.prog.sigs[id as usize].params.as_slice() == [text]);
+                        if let Some(from) = from
+                            && let (Some(cv), ct) = self.call_fn_vals(from, &[(val, text)], SP)?
+                        {
+                            self.own_temp(cv, ct);
+                            v = Some(cv);
+                            t = Ty::Ref(false, intern(ct));
                         }
                     }
                 }

@@ -4126,6 +4126,12 @@ impl Cx<'_> {
                 None => None,
             },
         };
+        // (or an alias to a projection, which the type names: ref-cast's `CurrentCrate::<&Value, &Self> {}` with
+        // `type CurrentCrate<From, To> = <To as RefCastOkay<From>>::CurrentCrate`)
+        let found = found.or_else(|| match self.parse_ty(&crate::parse::Ty::Path(None, path.clone())) {
+            Ok(Ty::Struct(s)) if !self.prog.structs[s as usize].is_enum => Some(s),
+            _ => None,
+        });
         let Some(sid) = found else {
             // (`Self::Output::Simple {}` with `type Output<T> = Bar<T>;`: the generic associated type's arguments are
             // not given, nothing else says them)
