@@ -22779,16 +22779,24 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let ii = prog.struct_item[sid as usize] as usize;
         let (Some(it), Some(sm)) = (items.get(ii), sums.get(ii)) else { continue };
         let fields: Vec<&[(String, Ty, u32)]> = if sd.is_enum { sd.variants.iter().map(|v| v.fields.as_slice()).collect() } else { vec![sd.fields.as_slice()] };
-        // Attributes and comments do not supply bounds for the declaration's parameters.
-        let text = blank_comments(src.get(it.start..it.end).unwrap_or(""));
-        let (declaration, _) = after_attrs(&text);
+        let text = std::cell::OnceCell::new();
         let bounds = |n: &str| sm.adt_bounds.iter().find(|(p, _)| p == n).map(|(_, b)| b.clone()).unwrap_or_default();
         for (vi, fs) in fields.iter().enumerate() {
             for (fi, (_, ft, _)) in fs.iter().enumerate() {
                 let mut ns = vec![];
                 needs(prog, sums, user, *ft, &mut ns, 0);
-                if let Some(m) = failing(&ns, &sm.adt_generics, &bounds, declaration) {
-                    let (l, c) = field_pos(&text, sd.is_enum, vi, fi).unwrap_or((0, 0));
+                if ns.is_empty() {
+                    continue;
+                }
+                // Attributes and comments do not supply bounds for the declaration's parameters.
+                let (text, declaration) = text.get_or_init(|| {
+                    let text = blank_comments(src.get(it.start..it.end).unwrap_or(""));
+                    let (declaration, _) = after_attrs(&text);
+                    let declaration = text.len() - declaration.len();
+                    (text, declaration)
+                });
+                if let Some(m) = failing(&ns, &sm.adt_generics, &bounds, &text[*declaration..]) {
+                    let (l, c) = field_pos(text, sd.is_enum, vi, fi).unwrap_or((0, 0));
                     return Some(format!("{}:{}: {m}", it.line + l, c + 1));
                 }
             }
