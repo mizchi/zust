@@ -3026,6 +3026,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first_chunk", "__exr_slice_split_first_chunk"),
         ("first_chunk", "__exr_slice_first_chunk"),
         ("last_chunk", "__exr_slice_last_chunk"),
+        ("split_last_chunk", "__exr_slice_split_last_chunk"),
         ("to_vec", "__exr_slice_to_vec"),
         ("copy_from_slice", "__exr_slice_copy_from"),
         ("clone_from_slice", "__exr_slice_clone_from"),

@@ -2352,6 +2352,14 @@ fn __exr_slice_first_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
     unsafe { Some(&*(s.as_ptr() as *const [T; N])) }
 }
 
+fn __exr_slice_split_last_chunk<const N: usize, T>(s: &[T]) -> Option<(&[T], &[T; N])> {
+    let len = s.len();
+    if len < N {
+        return None;
+    }
+    unsafe { Some((core::slice::from_raw_parts(s.as_ptr(), len - N), &*(s.as_ptr().add(len - N) as *const [T; N]))) }
+}
+
 fn __exr_slice_last_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
     let len = s.len();
     if len < N {

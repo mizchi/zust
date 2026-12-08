@@ -364,6 +364,9 @@ struct Inf<'p> {
     vec_box_conversions: Vec<(u32, u32)>,
     /// Unsuffixed integer receivers and the result variables of their Into calls.
     int_into_conversions: Vec<(u32, u32)>,
+    /// Receivers of a program's generic struct with parameters left open, and the result variables of their Into calls
+    /// (finish_adt_into_conversions)
+    adt_into_conversions: Vec<(u32, u32)>,
     extend_map_items: Vec<(u32, u32)>,
     /// A Result's operand error and the surrounding function's error.
     try_errs: Vec<(u32, u32)>,
@@ -579,6 +582,7 @@ fn infer_block(
         box_try_into: vec![],
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
+        adt_into_conversions: vec![],
         extend_map_items: vec![],
         try_errs: vec![],
         char_try_into: vec![],
@@ -693,6 +697,7 @@ fn infer_block(
     s.finish_collects();
     s.finish_assocs();
     s.finish_int_into_conversions();
+    s.finish_adt_into_conversions();
     for (item, element) in std::mem::take(&mut s.extend_map_items) {
         s.extend_map_item(item, element);
     }
@@ -1574,6 +1579,35 @@ impl Inf<'_> {
             if let Some(input) = candidates.next() && candidates.all(|other| other == input) {
                 let known = self.known(input);
                 self.unify(receiver, known);
+            }
+        }
+    }
+
+    /// `x.into()` of a struct with a parameter left open, into the same struct: where no `From` impl of the destination
+    /// takes the struct (or a parameter), only `impl<T> From<T> for T` applies, and the receiver is the destination
+    fn finish_adt_into_conversions(&mut self) {
+        for (receiver, result) in std::mem::take(&mut self.adt_into_conversions) {
+            let root = self.find(receiver) as usize;
+            let Some(Shape::Adt(base, _, _)) = self.shape[root] else { continue };
+            if self.resolve(receiver).is_some() {
+                continue;
+            }
+            let Some(Ty::Struct(sid)) = self.resolve(result) else { continue };
+            if self.prog.base_of(sid) != base {
+                continue;
+            }
+            let prog = self.prog;
+            let takes_it = |input: Ty| matches!(input, Ty::Param(_)) || matches!(input, Ty::Struct(s) if prog.base_of(s) == base);
+            if prog.impl_targs.get("Into").into_iter().flatten().any(|(input, _, _)| takes_it(*input)) {
+                continue;
+            }
+            let name = format!("{}::from", prog.structs[base as usize].name);
+            let other = prog.index.get(&name).into_iter().chain(prog.overloads.get(&name).into_iter().flatten()).any(|&id| {
+                let sig = &prog.sigs[id as usize];
+                sig.impl_trait.as_deref() == Some("From") && matches!(sig.params.as_slice(), [input] if takes_it(*input))
+            });
+            if !other {
+                self.unify(receiver, result);
             }
         }
     }
@@ -4780,6 +4814,16 @@ impl Inf<'_> {
                 self.vec_box_conversions.push((element, result));
                 return result;
             }
+            // (a struct of the program with a parameter left open, `pass_usize(x).into()` given where `ArgReg<'_, A2>`
+            // is taken (rustix's syscall! arguments): finish_adt_into_conversions)
+            if let Some(Shape::Adt(base, _, count)) = self.shape[root as usize]
+                && count > 0 && !self.is_vec(base) && self.prog.self_method(base, n).is_none()
+                && self.resolve(receiver).is_none()
+            {
+                let result = self.method_call_rest(recv, n, tf, args, expected);
+                self.adt_into_conversions.push((receiver, result));
+                return result;
+            }
         }
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
@@ -5405,7 +5449,7 @@ impl Inf<'_> {
             return res;
         }
         let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
-        if callee.is_none() && n == "last_chunk" && args.is_empty()
+        if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {
@@ -6068,7 +6112,7 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
-            "last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
+            "first_chunk" | "last_chunk" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
                 let array = if tf.is_empty() {
                     let length = self.var();
                     self.array_with_len_var(el, crate::types::CONST_LEN_BASE, length)
@@ -6076,9 +6120,19 @@ impl Inf<'_> {
                     let Some(Ty::Array(Ty::Unit, length)) = written_chunk_length() else { return self.var() };
                     self.with(Shape::Arr(el, length))
                 };
-                if n == "last_chunk" {
+                // (the length a later use gives, as of `u64::from_ne_bytes(*chunk)` (twox-hash's
+                // `remaining.split_first_chunk()`))
+                if matches!(n, "first_chunk" | "last_chunk") {
                     let chunk = self.with(Shape::Ref(false, array));
                     return self.option_of(chunk);
+                }
+                if let Some(first) = n.strip_prefix("split_").map(|m| m == "first_chunk") {
+                    let chunk = self.with(Shape::Ref(false, array));
+                    let rest = self.with(Shape::Slc(el));
+                    let rest = self.with(Shape::Ref(false, rest));
+                    let tuple = self.prog.tuple_base(2);
+                    let pair = self.adt(tuple, if first { vec![chunk, rest] } else { vec![rest, chunk] });
+                    return self.option_of(pair);
                 }
                 let mutable = n.ends_with("_mut");
                 let chunks = self.with(Shape::Slc(array));

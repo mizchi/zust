@@ -7085,6 +7085,64 @@ impl Cx<'_> {
         }
     }
 
+    /// A parameter only another one's bound names, `fn layer_has_plf<L, S>(_: &L) where L: Layer<S>` called with the
+    /// caller's own `L` (tracing-subscriber's `Layered::new`): the arguments of the caller's bound of that trait on the
+    /// parameter whose type it is, as rustc takes the where clause in scope
+    #[cold]
+    #[inline(never)]
+    fn args_from_caller_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        let cg = &self.prog.sigs[self.root as usize].generics;
+        if cg.iter().all(|g| g.1.is_empty()) {
+            return;
+        }
+        let cn: Vec<&str> = cg.iter().map(|g| g.0.as_str()).collect();
+        let Some(cargs) = cg.iter().map(|g| self.env.params.iter().find(|(n, _)| *n == g.0).map(|p| p.1)).collect::<Option<Vec<Ty>>>() else { return };
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        for gi in 0..sig.generics.len() {
+            let Some(st) = sol.get(gi).copied().flatten() else { continue };
+            if self.prog.has_param(st) {
+                continue;
+            }
+            for b in &sig.generics[gi].1 {
+                let Some((tr, xs)) = crate::ast_summary::bound_args(b) else { continue };
+                let Some(mut want) = xs.iter().map(|x| self.prog.resolve_g(x, &names).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+                // (a trait's default method, `Self: Layer` with the trait's own parameters after Self: `Self: Layer<S>`)
+                if want.is_empty() && gi == 0 && sig.generics[0].0 == "Self" && sig.trait_of.as_deref() == Some(tr.as_str())
+                    && let Some(&n) = self.prog.trait_ngen.get(&tr)
+                    && n <= sig.generics.len()
+                {
+                    // (trait_ngen counts Self)
+                    want = (1..n as u8).map(Ty::Param).collect();
+                }
+                if want.is_empty() || !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
+                    continue;
+                }
+                let mut cands: Vec<Vec<Ty>> = vec![];
+                for (ci, (_, bs)) in cg.iter().enumerate() {
+                    if cargs[ci] != st {
+                        continue;
+                    }
+                    for cb in bs {
+                        let Some((n, ys)) = crate::ast_summary::bound_args(cb) else { continue };
+                        if n != tr || ys.len() != want.len() {
+                            continue;
+                        }
+                        if let Some(a) = ys.iter().map(|y| self.prog.resolve_g(y, &cn).ok().map(|t| self.prog.subst(t, &cargs))).collect::<Option<Vec<Ty>>>() {
+                            cands.push(a);
+                        }
+                    }
+                }
+                cands.dedup();
+                if let [a] = cands.as_slice() {
+                    let mut s2 = sol.to_vec();
+                    if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
+                        sol.copy_from_slice(&s2);
+                    }
+                }
+            }
+        }
+    }
+
     /// impl_args_from_caller_bound's candidates from the caller's where clauses on other than a parameter: the
     /// arguments of the trait `tr` in each clause whose subject is `st` in this instance
     #[cold]
@@ -7586,6 +7644,9 @@ impl Cx<'_> {
         }
         if sol.iter().any(|s| s.is_none()) {
             self.args_from_bounds(&sig, &mut sol);
+        }
+        if sol.iter().any(|s| s.is_none()) {
+            self.args_from_caller_bounds(&sig, &mut sol);
         }
         if sol.iter().any(|s| s.is_none()) && self.prog.fn_preds.contains_key(&id) {
             self.args_from_fn_preds(id, &sig, &mut sol);
