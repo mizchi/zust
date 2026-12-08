@@ -745,7 +745,21 @@ pub fn unterminated_literal(s: &[u8]) -> Option<String> {
                 continue;
             }
             if c == b'b' && s.get(i + 1) == Some(&b'\'') {
-                i += 1;
+                // Unlike a bare apostrophe, the byte prefix cannot begin a lifetime.
+                let body = i + 2;
+                let mut end = body + match s.get(body) {
+                    Some(b'\\') => 2,
+                    Some(b'\'') => usize::from(s.get(body + 1) == Some(&b'\'')),
+                    Some(&byte) => utf8_len(byte),
+                    None => 0,
+                };
+                while end < n && !matches!(s[end], b'\'' | b'\n') {
+                    end += 1;
+                }
+                if s.get(end) != Some(&b'\'') {
+                    return at(st, "unterminated byte constant (E0763)");
+                }
+                i = end + 1;
                 continue;
             }
             while j < n && ident(s[j]) {
