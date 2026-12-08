@@ -626,6 +626,7 @@ impl<'p> Cx<'p> {
             unsize_to: None,
             adt_targs: None,
             peek_ret: None,
+            option_map_hint: None,
             peek_m: 0,
             frefs: HashMap::default(),
             lets: Default::default(),
@@ -1681,6 +1682,8 @@ pub struct Cx<'p> {
     /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
     /// hint for the parameters only its result names, when the call has no expected type
     pub peek_ret: Option<(u32, Ty)>,
+    /// Expected result of a particular Option::map expression used as an as_ref receiver.
+    pub(crate) option_map_hint: Option<(usize, Ty)>,
     /// The method call being lowered, where nothing expects its result (its address; 0 for none): the next call with a
     /// receiver takes it (Cx::method_peek_hint)
     pub peek_m: usize,
