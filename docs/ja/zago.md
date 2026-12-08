@@ -194,8 +194,9 @@ proc macro を使うと、何もビルドする前にエラーになる:
 ### zustc でビルドする実験的な proc-macro worker
 
 既定ではツールチェーンのサーバーを使う。Linux x86-64 ホストで
-`zago build --experimental-proc-macro <package> --time` を指定すると、一つの依存を
-[#1268](https://github.com/mizchi/zust/issues/1268) の実験対象にできる。対象パッケージは derive、属性マクロ、
+`zago build --experimental-proc-macro <package> --time` を指定すると、依存を
+[#1268](https://github.com/mizchi/zust/issues/1268) の実験対象にできる。複数のパッケージを選ぶには、フラグを繰り返し指定する。
+対象パッケージは derive、属性マクロ、
 関数形式マクロを公開でき、通常のホスト用ライブラリに依存できる。zago は対象とその依存を zustc のワークスペースでビルドし、
 最初の展開時に worker を起動する。ホスト側の feature、依存の別名、ビルドスクリプトの出力は通常経路と
 同じリゾルバと実行処理で扱う。スクリプトをビルドするコンパイラは `--build-script-compiler` で選ぶ。

@@ -24445,6 +24445,47 @@ fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
     EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 }, first: true }
 }
 
+#[derive(Clone)]
+pub struct EscapeDefault<'a> {
+    rest: &'a str,
+    escaped: CharEscape,
+}
+
+impl<'a> Iterator for EscapeDefault<'a> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(c) = self.escaped.next() {
+            return Some(c);
+        }
+        let c = self.rest.chars().next()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        self.escaped = __exr_char_escape_default::<()>(c);
+        self.escaped.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let pending = self.escaped.n - self.escaped.i;
+        (pending, if self.rest.is_empty() { Some(pending) } else { None })
+    }
+}
+
+impl<'a> FusedIterator for EscapeDefault<'a> {}
+
+impl<'a> Display for EscapeDefault<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut pending = self.clone();
+        while let Some(c) = pending.next() {
+            f.write_char(c)?;
+        }
+        Ok(())
+    }
+}
+
+fn __exr_str_escape_default<'a, G>(s: &'a str) -> EscapeDefault<'a> {
+    EscapeDefault { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
+}
+
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`
 fn __exr_char_from_digit<G>(d: u32, radix: u32) -> Option<char> {
     if d >= radix || radix > 36 {

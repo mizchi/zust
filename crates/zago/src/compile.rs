@@ -34,8 +34,8 @@ pub struct BuildOpts {
     pub no_cache: bool,
     /// `--build-script-compiler`
     pub bs_compiler: Compiler,
-    /// `--experimental-proc-macro`: package to build with the zustc host worker.
-    pub experimental_proc_macro: Option<String>,
+    /// `--experimental-proc-macro`: packages to build with zustc host workers.
+    pub experimental_proc_macros: Vec<String>,
     /// `zago test`: also the selected packages' test crates (their lib's and bins' unit tests, their integration
     /// tests), with the dev-dependencies
     pub test: bool,
@@ -311,17 +311,18 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             lib_names.insert(package, name);
         }
     }
-    let native_pm = if let Some(name) = &o.experimental_proc_macro {
+    let mut native_pms = BTreeSet::new();
+    if !o.experimental_proc_macros.is_empty() {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err("the experimental proc-macro worker requires a Linux x86-64 host".into());
         }
-        let Some(&node) = pms.iter().find(|n| g.pkgs[n.0].m.name == *name) else {
-            return Err(format!("`{name}` is not an active proc-macro dependency"));
-        };
-        Some(node)
-    } else {
-        None
-    };
+        for name in &o.experimental_proc_macros {
+            let Some(&node) = pms.iter().find(|n| g.pkgs[n.0].m.name == *name) else {
+                return Err(format!("`{name}` is not an active proc-macro dependency"));
+            };
+            native_pms.insert(node);
+        }
+    }
     // (build scripts, dependencies first)
     let mut bs = Runner::new(g, &r, &target, &host, out_dir(g, o), o.release, o.bs_compiler, o.jobs, o.verbose);
     bs.time = o.time;
@@ -383,7 +384,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         });
     }
     if !pms.is_empty() {
-        let dylibs: Vec<_> = pms.iter().copied().filter(|n| Some(*n) != native_pm).collect();
+        let dylibs: Vec<_> = pms.iter().copied().filter(|n| !native_pms.contains(n)).collect();
         let run_pm = !dylibs.is_empty() && zust_core::pm::server_path().is_some();
         let stub_dir = out_dir(g, o).join("proc-macro-stubs");
         std::fs::create_dir_all(&stub_dir).map_err(|e| format!("{}: {e}", stub_dir.display()))?;
@@ -418,7 +419,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             let src = zust_core::cfg::strip(&src, &cfg).unwrap_or(src);
             let m = proc_macro_stub::macros_of(&src);
             let stub = stub_dir.join(format!("{}.rs", lib.name));
-            let built = if Some(pn) == native_pm && !failed {
+            let built = if native_pms.contains(&pn) && !failed {
                 Some(build_proc_macro_worker(&mut bs, o, pn)
                     .map_err(|e| format!("experimental proc macro `{}`: {e}", pk.name)))
             } else {
