@@ -5401,6 +5401,35 @@ fn sized_review_cases() {
 }
 
 #[test]
+fn sized_requirements_of_trait_arguments() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    for (source, line, ty) in [
+        ("trait Super<T> {}\ntrait Bad:\n    Super<[u8]> {}\nfn main() {}", 3, "[u8]"),
+        ("trait Super<T = Self> {}\ntrait Bad:\n    Super {}\nfn main() {}", 3, "Self"),
+        ("trait Bad: std::ops::Add<Output = Self> {}\nfn main() {}", 1, "Self"),
+        ("trait Super<T: Sized = [Self]> {}\nimpl Super for () {}\nfn main() {}", 2, "[()]"),
+        ("trait Super<T> { type Item; }\ntrait Bad {\n    fn make() -> impl Super<(), Item = impl Super<[u8]>>;\n}\nfn main() {}", 3, "[u8]"),
+        ("trait Super<T> {}\ntrait Bad {\n    fn make() -> impl Super<Self>;\n}\nfn main() {}", 3, "Self"),
+        ("trait Super { type Item<T>; }\nimpl Super for () {\n    type Item<T> = [T];\n}\nfn main() {}", 3, "[T]"),
+    ] {
+        let diags = check(source);
+        assert!(diags.iter().any(|d| d.line == line && d.msg.contains(&format!("type `{ty}` cannot be known"))), "{source}\n{diags:?}");
+    }
+    for source in [
+        "trait Super<T = Self> {}\ntrait Base: Sized {}\ntrait Good: Super + Base {}\nfn main() {}",
+        "trait Super<T: ?core::marker::Sized = Self> {}\ntrait Good: Super {}\nfn main() {}",
+        "trait Super<T = Self> where T: ?Sized {}\ntrait Good: Super {}\nfn main() {}",
+        "trait Super<T = Self> {}\ntrait Good: Super where Self: Sized {}\nfn main() {}",
+        "trait Super<T> {}\ntrait Good<T: Clone + ?Sized>: Super<T> {}\nfn main() {}",
+        "trait Good: std::ops::Add<u8, Output = Self> {}\nfn main() {}",
+        "trait Super { type Item<T>: ?Sized; }\nimpl Super for () { type Item<T> = [T]; }\nfn main() {}",
+    ] {
+        let diags = check(source);
+        assert!(diags.is_empty(), "{source}\n{diags:?}");
+    }
+}
+
+#[test]
 fn macro_rules_with_whitespace_before_the_bang() {
     // (rustc 1.100 accepts `macro_rules ! m { .. }`, also with a line break before the `!`; the lines after it keep
     // their numbers)
