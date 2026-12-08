@@ -707,6 +707,43 @@ fn main() {
 }
 
 #[test]
+fn zustc_proc_macro_worker_runs_half_zerocopy_derives() {
+    let sc = Scratch::new("proc-macro-worker-half-zerocopy");
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+half = "=2.7.1"
+zerocopy = "=0.8.63"
+
+[workspace]
+"#),
+        ("src/main.rs", r#"
+fn main() {
+    let value = half::f16::from_f32(1.5).to_f32();
+    println!("{value}");
+}
+"#),
+    ]);
+
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline", "--locked"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "1.5\n");
+
+    let args = ["run", "--offline", "--locked", "-j1", "--experimental-proc-macro", "zerocopy-derive", "--time"];
+    let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("proc-macro worker zerocopy_derive built by zustc") && err.contains("expanded KnownLayout"), "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_thiserror() {
     let sc = Scratch::new("proc-macro-worker-thiserror");
     sc.write(&[("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nthiserror = \"=2.0.21\"\n[workspace]\n")]);
