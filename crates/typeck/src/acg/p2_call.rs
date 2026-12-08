@@ -4397,6 +4397,17 @@ impl Cx<'_> {
             } else {
                 self.bk_recv_ev(recv, bk_recv_ty, flows)
             };
+            // (a receiver reached through the shared reference its local points to (bk_recv_ev): its read holds what
+            // that reference holds, not the outer reference's loan)
+            if let (Some((l, c)), Some(at)) = (self.bk.recv_through_shared.take(), recv_mark.0.checked_sub(1)) {
+                if let Some(frame) = self.bk.frames.get_mut(at).filter(|f| f.len() >= recv_mark.1) {
+                    for s in &mut frame[recv_mark.1..] {
+                        if *s == borrowck::Src::Local(l) {
+                            *s = borrowck::Src::Local(c);
+                        }
+                    }
+                }
+            }
             if flows && let Some(borrowck::Ev::Acc(_, borrowck::Acc::Borrow(loan), _)) = &ev
                 && self.bk_separate_tuple_receiver(id)
             {

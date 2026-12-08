@@ -455,6 +455,9 @@ pub struct Bk {
     pub recv_loans: HashMap<usize, u32>,
     /// Receiver loan that does not flow into the first field of this call's tuple result.
     pub tuple_call_receiver: Option<(usize, u32)>,
+    /// The receiver local bk_recv_ev found reached through the shared reference it points to, and the local of what
+    /// that reference holds: the receiver's read (place_as) is that, not the local (method_call)
+    pub recv_through_shared: Option<(u32, u32)>,
     /// The loan to omit when directly destructuring that tuple's first field by value.
     pub tuple_first_receiver: Option<u32>,
     /// bk_loan_only is taking a method's receiver (`for x in v.iter_mut()`): a reference is auto-dereferenced
@@ -4364,6 +4367,7 @@ impl Cx<'_> {
 
     /// The event for the receiver (a `&mut self` borrow is two-phase: the caller records it after the arguments)
     pub(crate) fn bk_recv_ev(&mut self, recv: &Expr, recv_ty: Ty, flows: bool) -> Option<Ev> {
+        self.bk.recv_through_shared = None;
         let Some((mut p, t)) = self.bk_place(recv) else { return None };
         let sp = err_pos(recv);
         match recv_ty {
@@ -4389,7 +4393,17 @@ impl Cx<'_> {
                     self.bk.src(Src::Loan(ln));
                 }
                 if self.bk.locals[l as usize].refs {
-                    self.bk.src(Src::Local(l));
+                    // (a receiver reached through the shared reference a reference points to, `option.get()` with
+                    // `option: &mut &M` (schemars' `for option in &mut options { *option = d }`): what that shared
+                    // reference holds, not the loan the outer one is, as bk_borrow's `&**s`)
+                    match (self.bk.locals[l as usize].ty, p.proj.first(), p.proj.get(1)) {
+                        (Ty::Ref(_, u @ Ty::Ref(false, _)), Some(Proj::Deref(_) | Proj::Shr), Some(Proj::Deref(_) | Proj::Shr)) if self.bk.level >= 2 && !m => {
+                            let c = self.bk_copy_out_of(l, *u);
+                            self.bk.src(Src::Local(c));
+                            self.bk.recv_through_shared = Some((l, c));
+                        }
+                        _ => self.bk.src(Src::Local(l)),
+                    }
                 }
                 Some(Ev::Acc(p, Acc::Borrow(ln), sp))
             }

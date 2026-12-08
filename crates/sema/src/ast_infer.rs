@@ -1079,10 +1079,11 @@ impl Inf<'_> {
             let mut sol = vec![None; sig.generics.len()];
             sig.self_ty.is_some_and(|st| self.prog.match_ty(st, ty, &mut sol)) && self.prog.impl_bounds_hold(id, ty)
         });
-        match (fits.next(), fits.next()) {
-            (Some(id), None) => Some(id),
-            _ => None,
-        }
+        // (several of the same signature, as the fns of two traits' impls of one name, `String::json_schema` of
+        // schemars' JsonSchema beside another trait's: any gives the types)
+        let first = fits.next()?;
+        let same = |a: &crate::program::FnSig, b: &crate::program::FnSig| a.generics.is_empty() && b.generics.is_empty() && a.params == b.params && a.ret == b.ret;
+        fits.all(|other| same(&self.prog.sigs[first as usize], &self.prog.sigs[other as usize])).then_some(first)
     }
 
     /// 自前の構文木のノードを keep に移して推論する (アドレスでは記録しない)
