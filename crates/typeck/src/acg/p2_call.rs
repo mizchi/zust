@@ -6996,6 +6996,34 @@ impl Cx<'_> {
         }
     }
 
+    /// For the type parameters still open in `inferred`: a `&mut` type that some impl of another parameter's bound
+    /// gives it (args_from_bounds wants the impl to be the only one)
+    #[cold]
+    fn mut_ref_args_from_any_bound(&self, sig: &FnSig, sol: &[Option<Ty>], inferred: &mut [Option<Ty>]) {
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        for gi in 0..sig.generics.len() {
+            let Some(st) = sol.get(gi).copied().flatten() else { continue };
+            if self.prog.has_param(st) {
+                continue;
+            }
+            for b in &sig.generics[gi].1 {
+                let Some((tr, xs)) = crate::ast_summary::bound_args(b) else { continue };
+                let Some(want) = xs.iter().map(|x| self.prog.resolve_g(x, &names).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+                for a in self.impl_args_for_bound(&tr, st) {
+                    let mut s2 = sol.to_vec();
+                    if a.len() != want.len() || !want.iter().zip(&a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
+                        continue;
+                    }
+                    for (slot, got) in inferred.iter_mut().zip(s2) {
+                        if slot.is_none() && matches!(got, Some(Ty::Ref(true, _))) {
+                            *slot = got;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Fill explicit holes and omitted arguments from the selected impl, through
     /// any forwarding predicates, using already known associated projections.
     #[cold]
@@ -9035,11 +9063,20 @@ impl Cx<'_> {
         {
             let mut inferred = sol.clone();
             self.args_from_bounds_in(&sig0, &mut inferred, true);
-            for &pt in &sig0.params[skip..] {
+            // (in a concrete instance of a generic fn, two impls may match the concrete type where the generic body's
+            // parameter matches only one (`R = &[u8]`, which is `BufRead` too): one that gives a `&mut` is enough, and
+            // the placeholder instance decides as rustc does)
+            if self.concrete_generic_inst {
+                self.mut_ref_args_from_any_bound(&sig0, sol.as_slice(), &mut inferred);
+            }
+            // (only where the argument is that `&mut` type: another impl's argument type is not coerced to it)
+            for (a, &pt) in args.iter().zip(&sig0.params[skip..]) {
                 if let Ty::Param(g) = pt
                     && sol.get(g as usize).is_some_and(Option::is_none)
                     && let Some(t @ Ty::Ref(true, _)) = inferred.get(g as usize).copied().flatten()
                     && !self.prog.has_param(t) && !has_hole(self.prog, t)
+                    && matches!(strip_paren(a), Expr::Path(..) | Expr::Field(..))
+                    && self.peek(a) == Some(t)
                 {
                     sol[g as usize] = Some(t);
                 }

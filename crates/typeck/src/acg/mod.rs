@@ -620,6 +620,7 @@ impl<'p> Cx<'p> {
             sret: None,
             fresh: Default::default(),
             env_rigid: false,
+            concrete_generic_inst: false,
             self_where_traits: vec![],
             ret_call: None,
             dst_hint: None,
@@ -893,6 +894,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.concrete_generic_inst = !placeholder && prog.sigs[root as usize].is_generic();
     cx.closure_body = root != body_id;
     cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
@@ -1666,6 +1668,9 @@ pub struct Cx<'p> {
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
     /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
     pub env_rigid: bool,
+    /// A concrete instance of a generic fn (not its placeholder instance): what only the generic body decides (rustc
+    /// checks that alone) is left to the placeholder instance, zustc check's last round
+    pub concrete_generic_inst: bool,
     /// The traits a where clause of the fn bounds `Self` by (`where Self: Contains<T>`), by their last segment
     pub self_where_traits: Vec<String>,
     /// 戻り値になる呼び出しの式 (関数の末尾・return の式): その呼び出しには sret の場所に直接書かせる
