@@ -4281,11 +4281,13 @@ impl Inf<'_> {
                 let arg = avs[0];
                 match p.segs[n - 1].name.as_str() {
                     "new" => return self.with(Shape::Bx(arg)),
-                    "into_raw" if !self.prog.struct_index.contains_key("Box") => {
+                    operation @ ("into_raw" | "leak") if !self.prog.struct_index.contains_key("Box") => {
                         let pointee = self.var();
                         let boxed = self.with(Shape::Bx(pointee));
                         self.unify(arg, boxed);
-                        return self.with(Shape::Ptr(true, pointee));
+                        // A later shared borrow only coerces that use of the reference returned by leak.
+                        let result = if operation == "leak" { Shape::Ref(true, pointee) } else { Shape::Ptr(true, pointee) };
+                        return self.with(result);
                     }
                     _ => {}
                 }
