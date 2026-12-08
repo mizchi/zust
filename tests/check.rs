@@ -2461,6 +2461,19 @@ fn attributes_at_crate_level_and_misplaced() {
 }
 
 #[test]
+fn global_allocator_inside_configured_attribute() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = "#[cfg_attr(all(), allow(dead_code), global_allocator)]\nstatic A: std::alloc::System = std::alloc::System;\nfn main() {}\n";
+    assert!(session.check(valid).is_empty());
+
+    let invalid = "#[cfg_attr(all(), allow(dead_code), global_allocator)]\nstatic A:\n    u64 = 0;\nfn main() {}\n";
+    let diagnostics = session.check(invalid);
+    let first = &diagnostics[0];
+    assert_eq!((first.line, first.col), (3, 5));
+    assert_eq!(first.msg, "the trait bound `u64: GlobalAlloc` is not satisfied (E0277)");
+}
+
+#[test]
 fn review106_attribute_scans() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {
@@ -7717,4 +7730,24 @@ fn check_memo_sees_a_changed_impl_trait_result_bound() {
         }
         assert!(f(&s.check(&b)).iter().any(|d| d.0 == 5 && d.2.contains("lifetime may not live long enough")), "keep {keep}");
     }
+}
+
+#[test]
+fn rest_patterns_are_checked_in_their_enclosing_pattern() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("fn main() { let [a @ ..,\n b @ ..] = [1, 2]; }", 2, "once per slice pattern"),
+        ("fn main() { let (..,\n ..) = (1, 2); }", 2, "once per tuple pattern"),
+        ("struct Pair(i32, i32);\nfn main() { let Pair(..,\n ..) = Pair(1, 2); }", 3, "once per tuple struct pattern"),
+        ("fn main() { let &.. = &0; }", 1, "`..` patterns are not allowed here"),
+        ("fn main() { let (x @ ..,) = (0,); }", 1, "`..` patterns are not allowed here"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+    let valid = "fn main() { let (..) = (0, 1); let [first, rest @ ..] = [0, 1]; let ((..), ..) = ((0, 1), 2); }";
+    assert!(check(valid).is_empty(), "{valid}");
+    assert!(check("#[cfg(any())] fn disabled() { let (.., ..) = (0, 1); } fn main() {}").is_empty());
 }

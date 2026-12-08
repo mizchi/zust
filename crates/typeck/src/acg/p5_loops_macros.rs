@@ -811,11 +811,13 @@ impl Cx<'_> {
             Expr::Ref(_, x) => x,
             e => e,
         });
+        // (an owned Vec, whatever its elements: the loop takes its buffer, so that the place can be assigned in the
+        // body (#1291: `for x in xs.into_iter() { xs = vec![..] }` read the new Vec, its old buffer freed))
         let owned_vec = match base_ty {
             Some(Ty::Struct(sid)) if !matches!(e, Expr::Ref(..))
                 && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from) =>
             {
-                self.vec_fields(sid).filter(|&(_, _, item)| self.needs_drop(item))
+                self.vec_fields(sid)
             }
             _ => None,
         };
@@ -1079,7 +1081,9 @@ impl Cx<'_> {
         } else {
             iv
         };
-        if let Some(tail) = tail {
+        // (the elements not visited yet, for the tail's drop: none to drop, only the buffer to free, when they need no
+        // drop)
+        if let Some(tail) = tail.filter(|_| self.needs_drop(elem)) {
             if rev {
                 self.b.ins().stack_store(idx, tail, FOR_TAIL_END);
             } else {
@@ -1711,6 +1715,7 @@ impl Cx<'_> {
     /// `vec![a, b, c]` / `vec![x; n]`: expands to Vec::with_capacity and push
     pub(crate) fn vec_macro(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>) -> R<V> {
         let span = SP;
+        let first_open = self.elems_first_open(expected, true);
         let mut elem = match expected {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).map(|f| f.2),
             // When the Vec is borrowed as a slice, its element type is the slice's element type.
@@ -1819,12 +1824,14 @@ impl Cx<'_> {
             }
         }
         let mut vals = vec![];
-        for a in kept {
+        for (k, a) in kept.into_iter().enumerate() {
             // (`vec![&f()]`: a macro's arguments are not extended, the temporary goes away with the statement)
             let d0 = self.bk.direct.len();
             if self.bk_on() && !self.bk.macro_let {
                 borrowck::direct_ref(self.prog, a, &mut self.bk.direct);
             }
+            let moved = k == 0 && self.elem_first_hint(first_open, a, elem);
+            let want = elem;
             let r = self.expr(a, elem);
             self.bk.direct.truncate(d0);
             let r = r.and_then(|(v, t)| if t == Ty::Never { Ok((v, t)) } else { match elem { Some(e) => self.same(SP, t, e).map(|_| (v, t)), None => Ok((v, t)) } });
@@ -1842,6 +1849,11 @@ impl Cx<'_> {
                     self.lub_fnptr -= 1;
                 }
                 return Ok((None, Ty::Never));
+            }
+            // (an element coerced to the type known before it, the expected one's or the first element's: a place of a
+            // `&mut` is reborrowed, and the Vec holds the loan (`vec![v, w]`, then `*w = 1` while it lives, E0506))
+            if let (Some(w @ Ty::Ref(..)), false) = (want, moved) {
+                self.bk_reborrow_let(a, w);
             }
             if elem.is_none() {
                 elem = Some(t);
@@ -3047,6 +3059,8 @@ impl Cx<'_> {
             // (`Box::new(v)` of a `&mut` place: `T` is no coercion site unless the turbofish or an annotation gave it, so
             // the reference is moved in, not reborrowed (an unannotated `let`'s inferred type does not count))
             let let_hint = std::mem::take(&mut self.bk.exp_hint);
+            // (an annotation whose content is a hole, `let b: Box<_> = Box::new(v);`, is as none)
+            let let_hint = let_hint && self.bk.hint_ann_next.take().is_none_or(|a| matches!(a, Ty::Box(Ty::Param(crate::program::HOLE))));
             if self.bk_on()
                 && (inner.is_none() || let_hint && p.segs[n - 2].args.is_empty())
                 && matches!(crate::acg::strip_paren(&cargs[0]), Expr::Path(..) | Expr::Field(..))
