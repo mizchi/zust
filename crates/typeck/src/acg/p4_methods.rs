@@ -415,7 +415,7 @@ impl Cx<'_> {
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
-                if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug") {
+                if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
                     self.bk_builtin_recv(mc, r, false, true);
                 }
                 // These iterators retain the loan of the String and of an explicitly borrowed temporary.
