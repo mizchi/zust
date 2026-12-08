@@ -2264,6 +2264,7 @@ run-pass	consts/const-region-ptrs.rs
 run-pass	consts/const-repeated-values.rs
 compile-fail	consts/const-result-no-expect-suggestion.rs
 compile-fail	consts/const-return-outside-fn.rs
+run-pass	consts/const-size_of-align_of.rs
 run-pass	consts/const-size_of_val-align_of_val.rs
 compile-fail	consts/const-slice-array-deref.rs
 compile-fail	consts/const-slice-oob.rs
