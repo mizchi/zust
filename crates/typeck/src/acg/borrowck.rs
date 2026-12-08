@@ -6590,7 +6590,9 @@ impl Cx<'_> {
                     let m: Vec<bool> = bk.loans.iter().map(|lo| {
                         let t = bk.locals.get(lo.place.local as usize).map(|l| l.ty);
                         t.and_then(|t| self.place_ty(t, &lo.place.proj)).is_some_and(|t| match kind {
-                            BorrowedContents::Dereference => self.ty_holds(t, u, 0),
+                            // (not a loan of what the reference may point at, `n` of `s = &n` with n: Node and
+                            // Node holding a `&Node` itself: the copy still borrows n)
+                            BorrowedContents::Dereference => self.ty_holds(t, u, 0) && !matches!(u, Ty::Ref(_, p) if *p == t),
                             BorrowedContents::Pin => lo.mutable && t == u,
                         })
                     }).collect();
