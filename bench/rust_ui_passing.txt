@@ -8354,6 +8354,7 @@ build-pass	static/issue-34194.rs
 compile-fail	static/issue-5216.rs
 compile-fail	static/missing-type.rs
 check-pass	static/raw-ref-deref-with-unsafe.rs
+compile-fail	static/raw-ref-deref-without-unsafe.rs
 check-pass	static/raw-ref-extern-static.rs
 check-pass	static/raw-ref-static-mut.rs
 run-pass	static/refer-to-other-statics-by-value.rs
@@ -9926,6 +9927,7 @@ build-pass	unsafe/maybe-uninit-zero-sized-types.rs
 run-pass	unsafe/new-unsafe-pointers.rs
 compile-fail	unsafe/raw-pointer-field-access-error.rs
 compile-fail	unsafe/unsafe-block-without-braces.rs
+compile-fail	unsafe/unsafe-const-fn.rs
 compile-fail	unsafe/unsafe-fn-assign-deref-ptr.rs
 compile-fail	unsafe/unsafe-fn-autoderef.rs
 compile-fail	unsafe/unsafe-fn-called-from-safe.rs

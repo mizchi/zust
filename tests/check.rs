@@ -2,6 +2,20 @@
 use zustc::{Options, Session};
 
 #[test]
+fn constant_initializers_preserve_unsafe_call_errors() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = "const unsafe fn flip(x: u32) -> u32 { !x }\nconst VALUE: u32 = {\n    flip(1)\n};\nfn main() {}";
+    let diagnostics = session.check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 3, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("call to unsafe function `flip`") && diagnostics[0].msg.ends_with("(E0133)"), "{diagnostics:?}");
+
+    let allowed = source.replace("flip(1)", "unsafe { flip(1) }");
+    let diagnostics = session.check(&allowed);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn const_drop_checks_live_values() {
     let check = |body| {
         let preamble = "struct Resource; impl Drop for Resource { fn drop(&mut self) {} }";
