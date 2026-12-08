@@ -4294,6 +4294,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             hash: it.hash,
             idents: it.idents.iter().map(|&(a, b)| (shift(a), shift(b))).collect(),
             float_literal: false,
+            uppercase_before_angle: false,
             kind,
         });
         out.push_str(text);

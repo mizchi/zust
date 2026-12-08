@@ -23,6 +23,7 @@ pub type R<T> = Result<T, String>;
 
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
 #[cfg(feature = "build")]
+mod associated_names;
 mod bodies;
 mod build;
 mod dead;
@@ -3229,6 +3230,9 @@ impl Session {
             return Err(e);
         }
         if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = associated_names::check(&prog, &src, src0, &items[..user], &sums[..user], &ext_items, &marks) {
             return Err(e);
         }
         if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user) {
