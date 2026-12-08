@@ -1,0 +1,3 @@
+Some(ValueRange { lo: 1, hi: 18446744073709551615 })
+Some(ValueRange { lo: 2, hi: 4 })
+Some(ValueRange { lo: 3, hi: 3 })

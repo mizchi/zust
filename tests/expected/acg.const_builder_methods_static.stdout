@@ -1,0 +1,5 @@
+Style { fg: Some(Ansi(Red)), bg: None, ul: None, effects: Effects(1) }
+Styles { header: Style { fg: Some(Ansi(Green)), bg: None, ul: None, effects: Effects(1) }, context: Style { fg: None, bg: None, ul: None, effects: Effects(0) }, context_value: None }
+Styles { header: Style { fg: None, bg: None, ul: None, effects: Effects(0) }, context: Style { fg: None, bg: None, ul: None, effects: Effects(0) }, context_value: Some(Style { fg: Some(Rgb(RgbColor(1, 2, 3))), bg: None, ul: None, effects: Effects(0) }) }
+Style { fg: None, bg: None, ul: None, effects: Effects(0) }
+Style { fg: Some(Rgb(RgbColor(1, 2, 3))), bg: None, ul: None, effects: Effects(0) }

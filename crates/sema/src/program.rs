@@ -13049,6 +13049,70 @@ impl Program {
         self.structs[id as usize].base.unwrap_or(id)
     }
 
+    /// rustc's method probe over a receiver `&..&X` (X a struct, known in full) where trait impls of the method's name
+    /// are for X's references at two levels or more, one with bounds (autoref specialization, clap's
+    /// `(&&&&&&auto).value_parser()`): each step k (the receiver under k references), by value a `&self` method of
+    /// level k - 1 or a `self` one of level k, then autoref'd a `&self` / `&mut self` one of level k; the first whose
+    /// impl's bounds hold of its Self. Some((method, its level j, the step k, the receiver's levels n, the autoref's
+    /// mutability)); None where no such impls are there or none fits
+    pub fn ref_level_probe(&self, t: Ty, method: &str) -> Option<(u32, usize, usize, usize, Option<bool>)> {
+        if !matches!(t, Ty::Ref(..)) || (self.ref_impls.is_empty() && self.ref_impl_pats.is_empty()) {
+            return None;
+        }
+        // (the receiver's types: levels[k] is the type under k references)
+        let mut levels = vec![];
+        let mut cur = t;
+        while let Ty::Ref(_, i) = cur {
+            levels.push(cur);
+            cur = *i;
+        }
+        levels.push(cur);
+        levels.reverse();
+        let Ty::Struct(sid) = cur else { return None };
+        let n = levels.len() - 1;
+        if n > 8 || self.has_param(t) {
+            return None;
+        }
+        // (the trait impl methods of the name for X under j references, `X::__ref_..m`: each overload)
+        let of_level = |j: usize| -> Vec<u32> {
+            let name = format!("{}{method}", "__ref_".repeat(j));
+            let Some(id) = self.method(sid, &name) else { return vec![] };
+            let group = self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id]);
+            group.into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_some() && self.sigs[c as usize].has_self).collect()
+        };
+        let by_level: Vec<Vec<u32>> = (0..=n).map(of_level).collect();
+        let with_refs = by_level.iter().skip(1).any(|l| !l.is_empty());
+        let levels_with = by_level.iter().filter(|l| !l.is_empty()).count();
+        let bounded = by_level.iter().flatten().any(|&c| self.sigs[c as usize].generics.iter().any(|g| !g.1.is_empty()));
+        if !with_refs || levels_with < 2 || !bounded {
+            return None;
+        }
+        let pick = |j: usize, want: Ty| -> Option<u32> {
+            by_level.get(j)?.iter().copied().find(|&c| {
+                let sig = &self.sigs[c as usize];
+                let Some(&p0) = sig.params.first() else { return false };
+                let mut sol = vec![None; sig.generics.len().max(1)];
+                self.match_ty(p0, want, &mut sol) && self.impl_bounds_hold(c, levels[j])
+            })
+        };
+        for k in (0..=n).rev() {
+            let tk = levels[k];
+            let mut tries: Vec<(usize, Ty, Option<bool>)> = vec![];
+            if k > 0 {
+                tries.push((k - 1, tk, None));
+            }
+            tries.push((k, tk, None));
+            tries.push((k, Ty::Ref(false, intern(tk)), Some(false)));
+            tries.push((k, Ty::Ref(true, intern(tk)), Some(true)));
+            for (j, want, autoref) in tries {
+                if let Some(c) = pick(j, want) {
+                    return Some((c, j, k, n, autoref));
+                }
+            }
+        }
+        None
+    }
+
     /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
     /// Option<Label>` and `impl<T: Parse + Token> Parse for Option<T>` (syn), only the first is Option<Label>'s
     pub fn impl_bounds_hold(&self, i: u32, t: Ty) -> bool {

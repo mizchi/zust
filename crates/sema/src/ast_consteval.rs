@@ -830,6 +830,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             _ => break,
         }
     }
+    // (a chain of a struct's builder-style const methods, `Style::new().bold().fg_color(Some(c))`: the struct literal
+    // it builds)
+    if let Ty::Struct(sid) = ty
+        && matches!(e, Expr::MethodCall(..))
+        && const_builder_ty(prog, e, depth + 1).is_some_and(|t| matches!(t, Ty::Struct(r) if prog.base_of(r) == prog.base_of(sid)))
+        && let Some(Ok(record)) = const_builder_record(prog, e, depth + 1)
+    {
+        return write(prog, &record, ty, v, off, depth + 1);
+    }
     if matches!(ty, Ty::Array(..) | Ty::Struct(_))
         && let Expr::MethodCall(receiver, name, generics, args, _) = e
         && generics.is_empty() && args.is_empty()
@@ -1500,6 +1509,198 @@ fn write_const_struct_block(prog: &Program, b: &crate::parse::Block, sid: u32, v
         }
     }
     if ran_block { Ok(()) } else { Err(unsupported()) }
+}
+
+/// `Style::new().bold().fg_color(Some(c))`: a call of a struct's builder-style const method, `const fn m(mut self, ..)
+/// -> Self { self.f = ..; self.g |= ..; self }` (anstyle's `Style`, clap's `Styles::styled`), on a receiver that is
+/// itself such a struct's value: the struct literal it builds, its fields' new values put in. None where e is no such
+/// call
+fn const_builder_record(prog: &Program, e: &Expr, depth: u32) -> Option<R<Expr>> {
+    use crate::parse::Stmt;
+    if depth > 64 {
+        return None;
+    }
+    let Expr::MethodCall(receiver, name, generics, args, _) = strip_parens(e) else { return None };
+    if !generics.is_empty() {
+        return None;
+    }
+    let owner @ Ty::Struct(sid) = const_builder_ty(prog, receiver, depth + 1)? else { return None };
+    if prog.structs[sid as usize].is_enum {
+        return None;
+    }
+    let method = prog.self_method_of(sid, name)?;
+    let signature = &prog.sigs[method as usize];
+    if !signature.generics.is_empty() || signature.impl_trait.is_some() || signature.is_unsafe
+        || signature.params.first() != Some(&owner) || signature.ret != owner || signature.params.len() != args.len() + 1
+    {
+        return None;
+    }
+    let (parameters, body) = prog.const_fns.get(&prog.names[method as usize])?;
+    if parameters.first().map(String::as_str) != Some("self") || parameters.len() != signature.params.len() {
+        return None;
+    }
+    let Ok(Expr::Block(None, false, block)) = crate::parse::parse_expr(body) else { return None };
+    let (Stmt::Expr(tail, false), statements) = block.stmts.split_last()? else { return None };
+    let is_self = |x: &Expr| matches!(strip_parens(x), Expr::Path(None, p) if ident(p) == Some("self"));
+    if !is_self(tail) {
+        return None;
+    }
+    let field_of_self = |x: &Expr| match strip_parens(x) {
+        Expr::Field(base, field, _) if is_self(base) => Some(field.clone()),
+        _ => None,
+    };
+    let assignments: Vec<(String, Option<String>, Expr)> = statements.iter().map(|statement| match statement {
+        Stmt::Expr(Expr::Assign(place, value), _) => Some((field_of_self(place)?, None, (**value).clone())),
+        Stmt::Expr(Expr::AssignOp(op, place, value, _), _) => Some((field_of_self(place)?, Some(op.clone()), (**value).clone())),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    Some((|| {
+        let mut record = const_record_of(prog, receiver, depth + 1)?;
+        let arguments: Vec<(String, Expr)> = parameters[1..].iter().cloned().zip(args.iter().map(|a| Expr::Paren(Box::new(a.clone())))).collect();
+        for (field, op, value) in assignments {
+            let mut env = vec![("self".to_string(), Expr::Paren(Box::new(record.clone())))];
+            env.extend(arguments.iter().cloned());
+            let mut value = subst(prog, &value, &env)?;
+            let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
+            let slot = &mut fields.iter_mut().find(|(name, _)| *name == field).ok_or("unknown field in a constant builder method")?.1;
+            if let Some(op) = op {
+                value = Expr::Binary(op, Box::new(Expr::Paren(Box::new(slot.clone()))), Box::new(Expr::Paren(Box::new(value))), Default::default());
+            }
+            *slot = fold_const_fields(prog, &value, depth + 1);
+        }
+        Ok(record)
+    })())
+}
+
+/// The type of a constant value, a call of a builder method of a struct (`Style::new().bold()`, whose receiver's type
+/// the method returns) too
+fn const_builder_ty(prog: &Program, e: &Expr, depth: u32) -> Option<Ty> {
+    if depth > 64 {
+        return None;
+    }
+    match strip_parens(e) {
+        Expr::MethodCall(receiver, name, generics, _, _) if generics.is_empty() => {
+            let owner @ Ty::Struct(sid) = const_builder_ty(prog, receiver, depth + 1)? else { return None };
+            let method = prog.self_method_of(sid, name)?;
+            (prog.sigs[method as usize].ret == owner).then_some(owner)
+        }
+        e => prog.const_ty_of(e),
+    }
+}
+
+/// The struct literal of a constant struct value (const_builder_record's receiver): a literal of all its fields, a
+/// builder method's call, a const fn's call, a tuple struct's constructor, a named constant
+fn const_record_of(prog: &Program, e: &Expr, depth: u32) -> R<Expr> {
+    if depth > 64 {
+        return Err("constant is too deeply nested".into());
+    }
+    let e = strip_parens(e);
+    if let Some(record) = const_builder_record(prog, e, depth + 1) {
+        return record;
+    }
+    match e {
+        Expr::Struct(path, fields, None) => {
+            let Some(Ty::Struct(sid)) = prog.const_ty_of(e) else { return Err("unsupported constant record".into()) };
+            if fields.len() != prog.structs[sid as usize].fields.len() {
+                return Err("unsupported constant record".into());
+            }
+            Ok(Expr::Struct(path.clone(), fields.clone(), None))
+        }
+        Expr::Call(f, args) if let Expr::Path(None, p) = strip_parens(f)
+            && prog.struct_by_p(&crate::program::PPath::of(p), None).is_none()
+            && let Some(name) = prog.const_fn_name(p) =>
+        {
+            let (parameters, body) = &prog.const_fns[name];
+            let mut tail = inline_const_fn(prog, parameters, body, args)?;
+            // (`Self::PLAIN` / `Self { .. }` of the fn's impl: its type's name)
+            if let Some(id) = prog.fn_by_p(&crate::program::PPath::of(p), None)
+                && let Some(Ty::Struct(owner)) = prog.sigs[id as usize].self_ty
+            {
+                tail = self_named(&tail, &prog.structs[prog.base_of(owner) as usize].name);
+            }
+            const_record_of(prog, &tail, depth + 1)
+        }
+        Expr::Path(None, p) if let Some(ci) = ident(p).and_then(|id| prog.const_index.get(id).copied())
+            .or_else(|| assoc_const(prog, p).map(|c| c.0))
+            .or_else(|| {
+                // (`crate::anstyle::Effects::BOLD`: the type's own two segments, as the flattened crates name it)
+                let mut tail = p.clone();
+                tail.global = false;
+                tail.segs = p.segs.get(p.segs.len().checked_sub(2)?..)?.to_vec();
+                (p.segs.len() > 2 && prog.strip_mods_p(&crate::program::PPath::of(p)).is_some_and(|q| q.segs.len() == 2))
+                    .then(|| assoc_const(prog, &tail).map(|c| c.0)).flatten()
+            })
+            && prog.consts[ci as usize].stat.is_none() =>
+        {
+            let mut value = crate::parse::parse_expr(&prog.consts[ci as usize].expr)?;
+            // (an associated constant's `Self(1 << 0)`: its type's)
+            if let Some((owner, _)) = prog.consts[ci as usize].name.rsplit_once("::") {
+                value = self_named(&value, owner);
+            }
+            const_record_of(prog, &value, depth + 1)
+        }
+        _ => prog.const_record_initializer(e, depth + 1),
+    }
+}
+
+/// e with the `Self` a path of it begins with (`Self::PLAIN`, `Self(1)`, `Self { .. }`) named `name`
+fn self_named(e: &Expr, name: &str) -> Expr {
+    let path = |p: &Path| {
+        let mut p = p.clone();
+        if let Some(first) = p.segs.first_mut().filter(|s| s.name == "Self") {
+            first.name = name.to_string();
+        }
+        p
+    };
+    let r = |x: &Expr| Box::new(self_named(x, name));
+    match e {
+        Expr::Path(None, p) => Expr::Path(None, path(p)),
+        Expr::Paren(x) => Expr::Paren(r(x)),
+        Expr::Unary(op, x, span) => Expr::Unary(op.clone(), r(x), *span),
+        Expr::Binary(op, a, b, span) => Expr::Binary(op.clone(), r(a), r(b), *span),
+        Expr::Field(x, f, span) => Expr::Field(r(x), f.clone(), *span),
+        Expr::Call(f, xs) => Expr::Call(r(f), xs.iter().map(|x| self_named(x, name)).collect()),
+        Expr::MethodCall(x, m, types, args, span) => {
+            Expr::MethodCall(r(x), m.clone(), types.clone(), args.iter().map(|a| self_named(a, name)).collect(), *span)
+        }
+        Expr::Struct(p, fields, None) => Expr::Struct(path(p), fields.iter().map(|(n, x)| (n.clone(), self_named(x, name))).collect(), None),
+        Expr::Tuple(xs) => Expr::Tuple(xs.iter().map(|x| self_named(x, name)).collect()),
+        _ => e.clone(),
+    }
+}
+
+/// `(S { f: x, .. }).f`, which a builder method's `self.f` becomes: x (and so in what it is part of)
+fn fold_const_fields(prog: &Program, e: &Expr, depth: u32) -> Expr {
+    if depth > 64 {
+        return e.clone();
+    }
+    let r = |x: &Expr| Box::new(fold_const_fields(prog, x, depth + 1));
+    match e {
+        Expr::Field(base, field, span) => {
+            let base = fold_const_fields(prog, base, depth + 1);
+            // (of a named constant's value too, `Effects::BOLD.0`)
+            let record = match strip_parens(&base) {
+                Expr::Struct(..) => None,
+                x => const_record_of(prog, x, depth + 1).ok(),
+            };
+            if let Expr::Struct(_, fields, None) = record.as_ref().unwrap_or_else(|| strip_parens(&base))
+                && let Some((_, value)) = fields.iter().find(|(name, _)| name == field)
+            {
+                return Expr::Paren(Box::new(value.clone()));
+            }
+            Expr::Field(Box::new(base), field.clone(), *span)
+        }
+        Expr::Paren(x) => Expr::Paren(r(x)),
+        Expr::Unary(op, x, span) => Expr::Unary(op.clone(), r(x), *span),
+        Expr::Binary(op, a, b, span) => Expr::Binary(op.clone(), r(a), r(b), *span),
+        Expr::Call(f, xs) => Expr::Call(f.clone(), xs.iter().map(|x| fold_const_fields(prog, x, depth + 1)).collect()),
+        Expr::MethodCall(x, name, types, args, span) => {
+            Expr::MethodCall(r(x), name.clone(), types.clone(), args.iter().map(|a| fold_const_fields(prog, a, depth + 1)).collect(), *span)
+        }
+        Expr::Struct(p, fields, None) => Expr::Struct(p.clone(), fields.iter().map(|(n, x)| (n.clone(), fold_const_fields(prog, x, depth + 1))).collect(), None),
+        Expr::Tuple(xs) => Expr::Tuple(xs.iter().map(|x| fold_const_fields(prog, x, depth + 1)).collect()),
+        _ => e.clone(),
+    }
 }
 
 /// Select a simple enum arm while evaluating all of the scrutinee's fields.

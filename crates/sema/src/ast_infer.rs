@@ -1049,9 +1049,35 @@ impl Inf<'_> {
     }
 
     fn fn_by(&self, p: &Path) -> Option<u32> {
-        let id = self.prog.fn_by_p(&PPath::of(p), self.self_sid)?;
+        let Some(id) = self.prog.fn_by_p(&PPath::of(p), self.self_sid) else {
+            return self.param_static_fn(p);
+        };
         // (of inherent functions in impls for disjoint instances, the one of the self type the path names)
         Some(self.prog.fn_of_path_self(id, p, self.env))
+    }
+
+    /// `E::value_variants()` with E a type parameter of the instance inferred (`E` = a struct): the method of that
+    /// struct's impls the path names, where exactly one of them is for it and its bounds hold
+    fn param_static_fn(&self, p: &Path) -> Option<u32> {
+        let [owner, member] = p.segs.as_slice() else { return None };
+        if p.global || !owner.args.is_empty() {
+            return None;
+        }
+        let ty @ Ty::Struct(sid) = self.env.params.iter().find(|(g, _)| *g == owner.name)?.1 else { return None };
+        if self.prog.is_placeholder(sid) {
+            return None;
+        }
+        let id = self.prog.method(sid, &member.name)?;
+        let overloads = self.prog.overloads.get(&self.prog.names[id as usize]);
+        let mut fits = overloads.map(Vec::as_slice).unwrap_or(std::slice::from_ref(&id)).iter().copied().filter(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            let mut sol = vec![None; sig.generics.len()];
+            sig.self_ty.is_some_and(|st| self.prog.match_ty(st, ty, &mut sol)) && self.prog.impl_bounds_hold(id, ty)
+        });
+        match (fits.next(), fits.next()) {
+            (Some(id), None) => Some(id),
+            _ => None,
+        }
     }
 
     /// 自前の構文木のノードを keep に移して推論する (アドレスでは記録しない)
@@ -2206,6 +2232,7 @@ impl Inf<'_> {
         let call = matches!(e, Expr::Call(..) | Expr::MethodCall(..));
         let mark = self.pending.len();
         let opaque_mark = self.pending_opaque.len();
+        let late_mark = self.late.len();
         if call {
             self.defer += 1;
         }
@@ -2238,7 +2265,15 @@ impl Inf<'_> {
         };
         if call {
             self.defer -= 1;
+            let deferred = self.pending.len() > mark;
             self.finish_closures(mark);
+            // (an associated type's bound of the call's generics, `U: __Flat<__FlatItem = B>` of `flat_map`: its U is
+            // the closure's return, known only now its body is inferred. B is the call's item from here on, as rustc
+            // has it before the next method's closure (`.filter(|key| !used.contains(key))`, whose `key` is a `&B`,
+            // not its body's guess); finish_late_bounds sees it again at the end)
+            if deferred && self.late.len() > late_mark {
+                self.retry_late_bounds(late_mark);
+            }
             for (id, mut args, result) in self.pending_opaque.split_off(opaque_mark) {
                 let prog = self.prog;
                 let sig = &prog.sigs[id as usize];
@@ -5344,6 +5379,30 @@ impl Inf<'_> {
                 }
                 _ => break,
             }
+        }
+        // (autoref specialization, `(&&&&&&auto).value_parser()` (clap's value_parser!): the impl rustc's probe takes
+        // by the receiver's references and the impls' bounds (Program::ref_level_probe), as the code generator's)
+        if wrap.is_some()
+            && let Some(t) = self.resolve(r)
+            && let Some((id, j, k, levels, autoref)) = self.prog.ref_level_probe(t, n)
+            && j > 0
+        {
+            let mut at = t;
+            for _ in k..levels {
+                if let Ty::Ref(_, i) = at {
+                    at = *i;
+                }
+            }
+            let want = match autoref {
+                Some(m) => Ty::Ref(m, intern(at)),
+                None => at,
+            };
+            let recv_v = self.known(want);
+            let avs = self.argument_vars(args, Some(id), Some(recv_v), tf, None, expected);
+            self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
+            let res = self.apply_recv(Some(id), avs, recv_v);
+            self.turbofish = None;
+            return res;
         }
         let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
         if callee.is_none() && n == "last_chunk" && args.is_empty()
