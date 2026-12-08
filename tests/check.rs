@@ -4139,6 +4139,14 @@ fn generic_parameter_defaults_where_rustc_rejects_them() {
     assert_eq!(first("struct Foo<const N: u8 = 3, T>(T);\nfn main() {}\n"), trail(1, 18), "a const parameter's, at its name");
     assert_eq!(first("trait Tr<T = u8, U> { fn f(&self, u: U) -> T; }\nfn main() {}\n"), trail(1, 10), "a trait's");
     assert_eq!(first("struct P<'a, T = u8, const N: usize = 2>(&'a T);\nenum E<T, U = T> { A(T, U) }\nfn main() {}\n"), None, "trailing defaults");
+    let forward = |l: usize, c: usize| Some((l, c, "generic parameter defaults cannot reference parameters before they are declared (E0128)".to_string()));
+    assert_eq!(first("struct F<const N: usize = M, const M: usize = 1>;\nfn main() {}\n"), forward(1, 27));
+    assert_eq!(first("struct F<const N: usize = { 1 + M }, const M: usize = 1>;\nfn main() {}\n"), forward(1, 33));
+    assert_eq!(first("struct F<const N: usize = N>;\nfn main() {}\n"), forward(1, 27));
+    assert_eq!(first("struct F<const N: usize = { Self; 1 }>;\nfn main() {}\n"), Some((1, 29, "generic parameters cannot use `Self` in their defaults (E0735)".to_string())));
+    assert_eq!(first("struct F<const N: usize = 1, const M: usize = N>;\nfn main() {}\n"), None);
+    assert_eq!(first("mod N { pub const VALUE: usize = 1; }\nstruct F<const N: usize = { N::VALUE }>;\nfn main() {}\n"), None);
+    assert_eq!(first("#![feature(generic_const_exprs)]\nstruct F<const N: usize = { let N = 1; N }>;\nfn main() {}\n"), None);
 }
 
 /// The trait solver's `No` of a goal with no type parameter in it (`Vec<u8>: Foo` with `impl<T: Bar> Foo for Vec<T>`
