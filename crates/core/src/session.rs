@@ -17504,10 +17504,13 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
     // tell (suggestions/suggest-impl-trait-lifetime.rs))
     // (or by another lifetime, `F: 'a` of a method of `impl<'a> Foo<'a>`: a closure that holds a parameter of the
     // caller's must outlive the region the call gives 'a (E0311, suggestions/lifetimes/missing-lifetimes-in-signature-2.rs))
+    // (not a trait impl's method: a call through a bound is the trait's declaration, whose own bounds are the ones
+    // required (`self.encode_var_ule_as_slices(..)` in EncodeAsVarULE's defaults is not ZeroVec's, of an impl whose
+    // `T: AsULE` is 'static, zerovec), and a call of the impl's on a concrete type is checked with its instance)
     let mut static_fns: Vec<&str> = (0..p.names.len())
         .filter(|&i| {
             let sig = &p.sigs[i];
-            (sig.regions.as_deref().is_some_and(|r| !r.ty_outlives.is_empty()) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with('\'') && b != "'_")))
+            sig.impl_trait.is_none() && (sig.regions.as_deref().is_some_and(|r| !r.ty_outlives.is_empty()) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with('\'') && b != "'_")))
                 && p.item_of[i].is_some_and(|ii| ii < p.prelude_from)
         })
         .map(|i| {
@@ -17529,6 +17532,15 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         {
             continue;
         }
+        // (a fn with a const parameter: a placeholder stands for a type, not for the value its body reads (`N` of
+        // `impl<const N: usize> TinyAsciiStr<N>`, "cannot find value `N`" in tinystr / zerovec). Checked with its
+        // instances only)
+        if sig.generics.iter().any(|(_, bs)| const_parameter_bound(bs)) {
+            if !wanted() {
+                continue;
+            }
+            skipped = true;
+        }
         // (a fn of which instances are made: checked with them. Unless every instance gives a `Copy` type for a
         // parameter its bounds do not make `Copy` (`dup(1u32)` of `fn dup<T>(x: T) -> (T, T) { (x, x) }`): those hide
         // what moving a T does, so the body is checked with placeholders too)
@@ -17546,7 +17558,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                     }))
         };
-        let (recheck, recheck_static, recheck_env) = match made.get(&(id as u32)) {
+        let (recheck, mut recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -17677,6 +17689,12 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 continue;
             }
             skipped = true;
+        }
+        // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
+        // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
+        // "expected PotentialCodePoint, found T" in icu_collections))
+        if calls_bound && !skipped {
+            recheck_static = true;
         }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
         // the placeholder's too, marked `&` (only placeholder_method reads them: `v.t(..)` of `v: &V`, Self = &V))
