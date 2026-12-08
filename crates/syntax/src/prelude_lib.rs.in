@@ -377,6 +377,15 @@ impl Option<String> {
     }
 }
 
+impl<'a, T: ?Sized> Option<&'a T> {
+    pub fn as_deref<G>(&self) -> Option<&T> {
+        match self {
+            Some(reference) => Some(*reference),
+            None => None,
+        }
+    }
+}
+
 pub fn __exr_option_as_deref<T: Deref>(option: &Option<T>) -> Option<&T::Target> {
     match option {
         Some(value) => Some(Deref::deref(value)),

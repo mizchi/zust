@@ -7508,8 +7508,13 @@ impl Program {
             return None;
         }
         let traits = self.user_trait_methods(m);
-        if traits.is_empty() || traits.iter().any(|t| t.0.is_empty()) {
+        if traits.is_empty() {
             return None;
+        }
+        if traits.iter().any(|t| t.0.is_empty()) {
+            // Generic trait candidates need full lookup, but the inherent method wins if its
+            // receiver already matches before any autoref or deref.
+            return (named.is_none() && self.builtin_at_receiver(rt, m)).then_some(PrimPick::Own);
         }
         let key = (rt, named.map(str::to_string));
         if let Some(p) = self.prim_picks.0.lock().ok().and_then(|c| c.get(m).and_then(|c| c.get(&key)).copied()) {
@@ -7549,11 +7554,7 @@ impl Program {
                     Some(mt) => Ty::Ref(mt, intern(cur)),
                 };
                 // (the type's own method whose receiver is r: `U::m(self)` at U, `U::m(&self)` at `&U`)
-                let own = match r {
-                    Ty::Ref(mt, u) => self.builtin_method(*u, m) == Some(Some(mt)),
-                    u => self.builtin_method(u, m) == Some(None),
-                };
-                if own {
+                if self.builtin_at_receiver(r, m) {
                     return Some(PrimPick::Own);
                 }
                 // (a std prelude trait's, which the prelude's impls lower: the lookup's, as before)
@@ -7589,6 +7590,13 @@ impl Program {
                 // (an array's last step, its unsizing to a slice: the slice's own methods, the lookup's)
                 _ => return if matches!(cur, Ty::Array(..)) { Some(PrimPick::Own) } else { None },
             }
+        }
+    }
+
+    fn builtin_at_receiver(&self, recv: Ty, name: &str) -> bool {
+        match recv {
+            Ty::Ref(mutable, target) => self.builtin_method(*target, name) == Some(Some(mutable)),
+            ty => self.builtin_method(ty, name) == Some(None),
         }
     }
 

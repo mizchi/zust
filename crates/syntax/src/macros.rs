@@ -9,7 +9,7 @@
 //!   expr などはパターンの次の区切り (`,` / `;` / `=>` など) が出るまでのトークン列を取る
 //! - 繰り返し `$( .. ) sep op` (op は `*` / `+` / `?`)。展開の中の呼び出しも (深さ 64 まで) 展開する
 
-use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Ident, Spacing, TokenStream, TokenTree};
 use crate::macro_spans::{Context, MacroSpans, TokenOrigin};
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::str::FromStr;
@@ -1954,8 +1954,90 @@ impl<'a> Binds<'a> {
     }
 }
 
+struct HygienicParams {
+    params: usize,
+    body: usize,
+    names: Vec<String>,
+}
+
+/// Keep template parameters distinct from same-spelled locals supplied as macro arguments.
+fn hygienic_fn_params(body: &[Pt], binds: &Binds<'_>) -> Vec<HygienicParams> {
+    fn binds_name(body: &[Pt], binds: &Binds<'_>, name: &Ident) -> bool {
+        body.iter().enumerate().any(|(i, token)| match token {
+            Pt::Tok(TokenTree::Ident(word)) if word == "let" => {
+                let next = i + 1;
+                let binding = if matches!(body.get(next), Some(Pt::Tok(TokenTree::Ident(word))) if word == "mut") {
+                    body.get(next + 1)
+                } else {
+                    body.get(next)
+                };
+                let Some(Pt::Var(variable, _)) = binding else { return false };
+                matches!(binds.get(variable), Some(Bind::One(tokens, ..))
+                    if matches!(tokens.as_slice(), [TokenTree::Ident(bound)] if bound == name))
+            }
+            Pt::Group(_, inner) | Pt::Rep(inner, ..) => binds_name(inner, binds, name),
+            _ => false,
+        })
+    }
+
+    let mut result = Vec::new();
+    for (index, token) in body.iter().enumerate() {
+        if !matches!(token, Pt::Tok(TokenTree::Ident(word)) if word == "fn")
+            || !matches!(body.get(index + 1), Some(Pt::Tok(TokenTree::Ident(_)) | Pt::Var(..)))
+        {
+            continue;
+        }
+        let mut angles = 0usize;
+        let mut params = None;
+        for (slot, token) in body.iter().enumerate().skip(index + 2) {
+            match token {
+                Pt::Tok(TokenTree::Punct(p)) if p.as_char() == '<' => angles += 1,
+                Pt::Tok(TokenTree::Punct(p)) if p.as_char() == '>' && angles > 0
+                    && !matches!(&body[slot - 1], Pt::Tok(TokenTree::Punct(q))
+                        if q.as_char() == '-' && q.spacing() == Spacing::Joint) =>
+                {
+                    angles -= 1;
+                }
+                Pt::Group(Delimiter::Parenthesis, tokens) if angles == 0 && params.is_none() => {
+                    params = Some((slot, tokens));
+                }
+                Pt::Group(Delimiter::Brace, block) if angles == 0 => {
+                    if let Some((params, tokens)) = params {
+                        let names: Vec<_> = tokens.split(|token| matches!(token, Pt::Tok(TokenTree::Punct(p)) if p.as_char() == ','))
+                            .filter_map(|param| {
+                                let param = match param {
+                                    [Pt::Tok(TokenTree::Ident(word)), rest @ ..] if word == "mut" => rest,
+                                    _ => param,
+                                };
+                                match param {
+                                    [Pt::Tok(TokenTree::Ident(name)), Pt::Tok(TokenTree::Punct(colon)), ty @ ..]
+                                        if colon.as_char() == ':'
+                                            && !(colon.spacing() == Spacing::Joint
+                                                && matches!(ty.first(), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == ':'))
+                                            && binds_name(block, binds, name) =>
+                                    {
+                                        Some(name.to_string())
+                                    }
+                                    _ => None,
+                                }
+                            }).collect();
+                        if !names.is_empty() {
+                            result.push(HygienicParams { params, body: slot, names });
+                        }
+                    }
+                    break;
+                }
+                Pt::Tok(TokenTree::Punct(p)) if angles == 0 && p.as_char() == ';' => break,
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
 fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String], &str), mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
     let (lets, suffix) = hygiene;
+    let functions = hygienic_fn_params(body, binds);
     let punct = |k: usize, c: char| matches!(body.get(k), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == c);
     for (k, p) in body.iter().enumerate() {
         if let Some(editions) = editions.as_deref_mut() {
@@ -2032,7 +2114,15 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String],
                 };
                 out.push_str(o);
                 // (a module's body in the expansion is no block: its names are items, not the body's `let`s)
-                let inner_lets: &[String] = if is_mod_body(body, k) { &[] } else { lets };
+                let function_lets;
+                let inner_lets: &[String] = if is_mod_body(body, k) {
+                    &[]
+                } else if let Some(function) = functions.iter().find(|f| f.params == k || f.body == k) {
+                    function_lets = lets.iter().chain(&function.names).cloned().collect::<Vec<_>>();
+                    &function_lets
+                } else {
+                    lets
+                };
                 // (a format string's captures of the body's own names, `n => return write!(f, "{n}")`: renamed as the
                 // names are)
                 let captured = match (k.checked_sub(2).map(|m| &body[m]), inner_lets.is_empty()) {

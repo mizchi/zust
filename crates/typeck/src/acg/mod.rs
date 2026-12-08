@@ -3313,24 +3313,43 @@ impl Cx<'_> {
             return Err(self.at(crate::wf::pos_of(ret).unwrap_or_default(), message));
         }
         // The return of `impl Fn` has a callable representation before opaque type inference.
-        let callable_opaque = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bounds))
+        let fn_bound = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bounds))
             if bounds.iter().any(|b| matches!(b, crate::parse::Bound::Trait(false, path)
                 if path.segs.last().is_some_and(|seg| seg.fn_args.is_some()
-                    && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce")))))
-            && !self.prog.opaque.contains(&self.rg.base);
+                    && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce")))));
+        let callable_opaque = fn_bound && !self.prog.opaque.contains(&self.rg.base);
         // (also a result written `impl Future<Output = T>` that captures none, kept as `__AsyncFut<T>`: `async move {
         // let _s = s; }` holds the parameter's reference, E0700 (impl-trait/nested-return-type4.rs))
         // (not a trait's method or its impl's, whose `impl Trait` captures every lifetime in scope)
         let opaque_future = sig.impl_trait.is_none() && sig.trait_of.is_none() && f.sig.quals.iter().any(|q| q == crate::parse::OPAQUE_FUTURE);
+        // (a `use<..>` list says what the result captures in every edition: `use<>` none (E0700 in 2024 too), `use<'a>`
+        // only 'a, which its hidden type may hold as it may 'static. The listed lifetimes' region codes, where each is
+        // the fn's own)
+        let is_use = |b: &crate::parse::Bound| matches!(b, crate::parse::Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use");
+        let use_list: Option<Vec<u8>> = match &f.sig.ret {
+            Some(crate::parse::Ty::Impl(bs)) => bs.iter().find(|b| is_use(b)).and_then(|b| {
+                let crate::parse::Bound::Trait(_, p) = b else { return None };
+                p.segs[0].args.iter().filter_map(|a| match a {
+                    crate::parse::GArg::Lifetime(l) => Some(sig.regions.as_deref().and_then(|r| r.lts.iter().position(|x| x == l)).and_then(|i| u8::try_from(i).ok())),
+                    _ => None,
+                }).collect()
+            }),
+            _ => None,
+        };
+        let listed = use_list.clone().unwrap_or_default();
         self.bk.ret_no_capture = self.bk_on()
             && self.user_code
             && (self.prog.opaque.contains(&self.rg.base) || callable_opaque || opaque_future)
-            && self.edition() < 2024
+            && (self.edition() < 2024 || use_list.is_some())
             && !sig.is_generic()
             && self.rg.inst_args.is_empty()
-            && (opaque_future || matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")) && crate::regions::captures_no_lifetime(bs)));
+            && (opaque_future || matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static"))
+                && (crate::regions::captures_no_lifetime(bs)
+                    || !listed.is_empty() && crate::regions::captures_no_lifetime(&bs.iter().filter(|b| !is_use(b)).cloned().collect::<Vec<_>>()))));
+        let mut callable_refs = false;
         if self.bk.ret_no_capture {
-            // (a parameter whose regions are all 'static: its slots write `'static`, or lifetimes bounded by it)
+            // (a parameter whose regions are all 'static: its slots write `'static`, or lifetimes bounded by it; or by a
+            // lifetime the `use<..>` list names)
             if let Some(r) = sig.regions.as_deref() {
                 // (through the outlives bounds: `'a: 'b, 'b: 'static`)
                 let st = |c: u8| {
@@ -3338,7 +3357,7 @@ impl Cx<'_> {
                     let mut k = 0;
                     while k < seen.len() && seen.len() < 64 {
                         let x = seen[k];
-                        if x == crate::types::R_STATIC {
+                        if x == crate::types::R_STATIC || listed.contains(&x) {
                             return true;
                         }
                         for &(a, b) in &r.outlives {
@@ -3375,6 +3394,10 @@ impl Cx<'_> {
                         if let Some(&local) = self.bk.params.get(j) {
                             if direct_object && (object.is_some_and(non_static) || named && slots.take(arguments).any(non_static)) {
                                 self.bk.inner_params.push(local);
+                            } else if matches!(pt, Some(Ty::Ref(..))) && codes.first().is_some_and(|&c| !st(c)) {
+                                // (a reference: a closure that captures it, by value or through it, holds its
+                                // region (`move || *x` of `x: &'a u8`))
+                                callable_refs = true;
                             } else {
                                 self.bk.static_params.push(local);
                             }
@@ -3417,10 +3440,14 @@ impl Cx<'_> {
                         }
                     }
                 }
-            } else if !callable_opaque {
-                // (a signature that names no lifetime: a parameter that holds no reference, `Box<dyn Fn() -> u8>`)
+            } else {
+                // (a signature that names no lifetime: a parameter that holds no reference, `Box<dyn Fn() -> u8>`. Of
+                // a callable result, a reference's region is one a closure capturing it holds, and anything else is
+                // left to the closure's own captures)
                 for (j, &t) in sig.params.iter().enumerate() {
-                    if owned_param(self.prog, t, 0) {
+                    if callable_opaque && matches!(t, Ty::Ref(..)) {
+                        callable_refs = true;
+                    } else if callable_opaque || owned_param(self.prog, t, 0) {
                         if let Some(&l) = self.bk.params.get(j) {
                             self.bk.static_params.push(l);
                         }
@@ -3428,8 +3455,76 @@ impl Cx<'_> {
                 }
             }
         }
-        if callable_opaque && self.bk.inner_params.is_empty() {
+        // (a free fn's callable result with one outlives bound, `impl Fn() -> u8 + 'a` or `+ 'static`, in every edition:
+        // a reference parameter whose region does not outlive the bound may not be held by the closure (rustc's
+        // "lifetime may not live long enough"). Not `'_`, the elided lifetime the parameters give. Its hidden type is
+        // the closure's, or inferred where the closure is not the body's tail (`let s = a; move || s.len()`))
+        let callable_bound = match &f.sig.ret {
+            Some(crate::parse::Ty::Impl(bs)) if fn_bound && (callable_opaque || self.prog.opaque.contains(&self.rg.base)) && !self.bk.ret_no_capture && self.bk_on() && self.user_code && self.self_sid.is_none() && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic() && self.rg.inst_args.is_empty() => {
+                let mut lts = bs.iter().filter_map(|b| match b {
+                    crate::parse::Bound::Lifetime(l) => Some(l.as_str()),
+                    _ => None,
+                });
+                let uses = bs.iter().any(|b| matches!(b, crate::parse::Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use"));
+                match (lts.next(), lts.next()) {
+                    _ if uses => None,
+                    (Some("'static"), None) => Some(crate::types::R_STATIC),
+                    (Some(l), None) if l != "'_" => sig.regions.as_deref().and_then(|r| r.lts.iter().position(|x| x == l)).and_then(|i| u8::try_from(i).ok()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(bound) = callable_bound {
+            let r = sig.regions.as_deref();
+            // (c outlives the bound: it is the bound or 'static, or reaches one through the outlives bounds)
+            let outlives = |c: u8| {
+                let mut seen = vec![c];
+                let mut k = 0;
+                while k < seen.len() && seen.len() < 64 {
+                    let x = seen[k];
+                    if x == bound || x == crate::types::R_STATIC {
+                        return true;
+                    }
+                    for &(a, b) in r.map(|r| r.outlives.as_slice()).unwrap_or(&[]) {
+                        if a == x && !seen.contains(&b) {
+                            seen.push(b);
+                        }
+                    }
+                    k += 1;
+                }
+                false
+            };
+            for (j, &t) in sig.params.iter().enumerate() {
+                let Some(&local) = self.bk.params.get(j) else { continue };
+                let region = r.and_then(|r| r.slots.get(j)).and_then(|s| s.iter().copied().find(|&c| c != crate::types::R_ELIDED_ADT));
+                if matches!(t, Ty::Ref(..)) && !region.is_some_and(outlives) {
+                    callable_refs = true;
+                } else {
+                    self.bk.static_params.push(local);
+                }
+            }
+            self.bk.ret_no_capture = callable_refs;
+            self.bk.ret_outlives = callable_refs;
+        } else if callable_opaque && self.bk.inner_params.is_empty() && !callable_refs {
             self.bk.ret_no_capture = false;
+        }
+        // (the fields of what a reference parameter points to that are `&'static` references: Bk::static_fields)
+        if self.bk.ret_no_capture {
+            for (j, &t) in sig.params.iter().enumerate() {
+                let (Some(&local), Ty::Ref(_, inner)) = (self.bk.params.get(j), t) else { continue };
+                let Ty::Struct(sid) = *inner else { continue };
+                let Some(ar) = self.prog.adt_regions.get(&self.prog.base_of(sid)) else { continue };
+                let fields = &self.prog.structs[sid as usize].fields;
+                if ar.fields.len() != fields.len() {
+                    continue;
+                }
+                for (k, (name, ft, _)) in fields.iter().enumerate() {
+                    if matches!(ft, Ty::Ref(false, _)) && ar.fields.get(k).and_then(|s| s.first()) == Some(&crate::types::R_STATIC) {
+                        self.bk.static_fields.push((local, name.clone()));
+                    }
+                }
+            }
         }
         self.rg.static_opaque = self.rg.on
             && self.rg.closure.is_none()
