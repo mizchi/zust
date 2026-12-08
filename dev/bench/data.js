@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796704944033,
+  "lastUpdate": 1796704950069,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -222004,6 +222004,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 256.074,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0a87fbebc77ca14c8129758d9b4f604417d5eb37",
+          "message": "Support inferred bool and nonzero integer parsing (#1484)\n\n* Support inferred bool and nonzero integer parsing\n\n* Include the default helper for nonzero parsing",
+          "timestamp": "2026-12-08T13:32:48+09:00",
+          "tree_id": "d86ee7863dfdee3941b57729758874a4dc01aa52",
+          "url": "https://github.com/mizchi/zust/commit/0a87fbebc77ca14c8129758d9b4f604417d5eb37"
+        },
+        "date": 1796704949059,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.601,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.176,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.514,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.229,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.857,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.25,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.893,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 396.314,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 256.156,
             "unit": "MiB"
           }
         ]
