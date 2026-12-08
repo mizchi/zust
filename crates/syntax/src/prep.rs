@@ -133,7 +133,8 @@ fn prep_full_with_spans(
                 has_mod |= item.contains("mod ");
                 body.push('\n');
                 if let (Some(spans), Some(prior)) = (spans.as_deref_mut(), &before_move) {
-                    spans.copy_into_tail(body.len(), prior, pos, item.len());
+                    let prefix = lexer::hoist_trait_scope(&item).map_or(0, |(_, len)| len);
+                    spans.copy_into_tail(body.len() + prefix, prior, pos, item.len() - prefix);
                 }
                 body.push_str(&item);
             }
@@ -325,6 +326,39 @@ impl Rmeta {
 /// comment of its own is read as a mark too (the lines after it, to the next mark, as written at its line)
 pub const HOIST_MARK: &str = "/*zust:line=";
 
+fn hoist_mark_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
+    // Search for one uncommon byte before checking the prefix. Most prepared
+    // sources have no marks, and the single-byte search skips their bodies.
+    let bytes = text.as_bytes();
+    memchr::memchr_iter(b'z', bytes).filter_map(|z| {
+        let start = z.checked_sub(2)?;
+        bytes[start..].starts_with(HOIST_MARK.as_bytes()).then_some(start)
+    })
+}
+
+#[inline]
+pub fn has_hoist_mark(text: &str) -> bool {
+    text.len() >= HOIST_MARK.len() && hoist_mark_offsets(text).next().is_some()
+}
+
+fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    hoist_mark_offsets(text).filter(|&start| start == 0 || text.as_bytes()[start - 1] == b'\n')
+}
+
+/// The lifted pieces that carry their original trait scope, by byte range in the prepared source.
+pub fn hoisted_trait_scopes(text: &str) -> Vec<(usize, usize, Vec<String>)> {
+    let mut marks = hoist_mark_starts(text).peekable();
+    let mut scopes = Vec::new();
+    while let Some(start) = marks.next() {
+        let end = marks.peek().copied().unwrap_or(text.len());
+        let Some((_, piece)) = text[start..end].split_once("*/") else { continue };
+        if let Some((names, _)) = lexer::hoist_trait_scope(piece) {
+            scopes.push((start, end, names.split(',').map(str::to_owned).collect()));
+        }
+    }
+    scopes
+}
+
 fn hoist_mark(line0: usize) -> String {
     format!("{HOIST_MARK}{}*/", line0 + 1)
 }
@@ -385,13 +419,16 @@ fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
 
 /// The hoisted items' marks of a preprocessed text: (its line, the line it was written on), in order. Empty without
 pub fn hoist_marks(text: &str) -> Vec<(usize, usize)> {
-    if !text.contains(HOIST_MARK) {
-        return vec![];
+    let mut marks = Vec::new();
+    let (mut prev, mut line) = (0, 1);
+    for start in hoist_mark_starts(text) {
+        let marker = text[start + HOIST_MARK.len()..].split('\n').next().unwrap();
+        let Some(original) = marker.split("*/").next().and_then(|n| n.parse().ok()) else { continue };
+        line += count_nl(&text.as_bytes()[prev..start]);
+        prev = start;
+        marks.push((line, original));
     }
-    text.split('\n')
-        .enumerate()
-        .filter_map(|(i, l)| Some((i + 1, l.strip_prefix(HOIST_MARK)?.split("*/").next()?.parse().ok()?)))
-        .collect()
+    marks
 }
 
 /// With hoist_marks: the line a line of a hoisted item was written on (None before every mark)
@@ -403,7 +440,7 @@ pub fn hoisted_at(marks: &[(usize, usize)], line: usize) -> Option<usize> {
 
 /// The line an error at `line` of the preprocessed text was written on, when it is in a hoisted item (HOIST_MARK)
 pub fn hoisted_line(text: &str, line: usize) -> Option<usize> {
-    if !text.contains(HOIST_MARK) {
+    if !has_hoist_mark(text) {
         return None;
     }
     let mut best: Option<(usize, usize)> = None;
