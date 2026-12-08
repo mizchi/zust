@@ -630,7 +630,11 @@ impl Cx<'_> {
             l = tmp;
         }
         let rhint = if is_shift { self.peek(right) } else { deref_num(Some(lt)) };
-        let order_rhs = if matches!(op, "<" | "<=" | ">" | ">=") { self.placeholder_order_rhs(lt) } else { vec![] };
+        let order_rhs = match lt {
+            Ty::Struct(id) if matches!(op, "<" | "<=" | ">" | ">=") => self.prog.structs[id as usize].placeholder
+                .as_deref().map_or_else(Vec::new, |bounds| self.placeholder_order_rhs(bounds)),
+            _ => vec![],
+        };
         // A literal on the right can use the type from PartialOrd<R> or PartialEq<R>.
         let rhint = match op {
             "<" | "<=" | ">" | ">=" => self.rhs_hint_from_impls(&self.prog.pord.clone(), lt, right)
@@ -1090,9 +1094,8 @@ impl Cx<'_> {
     }
 
     /// Right-hand operand types explicitly allowed by a placeholder's PartialOrd bounds.
-    fn placeholder_order_rhs(&self, left: Ty) -> Vec<Ty> {
-        let Ty::Struct(id) = left else { return vec![] };
-        let Some(bounds) = &self.prog.structs[id as usize].placeholder else { return vec![] };
+    #[cold]
+    fn placeholder_order_rhs(&self, bounds: &[String]) -> Vec<Ty> {
         let mut types = vec![];
         for bound in bounds {
             if let Some((name, args)) = crate::ast_summary::bound_args(bound)
