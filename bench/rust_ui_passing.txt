@@ -881,6 +881,7 @@ run-pass	binop/binary-op-on-fn-ptr-eq.rs
 compile-fail	binop/binary-op-suggest-deref.rs
 compile-fail	binop/binary-operation-error-on-function-70724.rs
 compile-fail	binop/binop-bitxor-str.rs
+compile-fail	binop/binop-consume-args.rs
 run-pass	binop/binop-evaluation-order-primitive.rs
 compile-fail	binop/binop-logic-float.rs
 compile-fail	binop/binop-logic-int.rs
@@ -2165,6 +2166,7 @@ compile-fail	consts/const-eval/const-eval-overflow2.rs
 compile-fail	consts/const-eval/const-eval-overflow2b.rs
 compile-fail	consts/const-eval/const-eval-overflow2c.rs
 compile-fail	consts/const-eval/const-eval-span.rs
+compile-fail	consts/const-eval/const-pointer-values-in-various-types.rs
 compile-fail	consts/const-eval/const_let.rs
 compile-fail	consts/const-eval/const_panic-normalize-tabs-115498.rs
 compile-fail	consts/const-eval/const_panic.rs
@@ -2208,6 +2210,7 @@ compile-fail	consts/const-eval/promoted_const_fn_fail.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
 run-pass	consts/const-eval/ptr_fragments.rs
+compile-fail	consts/const-eval/ref_to_int_match.rs
 compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
 compile-fail	consts/const-eval/size-of-t.rs
@@ -2217,8 +2220,12 @@ run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
 compile-fail	consts/const-eval/transmute-const.rs
 compile-fail	consts/const-eval/ub-enum.rs
+compile-fail	consts/const-eval/union-const-eval-field.rs
+compile-fail	consts/const-eval/union-ice.rs
+compile-fail	consts/const-eval/union-ub.rs
 compile-fail	consts/const-eval/union_promotion.rs
 compile-fail	consts/const-eval/unwind-abort.rs
+compile-fail	consts/const-eval/validate_uninhabited_zsts.rs
 run-pass	consts/const-eval/variance-const-eval-cycle.rs
 run-pass	consts/const-eval/write-to-uninhabited-enum-variant.rs
 check-pass	consts/const-eval/zst_operand_eval.rs
@@ -2507,6 +2514,7 @@ run-pass	consts/tuple-struct-constructors.rs
 check-pass	consts/unnormalized-param-env.rs
 check-pass	consts/unsafe_cell_in_const.rs
 check-pass	consts/unwind-abort.rs
+compile-fail	consts/validate_never_arrays.rs
 compile-fail	consts/write-to-static-mut-in-static.rs
 run-pass	consts/write_to_mut_ref_dest.rs
 compile-fail	consts/write_to_static_via_mut_ref.rs
@@ -6325,6 +6333,7 @@ compile-fail	parser/attribute/attr-stmt-expr-attr-bad.rs
 compile-fail	parser/attribute/attr-with-a-semicolon.rs
 compile-fail	parser/attribute/attribute-with-no-generics-in-parameter-list.rs
 compile-fail	parser/attribute/attrs-after-extern-mod.rs
+compile-fail	parser/bad-char-literals.rs
 compile-fail	parser/bad-crate-name.rs
 compile-fail	parser/bad-escape-suggest-raw-string.rs
 compile-fail	parser/bad-fn-ptr-qualifier.rs
@@ -6352,6 +6361,7 @@ check-pass	parser/bounds-obj-parens.rs
 compile-fail	parser/brace-in-let-chain.rs
 compile-fail	parser/break-in-unlabeled-block-parenthesized.rs
 compile-fail	parser/break-in-unlabeled-block.rs
+compile-fail	parser/byte-literals.rs
 compile-fail	parser/byte-string-literals.rs
 compile-fail	parser/cast-angle-bracket-precedence.rs
 compile-fail	parser/cfg-keyword-lifetime.rs
@@ -8747,6 +8757,7 @@ compile-fail	suggestions/missing-lt-for-hrtb.rs
 compile-fail	suggestions/missing-semicolon.rs
 compile-fail	suggestions/missing-trait-item.rs
 compile-fail	suggestions/move-generic-to-trait-in-method-with-params.rs
+compile-fail	suggestions/multibyte-escapes.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_continuous_arities.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_discontinuous_arities.rs
 compile-fail	suggestions/mut-ref-reassignment.rs
@@ -9882,6 +9893,7 @@ check-pass	union/union_access_through_block.rs
 run-pass	union/union_destructure.rs
 check-pass	union/union_wild_or_wild.rs
 compile-fail	union/unresolved-field-isnt-copy.rs
+compile-fail	unop/unop-move-semantics.rs
 compile-fail	unop/unop-neg-bool.rs
 compile-fail	unresolved/unresolved-asterisk-imports.rs
 compile-fail	unresolved/unresolved-extern-mod-suggestion.rs
@@ -10027,15 +10039,18 @@ compile-fail	wf/wf-complex-assoc-type.rs
 check-pass	wf/wf-dyn-in-hrtb-bound-issue-157122.rs
 compile-fail	wf/wf-dyn-incompatible.rs
 compile-fail	wf/wf-fn-def-check-sig-2.rs
+compile-fail	wf/wf-fn-where-clause.rs
 compile-fail	wf/wf-impl-associated-type-region.rs
 compile-fail	wf/wf-impl-associated-type-trait.rs
 compile-fail	wf/wf-impl-self-type.rs
 compile-fail	wf/wf-in-fn-type-arg.rs
 compile-fail	wf/wf-in-fn-type-ret.rs
 compile-fail	wf/wf-in-fn-type-static.rs
+compile-fail	wf/wf-in-fn-where-clause.rs
 compile-fail	wf/wf-in-foreign-fn-decls-issue-80468.rs
 compile-fail	wf/wf-in-obj-type-static.rs
 compile-fail	wf/wf-static-method.rs
+compile-fail	wf/wf-trait-default-fn-where-clause.rs
 compile-fail	wf/wf-where-clauses-pre-normalization.rs
 compile-fail	where-clauses/ignore-err-clauses.rs
 check-pass	where-clauses/impl-method-where-clause-resolution.rs

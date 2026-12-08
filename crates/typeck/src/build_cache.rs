@@ -209,7 +209,12 @@ fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
 /// The fns of id's overload group (by its name, without an overload suffix `#1`)
 fn overload_group(prog: &Program, id: u32) -> &[u32] {
     let name = &prog.names[id as usize];
-    prog.overloads.get(name).or_else(|| prog.overloads.get(name.split('#').next().unwrap_or(name))).map_or(&[][..], Vec::as_slice)
+    // (one lookup for a name without an overload suffix, as most are)
+    let group = match name.split_once('#') {
+        Some((base, _)) => prog.overloads.get(name).or_else(|| prog.overloads.get(base)),
+        None => prog.overloads.get(name),
+    };
+    group.map_or(&[][..], Vec::as_slice)
 }
 
 fn overloaded(prog: &Program, id: u32) -> bool {

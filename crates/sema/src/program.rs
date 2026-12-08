@@ -5303,12 +5303,7 @@ impl Program {
         // (a free constant of an uninhabited type (`!`, an enum with no variants) has no value to evaluate to; an
         // associated one is evaluated only where it is used)
         for c in p.consts.iter().filter(|c| c.stat.is_none() && (c.item as usize) < user && !c.name.contains("::")) {
-            let empty = match c.ty {
-                Ty::Never => true,
-                Ty::Struct(sid) => p.structs[sid as usize].is_enum && p.structs[sid as usize].variants.is_empty(),
-                _ => false,
-            };
-            if empty {
+            if p.uninhabited_const_storage(c.ty, 0) {
                 // (`const C: ! = panic!();`: the panic is what its evaluation reaches)
                 let why = if c.expr.trim_start().starts_with("panic") {
                     "evaluation panicked: explicit panic".to_string()
@@ -11323,8 +11318,16 @@ impl Program {
                 let r = eval(&part, depth + 1, want.or(et));
                 if other { r.map_err(unplaced) } else { r }
             }
-            Expr::Field(b, f, _) => {
-                let (part, other) = self.const_field(b, f, depth)?;
+            Expr::Field(b, f, span) => {
+                let (part, other) = self.const_field(b, f, depth).map_err(|error| {
+                    if !self.unions.is_empty() && !const_eval_err(&error) && env.is_none()
+                        && let Some(message) = crate::ast_consteval::invalid_const_union_read(self, b, f, depth)
+                    {
+                        placed_at(message, span.start)
+                    } else {
+                        error
+                    }
+                })?;
                 // (a field of a typed constant is its field's type: `const T: (u8,) = (!0,)`)
                 let ft = match self.const_ty_of(b) {
                     Some(Ty::Struct(id)) => {
@@ -16569,6 +16572,32 @@ impl Program {
             }
             Ty::Param(_) | Ty::Dyn(_) | Ty::Str | Ty::Slice(_) => None,
             t => Some(self.size_align(t)),
+        }
+    }
+
+    /// An uninhabited value stored directly, including fields and nonempty arrays.
+    /// Pointees and inactive union fields are not part of this value's validity.
+    pub fn uninhabited_const_storage(&self, ty: Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let empty = |ty| self.uninhabited_const_storage(ty, depth + 1);
+        match ty {
+            Ty::Never => true,
+            Ty::Array(element, count) => count != 0 && count < CONST_LEN_BASE && empty(*element),
+            Ty::Struct(id) => {
+                let def = &self.structs[id as usize];
+                if def.symbolic || def.placeholder.is_some() {
+                    return false;
+                }
+                if def.is_enum {
+                    def.variants.iter().all(|variant| variant.fields.iter().any(|field| empty(field.1)))
+                } else {
+                    !self.unions.contains(&self.structs[self.base_of(id) as usize].name)
+                        && def.fields.iter().any(|field| empty(field.1))
+                }
+            }
+            _ => false,
         }
     }
 

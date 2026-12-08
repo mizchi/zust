@@ -444,6 +444,21 @@ fn main() {
 }
 
 #[test]
+fn byte_literals_reject_unescaped_non_ascii() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(r#"fn main() { let _ = b'\xE9'; let _ = b"\xE9"; let _ = br"abc"; let _ = "é"; }"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (literal, kind, line) in [
+        ("b'é'", "byte literal", 1),
+        ("b\"\né\"", "byte string literal", 2),
+        ("br#\"\né\"#", "raw byte string literal", 2),
+    ] {
+        let diagnostics = check(&format!("fn main() {{ let _ = {literal}; }}"));
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(&format!("non-ASCII character in {kind}"))), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn nested_shared_closure_requires_fn() {
     let source = r#"
 fn accept<F: Fn(&str) -> usize>(_: F) {}
@@ -458,6 +473,22 @@ fn main() {
 "#;
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("only implements the `FnMut` trait") || d.msg.contains("only implements `FnMut`")), "{diagnostics:?}");
+}
+
+#[test]
+fn well_formed_trait_bounds_check_type_arguments() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Requires<T: Eq + ?Sized> {}\n\
+                  fn check<A, T: PartialEq + Eq>()\n\
+                      where A: Requires<T> {}\n\
+                  trait Caller: Eq { fn call<A>() where A: Requires<Self> {} }\n\
+                  fn main() {}\n";
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replace("PartialEq + Eq", "PartialEq"));
+    assert!(errors.iter().any(|error| error.line == 3 && error.msg.contains("T: Eq") && error.msg.contains("E0277")), "{errors:?}");
+    let errors = check(&source.replace("Caller: Eq", "Caller"));
+    assert!(errors.iter().any(|error| error.line == 4 && error.msg.contains("Self: Eq") && error.msg.contains("E0277")), "{errors:?}");
 }
 
 #[test]
@@ -624,6 +655,22 @@ fn body_error_column_on_an_items_first_line() {
     let d = diagnostics.iter().find(|d| d.msg.contains("use of moved value")).unwrap();
     assert_eq!((d.line, d.col), (1, 63));
     assert!(d.msg.contains("(moved at 1:54)"), "{d:?}");
+}
+
+#[test]
+fn generic_operators_move_their_operands() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (source, moved) in [
+        ("\nfn f<T: std::ops::Not<Output = T>>(value: T) {\n    let _ = !value;\n    drop(value);\n}\nfn main() {}", "value"),
+        ("use std::ops::Sub;\nfn f<L: Sub<R, Output = ()>, R>(left: L, right: R) {\n    let _ = left - right;\n    drop(left);\n}\nfn main() {}", "left"),
+        ("use std::ops::Sub;\nfn f<L: Sub<R, Output = ()>, R>(left: L, right: R) {\n    let _ = left - right;\n    drop(right);\n}\nfn main() {}", "right"),
+    ] {
+        let diagnostics = session.check(source);
+        assert!(diagnostics.iter().any(|d| d.line == 4 && d.msg.contains(&format!("use of moved value: `{moved}`"))), "{diagnostics:?}");
+    }
+    let source = "use std::ops::Not;\nfn f<T: Copy + Not<Output = T>>(value: T) {\n    let _ = !value;\n    drop(value);\n}\nfn main() { f(false); }";
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -5010,6 +5057,42 @@ fn main() {}"#;
         (3, 7, "evaluation panicked: before tail (E0080)"),
         (10, 15, "evaluation panicked: explicit panic (E0080)"),
     ]);
+}
+
+#[test]
+fn constant_union_reads_validate_scalar_storage() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = r#"union U { byte: u8, flag: bool, wide: u32, pointer: &'static u32, word: usize }
+const VALUE: U = U { byte: 2 };
+const BAD_BOOL: bool = unsafe { VALUE.flag };
+const BAD_INT: u32 = unsafe { VALUE.wide };
+const BAD_PTR: usize = unsafe { U { pointer: &3 }.word };
+const OK: bool = unsafe { U { byte: 1 }.flag };
+fn main() {}
+"#;
+    let diagnostics = session.check(source);
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    for (line, message) in [
+        (3, "expected a boolean"),
+        (4, "reading uninitialized memory"),
+        (5, "unable to turn pointer into integer"),
+    ] {
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn constants_validate_uninhabited_storage() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let empty = "enum Void {}\nstruct Empty(Void);\n";
+    let array = format!("{empty}const INVALID: [Empty; 1] = [unsafe {{ std::mem::transmute(()) }}];\nfn main() {{}}");
+    let diagnostics = session.check(&array);
+    assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("uninhabited type")), "{diagnostics:?}");
+
+    let references = format!("{empty}const VALID: &[Void; 0] = &[];\nconst INVALID: &[Void; 1] = unsafe {{ &*(1usize as *const [Void; 1]) }};\nfn main() {{}}");
+    let diagnostics = session.check(&references);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].line == 4 && diagnostics[0].msg.contains("pointing to uninhabited type"), "{diagnostics:?}");
 }
 
 #[test]

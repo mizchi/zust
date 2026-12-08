@@ -80,13 +80,16 @@ impl Cx<'_> {
         let op = op.as_str();
         // `-v` / `!v` (impl Neg / Not): a method call
         if let ("-" | "!", Some(Ty::Struct(sid))) = (op, self.peek(x)) {
-            let m = if op == "-" { "neg" } else { "not" };
-            if self.prog.method(sid, m).is_some() {
+            let (m, tr) = if op == "-" { ("neg", "Neg") } else { ("not", "Not") };
+            let bound = self.placeholder_method(sid, m).is_some_and(|id| {
+                self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, _)| owner == tr)
+            });
+            if bound || self.prog.method(sid, m).is_some() {
                 let ne = mcall(paren(x), m, vec![]);
                 let ne = self.keep_expr(ne);
                 // (the operator's trait where an inherent `neg(&self)` is a candidate too, as binary ones do)
                 if self.inherent_beside(sid, m) {
-                    self.explicit_traits.insert(ne as *const Expr as usize, if op == "-" { "Neg" } else { "Not" }.to_string());
+                    self.explicit_traits.insert(ne as *const Expr as usize, tr.to_string());
                 }
                 return self.expr(ne, expected);
             }
