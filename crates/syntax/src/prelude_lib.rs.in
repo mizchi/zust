@@ -9885,6 +9885,12 @@ impl SocketAddr {
             SocketAddr::V6(a) => a.port,
         }
     }
+    pub fn set_port(&mut self, port: u16) {
+        match self {
+            SocketAddr::V4(a) => a.port = port,
+            SocketAddr::V6(a) => a.port = port,
+        }
+    }
     pub fn is_ipv4(&self) -> bool {
         match self {
             SocketAddr::V4(_) => true,
