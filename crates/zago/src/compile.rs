@@ -163,7 +163,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     let stamp = dir.join("worker.inputs");
     // Use the unmodified plan as the key, so a cache hit avoids reading and transforming the sources.
     let mut configuration = DefaultHasher::new();
-    ("worker inputs 1", opts.backend_id(), opts.opt, &crates, &spec).hash(&mut configuration);
+    ("worker inputs 2", opts.backend_id(), opts.opt, &crates, &spec).hash(&mut configuration);
     let configuration = configuration.finish();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let _lock = build_script::lock_file(&dir.join("lock"))?;
@@ -245,12 +245,12 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         let compiler = Path::new("/proc/self/exe");
         inputs.add_source_map(&map);
         inputs.files.extend(nested_workers);
-        inputs.files.extend([compiler.to_owned(), worker.clone()]);
+        inputs.files.extend([compiler.to_owned(), worker.clone(), stub.clone()]);
         inputs.env.extend(env);
         if inputs.normalize() {
             let key = inputs.fingerprint(&configuration);
-            // The three generated files can be newer than the source inputs.
-            if inputs.unchanged_since(loaded_at, &[&root, &shim_root, &worker, compiler])
+            // The generated files can be newer than the source inputs.
+            if inputs.unchanged_since(loaded_at, &[&root, &shim_root, &worker, &stub, compiler])
                 && worker.is_file() && map.inputs.iter().all(|p| p.is_file())
             {
                 let exports: Vec<_> = entries.iter().map(|entry| entry.kind.worker_export(&entry.name)).collect();

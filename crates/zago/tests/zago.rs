@@ -394,6 +394,15 @@ proc-macro = true
     assert_eq!(got, expected);
     assert!(err.contains("proc-macro worker inner built by zustc"), "{err}");
     assert!(err.contains("proc-macro worker outer built by zustc"), "{err}");
+
+    let worker_dir = std::fs::read_dir(target.join("zust/debug/proc-macro-workers")).unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("inner-")).unwrap().path();
+    std::fs::remove_file(worker_dir.join("stub.rs")).unwrap();
+    let (ok, got, err) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+
     sc.write(&[("inner/src/lib.rs", &inner(43))]);
     let (ok, got, err) = zago_no_server(&args, &manifest, &target);
     assert!(ok, "{err}");
