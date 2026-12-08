@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796738677980,
+  "lastUpdate": 1796738685273,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -374470,6 +374470,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3b57a04b560a5d90748e9cf77171d855d8fc549f"
         },
         "date": 1796737844838,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 82.16,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6068,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "03efd527925e5a8abf15e08387558ba3657fa94b",
+          "message": "Add 25 passing Rust UI cases to the regression baseline (#1543)\n\nUse a full Rust 1.100.0 UI run on main to raise the compile-fail regression baseline. Preserve all previously recorded cases.",
+          "timestamp": "2026-12-08T22:51:31+09:00",
+          "tree_id": "d3f2b647e44a9a44f21cb351f0827909be5b950d",
+          "url": "https://github.com/mizchi/zust/commit/03efd527925e5a8abf15e08387558ba3657fa94b"
+        },
+        "date": 1796738684004,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
