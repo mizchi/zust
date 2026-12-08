@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796757555900,
+  "lastUpdate": 1796757563223,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -315465,6 +315465,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/13fa69b0f9273087c96170b0f29dde6605969f7e"
         },
         "date": 1796756768818,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 94.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 69.697,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.376,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b8f306c76d97daa69d29b7c032fc878a735fddc2",
+          "message": "Restore analysis-only zust-core builds (#1564)\n\nRestore the build feature boundary on the backend module and the dependency body recorder. Analysis-only sessions continue to read body records and validate associated type names.",
+          "timestamp": "2026-12-09T04:08:16+09:00",
+          "tree_id": "f17e21cc82444018a0de04dbc2881e322bc80c6e",
+          "url": "https://github.com/mizchi/zust/commit/b8f306c76d97daa69d29b7c032fc878a735fddc2"
+        },
+        "date": 1796757562205,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
