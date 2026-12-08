@@ -1772,6 +1772,12 @@ impl Cx<'_> {
         Ok(r)
     }
 
+    /// Whether e is a call of `Box::from_raw` (whose type the inference may leave unknown inside `unsafe`)
+    fn is_box_from_raw(&self, e: &Expr) -> bool {
+        matches!(strip_paren(e), Expr::Call(f, _) if matches!(&**f, Expr::Path(_, p) if p.segs.len() >= 2
+            && p.segs[p.segs.len() - 2].name == "Box" && p.segs[p.segs.len() - 1].name == "from_raw"))
+    }
+
     pub(crate) fn expr_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // Without an expected type, use the type that type inference chose from later uses
         // (the syn version re-looked up pos_key under in_fmt_args; our own syntax tree has no pos_key, so it is skipped)
@@ -1883,6 +1889,23 @@ impl Cx<'_> {
                 self.path_value(e, expected)
             }
             Expr::Path(..) | Expr::Field(..) => {
+                // (a field that needs drop moved out of a box the expression makes, `Box::from_raw(p)._object` (anyhow's
+                // object_reallocate_boxed): read from a local holding the box, whose drop then leaves the moved field
+                // out; the temporary's drop would drop it too)
+                if let Expr::Field(b, f, sp) = e
+                    && matches!(strip_paren(b), Expr::Call(..) | Expr::MethodCall(..) | Expr::Block(..))
+                    && matches!(self.peek(b), Some(Ty::Box(_)) | None)
+                    && self.peek(e).is_some_and(|t| self.needs_drop(t))
+                    && (self.peek(b).is_some() || self.is_box_from_raw(b))
+                {
+                    let tmp = "__zust_field_box";
+                    let stmts = vec![
+                        Stmt::Let(Pat::Ident(false, false, tmp.to_string(), None), None, Some((**b).clone()), None, Default::default()),
+                        Stmt::Expr(Expr::Field(Box::new(path_expr(tmp)), f.clone(), *sp), false),
+                    ];
+                    let ne: &Expr = self.keep_expr(Expr::Block(None, false, Block { stmts, spos: Default::default() }));
+                    return self.expr(ne, expected);
+                }
                 // (reading a union field needs `unsafe`, E0133; writing one does not)
                 if let Expr::Field(b, _, sp) = e {
                     if self.unsafe_ok == 0 && sp.start.line != 0 {
@@ -5218,6 +5241,13 @@ impl Cx<'_> {
 
     /// (an expression converted into a `Box<dyn Error>`: `From::from(x)`, `Box::<dyn Error>::from(x)`)
     pub(crate) fn expr_into_dyn_error(&mut self, arg: &Expr, want: Ty) -> R<Option<V>> {
+        // (the program's own `impl From<X> for Box<dyn Error + ..>` for the argument's type: that impl (anyhow's
+        // `From::from(e)` of an `anyhow::Error`), as the `.into()` of one)
+        if let Some(t) = self.peek(arg).filter(|&t| !self.prog.has_param(t))
+            && let Some(id) = self.user_from_for_box(want, t)
+        {
+            return self.call_fn(id, None, &[arg], None, Some(want), SP).map(Some);
+        }
         let (v, t) = self.expr(arg, None)?;
         let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
         Ok(self.into_dyn_error(v, t, want, SP)?.map(|d| (Some(d), want)))

@@ -2133,6 +2133,13 @@ impl Cx<'_> {
             let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string());
             let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
             let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
+            // (a program's own `impl From<X> for Box<dyn Error + ..>` for the receiver's type: that impl, before std's
+            // `From<E: Error>`, which X need not meet (anyhow's `impl From<Error> for Box<dyn StdError + Send + Sync>`))
+            if std_into && matches!(target, Ty::Box(Ty::Dyn(_))) && let Some(t) = rt.filter(|&t| !self.prog.has_param(t))
+                && let Some(id) = self.user_from_for_box(target, t)
+            {
+                return self.call_fn(id, None, &[&**recv], None, Some(target), SP);
+            }
             // (into a `Box<dyn Error>`: std's `From<&str>` / `From<String>` / `From<E: Error>` of it)
             if std_into && matches!(target, Ty::Box(Ty::Dyn(tr)) if crate::types::dyn_autos(tr).0 == "Error") && !rt.is_some_and(|t| matches!(t, Ty::Struct(sid) if own(sid))) {
                 let (v, t) = self.expr(recv, None)?;
@@ -7746,6 +7753,22 @@ impl Cx<'_> {
     }
 
     /// 同じ名前の trait impl の関数 (`P::from` が `From<&str>` と `From<String>`) から、最初の引数の型で選ぶ
+    /// The program's own `impl From<t> for target`, target a `Box<dyn Tr + ..>` (anyhow's `impl From<Error> for
+    /// Box<dyn StdError + Send + Sync + 'static>`): of the `Box::from` fns, the one whose self type is target and whose
+    /// parameter t is
+    pub(crate) fn user_from_for_box(&self, target: Ty, t: Ty) -> Option<u32> {
+        let key = "Box::from";
+        let group: Vec<u32> = self.prog.index.get(key).copied().into_iter().chain(self.prog.overloads.get(key).into_iter().flatten().copied()).collect();
+        group.into_iter().find(|&c| {
+            let sig = &self.prog.sigs[c as usize];
+            sig.generics.is_empty()
+                && sig.self_ty == Some(target)
+                && sig.params.len() == 1
+                && sig.params[0] == t
+                && sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == Some("From"))
+        })
+    }
+
     pub(crate) fn pick_overload(&self, id: u32, recv: Option<Ty>, args: &[&Expr], expected: Option<Ty>) -> u32 {
         if self.keep_overload.get() == Some(id) {
             self.keep_overload.set(None);
