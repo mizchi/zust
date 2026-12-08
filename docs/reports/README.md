@@ -221,3 +221,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-07 | [Region (lifetime) checking, part 115: lifetime errors of async fns and async blocks (higher-ranked bounds, 73)](2026-12-07-03-region-check-115.md) |
 | 2026-12-07 | [Region (lifetime) checking, part 116: calls of `impl Trait` results that capture no lifetime (regex-syntax)](2026-12-07-04-region-check-116.md) |
 | 2026-12-07 | [Real-world apps under four build tools: zago, cargo, forge (and blaze)](2026-12-07-05-realworld-tools.md) |
+| 2026-12-08 | [Region (lifetime) checking, part 117: precise capturing lists, the `impl Trait` capture lints, and calls of results that name an elided lifetime](2026-12-08-01-region-check-117.md) |
