@@ -62,6 +62,15 @@ pub(super) fn err_line(e: &str) -> Option<usize> {
     (d > 0 && e[d..].starts_with(':')).then(|| e[..d].parse().ok()).flatten()
 }
 
+/// Whether a build that left bodies out and failed with an error at the combined source's `line` may have needed
+/// one: an error not in the crate's own `own_lines` lines (in a dependency's, where a body left out is, or at no
+/// line). An error in the crate's own lines is its own: the bodies left out are not compiled, and those it reads
+/// without compiling (stub::drop_bodies_with_spans) are kept, so it is the error a build with every body gives, shown
+/// without building again
+pub(super) fn may_need_a_body(line: Option<usize>, own_lines: usize) -> bool {
+    line.is_none_or(|l| l > own_lines)
+}
+
 impl BodyRecord {
     /// The record at p (empty when there is none or it cannot be read)
     pub(super) fn read(p: &std::path::Path) -> BodyRecord {
@@ -326,6 +335,11 @@ mod tests {
         let need = used.needed(Some(20), &deps, &ranges);
         assert!(need.deps.values().all(|d| d.keep_all));
         assert_eq!(err_line("105:8: cannot infer"), Some(105));
+        // (an error in the crate's own lines (here 1..=50) is its own; one in a dependency's, or at no line, may need
+        // a body)
+        assert!(!may_need_a_body(Some(20), 50));
+        assert!(may_need_a_body(Some(105), 50));
+        assert!(may_need_a_body(None, 50));
         assert_eq!(err_line("crate `x`: 105:8"), None);
     }
 }
