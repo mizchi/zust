@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796705590576,
+  "lastUpdate": 1796705596033,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -299194,6 +299194,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0a87fbebc77ca14c8129758d9b4f604417d5eb37"
         },
         "date": 1796704954912,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.058,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4dc6b94173a29270efa1f92ff87c5513c99e8f59",
+          "message": "zago: prove a no-op workspace build by a stamp, without loading any crate (#1483)\n\nA no-op build loaded and configured every crate's text to compute its\nfingerprint: in the service real-world app, 950 files and 3 G\ninstructions, 300-400 ms against cargo's 60 ms (#1353).\n\nA build that ends well now writes out_dir/zust-ws.stamp. Its key covers:\n- the compiler and settings;\n- each crate as specified and configured;\n- its .fp and .o, and each executable with its .linked stamp;\n- the size and time of every file the loading read (module files, the\n  places `mod x;` looked, absent ones too, and files `include!` /\n  `include_str!` / `include_bytes!` read);\n- the variables of the process's environment that `env!` /\n  `option_env!` read, with their values.\n\nThe next build compares that key before loading anything; if it holds,\nevery crate is fresh. Any other build removes the stamp first, so a\nbuild that fails leaves none. A file changed after the loading started\ngives no stamp. A time of whole seconds, which may come from a coarse\nfile system, also gives none within 2 s.\n\nChecks, `--no-cache` builds, and builds with an editor's unsaved texts do\nnot use it. SrcMap::included and cfg::recording_env_reads record the\nincluded files and variables.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-08T04:37:30Z",
+          "tree_id": "5d58a6abbdc9a89ea3817af14cc6339d454e4a47",
+          "url": "https://github.com/mizchi/zust/commit/4dc6b94173a29270efa1f92ff87c5513c99e8f59"
+        },
+        "date": 1796705595416,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
