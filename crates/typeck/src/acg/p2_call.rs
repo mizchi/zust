@@ -9127,6 +9127,29 @@ impl Cx<'_> {
                     }
                 }
             }
+            // Infer the element type of a literal range from the argument's trait bounds.
+            if exp.is_none() && let (Ty::Param(param), Expr::Range(start, end, inclusive)) = (pt, strip_paren(a)) {
+                if (start.is_some() || end.is_some())
+                    && start.iter().chain(end.iter()).all(|endpoint| is_unsuffixed_int_lit(endpoint))
+                    && let Some((_, bounds)) = sig0.generics.get(param as usize)
+                    && let [bound] = bounds.as_slice()
+                    && self.prog.traits.contains_key(bound)
+                    && let Some(base) = self.range_base(start.is_some(), end.is_some(), *inclusive)
+                {
+                    let satisfies = |element| {
+                        let range = Ty::Struct(self.prog.instantiate(base, vec![element]).ok()?);
+                        self.prog.implements(range, bound).then_some(range)
+                    };
+                    if satisfies(Ty::I32).is_none() {
+                        let integers = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Usize, Ty::I8, Ty::I16, Ty::I64, Ty::Isize, Ty::U128, Ty::I128];
+                        let mut candidates = integers.into_iter().filter_map(satisfies);
+                        if let (Some(range), None) = (candidates.next(), candidates.next()) {
+                            exp = Some(range);
+                            sol[param as usize] = Some(range);
+                        }
+                    }
+                }
+            }
             // (`[i64; N]` の N がまだ分からなくても、配列のリテラルには要素の型を渡す。長さはリテラルから決まる)
             if exp.is_none() {
                 if let Ty::Array(e, n) = self.prog.partial_subst(pt, &sol) {

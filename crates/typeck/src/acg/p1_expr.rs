@@ -6511,9 +6511,8 @@ impl Cx<'_> {
         self.prog.index_method(t, key, "index").map(|(_, _, out)| out).filter(|&o| !self.prog.has_param(o))
     }
 
-    pub(crate) fn own_range_index_key(&self, rg: &Expr) -> Option<Ty> {
-        let Expr::Range(lo, hi, incl) = rg else { return None };
-        let name = match (lo.is_some(), hi.is_some(), *incl) {
+    pub(crate) fn range_base(&self, has_start: bool, has_end: bool, inclusive: bool) -> Option<u32> {
+        let name = match (has_start, has_end, inclusive) {
             (true, true, false) => "Range",
             (true, true, true) => "RangeInclusive",
             (true, false, _) => "RangeFrom",
@@ -6521,8 +6520,13 @@ impl Cx<'_> {
             (false, true, true) => "RangeToInclusive",
             (false, false, _) => "RangeFull",
         };
-        let &base = self.prog.struct_index.get(name)?;
-        if name == "RangeFull" {
+        self.prog.struct_index.get(name).copied()
+    }
+
+    pub(crate) fn own_range_index_key(&self, rg: &Expr) -> Option<Ty> {
+        let Expr::Range(lo, hi, incl) = rg else { return None };
+        let base = self.range_base(lo.is_some(), hi.is_some(), *incl)?;
+        if lo.is_none() && hi.is_none() {
             return Some(Ty::Struct(base));
         }
         let endpoint = lo.iter().chain(hi.iter()).find_map(|e| {
