@@ -306,6 +306,10 @@ pub struct Bk {
     /// only the parameters whose regions outlive the bound (static_params); one that holds another is "lifetime may
     /// not live long enough", in every edition
     pub ret_outlives: bool,
+    /// With ret_no_capture: the fields of what a parameter's reference points to whose type is a `&'static`
+    /// reference (`m.a` of `m: &MyStruct<'b>` with `a: &'static Int`), by the parameter's local. A closure with no
+    /// `move` that uses the parameter only through one holds a copy of the field, not the parameter (bk_capture)
+    pub static_fields: Vec<(u32, String)>,
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
@@ -1475,6 +1479,14 @@ impl State {
 }
 
 impl Bk {
+    /// Whether a place goes through a deref of a `&'static` field of what a parameter points to
+    /// (Bk::static_fields): a borrow of it (`&(*(*m).a).0`) is constrained by 'static at that shared deref, not by
+    /// the parameter's reference
+    pub(crate) fn static_rooted(&self, p: &BPlace) -> bool {
+        matches!(p.proj.as_slice(), [Proj::Shr | Proj::Deref(false), Proj::Field(f), Proj::Shr, ..]
+            if self.static_fields.iter().any(|(x, g)| *x == p.local && g == f))
+    }
+
     pub fn fresh_zst(&mut self) -> u32 {
         self.zst += 1;
         self.zst
@@ -2404,7 +2416,7 @@ impl Bk {
                                 let non_static = |l: u32| (self.params.contains(&l) && !self.static_params.contains(&l)) || derived.contains(&l);
                                 let through_param = ls.iter().any(|&ln| {
                                     let lp = &self.loans[ln as usize].place;
-                                    non_static(lp.local) && lp.owned_len() < lp.proj.len()
+                                    non_static(lp.local) && lp.owned_len() < lp.proj.len() && !self.static_rooted(lp)
                                 });
                                 let param_ref = srcs.iter().any(|s| matches!(s, Src::Local(l) if non_static(*l) && self.locals.get(*l as usize).is_some_and(|x| x.refs)));
                                 if through_param || param_ref {
@@ -4653,7 +4665,18 @@ impl Cx<'_> {
             paths.push((BPlace { local: l, proj: vec![] }, Some(t), CapMode::Use, super::SP));
         }
         let move_kw = matches!(c, Expr::Closure(true, ..));
-        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs {
+        // (edition 2021: a closure with no `move` that uses a parameter only through a `&'static` field of what it
+        // points to (`|| drop(&m.a.0)` with `a: &'static Int`) holds a copy of that field, not the parameter: rustc
+        // truncates a capture by reference at its last deref of a shared reference, and below a `&'static` every
+        // region is 'static (closures/2229_closure_analysis/optimization/edge_case_run_pass.rs). Not with `move`,
+        // which captures the parameter itself)
+        let static_rooted = !move_kw && !consumes_param && self.bk.ret_no_capture && !self.bk.static_fields.is_empty() && self.edition() >= 2021 && {
+            let mut own = paths.iter().filter(|x| x.0.local == l).peekable();
+            own.peek().is_some() && own.all(|x| self.bk.static_rooted(&x.0))
+        };
+        // (the copy of the parameter that zustc's closure holds then is not a source of its value)
+        let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
+        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs && !static_rooted {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
         }
         let let_moved = matches!(t, Ty::Ref(true, _)) && crate::ast_closure::let_moves_capture(c, &[n.to_string()]);
@@ -4855,8 +4878,14 @@ impl Cx<'_> {
             self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
             self.bk.src(Src::Loan(ln));
         }
-        if self.bk.locals[l as usize].refs {
+        if self.bk.locals[l as usize].refs && !static_rooted {
             self.bk.src(Src::Local(l));
+        }
+        if static_rooted
+            && !had_src
+            && let Some(f) = self.bk.frames.last_mut()
+        {
+            f.retain(|s| *s != Src::Local(l));
         }
         copy_cap
     }

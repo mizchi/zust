@@ -3483,6 +3483,23 @@ impl Cx<'_> {
         } else if callable_opaque && self.bk.inner_params.is_empty() && !callable_refs {
             self.bk.ret_no_capture = false;
         }
+        // (the fields of what a reference parameter points to that are `&'static` references: Bk::static_fields)
+        if self.bk.ret_no_capture {
+            for (j, &t) in sig.params.iter().enumerate() {
+                let (Some(&local), Ty::Ref(_, inner)) = (self.bk.params.get(j), t) else { continue };
+                let Ty::Struct(sid) = *inner else { continue };
+                let Some(ar) = self.prog.adt_regions.get(&self.prog.base_of(sid)) else { continue };
+                let fields = &self.prog.structs[sid as usize].fields;
+                if ar.fields.len() != fields.len() {
+                    continue;
+                }
+                for (k, (name, ft, _)) in fields.iter().enumerate() {
+                    if matches!(ft, Ty::Ref(false, _)) && ar.fields.get(k).and_then(|s| s.first()) == Some(&crate::types::R_STATIC) {
+                        self.bk.static_fields.push((local, name.clone()));
+                    }
+                }
+            }
+        }
         self.rg.static_opaque = self.rg.on
             && self.rg.closure.is_none()
             && self.prog.opaque.contains(&self.rg.base)
