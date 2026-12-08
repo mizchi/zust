@@ -2332,8 +2332,11 @@ impl Cx<'_> {
         // them or `&mut` to one (a Vec's / array's / slice's below: as_mut_of_vec)
         // (`it.flatten()` of the program's IntoIterator values: `it.map(S::into_iter).flatten()`, as inferred)
         if method == "flatten" && margs.is_empty() {
-            let item = self.peek(recv).and_then(|t| self.prog.assoc_of(t, "Item"));
-            if let Some(name) = item.and_then(|t| crate::ast_infer::flatten_item_name(self.prog, t)) {
+            let receiver = self.peek(recv);
+            let item = receiver.and_then(|t| self.prog.assoc_of(t, "Item"));
+            if let Some(name) = item.and_then(|t| crate::ast_infer::flatten_item_name(self.prog, t))
+                && !receiver.is_some_and(|t| crate::ast_infer::has_inherent_flatten(self.prog, t))
+            {
                 let ne = self.keep_expr(crate::ast_infer::flatten_into_iter(recv, &name));
                 return self.expr(ne, expected);
             }
@@ -2495,13 +2498,16 @@ impl Cx<'_> {
         }
         // `it.flatten()` (要素が &Vec<T> / &[T] / &[T; N]): `it.flat_map(|x| x.iter())`
         if method == "flatten" && margs.is_empty() {
-            let item = self.peek(recv).filter(|&t| !self.prog.has_param(t)).and_then(|t| self.prog.assoc_of(t, "Item"));
+            let receiver = self.peek(recv).filter(|&t| !self.prog.has_param(t));
+            let item = receiver.and_then(|t| self.prog.assoc_of(t, "Item"));
             let by_ref = match item {
                 Some(Ty::Ref(_, Ty::Slice(_) | Ty::Array(..))) => true,
                 Some(Ty::Ref(_, Ty::Struct(sid))) => self.vec_fields(*sid).is_some(),
                 _ => false,
             };
-            if let (true, Some(Ty::Ref(_, inner))) = (by_ref, item) {
+            if let (true, Some(Ty::Ref(_, inner))) = (by_ref, item)
+                && !receiver.is_some_and(|t| crate::ast_infer::has_inherent_flatten(self.prog, t))
+            {
                 let el = match inner {
                     Ty::Slice(e) | Ty::Array(e, _) => **e,
                     Ty::Struct(sid) => self.prog.structs[*sid as usize].args[0],

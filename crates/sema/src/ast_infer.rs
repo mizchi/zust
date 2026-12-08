@@ -276,6 +276,28 @@ pub fn flatten_item_name(prog: &Program, t: Ty) -> Option<String> {
     (sig.has_self && sig.params.first() == Some(&t)).then(|| prog.structs[base as usize].name.clone())
 }
 
+/// Whether an inherent method takes precedence over the Iterator adapter.
+pub fn has_inherent_flatten(prog: &Program, receiver: Ty) -> bool {
+    let (sid, wrap) = match receiver {
+        Ty::Struct(sid) => (sid, None),
+        Ty::Ref(mutable, Ty::Struct(sid)) => (*sid, Some(mutable)),
+        _ => return false,
+    };
+    let Some(id) = prog.self_method_at(sid, "flatten", wrap) else { return false };
+    let sig = &prog.sigs[prog.inherent_overload_for(id, Ty::Struct(sid)) as usize];
+    if sig.impl_trait.is_some()
+        || !sig.self_ty.is_some_and(|ty| prog.match_ty(ty, Ty::Struct(sid), &mut vec![None; sig.generics.len()]))
+    {
+        return false;
+    }
+    let exact = match (wrap, sig.params.first()) {
+        (Some(r), Some(Ty::Ref(m, _))) => r == *m,
+        (None, Some(Ty::Struct(_) | Ty::Param(_))) => true,
+        _ => false,
+    };
+    exact || prog.normalize(receiver, "Iterator", "Item").is_none()
+}
+
 fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
     Expr::MethodCall(Box::new(Expr::Paren(Box::new(recv))), name.to_string(), vec![], args, crate::parse::Span::default())
 }
@@ -4894,7 +4916,9 @@ impl Inf<'_> {
         if n == "flatten" && args.is_empty() {
             let r = self.expr(recv);
             let name = self.assoc_var(r, "Item").and_then(|v| self.resolve(v)).and_then(|t| flatten_item_name(self.prog, t));
-            if let Some(name) = name {
+            if let Some(name) = name
+                && !self.resolve(r).is_some_and(|t| has_inherent_flatten(self.prog, t))
+            {
                 return self.expr_kept(flatten_into_iter(recv, &name), true);
             }
             // (the receiver inferred once: the lookup below takes it)
