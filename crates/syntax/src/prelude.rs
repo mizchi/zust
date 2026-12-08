@@ -2303,8 +2303,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
             need.extend(["__range_debug", "__open_range_debug"]);
         }
-        // (`{:?}` of a raw pointer)
-        if sc.has("*const") || sc.has("*mut") {
+        // Slice and collection accessors can produce a raw pointer for Debug formatting.
+        let inferred_pointer = (need.contains("as_ptr") || need.contains("as_mut_ptr")) && sc.has("?}");
+        if inferred_pointer || sc.has("*const") || sc.has("*mut") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
@@ -4111,12 +4112,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             {
                 continue;
             }
-            // (`impl Error for IoError { fn __err_mark .. }`: when the program names Error and that type)
-            // (and the trait itself with them)
+            // An Error impl's marker keeps the impl available whenever the
+            // source needs the trait and the implementing type.
             let err_impl = name.as_deref() == Some("__err_mark")
                 && need.contains("Error")
                 && match it.kind {
-                    ItemKind::ImplMember(h) => all[h as usize].0.idents.get(3).is_some_and(|&(a, b)| need.contains(&PRELUDE[a as usize..b as usize])),
+                    ItemKind::ImplMember(h) => owner(h as usize).is_some_and(|ty| need.contains(ty)),
                     ItemKind::TraitMember(_) => true,
                     _ => false,
                 };
