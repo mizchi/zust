@@ -7546,6 +7546,16 @@ impl Program {
             || self.user_trait_methods(method).iter().any(|(name, _)| name == tr))
     }
 
+    /// Whether `Tr::m(&x, ..)` keeps its `&` as the method call's receiver: tr's method m takes `self` by value and
+    /// the program has an impl of tr for a reference to a type of its own (`impl Pow<u8> for &Big`, `Big::__ref_pow`),
+    /// so Self is the reference, `(&x).m(..)`'s by-value step, not x's (num-bigint's `Pow::pow(&b, 2u8)`)
+    pub fn ufcs_keeps_ref(&self, tr: &str, m: &str) -> bool {
+        if self.trait_recv_kind(tr, m) != Some(None) {
+            return false;
+        }
+        self.ref_impls.iter().any(|(_, it)| it.split('<').next().unwrap_or(it).trim() == tr)
+    }
+
     /// How trait tr declares its method m to take self (`&self`: Some(Some(false)), `&mut self`: Some(Some(true)),
     /// `self`: Some(None)); None when tr declares no method m taking self
     pub fn trait_recv_kind(&self, tr: &str, m: &str) -> Option<Option<bool>> {
@@ -14918,7 +14928,21 @@ impl Program {
     pub fn self_method_at(&self, sid: u32, name: &str, wrap: Option<bool>) -> Option<u32> {
         let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
         let &id = self.index.get(&key)?;
-        if self.sigs[id as usize].has_self {
+        // (the one fn of the name with `self`: it. With others, their receivers' steps decide below, `Big(1).pow(2u8)`
+        // with `impl Big { fn pow(&self, u32) }` beside `impl Pow<u8> for Big { fn pow(self, u8) }` is Pow's (num-bigint))
+        // (only among plain receivers, `self` / `&self` / `&mut self`: one of `self: Pin<&mut Self>` beside BufRead's
+        // `consume(&mut self)` is for a receiver the steps below do not rank)
+        let base = self.base_of(sid);
+        let plain = |c: u32| match self.sigs[c as usize].params.first() {
+            Some(Ty::Ref(..) | Ty::Param(_)) => true,
+            Some(Ty::Struct(s)) => self.base_of(*s) == base,
+            _ => false,
+        };
+        let others = |g: &Vec<u32>| {
+            let mut with_self = g.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
+            with_self.clone().any(|c| c != id) && with_self.all(plain)
+        };
+        if self.sigs[id as usize].has_self && self.overloads.get(&key).is_none_or(|g| !others(g)) {
             return Some(id);
         }
         // (one with `self` among the fns of the name in other impls of the type, as rustc's probe picks it: the receiver
