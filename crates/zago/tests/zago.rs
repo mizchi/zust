@@ -756,6 +756,57 @@ fn main() {
 }
 
 #[test]
+fn zustc_proc_macro_worker_runs_embassy_tasks() {
+    let sc = Scratch::new("proc-macro-worker-embassy-task");
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+embassy-executor = { version = "=0.10.0", features = ["platform-std", "executor-thread"] }
+
+[workspace]
+"#),
+        ("src/main.rs", r#"
+#[embassy_executor::task(pool_size = 2)]
+async fn task(value: u32) {
+    println!("{value}");
+}
+
+#[embassy_executor::task]
+async fn borrowed(message: &'static str) {
+    println!("{message}");
+}
+
+fn main() {
+    let first = task(1).expect("first task slot");
+    let second = task(2).expect("second task slot");
+    assert!(matches!(task(3), Err(embassy_executor::SpawnError::Busy)));
+    core::mem::forget(first);
+    core::mem::forget(second);
+    core::mem::forget(borrowed("static task").expect("static borrow task slot"));
+    println!("two task slots");
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline", "--locked"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "two task slots\n");
+
+    let args = ["run", "--offline", "--locked", "-j1", "--time"];
+    let (ok, actual, err) = zago_no_server(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok, "{err}");
+    assert!(err.contains("proc-macro worker embassy_executor_macros built by zustc") && err.contains("expanded task"), "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_thiserror() {
     let sc = Scratch::new("proc-macro-worker-thiserror");
     sc.write(&[("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nthiserror = \"=2.0.21\"\n[workspace]\n")]);

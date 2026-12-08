@@ -1048,6 +1048,119 @@ impl TraitDb {
         sol.iter().all(Option::is_some) && cx.body(FUEL, clause, &sol) == Ans::Yes
     }
 
+    /// Check the impl used by an early layout query after the trait database is available.
+    pub(crate) fn callable_impl_holds(
+        &self, p: &Program, definition: &crate::program::AssocDef, args: &[Ty], static_return: Option<Ty>,
+    ) -> bool {
+        let Some(clauses) = self.clauses.get(&definition.trait_name) else { return false };
+        let mut matching = clauses.iter().filter(|clause| {
+            clause.n == args.len() && clause.self_ty == Some(definition.self_ty)
+                && clause.args == definition.trait_args
+                && clause.assocs.iter().any(|(name, ty)| *name == definition.name && *ty == definition.value)
+        });
+        let (Some(clause), None) = (matching.next(), matching.next()) else { return false };
+        if !clause.exact || !clause.where_ok {
+            return false;
+        }
+        // The projection already matched one Fn bound against the real signature.
+        // Discharge only that predicate here; any additional bounds still need a proof.
+        let mut remaining = clause.clone();
+        let Some(index) = remaining.body.iter().position(|pred| {
+            pred.ty == definition.self_ty && !self.user.contains(&pred.tr)
+                && crate::ast_summary::parse_fn_bound(&pred.raw).is_some()
+        }) else { return false };
+        remaining.body.remove(index);
+        let Ty::Param(callback_parameter) = definition.self_ty else { return false };
+        if remaining.body.iter().any(|pred| {
+            let mentions = |&ty| p.names_param(ty, callback_parameter);
+            pred.args.iter().flatten().any(mentions) || pred.eqs.iter().any(|(_, ty)| mentions(ty))
+                || mentions(&pred.ty) && !(pred.ty == definition.self_ty
+                    && matches!(pred.raw.as_str(), "Copy" | "Clone" | "Sized"))
+        }) {
+            return false;
+        }
+        let Some(bounds) = p.callable_impl_bounds.get(&clause.item) else { return false };
+        let names: Vec<_> = bounds.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let substitutions: Vec<_> = args.iter().copied().map(Some).collect();
+        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        for pred in &mut remaining.body {
+            if let Ty::Assoc(assoc) = pred.ty {
+                let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+                if member == "Output" && owner == Some("Future") && !self.user.contains("Future") {
+                    let Some(output) = cx.isubst(assoc.base, &substitutions, 0).and_then(|ty| p.builtin_async_output(ty)) else { return false };
+                    pred.ty = output;
+                }
+            }
+        }
+        remaining.body.retain(|pred| !cx.isubst(pred.ty, &substitutions, 0).is_some_and(|ty| {
+            self.callable_builtin_bound(p, ty, &pred.raw, static_return)
+        }));
+        if cx.body(FUEL, &remaining, &substitutions) != Ans::Yes {
+            return false;
+        }
+        let prove = |ty, bound: &str| self.callable_bound_holds(p, ty, bound, &names, args, static_return);
+        for ((_, bounds), &ty) in bounds.generics.iter().zip(args) {
+            if bounds.iter().any(|bound| bound.starts_with('\'') && !prove(ty, bound)) {
+                return false;
+            }
+        }
+        for (subject, owner, requirements) in &bounds.projections {
+            let Ok(subject) = p.resolve_g(subject, &names) else { return false };
+            let ty = match subject {
+                Ty::Assoc(assoc) if owner == "Future" && !self.user.contains("Future")
+                    && crate::ast_types::split_trait_assoc(&assoc.name).0 == "Output" => {
+                    p.builtin_async_output(p.subst(assoc.base, args))
+                }
+                _ => cx.isubst(subject, &substitutions, 0),
+            };
+            if ty.is_none_or(|ty| requirements.iter().any(|bound| !prove(ty, bound))) {
+                return false;
+            }
+        }
+        let callback = p.subst(definition.self_ty, args);
+        let output = p.subst(definition.value, args);
+        p.trait_supers.get(&definition.trait_name).into_iter().flatten()
+            .filter(|bound| !bound.starts_with('#'))
+            .chain(p.trait_marker_supers.get(&definition.trait_name).into_iter().flatten())
+            .all(|bound| prove(callback, bound))
+            && p.assoc_bounds_of(&definition.trait_name, &definition.name).into_iter().flatten()
+                .all(|bound| prove(output, bound))
+    }
+
+    fn callable_builtin_bound(&self, p: &Program, ty: Ty, bound: &str, static_return: Option<Ty>) -> bool {
+        match bound {
+            "Copy" | "Clone" => matches!(ty, Ty::Fn(_)) && !self.user.contains(bound),
+            "Sized" => !ty.is_unsized() && !p.has_param(ty) && !self.user.contains(bound),
+            "Future" => p.builtin_async_output(ty).is_some() && !self.user.contains(bound),
+            "'static" => p.types_without_lifetimes(ty, 0)
+                || static_return == Some(ty) && p.builtin_async_output(ty).is_some(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn callable_bound_holds(
+        &self, p: &Program, ty: Ty, bound: &str, names: &[&str], args: &[Ty], static_return: Option<Ty>,
+    ) -> bool {
+        if self.callable_builtin_bound(p, ty, bound, static_return) {
+            return true;
+        }
+        if !self.user.contains("Future")
+            && let Some(output) = p.builtin_async_output(ty)
+            && let Some(requirements) = crate::ast_summary::future_output_requirements(bound)
+        {
+            return requirements.iter().all(|bound| self.callable_bound_holds(p, output, bound, names, args, static_return));
+        }
+        let Some(mut goal) = pred_of(p, ty, bound, names) else { return false };
+        if !goal.eqs_read || goal.args.is_none() {
+            return false;
+        }
+        for ty in goal.args.iter_mut().flatten().chain(goal.eqs.iter_mut().map(|(_, ty)| ty)) {
+            *ty = p.subst(*ty, args);
+        }
+        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        cx.solve_pred(FUEL, &goal) == Ans::Yes
+    }
+
     /// holds_in of the trait named `tr` with the type arguments `args`, given as types
     pub fn holds_with(&self, p: &Program, t: Ty, tr: &str, args: Vec<Ty>) -> Ans {
         let Some(mut pr) = pred_of(p, t, tr, &[]) else { return Ans::Overflow };

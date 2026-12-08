@@ -7515,6 +7515,9 @@ impl Cx<'_> {
         if sol.iter().any(|s| s.is_none()) && self.prog.fn_preds.contains_key(&id) {
             self.args_from_fn_preds(id, &sig, &mut sol);
         }
+        if sol.contains(&None) && sol.iter().any(|ty| matches!(ty, Some(Ty::Fn(_)))) {
+            self.prog.infer_callable_assoc_args(&sig.generics, &mut sol);
+        }
         if sol.iter().any(|s| s.is_none_or(|ty| has_hole(self.prog, ty))) {
             self.args_from_partial_bounds(&sig, &mut sol);
             // The receiver of a method from a callable blanket impl can supply
