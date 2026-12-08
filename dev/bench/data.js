@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796704961726,
+  "lastUpdate": 1796705584951,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -154865,6 +154865,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 57.453,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4dc6b94173a29270efa1f92ff87c5513c99e8f59",
+          "message": "zago: prove a no-op workspace build by a stamp, without loading any crate (#1483)\n\nA no-op build loaded and configured every crate's text to compute its\nfingerprint: in the service real-world app, 950 files and 3 G\ninstructions, 300-400 ms against cargo's 60 ms (#1353).\n\nA build that ends well now writes out_dir/zust-ws.stamp. Its key covers:\n- the compiler and settings;\n- each crate as specified and configured;\n- its .fp and .o, and each executable with its .linked stamp;\n- the size and time of every file the loading read (module files, the\n  places `mod x;` looked, absent ones too, and files `include!` /\n  `include_str!` / `include_bytes!` read);\n- the variables of the process's environment that `env!` /\n  `option_env!` read, with their values.\n\nThe next build compares that key before loading anything; if it holds,\nevery crate is fresh. Any other build removes the stamp first, so a\nbuild that fails leaves none. A file changed after the loading started\ngives no stamp. A time of whole seconds, which may come from a coarse\nfile system, also gives none within 2 s.\n\nChecks, `--no-cache` builds, and builds with an editor's unsaved texts do\nnot use it. SrcMap::included and cfg::recording_env_reads record the\nincluded files and variables.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-08T04:37:30Z",
+          "tree_id": "5d58a6abbdc9a89ea3817af14cc6339d454e4a47",
+          "url": "https://github.com/mizchi/zust/commit/4dc6b94173a29270efa1f92ff87c5513c99e8f59"
+        },
+        "date": 1796705583864,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 140.657,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.694,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.855,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.367,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 29.152,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 323.82,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.387,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 144.755,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 806.079,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 622.758,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.676,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 65.092,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 197.316,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 61.512,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.18,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.012,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 626.114,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3978.931,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.567,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 90.463,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.871,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 53.309,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 91.187,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 137.155,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.661,
             "unit": "ms"
           }
         ]
