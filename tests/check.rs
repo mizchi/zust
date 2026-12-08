@@ -627,6 +627,22 @@ fn body_error_column_on_an_items_first_line() {
 }
 
 #[test]
+fn generic_operators_move_their_operands() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (source, moved) in [
+        ("\nfn f<T: std::ops::Not<Output = T>>(value: T) {\n    let _ = !value;\n    drop(value);\n}\nfn main() {}", "value"),
+        ("use std::ops::Sub;\nfn f<L: Sub<R, Output = ()>, R>(left: L, right: R) {\n    let _ = left - right;\n    drop(left);\n}\nfn main() {}", "left"),
+        ("use std::ops::Sub;\nfn f<L: Sub<R, Output = ()>, R>(left: L, right: R) {\n    let _ = left - right;\n    drop(right);\n}\nfn main() {}", "right"),
+    ] {
+        let diagnostics = session.check(source);
+        assert!(diagnostics.iter().any(|d| d.line == 4 && d.msg.contains(&format!("use of moved value: `{moved}`"))), "{diagnostics:?}");
+    }
+    let source = "use std::ops::Not;\nfn f<T: Copy + Not<Output = T>>(value: T) {\n    let _ = !value;\n    drop(value);\n}\nfn main() { f(false); }";
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn reports_all_errors_and_recovers() {
     let src = "enum E { A(i64), B }\nfn f(e: E) -> i64 {\n    match e {\n        E::A(x, y) => x,\n        E::B => 0,\n    }\n}\nfn g() -> bool { 1 }\nfn h() -> u8 { 2 }\nfn main() {}\n";
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
