@@ -14832,11 +14832,28 @@ impl Program {
 
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
-        if self.self_ty_groups.is_empty() {
-            return id;
-        }
         let name = &self.names[id as usize];
-        if !self.self_ty_groups.contains(name.split('#').next().unwrap_or(name)) {
+        let group = name.split('#').next().unwrap_or(name);
+        let sig = &self.sigs[id as usize];
+        if sig.impl_trait.is_some() && sig.params.is_empty() && let Some(overloads) = self.overloads.get(group) {
+            // A bare constructor such as Vec::new is inherent even when a trait for Vec<u8>
+            // declares a function of the same name and was indexed first.
+            let owner = self.path_self(p, env);
+            let concrete = owner.filter(|&ty| !self.has_param(ty)
+                && !matches!(ty, Ty::Struct(s) if !self.structs[s as usize].generics.is_empty() && self.structs[s as usize].args.is_empty()));
+            let mut inherent = overloads.iter().copied().filter(|&candidate| {
+                let sig = &self.sigs[candidate as usize];
+                sig.impl_trait.is_none() && sig.trait_of.is_none() && sig.params.is_empty()
+                    && sig.self_ty.is_some_and(|ty| concrete.is_none_or(|owner| {
+                        let mut args = vec![None; sig.generics.len()];
+                        self.match_ty_exact(ty, owner, &mut args) && self.impl_sized_args_fit(candidate, &args)
+                    }))
+            });
+            if let (Some(candidate), None) = (inherent.next(), inherent.next()) {
+                return candidate;
+            }
+        }
+        if !self.self_ty_groups.contains(group) {
             return id;
         }
         match self.path_self(p, env) {
