@@ -8722,6 +8722,8 @@ impl Cx<'_> {
             let same_shape = match (hint, sig0.ret) {
                 (Ty::Struct(es), Ty::Struct(rs)) => self.prog.base_of(es) == self.prog.base_of(rs),
                 (Ty::Fn(_), Ty::Fn(_)) => true,
+                (_, Ty::Param(_)) if self.prog.names[id as usize] == "Option::map_or_else"
+                    && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from) => true,
                 _ => false,
             };
             if same_shape && !self.prog.has_param(hint) && self.prog.has_param(sig0.ret) {
