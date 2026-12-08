@@ -19697,23 +19697,9 @@ fn __exr_hash<T>(x: &T) -> u64 {
 }
 
 fn __exr_hash_with_trait<T: Hash>(x: &T) -> u64 {
-    let mut state = __ExrHashKeyState(0xcbf29ce484222325);
+    let mut state = DefaultHasher::new();
     Hash::hash(x, &mut state);
     state.finish()
-}
-
-struct __ExrHashKeyState(u64);
-
-impl Hasher for __ExrHashKeyState {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = (self.0 ^ byte as u64).wrapping_mul(0x100000001b3);
-        }
-    }
 }
 
 fn __exr_hash_bytes<G>(b: &[u8]) -> u64 {

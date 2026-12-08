@@ -247,7 +247,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
             | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" => Some(w),
-            "__LinkedListIter" | "__ResultIter" | "__ExrHashKeyState" => Some(w),
+            "__LinkedListIter" | "__ResultIter" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)
