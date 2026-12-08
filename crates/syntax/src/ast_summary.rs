@@ -3492,9 +3492,10 @@ fn opaque_from(sig: &PSig) -> u64 {
         let [seg] = p.segs.as_slice() else { return None };
         (!p.global && seg.args.is_empty() && seg.fn_args.is_none()).then_some(seg.name.as_str())
     }
-    // A callable passed by value can be held by an opaque return even when
-    // the argument has no lifetime written in the signature.
-    let captured_callable = |t: &PTy| {
+    // A captured type parameter passed by value can itself contain references
+    // even if the function's signature names no lifetime.
+    let no_outlives = !bs.iter().any(|b| matches!(b, Bound::Lifetime(_)));
+    let captured_value = |t: &PTy| {
         if let PTy::Impl(bounds) = t {
             return used.is_none() && callable(bounds);
         }
@@ -3506,9 +3507,12 @@ fn opaque_from(sig: &PSig) -> u64 {
             GParam::Ty(n, bounds, _) if n == name => Some(bounds),
             _ => None,
         });
-        declared.is_some_and(|bounds| callable(bounds) || sig.generics.preds.iter().any(|(t, bounds)| type_name(t) == Some(name) && callable(bounds)))
+        declared.is_some_and(|bounds| {
+            no_outlives || callable(bounds)
+                || sig.generics.preds.iter().any(|(t, bounds)| type_name(t) == Some(name) && callable(bounds))
+        })
     };
-    let captured_mask = inputs.iter().enumerate().filter(|(_, t)| captured_callable(t)).fold(0, |mask, (i, _)| mask | 1 << i);
+    let captured_mask = inputs.iter().enumerate().filter(|(_, t)| captured_value(t)).fold(0, |mask, (i, _)| mask | 1 << i);
     // (the lifetimes the trait bounds name, and whether they elide one; the outlives bounds)
     let (mut in_args, mut args_elided) = (vec![], false);
     let mut outlives: Vec<&str> = vec![];
