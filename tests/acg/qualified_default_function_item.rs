@@ -37,9 +37,17 @@ fn invoke(callback: fn() -> u32) -> u32 {
     callback()
 }
 
+fn first<T>(a: T, _: T) -> T {
+    a
+}
+
 fn main() {
     let values = parse(&["2", "40"]).unwrap();
     let invalid = parse(&["bad"]);
     println!("{} {:?}", values[0].0 + values[1].0, invalid.err());
     println!("{} {}", invoke(<Number as FromMeta>::value), invoke(<Other as FromMeta>::value));
+    let callback = first(<Number as FromMeta>::value, <Number as FromMeta>::value);
+    let explicit = first::<fn() -> u32>(<Number as FromMeta>::value, <Other as FromMeta>::value);
+    let expected: fn() -> u32 = first(<Other as FromMeta>::value, <Number as FromMeta>::value);
+    println!("{} {} {}", callback(), explicit(), expected());
 }
