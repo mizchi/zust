@@ -1012,6 +1012,17 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             }
         }
         if (name == b"cfg" || name == b"cfg_attr") && t(lb + 2) == b"(" {
+            if !inner {
+                let mut target = rb + 1;
+                while t(target) == b"#" && t(target + 1) == b"[" {
+                    target = matching(s, &toks, target + 1) + 1;
+                }
+                // Leave unattached attributes for the parser to diagnose.
+                if target == toks.len() || is_close(t(target)) {
+                    i = rb + 1;
+                    continue;
+                }
+            }
             let pclose = matching(s, &toks, lb + 2);
             let (mut v, after) = eval(s, &toks, lb + 3, c);
             changed = true;
