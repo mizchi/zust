@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796756769533,
+  "lastUpdate": 1796756777786,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -380406,6 +380406,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/62c3f5ffcd5630b2a24298f6a14824df002ba83e"
         },
         "date": 1796755225901,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2175,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 82.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6121,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "13fa69b0f9273087c96170b0f29dde6605969f7e",
+          "message": "Preserve proc-macro scopes and recover failed native workers (#1561)\n\n* Preserve proc-macro scopes and recover failed native workers\n\n* Keep proc-macro panics on the native diagnostic path\n\n* Classify broken worker pipes and test spawn failures portably\n\n* Avoid proc-macro scope scans and fallback copies on hot paths\n\n* Scan lifted-item markers without rescanning ordinary source\n\n* Vectorize proc-macro marker searches\n\n* Reuse lifted-item markers for source positions\n\n* Keep standalone workspace lockfiles in sync",
+          "timestamp": "2026-12-09T03:53:32+09:00",
+          "tree_id": "52bc3773e8877f8f788c92d9d6f994a503f9296c",
+          "url": "https://github.com/mizchi/zust/commit/13fa69b0f9273087c96170b0f29dde6605969f7e"
+        },
+        "date": 1796756777123,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
