@@ -198,7 +198,7 @@ anything is built:
 Linux x86-64 debug builds use zustc workers for proc-macro dependencies. If a worker fails to build, fails to start,
 exits before replying, or sends an invalid reply, automatic mode can build that dependency with rustc and run it on
 the toolchain's proc-macro server. The rest of the expansions from that worker use the same dylib for the build.
-A worker's `compile_error!` response is reported at the invocation. Release builds and other hosts use the toolchain
+A worker's `compile_error!` response or panic is reported at the invocation. Release builds and other hosts use the toolchain
 server. Builds using `ZUST_STORE` also use the server when it is available, so they can reuse cached host libraries
 across projects. Use `--proc-macro-compiler rustc` to select it explicitly or `--proc-macro-compiler zustc` to require workers
 on Linux x86-64.

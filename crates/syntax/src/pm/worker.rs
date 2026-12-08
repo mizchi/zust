@@ -106,18 +106,30 @@ impl Process {
         Ok(Self { child, input, output, env: env.to_vec() })
     }
 
-    fn call(&mut self, request: &str) -> std::io::Result<String> {
+    fn call(&mut self, request: &str) -> std::io::Result<Option<String>> {
         self.input.write_all(request.as_bytes())?;
         self.input.flush()?;
         let mut line = String::new();
         while self.output.read_line(&mut line)? != 0 {
             if line.starts_with("ZPM3\t") {
-                return Ok(line);
+                return Ok(Some(line));
             }
             line.clear();
         }
-        let status = self.child.try_wait()?.map_or_else(String::new, |status| format!(" ({status})"));
-        Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("closed stdout before replying{status}")))
+        Ok(None)
+    }
+
+    fn exit_status(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        // The pipe can reach EOF just before the child is reaped. A worker can also close stdout
+        // and keep running, so give the exit a short grace period before dropping the process.
+        let started = Instant::now();
+        loop {
+            let status = self.child.try_wait()?;
+            if status.is_some() || started.elapsed() >= Duration::from_millis(10) {
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -170,14 +182,16 @@ impl Worker {
         encode_hex(attr.unwrap_or(""), &mut request);
         request.push('\n');
         let encoded = start.elapsed();
-        let (round_trip, nanos, tokens) = match self.exchange(name, &request, env) {
+        let (round_trip, nanos, tokens, decoded_at) = match self.exchange(name, &request, env) {
             Ok(reply) => reply,
             Err(error) => {
                 self.process = None;
-                return Err(ExpandError::Worker(format!("proc-macro worker {} for `{name}`: {error}", self.path.display())));
+                return Err(match error {
+                    ExpandError::Worker(error) => ExpandError::Worker(format!("proc-macro worker {} for `{name}`: {error}", self.path.display())),
+                    error => error,
+                });
             }
         };
-        let decoded_at = Instant::now();
         if let Some(message) = standalone_compile_error(tokens.clone()) {
             return Err(ExpandError::Macro(message));
         }
@@ -190,23 +204,33 @@ impl Worker {
         Ok(output)
     }
 
-    fn exchange(&mut self, name: &str, request: &str, env: &[(String, String)]) -> Result<(Duration, u64, TokenStream), String> {
+    fn exchange(&mut self, name: &str, request: &str, env: &[(String, String)]) -> Result<(Duration, u64, TokenStream, Instant), ExpandError> {
+        let io_error = |e: std::io::Error| ExpandError::Worker(e.to_string());
         if self.process.as_ref().is_none_or(|p| p.env != env) {
             let launch = Instant::now();
-            self.process = Some(Process::start(&self.path, env).map_err(|e| format!("could not start: {e}"))?);
+            self.process = Some(Process::start(&self.path, env).map_err(|e| ExpandError::Worker(format!("could not start: {e}")))?);
             if self.time {
                 eprintln!("  started proc-macro worker for {name}: {:.2} ms", ms(launch.elapsed()));
             }
         }
         let call = Instant::now();
-        let reply = self.process.as_mut().expect("worker started").call(request).map_err(|e| e.to_string())?;
+        let process = self.process.as_mut().expect("worker started");
+        let Some(reply) = process.call(request).map_err(io_error)? else {
+            let status = process.exit_status().map_err(io_error)?;
+            if status.and_then(|s| s.code()) == Some(101) {
+                return Err(ExpandError::Macro(format!("the proc macro `{name}` panicked")));
+            }
+            let status = status.map_or_else(String::new, |status| format!(" ({status})"));
+            return Err(ExpandError::Worker(format!("closed stdout before replying{status}")));
+        };
         let round_trip = call.elapsed();
+        let decoded_at = Instant::now();
         let (nanos, source) = reply.strip_suffix('\n').and_then(|r| r.trim_end_matches('\r').strip_prefix("ZPM3\t")).and_then(|r| r.split_once('\t'))
-            .ok_or("invalid reply header")?;
-        let nanos: u64 = nanos.parse().map_err(|_| "invalid time in reply")?;
-        let source = decode_hex(source)?;
-        let tokens: TokenStream = source.parse().map_err(|e| format!("invalid output tokens: {e}"))?;
-        Ok((round_trip, nanos, tokens))
+            .ok_or_else(|| ExpandError::Worker("invalid reply header".into()))?;
+        let nanos: u64 = nanos.parse().map_err(|_| ExpandError::Worker("invalid time in reply".into()))?;
+        let source = decode_hex(source).map_err(ExpandError::Worker)?;
+        let tokens: TokenStream = source.parse().map_err(|e| ExpandError::Worker(format!("invalid output tokens: {e}")))?;
+        Ok((round_trip, nanos, tokens, decoded_at))
     }
 }
 
@@ -366,7 +390,7 @@ mod tests {
 
         script("#!/bin/sh\nread -r request\nexit 17\n");
         let err = expand().unwrap_err().to_string();
-        assert!(err.contains("closed stdout"), "{err}");
+        assert!(err.contains("closed stdout") && err.contains("17"), "{err}");
 
         script("#!/bin/sh\nread -r request\nprintf 'ZPM3\\tbad\\t00\\n'\n");
         let err = expand().unwrap_err().to_string();

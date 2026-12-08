@@ -951,6 +951,11 @@ pub fn answer(_: TokenStream) -> TokenStream {
 pub fn reject(_: TokenStream) -> TokenStream {
     "compile_error!(\"probe rejects this input\");".parse().unwrap()
 }
+
+#[proc_macro]
+pub fn abort(_: TokenStream) -> TokenStream {
+    panic!("probe deliberately panicked");
+}
 "#),
         ("src/main.rs", "fn main() { println!(\"{} {}\", fallback_probe::answer!(), fallback_probe::answer!()); }\n"),
     ]);
@@ -972,6 +977,10 @@ pub fn reject(_: TokenStream) -> TokenStream {
     sc.write(&[("src/main.rs", "fn main() { fallback_probe::reject!(); }\n")]);
     let (ok, _, err) = run(&["run", "--time"]);
     assert!(!ok && err.contains("probe rejects this input") && !err.contains("falling back"), "{err}");
+
+    sc.write(&[("src/main.rs", "fn main() { fallback_probe::abort!(); }\n")]);
+    let (ok, _, err) = run(&["run", "--time"]);
+    assert!(!ok && err.contains("the proc macro `abort` panicked") && !err.contains("falling back"), "{err}");
 }
 
 #[test]

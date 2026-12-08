@@ -129,7 +129,10 @@ impl IntoIterator for TokenStream {
     fn into_iter(self) -> token_stream::IntoIter {
         match self {
             TokenStream::Input(trees) => trees.into_iter(),
-            TokenStream::Output(_) => panic!("the experimental worker cannot iterate generated tokens"),
+            TokenStream::Output(_) => {
+                eprintln!("the native proc-macro worker cannot iterate generated tokens");
+                std::process::exit(78);
+            }
         }
     }
 }
