@@ -10692,6 +10692,7 @@ impl Program {
                         let dst = It { signed: true, ..t.unwrap() };
                         (dst.wrap(v), Some(dst))
                     }
+                    ("is_power_of_two", []) if unsigned && t != Some(It::BOOL) => return boolean(u.is_power_of_two()),
                     ("count_ones", []) => (u.count_ones() as i128, u32t),
                     ("count_zeros", []) => ((bits - u.count_ones()) as i128, u32t),
                     ("trailing_zeros", []) => (u.trailing_zeros().min(bits) as i128, u32t),
