@@ -562,10 +562,10 @@ impl Solver<'_> {
                         }
                         // (a struct's `&W` to the sequence it derefs to, `take(source)` with `source: &BigDigits` and
                         //  `take(&[u64])` (num-bigint): the same deref coercion; linked, `source.clone()` elsewhere in the
-                        //  fn is the slice reference's clone)
+                        //  fn is the slice reference's clone. Not an array: `&[] > &vec` is a comparison of one type, an error)
                         let seq = |s: &mut Self, v: u32| {
                             let r = s.find(v);
-                            matches!(s.shape[r as usize], Some(Shape::Slc(_) | Shape::Arr(..) | Shape::Known(Ty::Str)))
+                            matches!(s.shape[r as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Str)))
                         };
                         if !coerce && ((base(self, x).is_some() && seq(self, y)) || (base(self, y).is_some() && seq(self, x))) {
                             return;

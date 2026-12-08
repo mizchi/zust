@@ -5304,10 +5304,14 @@ impl Inf<'_> {
             let Some(did) = self.prog.method(s0, "deref") else { break };
             // (a guard (RefCell's Ref / RefMut, MutexGuard) has none of these itself: `g.clone()` is the value's)
             let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut");
-            // (`to_owned` of a Clone struct is the struct, std's `impl<T: Clone> ToOwned for T` at its own step)
-            let own_clone = n == "to_owned" && !guard && self.prog.self_method(s0, "clone").is_some();
+            // (`to_owned` of a Clone struct is the struct, std's `impl<T: Clone> ToOwned for T` at its own step: a
+            //  derived Clone too, which has no entry among the methods. The result is the receiver's type, so a closure
+            //  returning it, `|| w.to_owned()`, has its type)
+            let own_clone = n == "to_owned" && args.is_empty() && !guard
+                && (self.prog.self_method(s0, "clone").is_some()
+                    || self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|t| t == "Clone")));
             if own_clone {
-                break;
+                return rv;
             }
             if guard || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq") {
                 let r = self.apply_recv(Some(did), vec![], rv);

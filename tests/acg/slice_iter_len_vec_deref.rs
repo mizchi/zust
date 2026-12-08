@@ -88,6 +88,41 @@ impl Deref for Bytes {
     }
 }
 
+// (`to_owned` of a Clone wrapper of a `str` target is the wrapper, a derived Clone too; a closure returning it has its type)
+#[derive(Clone)]
+struct Name(&'static str);
+impl Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+struct Tag(&'static str);
+impl Clone for Tag {
+    fn clone(&self) -> Tag {
+        Tag(self.0)
+    }
+}
+impl Deref for Tag {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+
+// (a wrapper that forwards `size_hint` and keeps the default `len`: the slice iterators' hints are exact)
+struct Fwd<I>(I);
+impl<I: Iterator> Iterator for Fwd<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        self.0.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+impl<I: Iterator> ExactSizeIterator for Fwd<I> {}
+
 fn main() {
     let mut v = vec![1u32, 2, 3, 4, 5];
     println!("{}", exact(v.chunks(2).map(first as fn(&[u32]) -> u64)));
@@ -129,4 +164,15 @@ fn main() {
     println!("{:?} {:?} {:?} {}", &*a, &*b, &*c, total(&c));
     let v: Vec<u8> = Bytes(vec![4, 5]).to_owned();
     println!("{:?}", v);
+
+    let n = Name("hi");
+    let m = n.to_owned().0;
+    let g = || n.to_owned();
+    let t = Tag("yo");
+    let f = || t.to_owned();
+    println!("{} {} {}", m, g().len(), f().0);
+    let xs = [1u8, 2, 3, 4, 5];
+    let mut w = Fwd(xs.windows(2));
+    w.next();
+    println!("{} {} {} {:?}", w.len(), Fwd(xs.chunks(2)).len(), Fwd(xs.chunks_exact(2)).len(), xs.chunks(3).size_hint());
 }
