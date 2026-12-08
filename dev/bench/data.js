@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796759094177,
+  "lastUpdate": 1796759102741,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -234772,6 +234772,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 260.125,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e6875fbc954c23efd045419dd64e71b34456343d",
+          "message": "Validate the global allocator attribute (#1566)\n\nCheck the attribute's form, target, uniqueness, and GlobalAlloc bound. Honor configured attribute lists and preserve source locations. Pin five additional passing Rust UI cases. Tracks #75.",
+          "timestamp": "2026-12-09T04:32:15+09:00",
+          "tree_id": "1fe98c4f02f2e51a149eb6b7590b290f654c0d34",
+          "url": "https://github.com/mizchi/zust/commit/e6875fbc954c23efd045419dd64e71b34456343d"
+        },
+        "date": 1796759101772,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.714,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.289,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.843,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 44.939,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.952,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.984,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.802,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 452.224,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 239.207,
             "unit": "MiB"
           }
         ]
