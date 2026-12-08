@@ -126,6 +126,7 @@ run-pass	array-slice-vec/vec-matching.rs
 compile-fail	array-slice-vec/vec-mut-iter-borrow.rs
 run-pass	array-slice-vec/vec-repeat-with-cast.rs
 compile-fail	array-slice-vec/vec-res-add.rs
+compile-fail	array-slice-vec/vector-cast-weirdness.rs
 run-pass	array-slice-vec/vector-no-ann-2.rs
 compile-fail	array-slice-vec/vector-no-ann.rs
 run-pass	array-slice-vec/vector-slice-matching-8498.rs
@@ -537,6 +538,7 @@ check-pass	async-await/in-trait/early-bound-1.rs
 check-pass	async-await/in-trait/early-bound-2.rs
 compile-fail	async-await/in-trait/fn-not-async-err.rs
 check-pass	async-await/in-trait/fn-not-async-err2.rs
+compile-fail	async-await/in-trait/generics-mismatch.rs
 check-pass	async-await/in-trait/hir-hash.rs
 check-pass	async-await/in-trait/implied-bounds.rs
 check-pass	async-await/in-trait/issue-102138.rs
@@ -1376,6 +1378,7 @@ compile-fail	c-variadic/variadic-ffi-6.rs
 build-pass	c-variadic/variadic-ffi-no-fixed-args.rs
 check-pass	c-variadic/variadic-unreachable-arg-error.rs
 compile-fail	cast/ambiguous-raw-pointer-cast-errors.rs
+compile-fail	cast/array-field-ptr-cast-14845.rs
 check-pass	cast/associated-type-bounds-cast-54094.rs
 compile-fail	cast/cast-array-issue-138836.rs
 compile-fail	cast/cast-as-bool.rs
@@ -1848,10 +1851,12 @@ compile-fail	collections/hashmap/hashset_generics.rs
 run-pass	collections/hashset-connected-border-12860.rs
 run-pass	collections/vecdeque-append-operation-54477.rs
 compile-fail	compare-method/bad-self-type.rs
+compile-fail	compare-method/issue-90444.rs
 compile-fail	compare-method/proj-outlives-region.rs
 compile-fail	compare-method/region-extra-2.rs
 compile-fail	compare-method/region-extra.rs
 compile-fail	compare-method/region-unrelated.rs
+compile-fail	compare-method/reordered-type-param.rs
 compile-fail	compare-method/trait-bound-on-type-parameter.rs
 compile-fail	compare-method/traits-misc-mismatch-1.rs
 check-pass	compiletest-self-test/dir.with.dots/test.rs
@@ -1929,6 +1934,7 @@ compile-fail	const-generics/defaults/doesnt_infer.rs
 compile-fail	const-generics/defaults/forward-declared.rs
 compile-fail	const-generics/defaults/intermixed-lifetime.rs
 compile-fail	const-generics/defaults/mismatch.rs
+compile-fail	const-generics/defaults/mismatched_ty_const_in_trait_impl.rs
 compile-fail	const-generics/defaults/param-order-err-pretty-prints-default.rs
 run-pass	const-generics/defaults/repr-c-issue-82792.rs
 compile-fail	const-generics/defaults/self-referential.rs
@@ -2004,6 +2010,7 @@ compile-fail	const-generics/issues/issue-76701-ty-param-in-const.rs
 compile-fail	const-generics/issues/issue-80062.rs
 compile-fail	const-generics/issues/issue-80375.rs
 compile-fail	const-generics/issues/issue-83466.rs
+compile-fail	const-generics/issues/issue-86820.rs
 compile-fail	const-generics/issues/issue-87493.rs
 build-pass	const-generics/issues/issue-97634.rs
 compile-fail	const-generics/lifetime-in-const-param.rs
@@ -2108,7 +2115,9 @@ run-pass	consts/const-blocks/run-pass.rs
 compile-fail	consts/const-blocks/trait-error.rs
 run-pass	consts/const-byte-str-cast.rs
 compile-fail	consts/const-call.rs
+compile-fail	consts/const-cast-different-types.rs
 run-pass	consts/const-cast-ptr-int.rs
+compile-fail	consts/const-cast-wrong-type.rs
 run-pass	consts/const-cast.rs
 run-pass	consts/const-closure-fn-trait-object.rs
 run-pass	consts/const-const.rs
@@ -2260,6 +2269,7 @@ run-pass	consts/const-region-ptrs.rs
 run-pass	consts/const-repeated-values.rs
 compile-fail	consts/const-result-no-expect-suggestion.rs
 compile-fail	consts/const-return-outside-fn.rs
+run-pass	consts/const-size_of-align_of.rs
 run-pass	consts/const-size_of_val-align_of_val.rs
 compile-fail	consts/const-slice-array-deref.rs
 compile-fail	consts/const-slice-oob.rs
@@ -2556,6 +2566,8 @@ compile-fail	derives/deriving-non-type.rs
 compile-fail	derives/deriving-with-repr-packed-2.rs
 run-pass	derives/deriving-with-repr-packed-3.rs
 compile-fail	derives/deriving-with-repr-packed-move-errors.rs
+compile-fail	derives/deriving-with-repr-packed-no-clone-suggestion.rs
+compile-fail	derives/deriving-with-repr-packed.rs
 compile-fail	derives/eq-ord/derive-eq-check-all-variants.rs
 run-pass	derives/eq-ord/derive-partial-ord-discriminant-64bit.rs
 run-pass	derives/eq-ord/derive-partial-ord-discriminant.rs
@@ -3606,6 +3618,7 @@ compile-fail	generic-associated-types/collectivity-regression.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-1.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-2.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-3.rs
+compile-fail	generic-associated-types/const_params_have_right_type.rs
 check-pass	generic-associated-types/construct_with_other_type.rs
 compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
@@ -3962,6 +3975,7 @@ compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit-2.rs
 compile-fail	impl-trait/in-trait/bad-projection-from-opaque.rs
 check-pass	impl-trait/in-trait/box-coerce-span-in-default.rs
 check-pass	impl-trait/in-trait/deep-match-works.rs
+compile-fail	impl-trait/in-trait/deep-match.rs
 compile-fail	impl-trait/in-trait/default-body-type-err-2.rs
 check-pass	impl-trait/in-trait/default-body.rs
 check-pass	impl-trait/in-trait/default-method-binder-shifting.rs
@@ -8667,6 +8681,9 @@ compile-fail	suggestions/method-missing-parentheses.rs
 compile-fail	suggestions/mismatched-types-numeric-from.rs
 compile-fail	suggestions/missing-assoc-fn.rs
 check-pass	suggestions/missing-assoc-type-bound-restriction.rs
+compile-fail	suggestions/missing-bound-in-derive-copy-impl-2.rs
+compile-fail	suggestions/missing-bound-in-derive-copy-impl-3.rs
+compile-fail	suggestions/missing-bound-in-derive-copy-impl.rs
 compile-fail	suggestions/missing-bound-in-manual-copy-impl.rs
 compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
 compile-fail	suggestions/missing-lt-for-hrtb.rs
@@ -9052,6 +9069,7 @@ run-pass	traits/early-vtbl-resolution.rs
 run-pass	traits/elaborate-type-region.rs
 compile-fail	traits/error-reporting/ambiguity-in-dropck-err-reporting.rs
 compile-fail	traits/error-reporting/conditionally-implemented-trait-158423.rs
+compile-fail	traits/error-reporting/incompatible-method-multiline.rs
 compile-fail	traits/error-reporting/incomplete-partial-ord-impl.rs
 run-pass	traits/error-trait-object-from-string.rs
 compile-fail	traits/eval-caching-error-region.rs
@@ -9334,16 +9352,20 @@ check-pass	traits/where-clause-on-self-assoc-type.rs
 run-pass	traits/where-clause-vs-impl.rs
 run-pass	traits/with-bounds-default.rs
 compile-fail	transmutability/malformed-program-gracefulness/feature-missing.rs
+compile-fail	transmutability/transmute-between-associated-types-with-lifetimers-21174.rs
 check-pass	transmutability/transmute-copy-associated-type.rs
 compile-fail	transmute/ambiguity-in-closure-arg.rs
 check-pass	transmute/lifetimes.rs
 compile-fail	transmute/main.rs
+compile-fail	transmute/recursive-size-skeleton.rs
 run-pass	transmute/transmute-array-to-scalar.rs
 compile-fail	transmute/transmute-associated-type-to-slice.rs
 build-pass	transmute/transmute-bool-u8.rs
+compile-fail	transmute/transmute-fat-pointers.rs
 compile-fail	transmute/transmute-from-fn-item-types-error.rs
 compile-fail	transmute/transmute-imut-to-mut.rs
 check-pass	transmute/transmute-same-associated-type.rs
+compile-fail	transmute/transmute-type-parameters.rs
 compile-fail	trimmed-paths/core-unicode.rs
 run-pass	trivial-bounds/trivial-bounds-object.rs
 compile-fail	try-block/try-block-in-edition2015.rs

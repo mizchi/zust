@@ -13,6 +13,8 @@ use crate::types::*;
 use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
 
+mod trait_signatures;
+
 pub type R<T> = Result<T, String>;
 
 
@@ -395,6 +397,17 @@ pub struct ConstDef {
     pub stat: Option<bool>,
 }
 
+/// An early signature and body used to evaluate a generic scalar const call.
+#[derive(Clone)]
+struct ScalarConstFn {
+    parameters: Vec<String>,
+    argument_types: Vec<TySyn>,
+    result: TySyn,
+    generics: Vec<(String, Vec<String>)>,
+    line: usize,
+    body: String,
+}
+
 /// The types in a generic associated constant's declaration, over the impl's parameters.
 #[derive(Clone, Debug)]
 pub struct GenericConst {
@@ -469,11 +482,12 @@ pub struct It {
     pub bits: u32,
     pub signed: bool,
     pub ptr: bool,
+    character: bool,
 }
 
 impl PartialEq for It {
     fn eq(&self, o: &It) -> bool {
-        (self.bits, self.signed) == (o.bits, o.signed)
+        (self.bits, self.signed, self.character) == (o.bits, o.signed, o.character)
     }
 }
 
@@ -481,15 +495,16 @@ impl Eq for It {}
 
 impl std::hash::Hash for It {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        (self.bits, self.signed).hash(h);
+        (self.bits, self.signed, self.character).hash(h);
     }
 }
 
 impl It {
-    pub(crate) const BOOL: It = It { bits: 1, signed: false, ptr: false };
-    pub const U8: It = It { bits: 8, signed: false, ptr: false };
-    pub const U32: It = It { bits: 32, signed: false, ptr: false };
-    pub const I32: It = It { bits: 32, signed: true, ptr: false };
+    pub(crate) const BOOL: It = It { bits: 1, signed: false, ptr: false, character: false };
+    pub const U8: It = It { bits: 8, signed: false, ptr: false, character: false };
+    pub const U32: It = It { bits: 32, signed: false, ptr: false, character: false };
+    pub const I32: It = It { bits: 32, signed: true, ptr: false, character: false };
+    const CHAR: It = It { bits: 32, signed: false, ptr: false, character: true };
     pub fn of_name(n: &str) -> Option<It> {
         let (bits, signed) = match n {
             "u8" => (8, false),
@@ -504,7 +519,7 @@ impl It {
             "i128" => (128, true),
             _ => return None,
         };
-        Some(It { bits, signed, ptr: n == "usize" || n == "isize" })
+        Some(It { bits, signed, ptr: n == "usize" || n == "isize", character: false })
     }
     pub fn of_ty(t: Ty) -> Option<It> {
         match t {
@@ -525,6 +540,9 @@ impl It {
     }
     /// The type's name, also used as a literal's suffix for integers.
     pub fn name(self) -> &'static str {
+        if self.character {
+            return "char";
+        }
         match (self.bits, self.signed) {
             (1, false) => "bool",
             (8, false) => "u8",
@@ -1050,6 +1068,8 @@ pub struct Program {
     pub const_fns: HashMap<String, (Vec<String>, String)>,
     /// Functions whose const parameters can be inferred from the result before evaluation.
     pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
+    const_scalar_fns: FxMap<String, ScalarConstFn>,
+    scalar_const_copy_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<(Ty, usize)>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
     /// Associated const functions defined for specific instances of a generic type.
@@ -2661,8 +2681,13 @@ impl Program {
 
     /// Like build_with_edition, with per-item editions and lint settings needed during layout.
     pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>) -> R<Program> {
+        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[])
+    }
+
+    /// Dependency signatures are checked during compilation of their owning crate.
+    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -2671,7 +2696,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
@@ -2813,6 +2838,8 @@ impl Program {
             repr_c: Default::default(),
             const_fns: Default::default(),
             const_generic_fns: Default::default(),
+            const_scalar_fns: Default::default(),
+            scalar_const_copy_checks: None,
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
             const_constructors: Default::default(),
@@ -2917,6 +2944,15 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if let Some(name) = n.strip_suffix("#const-scalar") {
+                    if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name) {
+                        p.const_scalar_fns.insert(name.to_string(), ScalarConstFn {
+                            parameters: ps.clone(), argument_types: sig.params.clone(), result: sig.ret.clone(),
+                            generics: sig.generics.clone(), line: items[si].line, body: b.clone(),
+                        });
+                    }
+                    continue;
+                }
                 if let Some(name) = n.strip_suffix("#const-callable-fn") {
                     if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
                         && let Some(layout) = Self::const_callable_fn(sig, b)
@@ -3036,6 +3072,9 @@ impl Program {
                     }
                 }
             }
+        }
+        if !p.const_scalar_fns.is_empty() {
+            p.scalar_const_copy_checks = Some(Default::default());
         }
         if !p.const_pointer_layouts.is_empty() || !p.const_callable_fns.is_empty() {
             for (name, signature) in sums[..user.min(sums.len())].iter().flat_map(|sm| &sm.fns) {
@@ -3919,6 +3958,7 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let mut user_impl_methods = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
                 p.edition = p.edition_of_item(ii, edition);
@@ -4208,6 +4248,9 @@ impl Program {
                 };
                 // (the fn `P::from#1` of a same-named trait impl is found by `from` too)
                 let last = name.rsplit("::").next().unwrap().split('#').next().unwrap().to_string();
+                if ss.impl_trait.is_some() && ii < user && !ss.is_extern {
+                    user_impl_methods.push((p.sigs.len(), ii));
+                }
                 // (`io::stdin()` / `mem::swap(..)` are the prelude's `__core_*`: make them findable by the name's tail)
                 if let Some(short) = last.strip_prefix("__core_") {
                     let short = short.to_string();
@@ -4378,9 +4421,6 @@ impl Program {
             }
             if let Some(tr) = &sm.trait_decl {
                 p.traits.entry(tr.clone()).or_default();
-                if ii < user {
-                    p.user_traits.insert(tr.clone());
-                }
                 if let Some((_, ms)) = sm.trait_generics.iter().find(|g| g.0 == "#marker_supers") {
                     p.trait_marker_supers.insert(tr.clone(), ms.clone());
                 }
@@ -4972,27 +5012,23 @@ impl Program {
             let i = ii as usize;
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
         };
+        p.check_trait_signature_types(items, sums, &user_impl_methods, dependency_items)?;
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
         let captures_all = |s: &FnSig| {
             matches!(s.ret, Ty::Struct(x) if p.is_async_fut(x)) || s.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM
         };
         // Whether the required methods are implemented (codegen makes the bodies of derived ones)
-        let derived: HashSet<(u32, String)> = sums
-            .iter()
-            .flat_map(|sm| sm.derives.iter())
-            .filter_map(|(tn, ds)| p.struct_index.get(tn).map(|&sid| (sid, ds)))
-            .flat_map(|(sid, ds)| ds.iter().map(move |d| (sid, d.clone())))
+        let derived: FxSet<(u32, &str)> = sums.iter().flat_map(|sm| &sm.derives)
+            .filter_map(|(name, traits)| p.struct_index.get(name).map(|&sid| (sid, traits)))
+            .flat_map(|(sid, traits)| traits.iter().map(move |tr| (sid, tr.as_str())))
             .collect();
         // (E0195 for the methods of an impl of a type that is not a struct (`impl<'a> Foo<'a> for &'a isize`), which
         // the loop below does not reach: the method's own early-bound lifetimes are the trait's)
         {
-            for (mi, ms) in p.sigs.iter().enumerate() {
+            for &(mi, ii) in &user_impl_methods {
+                let ms = &p.sigs[mi];
                 let (Some(tr), None, true) = (ms.impl_trait.as_deref(), ms.impl_of, ms.has_body) else { continue };
-                let Some(ii) = p.item_of[mi] else { continue };
-                if ii as usize >= user {
-                    continue;
-                }
                 let m = p.names[mi].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
                 // (an impl of a reference names its methods `__ref_m`)
                 // (the declaration of the same name first: a method may be named `__ref_m` itself)
@@ -5003,32 +5039,30 @@ impl Program {
                 let m = p.names[d as usize].rsplit("::").next().unwrap_or(m);
                 let ds = &p.sigs[d as usize];
                 if let Some(e) = early_mismatch(ds, ms, m, (captures_all(ds), captures_all(ms))) {
-                    return Err(format!("{}:1: {e}", items[ii as usize].line));
+                    return Err(format!("{}:1: {e}", items[ii].line));
                 }
-                if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii), user as u32) {
-                    return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii as usize].line));
+                if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii as u32), user as u32) {
+                    return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii].line));
                 }
             }
         }
         // (an impl's method whose `impl Trait` result captures more of its arguments' lifetimes than the trait's
         // declaration's, captures_more: of any impl, `impl Trait for ()` too, which the loops around do not all reach)
-        for (mi, ms) in p.sigs.iter().enumerate() {
+        for &(mi, ii) in &user_impl_methods {
+            let ms = &p.sigs[mi];
             if ms.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) != crate::types::OPAQUE_FROM || !ms.has_body {
                 continue;
             }
-            let (Some(tr), Some(ii)) = (ms.impl_trait.as_deref(), p.item_of[mi]) else { continue };
-            if ii as usize >= user {
-                continue;
-            }
+            let Some(tr) = ms.impl_trait.as_deref() else { continue };
             let m = p.names[mi].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             let decl_name = |d: u32| p.names[d as usize].rsplit("::").next().unwrap_or("");
             let Some(&d) = p.traits.get(tr).and_then(|ds| ds.iter().find(|&&d| decl_name(d) == m)) else { continue };
             if captures_more(&p.sigs[d as usize], ms) {
-                return Err(format!("{}:1: return type captures more lifetimes than trait definition", items[ii as usize].line));
+                return Err(format!("{}:1: return type captures more lifetimes than trait definition", items[ii].line));
             }
         }
         for (sid, tr) in &p.impls {
-            if derived.contains(&(*sid, tr.clone())) {
+            if derived.contains(&(*sid, tr.as_str())) {
                 continue;
             }
             let Some(decls) = p.traits.get(tr) else {
@@ -5047,14 +5081,15 @@ impl Program {
                 if !matches!(tr.as_str(), "Display" | "Debug") {
                     if let Some(mi) = p.method(*sid, m).filter(|&mi| p.sigs[mi as usize].impl_trait.as_deref() == Some(tr.as_str()) && mi != d) {
                         let (ds, ms) = (&p.sigs[d as usize], &p.sigs[mi as usize]);
-                        let line = p.item_of[mi as usize].map_or(String::new(), |ii| format!("{}:1: ", items[ii as usize].line));
+                        let line = || p.item_of[mi as usize].map_or(String::new(), |ii| format!("{}:1: ", items[ii as usize].line));
                         // (E0185 / E0186: a receiver on one side only)
                         if ds.has_self != ms.has_self {
-                            return Err(receiver_mismatch(&line, m, if ms.has_self { ms } else { ds }, ms.has_self));
+                            return Err(receiver_mismatch(&line(), m, if ms.has_self { ms } else { ds }, ms.has_self));
                         }
                         if ds.params.len() != ms.params.len() && ds.has_self == ms.has_self {
                             return Err(format!(
-                                "{line}method `{m}` has {} parameters but the declaration in trait `{tr}::{m}` has {} (E0050)",
+                                "{}method `{m}` has {} parameters but the declaration in trait `{tr}::{m}` has {} (E0050)",
+                                line(),
                                 ms.params.len(),
                                 ds.params.len()
                             ));
@@ -5080,12 +5115,12 @@ impl Program {
                             }
                         }).then(|| "p0".to_string());
                         if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr, p.item_of[mi as usize].and_then(impl_regions), user as u32)) {
-                            return Err(format!("{line}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)"));
+                            return Err(format!("{}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", line()));
                         }
                         // (E0195: the method's own lifetimes that bounds make early-bound, and how many bounds each has,
                         // are the trait's: `fn bar<'a, 'b: 'a>` in the trait, `fn bar<'a, 'b>` in the impl)
                         if let Some(e) = early_mismatch(ds, ms, m, (captures_all(ds), captures_all(ms))) {
-                            return Err(format!("{line}{e}"));
+                            return Err(format!("{}{e}", line()));
                         }
                         // (a parameter's reference the trait leaves to the caller (elided, or the method's own lifetime)
                         // that the impl ties to one of its header's (`fn next(&'a mut self)`): less general, E0308)
@@ -5098,7 +5133,7 @@ impl Program {
                                 let dc = dr.and_then(|r| r.slots.get(i)).and_then(|s| s.first().copied()).unwrap_or(crate::types::R_ELIDED);
                                 let free = dc == crate::types::R_ELIDED || dr.is_some_and(|r| dc >= r.outer && (dc as usize) < r.lts.len());
                                 if free && mr.slots.get(i).and_then(|s| s.first()).is_some_and(|&c| c < mr.outer) {
-                                    return Err(format!("{line}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)"));
+                                    return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                                 }
                             }
                         }
@@ -5116,14 +5151,14 @@ impl Program {
             }
         }
         // (E0407: a method of a trait impl that the trait does not declare; for the program's own traits)
-        let user_traits: FxSet<&str> = sums[..user].iter().filter_map(|sm| sm.trait_decl.as_deref()).collect();
+        let user_traits = &p.user_traits;
         if !user_traits.is_empty() {
-            for (fi, s) in p.sigs.iter().enumerate() {
+            for &(fi, ii) in &user_impl_methods {
+                let s = &p.sigs[fi];
                 let Some(tr) = s.impl_trait.as_deref() else { continue };
                 // (`impl Tr<u8> for S`: the trait's own name)
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
-                let Some(ii) = p.item_of[fi] else { continue };
-                if ii as usize >= user || !user_traits.contains(tr) {
+                if !user_traits.contains(tr) {
                     continue;
                 }
                 // (the internal names of overloads `get#1` and of impls for references `__ref_foo`: the method's own)
@@ -5143,7 +5178,7 @@ impl Program {
                 }
                 let m = bare;
                 {
-                    return Err(format!("{}:1: method `{m}` is not a member of trait `{tr}` (E0407)", items[ii as usize].line));
+                    return Err(format!("{}:1: method `{m}` is not a member of trait `{tr}` (E0407)", items[ii].line));
                 }
             }
         }
@@ -5505,6 +5540,13 @@ impl Program {
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
+        if let Some(checks) = p.scalar_const_copy_checks.take() {
+            for &(ty, line) in checks.lock().unwrap().iter() {
+                if !p.implements(ty, "Copy") {
+                    return Err(format!("{line}:1: the trait bound `{}: Copy` is not satisfied (E0277)", p.tn(ty)));
+                }
+            }
+        }
         Ok(p)
     }
 
@@ -9119,14 +9161,14 @@ impl Program {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_part(x, depth + 1, pick),
             Expr::If(condition, yes, no) => {
                 if self.eval_t(condition, depth + 1, Some(It::BOOL))?.0 != 0 {
-                    self.eval_block_with(yes, &mut vec![], depth + 1, None, false, |tail| {
+                    self.eval_block_with(yes, &mut vec![], depth + 1, None, false, None, |tail| {
                         self.const_part(tail, depth + 1, pick)
                     })
                 } else {
                     self.const_part(no.as_deref().ok_or("missing else in constant projection")?, depth + 1, pick)
                 }
             }
-            Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, |tail| {
+            Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, None, |tail| {
                 self.const_part(tail, depth + 1, pick)
             }),
             Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
@@ -9152,7 +9194,7 @@ impl Program {
                     env.push((parameter.clone(), ty.map_or(value, |t| t.wrap(value)), ty, None));
                 }
                 let Expr::Block(_, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
-                let record = self.eval_block_with(&block, &mut env, depth + 1, None, true, |tail| {
+                let record = self.eval_block_with(&block, &mut env, depth + 1, None, true, None, |tail| {
                     self.const_record_value(tail, depth + 1)
                 }).map_err(|error| placed_at(unplaced(error), path.pos))?;
                 self.const_part(&record, depth + 1, pick).map(|(part, _)| (part, true))
@@ -9396,7 +9438,7 @@ impl Program {
                 env.push((name.clone(), value, Some(it), None));
             }
             let Expr::Block(_, _, b) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
-            let (v, _) = self.eval_block_env(&b, &mut env, depth + 1, None, true).map_err(|e| placed_at(unplaced(e), sp.at))?;
+            let (v, _) = self.eval_block_env(&b, &mut env, depth + 1, None, true, None).map_err(|e| placed_at(unplaced(e), sp.at))?;
             match v {
                 0 | 1 => Ok(v ^ i128::from(negate)),
                 _ => Err("unsupported result in a constant method".into()),
@@ -9406,13 +9448,13 @@ impl Program {
 
     /// A block of `let x = ..;` statements and a tail expression, with the locals in env (typed: a `let` keeps its
     /// value's type, the tail is evaluated as `want`)
-    fn eval_block_env(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>, function_body: bool) -> R<(i128, Option<It>)> {
-        self.eval_block_with(b, env, depth, want, function_body, |tail| self.eval_t(tail, depth, want))
+    fn eval_block_env(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>, function_body: bool, types: Option<&TyEnv>) -> R<(i128, Option<It>)> {
+        self.eval_block_with(b, env, depth, want, function_body, types, |tail| self.eval_t_in(tail, depth, want, types))
     }
 
     fn eval_block_with<T>(
         &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
-        depth: u32, want: Option<It>, function_body: bool, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+        depth: u32, want: Option<It>, function_body: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         // (the untyped locals this block registers are dropped when it is done)
         let start = LAZY.with(|l| l.borrow().0);
@@ -9421,7 +9463,7 @@ impl Program {
             steps.set(Some(0));
             true
         });
-        let r = self.eval_block_in(b, env, depth, function_body, false, finish);
+        let r = self.eval_block_in(b, env, depth, function_body, false, types, finish);
         // (a local whose untyped value failed and that no use evaluated: an error if the block does not refer to it
         // (`{ let _x = 1 / 0; 1 }`), or if it fails at the block's type too (`let x = 1 / 0; if false { x } else { 1 }`);
         // `let x = 1 / ((!0 >> 7) + 1); if false { x } else { 0u8 }` is a u8's 0)
@@ -9432,7 +9474,7 @@ impl Program {
         for (x, er, referenced) in pending {
             // (a skipped use's type is not known here: the block's, or any integer type it succeeds at
             // (`let _y: u8 = if false { x } else { 0u8 };` in an i64 block))
-            let at = |w: Option<It>| self.eval_t(&x, depth, w).is_ok();
+            let at = |w: Option<It>| self.eval_t_in(&x, depth, w, types).is_ok();
             let ints = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
             let fails = !referenced || !(want.is_some_and(|w| at(Some(w))) || ints.iter().any(|n| at(It::of_name(n))));
             if fails && unused.is_none() {
@@ -9480,7 +9522,7 @@ impl Program {
 
     fn eval_block_in<T>(
         &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
-        depth: u32, function_body: bool, statement_block: bool, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+        depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         use crate::parse::{Expr, Pat, Stmt};
         if depth > 64 {
@@ -9503,6 +9545,32 @@ impl Program {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
                     self.note_refs(&x);
+                    if let Some(types) = types
+                        && let Expr::Ref(false, referent) = strip_parens(init)
+                        && let Expr::Lit(..) = strip_parens(referent)
+                    {
+                        let expected = if let Some(ty) = ty {
+                            let syntax = crate::ast_types::tysyn(ty, None)?;
+                            let Ty::Ref(false, pointee) = self.resolve_env(&syntax, types)? else {
+                                return Err("mismatched type of constant reference binding".into());
+                            };
+                            Some(match *pointee {
+                                Ty::Bool => It::BOOL,
+                                Ty::Char => It::CHAR,
+                                ty => It::of_ty(ty).ok_or("unsupported type of constant reference binding")?,
+                            })
+                        } else {
+                            None
+                        };
+                        let want = expected.filter(|&kind| kind != It::BOOL && kind != It::CHAR);
+                        let (value, actual) = self.eval_t_in(referent, depth + 1, want, Some(types))?;
+                        if expected.is_some_and(|kind| actual.is_none_or(|actual| kind.name() != actual.name())) {
+                            return Err("mismatched type of constant reference binding".into());
+                        }
+                        let referent = typed_lit(value, actual, crate::parse::expr_pos(referent));
+                        env.push((name.clone(), 0, None, Some(Expr::Ref(false, Box::new(referent)))));
+                        continue;
+                    }
                     // A record read from a constant array can be kept as a value for later field projection.
                     let value = match strip_parens(&x) {
                         crate::parse::Expr::Block(None, _, block) => match block.stmts.as_slice() {
@@ -9530,17 +9598,31 @@ impl Program {
                         env.push((name.clone(), 0, None, Some(value)));
                         continue;
                     }
-                    let lt = ty.as_ref().and_then(|t| It::of_name(&self.cast_prim(t))).or_else(|| self.static_ty(&x));
+                    let lt = ty.as_ref().and_then(|t| {
+                        if let Some(types) = types && let Ok(syntax) = crate::ast_types::tysyn(t, None)
+                            && let Ok(ty) = self.resolve_env(&syntax, types)
+                        {
+                            return if ty == Ty::Bool { Some(It::BOOL) } else { It::of_ty(ty) };
+                        }
+                        It::of_name(&self.cast_prim(t))
+                    }).or_else(|| self.static_ty(&x));
                     // (with no type yet, its failing untyped value is not an error: `let x = 1 / ((!0 >> 7) + 1);` is
                     // 0 as a u8, whose use evaluates it again at that type)
+                    let checked_annotation = types.is_some() && ty.is_some();
+                    let wanted = lt.filter(|&kind| !checked_annotation || (kind != It::BOOL && kind != It::CHAR));
                     let mut failed = None;
-                    let (v, t) = match self.eval_t(&x, depth, lt) {
+                    let (v, t) = match self.eval_t_in(&x, depth, wanted, types) {
                         Err(e) if lt.is_none() => {
                             failed = Some(e);
                             (0, None)
                         }
                         r => r?,
                     };
+                    if checked_annotation && let Some(annotated) = lt
+                        && t.is_none_or(|actual| annotated.name() != actual.name())
+                    {
+                        return Err("mismatched initializer type in constant binding".into());
+                    }
                     let t = lt.or(t);
                     // (untyped (`let x = !0 >> 4;`): kept as its expression too, which takes the type of its use; as a
                     // marker, so a chain of them does not grow)
@@ -9566,7 +9648,7 @@ impl Program {
                     let ty = self.field(sid, field).and_then(|(ty, _)| It::of_ty(ty)).ok_or("unsupported constant field assignment")?;
                     let expression = Expr::Binary(op.clone(), Box::new(fields[i].1.clone()), Box::new(subst_consts(value, env)), *span);
                     self.note_refs(&expression);
-                    let (value, _) = self.eval_t(&expression, depth + 1, Some(ty))?;
+                    let (value, _) = self.eval_t_in(&expression, depth + 1, Some(ty), types)?;
                     let Some(Expr::Struct(_, fields, None)) = &mut env[slot].3 else { unreachable!() };
                     fields[i].1 = typed_lit(ty.wrap(value), Some(ty), span.start);
                 }
@@ -9588,7 +9670,7 @@ impl Program {
                     };
                     self.note_refs(&x);
                     let mut failed = None;
-                    let (v, t) = match self.eval_t(&x, depth, st) {
+                    let (v, t) = match self.eval_t_in(&x, depth, st, types) {
                         Err(e) if st.is_none() => {
                             failed = Some(e);
                             (0, None)
@@ -9600,7 +9682,7 @@ impl Program {
                     env[slot].3 = if env[slot].2.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
                 }
                 Stmt::Expr(Expr::While(None, condition, body), _) => {
-                    while self.const_statement_condition(condition, env, depth + 1)? {
+                    while self.const_statement_condition(condition, env, depth + 1, types)? {
                         CONST_LOOP_STEPS.with(|steps| {
                             let count = steps.get().unwrap_or(0);
                             if count >= 65_536 {
@@ -9609,27 +9691,27 @@ impl Program {
                             steps.set(Some(count + 1));
                             Ok(())
                         })?;
-                        self.eval_const_statement_block(body, env, depth + 1)?;
+                        self.eval_const_statement_block(body, env, depth + 1, types)?;
                     }
                 }
                 Stmt::Expr(Expr::If(condition, yes, no), _) => {
-                    if self.const_statement_condition(condition, env, depth + 1)? {
-                        self.eval_const_statement_block(yes, env, depth + 1)?;
+                    if self.const_statement_condition(condition, env, depth + 1, types)? {
+                        self.eval_const_statement_block(yes, env, depth + 1, types)?;
                     } else if let Some(no) = no {
                         let Expr::Block(None, _, no) = &**no else { return Err("unsupported statement in a const fn".into()) };
-                        self.eval_const_statement_block(no, env, depth + 1)?;
+                        self.eval_const_statement_block(no, env, depth + 1, types)?;
                     }
                 }
                 Stmt::Expr(x, _) => {
                     if let Some(result) = self.const_assert_statement(x, |condition| {
-                        self.eval_t(&subst_consts(condition, env), depth + 1, None)
+                        self.eval_t_in(&subst_consts(condition, env), depth + 1, None, types)
                     }) {
                         result?;
                         continue;
                     }
                     let x = subst_consts(x, env);
                     self.note_refs(&x);
-                    self.eval_t(&x, depth + 1, None)?;
+                    self.eval_t_in(&x, depth + 1, None, types)?;
                 }
                 _ => return Err("unsupported statement in a const fn".into()),
             }
@@ -9637,17 +9719,17 @@ impl Program {
         if statement_block { finish(&Expr::Tuple(vec![])) } else { Err("a const fn without a value".into()) }
     }
 
-    fn eval_const_statement_block(&self, block: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32) -> R<()> {
+    fn eval_const_statement_block(&self, block: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, types: Option<&TyEnv>) -> R<()> {
         let locals = env.len();
-        let result = self.eval_block_in(block, env, depth, false, true, |_| Ok(()));
+        let result = self.eval_block_in(block, env, depth, false, true, types, |_| Ok(()));
         env.truncate(locals);
         result
     }
 
-    fn const_statement_condition(&self, condition: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32) -> R<bool> {
+    fn const_statement_condition(&self, condition: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32, types: Option<&TyEnv>) -> R<bool> {
         let condition = subst_consts(condition, env);
         self.note_refs(&condition);
-        let (value, ty) = self.eval_t(&condition, depth, Some(It::BOOL))?;
+        let (value, ty) = self.eval_t_in(&condition, depth, Some(It::BOOL), types)?;
         if ty != Some(It::BOOL) {
             return Err("constant condition must be boolean".into());
         }
@@ -9906,6 +9988,15 @@ impl Program {
         crate::parse::parse_expr(text)
     }
 
+    fn const_reference_type(&self, name: &str) -> Option<Ty> {
+        let &id = self.const_index.get(name)?;
+        if let Ty::Ref(_, inner) = self.consts[id as usize].ty {
+            return Some(*inner);
+        }
+        let TySyn::Ref(_, inner) = self.early_syn.get(&id)? else { return None };
+        Some(self.early_prim_ty(inner).unwrap_or(Ty::Param(HOLE)))
+    }
+
     /// A constant's value and its integer type, wrapped to the type it is declared with (`const X: i8 = -1`)
     fn const_int_t(&self, name: &str, depth: u32) -> R<(i128, Option<It>)> {
         if depth > 64 {
@@ -9940,7 +10031,12 @@ impl Program {
         }
         // (evaluated as the declared type: an unsuffixed literal is one (`const M: u8 = !0;` is 255), and
         // `const A: u8 = 255 + 1;` overflows)
-        let decl = It::of_ty(self.consts[ci as usize].ty);
+        let ty = self.consts[ci as usize].ty;
+        let decl = if ty == Ty::Char || ty == Ty::Unit && self.early_syn.get(&ci).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Char) {
+            Some(It::CHAR)
+        } else {
+            It::of_ty(ty)
+        };
         // (its places are in its initializer's text, not the source's)
         let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
             if e.ends_with("(E0080)") {
@@ -10098,43 +10194,121 @@ impl Program {
         Some((|| {
             let Expr::Block(_, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
             let mut environment = vec![(parameter.clone(), 0, None, Some(variant))];
-            let (value, _) = self.eval_block_env(&block, &mut environment, depth + 1, Some(kind), true)
+            let (value, _) = self.eval_block_env(&block, &mut environment, depth + 1, Some(kind), true, None)
                 .map_err(|error| placed_at(unplaced(error), at))?;
             Ok((kind.wrap(value), Some(kind)))
         })())
     }
 
-    /// Check a constructor's integer literal before the evaluator truncates it to the parameter's width.
-    fn const_constructor_arg(&self, expression: &crate::parse::Expr, kind: It, depth: u32) -> R<i128> {
+    fn check_const_literal_range(&self, magnitude: u128, kind: It, negative: bool, pos: crate::parse::Pos) -> R<()> {
+        let limit = if kind.signed { (1u128 << (kind.bits - 1)) - 1 + u128::from(negative) }
+            else if kind.bits == 128 { u128::MAX } else { (1u128 << kind.bits) - 1 };
+        if magnitude > limit && !self.allow_overflowing_literals {
+            return Err(placed_at(format!("literal out of range for `{}`", kind.name()), pos));
+        }
+        Ok(())
+    }
+
+    /// Check a scalar argument's literal before the evaluator truncates it to the parameter's width.
+    fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
         use crate::parse::Expr;
         let (literal, negative) = match strip_parens(expression) {
             Expr::Unary(op, operand, _) if op == "-" => (strip_parens(operand), true),
             other => (other, false),
         };
-        let mismatch = "mismatched argument type in constant constructor";
         if let Expr::Lit(text, pos) = literal {
-            if text.starts_with('\'') {
+            if text.starts_with('\'') || const_float_literal(text) {
                 return Err(placed_at(mismatch.into(), *pos));
             }
             if text.starts_with(|c: char| c.is_ascii_digit()) && let Some(magnitude) = lit_int(text).map(|v| v as u128) {
                 let written = self.static_ty(literal).unwrap_or(kind);
-                if written.name() != kind.name() || negative && !kind.signed {
+                if kind == It::BOOL || written.name() != kind.name() || negative && !kind.signed {
                     return Err(placed_at(mismatch.into(), *pos));
                 }
-                let limit = if kind.signed { (1u128 << (kind.bits - 1)) - 1 + u128::from(negative) }
-                    else if kind.bits == 128 { u128::MAX } else { (1u128 << kind.bits) - 1 };
-                if magnitude > limit && !self.allow_overflowing_literals {
-                    return Err(placed_at(format!("literal out of range for `{}`", kind.name()), *pos));
-                }
+                self.check_const_literal_range(magnitude, kind, negative, *pos)?;
                 let value = magnitude as i128;
                 return Ok(kind.wrap(if negative { value.wrapping_neg() } else { value }));
             }
         }
-        let (value, actual) = self.eval_t(expression, depth, Some(kind))?;
-        if actual.is_some_and(|actual| actual.name() != kind.name()) {
+        let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)
+            .map_err(|error| if error == "reference is not a scalar constant" { mismatch.into() } else { error })?;
+        if (kind == It::BOOL && actual != Some(It::BOOL)) || actual.is_some_and(|actual| actual.name() != kind.name()) {
             return Err(mismatch.into());
         }
         Ok(value)
+    }
+
+    /// Determine the type of an operand that may be skipped without evaluating its value.
+    fn const_operand_ty(&self, expr: &crate::parse::Expr, env: &TyEnv, target: Option<Ty>) -> Option<Ty> {
+        let expr = strip_parens(expr);
+        if let crate::parse::Expr::Block(None, _, block) = expr
+            && let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice()
+        {
+            return self.const_operand_ty(tail, env, target);
+        }
+        if let crate::parse::Expr::Ref(mutable, referent) = expr {
+            let expected = match target {
+                Some(Ty::Ref(_, inner)) => Some(*inner),
+                _ => None,
+            };
+            return self.const_operand_ty(referent, env, expected).map(|ty| Ty::Ref(*mutable, intern(ty)));
+        }
+        if matches!(expr, crate::parse::Expr::Lit(..))
+            && let Some(ty) = self.static_ty(expr).and_then(|kind| Ty::prim(kind.name()))
+        {
+            return Some(ty);
+        }
+        let block = crate::parse::Block {
+            stmts: vec![crate::parse::Stmt::Expr(expr.clone(), false)],
+            spos: Default::default(),
+        };
+        let ((_, ty, _), _, _) = crate::ast_infer::infer_const(self, env, &block, target);
+        ty
+    }
+
+    /// Check explicitly typed operands in an unevaluated branch, without
+    /// evaluating operations that would overflow or divide by zero.
+    fn check_skipped_const_ops(&self, expr: &crate::parse::Expr) -> R<()> {
+        use crate::parse::{Expr, Stmt};
+        let check_block = |block: &crate::parse::Block| -> R<()> {
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Expr(expr, _) | Stmt::Let(_, _, Some(expr), _, _) => self.check_skipped_const_ops(expr)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        match expr {
+            Expr::Binary(op, left, right, pos) => {
+                if !matches!(op.as_str(), "<<" | ">>")
+                    && let (Some(left), Some(right)) = (self.static_ty(left), self.static_ty(right))
+                    && left.name() != right.name()
+                {
+                    return Err(placed_at(format!("mismatched types: expected `{}`, found `{}`", left.name(), right.name()), pos.start));
+                }
+                self.check_skipped_const_ops(left)?;
+                self.check_skipped_const_ops(right)
+            }
+            Expr::Paren(expr) | Expr::Unary(_, expr, _) | Expr::Cast(expr, _) | Expr::Ref(_, expr) => self.check_skipped_const_ops(expr),
+            Expr::Block(_, _, block) => check_block(block),
+            Expr::If(condition, yes, no) => {
+                self.check_skipped_const_ops(condition)?;
+                check_block(yes)?;
+                if let Some(no) = no { self.check_skipped_const_ops(no)?; }
+                Ok(())
+            }
+            Expr::Match(scrutinee, arms) => {
+                self.check_skipped_const_ops(scrutinee)?;
+                arms.iter().try_for_each(|arm| self.check_skipped_const_ops(&arm.body))
+            }
+            Expr::Call(_, args) => args.iter().try_for_each(|arg| self.check_skipped_const_ops(arg)),
+            Expr::MethodCall(receiver, _, _, args, _) => {
+                self.check_skipped_const_ops(receiver)?;
+                args.iter().try_for_each(|arg| self.check_skipped_const_ops(arg))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Evaluate a scalar const method on a tuple struct returned by a const constructor.
@@ -10192,11 +10366,11 @@ impl Program {
             }
             let mut env = vec![];
             for ((name, value), kind) in parameters.iter().zip(values).zip(kinds) {
-                let value = self.const_constructor_arg(value, kind, depth + 1)?;
+                let value = self.typed_const_argument(value, kind, depth + 1, "mismatched argument type in constant constructor", None)?;
                 env.push((name.clone(), value, Some(kind), None));
             }
             let Expr::Block(_, _, ctor) = crate::parse::parse_expr(ctor_body)? else { return Err("unsupported const fn".into()) };
-            let tuple = self.eval_block_with(&ctor, &mut env, depth + 1, None, true, |tail| {
+            let tuple = self.eval_block_with(&ctor, &mut env, depth + 1, None, true, None, |tail| {
                 let Expr::Call(ctor, values) = strip_parens(tail) else { return Err("unsupported constant tuple constructor".into()) };
                 if !matches!(strip_parens(ctor), Expr::Path(None, p)
                     if !p.global && matches!(p.segs.as_slice(), [segment] if segment.name == owner.name && segment.args.is_empty()))
@@ -10217,12 +10391,95 @@ impl Program {
             })?;
             let Expr::Block(_, _, body) = crate::parse::parse_expr(method_body)? else { return Err("unsupported const fn".into()) };
             let mut env = vec![("self".to_string(), 0, None, Some(tuple))];
-            let (value, actual) = self.eval_block_env(&body, &mut env, depth + 1, Some(result), true)
+            let (value, actual) = self.eval_block_env(&body, &mut env, depth + 1, Some(result), true, None)
                 .map_err(|error| placed_at(unplaced(error), at))?;
             if actual.is_some_and(|actual| actual.name() != result.name()) {
                 return Err("mismatched return type in constant method".into());
             }
             Ok((result.wrap(value), Some(result)))
+        })())
+    }
+
+    fn generic_scalar_const_call(
+        &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32, expected: Option<It>, env: Option<&TyEnv>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        use crate::parse::{Expr, GArg};
+        let [segment] = path.segs.as_slice() else { return None };
+        let function = self.const_scalar_fns.get(&segment.name)?;
+        if path.global || segment.args.len() > function.generics.len() || args.len() != function.parameters.len() || depth > 48 {
+            return None;
+        }
+        let empty_env = TyEnv::default();
+        let env = Some(env.unwrap_or(&empty_env));
+        let names: Vec<_> = function.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let result = self.resolve_g(&function.result, &names).ok()?;
+        let templates = function.argument_types.iter().map(|ty| self.resolve_g(ty, &names).ok()).collect::<Option<Vec<_>>>()?;
+        let scalar = |ty| if ty == Ty::Bool { Some(It::BOOL) } else { It::of_ty(ty) };
+        if !templates.iter().chain([&result]).all(|ty| matches!(ty, Ty::Param(index) if (*index as usize) < names.len()) || scalar(*ty).is_some()) {
+            return None;
+        }
+        let mut solved = vec![None; names.len()];
+        for (slot, argument) in solved.iter_mut().zip(&segment.args) {
+            let GArg::Ty(ty) = argument else { return None };
+            let ty = crate::ast_types::tysyn(ty, None).ok()?;
+            if ty != TySyn::Infer {
+                let ty = if let Some(env) = env { self.resolve_env(&ty, env) } else { self.resolve(&ty) }.ok()?;
+                *slot = Some(ty);
+            }
+        }
+        for (&template, argument) in templates.iter().zip(args) {
+            if let Ty::Param(index) = template && solved[index as usize].is_none()
+                && let Some(kind) = self.static_ty(argument).or_else(|| self.eval_t_in(argument, depth + 1, None, env).ok()?.1)
+            {
+                solved[index as usize] = Ty::prim(kind.name());
+            }
+        }
+        if let Ty::Param(index) = result && solved[index as usize].is_none() && let Some(expected) = expected {
+            solved[index as usize] = Ty::prim(expected.name());
+        }
+        let types = solved.into_iter().collect::<Option<Vec<_>>>()?;
+        if types.iter().any(|ty| ty.is_unsized()) {
+            return None;
+        }
+        let output = scalar(self.subst(result, &types))?;
+        let inputs = templates.iter().map(|&ty| scalar(self.subst(ty, &types))).collect::<Option<Vec<_>>>()?;
+        Some((|| {
+            let mut deferred_copy_checks = Vec::new();
+            for (&ty, (_, bounds)) in types.iter().zip(&function.generics) {
+                if !bounds.iter().any(|bound| bound == "Copy") {
+                    continue;
+                }
+                // A constant used in a field's type can be folded before the
+                // program registers the struct's Copy impls. Check those after layout.
+                let mut element = ty;
+                while let Ty::Array(inner, _) = element {
+                    element = *inner;
+                }
+                if matches!(element, Ty::Struct(_)) && self.scalar_const_copy_checks.is_some() {
+                    deferred_copy_checks.push((ty, function.line));
+                } else if !self.implements(ty, "Copy") {
+                    return Err(format!("the trait bound `{}: Copy` is not satisfied (E0277)", self.tn(ty)));
+                }
+            }
+            let mut values = Vec::with_capacity(args.len());
+            for ((name, argument), input) in function.parameters.iter().zip(args).zip(inputs) {
+                let value = self.typed_const_argument(argument, input, depth + 1, "mismatched argument type in constant call", env)?;
+                values.push((name.clone(), value, Some(input), None));
+            }
+            let Expr::Block(_, _, body) = crate::parse::parse_expr(&function.body)? else { return Err("unsupported const fn".into()) };
+            let environment = TyEnv {
+                self_sid: None, self_ty: None,
+                params: names.iter().zip(&types).map(|(&name, &ty)| (name.to_string(), ty)).collect(),
+            };
+            let (value, actual) = self.eval_block_env(&body, &mut values, depth + 1, Some(output), true, Some(&environment))
+                .map_err(|error| placed_at(unplaced(error), path.pos))?;
+            if actual.is_some_and(|actual| actual.name() != output.name()) {
+                return Err(placed_at("mismatched return type in constant call".into(), path.pos));
+            }
+            if !deferred_copy_checks.is_empty() && let Some(checks) = &self.scalar_const_copy_checks {
+                checks.lock().unwrap().extend(deferred_copy_checks);
+            }
+            Ok((output.wrap(value), Some(output)))
         })())
     }
 
@@ -10665,7 +10922,13 @@ impl Program {
         let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
         match e {
             Expr::Lit(t, _) if t == "true" || t == "false" => boolean(t == "true"),
-            Expr::Lit(t, _) => {
+            Expr::Lit(t, _) if t.starts_with('\'') => {
+                Ok((lit_int(t).ok_or("invalid character constant")?, Some(It::CHAR)))
+            }
+            Expr::Lit(t, pos) => {
+                if env.is_some() && const_float_literal(t) {
+                    return Err(placed_at("expected an integer or boolean constant".to_string(), *pos));
+                }
                 let v = lit_int(t).ok_or("not an integer constant")?;
                 // (a suffix that is a type's: `255u8`, `1_i64`; not a float's)
                 let it = ["u128", "i128", "usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"]
@@ -10676,7 +10939,12 @@ impl Program {
                     .or_else(|| t.starts_with("b'").then(|| It::U8));
                 // (unsuffixed: the type the context wants, `const M: u8 = 255`)
                 Ok(match it.or(want) {
-                    Some(it) => (it.wrap(v), Some(it)),
+                    Some(it) => {
+                        if env.is_some() && t.starts_with(|c: char| c.is_ascii_digit()) {
+                            self.check_const_literal_range(v as u128, it, false, *pos)?;
+                        }
+                        (it.wrap(v), Some(it))
+                    }
                     None => (v, None),
                 })
             }
@@ -10686,6 +10954,24 @@ impl Program {
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
                 let it = It::of_name(&target);
+                if target == "bool" {
+                    let (value, actual) = eval(x, depth, None)?;
+                    if actual == Some(It::BOOL) {
+                        return boolean(value != 0);
+                    }
+                    return Err("cannot cast this scalar constant to `bool`".into());
+                }
+                if target == "char" {
+                    let byte = It::of_name("u8");
+                    let (value, actual) = eval(x, depth, byte)?;
+                    if actual == byte || actual == Some(It::CHAR) {
+                        return Ok((value, Some(It::CHAR)));
+                    }
+                    return Err("cannot cast this scalar constant to `char`".into());
+                }
+                if env.is_some() && it.is_none() {
+                    return Err("unsupported cast target in scalar constant".into());
+                }
                 if it.is_none() && crate::ast_consteval::PROMOTING_REFERENCE.get() {
                     return Err("noninteger scalar cast needs ordinary constant lowering".into());
                 }
@@ -10701,19 +10987,35 @@ impl Program {
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
             Expr::Block(None, _, b) => match b.stmts.as_slice() {
                 [crate::parse::Stmt::Expr(x, false)] => eval(x, depth, want),
-                _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false),
+                _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false, env),
             },
+            // Generic scalar calls must keep references distinct from their referents.
+            Expr::Ref(..) if env.is_some() => Err("reference is not a scalar constant".into()),
             Expr::Ref(false, x) => eval(x, depth, want),
             Expr::If(c, t, Some(els)) => {
                 let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
                     [crate::parse::Stmt::Expr(x, false)] => Some(x.clone()),
                     _ => None,
                 };
-                // (of this text: eval_t, which keeps an E0080's place, not eval_const)
-                let c = eval(c, depth, None)?.0;
                 let x = tail(t).ok_or("unsupported expression in constant")?;
-                // (both arms are one type: `if true { !0 } else { 1u8 }` is a u8's !0; the other arm is not evaluated)
                 let want = want.or_else(|| self.static_ty(&x)).or_else(|| self.static_ty(els));
+                if let Some(env) = env {
+                    let target = want.and_then(|kind| Ty::prim(kind.name()));
+                    if let (Some(yes), Some(no)) = (self.const_operand_ty(&x, env, target), self.const_operand_ty(els, env, target))
+                        && yes != no
+                    {
+                        return Err(placed_at("incompatible branches in constant argument".into(), crate::parse::expr_pos(els)));
+                    }
+                }
+                // (of this text: eval_t, which keeps an E0080's place, not eval_const)
+                let (c, condition) = eval(c, depth, None)?;
+                if env.is_some() && condition != Some(It::BOOL) {
+                    return Err("condition in a constant argument must be bool".into());
+                }
+                if env.is_some() {
+                    self.check_skipped_const_ops(if c != 0 { els } else { &x })?;
+                }
+                // (both arms are one type: `if true { !0 } else { 1u8 }` is a u8's !0; the other arm is not evaluated)
                 if c != 0 { eval(&x, depth, want) } else { eval(els, depth, want) }
             }
             Expr::Match(scrutinee, arms) if arms.iter().all(|arm| arm.guard.is_none() && const_scalar_pattern(&arm.pat)) => {
@@ -10738,6 +11040,20 @@ impl Program {
                 }
                 let arm = selected.ok_or("non-exhaustive match in constant")?;
                 let want = want.or_else(|| arms.iter().find_map(|candidate| self.static_ty(&candidate.body)));
+                if let Some(env) = env {
+                    let target = want.and_then(|kind| Ty::prim(kind.name()));
+                    let mut common = None;
+                    for candidate in arms {
+                        if !std::ptr::eq(candidate, arm) {
+                            self.check_skipped_const_ops(&candidate.body)?;
+                        }
+                        let Some(ty) = self.const_operand_ty(&candidate.body, env, target).filter(|ty| *ty != Ty::Never) else { continue };
+                        if common.is_some_and(|previous| previous != ty) {
+                            return Err(placed_at("incompatible match arms in constant argument".into(), crate::parse::expr_pos(&candidate.body)));
+                        }
+                        common = Some(ty);
+                    }
+                }
                 eval(&arm.body, depth + 1, want)
             }
             // (an untyped local of a block: its expression at the wanted type, once per type)
@@ -10810,6 +11126,14 @@ impl Program {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 let seg = p.segs.last().unwrap();
                 let crate::parse::GArg::Ty(t) = &seg.args[0] else { return Err("size_of needs a type".into()) };
+                if let Some(env) = env
+                    && let Ok(syntax) = crate::ast_types::tysyn(t, None)
+                    && let Ok(resolved) = self.resolve_env(&syntax, env)
+                    && let Some((size, align)) = self.known_size_align(resolved, 0)
+                {
+                    let value = if seg.name == "align_of" { align.max(1) } else { size };
+                    return Ok((value as i128, It::of_name("usize")));
+                }
                 // (a pointer to a slice, a str or a trait object is two words; its alignment is one word's)
                 // (and to a struct with an unsized tail (`*const Tail<[u8]>`), by its resolved type)
                 let fat = |i: &crate::parse::Ty| {
@@ -10885,6 +11209,9 @@ impl Program {
                 }
                 Ok((to.wrap(value), Some(to)))
             }
+            Expr::Call(f, args) if let Expr::Path(None, path) = strip_parens(f)
+                && let Some(result) = self.generic_scalar_const_call(path, args, depth, want, env)
+            => result,
             // A scalar const function's body with its parameters bound.
             Expr::Call(f, args) if let Expr::Path(None, p) = strip_parens(f)
                 && let Some(name) = self.const_fn_name(p)
@@ -10930,7 +11257,7 @@ impl Program {
                 let rt = int_of(&rt);
                 // (its places are in the body's text, not the source's: an E0080 there is at the call, as rustc's
                 // `evaluation of `X` failed inside this call`)
-                let (v, t) = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true).map_err(|e| placed_at(unplaced(e), p.pos))?;
+                let (v, t) = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true, None).map_err(|e| placed_at(unplaced(e), p.pos))?;
                 match rt.or(t).or(want) {
                     Some(it) => Ok((it.wrap(v), Some(it))),
                     None => un(v),
@@ -10984,8 +11311,17 @@ impl Program {
             }
             // (`-` of a literal is the negative literal: `-128i8` is i8::MIN, and so is `-(128i8)`; `-i8::MIN` overflows)
             Expr::Unary(op, x, _) if op == "-" && matches!(strip_parens(x), Expr::Lit(..)) => {
-                let Expr::Lit(t, _) = strip_parens(x) else { unreachable!() };
+                let Expr::Lit(t, pos) = strip_parens(x) else { unreachable!() };
+                if env.is_some() && const_float_literal(t) {
+                    return Err(placed_at("expected an integer or boolean constant".to_string(), *pos));
+                }
                 let raw = lit_int(t).ok_or("not an integer constant")?;
+                if env.is_some() && t.starts_with(|c: char| c.is_ascii_digit())
+                    && let Some(it) = self.static_ty(x).or(want).filter(|it| it.signed)
+                {
+                    self.check_const_literal_range(raw as u128, it, true, *pos)?;
+                    return Ok((it.wrap(raw.wrapping_neg()), Some(it)));
+                }
                 let (_, it) = eval(x, depth, want)?;
                 match it {
                     Some(it) if it == It::BOOL => Err("unsupported negation of a boolean constant".into()),
@@ -10996,13 +11332,38 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
+                if op == "*" && env.is_some() {
+                    match strip_parens(x) {
+                        Expr::Ref(false, inner) => return eval(inner, depth + 1, want),
+                        Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty()
+                            && let Some(ty) = self.const_reference_type(&p.segs[0].name) =>
+                        {
+                            let kind = match ty {
+                                Ty::Bool => Some(It::BOOL),
+                                Ty::Char => Some(It::CHAR),
+                                _ => It::of_ty(ty),
+                            };
+                            if let Some(kind) = kind {
+                                let (value, _) = self.const_int_t(&p.segs[0].name, depth + 1)?;
+                                return Ok((kind.wrap(value), Some(kind)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if op == "*" && let Some(pointee) = self.const_array_pointee(x, *sp, depth + 1) {
                     let (part, other, element) = pointee?;
                     let result = eval(&part, depth + 1, It::of_ty(element).or(want));
                     return if other { result.map_err(unplaced) } else { result };
                 }
+                if op == "*" && let Some(env) = env
+                    && self.const_operand_ty(x, env, None).is_some_and(|ty| !matches!(ty, Ty::Ref(..) | Ty::Ptr(..)))
+                {
+                    return Err("cannot dereference a non-pointer constant (E0614)".into());
+                }
                 let (v, t) = eval(x, depth, want)?;
                 match (op.as_str(), t) {
+                    ("!" | "-", Some(ty)) if ty == It::CHAR => Err("unsupported operator on a character constant".into()),
                     ("!", Some(ty)) if ty == It::BOOL => boolean(v == 0),
                     ("-", Some(ty)) if ty == It::BOOL => Err("unsupported negation of a boolean constant".into()),
                     // (`-` of a typed value: checked (`-i8::MIN` is E0080); of an unsigned one, an error as rustc's)
@@ -11045,6 +11406,12 @@ impl Program {
                         return Err("expected a boolean constant".into());
                     }
                     if (op == "&&") == (lv == 0) {
+                        if let Some(env) = env {
+                            self.check_skipped_const_ops(r)?;
+                            if self.const_operand_ty(r, env, Some(Ty::Bool)) != Some(Ty::Bool) {
+                                return Err("expected a boolean constant".into());
+                            }
+                        }
                         return boolean(op == "||");
                     }
                     let (rv, rt) = eval(r, depth, None)?;
@@ -11080,6 +11447,11 @@ impl Program {
                 let common = if shift { ow.or_else(|| self.static_ty(l)) } else { ow.or_else(|| self.static_ty(l)).or_else(|| self.static_ty(r)) };
                 let l0 = eval(l, depth, common)?;
                 let r0 = eval(r, depth, if shift { None } else { common })?;
+                if (l0.1 == Some(It::CHAR) || r0.1 == Some(It::CHAR))
+                    && !(cmp && l0.1 == r0.1)
+                {
+                    return Err("unsupported operator on a character constant".into());
+                }
                 // (an unsuffixed operand is the other's type, evaluated as it: in `!0 & 7u8` the `!0` is a u8's)
                 let mutual = !shift && !matches!(op, "&&" | "||");
                 let l1 = if mutual && l0.1.is_none() && r0.1.is_some() { eval(l, depth, r0.1)? } else { l0 };
@@ -11088,7 +11460,7 @@ impl Program {
                 // (two operands of different integer types: `i8::MAX + 1u8` is rustc's E0308, not an overflow)
                 if !shift {
                     if let (Some(a), Some(b)) = (lt, rt) {
-                        if a != b {
+                        if a != b || (env.is_some() && a.name() != b.name()) {
                             return Err(format!("mismatched types: expected `{}`, found `{}`", a.name(), b.name()));
                         }
                     }
@@ -11187,7 +11559,13 @@ impl Program {
                     },
                 }
             }
-            Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => self.const_int_t(&p.segs[0].name, depth),
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                let name = &p.segs[0].name;
+                if env.is_some() && self.const_reference_type(name).is_some() {
+                    return Err("reference is not a scalar constant".into());
+                }
+                self.const_int_t(name, depth)
+            }
             Expr::Path(Some(owner), p) if p.segs.len() == 1
                 && let Some(ty) = crate::ast_types::tysyn(owner, None).ok()
                     .and_then(|syn| self.resolve_env(&syn, env.unwrap_or(&TyEnv::default())).ok())
@@ -11305,7 +11683,7 @@ impl Program {
                 && types.is_empty() && let [rhs] = args.as_slice() =>
             {
                 let (left, Some(ty)) = eval(recv, depth, None)? else { return Err("expected an unsigned integer receiver".into()) };
-                if ty.signed || ty == It::BOOL {
+                if ty.signed || ty == It::BOOL || ty == It::CHAR {
                     return Err("expected an unsigned integer receiver".into());
                 }
                 let argument = It { signed: true, ..ty };
@@ -11325,6 +11703,9 @@ impl Program {
             }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
+                if t == Some(It::CHAR) {
+                    return Err(format!("unsupported method `{m}` in constant"));
+                }
                 if t == Some(It::U8) && args.is_empty() {
                     let byte = v as u8;
                     match m.as_str() {
@@ -11340,7 +11721,12 @@ impl Program {
                 let u32t = Some(It::U32);
                 // (an argument is its parameter's type: `pow`'s exponent a u32, `min` / `max`'s the receiver's)
                 let aw = if matches!(m.as_str(), "pow" | "rotate_left" | "rotate_right") { u32t } else { t };
-                let a: Vec<i128> = args.iter().map(|x| Ok(eval(x, depth, aw)?.0)).collect::<R<Vec<i128>>>()?;
+                let a: Vec<i128> = args.iter().map(|argument| match (env, aw) {
+                    (Some(env), Some(kind)) => self.typed_const_argument(
+                        argument, kind, depth + 1, "mismatched argument type in constant method call", Some(env),
+                    ),
+                    _ => eval(argument, depth, aw).map(|(value, _)| value),
+                }).collect::<R<Vec<_>>>()?;
                 Ok(match (m.as_str(), a.as_slice()) {
                     ("is_multiple_of", [rhs]) if unsigned && t != Some(It::BOOL) => {
                         let rhs = *rhs as u128;
@@ -11644,6 +12030,7 @@ impl Program {
             }
             Expr::Path(None, p) if p.segs.len() == 2 => match (Ty::prim(&p.segs[0].name).or_else(|| Ty::prim(&self.prim_of_name(&p.segs[0].name))), p.segs[1].name.as_str()) {
                 (Some(_), "BITS") => Some(It::U32),
+                (Some(Ty::Char), _) => Some(It::CHAR),
                 (Some(t), _) => It::of_ty(t),
                 _ => None,
             },
@@ -11669,6 +12056,7 @@ impl Program {
             v,
             match name {
                 "BITS" | "RADIX" | "MANTISSA_DIGITS" | "DIGITS" => Some(It::U32),
+                _ if t == Ty::Char => Some(It::CHAR),
                 _ if t.is_float() => Some(It::I32),
                 _ => It::of_ty(t),
             },
@@ -18818,6 +19206,9 @@ pub(crate) fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate
         let text = if v == 0 { "false" } else { "true" };
         return Expr::Lit(text.to_string(), pos);
     }
+    if t == Some(It::CHAR) && let Some(character) = u32::try_from(v).ok().and_then(char::from_u32) {
+        return Expr::Lit(format!("{character:?}"), pos);
+    }
     let sfx = t.map(|it| it.name()).unwrap_or("");
     // (a u128 past i128::MAX is held as a negative bit pattern: its literal is the unsigned value)
     if t.is_some_and(|it| it.bits == 128 && !it.signed) {
@@ -18922,6 +19313,14 @@ fn const_scalar_pattern(pattern: &crate::parse::Pat) -> bool {
     }
 }
 
+fn const_float_literal(text: &str) -> bool {
+    match crate::lit::lit(text) {
+        Some(crate::lit::Lit::Float(_)) => true,
+        Some(crate::lit::Lit::Int(literal)) => matches!(literal.suffix(), "f32" | "f64"),
+        _ => false,
+    }
+}
+
 fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)]) -> crate::parse::Expr {
     use crate::parse::Expr;
     let r = |x: &Expr| Box::new(subst_consts(x, env));
@@ -18946,6 +19345,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Unary(op, x, s) => Expr::Unary(op.clone(), r(x), *s),
         Expr::Binary(op, a, b, s) => Expr::Binary(op.clone(), r(a), r(b), *s),
         Expr::Cast(x, t) => Expr::Cast(r(x), t.clone()),
+        Expr::Ref(mutable, referent) => Expr::Ref(*mutable, r(referent)),
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
         Expr::Array(elements) => Expr::Array(elements.iter().map(|element| subst_consts(element, env)).collect()),
