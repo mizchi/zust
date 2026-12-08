@@ -2670,6 +2670,8 @@ compile-fail	did_you_mean/compatible-variants-in-pat.rs
 compile-fail	did_you_mean/compatible-variants.rs
 compile-fail	did_you_mean/expect-instead-of-unwrap.rs
 compile-fail	did_you_mean/issue-103909.rs
+compile-fail	did_you_mean/issue-105225-named-args.rs
+compile-fail	did_you_mean/issue-105225.rs
 compile-fail	did_you_mean/issue-114112.rs
 compile-fail	did_you_mean/issue-31424.rs
 compile-fail	did_you_mean/issue-34126.rs
@@ -3438,6 +3440,7 @@ compile-fail	feature-gates/trace_macros-gate.rs
 compile-fail	ffi/extern-static-mut-slice-54410.rs
 run-pass	ffi/ffi-struct-size-alignment.rs
 run-pass	float/minmax.rs
+compile-fail	fmt/closing-brace-as-fill.rs
 run-pass	fmt/debug-single-call.rs
 compile-fail	fmt/format-args-argument-span.rs
 compile-fail	fmt/format-args-capture-issue-102057.rs
@@ -3464,6 +3467,7 @@ compile-fail	fmt/issue-104142.rs
 run-pass	fmt/issue-23781.rs
 compile-fail	fmt/issue-75307.rs
 compile-fail	fmt/issue-86085.rs
+compile-fail	fmt/issue-89173.rs
 compile-fail	fmt/issue-91556.rs
 check-pass	fmt/nested-awaits-issue-122674.rs
 compile-fail	fmt/no-inline-literals-out-of-range.rs
@@ -4346,6 +4350,7 @@ check-pass	imports/overwritten-extern-flag-ambig.rs
 check-pass	imports/overwritten-glob-ambig.rs
 compile-fail	imports/private-import-nested-suggestion-156060.rs
 compile-fail	imports/private-import-suggestion-relative.rs
+compile-fail	imports/pub-reexport-empty.rs
 run-pass	imports/reexport-star.rs
 compile-fail	imports/reexports.rs
 compile-fail	imports/resolve_self_super_hint.rs
@@ -4804,6 +4809,7 @@ compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-not-foreign-fn.rs
 compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-too-many-arguments.rs
 build-pass	linkage-attr/unreferenced-used-static-issue-127052.rs
 check-pass	lint/ambiguous_wide_pointer_comparisons_suggestions.rs
+compile-fail	lint/anonymous-reexport.rs
 check-pass	lint/break-with-label-and-unsafe-block.rs
 build-pass	lint/clashing-extern-fn-issue-130851.rs
 check-pass	lint/clashing-extern-fn-recursion.rs
@@ -5242,7 +5248,10 @@ compile-fail	macros/failed-to-reparse-issue-139445.rs
 run-pass	macros/for-loop-macro-rules-hygiene.rs
 check-pass	macros/format-args-temporaries.rs
 compile-fail	macros/format-empty-block-unit-tuple-suggestion-130170.rs
+compile-fail	macros/format-foreign-dollar-without-spec.rs
+compile-fail	macros/format-foreign.rs
 compile-fail	macros/format-parse-errors.rs
+compile-fail	macros/format-unused-lables.rs
 compile-fail	macros/global-asm.rs
 run-pass	macros/html-literals.rs
 compile-fail	macros/invalid-fragment-specifier.rs
@@ -5409,6 +5418,7 @@ check-pass	macros/none-delim-lookahead.rs
 check-pass	macros/out-of-scope-macro-calls-lint-registered.rs
 check-pass	macros/panic-temporaries.rs
 compile-fail	macros/paren-or-brace-expected.rs
+compile-fail	macros/println-percent-prefix-num-issue-125002.rs
 check-pass	macros/pub-item-inside-macro.rs
 check-pass	macros/pub-method-inside-macro.rs
 compile-fail	macros/recovery-allowed.rs
@@ -8731,6 +8741,7 @@ compile-fail	suggestions/missing-bound-in-derive-copy-impl-2.rs
 compile-fail	suggestions/missing-bound-in-derive-copy-impl-3.rs
 compile-fail	suggestions/missing-bound-in-derive-copy-impl.rs
 compile-fail	suggestions/missing-bound-in-manual-copy-impl.rs
+compile-fail	suggestions/missing-format-specifiers-issue-68293.rs
 compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
 compile-fail	suggestions/missing-lt-for-hrtb.rs
 compile-fail	suggestions/missing-semicolon.rs
@@ -9962,6 +9973,7 @@ check-pass	use/use-mod/use-mod-5.rs
 check-pass	use/use-mod/use-mod-6.rs
 compile-fail	use/use-mod/use-mod.rs
 compile-fail	use/use-nested-groups-error.rs
+compile-fail	use/use-nested-groups-unused-imports.rs
 compile-fail	use/use-paths-as-items.rs
 compile-fail	use/use-self-type.rs
 compile-fail	use/use-super-in-middle.rs

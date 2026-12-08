@@ -1923,6 +1923,30 @@ fn unused_import_after_attributes() {
 }
 
 #[test]
+fn unused_imports_without_bindings() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (src, expected) in [
+        ("mod m {}\npub use m::*;", Some((3, "m::*"))),
+        ("mod m { const HIDDEN: u8 = 0; }\npub use m::*;", Some((3, "m::*"))),
+        ("mod m { pub struct Kept; }\npub use m::*;", None),
+        ("mod m { pub use std::fs::*; }\npub use m::*;", None),
+        ("mod m { pub mod n {} }\nuse m::{n::{}};", Some((3, "n::{}"))),
+        ("mod m { pub trait T {} }\npub use m::T as _;", None),
+        ("mod m { pub struct S; }\npub use m::S as _;", Some((3, "m::S as _"))),
+        ("mod m { pub struct S; }\n#[allow(unused_imports)] pub use m::S as _;", None),
+        ("#[allow(unused_imports)] mod m { pub mod n {} pub use n::*; }", None),
+        ("#[allow(unused_imports)] mod m { pub mod n {} #[deny(unused_imports)] pub use n::*; }", Some((2, "n::*"))),
+    ] {
+        let source = format!("#![deny(unused_imports)]\n{src}\nfn main() {{}}");
+        let diagnostics = session.check(&source);
+        let first = diagnostics.first().map(|d| (d.line, d.msg.clone()));
+        assert_eq!(first, expected.map(|(line, name)| (line, format!("unused import: `{name}`"))), "{source}");
+    }
+    let diagnostics = session.check("mod m {}\n#[deny(unused_imports)]\npub use m::*;\nfn main() {}");
+    assert_eq!(diagnostics.first().map(|d| (d.line, d.msg.as_str())), Some((3, "unused import: `m::*`")));
+}
+
+#[test]
 fn must_use_discarded_values() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     for (statement, message) in [
@@ -3400,10 +3424,40 @@ fn format_string_errors_at_their_char() {
     assert_eq!(first(r##"let _ = format!(r#"{ \n"#);"##), at(26, "expected `}`, found `\\`"), "raw");
     assert_eq!(first(r#"let _ = format!("{ }", 1);"#), None, "white space only");
     assert_eq!(first(r#"let _ = format!("{x }", x = 1);"#), None, "white space after");
+    assert_eq!(first(r#"let _ = format!("{:}>3}", 2);"#), None, "closing brace as fill");
     // (a line continuation: the next line's char)
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let d = s.check("fn main() {\n    let _ = format!(\"  \\\n    { \\\n    b\");\n}\n");
     assert_eq!(d.first().map(|d| (d.line, d.msg.clone())), Some((4, "invalid format string: expected `}`, found `b`".to_string())), "continuation");
+}
+
+#[test]
+fn formatting_macros_report_unused_explicit_arguments() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (body, error) in [
+        (r#"println!("{}",
+    1,
+    2);"#, Some((4, "argument never used"))),
+        (r#"println!("text",
+    first = 1,
+    second = 2);"#, Some((3, "multiple unused formatting arguments"))),
+        (r#"println!("{used}", used = 1, extra = 2);"#, Some((2, "named argument never used"))),
+        (r#"let x = 1; println!("{x}", x);"#, Some((2, "redundant argument"))),
+        (r#"let x = 1; let y = 2; println!("{x} {y}", x, y);"#, Some((2, "redundant arguments"))),
+        (r#"let x = 1; println!("{1}", x, x = 2);"#, Some((2, "argument never used"))),
+        (r#"println!("{x}", x = 1, x = 2);"#, Some((2, "duplicate argument named `x`"))),
+        (r#"println!("{0} {0}", 1);"#, None),
+        (r#"println!("{0:1$}", 1, 3usize);"#, None),
+        (r#"println!("{0}", named = 1);"#, None),
+        (r#"println!("{:0$}", 3usize);"#, None),
+        (r#"println!("{:.*}", 2usize, 1.0);"#, None),
+        (r#"let width = 3usize; println!("{value:width$}", value = 1);"#, None),
+    ] {
+        let src = format!("fn main() {{\n{body}\n}}");
+        let diagnostics = session.check(&src);
+        let first = diagnostics.first().map(|d| (d.line, d.msg.as_str()));
+        assert_eq!(first, error, "{src}");
+    }
 }
 
 #[test]

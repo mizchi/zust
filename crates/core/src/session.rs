@@ -1683,8 +1683,10 @@ impl Session {
         // as rustc reports a syntax error first. And the fields modules may not read, for the type check's E0616)
         let mut fpriv: Option<Box<crate::program::FieldPriv>> = None;
         let mut late_err: Option<String> = None;
+        let mut unused_import = None;
         if let Some(toks) = &src0_toks {
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err, None) {
+            let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err, None, import_lint) {
                 return Err(e);
             }
         }
@@ -2676,6 +2678,9 @@ impl Session {
             if let Some((line, col, msg)) = first_unused_import(&src, &items[..user_src], own_lines, imports_denied, warn_denied) {
                 return Err(format!("{line}:{col}: {msg}"));
             }
+        }
+        if let Some(e) = unused_import {
+            return Err(e);
         }
         // (naming lints: the first item whose name breaks its case convention)
         if deny_style.iter().any(|&d| d) && self.ctx.lib.is_none() {
@@ -8119,28 +8124,39 @@ struct PItem<'a> {
     at: usize,
 }
 
-/// The paths of a `use` tree that starts at token `k`, each as the tokens of its segments (`use a::{b, c::d}`: [a, b],
-/// [a, c, d]; a glob or a `self` gives the module's path, and `globs` which leaves those are: 1 a `self`, 2 a glob),
-/// and the token past the tree
+struct UseLeaf {
+    segs: Vec<usize>,
+    glob: u8,
+    /// Tokens of the written subtree, excluding a shared prefix.
+    start: usize,
+    end: usize,
+}
+
+/// The paths of a `use` tree (`use a::{b, c::d}`: [a, b], [a, c, d]) and the token past the tree.
+/// A `self` (1), a glob (2), or an empty group (3) gives the preceding path.
 fn use_leaves(
     b: &[u8],
     toks: &[(u8, usize, usize)],
     close: &[usize],
     k: usize,
     prefix: &mut Vec<usize>,
-    out: &mut Vec<Vec<usize>>,
-    globs: &mut Vec<u8>,
+    out: &mut Vec<UseLeaf>,
+    mut empty: Option<&mut Vec<UseLeaf>>,
 ) -> usize {
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
     let is_id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     let depth = prefix.len();
+    let start = k;
     let mut k = k;
     let end = loop {
         if t(k) == b"{" {
             let Some(&e) = close.get(k).filter(|&&e| e != usize::MAX) else { break k };
+            if e == k + 1 && let Some(empty) = empty.as_mut() {
+                empty.push(UseLeaf { segs: prefix.clone(), glob: 3, start, end: e + 1 });
+            }
             let mut j = k + 1;
             while j < e {
-                j = use_leaves(b, toks, close, j, prefix, out, globs);
+                j = use_leaves(b, toks, close, j, prefix, out, empty.as_deref_mut());
                 if t(j) != b"," {
                     break;
                 }
@@ -8149,8 +8165,7 @@ fn use_leaves(
             break e + 1;
         }
         if t(k) == b"*" {
-            out.push(prefix.clone());
-            globs.push(2);
+            out.push(UseLeaf { segs: prefix.clone(), glob: 2, start, end: k + 1 });
             break k + 1;
         }
         if !is_id(k) {
@@ -8162,16 +8177,14 @@ fn use_leaves(
             k = s + 3;
             continue;
         }
-        if t(s) == b"self" {
-            out.push(prefix.clone());
-            globs.push(1);
-        } else {
-            let mut p = prefix.clone();
-            p.push(s);
-            out.push(p);
-            globs.push(0);
+        let mut segs = prefix.clone();
+        let glob = u8::from(t(s) == b"self");
+        if glob == 0 {
+            segs.push(s);
         }
-        break if t(s + 1) == b"as" { s + 3 } else { s + 1 };
+        let end = if t(s + 1) == b"as" { s + 3 } else { s + 1 };
+        out.push(UseLeaf { segs, glob, start, end });
+        break end;
     };
     prefix.truncate(depth);
     end
@@ -8194,7 +8207,7 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
         }
     };
     let mut ambiguous = false;
-    let _ = private_path(src, tokens, externs, edition < 2018, &mut None, &mut None, Some(&mut ambiguous));
+    let _ = private_path(src, tokens, externs, edition < 2018, &mut None, &mut None, Some(&mut ambiguous), None);
     ambiguous
 }
 
@@ -8217,6 +8230,7 @@ fn private_path(
     fpriv: &mut Option<Box<crate::program::FieldPriv>>,
     late: &mut Option<String>,
     entry: Option<&mut bool>,
+    unused: Option<&mut Option<String>>,
 ) -> Option<String> {
     let b = src.as_bytes();
     let n = toks.len();
@@ -8342,26 +8356,26 @@ fn private_path(
                 b"const" if is_id(k + 1) && t(k + 1) != b"_" => item = Some((k + 1, "constant")),
                 b"static" if is_id(k + 1) => item = Some((if t(k + 1) == b"mut" { k + 2 } else { k + 1 }, "static")),
                 b"use" => {
-                    let (mut prefix, mut leaves, mut kinds) = (vec![], vec![], vec![]);
+                    let (mut prefix, mut leaves) = (vec![], vec![]);
                     let mut j = k + 1;
                     if t(j) == b":" && t(j + 1) == b":" {
                         j += 2;
                     }
-                    let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, &mut kinds);
+                    let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, None);
                     imp_at.insert(k, im.len());
-                    for (l, &g) in leaves.iter().zip(&kinds) {
+                    for UseLeaf { segs: l, glob: g, .. } in leaves {
                         let name = match (g, l.last()) {
                             (2, _) | (_, None) => &b""[..],
                             (_, Some(&x)) if t(x + 1) == b"as" => t(raw(x + 2)),
                             (_, Some(&x)) => t(x),
                         };
-                        im.push(PImport { name, segs: l.clone(), glob: g, vis: vis.clone(), root: injected || j != k + 1 });
                         if let Some(&last) = l.last() {
                             bound.insert(t(last));
                             if g != 2 {
                                 bn.insert(t(last));
                             }
                         }
+                        im.push(PImport { name, segs: l, glob: g, vis: vis.clone(), root: injected || j != k + 1 });
                         ended |= g == 2;
                     }
                     // (`use a::b as c;`: c)
@@ -8657,7 +8671,17 @@ fn private_path(
     // or a glob of `self` / `super` / `crate`)
     let cycle_on = !unknown_mods && imps.iter().flatten().any(|x| x.glob == 0 && x.segs.len() >= 2 && !matches!(x.vis, PVis::Priv))
         || !unknown_mods && imps.iter().flatten().any(|x| x.glob == 2 && x.segs.first().is_some_and(|&f| matches!(t(f), b"self" | b"super" | b"crate")));
-    let mut amb = (amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || reexp_on || cycle_on || !ctor_names.is_empty()).then(|| Ambiguity {
+    // Only a deny or forbid can turn an unused import into an error.
+    let import_levels = if unused.is_some() && !unknown_mods && !imp_at.is_empty() && src.contains('#')
+        && (src.contains("unused") || src.contains("warnings"))
+        && (src.contains("deny") || src.contains("forbid"))
+    {
+        let levels = parens::crate_levels_in_group(src, "unused_imports", "unused", (1, false));
+        parens::levels_around(src, 0, "unused_imports", true).map(|around| (levels, around))
+    } else {
+        None
+    };
+    let make_resolver = || Ambiguity {
         b,
         toks,
         close: &close,
@@ -8682,7 +8706,8 @@ fn private_path(
             .collect(),
         cycles: vec![],
         unknown: false,
-    });
+    };
+    let mut amb = (amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || reexp_on || cycle_on || !ctor_names.is_empty()).then(make_resolver);
     // (the names a glob may bring: the program's items, enum variants and import names; for E0451 alone, the names a
     // literal's path starts with: those structs' and the modules')
     let mut amb_names: FxSet<&[u8]> = FxSet::default();
@@ -8787,6 +8812,7 @@ fn private_path(
     };
     // (each module's own tokens, past its child modules and its item-level macros, for the paths in them)
     let mut found: Option<(usize, String)> = None;
+    let mut lint_uses = Vec::new();
     let mut found_late: Option<(usize, String)> = None;
     let mut keep_late = |at: usize, msg: String| {
         if found_late.as_ref().is_none_or(|f| at < f.0) {
@@ -8864,17 +8890,24 @@ fn private_path(
                 if lead {
                     j += 2;
                 }
-                let (mut prefix, mut leaves, mut kinds) = (vec![], vec![], vec![]);
-                let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, &mut kinds);
+                let (mut prefix, mut leaves) = (vec![], vec![]);
+                let check_unused = import_levels.as_ref().is_some_and(|(crate_levels, around)| {
+                    let mut levels = *crate_levels;
+                    parens::apply_surrounding(&mut levels, around, toks[k].1);
+                    parens::denied(levels) && imp_at.contains_key(&k)
+                });
+                let mut empty = Vec::new();
+                let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, check_unused.then_some(&mut empty));
                 if !lead || injected {
-                    for (l, &g) in leaves.iter().zip(&kinds).filter(|(l, _)| !l.is_empty()) {
-                        keep(check(m, l, injected, true, g));
+                    for UseLeaf { segs: l, glob: g, .. } in leaves.iter().filter(|leaf| !leaf.segs.is_empty()) {
+                        keep(check(m, l, injected, true, *g));
                         keep(super_depth(m, l));
                     }
                 }
                 // (E0603 of a private import on the path; E0364 / E0365: a re-export wider than what it names)
                 if let (Some(a), Some(&j0)) = (amb.as_mut(), imp_at.get(&k)) {
-                    for (li, (l, &g)) in leaves.iter().zip(&kinds).enumerate() {
+                    for (li, leaf) in leaves.iter().enumerate() {
+                        let (l, g) = (&leaf.segs, leaf.glob);
                         let Some(imp) = imps[m].get(j0 + li) else { continue };
                         if l.is_empty() {
                             continue;
@@ -8899,7 +8932,8 @@ fn private_path(
                 }
                 // (E0659: an import of the module, resolved without itself)
                 if let (Some(a), Some(&j0), true) = (amb.as_mut(), imp_at.get(&k), amb_on) {
-                    for (li, (l, &g)) in leaves.iter().zip(&kinds).enumerate() {
+                    for (li, leaf) in leaves.iter().enumerate() {
+                        let (l, g) = (&leaf.segs, leaf.glob);
                         if l.is_empty() || imps[m].len() <= j0 + li {
                             continue;
                         }
@@ -8912,6 +8946,9 @@ fn private_path(
                             _ => {}
                         }
                     }
+                }
+                if check_unused {
+                    lint_uses.push((m, imp_at[&k], injected || lead, leaves, empty));
                 }
                 k = end.max(k + 1);
                 continue;
@@ -9109,6 +9146,33 @@ fn private_path(
         *entry = resolver.lookup(0, b"main", 0, 2).is_some_and(|defs| ambiguous_in(&defs, 2));
     }
     *late = found_late.map(place);
+    if found.is_none() && !lint_uses.is_empty() && let Some(unused) = unused
+    {
+        let mut resolver = make_resolver();
+        let mut first: Option<UseLeaf> = None;
+        for (m, j0, root, leaves, empty) in lint_uses {
+            for (i, leaf) in leaves.into_iter().enumerate() {
+                let anonymous = t(leaf.end - 2) == b"as" && t(leaf.end - 1) == b"_";
+                if !leaf.segs.is_empty() && first.as_ref().is_none_or(|earlier| leaf.start < earlier.start)
+                    && resolver.unused_import_leaf(m, j0 + i, anonymous, externs.is_empty())
+                {
+                    first = Some(leaf);
+                }
+            }
+            for leaf in empty {
+                if first.as_ref().is_none_or(|earlier| leaf.start < earlier.start)
+                    && (leaf.segs.is_empty() || matches!(resolver.path(m, &leaf.segs, root, 1), APath::Defs(defs) if !defs.is_empty() && !ambiguous_in(&defs, 1)))
+                {
+                    first = Some(leaf);
+                }
+            }
+        }
+        if let Some(leaf) = first
+            && let Some((_, _, last)) = toks.get(leaf.end - 1)
+        {
+            *unused = Some(place((leaf.start, format!("unused import: `{}`", &src[toks[leaf.start].1..*last]))));
+        }
+    }
     found.map(place)
 }
 
@@ -9682,6 +9746,30 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
             _ => None,
         }
     }
+    /// A glob is unused when its target has no importable names. An anonymous import
+    /// of a known non-trait brings no name or trait methods into scope.
+    fn unused_import_leaf(&mut self, cur: usize, j: usize, anonymous: bool, no_externs: bool) -> bool {
+        match self.imps[cur][j].glob {
+            0 if anonymous => self.resolve_import(cur, j).is_some_and(|defs| {
+                !defs.is_empty()
+                    && defs.iter().all(|(_, def)| self.items[def.m as usize][def.i as usize].kind != "trait")
+            }),
+            2 if no_externs => {
+                self.busy_imp.push((cur, j));
+                let target = self.glob_target(cur, j);
+                self.busy_imp.pop();
+                match target {
+                    Some((m, None)) if m != cur && !self.opaque[m] => {
+                        !self.items[m].iter().any(|item| self.visible(m, &item.vis, cur))
+                            && !self.imps[m].iter().any(|imp| self.visible(m, &imp.vis, cur))
+                    }
+                    Some((m, Some(i))) => self.variants_at(self.items[m][i].at, self.mods[m].1).is_empty(),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
     /// the module (or the enum, as its module and item) a glob import of module `cur` reads
     fn glob_target(&mut self, cur: usize, j: usize) -> Option<(usize, Option<usize>)> {
         let segs = self.imps[cur][j].segs.clone();
@@ -10170,10 +10258,10 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                 }
                 b"use" if !braces.is_empty() && !matches!(self.t(k.wrapping_sub(1)), b":" | b".") => {
                     let o = *braces.last().unwrap();
-                    let (mut prefix, mut leaves, mut kinds) = (vec![], vec![], vec![]);
+                    let (mut prefix, mut leaves) = (vec![], vec![]);
                     let j = if self.t(k + 1) == b":" && self.t(k + 2) == b":" { k + 3 } else { k + 1 };
-                    use_leaves(self.b, self.toks, self.close, j, &mut prefix, &mut leaves, &mut kinds);
-                    for (l, &g) in leaves.iter().zip(&kinds) {
+                    use_leaves(self.b, self.toks, self.close, j, &mut prefix, &mut leaves, None);
+                    for UseLeaf { segs: l, glob: g, .. } in leaves {
                         let name = match (g, l.last()) {
                             (2, _) => &b""[..],
                             (_, Some(&x)) if self.t(x + 1) == b"as" => self.t(x + 2),
