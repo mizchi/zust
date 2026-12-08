@@ -1912,7 +1912,7 @@ impl Cx<'_> {
         }
         let mut vals = vec![];
         // (the type arguments the fields before have given, where the expected type is only a hint)
-        let mut hint_sol = sol.clone();
+        let mut hint_sol = (let_hint && inst.is_some()).then(|| sol.clone());
         for &(fi, e) in args {
             let exp = match inst {
                 Some(i) => Some(fields_of(self, i)[fi].1),
@@ -1922,10 +1922,10 @@ impl Cx<'_> {
             // v: `&mut T`): no coercion site, so a `&mut` place there is moved, not reborrowed (E0382 when it is used
             // after), as an argument for a type parameter of a fn is. Also where the expected type is an unannotated
             // `let`'s, which inference found: no coercion to it)
-            let param_field = if let_hint && inst.is_some() {
-                matches!(self.prog.partial_subst(gen_fields[fi].1, &hint_sol), Ty::Param(_))
+            let param_field = if let Some(hint) = &hint_sol {
+                matches!(gen_fields[fi].1, Ty::Param(_)) && matches!(self.prog.partial_subst(gen_fields[fi].1, hint), Ty::Param(_))
             } else {
-                exp.is_none() && matches!(self.prog.partial_subst(gen_fields[fi].1, &sol), Ty::Param(_))
+                exp.is_none() && matches!(gen_fields[fi].1, Ty::Param(_)) && matches!(self.prog.partial_subst(gen_fields[fi].1, &sol), Ty::Param(_))
             };
             let moved = self.bk_on() && param_field && matches!(strip_paren(e), Expr::Path(..) | Expr::Field(..));
             if moved {
@@ -1938,8 +1938,8 @@ impl Cx<'_> {
             if vt == Ty::Never {
                 return Ok((None, Ty::Never));
             }
-            if let_hint && inst.is_some() {
-                self.prog.match_ty(gen_fields[fi].1, vt, &mut hint_sol);
+            if let Some(hint) = &mut hint_sol {
+                self.prog.match_ty(gen_fields[fi].1, vt, hint);
             }
             // (a field's value is a coercion site: a place of a `&mut` where a reference is expected is reborrowed, and
             // the value holds the loan (`S { f: x }` with `f: &i32`, then `*x = 1` while it lives, E0506))
