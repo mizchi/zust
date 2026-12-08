@@ -3893,6 +3893,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             dur_ops = true;
             op_impls.extend(["Add", "Sub", "Mul", "Div", "AddAssign", "SubAssign"]);
             need.extend(["add", "sub", "mul", "div", "add_assign", "sub_assign"]);
+            if sc.has("*=") || need.contains("MulAssign") || need.contains("mul_assign") {
+                op_impls.push("MulAssign");
+                need.insert("mul_assign");
+            }
+            if sc.has("/=") || need.contains("DivAssign") || need.contains("div_assign") {
+                op_impls.push("DivAssign");
+                need.insert("div_assign");
+            }
         }
         for &i in PRELUDE_NON_HEADER_INDICES {
             if chosen[i] {
