@@ -3096,31 +3096,45 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             return if close_of[o] == usize::MAX { toks.len() } else { close_of[o] };
         }
     };
-    // (a name defined twice in one scope (`macro_rules! m` redefined further down) is one binding shadowed in place:
-    // it keeps its name, as before. Renamed are the names that different modules / blocks each define)
+    // A redefinition in the same scope is selected at the invocation's site, even when another macro
+    // produces the invocation by substituting a callback's name.
+    let mut textual = Vec::new();
+    let dependency_start = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
     dup.retain(|name, ds| {
         if original.is_some() && builtin(name).is_none() { return false; }
         if builtin(name).is_some() {
             // Dependency macros were imported into the root and can be called before their appended definitions.
-            let dep = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
-            ds.retain(|&d| !in_body[d] && toks[d].1 < dep);
+            ds.retain(|&d| !in_body[d] && toks[d].1 < dependency_start);
             return !ds.is_empty();
         }
-        let mut scopes: Vec<usize> = ds.iter().map(|&d| encl[d]).collect();
+        let mut scopes: Vec<usize> = ds.iter().filter(|&&d| !in_body[d]).map(|&d| encl[d]).collect();
         scopes.sort_unstable();
-        scopes.windows(2).all(|w| w[0] != w[1])
+        if scopes.windows(2).any(|w| w[0] == w[1]) {
+            // Appended dependency definitions are imports and their offsets do not define textual scope.
+            if ds.iter().any(|&d| toks[d].1 >= dependency_start) {
+                return false;
+            }
+            textual.push(*name);
+            ds.retain(|&d| !in_body[d]);
+        }
+        true
     });
     if dup.is_empty() {
         return None;
     }
     let ends: HashMap<usize, usize> = dup.values().flat_map(|v| v.iter().map(|&d| (d, scope_end(d)))).collect();
-    // Resolve a bare built-in name at the enclosing macro invocation's site.
-    let mut builtin_defs = HashMap::default();
+    let mut scoped_defs = HashMap::default();
     for (name, defs) in &dup {
-        let Some(kind) = builtin(name) else { continue };
+        let kind = if let Some(kind) = builtin(name) {
+            kind
+        } else if textual.contains(name) {
+            std::str::from_utf8(name).expect("macro names are UTF-8")
+        } else {
+            continue;
+        };
         for &definition in defs {
             let end = toks.get(ends[&definition]).map_or(text.len(), |t| t.1);
-            let index = origins.builtin_bindings.len();
+            let index = origins.scoped_bindings.len();
             let name = if exported_builtin.contains(&definition) {
                 kind.to_string()
             } else {
@@ -3128,8 +3142,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
                 while text.contains(&name) || original.is_some_and(|src| src.contains(&name)) { name.push('_'); }
                 name
             };
-            origins.builtin_bindings.push((origins.edits.len(), toks[definition].1, end, kind, name));
-            builtin_defs.insert(definition, index);
+            origins.scoped_bindings.push((origins.edits.len(), toks[definition].1, end, kind.to_owned(), name));
+            scoped_defs.insert(definition, index);
         }
     }
     // (a call has its brackets after the `!`: `m != 0` is a comparison; not a path's last segment `a::name!`)
@@ -3143,7 +3157,9 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     for k in 0..toks.len() {
         if in_body[k] && toks[k].0 == 0 && !opaque[k] && is_call(k) {
             if let Some(ds) = dup.get(tk(k)) {
-                if builtin(tk(k)).is_none() && !ds.iter().any(|&d| in_region(d, k)) && !unknown.contains(&tk(k)) {
+                if builtin(tk(k)).is_none() && !textual.contains(&tk(k))
+                    && !ds.iter().any(|&d| in_region(d, k)) && !unknown.contains(&tk(k))
+                {
                     unknown.push(tk(k));
                 }
             }
@@ -3164,7 +3180,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         if exported_builtin.contains(&k) { continue; }
         let is_def = ds.contains(&k);
         let is_call = is_call(k);
-        if !is_def && (!is_call || builtin(tk(k)).is_some()) {
+        if !is_def && (!is_call || builtin(tk(k)).is_some() || textual.contains(&tk(k))) {
             continue;
         }
         let n = if is_def {
@@ -3177,8 +3193,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         let Some(n) = n else { continue };
         out.push_str(&text[last..toks[k].1]);
         let start = out.len();
-        if let Some(&index) = builtin_defs.get(&k) {
-            out.push_str(&origins.builtin_bindings[index].4);
+        if let Some(&index) = scoped_defs.get(&k) {
+            out.push_str(&origins.scoped_bindings[index].4);
         } else {
             out.push_str(&format!("{}__zm{}", String::from_utf8_lossy(tk(k)), n));
         }
@@ -3997,17 +4013,7 @@ fn expand_joined(
             let name = text.get(ident_start..ident_end).unwrap_or("");
             let is_stringify = name == "stringify";
             let bare_stringify = is_stringify && !colons(i);
-            let key = if bare_stringify {
-                origins.builtin_name("stringify", ident_start)
-            } else if origins.track_file && name == "file" && !colons(i) {
-                origins.builtin_name("file", ident_start)
-            } else if track_module_path && name == "module_path" && !colons(i) {
-                origins.builtin_name("module_path", ident_start)
-            } else if !colons(i) && let Some(assertion) = scoped_assertion(name.as_bytes()) {
-                origins.builtin_name(assertion, ident_start)
-            } else {
-                name
-            };
+            let key = if colons(i) { name } else { origins.scoped_name(name, ident_start) };
             let module_target = aliases.module_macros.as_deref().and_then(|paths| aliases.exported_module_call(paths, i, tk_str));
             let mut rules = macros.get(module_target.unwrap_or(key)).or_else(|| {
                 if aliases.names.is_empty() {
@@ -4621,8 +4627,8 @@ fn location_macro_start<'a>(
 /// call for diagnostics, while a generated macro definition can retain its own edition.
 #[derive(Default)]
 struct ExpansionOrigins {
-    // (edit count when collected, definition start, lexical scope end, built-in name, renamed binding)
-    builtin_bindings: Vec<(usize, usize, usize, &'static str, String)>,
+    // (edit count when collected, definition start, lexical scope end, original name, renamed binding)
+    scoped_bindings: Vec<(usize, usize, usize, String, String)>,
     track_file: bool,
     track_module_path: bool,
     edits: Vec<(usize, usize, usize)>,
@@ -4637,13 +4643,13 @@ impl ExpansionOrigins {
             || self.track_module_path && text.contains("module_path")
     }
 
-    fn builtin_name(&self, builtin: &'static str, at: usize) -> &str {
-        if self.builtin_bindings.is_empty() { return builtin; }
+    fn scoped_name<'a>(&'a self, original: &'a str, at: usize) -> &'a str {
+        if self.scoped_bindings.is_empty() { return original; }
         let mut pos = at;
         let mut through = self.edits.len();
         let mut chosen: Option<(usize, &str)> = None;
-        for (epoch, start, end, kind, name) in self.builtin_bindings.iter().rev() {
-            if *kind != builtin { continue; }
+        for (epoch, start, end, kind, name) in self.scoped_bindings.iter().rev() {
+            if kind != original { continue; }
             let edits = &self.edits[*epoch..through];
             pos = Self::before_edits(pos, edits);
             if let Some((previous, _)) = &mut chosen {
@@ -4656,7 +4662,7 @@ impl ExpansionOrigins {
                 chosen = Some((*start, name));
             }
         }
-        chosen.map_or(builtin, |(_, name)| name)
+        chosen.map_or(original, |(_, name)| name)
     }
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str, crate_module: Option<&str>) {
@@ -4668,7 +4674,8 @@ impl ExpansionOrigins {
     }
 
     fn has_macro(&self, text: &str, macros: &MacroRules) -> bool {
-        (!self.builtin_bindings.is_empty() && self.names_builtin(text))
+        (!self.scoped_bindings.is_empty() && self.names_builtin(text))
+            || self.scoped_bindings.iter().any(|(_, _, _, original, _)| text.contains(original))
             || macros.keys().any(|name| text.contains(name.as_str()))
     }
 
@@ -4966,9 +4973,8 @@ fn find_calls(
                     // (as expand_joined: `::core::assert!` is core's, not a `macro_rules! assert`)
                     let name_text = name.to_string();
                     let unqualified = !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
-                    let builtin = if name == "stringify" { Some("stringify") } else { scoped_assertion(name_text.as_bytes()) };
-                    let key = if unqualified && let Some(builtin) = builtin {
-                        origins.builtin_name(builtin, name.span().byte_range().start)
+                    let key = if unqualified {
+                        origins.scoped_name(&name_text, name.span().byte_range().start)
                     } else {
                         &name_text
                     };
@@ -5133,7 +5139,7 @@ fn find_calls(
             && punct(i - 1, '!')
             && {
                 let s = i - 2;
-                (!colons(s) && !macros.contains_key(origins.builtin_name("stringify", toks[s].span().byte_range().start)))
+                (!colons(s) && !macros.contains_key(origins.scoped_name("stringify", toks[s].span().byte_range().start)))
                     || (s >= 3
                         && matches!(&toks[s - 3], TokenTree::Ident(x) if x == "std" || x == "core")
                         && !(colons(s - 3)

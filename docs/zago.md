@@ -195,8 +195,9 @@ anything is built:
 ### Experimental zustc-built proc-macro worker
 
 The toolchain server is the default. On a Linux x86-64 host,
-`zago build --experimental-proc-macro <package> --time` opts one dependency into the experiment tracked in
-[#1268](https://github.com/mizchi/zust/issues/1268). The package can export derives, attribute macros, and
+`zago build --experimental-proc-macro <package> --time` opts a dependency into the experiment tracked in
+[#1268](https://github.com/mizchi/zust/issues/1268). Repeat the flag to select additional packages.
+Each selected package can export derives, attribute macros, and
 function-like macros, and use ordinary host libraries. zago builds the selected package and its dependency libraries in a
 zustc workspace and starts the worker on the first expansion. Active host features, renamed dependencies, and
 build-script output come from the same resolver and runner as the normal build. `--build-script-compiler`
