@@ -1622,6 +1622,30 @@ fn move_closure_assigns_immutable_capture() {
     assert_eq!(check("struct S(String);\nstruct T<'a>(&'a mut S);\nfn main() {\n    let mut s = S(String::new());\n    let t = T(&mut s);\n    let mut c = move || {\n        t.0.0 = String::from(\"new\");\n    };\n    c();\n    let y = 1;\n    let g = move || y + 1;\n    g();\n    let mut z = 0;\n    let mut h = move || z += 1;\n    h();\n}\n"), vec![]);
 }
 
+#[test]
+fn indexed_writes_through_captured_mutable_slices() {
+    errors_at(r#"async fn write(buf: &mut [u8]) {
+    buf[0] = 1;
+}
+fn move_write(buf: &mut [u8]) {
+    (move || { buf[0] += 1; })();
+}
+fn move_write_owned() {
+    let buf = [0u8];
+    (move || { buf[0] = 2; })();
+}
+fn move_write_boxed() {
+    let buf = Box::new([0u8]);
+    (move || { (*buf)[0] = 3; })();
+}
+fn move_write_nested_boxed() {
+    let buf = Box::new([[0u8]]);
+    (move || { buf[0][0] = 4; })();
+}
+fn main() {}
+"#, &[(9, "E0594"), (13, "E0594"), (17, "E0594")], "indexed assignments in closures and async functions");
+}
+
 /// A type parameter bounded by `Fn` / `FnMut` / `FnOnce` in a generic fn nothing calls: its calls are checked against
 /// the bound (`FnMut` borrows it mutably: E0596 when not `mut`; `FnOnce` takes it: E0382 when called twice; `Fn`
 /// reads it: E0502 under a `&mut` of it)
@@ -8835,6 +8859,41 @@ fn trait_object_coercions_keep_concrete_call_result_regions() {
     let bad = good.replace("fn f<'o, 'a>", "fn f<'o, 'a, 'b>").replace("-> &'o dyn T<'a>", "-> &'o dyn T<'b>");
     let errors = check(&bad);
     assert!(errors.iter().any(|(line, message)| *line == 3 && message.contains("lifetime may not live long enough")), "{errors:?}");
+}
+
+#[test]
+fn borrowed_associated_types_keep_their_object_regions() {
+    errors_at(r#"use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+trait Behavior<T> {}
+struct Inner<'a, P: Behavior<T> + ?Sized, T>(&'a P, PhantomData<T>);
+struct Outer<'a, T>(Inner<'a, dyn Behavior<T> + 'a, T>);
+impl<'a, T> Deref for Outer<'a, T> {
+    type Target = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+impl<'a, T> DerefMut for Outer<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+struct Wrong<'a, 'b, T>(Inner<'a, dyn Behavior<T> + 'a, T>, Inner<'b, dyn Behavior<T> + 'b, T>);
+trait BorrowTarget {
+    type Target: ?Sized;
+    fn borrow_target(&self) -> &Self::Target;
+}
+impl<'a, 'b, T> BorrowTarget for Wrong<'a, 'b, T> {
+    type Target = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn borrow_target(&self) -> &Self::Target { &self.1 }
+}
+trait Identity {
+    type Item;
+    fn identity<'s>(value: &'s Self::Item) -> &'s Self::Item;
+}
+impl<'a, T> Identity for Outer<'a, T> {
+    type Item = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn identity<'s>(value: &'s Self::Item) -> &'s Self::Item { value }
+}
+fn main() {}
+"#, &[(20, "'b` must outlive `'a")], "borrowed associated types and their object lifetimes");
 }
 
 #[test]
