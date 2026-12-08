@@ -809,7 +809,7 @@ fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, 
         .and_then(|rest| rest.strip_prefix('=')).and_then(|value| cfg::str_value(cfg::blank_comments(value).trim()))
     {
         *path = Some(value);
-    } else if let Some(trailing) = attr.strip_prefix("macro_use")
+    } else if let Some(trailing) = attr.strip_prefix("r#").unwrap_or(attr).strip_prefix("macro_use")
         && cfg::trim_trivia(trailing).is_empty()
     {
         *macro_use = true;
@@ -1241,7 +1241,7 @@ fn main() {}
     #[test]
     fn outlined_macro_use_keeps_the_local_macro_ahead_of_dependency_names() {
         let dir = tmp_crate("outlined_macro_shadow", &[
-            ("main.rs", "#[macro_use /* import the local macro */] mod local;\nfn main() { let value = report!(); }\n"),
+            ("main.rs", "#[r#macro_use /* import the local macro */] mod local;\nfn main() { let value = report!(); }\n"),
             ("local.rs", "macro_rules! report { () => { 42u32 }; }"),
         ]);
         let cfg = crate::cfg::CfgSet::default();
