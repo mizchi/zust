@@ -3308,6 +3308,37 @@ fn method_signature_mismatch() {
 }
 
 #[test]
+fn generic_method_signatures_match_by_parameter_position() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, line) in [
+        ("trait Tr { fn take<T, U>(_: T) -> T; }\nimpl Tr for () { fn take<A, B>(_: B) -> B { loop {} } }\nfn main() {}", 2),
+        ("trait Tr<T> { fn take<U>(_: T, _: U); }\nimpl Tr<u8> for () { fn take<U>(_: u16, _: U) {} }\nfn main() {}", 2),
+        ("trait Tr { fn size<const N: u32>(); }\nimpl Tr for () { fn size<const N: i32>() {} }\nfn main() {}", 2),
+        ("trait Tr { fn size<T>(); }\nimpl Tr for () { fn size<const N: u32>() {} }\nfn main() {}", 2),
+        ("trait Tr { type Value<const N: u8>; }\nimpl Tr for () {\n    type Value<const N: u16> = u32;\n}\nfn main() {}", 3),
+        ("struct W<T>(T);\ntrait Tr { fn get() -> W<impl Sized>; }\nimpl Tr for () { fn get() -> i32 { 0 } }\nfn main() {}", 3),
+        ("struct S;\nimpl From<fn(&())> for S { fn from(_: fn(&mut ())) -> Self { S } }\nfn main() {}", 2),
+        ("struct S;\nimpl Iterator for S {\n    type Item = i32;\n    fn next(&mut self) -> Result<i32, i32> { Ok(0) }\n}\nfn main() {}", 4),
+        ("struct W<T, const N: usize>(T);\ntrait Tr<T> { fn get<const A: usize, const B: usize>() -> W<T, A>; }\nimpl<T> Tr<T> for [T] { fn get<const X: usize, const Y: usize>() -> W<T, Y> { loop {} } }\nfn main() {}", 3),
+    ] {
+        let diagnostics = check(src);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains("E0053")), "{src}\n{diagnostics:?}");
+    }
+    for src in [
+        "trait Tr<T = u8> { fn take<U>(_: T, _: U); }\nimpl Tr for () { fn take<V>(_: u8, _: V) {} }\nfn main() {}",
+        "struct S<T>(T);\ntrait Tr<T> { fn give<U>(t: T, u: U) -> (T, U); }\nimpl<X> Tr<X> for S<X> { fn give<V>(x: X, v: V) -> (X, V) { (x, v) } }\nfn main() {}",
+        "trait Tr { fn size<const N: u8>(); }\ntype Byte = u8;\nimpl Tr for () { fn size<const M: Byte>() {} }\nfn main() {}",
+        "trait Tr { type Value<const N: u8>; }\nimpl Tr for () { type Value<const M: u8> = u32; }\nfn main() {}",
+        "trait Tr { fn take(&self, _: u16); fn __ref_take(&self, _: u8); }\nstruct S;\nimpl Tr for S { fn take(&self, _: u16) {} fn __ref_take(&self, _: u8) {} }\nfn main() {}",
+        "struct W<'a, T, const N: usize>(&'a [T]);\ntrait Tr<T> { fn get<const N: usize>(&self) -> W<'_, T, N>; }\nimpl<T> Tr<T> for [T] { fn get<const M: usize>(&self) -> W<'_, T, {M}> { W(self) } }\nfn main() {}",
+        "struct W<T>(T);\ntrait Tr { fn get() -> W<impl Sized>; }\nimpl Tr for () { fn get() -> W<u8> { W(0u8) } }\nfn main() {}",
+    ] {
+        let diagnostics = check(src);
+        assert!(diagnostics.is_empty(), "{src}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn unused_mut_reports_parameter_binding_positions() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let source = r#"#![deny(unused_mut)]
@@ -3992,9 +4023,9 @@ fn type_parameter_counts_against_the_trait() {
     );
     assert_eq!(first("trait Foo {\n    fn foo<T: Default>(x: T) -> T;\n}\nstruct Bar;\nimpl Foo for Bar {\n    fn foo<U: Default>(x: U) -> U { x }\n}\nfn main() {}\n"), None, "the same count");
     assert_eq!(
-        first("trait Foo {\n    fn foo<T>();\n}\nstruct Bar;\nimpl Foo for Bar {\n    fn foo<const N: u8>() {}\n}\nfn main() {}\n").map(|d| d.1.contains("E0049")),
-        None,
-        "a const parameter for a type parameter: another error"
+        first("trait Foo {\n    fn foo<T>();\n}\nstruct Bar;\nimpl Foo for Bar {\n    fn foo<const N: u8>() {}\n}\nfn main() {}\n"),
+        e(6, "associated function `foo` has an incompatible generic parameter for trait `Foo` (E0053)"),
+        "the same count with an incompatible parameter kind"
     );
 }
 

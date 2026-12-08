@@ -22189,6 +22189,33 @@ fn trait_self_implies_sized(
     false
 }
 
+/// Compare a GAT's type and const parameter kinds with the corresponding declaration.
+fn incompatible_gat_generics(prog: &Program, decl: &str, implemented: &str) -> bool {
+    use crate::parse::{GParam, ItemKind as ParsedItem};
+    if !decl.contains("const") && !implemented.contains("const") {
+        return false;
+    }
+    enum Parameter {
+        Type,
+        Const(Option<Ty>),
+    }
+    let parameters = |text: &str| {
+        let f = crate::parse::parse_trait_member(text).ok()?;
+        let ParsedItem::Type(_, g, ..) = &f.items.first()?.kind else { return None };
+        Some(g.params.iter().filter_map(|parameter| match parameter {
+            GParam::Lifetime(_) => None,
+            GParam::Ty(..) => Some(Parameter::Type),
+            GParam::Const(_, ty, _) => Some(Parameter::Const(crate::ast_types::tysyn(ty, None).ok().and_then(|ty| prog.resolve(&ty).ok()))),
+        }).collect::<Vec<_>>())
+    };
+    let (Some(decl), Some(implemented)) = (parameters(decl), parameters(implemented)) else { return false };
+    decl.len() == implemented.len() && decl.iter().zip(&implemented).any(|(a, b)| match (a, b) {
+        (Parameter::Type, Parameter::Type) => false,
+        (Parameter::Const(a), Parameter::Const(b)) => a.zip(*b).is_some_and(|(a, b)| a != b),
+        _ => true,
+    })
+}
+
 /// E0277, Sized: the program's definitions and signatures that put a maybe-unsized type where only a sized one may be
 fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     // (a type that names a projection of a type other than the fn's parameters: `Big::Bytes`, `Vec<Big::Item>`)
@@ -22325,10 +22352,22 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.rsplit("::").next().unwrap_or(tr);
             for assoc in &sm.assocs {
+                if !assoc.generics.iter().any(|n| n == "#gat") {
+                    continue;
+                }
+                if let Some(&decl) = trait_arguments.declarations().get(tr) {
+                    let declaration = items.iter().zip(sums).skip(decl + 1)
+                        .take_while(|(item, _)| item.kind == ItemKind::TraitMember(decl as u32))
+                        .find(|(_, sm)| sm.assoc_bounds.iter().any(|(_, n, _)| *n == assoc.name));
+                    if let Some((declaration, _)) = declaration
+                        && incompatible_gat_generics(prog, &src[declaration.start..declaration.end], &src[items[ii].start..items[ii].end])
+                    {
+                        let msg = format!("type `{}` has an incompatible generic parameter for trait `{tr}` (E0053)", assoc.name);
+                        return Some(at(&items[ii], None, msg));
+                    }
+                }
                 // The trait solver's ordinary associated-type checks do not visit GAT values.
-                if !assoc.generics.iter().any(|n| n == "#gat") || !prog.assoc_bounds.get(&(tr.to_owned(), assoc.name.clone()))
-                    .is_some_and(|bounds| bounds.iter().any(|b| b == "Sized"))
-                {
+                if !prog.assoc_bounds.get(&(tr.to_owned(), assoc.name.clone())).is_some_and(|bounds| bounds.iter().any(|b| b == "Sized")) {
                     continue;
                 }
                 let names: Vec<_> = assoc.generics.iter().map(String::as_str).filter(|n| !n.starts_with('#')).collect();

@@ -13,6 +13,8 @@ use crate::types::*;
 use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
 
+mod trait_signatures;
+
 pub type R<T> = Result<T, String>;
 
 
@@ -4911,6 +4913,7 @@ impl Program {
             let i = ii as usize;
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
         };
+        p.check_trait_signature_types(items, sums, user)?;
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
         let captures_all = |s: &FnSig| {
