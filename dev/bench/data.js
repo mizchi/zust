@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796739339414,
+  "lastUpdate": 1796739346279,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -230668,6 +230668,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 258.977,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "955b946d271d6fcc272243c02e62e0b41558759a",
+          "message": "Track slice iterator and filtered loop loans accurately (#1545)\n\nAccount for the fields an iterator actually drops and keep confined predicate captures separate from loop items. Preserve the slice loans carried by the items. Cover the clap_builder cases.",
+          "timestamp": "2026-12-08T23:01:52+09:00",
+          "tree_id": "f2cd4573b20b4afd400d83fbacbf3bb0ca8d31c1",
+          "url": "https://github.com/mizchi/zust/commit/955b946d271d6fcc272243c02e62e0b41558759a"
+        },
+        "date": 1796739345540,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.651,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.374,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.796,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 18.578,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 5.603,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.558,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.058,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 445.538,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 235.266,
             "unit": "MiB"
           }
         ]
