@@ -396,7 +396,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         Ok(None) => {}
         Err(e) => return Err(format!("{display}: {e}")),
     }
-    if let Some(expanded) = crate::macros::expand_file_module_calls(changed.as_deref().unwrap_or(&raw), cfg) {
+    if directives && let Some(expanded) = crate::macros::expand_file_module_calls(changed.as_deref().unwrap_or(&raw), cfg) {
         changed = Some(expanded);
     }
     let src: &str = changed.as_deref().unwrap_or(&raw);
