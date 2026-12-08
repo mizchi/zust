@@ -2987,10 +2987,15 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         }
     }
     let toks = crate::lexer::tokenize(b);
-    let (close, _) = brackets(b, &toks);
+    let (close, depth) = brackets(b, &toks);
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
     let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
+    let attribute_before = |next: usize| {
+        let end = next.checked_sub(1).filter(|&i| sym(i, b']'))?;
+        let start = (1..end).rev().find(|&i| depth[i] <= depth[end])?;
+        (close[start] == end && sym(start, b'[') && sym(start - 1, b'#')).then_some(start)
+    };
     let std_aliases = if may_use_std_macro_alias(text) {
         standard_aliases_for_definitions(text, &toks, &close, crate_module)
     } else {
@@ -3032,15 +3037,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             }
             let mut attr = i;
             let mut exported = false;
-            while attr > 0 && sym(attr - 1, b']') {
-                let mut depth = 1usize;
-                let mut start = attr - 1;
-                while start > 0 && depth != 0 {
-                    start -= 1;
-                    if sym(start, b']') { depth += 1; }
-                    if sym(start, b'[') { depth -= 1; }
-                }
-                if start == 0 || !sym(start - 1, b'#') { break; }
+            while let Some(start) = attribute_before(attr) {
                 exported |= tk(start + 1) == b"macro_export";
                 attr = start - 1;
             }
@@ -3122,8 +3119,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             return false;
         }
         let mut before = crate::srcmap::module_attr_start(b, &toks, open - 2);
-        while before >= 3 && sym(before - 1, b']') {
-            let Some(attribute) = (1..before - 1).rev().find(|&k| close[k] == before - 1 && sym(k - 1, b'#')) else { break };
+        while let Some(attribute) = attribute_before(before) {
             if tk(attribute + 1) == b"macro_use" {
                 return true;
             }
