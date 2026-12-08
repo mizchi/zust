@@ -126,6 +126,7 @@ run-pass	array-slice-vec/vec-matching.rs
 compile-fail	array-slice-vec/vec-mut-iter-borrow.rs
 run-pass	array-slice-vec/vec-repeat-with-cast.rs
 compile-fail	array-slice-vec/vec-res-add.rs
+compile-fail	array-slice-vec/vector-cast-weirdness.rs
 run-pass	array-slice-vec/vector-no-ann-2.rs
 compile-fail	array-slice-vec/vector-no-ann.rs
 run-pass	array-slice-vec/vector-slice-matching-8498.rs
@@ -1376,6 +1377,7 @@ compile-fail	c-variadic/variadic-ffi-6.rs
 build-pass	c-variadic/variadic-ffi-no-fixed-args.rs
 check-pass	c-variadic/variadic-unreachable-arg-error.rs
 compile-fail	cast/ambiguous-raw-pointer-cast-errors.rs
+compile-fail	cast/array-field-ptr-cast-14845.rs
 check-pass	cast/associated-type-bounds-cast-54094.rs
 compile-fail	cast/cast-array-issue-138836.rs
 compile-fail	cast/cast-as-bool.rs
@@ -2108,7 +2110,9 @@ run-pass	consts/const-blocks/run-pass.rs
 compile-fail	consts/const-blocks/trait-error.rs
 run-pass	consts/const-byte-str-cast.rs
 compile-fail	consts/const-call.rs
+compile-fail	consts/const-cast-different-types.rs
 run-pass	consts/const-cast-ptr-int.rs
+compile-fail	consts/const-cast-wrong-type.rs
 run-pass	consts/const-cast.rs
 run-pass	consts/const-closure-fn-trait-object.rs
 run-pass	consts/const-const.rs
