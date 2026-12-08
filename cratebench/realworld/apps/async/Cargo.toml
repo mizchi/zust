@@ -1,0 +1,12 @@
+[package]
+name = "realworld-async"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# (not a member of zust's workspace)
+[workspace]
+
+[dependencies]
+tokio = { version = "=1.54.1", features = ["sync"] }
+futures = "=0.3.34"

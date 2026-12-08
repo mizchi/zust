@@ -228,6 +228,7 @@ fn const_ty_text(t: &PTy, depth: u32) -> Option<String> {
             if v.len() == 1 { format!("({},)", v[0]) } else { format!("({})", v.join(", ")) }
         }
         PTy::Never => "!".to_string(),
+        PTy::Infer => "_".to_string(),
         _ => return None,
     })
 }

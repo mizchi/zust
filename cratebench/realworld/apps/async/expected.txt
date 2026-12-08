@@ -1,0 +1,19 @@
+pool: 7 results from 3 workers
+  fib 50 = 12586269025 (worker set true)
+  fib 90 = 2880067194370816120 (worker set true)
+  hash alpha = 9999721509958787115 (worker set true)
+  hash beta = 8513880941419438247 (worker set true)
+  hash gamma = 2490902623560640874 (worker set true)
+  sum of 100 = 5050 (worker set true)
+  sum of 33 = 231 (worker set true)
+join_all: 8 ok, 2 err
+try_collect: Ok(4)
+try_collect: Err("request 5 failed")
+squares: [1, 4, 9, 16, 25, 36, 49, 64]
+fold: 110
+boxed recursion: 210
+select: got 42
+select: stopped
+semaphore: 91
+mutex: 12 values, sum 192
+done

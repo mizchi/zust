@@ -57,6 +57,8 @@ pub struct Solver<'p> {
     pub int_lit: Vec<bool>,
     /// 接尾辞のない浮動小数点リテラルの型変数 (決まらなければ f64)
     pub float_lit: Vec<bool>,
+    /// Explicit pointee holes, including the hidden type in `Box<impl Trait>`.
+    boxed_holes: Vec<u32>,
     pub scopes: Vec<Vec<(String, u32)>>,
     pub lets: Vec<(usize, u32)>,
     pub ret: u32,
@@ -124,6 +126,7 @@ impl<'p> Solver<'p> {
             shape: vec![],
             int_lit: vec![],
             float_lit: vec![],
+            boxed_holes: Default::default(),
             scopes: vec![vec![]],
             lets: vec![],
             ret: 0,
@@ -175,6 +178,9 @@ impl Solver<'_> {
             }
             Ty::Box(inner) => {
                 let i = self.known(*inner);
+                if *inner == Ty::Param(crate::program::HOLE) {
+                    self.boxed_holes.push(i);
+                }
                 self.with(Shape::Bx(i))
             }
             // 関連型 (まだ決まっていない) は分からないものとして扱う
@@ -377,13 +383,44 @@ impl Solver<'_> {
         self.int_lit[elem] || self.float_lit[elem] || self.resolve(generic_elem).is_some()
     }
 
-    // A numeric value in a Box keeps its type when the Box is coerced to a trait object.
-    fn box_literal_unsizes_to_dyn(&mut self, x: u32, y: u32) -> bool {
-        let x = self.find(x) as usize;
-        let y = self.find(y) as usize;
-        let is_literal = |v: usize| self.shape[v].is_none() && (self.int_lit[v] || self.float_lit[v]);
-        let is_dyn = |v: usize| matches!(self.shape[v], Some(Shape::Known(Ty::Dyn(_))));
-        is_literal(x) && is_dyn(y) || is_literal(y) && is_dyn(x)
+    /// The pointee to which a concrete Box can unsize. Keep both boxes' identities
+    /// and use the object's associated types to constrain the concrete pointee.
+    pub(crate) fn box_object_target(&mut self, x: u32, y: u32) -> Option<u32> {
+        let (xr, yr) = (self.find(x), self.find(y));
+        let (target, source, bound) = match (self.shape[xr as usize], self.shape[yr as usize]) {
+            (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) => return None,
+            (Some(Shape::Known(Ty::Dyn(bound))), _) => (x, yr, bound),
+            (_, Some(Shape::Known(Ty::Dyn(bound)))) => (y, xr, bound),
+            _ => return None,
+        };
+        // An explicitly unknown pointee can itself be the trait object. A
+        // deferred expression, such as an async block, still needs its own type.
+        let source_index = source as usize;
+        if self.shape[source_index].is_none() && !self.int_lit[source_index] && !self.float_lit[source_index]
+            && (0..self.boxed_holes.len()).any(|i| self.find(self.boxed_holes[i]) == source)
+        {
+            return None;
+        }
+        if matches!(self.shape[source as usize], Some(Shape::Clo(..))) {
+            self.unify(source, target);
+        }
+        let bound = crate::types::dyn_autos(bound).0;
+        if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
+            let tr = tr.trim();
+            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            if self.prog.trait_ngen.get(tr) == Some(&1) && !self.known_in_full(source, 0) {
+                for (name, syn) in crate::ast_summary::assoc_bindings(bound) {
+                    let name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
+                    if let Ok(want) = self.prog.resolve_g(&syn, &[])
+                        && let Some(found) = self.assoc_var(source, &name)
+                    {
+                        let expected = self.known(want);
+                        self.unify(found, expected);
+                    }
+                }
+            }
+        }
+        Some(target)
     }
 
     pub fn unify(&mut self, a: u32, b: u32) {
@@ -523,6 +560,16 @@ impl Solver<'_> {
                         if !coerce && let (Some(bx), Some(by)) = (base(self, x), base(self, y)) && bx != by {
                             return;
                         }
+                        // (a struct's `&W` to the sequence it derefs to, `take(source)` with `source: &BigDigits` and
+                        //  `take(&[u64])` (num-bigint): the same deref coercion; linked, `source.clone()` elsewhere in the
+                        //  fn is the slice reference's clone. Not an array: `&[] > &vec` is a comparison of one type, an error)
+                        let seq = |s: &mut Self, v: u32| {
+                            let r = s.find(v);
+                            matches!(s.shape[r as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Str)))
+                        };
+                        if !coerce && ((base(self, x).is_some() && seq(self, y)) || (base(self, y).is_some() && seq(self, x))) {
+                            return;
+                        }
                         // (`&mut T` を `&T` に渡すのも強制変換: つなぐと、`let x = &mut v; f(x);` (f が `&T` を取る) の
                         //  x が `&T` になり、後の `*x = ..` を `&` 越しの書き込みとしてしまう)
                         if !coerce && ma == mb {
@@ -580,7 +627,7 @@ impl Solver<'_> {
             // a field `*const T`, allocator-api2's `Vec::into_iter`, then `NonNull::new_unchecked(begin)`): their
             // pointees are one)
             (Some(Shape::Ptr(m1, x)), Some(Shape::Ptr(m2, y))) if m1 != m2 => self.unify(x, y),
-            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_literal_unsizes_to_dyn(x, y) => {}
+            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_object_target(x, y).is_some() => {}
             (Some(Shape::Slc(x)), Some(Shape::Slc(y)))
             | (Some(Shape::Bx(x)), Some(Shape::Bx(y)))
             | (Some(Shape::Ptr(_, x)), Some(Shape::Ptr(_, y))) => {
@@ -858,6 +905,13 @@ impl Solver<'_> {
     }
     /// 型変数 v の関連型 name の型変数 (`Range<?T>` の Item → ?T、`Filter<I, P>` の Item → I の Item)
     pub fn assoc_var(&mut self, v: u32, name: &str) -> Option<u32> {
+        self.assoc_var_at(v, name, 0)
+    }
+
+    fn assoc_var_at(&mut self, v: u32, name: &str, depth: u8) -> Option<u32> {
+        if depth >= 16 {
+            return None;
+        }
         let r = self.find(v);
         match self.shape[r as usize] {
             Some(Shape::Known(t)) => {
@@ -866,10 +920,28 @@ impl Solver<'_> {
             }
             Some(Shape::Adt(b, st, l)) => {
                 let prog = self.prog;
-                let (name, tr) = crate::ast_types::split_trait_assoc(name);
+                let qualified = name;
+                let (name, tr) = crate::ast_types::split_trait_assoc(qualified);
+                if name == "__FlatStorage" && tr.is_none_or(|tr| tr == "__Flat") {
+                    // Prelude adapters store themselves even if their closure type is still open.
+                    if prog.struct_item.get(b as usize).is_some_and(|&item| item >= prog.prelude_from) {
+                        return Some(v);
+                    }
+                    if self.known_in_full(v, 0) {
+                        let t = self.resolve(v)?;
+                        let storage = prog.assoc_of(t, qualified)?;
+                        return Some(self.known(storage));
+                    }
+                    return None;
+                }
                 let (name, tr) = if name == "__FlatItem" && tr.is_none_or(|tr| tr == "__Flat") {
                     if prog.is_flat_collection(b) {
                         return self.adt_vars_of(st, l).first().copied();
+                    }
+                    if self.known_in_full(v, 0) {
+                        let t = self.resolve(v)?;
+                        let item = prog.assoc_of(t, qualified)?;
+                        return Some(self.known(item));
                     }
                     ("Item", Some("Iterator"))
                 } else {
@@ -901,6 +973,19 @@ impl Solver<'_> {
                     }
                 }
                 let value = def.value;
+                // Match the input iterator's Item against its bound, which can wrap T in another type.
+                if let Ty::Param(output) = value
+                    && pv.get(output as usize) == Some(&None)
+                {
+                    for &(input, pattern) in prog.iterator_item_bounds(def) {
+                        if let Some(&Some(input)) = pv.get(input as usize)
+                            && let Some(actual) = self.assoc_var_at(input, crate::program::ITERATOR_ITEM, depth + 1)
+                        {
+                            let expected = self.known_g(pattern, &mut pv);
+                            self.unify(expected, actual);
+                        }
+                    }
+                }
                 Some(self.known_g(value, &mut pv))
             }
             // (参照の型への impl の関連型: `impl IntoIterator for &Coll` の IntoIter)
@@ -1043,6 +1128,29 @@ impl Solver<'_> {
                 let future = is_future_bound(b);
                 if !b.contains('=') {
                     continue;
+                }
+                if !self.prog.callable_impl_bounds.is_empty() {
+                    let root = self.find(v);
+                    if matches!(self.shape[root as usize], Some(Shape::Known(Ty::Fn(_)) | Shape::Fnp(..)))
+                        && self.known_in_full(v, 0)
+                        && let Some(callback @ Ty::Fn(_)) = self.resolve(v)
+                    {
+                        let inferred: Vec<_> = pv.iter().map(|slot| {
+                            let slot = (*slot)?;
+                            self.known_in_full(slot, 0).then(|| self.resolve(slot)).flatten()
+                        }).collect();
+                        if let Some(answer) = self.prog.infer_callable_assoc_bound(callback, b, &names, &inferred) {
+                            for ((slot, previous), ty) in pv.iter_mut().zip(inferred).zip(answer) {
+                                let Some(ty) = ty.filter(|_| previous.is_none()) else { continue };
+                                let value = self.known(ty);
+                                if let Some(existing) = *slot {
+                                    self.unify(existing, value);
+                                } else {
+                                    *slot = Some(value);
+                                }
+                            }
+                        }
+                    }
                 }
                 let tuple_trait = if b.contains("Item") || future {
                     None
@@ -1692,6 +1800,7 @@ impl Solver<'_> {
                 let i = self.known_g(*inner, pv);
                 self.with(Shape::Ref(m, i))
             }
+            Ty::Box(Ty::Param(crate::program::HOLE)) => self.known(t),
             Ty::Box(inner) => {
                 let i = self.known_g(*inner, pv);
                 self.with(Shape::Bx(i))

@@ -9,7 +9,7 @@ type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 
 /// The fns (and instances) a Blob refers to: its calls and address-takings, its vtables' slots, and the fn pointers
 /// in its data
-fn blob_fns(b: &Blob) -> Vec<u32> {
+pub(super) fn blob_fns(b: &Blob) -> Vec<u32> {
     let mut v: Vec<u32> = b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None }).collect();
     v.extend(b.vtables.iter().flatten().copied());
     if !b.data_syms.is_empty() {
@@ -329,6 +329,7 @@ impl Session {
         collect_const_errors(a, src, &mut errors);
         if let Some(err) = errors.into_iter().next() { return Err(err); }
         let insts = insts.into_inner().unwrap();
+        self.record_bodies(a, &insts, &blobs);
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
@@ -1373,7 +1374,7 @@ pub struct CrateCheck {
 }
 
 /// One crate of a workspace
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct CrateSpec {
     pub name: String,
     /// The root file (lib.rs / main.rs)
@@ -1400,7 +1401,7 @@ pub struct CrateSpec {
     /// the compile-time environment for `env!` / `option_env!` (`env=KEY=VALUE`): cargo's `CARGO_PKG_*`, `OUT_DIR`,
     /// a build script's `rustc-env`
     pub env: Vec<(String, String)>,
-    /// The host artifact behind a proc-macro crate's stub library (`pm=PATH` or `pm-worker=DERIVES=PATH`).
+    /// The host artifact behind a proc-macro crate's stub library (`pm=PATH` or `pm-worker=EXPORTS=PATH`).
     pub proc_macro: Option<crate::pm::Artifact>,
     /// (a proc-macro crate) what its dylib was built from (zago: the hash it names it by), in the fingerprints in place
     /// of the dylib's path and time, which name the project
@@ -1486,10 +1487,13 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
         let edition = w[3..].iter().find_map(|s| s.strip_prefix("edition=")).map(parse_edition)
             .transpose().map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
         let proc_macro = if let Some(value) = w[3..].iter().find_map(|s| s.strip_prefix("pm-worker=")) {
-            let (derives, p) = value.split_once('=').filter(|(derives, p)| !derives.is_empty() && !p.is_empty())
-                .ok_or_else(|| format!("{}:{}: expected `pm-worker=DERIVE[,DERIVE...]=PATH`", path.display(), i + 1))?;
-            let derives = ws_unescape(derives).split(',').map(str::to_string).collect();
-            Some(crate::pm::Artifact::Worker { path: dir.join(ws_unescape(p)), derives })
+            let (exports, p) = value.split_once('=').filter(|(exports, p)| !exports.is_empty() && !p.is_empty())
+                .ok_or_else(|| format!("{}:{}: expected `pm-worker=EXPORT[,EXPORT...]=PATH`", path.display(), i + 1))?;
+            let macros = ws_unescape(exports).split(',').map(|export| {
+                let (name, kind) = crate::pm::Kind::parse_worker_export(export);
+                (name.to_string(), kind)
+            }).collect();
+            Some(crate::pm::Artifact::Worker { path: dir.join(ws_unescape(p)), macros })
         } else {
             w[3..].iter().find_map(|s| s.strip_prefix("pm=")).map(|p| crate::pm::Artifact::Dylib(dir.join(ws_unescape(p))))
         };
@@ -1547,6 +1551,8 @@ pub struct WsReport {
     /// The crates taken from the store shared by projects (Options::store), and those put there
     pub from_store: usize,
     pub stored: usize,
+    /// Whether the workspace stamp proved every crate fresh, so no crate's text was loaded
+    pub from_stamp: bool,
 }
 
 /// Sorts in dependency order (what is depended on comes first)
@@ -1724,9 +1730,9 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
     if let Some(k) = c.proc_macro.as_ref().and(c.proc_macro_key.as_ref()) {
         h.add(k);
     } else if let Some(artifact) = &c.proc_macro {
-        if let crate::pm::Artifact::Worker { derives, .. } = artifact {
+        if let crate::pm::Artifact::Worker { macros, .. } = artifact {
             h.add("proc-macro worker");
-            h.add(derives);
+            h.add(macros);
         }
         let p = artifact.path();
         h.add(p.as_os_str());
@@ -1734,6 +1740,156 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
             h.add(&m.len());
             h.add(&m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()));
         }
+    }
+}
+
+/// The size and modification time (ns) of a file, or None for none there
+fn file_stat(p: &std::path::Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((m.len(), t))
+}
+
+/// What a workspace build's no-op stamp (out_dir/zust-ws.stamp) records, besides its key: the files the loading read
+/// or looked for (`mod x;`'s places, absent ones too) and the variables of the process's environment `env!` read
+const WS_STAMP: &str = "zust-ws.stamp";
+
+/// Files and process environment read when preparing a workspace or generated source.
+#[derive(Default)]
+pub struct WorkspaceInputs {
+    pub files: Vec<std::path::PathBuf>,
+    pub env: Vec<(String, Option<String>)>,
+}
+
+impl WorkspaceInputs {
+    pub fn add_source_map(&mut self, map: &crate::srcmap::SrcMap) {
+        self.files.extend(map.inputs.iter().chain(&map.probes).chain(&map.included).cloned());
+    }
+
+    pub fn read_stamp(path: &std::path::Path) -> Option<(String, Self)> {
+        let stamp = std::fs::read_to_string(path).ok()?;
+        let mut lines = stamp.lines();
+        let key = lines.next()?.to_string();
+        let mut inputs = Self::default();
+        for l in lines {
+            match l.split_once(' ') {
+                Some(("f", p)) => inputs.files.push(p.into()),
+                Some(("e", k)) => inputs.env.push((k.to_string(), std::env::var(k).ok())),
+                _ => return None,
+            }
+        }
+        Some((key, inputs))
+    }
+
+    pub fn from_workspace(out_dir: &std::path::Path) -> Option<Self> {
+        Self::read_stamp(&out_dir.join(WS_STAMP)).map(|(_, inputs)| inputs)
+    }
+
+    fn hash_into(&self, h: &mut KeyHasher) {
+        for f in &self.files {
+            h.add(&f.to_string_lossy());
+            h.add(&file_stat(f));
+        }
+        for (k, v) in &self.env {
+            h.add(k);
+            h.add(v);
+        }
+    }
+
+    pub fn fingerprint(&self, configuration: &impl std::hash::Hash) -> String {
+        let mut h = KeyHasher::new();
+        h.add(configuration);
+        self.hash_into(&mut h);
+        key_hex(h.finish())
+    }
+
+    /// An input changed during loading, or within the precision of a coarse timestamp.
+    pub fn unchanged_since(&self, loaded_at: std::time::SystemTime, generated: &[&std::path::Path]) -> bool {
+        let start = loaded_at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let late = |t: u128| t >= start || (t % 1_000_000_000 == 0 && t + 2_000_000_000 > start);
+        !self.files.iter().any(|f| !generated.contains(&f.as_path()) && file_stat(f).is_some_and(|(_, t)| late(t)))
+    }
+
+    pub fn normalize(&mut self) -> bool {
+        self.files.sort();
+        self.files.dedup();
+        self.env.sort();
+        self.env.dedup();
+        // A variable read with two values changed during loading.
+        !self.files.iter().any(|f| f.to_str().is_none_or(|p| p.contains(['\r', '\n'])))
+            && !self.env.windows(2).any(|w| w[0].0 == w[1].0)
+            && !self.env.iter().any(|(k, _)| k.contains(['\r', '\n', ' ']))
+    }
+
+    pub fn write_stamp(&self, path: &std::path::Path, mut text: String) {
+        for f in &self.files {
+            text.push_str("\nf ");
+            text.push_str(f.to_str().unwrap_or_default());
+        }
+        for (k, _) in &self.env {
+            text.push_str("\ne ");
+            text.push_str(k);
+        }
+        text.push('\n');
+        let _ = std::fs::write(path, text);
+    }
+}
+
+impl Session {
+    /// The key of the workspace stamp: the compiler and the settings, each crate as specified and configured, its
+    /// fingerprint and object, each executable and what it was linked from, and the state of every file and variable
+    /// the loading read (`env`: the values, as the loading saw them or as they are now). None if an object, a
+    /// fingerprint or an executable is missing
+    fn ws_stamp_key(
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, inputs: &WorkspaceInputs,
+    ) -> Option<Key> {
+        let mut h = KeyHasher::new();
+        h.add("workspace stamp 1");
+        h.add(&self.cid);
+        h.add(&(self.opts.opt as u8));
+        h.add(&self.opts.backend_id());
+        h.add(&(wasm as u8));
+        for &i in order {
+            let c = &crates[i];
+            h.add(&format!("{c:?}"));
+            h.add(&format!("{:?}", workspace_cfg(&self.opts, c)));
+            add_crate_cfg(&mut h, c, &self.opts, true);
+            h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
+            h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
+            if !c.lib {
+                let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
+                let exe = if wasm { out_dir.join(format!("{exe_name}.wasm").as_str()) } else { out_dir.join(exe_name) };
+                h.add(&file_stat(exe.as_path())?);
+                h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
+            }
+        }
+        inputs.hash_into(&mut h);
+        Some(h.finish())
+    }
+
+    /// Whether the stamp an earlier build of this workspace left still holds: then nothing it read changed and every
+    /// crate is fresh, without loading a crate's text
+    fn ws_stamp_fresh(&self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool) -> bool {
+        let Some((key, inputs)) = WorkspaceInputs::read_stamp(&out_dir.join(WS_STAMP)) else { return false };
+        self.ws_stamp_key(crates, order, out_dir, wasm, &inputs).is_some_and(|k| key_hex(k) == key)
+    }
+
+    /// Writes the workspace stamp for what this build loaded (`loaded_at`: when the loading started; a file changed
+    /// since may have been read in either state, so no stamp. A time of whole seconds may be a file system's coarse
+    /// one: then also none for one within 2 s before)
+    fn write_ws_stamp(
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool,
+        maps: &[Option<(String, crate::srcmap::SrcMap)>], env: &[(String, Option<String>)], loaded_at: std::time::SystemTime,
+    ) {
+        let mut inputs = WorkspaceInputs { files: vec![], env: env.to_vec() };
+        for (_, m) in maps.iter().flatten() {
+            inputs.add_source_map(m);
+        }
+        if !inputs.normalize() || !inputs.unchanged_since(loaded_at, &[]) {
+            return;
+        }
+        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs) else { return };
+        inputs.write_stamp(&out_dir.join(WS_STAMP), key_hex(key));
     }
 }
 
@@ -1829,6 +1985,7 @@ impl Session {
         prune: (&[Option<Vec<crate::stub::StubItem>>], Option<&[(usize, usize)]>),
         i: usize,
         deps: &[usize],
+        drop: Option<&bodies::BodyRecord>,
     ) -> String {
         let c = &crates[i];
         // The source: own + the dependency crates (appended after it)
@@ -1845,6 +2002,8 @@ impl Session {
         src.push('\n');
         let no_prune = std::env::var_os("ZUSTC_NO_DEP_PRUNE").is_some();
         let mut ranges: Vec<(u32, u32, Vec<usize>, u32)> = vec![];
+        let mut dep_fps: Vec<Option<Key>> = vec![];
+        let mut bodies_dropped = 0;
         for &j in deps {
             let (t0, m) = dep_loaded[j].as_ref().unwrap();
             // (items not reachable by name are blanked out: flattening, summaries, Program and the prelude selection then get only what is used)
@@ -1865,6 +2024,23 @@ impl Session {
                 }
                 _ => t0.as_str(),
             };
+            // (the bodies the record leaves out (session/bodies.rs). Not a prepared interface's (ZUSTC_RMETA): its
+            // chunks are those of the text as it is)
+            let dropped;
+            let fp = (drop.is_some() && self.ws_rmeta.get(j).is_none_or(Option::is_none)).then(|| bodies::text_fp(t0));
+            let t: &str = match (fp, drop) {
+                (Some(fp), Some(rec)) => match rec.places(&crates[j].name, fp) {
+                    Some(set) => {
+                        let (out, n) = crate::stub::drop_bodies_with_spans(t, &|l, o| set.contains(&bodies::place(l, o)), spans.as_mut());
+                        bodies_dropped += n;
+                        dropped = out;
+                        dropped.as_str()
+                    }
+                    None => t,
+                },
+                _ => t,
+            };
+            dep_fps.push(fp);
             let f0 = map.files.len() as u32;
             for &(s, f, first) in &m.segs {
                 map.segs.push((s + at - 1, f + f0, first));
@@ -1922,6 +2098,9 @@ impl Session {
             dep_ranges: ranges,
             dep_editions,
             standalone_path: false,
+            dep_fps: drop.is_some().then_some(dep_fps),
+            bodies_dropped,
+            body_record: None,
         };
         self.sel.prep.rmeta = deps.iter().filter_map(|&j| self.ws_rmeta.get(j).cloned().flatten()).collect();
         self.sel.prep.rmeta_from = own_lines as usize;
@@ -2004,7 +2183,7 @@ impl Session {
         if !self.opts.no_cache {
             self.disk = crate::build_cache::BuildCache::open(out_dir.join(format!("{}.cache", crates[i].name).as_str()).as_path());
         }
-        let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps);
+        let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
         // (record_types: this crate's records, not another's of the same fns' names)
         let name = &crates[i].name;
         if self.record_types {
@@ -2101,18 +2280,57 @@ impl Session {
         if !self.opts.no_cache {
             self.disk = crate::build_cache::BuildCache::open(cp.as_path());
         }
-        let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps);
         let mut r = BuildReport::default();
-        let a = self.analyze(&src).map_err(|e| {
-            let e = self.unhoist_analysis_err(&src, e);
-            format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e))
-        })?;
+        // (the dependency bodies the last build reached none of are left out (session/bodies.rs). If one was needed,
+        // or an error is not in the crate's own lines, the crate is built again with every body: an error comes from
+        // that build. One in its own lines is the crate's, shown at once (bodies::may_need_a_body))
+        let bp = out_dir.join(format!("{}.bodies", c.name).as_str());
+        let record = (!self.opts.no_cache && bodies::enabled()).then(|| bodies::BodyRecord::read(bp.as_path()));
+        let all = bodies::BodyRecord::default();
+        let mut needed = bodies::BodyRecord::default();
+        let mut drop = record.as_ref();
+        let (a, obj) = loop {
+            let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, drop);
+            let dropped = self.ctx.bodies_dropped;
+            // (an error: at the combined source's line, and as it is shown)
+            let res = (|| {
+                let a = self.analyze(&src).map_err(|e| {
+                    let e = self.unhoist_analysis_err(&src, e);
+                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))
+                })?;
+                let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| {
+                    let e = build_const_err(e, &src, &a);
+                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))
+                })?;
+                Ok((a, obj))
+            })();
+            match res {
+                Ok(x) => {
+                    r.bodies_dropped = dropped;
+                    break x;
+                }
+                Err((line, e)) if dropped > 0 && bodies::may_need_a_body(line, self.ctx.own_lines as usize) => {
+                    if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
+                        eprintln!("crate `{}`: built again with every dependency body: {e}", c.name);
+                    }
+                    if let Some(rec) = &record {
+                        needed = rec.needed(line, &self.ctx.deps, &self.ctx.dep_ranges);
+                    }
+                    r = BuildReport { bodies_retried: true, ..BuildReport::default() };
+                    drop = Some(&all);
+                }
+                Err((_, e)) => return Err(e),
+            }
+        };
         r.items_parsed = a.n_parsed;
-        let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&build_const_err(e, &src, &a))))?;
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
             self.save_cache_keep(cp.as_path())?;
             std::fs::write(fp_path.as_path(), fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
+            if let (Some(mut rec), Some(old)) = (self.ctx.body_record.take(), &record) {
+                rec.settle(old, &needed);
+                rec.write(bp.as_path());
+            }
         } else {
             // (the fingerprints of an earlier cached build no longer describe the object written here: without them the
             // next cached build compiles and links again)
@@ -2316,6 +2534,27 @@ impl Session {
         // (a check (check_workspace): a crate whose source cannot be read, or expanded, has that error, and the
         // crates that use it are not checked; the others are)
         let checking = self.ws_diags.is_some();
+        // (a no-op build: if nothing the last build read changed, every crate is fresh, and no text is loaded. Only
+        // after a build that ended well, and not for a check or an editor's unsaved texts)
+        let wasm = module_writer.is_some();
+        let stamped = !self.opts.no_cache && !checking && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        if stamped {
+            if self.ws_stamp_fresh(crates, &order, out_dir, wasm) {
+                let mut rep = WsReport { from_stamp: true, ..WsReport::default() };
+                for &i in &order {
+                    if self.opts.time {
+                        eprintln!("  {:<12} fresh", crates[i].name);
+                    }
+                    rep.crates.push((crates[i].name.clone(), BuildReport::default()));
+                }
+                if self.opts.time {
+                    eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
+                }
+                return Ok(rep);
+            }
+            // (not kept while this build runs: a build that stops leaves none)
+            let _ = std::fs::remove_file(out_dir.join(WS_STAMP).as_path());
+        }
         let mut prep_err: Vec<Option<String>> = vec![None; crates.len()];
         // (the crates check_workspace was given as failed)
         for c in self.ws_diags.as_mut().map(std::mem::take).unwrap_or_default() {
@@ -2325,6 +2564,8 @@ impl Session {
         }
         // (the sources of the crates read: name → (the text made into `pub mod name { .. }`, the file map))
         let mut loaded: Vec<Option<(String, crate::srcmap::SrcMap)>> = vec![None; crates.len()];
+        let loaded_at = std::time::SystemTime::now();
+        let (load, env_reads) = crate::cfg::recording_env_reads(|| -> R<()> {
         for &i in &order {
             let c = &crates[i];
             // Older workspace files have no edition metadata and historically skipped the loader's token checks.
@@ -2341,6 +2582,9 @@ impl Session {
             let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
             loaded[i] = Some((text, map));
         }
+        Ok(())
+        });
+        load?;
         let mut rep = WsReport::default();
         let mut changed = vec![false; crates.len()];
         // (transitive dependencies: in dependency order)
@@ -2680,19 +2924,39 @@ impl Session {
                         kh.add(&format!("{}:{c}:{a}:{o}", l.name));
                     }
                 }
-                let pkey = key_hex(kh.finish());
-                let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
                 let needs_lint_context = !macro_editions.is_empty()
                     && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
                 let track_macro_spans = mixed || needs_lint_context;
-                // The text cache format does not encode macro span provenance.
-                let cache_expansion = !self.opts.no_cache && !track_macro_spans;
+                // (with macro spans, the cache holds them too, and they follow the editions of the macros' definitions)
+                if track_macro_spans {
+                    kh.add("macro spans");
+                    kh.add(&macro_editions);
+                }
+                let pkey = key_hex(kh.finish());
+                let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
+                let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
                 if let Some(old) = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
                     if let Some((k, rest)) = old.split_once('\n') {
                         if k == pkey {
-                            if let Some((own_len, rest)) = rest.split_once('\n')
+                            // (with macro spans: the own text's and the interface's, each on a line of its own (empty for
+                            // none), before the texts)
+                            let (spans_ok, own_spans, stub_spans, rest) = match track_macro_spans {
+                                false => (true, None, None, rest),
+                                true => match rest.split_once('\n').and_then(|(own, rest)| Some((own, rest.split_once('\n')?))) {
+                                    Some((own, (stub, rest))) => {
+                                        let read = |t: &str| if t.is_empty() { Some(None) } else { crate::macro_spans::MacroSpans::from_text(t).map(Some) };
+                                        match (read(own), read(stub)) {
+                                            (Some(o), Some(s)) => (true, o, s, rest),
+                                            _ => (false, None, None, rest),
+                                        }
+                                    }
+                                    None => (false, None, None, rest),
+                                },
+                            };
+                            if spans_ok
+                                && let Some((own_len, rest)) = rest.split_once('\n')
                                 && let Some((exports_len, body)) = rest.split_once('\n')
                                 && let (Ok(own_len), Ok(exports_len)) = (own_len.parse::<usize>(), exports_len.parse::<usize>())
                                 && let Some(exports_start) = body.len().checked_sub(exports_len)
@@ -2703,7 +2967,11 @@ impl Session {
                                 if !pms.is_empty() && body.contains(crate::lexer::PM_MARK) {
                                     crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
-                                dep_v[i] = Some((body[own_len..exports_start].to_string(), map.clone()));
+                                let mut map = map;
+                                let mut stub_map = map.clone();
+                                map.macro_spans = own_spans;
+                                stub_map.macro_spans = stub_spans;
+                                dep_v[i] = Some((body[own_len..exports_start].to_string(), stub_map));
                                 own_v[i] = Some((body[..own_len].to_string(), map));
                                 crate::macros::append_dependency_macros(&mut defs[i], &body[exports_start..], &crates[i].name);
                                 continue;
@@ -2784,7 +3052,13 @@ impl Session {
                 let mut stub_map = map.clone();
                 let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
                 if cache_expansion {
-                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
+                    let spans = if track_macro_spans {
+                        let text = |m: &crate::srcmap::SrcMap| m.macro_spans.as_ref().map_or(String::new(), crate::macro_spans::MacroSpans::to_text);
+                        format!("{}\n{}\n", text(&map), text(&stub_map))
+                    } else {
+                        String::new()
+                    };
+                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{spans}{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
                 }
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 let _ = need_dep[i];
@@ -2906,7 +3180,7 @@ impl Session {
                             Ok((rp, ch, ns)) => {
                                 buf.push(0);
                                 buf.push(ch as u8);
-                                for v in [rp.fns_compiled as u64, rp.fns_hit as u64, rp.items_parsed as u64, rp.object_bytes as u64, ns] {
+                                for v in [rp.fns_compiled as u64, rp.fns_hit as u64, rp.items_parsed as u64, rp.object_bytes as u64, ns, rp.bodies_dropped as u64, rp.bodies_retried as u64] {
                                     crate::build_cache::put_uv(&mut buf, v);
                                 }
                                 // (also return the cache entries made (summaries, fns' machine code): crates in later batches inherit them through fork and use them.
@@ -2945,11 +3219,11 @@ impl Session {
                     results[k] = match r.u8() {
                         Some(0) => {
                             let ch = r.u8().unwrap_or(1) != 0;
-                            let mut v = [0u64; 5];
+                            let mut v = [0u64; 7];
                             for x in v.iter_mut() {
                                 *x = r.uv().unwrap_or(0);
                             }
-                            let rp = BuildReport { fns_compiled: v[0] as usize, fns_hit: v[1] as usize, items_parsed: v[2] as usize, object_bytes: v[3] as usize, linked: false };
+                            let rp = BuildReport { fns_compiled: v[0] as usize, fns_hit: v[1] as usize, items_parsed: v[2] as usize, object_bytes: v[3] as usize, linked: false, bodies_dropped: v[5] as usize, bodies_retried: v[6] != 0 };
                             while r.pos < d.len() {
                                 let (Some(lo), Some(hi), Some(n)) = (r.u64(), r.u64(), r.uv()) else { break };
                                 let Some(body) = r.take(n as usize) else { break };
@@ -2985,7 +3259,12 @@ impl Session {
                 rep.objects_written += 1;
             }
             if self.opts.time {
-                eprintln!("  {:<12} {:>8.2} ms  {} fns compiled, {} hit, {} items parsed{}", crates[i].name, ns as f64 / 1e6, r.fns_compiled, r.fns_hit, r.items_parsed, if ch { "" } else { " (object unchanged)" });
+                let bodies = match (r.bodies_dropped, r.bodies_retried) {
+                    (_, true) => ", built again with every dependency body".to_string(),
+                    (0, _) => String::new(),
+                    (n, _) => format!(", {n} dependency bodies left out"),
+                };
+                eprintln!("  {:<12} {:>8.2} ms  {} fns compiled, {} hit, {} items parsed{bodies}{}", crates[i].name, ns as f64 / 1e6, r.fns_compiled, r.fns_hit, r.items_parsed, if ch { "" } else { " (object unchanged)" });
             }
             rep.crates.push((crates[i].name.clone(), r));
         }
@@ -3060,6 +3339,9 @@ impl Session {
             if rep.stored > 0 {
                 st.gc(st.max);
             }
+        }
+        if stamped {
+            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
         }
         self.ctx = CrateCtx::default();
         if self.opts.time {

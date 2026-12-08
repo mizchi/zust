@@ -175,6 +175,8 @@ pub struct Bk {
     /// what each one's value holds (watched), as a `let` of it would
     pub watch: crate::fxhash::FxSet<usize>,
     pub watched: HashMap<usize, Vec<Src>>,
+    /// Watched temporaries moved into a by-value receiver before the tail finishes.
+    pub(crate) consumed_temps: crate::fxhash::FxSet<usize>,
     /// The watched receivers that are method calls, by position (a call the lowering copies, as a method of what an
     /// auto-deref reaches (`y.borrow().clone()`), is not at its address): what their values hold
     pub watch_at: Vec<(Sp, Vec<Src>)>,
@@ -184,6 +186,12 @@ pub struct Bk {
     /// The body of a closure whose kind nothing decides (Insts::kind_free): a mutable loan of what it captures by
     /// reference, returned, escapes the `FnMut` body
     pub fnmut_ret: bool,
+    /// The last call made (call_fn_mode): its callee, and whether its result `impl Trait` captures some argument's
+    /// borrows (bk_opaque_mask)
+    pub last_call: Option<(u32, bool)>,
+    /// The method calls whose result `impl Trait` captures their arguments' borrows (method_call records them): it
+    /// holds them whatever its hidden type is (bk_opaque_call)
+    pub opaque_mcalls: Vec<usize>,
     /// The loans of implicit reborrows (`f(x)` with x: `&mut T`: bk_reborrow_arg)
     pub implicit: Vec<u32>,
     /// The loans that are two-phase borrows' reservations (shared loans of a `&mut self` receiver while the arguments
@@ -200,6 +208,8 @@ pub struct Bk {
     pub loans: Vec<Loan>,
     /// Sources flowing into the value being computed (one frame per `let` initializer / assigned value)
     pub frames: Vec<Vec<Src>>,
+    /// Storage loans of copied items that an iterator collection does not retain, by call address.
+    pub collected_map_loans: HashMap<usize, Vec<u32>>,
     /// Nesting of `place()`: only the outermost records an access
     pub place_depth: u32,
     /// The next outermost `place()` is the left side of an assignment
@@ -223,6 +233,16 @@ pub struct Bk {
     /// Its expected type is the type inference's of the `let` (`let b = a;`, no annotation): no coercion site, a
     /// `&mut` there is moved as where nothing is expected
     pub move_mut_hint: bool,
+    /// The next expression lowered is a `let`'s initializer whose expected type is what the type inference found (no
+    /// annotation): an ADT literal there (`let p = P(v);`, `Some(v)`, `(v, 1)`) is no coercion site for a field whose
+    /// type is a type parameter
+    pub hint_next: bool,
+    /// The arguments of the next call (a bit each) that its trait's declaration takes at a type its path does not fix
+    /// (Cx::trait_open_args): no coercion sites, a `&mut` place passed is moved. Taken by the call
+    pub open_args: u64,
+    /// The expression being lowered is such an initializer (taken by adt_value; any expression lowered inside it
+    /// clears it)
+    pub exp_hint: bool,
     /// The place the pattern being bound matches (the scrutinee, then its parts)
     pub pat_path: Option<BPlace>,
     /// The method call an operator was rewritten to (its address)
@@ -292,9 +312,21 @@ pub struct Bk {
     /// The result is an `impl Trait` that captures no lifetime (before edition 2024, its bounds name none, not generic):
     /// what it returns must not borrow through a parameter's reference (E0700)
     pub ret_no_capture: bool,
+    /// With ret_no_capture: the result is a callable `impl Fn* + 'a` (or `+ 'static`) whose hidden closure may hold
+    /// only the parameters whose regions outlive the bound (static_params); one that holds another is "lifetime may
+    /// not live long enough", in every edition
+    pub ret_outlives: bool,
+    /// With ret_no_capture: the fields of what a parameter's reference points to whose type is a `&'static`
+    /// reference (`m.a` of `m: &MyStruct<'b>` with `a: &'static Int`), by the parameter's local. A closure with no
+    /// `move` that uses the parameter only through one holds a copy of the field, not the parameter (bk_capture)
+    pub static_fields: Vec<(u32, String)>,
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
+    /// The result's type holds by value no closure, trait object, `impl Trait` or type parameter (`Option<&str>`,
+    /// `Vec<&Arg>`): a closure's borrow of a local that is a shared reference (`|s| s.starts_with(arg)` with
+    /// `arg: &str`) cannot be in it, only what that reference points to, which is not the function's own
+    pub ret_data: bool,
     /// The parameters whose regions are all 'static (`x: &'static u8`, `'a: 'static`): returning them captures nothing
     pub static_params: Vec<u32>,
     /// The parameters whose type has a region that may not be 'static under its own reference (`s: &Foo<'a>`): a
@@ -368,6 +400,9 @@ pub struct Bk {
     masks: Vec<(BorrowedContents, Vec<bool>)>,
     /// The loans of each closure's captures by reference, by the closure's address
     pub cap_loans: HashMap<usize, Vec<u32>>,
+    /// `fut.await` lowered as `__exr_await(fut)` of a copy of fut: by the address of the `.await`, the future that
+    /// was lowered (bk_direct follows its loans)
+    pub awaited: HashMap<usize, &'static Expr>,
     /// The capture loans of closures whose result holds no reference, by the loan: the closure's type (its instance).
     /// What such a closure borrows reaches no value but the closure and what holds it: a call's result of a type that
     /// cannot hold it does not hold them (`v.iter().filter(|i| i.starts_with(&prefix)).collect::<Vec<&str>>()`)
@@ -376,6 +411,14 @@ pub struct Bk {
     /// value: by the loan, the captured local. A result that cannot hold the closure holds what the local holds, not
     /// the loan (`Some(1).map(|x| (e, x))` with `e: &'static str` returned)
     pub confined_as: HashMap<u32, u32>,
+    /// Of a closure that only polls a pinned future it captures (bk_confine_pin): a hidden local that stands for
+    /// what the pin holds, in the closure's sources, by that local: what the future holds. A result that cannot hold
+    /// the closure holds that, as a poll result does, not the pin's loan of the future
+    pub confined_pin: HashMap<u32, Option<u32>>,
+    /// Of a `for` loop's iterator whose sources hold loans of confined closures (`args.iter().filter(|a| ..
+    /// self.use_long ..)`): a hidden local that holds the rest, what its items may hold. A `next()` result that
+    /// cannot hold a closure holds that, not the iterator (bk_iter_items)
+    pub iter_items: HashMap<u32, u32>,
     /// The use in a closure's body of the place a capture loan borrows itself (the first, not a part's: `p` of
     /// `println!("{:?}", p)` where `p.x += 5` makes the loan mutable), by the loan: where rustc reports its E0597
     pub cap_path_at: HashMap<u32, Sp>,
@@ -913,7 +956,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 /// The prelude's iterator and view types: raw pointers into what they were made from, so they hold the loan of it
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
-    "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug",
+    "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
     "__LinkedListIter", "__VecDrain", "StrDrain",
 ];
 
@@ -1227,6 +1270,16 @@ fn natural_loops<'s>(n: usize, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<Vec<b
     out.into_iter().map(|x| x.1).collect()
 }
 
+/// The closure of an `async` block's future, `__exr_async(|| ..)` as the parser writes it (parse::async_expr; not a
+/// path the program writes)
+pub(crate) fn async_block_closure(e: &Expr) -> Option<&Expr> {
+    let Expr::Call(f, a) = strip_paren(e) else { return None };
+    match (&**f, a.as_slice()) {
+        (Expr::Path(None, p), [c @ Expr::Closure(..)]) if p.segs.len() == 1 && p.segs[0].name == "__exr_async" && p.segs[0].text.is_empty() => Some(c),
+        _ => None,
+    }
+}
+
 pub(crate) fn path_str(locals: &[Local], p: &BPlace) -> String {
     let mut s = locals[p.local as usize].name.clone();
     // (a closure's capture held by reference is shown as the variable: `this.x`, not `*this.x`)
@@ -1444,6 +1497,27 @@ impl State {
 }
 
 impl Bk {
+    /// Whether a place goes through a deref of a `&'static` field of what a parameter points to
+    /// (Bk::static_fields): a borrow of it (`&(*(*m).a).0`) is constrained by 'static at that shared deref, not by
+    /// the parameter's reference
+    #[inline]
+    pub(crate) fn static_rooted(&self, p: &BPlace) -> bool {
+        !self.static_fields.is_empty()
+            && matches!(p.proj.as_slice(), [Proj::Shr | Proj::Deref(false), Proj::Field(f), Proj::Shr, ..]
+            if self.static_fields.iter().any(|(x, g)| *x == p.local && g == f))
+    }
+
+    /// Whether a place is a `&'static` field of what a parameter points to, or goes through one (`(*m).a`,
+    /// `(*(*m).a).0`; Bk::static_fields): what is read from it, a copy of the `&'static` reference or of what that
+    /// points to, holds nothing of the parameter's reference
+    /// (none outside a fn with an `impl Fn*` or `use<..>` result, so the common case is one length check)
+    #[inline]
+    pub(crate) fn static_field_place(&self, p: &BPlace) -> bool {
+        !self.static_fields.is_empty()
+            && matches!(p.proj.as_slice(), [Proj::Shr | Proj::Deref(false), Proj::Field(f), ..]
+            if self.static_fields.iter().any(|(x, g)| *x == p.local && g == f))
+    }
+
     pub fn fresh_zst(&mut self) -> u32 {
         self.zst += 1;
         self.zst
@@ -2373,11 +2447,16 @@ impl Bk {
                                 let non_static = |l: u32| (self.params.contains(&l) && !self.static_params.contains(&l)) || derived.contains(&l);
                                 let through_param = ls.iter().any(|&ln| {
                                     let lp = &self.loans[ln as usize].place;
-                                    non_static(lp.local) && lp.owned_len() < lp.proj.len()
+                                    non_static(lp.local) && lp.owned_len() < lp.proj.len() && !(self.static_rooted(lp) && !self.loans[ln as usize].capture)
                                 });
                                 let param_ref = srcs.iter().any(|s| matches!(s, Src::Local(l) if non_static(*l) && self.locals.get(*l as usize).is_some_and(|x| x.refs)));
                                 if through_param || param_ref {
-                                    errs.push(BkError { sp: *sp, msg: "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string() });
+                                    let msg = if self.ret_outlives {
+                                        "lifetime may not live long enough (the returned closure holds a parameter's reference that does not outlive the `impl Trait`'s bound)"
+                                    } else {
+                                        "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)"
+                                    };
+                                    errs.push(BkError { sp: *sp, msg: msg.to_string() });
                                 }
                             }
                             if let Some(&ln) = through.iter().find(|&&ln| self.drop_field_borrow(&self.loans[ln as usize], st)) {
@@ -2395,6 +2474,9 @@ impl Bk {
                             for &ln in &ls {
                                 let lo = &self.loans[ln as usize];
                                 if lo.place.owned_len() == lo.place.proj.len() {
+                                    if lo.capture && self.ret_data && lo.place.proj.is_empty() && matches!(self.locals[lo.place.local as usize].ty, Ty::Ref(false, _)) {
+                                        continue;
+                                    }
                                     let what = if self.locals[lo.place.local as usize].name == "self" { "a value owned by the function" } else { "a local variable" };
                                     let name = path_str(&self.locals, &lo.place);
                                     // (a closure in a local returned as an `impl Trait`: rustc's E0597 at the use in its
@@ -3074,6 +3156,14 @@ impl Cx<'_> {
         // passed on to the enclosing frame, so that a value copied out through a binding (`next => *next` of
         // `match &mut self.state`) holds what the copy holds, not the scrutinee's loan (anyhow's Chain::next_back))
         let mut srcs = self.bk_frame_end_quiet();
+        // (a scrutinee that cannot hold a closure, as a `let` of it (bk_def_named): not what the closures whose
+        // results hold no reference borrow (Bk::confined): `if let Some(out) = block_on(poll_fn(|cx| ..))`)
+        if self.bk_any_confined() && !super::is_place_expr(e) && scrut_t.is_some_and(|t| holds_no_closure(self.prog, t)) {
+            srcs = srcs.into_iter().filter_map(|s| match s {
+                Src::Local(l) if self.bk.iter_items.contains_key(&l) => Some(Src::Local(self.bk.iter_items[&l])),
+                s => self.bk_unconfined(s),
+            }).collect();
+        }
         // (`match &s { B::Owned(v) => v, .. }` with `s: &B`: a pattern that does not bind the whole goes through both
         // references, so its bindings reborrow `*s` as when `s` is matched (rustc's `&**tmp`), not the loan of s, which
         // is gone when the fn returns (rustls-pki-types' BytesInner::as_ref))
@@ -3301,6 +3391,28 @@ impl Cx<'_> {
         r
     }
 
+    /// A `for` loop's iterator, the local `name`, holds srcs: when some are loans of closures whose results hold no
+    /// reference (Bk::confined, a `filter` predicate's captures), what its items may hold is the rest, in a hidden
+    /// local (Bk::iter_items) the loop's `next()` results hold when they cannot hold a closure: `for &arg in
+    /// args.iter().filter(|a| show(self.use_long, a)) { v.push(arg) }` then `self.f(&mut ..)` (clap's write_args)
+    pub(crate) fn bk_iter_items(&mut self, name: &str, srcs: &[Src]) {
+        if !self.bk_on() || !self.bk_any_confined() {
+            return;
+        }
+        let Some(it) = self.bk_local_of(name) else { return };
+        let items: Vec<Src> = srcs.iter().copied().filter_map(|s| self.bk_unconfined(s)).collect();
+        if items.len() == srcs.len() && items.iter().zip(srcs).all(|(a, b)| a == b) {
+            return;
+        }
+        let id = self.bk.locals.len() as u32;
+        let ty = self.bk.locals[it as usize].ty;
+        self.bk.locals.push(Local { name: TEMP.to_string(), ty, copy: false, refs: true, mutable: None, decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
+        self.bk_ev(Ev::Def(id, items));
+        self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
+        self.bk.iter_items.insert(it, id);
+    }
+
     pub(crate) fn bk_local_of(&self, name: &str) -> Option<u32> {
         let (loc, _) = self.lookup(name)?;
         self.bk.by_loc.get(&loc).copied()
@@ -3314,8 +3426,9 @@ impl Cx<'_> {
         let Some(s) = self.scopes.last() else { return };
         let ids: Vec<(u32, Ty)> = s.iter().rev().filter_map(|(_, l, t)| self.bk.by_loc.get(l).map(|&id| (id, *t))).collect();
         for (id, t) in ids {
-            // (drop check: a value whose `Drop` may see what it borrows is used when it is dropped)
-            if self.bk.locals[id as usize].refs && self.bk.level >= 2 && self.dropck(t, 0) {
+            // (drop check: a value whose `Drop` may see what it borrows is used when it is dropped; also a future that
+            // owns one, which bk_def_named marks)
+            if self.bk.locals[id as usize].refs && self.bk.level >= 2 && (self.dropck(t, 0) || self.bk.dropck_locals.contains(&id)) {
                 self.bk_ev(Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Drop, sp));
                 if !self.bk.dropck_locals.contains(&id) {
                     self.bk.dropck_locals.push(id);
@@ -3344,7 +3457,7 @@ impl Cx<'_> {
         }
         let ids: Vec<(u32, Ty)> = self.scopes[depth..].iter().rev().flat_map(|s| s.iter().rev()).filter_map(|(_, l, t)| self.bk.by_loc.get(l).map(|&id| (id, *t))).collect();
         for (id, t) in ids {
-            if self.bk.locals[id as usize].refs && self.bk.level >= 2 && self.dropck(t, 0) {
+            if self.bk.locals[id as usize].refs && self.bk.level >= 2 && (self.dropck(t, 0) || self.bk.dropck_locals.contains(&id)) {
                 self.bk_ev(Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Drop, sp));
                 if !self.bk.dropck_locals.contains(&id) {
                     self.bk.dropck_locals.push(id);
@@ -3374,6 +3487,15 @@ impl Cx<'_> {
                 // that must still be there, as std's guards (no `#[may_dangle]`))
                 if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "StrDrain") {
                     return true;
+                }
+                // (one of the prelude's containers that owns its elements behind a pointer (`Vec`, `Rc`, `HashMap`)
+                // has a `Drop`: its elements' drop check, as std's `#[may_dangle]`. One without (a slice's `Iter`,
+                // `Windows`, `NonNull`) only points at them: also by its own fields (`self.args.iter().position(..)`
+                // holds no loan through its drop, whatever drops `Arg` has). A marker with no field (`PhantomData<T>`)
+                // as T)
+                if prelude && !prog.impls.contains(&(base, "Drop".to_string())) && !(sd.fields.is_empty() && sd.variants.is_empty()) {
+                    return sd.args.iter().any(|&a| self.dropck(a, depth + 1))
+                        && (sd.fields.iter().any(|f| self.dropck(f.1, depth + 1)) || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.dropck(f.1, depth + 1))));
                 }
                 if prelude || prog.closure_of_struct.contains_key(&base) {
                     return sd.args.iter().any(|&a| self.dropck(a, depth + 1));
@@ -3504,9 +3626,18 @@ impl Cx<'_> {
             Expr::Index(b, _, _) => {
                 let (mut p, t) = self.bk_place(b)?;
                 let mut t = t?;
-                while let Ty::Ref(m, i) = t {
-                    p.proj.push(ref_deref(m));
-                    t = *i;
+                loop {
+                    match t {
+                        Ty::Ref(m, i) => {
+                            p.proj.push(ref_deref(m));
+                            t = *i;
+                        }
+                        Ty::Box(i) => {
+                            p.proj.push(Proj::Deref(true));
+                            t = *i;
+                        }
+                        _ => break,
+                    }
                 }
                 p.proj.push(Proj::Index);
                 let et = match t {
@@ -3534,8 +3665,11 @@ impl Cx<'_> {
         }
         let Some((p, _)) = self.bk_place(e) else { return };
         let l = p.local;
+        // (a read through a `&'static` field of what a parameter points to (`let a = m.a;`) holds nothing of the
+        // parameter: Bk::static_field_place)
+        let src = matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs && !self.bk.static_field_place(&p);
         self.bk_ev(Ev::Acc(p, a, err_pos(e)));
-        if matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs {
+        if src {
             self.bk.src(Src::Local(l));
         }
     }
@@ -3556,8 +3690,9 @@ impl Cx<'_> {
             return;
         }
         let l = p.local;
+        let src = matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs && !self.bk.static_field_place(&p);
         self.bk_ev(Ev::Acc(p, a, sp));
-        if matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs {
+        if src {
             self.bk.src(Src::Local(l));
         }
     }
@@ -3589,8 +3724,11 @@ impl Cx<'_> {
             _ => None,
         };
         // A loan of an owned field with no references need not carry the root's other field loans.
+        // (nor one through a deref of a `&'static` field of what a parameter points to (`&m.a.0`, Bk::static_rooted):
+        // the loan is constrained by 'static at that deref, not by the parameter's reference)
         let inherits = self.bk.locals[l as usize].refs
-            && (quiet || !self.bk_owned_field_without_references(&p, t));
+            && (quiet || !self.bk_owned_field_without_references(&p, t))
+            && !self.bk.static_rooted(&p);
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
         if !quiet {
             self.bk.src(Src::Loan(ln));
@@ -3681,6 +3819,56 @@ impl Cx<'_> {
     /// The loans held by a pinned future's value, as seen by its poll result.
     pub(crate) fn bk_pinned_contents(&mut self, pin: u32, future: Ty) -> u32 {
         self.bk_borrowed_contents(pin, future, BorrowedContents::Pin)
+    }
+
+    /// A closure (instance sid) that only polls the pinned future `pin` (of type `Pin<&mut future>`) it captures by
+    /// the loan ln (ast_closure::pin_poll_uses_only): a result that cannot hold the closure holds what the future
+    /// holds, not ln nor what the pin holds (its loan of the future). The closure itself still holds both
+    pub(crate) fn bk_confine_pin(&mut self, c: usize, ln: Option<u32>, pin: u32, future: Ty, sid: u32) {
+        let pointee = self.bk_pinned_contents(pin, future);
+        if let Some(ln) = ln {
+            self.bk.confined.insert(ln, sid);
+            self.bk.confined_as.insert(ln, pointee);
+        }
+        self.bk_confine_held(c, pin, Some(pointee));
+    }
+
+    /// Whether some closure's captures are kept out of results that cannot hold it (Bk::confined, Bk::confined_pin)
+    pub(crate) fn bk_any_confined(&self) -> bool {
+        !self.bk.confined.is_empty() || !self.bk.confined_pin.is_empty()
+    }
+
+    /// A closure (instance sid) that uses the `Context` it captures by the loan ln only as the argument of the polls
+    /// of pinned futures (ast_closure::poll_context_uses_only): a poll result holds nothing the context holds
+    pub(crate) fn bk_confine_context(&mut self, c: usize, ln: Option<u32>, context: u32, sid: u32) {
+        if let Some(ln) = ln {
+            self.bk.confined.insert(ln, sid);
+        }
+        self.bk_confine_held(c, context, None);
+    }
+
+    /// The closure's sources hold what the captured local holds (bk_capture): through a local of this closure's own,
+    /// which a result that cannot hold the closure holds as `to` (nothing for None)
+    fn bk_confine_held(&mut self, c: usize, local: u32, to: Option<u32>) {
+        let at = self.bk.frames.last().and_then(|frame| frame.iter().position(|s| *s == Src::Local(local)));
+        let held = self.bk.cap_held.get(&c).is_some_and(|ls| ls.contains(&local));
+        if at.is_none() && !held {
+            return;
+        }
+        let alias = self.bk.locals.len() as u32;
+        self.bk.locals.push(Local { name: "<capture>".into(), ty: self.bk.locals[local as usize].ty, copy: true, refs: true, mutable: None, decl: super::SP, via_ref: false });
+        if let (Some(at), Some(frame)) = (at, self.bk.frames.last_mut()) {
+            frame[at] = Src::Local(alias);
+        }
+        // (and what the closure holds by value, which bk_direct of it gives)
+        if let Some(ls) = self.bk.cap_held.get_mut(&c) {
+            for l in ls.iter_mut().filter(|l| **l == local) {
+                *l = alias;
+            }
+        }
+        self.bk_ev(Ev::Bind(alias, true));
+        self.bk_ev(Ev::Def(alias, vec![Src::Local(local)]));
+        self.bk.confined_pin.insert(alias, to);
     }
 
     fn bk_borrowed_contents(&mut self, x: u32, u: Ty, kind: BorrowedContents) -> u32 {
@@ -4078,8 +4266,16 @@ impl Cx<'_> {
         for a in added {
             self.bk.watch.remove(a);
             self.bk.watched.remove(a);
+            self.bk.consumed_temps.remove(a);
         }
         self.bk.watch_at.truncate(*mark);
+    }
+
+    pub(crate) fn bk_consume_tail_receiver(&mut self, recv: &Expr) {
+        let site = recv as *const Expr as usize;
+        if self.bk.watch.contains(&site) {
+            self.bk.consumed_temps.insert(site);
+        }
     }
 
     pub(crate) fn bk_tail_drop_temps(&mut self, e: &Expr) {
@@ -4089,6 +4285,9 @@ impl Cx<'_> {
         let mut temps = vec![];
         tail_temps(e, &mut temps, 0);
         for (recv, r) in temps {
+            if self.bk.consumed_temps.contains(&(recv as *const Expr as usize)) {
+                continue;
+            }
             let Some(t) = self.peek(r) else { continue };
             if !self.dropck(t, 0) {
                 continue;
@@ -4195,20 +4394,117 @@ impl Cx<'_> {
         }
     }
 
+    /// A `&self` / `&mut self` method whose result's type names no lifetime (`fn poll_recv(&self, cx: &mut
+    /// Context<'_>) -> Poll<Result<T, RecvError>>`): the result can hold what the receiver points to (of the type
+    /// parameters both name), never the receiver's own borrow
+    pub(crate) fn bk_ret_names_no_region(&self, id: u32) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) || sig.ret_from & crate::types::OPAQUE_FROM != 0 {
+            return false;
+        }
+        if matches!(sig.ret, Ty::Ref(..) | Ty::Dyn(_)) {
+            return false;
+        }
+        // (the prelude writes no lifetimes, so its guards (`RefCell::borrow`'s `Ref<T>`) name none either: only a
+        // result of its type parameters, `Option::take`'s `Option<T>` or `Vec::pop`'s, and no struct of its own)
+        let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
+        if !user {
+            return self.of_params_only(sig.ret);
+        }
+        // (no written regions: a result of the type parameters only, `Poll<Result<T, E>>`)
+        let Some(rs) = sig.regions.as_deref() else { return self.of_params(sig.ret) };
+        rs.slots.len() == sig.params.len() + 1
+            && rs.slots.last().is_some_and(|ret| ret.iter().all(|&c| c == crate::types::R_STATIC))
+    }
+
+    /// of_params with no struct but `Poll` / `Option` / `Result` (nor a raw pointer): a prelude struct may hold a
+    /// borrow its type does not show
+    fn of_params_only(&self, t: Ty) -> bool {
+        match t {
+            Ty::Param(_) => true,
+            Ty::Assoc(a) => matches!(a.base, Ty::Param(_)),
+            Ty::Struct(s) if matches!(self.std_struct_name(s), "Poll" | "Option" | "Result") => {
+                self.prog.structs[s as usize].args.iter().all(|&a| self.of_params_only(a))
+            }
+            Ty::Struct(_) | Ty::Ptr(..) | Ty::Box(_) | Ty::Array(..) | Ty::Slice(_) | Ty::Fn(_) => false,
+            t => !has_refs(self.prog, t, 0),
+        }
+    }
+
+    /// A type that holds references only through type parameters: a parameter, a parameter's associated type,
+    /// `Poll` / `Option` / `Result` of those, or a type that holds none
+    pub(crate) fn of_params(&self, t: Ty) -> bool {
+        match t {
+            Ty::Param(_) => true,
+            Ty::Assoc(a) => matches!(a.base, Ty::Param(_)),
+            Ty::Struct(s) if matches!(self.std_struct_name(s), "Poll" | "Option" | "Result") => {
+                self.prog.structs[s as usize].args.iter().all(|&a| self.of_params(a))
+            }
+            t => !has_refs(self.prog, t, 0),
+        }
+    }
+
     /// Whether init calls a function whose `impl Trait` result may borrow from some argument.
     pub(crate) fn bk_opaque_call(&self, init: &Expr) -> bool {
-        let Expr::Call(f, _) = strip_paren(init) else { return false };
+        // (also the call a block ends with: `let it = { let k = 0u8; f(&k) };`)
+        let mut e = strip_paren(init);
+        for _ in 0..8 {
+            match e {
+                Expr::Block(None, false, b) => match block_tail(b) {
+                    Some(t) => e = strip_paren(t),
+                    None => return false,
+                },
+                _ => break,
+            }
+        }
+        if let Expr::MethodCall(..) = e {
+            return self.bk.opaque_mcalls.contains(&(e as *const Expr as usize));
+        }
+        let Expr::Call(f, _) = e else { return false };
         let Some((id, sig)) = self.callee(f) else { return false };
         self.bk_opaque_mask(id, sig.ret_from).is_some_and(|m| m & !(1 << 63) != 0)
     }
 
     /// Decode a result `impl Trait`'s capture mask using the defining function's edition.
-    fn bk_opaque_mask(&self, id: u32, rf: u64) -> Option<u64> {
+    pub(crate) fn bk_opaque_mask(&self, id: u32, rf: u64) -> Option<u64> {
         if rf >> 63 & 1 == 1 || rf & crate::types::OPAQUE_FROM == 0 {
             return None;
         }
         let m = if self.prog.edition_of_fn(id) >= 2024 { rf & ((1 << 31) - 1) } else { rf >> 31 & ((1 << 31) - 1) };
         Some(1 << 63 | m)
+    }
+
+    /// The output (of type out) of the future a call of the program's id gives (an `async fn`'s `__AsyncFut<T>`), once
+    /// awaited, borrows from its argument i: as the result of a fn returning T would (ret_from's rules), from the
+    /// region signature, whose result slots are T's after `__AsyncFut`'s own (none). A lifetime the output names is
+    /// the argument's when the argument is a reference of that lifetime; an elided one is `&self`'s, else the one
+    /// argument's that has lifetimes, when it is a reference (`async fn new(_: &'a i32) -> Self` of `impl<'a> Foo<'a>`
+    /// borrows its argument: async-await/feature-self-return-type.rs). Not known: no
+    pub(crate) fn bk_await_from(&self, id: u32, i: usize, out: Ty) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
+        let sig = &self.prog.sigs[id as usize];
+        let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|it| it < self.prog.prelude_from);
+        if !user || !matches!(sig.ret, Ty::Struct(s) if self.prog.is_async_fut(s)) || !matches!(sig.params.get(i), Some(Ty::Ref(..))) || !has_refs(self.prog, out, 0) {
+            return false;
+        }
+        let recv_ref = sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(..)));
+        let Some(r) = sig.regions.as_deref() else {
+            // (no lifetime named: only an elided one, of a reference result)
+            return matches!(out, Ty::Ref(..)) && if recv_ref { i == 0 } else { sig.params.iter().filter(|&&t| has_refs(self.prog, t, 0)).count() == 1 };
+        };
+        let (Some(slots), Some(ret)) = (r.slots.get(i), r.slots.last()) else { return false };
+        if r.slots.len() != sig.params.len() + 1 {
+            return false;
+        }
+        let ret = ret.strip_prefix(&[R_ELIDED_ADT]).unwrap_or(ret);
+        let named = ret.iter().any(|&c| c < R_STATIC && slots.first() == Some(&c));
+        let elided = ret.contains(&R_ELIDED) && if recv_ref {
+            i == 0
+        } else {
+            let with: Vec<usize> = (0..sig.params.len()).filter(|&j| r.slots[j].iter().any(|&c| c < R_STATIC || c == R_ELIDED)).collect();
+            with == [i]
+        };
+        named || elided
     }
 
     /// The result of a call of id holds what its argument i holds by the types: the parameter's type holds a value of
@@ -4355,6 +4651,25 @@ impl Cx<'_> {
         })
     }
 
+    /// A shared receiver borrow is confined to a call with no other arguments and a result without references.
+    pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty) -> bool {
+        let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
+        if !generics.is_empty() || !args.is_empty() || !self.prog.user_trait_methods(name).is_empty() {
+            return false;
+        }
+        let Some(id) = self.prog.self_method_of(sid, name) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        !sig.is_generic() && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none()
+            && sig.trait_of.is_none() && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && matches!(sig.params.as_slice(), [Ty::Ref(false, inner)] if **inner == receiver)
+            && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && !has_refs(self.prog, sig.ret, 0)
+            && sig.regions.as_deref().map_or_else(
+                || !has_refs(self.prog, receiver, 0),
+                |regions| regions.slots.first().and_then(|codes| codes.first()) == Some(&crate::types::R_ELIDED),
+            )
+    }
+
     /// Whether a call's shared argument borrow is separate from what the call can retain.
     pub(crate) fn bk_short_shared_arg(&self, call: &Expr, arg: usize) -> bool {
         use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
@@ -4411,7 +4726,32 @@ impl Cx<'_> {
     ///
     /// Returns whether the closure holds a copy of the variable of which only the `Copy` parts it uses count: the
     /// code then empties the copy's parts that need dropping, and the variable stays where it was
-    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool) -> bool {
+    /// Edition 2021: whether a closure with no `move` that holds the parameter n by value uses it only through
+    /// `&'static` fields of what it points to (`|| drop(&m.a.0)` with `m: &MyStruct<'b>`, `a: &'static Int`,
+    /// Bk::static_fields). rustc truncates a capture by reference at its last deref of a shared reference, so its
+    /// closure holds `&*m.a`, which is 'static, and nothing of `m`
+    /// (closures/2229_closure_analysis/optimization/edge_case_run_pass.rs). Then the parameter is not counted.
+    ///
+    /// zustc's closure still holds the parameter and reads the field through it, so it must not outlive what the
+    /// parameter points to. So this is only for a result with an outlives bound (Bk::ret_outlives: `+ 'static`,
+    /// `+ 'a`), which zustc accepted before it checked the callable results. A result that captures no lifetime
+    /// (`-> impl Fn() -> u8` before 2024, `use<>`) keeps E0700, which rustc does not give there
+    pub(crate) fn bk_static_capture(&self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool) -> bool {
+        if !self.bk_on() || !by_move || consumes_param || !self.bk.ret_outlives || self.bk.static_fields.is_empty() || self.edition() < 2021 {
+            return false;
+        }
+        let Expr::Closure(false, _, _, body, _) = c else { return false };
+        if !matches!(t, Ty::Ref(false, _)) {
+            return false;
+        }
+        let Some(&l) = self.bk.by_loc.get(&loc) else { return false };
+        let mut paths: Vec<(BPlace, Option<Ty>, CapMode, Sp)> = vec![];
+        self.bk_cap_paths(body, n, &mut paths);
+        let mut own = paths.iter().filter(|x| x.0.local == l).peekable();
+        own.peek().is_some() && own.all(|x| self.bk.static_rooted(&x.0))
+    }
+
+    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool, static_rooted: bool) -> bool {
         if !self.bk_on() {
             return false;
         }
@@ -4425,7 +4765,10 @@ impl Cx<'_> {
             paths.push((BPlace { local: l, proj: vec![] }, Some(t), CapMode::Use, super::SP));
         }
         let move_kw = matches!(c, Expr::Closure(true, ..));
-        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs {
+        // (a parameter the closure uses only through `&'static` fields of what it points to (bk_static_capture): not
+        // a source of the closure's value)
+        let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
+        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs && !static_rooted {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
         }
         let let_moved = matches!(t, Ty::Ref(true, _)) && crate::ast_closure::let_moves_capture(c, &[n.to_string()]);
@@ -4627,8 +4970,14 @@ impl Cx<'_> {
             self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
             self.bk.src(Src::Loan(ln));
         }
-        if self.bk.locals[l as usize].refs {
+        if self.bk.locals[l as usize].refs && !static_rooted {
             self.bk.src(Src::Local(l));
+        }
+        if static_rooted
+            && !had_src
+            && let Some(f) = self.bk.frames.last_mut()
+        {
+            f.retain(|s| *s != Src::Local(l));
         }
         copy_cap
     }
@@ -5448,6 +5797,38 @@ impl Cx<'_> {
         }
     }
 
+    /// bk_frame_end_call_from, where the arguments at `apart` (a callable's elided reference parameters, whose
+    /// regions the result cannot name) give the result nothing: not what their locals hold either
+    pub(crate) fn bk_frame_end_call_apart<E: std::ops::Deref<Target = Expr>>(&mut self, args: &[E], from: &[usize], apart: &[usize]) {
+        if !self.bk_on() {
+            return;
+        }
+        let mut gone: Vec<Src> = vec![];
+        let mut kept: Vec<Src> = vec![];
+        for (i, a) in args.iter().enumerate() {
+            let mut v = vec![];
+            self.bk_direct(a, &mut v);
+            if apart.contains(&i) { gone.extend(v) } else { kept.extend(v) }
+        }
+        let f = self.bk.frames.pop().unwrap_or_default();
+        for s in f {
+            if let Src::Local(_) = s {
+                if !gone.contains(&s) || kept.contains(&s) {
+                    self.bk.src(s);
+                }
+            }
+        }
+        for &i in from {
+            if let Some(a) = args.get(i) {
+                let mut v = vec![];
+                self.bk_direct(a, &mut v);
+                for s in v {
+                    self.bk.src(s);
+                }
+            }
+        }
+    }
+
     pub(crate) fn bk_frame_end_call(&mut self) {
         if !self.bk_on() {
             return;
@@ -5465,6 +5846,7 @@ impl Cx<'_> {
     pub(crate) fn bk_unconfined(&self, s: Src) -> Option<Src> {
         match s {
             Src::Loan(ln) if self.bk.confined.contains_key(&ln) => self.bk.confined_as.get(&ln).map(|&l| Src::Local(l)),
+            Src::Local(l) if self.bk.confined_pin.contains_key(&l) => self.bk.confined_pin[&l].map(Src::Local),
             _ => Some(s),
         }
     }
@@ -5491,19 +5873,29 @@ impl Cx<'_> {
             place => (place, false),
         };
         let pin_local = local(receiver)?;
-        let Ty::Struct(pin) = self.bk.locals[pin_local as usize].ty else { return None };
+        let future = self.pinned_future(self.bk.locals[pin_local as usize].ty, reborrow)?;
+        Some((context, pin_local, future))
+    }
+
+    /// The future F of a pin `Pin<&mut F>` whose `poll` (through `as_mut()` when reborrow) is std's `Future::poll`:
+    /// its result holds what F holds, not the pin's loan of F nor what the `Context` holds
+    pub(crate) fn pinned_future(&self, pin_ty: Ty, reborrow: bool) -> Option<Ty> {
+        let Ty::Struct(pin) = pin_ty else { return None };
         let [Ty::Ref(true, future)] = self.prog.structs[pin as usize].args.as_slice() else { return None };
         if !self.prog.is_prelude_pin(pin) || !self.prog.implements(**future, "Future") {
             return None;
         }
         let Ty::Struct(future_sid) = **future else { return None };
+        // (a pinned box of a future, `Pin<Box<F>>`: std's `Future for Pin<P>` polls what it points to)
+        let boxed = self.prog.is_prelude_pin(future_sid)
+            && matches!(self.prog.structs[future_sid as usize].args.as_slice(), [Ty::Box(inner)] if self.prog.implements(**inner, "Future"));
         let future_base = self.prog.base_of(future_sid);
         let key = format!("{}::poll", self.prog.structs[future_base as usize].name);
         let inherent = self.prog.index.get(&key).into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten()).any(|&id| {
             let sig = &self.prog.sigs[id as usize];
             sig.has_self && sig.impl_trait.is_none()
         });
-        if inherent || self.prog.implements_concrete(Ty::Struct(future_sid), "Deref") {
+        if !boxed && (inherent || self.prog.implements_concrete(Ty::Struct(future_sid), "Deref")) {
             return None;
         }
         // A user-defined `poll` can have a different lifetime relationship.
@@ -5516,7 +5908,7 @@ impl Cx<'_> {
         })) {
             return None;
         }
-        Some((context, pin_local, **future))
+        Some(**future)
     }
 
     /// The local named n (just bound from init) holds what the frame collected
@@ -5530,11 +5922,21 @@ impl Cx<'_> {
             if !self.bk.locals[l as usize].refs && self.bk_opaque_call(init) {
                 self.bk.locals[l as usize].refs = true;
             }
+            // (an `async` block's future that owns a value whose `Drop` may see what it borrows (`let c = async {
+            // drop(x); };` with x: NeedsDrop<'_>): dropping the future drops it, at the local's scope's end as the
+            // value's own drop would be (async-await/drop-live-upvar.rs). Its type, `__AsyncFut<T>`, does not tell: the
+            // locals the block's closure holds by value (Bk::cap_held) do)
+            if self.bk.locals[l as usize].refs && self.bk.level >= 2 && !self.bk.dropck_locals.contains(&l) {
+                let held = async_block_closure(init).and_then(|c| self.bk.cap_held.get(&(c as *const Expr as usize)));
+                if held.is_some_and(|hs| hs.iter().any(|&h| self.dropck(self.bk.locals[h as usize].ty, 0))) {
+                    self.bk.dropck_locals.push(l);
+                }
+            }
             if self.bk.locals[l as usize].refs {
                 // (a local of a type that cannot hold a closure (`let r: Vec<&str> = v.iter().filter(..).collect();`):
                 // not what the closures whose results hold no reference borrow (Bk::confined))
                 let ty = self.bk.locals[l as usize].ty;
-                if !self.bk.confined.is_empty() && holds_no_closure(self.prog, ty) {
+                if self.bk_any_confined() && holds_no_closure(self.prog, ty) {
                     let kept: Vec<Src> = srcs.iter().copied().filter_map(|s| self.bk_unconfined(s)).collect();
                     self.bk_ev(Ev::Def(l, kept));
                 } else {
@@ -5800,9 +6202,11 @@ impl Cx<'_> {
             Expr::Paren(x) | Expr::MethodCall(x, ..) => self.bk_held(x, out),
             // (a reference in a parameter's field (`s.0.iter().copied()` with `s: &Foo<'a>`) holds a region of the
             // parameter's type: for an `impl Trait` that captures none (E0700), the only check that reads it)
+            // (not through a `&'static` field of what it points to (`let a = m.a;`), which holds 'static only:
+            // Bk::static_field_place)
             Expr::Field(..) if self.bk.ret_no_capture => {
                 if let Some((p, _)) = self.bk_place(e) {
-                    if self.bk.inner_params.contains(&p.local) && self.peek(e).is_some_and(|t| has_refs(self.prog, t, 0)) {
+                    if self.bk.inner_params.contains(&p.local) && !self.bk.static_field_place(&p) && self.peek(e).is_some_and(|t| has_refs(self.prog, t, 0)) {
                         out.push(Src::Local(p.local));
                     }
                 }
@@ -5867,6 +6271,25 @@ impl Cx<'_> {
                 }
                 if let Some(&ln) = self.bk.deref_loan.get(&(&**x as *const Expr as usize)) {
                     out.push(Src::Loan(ln));
+                }
+            }
+            // (`f(..).await` of the program's `async fn`: what its output borrows, by the signature (bk_await_from); the
+            // future borrows every argument, its output only what the result type names)
+            Expr::Unary(op, x, _) if op == "await" => {
+                let kept = self.bk.awaited.get(&(e as *const Expr as usize)).copied();
+                let x = match kept {
+                    Some(Expr::Call(_, a)) if a.len() == 1 => &a[0],
+                    _ => &**x,
+                };
+                let out_ty = self.peek(e).or_else(|| kept.and_then(|c| self.peek(c)));
+                if let (Expr::Call(f, args), Some(out_ty)) = (strip_paren(x), out_ty) {
+                    if let Some(id) = self.fn_item(f) {
+                        for (i, a) in args.iter().enumerate() {
+                            if self.bk_await_from(id, i, out_ty) {
+                                self.bk_direct(a, out);
+                            }
+                        }
+                    }
                 }
             }
             // (a copy out of an overloaded deref of a local (`*sc` with `Target = Cursor<'c>`): what the local holds, as
@@ -5960,8 +6383,12 @@ impl Cx<'_> {
                 }
                 // (a result that cannot hold a closure (`collect()`'s `Vec<&str>`): not what the closures of the chain
                 // whose results hold no reference borrow (Bk::confined))
-                if out.len() > n0 && !self.bk.confined.is_empty() && self.peek(e).is_some_and(|t| holds_no_closure(self.prog, t)) {
+                if out.len() > n0 && self.bk_any_confined() && self.peek(e).is_some_and(|t| holds_no_closure(self.prog, t)) {
                     let tail: Vec<Src> = out.drain(n0..).filter_map(|s| self.bk_unconfined(s)).collect();
+                    out.extend(tail);
+                }
+                if let Some(loans) = self.bk.collected_map_loans.get(&(e as *const Expr as usize)) {
+                    let tail: Vec<Src> = out.drain(n0..).filter(|s| !matches!(s, Src::Loan(id) if loans.contains(id))).collect();
                     out.extend(tail);
                 }
             }
@@ -6106,7 +6533,11 @@ impl Cx<'_> {
         }
         // (the reborrows the region check found must outlive the function)
         if self.rg.on && !self.rg.rerun && self.rg.closure.is_none() {
-            let loan = |p: usize| bk.loan_of.get(&p).or_else(|| bk.recv_loans.get(&p)).copied();
+            // (a receiver's borrow (RECV_KEY): its loan, of the call; else the borrow of the expression at the address)
+            let loan = |p: usize| {
+                let (k, recv) = (p & !super::regionck::RECV_KEY, p & super::regionck::RECV_KEY != 0);
+                if recv { bk.recv_loans.get(&k).or_else(|| bk.loan_of.get(&k)) } else { bk.loan_of.get(&k).or_else(|| bk.recv_loans.get(&k)) }.copied()
+            };
             let mut f: Vec<u32> = self.rg.forever().into_iter().filter_map(loan).collect();
             f.sort_unstable();
             f.dedup();

@@ -2,6 +2,96 @@
 use zustc::{Options, Session};
 
 #[test]
+fn doc_attributes_validate_aliases_and_follow_lint_levels() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "#![deny(invalid_doc_attributes)]\n#[allow(invalid_doc_attributes)]\n#[doc(unknown)]\npub fn item() {}\nfn main() {}",
+        "#![deny(invalid_doc_attributes)]\n#[allow(invalid_doc_attributes)] mod nested { #[doc(unknown)] pub fn item() {} }\nfn main() {}",
+        "#![deny(invalid_doc_attributes)]\n#[cfg(any())] #[doc(unknown)] pub fn item() {}\nfn main() {}",
+        "#![deny(unused_attributes)]\n#[allow(unused_attributes)]\n#[doc(alias = \"lookup\", alias(\"lookup\"))]\npub fn item() {}\nfn main() {}",
+        "macro_rules! compile_error { ($message:literal) => { \"generated docs\" } }\n#[doc = compile_error!(\"shadowed\")] pub fn item() {}\nfn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    for (source, line, message) in [
+        ("#![deny(invalid_doc_attributes)]\n#[doc(unknown)] mod nested {}\nfn main() {}", 2, "unknown `doc` attribute"),
+        ("#![deny(invalid_doc_attributes)]\n#[cfg_attr(all(), doc(test(unknown)))] pub fn item() {}\nfn main() {}", 2, "unknown `doc(test)` attribute"),
+        ("#![allow(invalid_doc_attributes)]\n#[doc(alias(5))] pub struct Item;\nfn main() {}", 2, "expected a string literal"),
+        ("#[doc(alias = \"Item\")] pub struct Item;\nfn main() {}", 1, "same as the item's name"),
+        ("#![deny(unused_attributes)]\n#[doc(alias = \"find me\")]\n#[doc(alias(\"find me\"))] pub struct Item;\nfn main() {}", 3, "doc alias is duplicated"),
+        ("#[doc = compile_error!(\"invalid docs\")] pub fn item() {}\nfn main() {}", 1, "invalid docs"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn extern_items_are_parsed_before_configuration() {
+    let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("fn main() {}\n#[cfg(any())]\nextern \"C\" {\n    const X: u8;\n}", 4, "extern items cannot be `const`"),
+        ("fn main() {}\nextern \"C\" {\n    #[cfg(any())]\n    #[allow(dead_code)]\n}", 3, "expected item after attributes"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() {}\nextern \"C\" { #[cfg(any())] static X: u8; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn generic_ordering_uses_the_rhs_from_its_bound() {
+    let source = r#"use std::cmp::Ordering;
+struct Score(i32);
+impl PartialEq<i32> for Score {
+    fn eq(&self, other: &i32) -> bool { self.0 == *other }
+}
+impl PartialOrd<i32> for Score {
+    fn partial_cmp(&self, other: &i32) -> Option<Ordering> { self.0.partial_cmp(other) }
+}
+fn compare<N: PartialOrd<i32>>(value: N) -> bool { value < RHS }
+fn main() {}
+"#;
+    let check = |rhs| Session::new(Options::default()).check(&source.replace("RHS", rhs));
+    let accepted = check("0");
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let rejected = check("true");
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(rejected[0].msg.contains("found `bool`"), "{rejected:?}");
+}
+
+#[test]
+fn callable_output_constrains_impl_parameter_when_input_is_a_projection() {
+    let source = r#"
+trait Source { type Error; }
+trait Service { type Error; }
+struct Map<S, F>(S, F);
+
+impl<S, F, Error> Service for Map<S, F>
+where
+    S: Source,
+    F: FnOnce(INPUT) -> Error,
+{
+    type Error = Error;
+}
+fn main() {}
+"#;
+    for projection in ["S::Error", "<S as Source>::Error"] {
+        let errors = Session::new(Options::default()).check(&source.replace("INPUT", projection));
+        assert!(errors.is_empty(), "{projection}: {errors:?}");
+    }
+    let errors = Session::new(Options::default()).check(&source.replace("INPUT", "Error"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].msg.contains("E0207"), "{errors:?}");
+}
+
+#[test]
 fn trait_where_self_outlives_bounds_apply_to_generic_callers() {
     let source = r#"
 trait Layer<S> where Self: 'static {}
@@ -37,6 +127,34 @@ fn main() {}
     assert!(reports_char(check(source)));
     assert!(reports_char(check(&imported)));
     assert!(!reports_char(check(&local)));
+}
+
+#[test]
+fn foreign_signatures_check_value_layouts_and_fat_pointers() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(concat!(
+        "#![deny(improper_ctypes)]\n",
+        "struct Inner(u32);\n",
+        "#[repr(C)] struct Outer(Inner);\n",
+        "type Alias = Outer;\n",
+        "unsafe extern \"C\" { fn receive(value: Alias); }\n",
+        "fn main() {}\n",
+    ));
+    assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("type `Inner`, which is not FFI-safe")), "{diagnostics:?}");
+
+    let diagnostics = check("#![deny(improper_ctypes_definitions)]\nextern \"C\" fn receive(_: *const [u8]) {}\nfn main() {}\n");
+    assert!(diagnostics.iter().any(|d| d.line == 2 && d.msg.contains("type `[u8]`, which is not FFI-safe")), "{diagnostics:?}");
+
+    let diagnostics = check(concat!(
+        "#![deny(improper_ctypes, improper_ctypes_definitions)]\n",
+        "#[repr(C)] struct Node { next: *const Node, value: u8 }\n",
+        "struct RustOnly(u8);\n",
+        "unsafe extern \"C\" { fn use_node(_: *const Node); }\n",
+        "extern \"C\" fn opaque(_: *const RustOnly) {}\n",
+        "#[expect(improper_ctypes_definitions)] extern \"C\" fn suppressed(_: &[u8]) {}\n",
+        "fn main() {}\n",
+    ));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -566,6 +684,21 @@ fn trait_object_alias_needs_indirection_in_a_return_type() {
     assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("cannot be known at compilation time (E0277)")), "{errors:?}");
     let errors = check("type Output = dyn std::fmt::Debug;\nfn f() -> Box<Output> { loop {} }\nfn main() {}\n");
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn named_array_lengths_require_usize() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, actual) in [
+        ("struct Buffer {\n    bytes: [u8; SIZE],\n}\nconst SIZE: u32 = 2;\nfn main() {}", 2, "u32"),
+        ("const SIZE: bool = true;\nenum Buffer {\n    Bytes([u8; SIZE]),\n}\nfn main() {}", 3, "bool"),
+        ("type Count = u8;\nconst SIZE: Count = 2;\nfn main() { let _ = [0u8; SIZE]; }", 3, "u8"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(&format!("expected `usize`, found `{actual}`"))), "{diagnostics:?}");
+    }
+    let diagnostics = check("type Count = usize;\nconst SIZE: Count = 2;\nstruct Buffer([u8; SIZE]);\nfn main() { let _ = Buffer([0; SIZE]); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -1450,6 +1583,65 @@ fn associated_type_feature_gates() {
         "trait T { type Result; } struct S; impl T for S { type Result = u8; }\nfn main() {}",
     ] {
         assert!(session.check(input).is_empty(), "{input}");
+    }
+}
+
+#[test]
+fn receiver_types_follow_the_declared_self() {
+    let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let valid = r#"use std::{pin::Pin, rc::Rc, sync::Arc};
+struct Owner<T>(T);
+type Owned<T> = Box<Rc<Arc<T>>>;
+trait Trait {
+    fn pinned(self: Pin<Box<Self>>);
+}
+impl<T> Trait for Owner<T> {
+    fn pinned(self: Pin<Box<Self>>) {}
+}
+impl<T> Owner<T> {
+    fn owned(self: Owned<Self>) {}
+    fn nested(self: &&Self) {}
+}
+trait Input { type Output; }
+struct Flatten<F, O>(F, O);
+trait Status {
+    fn status(&self);
+    fn projection(self: Pin<&Self>);
+}
+impl<F: Input> Status for Flatten<F, F::Output> {
+    fn status(&self) {}
+    fn projection(self: Pin<&Self>) {}
+}
+fn main() {}
+"#;
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let raw = "struct S;\nimpl S { fn invalid(self: *const Self) {} }\nfn main() {}";
+    let invalid = "trait Test<T> {\n    fn invalid(self: T);\n}\nfn main() {}";
+    let wrapper = r#"struct Wrapper<T: ?Sized>(Box<T>);
+impl<T: ?Sized> std::ops::Deref for Wrapper<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &*self.0 }
+}
+struct S;
+impl S { fn invalid(self: Box<Wrapper<Self>>) {} }
+fn main() {}
+"#;
+    let trait_wrapper = wrapper.replace("impl S { fn invalid(self: Box<Wrapper<Self>>) {} }",
+        "trait Method { fn invalid(self: Box<Wrapper<Self>>); }");
+    let invalid_projection = "trait Input { type Output; }\nstruct Flatten<F, O>(F, O);\nimpl<F: Input> Flatten<F, F::Output> {\n    fn invalid(self: Box<Flatten<u8, F::Output>>) {}\n}\nfn main() {}";
+    for (source, line, message) in [
+        (raw, 2, "without the `arbitrary_self_types_pointers` feature"),
+        (invalid, 2, "invalid `self` parameter type: `T`"),
+        (wrapper, 7, "without the `arbitrary_self_types` feature"),
+        (&trait_wrapper, 7, "without the `arbitrary_self_types` feature"),
+        (invalid_projection, 4, "invalid `self` parameter type"),
+    ] {
+        let errors = check(source);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].line, line, "{errors:?}");
+        assert!(errors[0].msg.contains(message), "{errors:?}");
     }
 }
 
@@ -2528,6 +2720,25 @@ fn unresolved_imports() {
     assert_eq!(check(2021, src), at(5, "`self` in paths can only be used in start position or last position (E0433)"), "self_in_middle");
     // (2015: a path from the crate root, whose `main` is a fn)
     assert_eq!(check(2015, "use main::bar;\nfn main() {}\n"), at(1, "unresolved import `main` (E0432)"), "from_root_2015");
+}
+
+#[test]
+fn patterns_cannot_bind_over_constants_or_constructors() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("struct wrapped(u8);\nfn main() {\n    let wrapped = 1;\n}", 3, "let bindings cannot shadow tuple structs"),
+        ("struct wrapped(u8);\nfn main() {\n    let (wrapped, _) = (1, 2);\n}", 3, "let bindings cannot shadow tuple structs"),
+        ("const C: u8 = 2;\nfn main() {\n    match 1u8 {\n        mut C => (),\n        _ => (),\n    }\n}", 4, "match bindings cannot shadow constants"),
+        ("fn main() {\n    match Some(1) {\n        None @ _ => (),\n    }\n}", 3, "match bindings cannot shadow unit variants"),
+        ("static value: u8 = 1;\nfn f(value: u8) {}\nfn main() {}", 2, "function parameters cannot shadow statics"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{diagnostics:?}");
+    }
+    let diagnostics = check("struct record { field: u8 }\nconst C: u8 = 1;\nfn main() { let record = 1; match record { C => (), _ => () } }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check("fn main() { let mut PhantomData = 1; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -3962,6 +4173,14 @@ fn generic_parameter_defaults_where_rustc_rejects_them() {
     assert_eq!(first("struct Foo<const N: u8 = 3, T>(T);\nfn main() {}\n"), trail(1, 18), "a const parameter's, at its name");
     assert_eq!(first("trait Tr<T = u8, U> { fn f(&self, u: U) -> T; }\nfn main() {}\n"), trail(1, 10), "a trait's");
     assert_eq!(first("struct P<'a, T = u8, const N: usize = 2>(&'a T);\nenum E<T, U = T> { A(T, U) }\nfn main() {}\n"), None, "trailing defaults");
+    let forward = |l: usize, c: usize| Some((l, c, "generic parameter defaults cannot reference parameters before they are declared (E0128)".to_string()));
+    assert_eq!(first("struct F<const N: usize = M, const M: usize = 1>;\nfn main() {}\n"), forward(1, 27));
+    assert_eq!(first("struct F<const N: usize = { 1 + M }, const M: usize = 1>;\nfn main() {}\n"), forward(1, 33));
+    assert_eq!(first("struct F<const N: usize = N>;\nfn main() {}\n"), forward(1, 27));
+    assert_eq!(first("struct F<const N: usize = { Self; 1 }>;\nfn main() {}\n"), Some((1, 29, "generic parameters cannot use `Self` in their defaults (E0735)".to_string())));
+    assert_eq!(first("struct F<const N: usize = 1, const M: usize = N>;\nfn main() {}\n"), None);
+    assert_eq!(first("mod N { pub const VALUE: usize = 1; }\nstruct F<const N: usize = { N::VALUE }>;\nfn main() {}\n"), None);
+    assert_eq!(first("#![feature(generic_const_exprs)]\nstruct F<const N: usize = { let N = 1; N }>;\nfn main() {}\n"), None);
 }
 
 /// The trait solver's `No` of a goal with no type parameter in it (`Vec<u8>: Foo` with `impl<T: Bar> Foo for Vec<T>`
@@ -5216,6 +5435,35 @@ fn sized_review_cases() {
 }
 
 #[test]
+fn sized_requirements_of_trait_arguments() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    for (source, line, ty) in [
+        ("trait Super<T> {}\ntrait Bad:\n    Super<[u8]> {}\nfn main() {}", 3, "[u8]"),
+        ("trait Super<T = Self> {}\ntrait Bad:\n    Super {}\nfn main() {}", 3, "Self"),
+        ("trait Bad: std::ops::Add<Output = Self> {}\nfn main() {}", 1, "Self"),
+        ("trait Super<T: Sized = [Self]> {}\nimpl Super for () {}\nfn main() {}", 2, "[()]"),
+        ("trait Super<T> { type Item; }\ntrait Bad {\n    fn make() -> impl Super<(), Item = impl Super<[u8]>>;\n}\nfn main() {}", 3, "[u8]"),
+        ("trait Super<T> {}\ntrait Bad {\n    fn make() -> impl Super<Self>;\n}\nfn main() {}", 3, "Self"),
+        ("trait Super { type Item<T>; }\nimpl Super for () {\n    type Item<T> = [T];\n}\nfn main() {}", 3, "[T]"),
+    ] {
+        let diags = check(source);
+        assert!(diags.iter().any(|d| d.line == line && d.msg.contains(&format!("type `{ty}` cannot be known"))), "{source}\n{diags:?}");
+    }
+    for source in [
+        "trait Super<T = Self> {}\ntrait Base: Sized {}\ntrait Good: Super + Base {}\nfn main() {}",
+        "trait Super<T: ?core::marker::Sized = Self> {}\ntrait Good: Super {}\nfn main() {}",
+        "trait Super<T = Self> where T: ?Sized {}\ntrait Good: Super {}\nfn main() {}",
+        "trait Super<T = Self> {}\ntrait Good: Super where Self: Sized {}\nfn main() {}",
+        "trait Super<T> {}\ntrait Good<T: Clone + ?Sized>: Super<T> {}\nfn main() {}",
+        "trait Good: std::ops::Add<u8, Output = Self> {}\nfn main() {}",
+        "trait Super { type Item<T>: ?Sized; }\nimpl Super for () { type Item<T> = [T]; }\nfn main() {}",
+    ] {
+        let diags = check(source);
+        assert!(diags.is_empty(), "{source}\n{diags:?}");
+    }
+}
+
+#[test]
 fn macro_rules_with_whitespace_before_the_bang() {
     // (rustc 1.100 accepts `macro_rules ! m { .. }`, also with a line break before the `!`; the lines after it keep
     // their numbers)
@@ -5517,6 +5765,21 @@ fn an_array_length_or_a_discriminant_zustc_cannot_evaluate_is_reported_where_it_
     assert!(e.iter().any(|(l, m)| *l == 4 && m.contains("array length")), "{e:?}");
     let e = errs("enum E {\n    A,\n    B = || {},\n}\nfn main() {}\n");
     assert!(e.iter().any(|(l, _)| *l == 3), "{e:?}");
+}
+
+#[test]
+fn standard_iterator_aggregates_check_the_item_type() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, message) in [
+        ("fn main() {\n    let values: &[f64] = &[1.0];\n    let _: Vec<f64> = values.into_iter().collect();\n}", "cannot be built from an iterator over elements of type `&f64`"),
+        ("fn main() {\n    let _: i32 = [()].iter().sum();\n}", "Sum<&()>"),
+        ("fn main() {\n    let _ = [()].iter().product::<i32>();\n}", "Product<&()>"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() { let values: &[f64] = &[1.0]; let _: Vec<&f64> = values.iter().collect(); let _: Vec<f64> = values.iter().copied().collect(); let _: i32 = [1, 2].iter().sum(); let _: i32 = [1, 2].iter().product(); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -6439,6 +6702,25 @@ fn main() {}";
 }
 
 #[test]
+fn constructor_values_obey_sized_requirements() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    for source in [
+        "fn main() {\n    let _ = Option::<[u8]>::None;\n}",
+        "enum E<T> { Some(T), Empty }\nfn main() { let _ = E::<[u8]>::Empty; }",
+    ] {
+        let diags = check(source);
+        assert!(diags.iter().any(|d| d.line == 2 && d.msg.contains("type `[u8]` cannot be known")), "{source}\n{diags:?}");
+    }
+    for source in [
+        "enum E<T: ?Sized> { Some(Box<T>), Empty }\nfn main() { let _ = E::<[u8]>::Empty; }",
+        "struct Wrapper<T: ?Sized>(Box<T>);\nfn main() { let _: Option<Wrapper<[u8]>> = None; }",
+    ] {
+        let diags = check(source);
+        assert!(diags.is_empty(), "{source}\n{diags:?}");
+    }
+}
+
+#[test]
 fn standalone_const_and_static_need_sized_storage() {
     let valid = "struct Wide([u8]); const BYTES: &[u8] = &[1, 2]; static TEXT: &str = \"ok\"; fn main() {}";
     let diagnostics = Session::new(Options::default()).check(valid);
@@ -7353,4 +7635,26 @@ fn main() {}
     let unbounded = source.replace("fn remove<S: 'static>", "fn remove<S>");
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&unbounded);
     assert!(diagnostics.iter().any(|d| d.msg.contains("E0310")), "{diagnostics:?}");
+}
+
+/// A callee's `impl Trait` result bound changed from `+ 'static` to `+ '_` (and back): the check record of its caller
+/// is not reused across the edit, as the call's result regions depend on it (Program::opaque_static, part 116)
+#[test]
+fn check_memo_sees_a_changed_impl_trait_result_bound() {
+    let a = "fn class(k: &u8) -> impl Iterator<Item = u8> + 'static {\n    let s: &'static [u8] = if *k == 0 { &[1] } else { &[2] };\n    s.iter().copied()\n}\nfn st(k: &u8) -> impl Iterator<Item = u8> + 'static { class(k) }\nfn main() { for x in st(&0) { println!(\"{x}\"); } }\n";
+    let b = a.replacen("+ 'static {\n    let s", "+ '_ {\n    let s", 1);
+    assert_ne!(a, b);
+    let f = |d: &[zustc::Diagnostic]| d.iter().map(|x| (x.line, x.col, x.msg.clone())).collect::<Vec<_>>();
+    for keep in [false, true] {
+        let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+        if keep {
+            s.keep_for_edits();
+        }
+        for src in [a, b.as_str(), a, b.as_str()] {
+            let d1 = s.check(src);
+            let d2 = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+            assert_eq!(f(&d1), f(&d2), "keep {keep}\n{src}");
+        }
+        assert!(f(&s.check(&b)).iter().any(|d| d.0 == 5 && d.2.contains("lifetime may not live long enough")), "keep {keep}");
+    }
 }

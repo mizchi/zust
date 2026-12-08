@@ -229,6 +229,36 @@ pub(crate) fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a s
     (c.stat.is_none() && !prog.const_group.contains_key(&ci) && !init_uses_params).then_some((ci, key.as_str()))
 }
 
+/// A generic associated constant whose initializer delegates to its own const constructor.
+#[cold]
+fn assoc_const_constructor(prog: &Program, path: &Path, ty: Ty) -> Option<R<Expr>> {
+    let Ty::Struct(instance) = ty else { return None };
+    let [owner, member] = path.segs.as_slice() else { return None };
+    if path.global || !member.args.is_empty() || owner.fn_args.is_some() || member.fn_args.is_some() || prog.has_param(ty) {
+        return None;
+    }
+    let base = prog.base_of(instance);
+    if prog.struct_index.get(&owner.name) != Some(&base)
+        || !owner.args.is_empty() && prog.path_self(path, &crate::program::TyEnv::default()) != Some(ty)
+    {
+        return None;
+    }
+    let index = *prog.const_index.get(&format!("{}::{}", owner.name, member.name))?;
+    if prog.const_group.contains_key(&index) {
+        return None;
+    }
+    let decl = prog.const_generics.get(&index)?;
+    let constructor = decl.constructor?;
+    let mut arguments = vec![None; decl.params.len()];
+    if !prog.match_ty_exact(decl.self_ty, ty, &mut arguments) || !prog.impl_sized_args_fit(constructor, &arguments)
+        || !prog.impl_bounds_hold(constructor, ty)
+    {
+        return None;
+    }
+    let constant = &prog.consts[index as usize];
+    Some(prog.const_initializer(&constant.name, &constant.expr))
+}
+
 /// `<Type as Trait>::NAME` of a named type (`<RawMutex as lock_api::RawMutex>::INIT`): the trait impl's const, under
 /// its qualified name where an inherent const took the plain one, else under `Type::NAME`, as eval_const_int reads it.
 /// Its index and name
@@ -594,6 +624,95 @@ fn const_variant(prog: &Program, sid: u32, path: &Path) -> Option<usize> {
     prog.structs[sid as usize].variants.iter().position(|variant| variant.name == *name)
 }
 
+/// Storage whose bytes may be uninitialized, including its alignment fields.
+fn const_byte_storage(prog: &Program, ty: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Unit | Ty::Array(_, 0) => true,
+        Ty::Array(Ty::Struct(sid), _) => {
+            prog.struct_index.get("MaybeUninit") == Some(&prog.base_of(*sid))
+                && prog.is_prelude_ty(Ty::Struct(*sid))
+                && prog.structs[*sid as usize].args == [Ty::U8]
+        }
+        Ty::Struct(sid) => {
+            let definition = &prog.structs[sid as usize];
+            let base = &prog.structs[prog.base_of(sid) as usize];
+            !definition.is_enum && !prog.unions.contains(&base.name)
+                && definition.fields.iter().all(|(_, field, _)| const_byte_storage(prog, *field, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+#[cold]
+fn const_transmute_storage(prog: &Program, mut e: &Expr, target: Ty, depth: u32) -> Option<R<DataVal>> {
+    loop {
+        match e {
+            Expr::Paren(inner) => e = inner,
+            Expr::Block(None, _, b) if let [crate::parse::Stmt::Expr(inner, false)] = b.stmts.as_slice() => e = inner,
+            _ => break,
+        }
+    }
+    let Expr::Call(function, args) = e else { return None };
+    let (Expr::Path(None, path), [source]) = (strip_parens(function), args.as_slice()) else { return None };
+    if path.segs.last().is_none_or(|method| !method.args.is_empty()) {
+        return None;
+    }
+    let intrinsic = prog.fn_by_p(&crate::program::PPath::of(path), None)
+        .is_some_and(|id| prog.names[id as usize] == "__core_transmute");
+    if !intrinsic || !const_byte_storage(prog, target, 0) {
+        return None;
+    }
+    let constructor;
+    let (source_ty, source) = if let Expr::Path(None, source_path) = strip_parens(source) {
+        let source_def = &prog.consts[*prog.const_index.get(ident(source_path)?)? as usize];
+        if source_def.stat.is_some() {
+            return None;
+        }
+        (source_def.ty, source)
+    } else {
+        let (ty, path) = prog.const_callable_constructor(source, depth + 1)?;
+        constructor = callable_constructor_body(prog, path, ty, depth + 1)?;
+        (ty, &constructor)
+    };
+    let (source_size, _) = prog.known_size_align(source_ty, 0)?;
+    let (target_size, _) = prog.known_size_align(target, 0)?;
+    if source_size != target_size {
+        return Some(Err("cannot transmute between types of different sizes (E0512)".into()));
+    }
+    Some(eval_at(prog, source, source_ty, depth + 1))
+}
+
+fn callable_constructor_body(prog: &Program, path: &Path, ty: Ty, depth: u32) -> Option<Expr> {
+    let Ty::Struct(_) = ty else { return None };
+    let name = prog.const_fn_name(path)?;
+    let id = prog.fn_for_self_ty(*prog.index.get(name)?, ty);
+    let signature = &prog.sigs[id as usize];
+    let (parameters, body) = prog.const_fns.get(&prog.names[id as usize])?;
+    if !signature.is_const || signature.is_unsafe || signature.impl_trait.is_some()
+        || !signature.params.is_empty() || !parameters.is_empty()
+    {
+        return None;
+    }
+    let mut inferred = vec![None; signature.generics.len()];
+    if !signature.self_ty.is_some_and(|owner| prog.match_ty_exact(owner, ty, &mut inferred))
+        || !prog.impl_sized_args_fit(id, &inferred) || !prog.impl_bounds_hold(id, ty)
+    {
+        return None;
+    }
+    let inferred = inferred.into_iter().collect::<Option<Vec<_>>>()?;
+    if prog.subst(signature.ret, &inferred) != ty {
+        return None;
+    }
+    let bindings = signature.generics.iter().zip(inferred).filter_map(|((name, _), ty)| {
+        let value = ty.const_argument_bits()?;
+        Some((name.clone(), Expr::Lit(format!("{value}usize"), path.pos)))
+    }).collect();
+    inline_enum_const_fn(prog, parameters, body, &[], bindings, depth).ok()
+}
+
 fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
     if depth > 64 {
         return Err("constant is too deeply nested".to_string());
@@ -603,8 +722,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
     loop {
         match e {
             Expr::Paren(x) => e = x,
-            Expr::Block(None, _, b) if b.stmts.len() == 1 && matches!(&b.stmts[0], crate::parse::Stmt::Expr(_, false)) => {
-                let crate::parse::Stmt::Expr(x, _) = &b.stmts[0] else { unreachable!() };
+            Expr::Block(None, is_unsafe, b) if let [crate::parse::Stmt::Expr(x, false)] = b.stmts.as_slice() => {
+                if *is_unsafe && matches!(ty, Ty::Unit | Ty::Array(..) | Ty::Struct(_))
+                    && let Some(source) = const_transmute_storage(prog, x, ty, depth)
+                {
+                    let source = source?;
+                    v.bytes[off as usize..off as usize + source.bytes.len()].copy_from_slice(&source.bytes);
+                    v.relocs.extend(source.relocs.into_iter().map(|(at, target)| (off + at, target)));
+                    return Ok(());
+                }
                 e = x;
             }
             _ => break,
@@ -710,6 +836,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         let value = prog.const_record_value(e, depth + 1)?;
                         return write(prog, &value, ty, v, off, depth + 1);
                     }
+                    // (an array of tuples of integers a const fn's statements build: num-bigint's radix table)
+                    if int_tuple_array(prog, ty).is_some() && args.len() == ps.len() {
+                        let args = static_const_args(prog, name, args, depth + 1)?;
+                        let value = run_enum_const_fn(prog, p, ty, &prog.const_fns[name], &args, Vec::new(), depth + 1)?;
+                        return write(prog, &value, ty, v, off, depth + 1);
+                    }
                     if (array || associated && matches!(ty, Ty::Struct(_))) && args.len() == ps.len() {
                         let Expr::Block(None, unsafe_, mut b) = crate::parse::parse_expr(body)? else { return Err(error) };
                         use crate::parse::{Pat, Stmt};
@@ -756,6 +888,9 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
             let ce = prog.const_initializer(id, &prog.consts[ci as usize].expr)?;
             return write(prog, &ce, ty, v, off, depth + 1);
+        }
+        if q.is_none() && !prog.const_generics.is_empty() && let Some(value) = assoc_const_constructor(prog, p, ty) {
+            return write(prog, &value?, ty, v, off, depth + 1);
         }
     }
     if let Expr::Index(base, idx, span) = e
@@ -1995,6 +2130,29 @@ enum CVal {
     Record(Expr),
 }
 
+/// A tuple of integers as a value of tuple type ty, each field a literal of its field's type: an element of an array of
+/// tuples a const fn builds (num-bigint's `[(BigDigit, usize); 257]` radix table)
+fn const_int_tuple(prog: &Program, value: &Expr, ty: Ty) -> R<Expr> {
+    let Ty::Struct(id) = ty else { return Err("unsupported tuple element in a constant array".into()) };
+    let Expr::Tuple(items) = strip_parens(value) else { return Err("unsupported tuple element in a constant array".into()) };
+    let fields = &prog.structs[id as usize].fields;
+    if !prog.is_tuple(id) || items.len() != fields.len() {
+        return Err("unsupported tuple element in a constant array".into());
+    }
+    let items = items.iter().zip(fields).map(|(item, (_, field, _))| {
+        let kind = It::of_ty(*field).filter(|_| field.is_int()).ok_or("unsupported tuple field in a constant array")?;
+        let (bits, _) = prog.eval_t(item, 0, Some(kind))?;
+        Ok(crate::program::typed_lit(kind.wrap(bits), Some(kind), crate::parse::expr_pos(item)))
+    }).collect::<R<Vec<_>>>()?;
+    Ok(Expr::Tuple(items))
+}
+
+/// An array of tuples of integers, as a const fn's local holds one
+fn int_tuple_array(prog: &Program, ty: Ty) -> Option<Ty> {
+    let Ty::Array(element @ Ty::Struct(id), _) = ty else { return None };
+    (prog.is_tuple(*id) && prog.structs[*id as usize].fields.iter().all(|(_, field, _)| field.is_int())).then_some(*element)
+}
+
 enum ArrayFlow {
     Next,
     Break,
@@ -2041,10 +2199,13 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
     use crate::parse::{Arm, Block, Pat, Stmt};
     let mut steps = 0u32;
     // (a `let`'s written type: a number's, or an array's element's)
-    fn ann(t: &Option<crate::parse::Ty>) -> Option<It> {
+    // (an alias of one too: num-bigint's `let mut radix: BigDigit = 3`)
+    fn ann(prog: &Program, t: &Option<crate::parse::Ty>) -> Option<It> {
         match t {
-            Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 => Ty::prim(&p.segs[0].name).and_then(It::of_ty),
-            Some(crate::parse::Ty::Array(el, _)) => ann(&Some((**el).clone())),
+            Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 => Ty::prim(&p.segs[0].name).or_else(|| {
+                crate::ast_types::tysyn(t.as_ref()?, None).and_then(|t| prog.resolve(&t)).ok()
+            }).and_then(It::of_ty),
+            Some(crate::parse::Ty::Array(el, _)) => ann(prog, &Some((**el).clone())),
             _ => None,
         }
     }
@@ -2145,6 +2306,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 path.clone(), fields.iter().map(|(name, value)| put(prog, value, env).map(|value| (name.clone(), value))).collect::<R<_>>()?, None,
             ),
             Expr::Array(items) => Expr::Array(items.iter().map(|item| put(prog, item, env)).collect::<R<_>>()?),
+            Expr::Tuple(items) => Expr::Tuple(items.iter().map(|item| put(prog, item, env)).collect::<R<_>>()?),
             Expr::Repeat(item, count) => Expr::Repeat(r(item)?, r(count)?),
             Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),
             // (`i < n && t[i] == 0`: the right side only where the left does not decide, as it is evaluated)
@@ -2199,6 +2361,11 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             Expr::Match(scrutinee, arms) => {
                 if let Some((name, args, ty)) = option_call(prog, scrutinee) {
                     return put_option_match(prog, arms, env, name, args, ty);
+                }
+                // (of a checked operation, `match 2u128.checked_pow(n) { Some(v) => v, None => 0 }`)
+                if checked_call(scrutinee) {
+                    let (value, ty) = option_int(prog, scrutinee, env)?;
+                    return put_option_arm(prog, arms, env, value, ty);
                 }
                 let arm = selected_arm(prog, scrutinee, arms, env)?;
                 let body = put(prog, arm_body(arm).ok_or("unsupported array constant")?, env)?;
@@ -2270,23 +2437,88 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 return Err("constant evaluation recursed too deeply".into());
             }
             depth.set(old + 1);
-            let result = (|| {
-                let args = args.iter().map(|arg| put(prog, arg, env)).collect::<R<Vec<_>>>()?;
-                let args = static_const_args(prog, name, &args, 0)?;
-                let (parameters, body) = &prog.const_fns[name];
-                let value = put(prog, &inline_const_fn(prog, parameters, body, &args)?, &[])?;
-                let value = match &value {
-                    Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if variant_named(p, "Some")) => {
-                        let [value] = args.as_slice() else { return Err("invalid Some in array constant".into()) };
-                        Some(prog.eval_t(value, 0, Some(ty))?.0)
-                    }
-                    Expr::Path(None, p) if variant_named(p, "None") => None,
-                    _ => return Err("unsupported Option value in array constant".into()),
-                };
-                put_option_arm(prog, arms, env, value, ty)
-            })();
+            let result = option_call_value(prog, env, name, args, ty).and_then(|value| put_option_arm(prog, arms, env, value, ty));
             depth.set(old);
             result
+        })
+    }
+    // (the value of a call of a const fn returning an integer `Option`: its payload, None for `None`)
+    fn option_call_value(prog: &Program, env: &[(String, CVal)], name: &str, args: &[Expr], ty: It) -> R<Option<i128>> {
+        let args = args.iter().map(|arg| put(prog, arg, env)).collect::<R<Vec<_>>>()?;
+        let args = static_const_args(prog, name, &args, 0)?;
+        let (parameters, body) = &prog.const_fns[name];
+        let value = put(prog, &inline_const_fn(prog, parameters, body, &args)?, &[])?;
+        Ok(match &value {
+            Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if variant_named(p, "Some")) => {
+                let [value] = args.as_slice() else { return Err("invalid Some in array constant".into()) };
+                Some(prog.eval_t(value, 0, Some(ty))?.0)
+            }
+            Expr::Path(None, p) if variant_named(p, "None") => None,
+            _ => return Err("unsupported Option value in array constant".into()),
+        })
+    }
+    // (an integer `Option` that `while let` / `if let` reads: a checked operation of a typed integer
+    // (`base.checked_mul(radix)`, num-bigint's radix table), or a call of a const fn returning one)
+    fn checked_call(e: &Expr) -> bool {
+        matches!(strip_parens(e), Expr::MethodCall(_, method, generics, args, _) if generics.is_empty() && args.len() == 1 && method.starts_with("checked_"))
+    }
+    fn option_int(prog: &Program, e: &Expr, env: &[(String, CVal)]) -> R<(Option<i128>, It)> {
+        if let Expr::MethodCall(receiver, method, generics, args, _) = strip_parens(e)
+            && generics.is_empty()
+            && let Some(op) = method.strip_prefix("checked_")
+            && let [arg] = args.as_slice()
+        {
+            let (a, t) = eval(prog, receiver, env, None)?;
+            let t = t.filter(|t| *t != It::BOOL).ok_or("unsupported checked operation of an untyped integer in a constant")?;
+            let shift = matches!(op, "shl" | "shr" | "pow");
+            let (b, _) = eval(prog, arg, env, Some(if shift { It::U32 } else { t }))?;
+            let wide = t.bits == 128 && !t.signed;
+            let value = match op {
+                _ if wide => {
+                    let (a, b) = (a as u128, b as u128);
+                    match op {
+                        "add" => a.checked_add(b),
+                        "sub" => a.checked_sub(b),
+                        "mul" => a.checked_mul(b),
+                        "div" => a.checked_div(b),
+                        "rem" => a.checked_rem(b),
+                        "shl" => u32::try_from(b).ok().and_then(|b| a.checked_shl(b)),
+                        "shr" => u32::try_from(b).ok().and_then(|b| a.checked_shr(b)),
+                        "pow" => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
+                        _ => return Err(format!("unsupported method `{method}` in constant")),
+                    }.map(|value| value as i128)
+                }
+                "add" => a.checked_add(b),
+                "sub" => a.checked_sub(b),
+                "mul" => a.checked_mul(b),
+                "div" => a.checked_div(b),
+                // (None where the quotient overflows too, `i8::MIN.checked_rem(-1)`)
+                "rem" => a.checked_div(b).filter(|&q| t.fits(q)).and_then(|_| a.checked_rem(b)),
+                // (a shift past the width is None; the bits shifted out are not an overflow)
+                "shl" => (b >= 0 && b < i128::from(t.bits)).then(|| t.wrap(a << b)),
+                "shr" => (b >= 0 && b < i128::from(t.bits)).then(|| a >> b),
+                "pow" => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
+                _ => return Err(format!("unsupported method `{method}` in constant")),
+            };
+            return Ok((value.filter(|&value| t.fits(value)), t));
+        }
+        let (name, args, ty) = option_call(prog, e).ok_or("unsupported `let` condition in a constant")?;
+        Ok((option_call_value(prog, env, name, args, ty)?, ty))
+    }
+    // (the locals `let pat = e` binds where its pattern matches an integer `Option`: `Some(b)`'s b, none for `Some(_)`
+    // and `None`; None where it does not match)
+    fn option_binding(prog: &Program, pat: &Pat, e: &Expr, env: &[(String, CVal)]) -> R<Option<Vec<(String, CVal)>>> {
+        let (value, ty) = option_int(prog, e, env)?;
+        Ok(match (pat, value.map(|value| (value, ty))) {
+            (Pat::TupleStruct(path, fields), Some((value, ty))) if variant_named(path, "Some") => match fields.as_slice() {
+                [Pat::Ident(false, _, name, None)] => Some(vec![(name.clone(), CVal::Int(value, Some(ty)))]),
+                [pat] if scalar_const_pattern(pat) => matches_int(prog, pat, value, Some(ty))?.then(Vec::new),
+                _ => return Err("unsupported Some pattern in a constant".into()),
+            },
+            (Pat::TupleStruct(path, _), None) if variant_named(path, "Some") => None,
+            (Pat::Path(path), value) if variant_named(path, "None") => value.is_none().then(Vec::new),
+            (Pat::Ident(false, _, name, None), value) if name == "None" => value.is_none().then(Vec::new),
+            _ => return Err("unsupported `let` pattern in a constant".into()),
         })
     }
     fn put_option_arm(prog: &Program, arms: &[Arm], env: &[(String, CVal)], value: Option<i128>, ty: It) -> R<Expr> {
@@ -2369,7 +2601,15 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             match e {
                 Expr::If(c, body, els) => {
                     step(steps)?;
-                    if bool_from_bits(eval(prog, c, env, None)?.0) {
+                    if let Expr::Let(pat, x) = &**c {
+                        if let Some(binding) = option_binding(prog, pat, x, env)? {
+                            let outer = env.len();
+                            env.extend(binding);
+                            let flow = scoped(prog, body, env, steps, eit, implicit_return, locals);
+                            env.truncate(outer);
+                            return flow;
+                        }
+                    } else if bool_from_bits(eval(prog, c, env, None)?.0) {
                         return scoped(prog, body, env, steps, eit, implicit_return, locals);
                     }
                     let Some(els) = els else { return Ok(ArrayFlow::Next) };
@@ -2392,7 +2632,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 Expr::Lit(..) => prog.eval_t(e, 0, None).ok().and_then(|r| r.1),
                 _ => None,
             };
-            ann(ty).or_else(|| match init? {
+            ann(prog, ty).or_else(|| match init? {
                 Expr::Repeat(x, _) => lit(x),
                 Expr::Array(xs) => xs.first().and_then(lit),
                 x => lit(x),
@@ -2495,7 +2735,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         other => other,
                     };
                     let value_ty = inferred_element.or_else(|| tail.filter(|(n, _)| *n == name).map(|(_, ty)| ty));
-                    let mut want = ann(ty).or_else(|| value_ty.and_then(It::of_ty));
+                    let mut want = ann(prog, ty).or_else(|| value_ty.and_then(It::of_ty));
                     let boolean_elements = || value_ty == Some(Ty::Bool) || bool_array_ann(prog, ty);
                     // (the later assignment's destination is declared after this `let` and shows no type: a value
                     // with no type of its own, a `match`'s arm included, is not kept with a guessed one)
@@ -2508,6 +2748,14 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         }
                     }
                     let v = match init {
+                        Expr::Repeat(item, len) if let Some(element) = inferred.and_then(|ty| int_tuple_array(prog, ty)) => {
+                            let item = const_int_tuple(prog, &put(prog, item, env)?, element)?;
+                            let len = prog.eval_const(&put(prog, len, env)?, 0)?;
+                            CVal::Record(Expr::Array(vec![item; usize::try_from(len).map_err(|_| bad())?]))
+                        }
+                        Expr::Array(items) if let Some(element) = inferred.and_then(|ty| int_tuple_array(prog, ty)) => {
+                            CVal::Record(Expr::Array(items.iter().map(|item| const_int_tuple(prog, &put(prog, item, env)?, element)).collect::<R<_>>()?))
+                        }
                         Expr::MethodCall(..) if let Some(ty @ Ty::Array(..)) = inferred => {
                             array_view_value(prog, &put(prog, init, env)?, ty, 0)?
                         }
@@ -2534,7 +2782,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                             }
                             CVal::Arr(vs, t, boolean)
                         }
-                        Expr::Match(x, arms) if option_call(prog, x).is_none() => {
+                        Expr::Match(x, arms) if option_call(prog, x).is_none() && !checked_call(x) => {
                             let arm = selected_arm(prog, x, arms, env)?;
                             // (the match's type: the written one, or that of the first arm whose value has one, as
                             // `match c { 0 => 1u8, _ => !0 >> 4 }` is a u8 (15))
@@ -2568,6 +2816,19 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     }
                     env.push((name.clone(), v));
                 }
+                Stmt::Expr(Expr::While(None, c, body), _) if let Expr::Let(pat, x) = &**c => loop {
+                    step(steps)?;
+                    let Some(binding) = option_binding(prog, pat, x, env)? else { break };
+                    let outer = env.len();
+                    env.extend(binding);
+                    let flow = scoped(prog, body, env, steps, eit, false, locals);
+                    env.truncate(outer);
+                    match flow? {
+                        ArrayFlow::Break => break,
+                        flow @ ArrayFlow::Return(_) => return Ok(flow),
+                        ArrayFlow::Next | ArrayFlow::Continue => {}
+                    }
+                },
                 Stmt::Expr(Expr::While(None, ..) | Expr::Loop(None, _), _) => {
                     let (condition, body) = match st {
                         Stmt::Expr(Expr::While(_, c, body), _) => (Some(c.as_ref()), body),
@@ -2643,6 +2904,28 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                             if let Some((_, v)) = env.iter_mut().rev().find(|(n, _)| *n == p.segs[0].name) {
                                 *v = new;
                             }
+                        }
+                        // (an element of an array of tuples: the tuple, each field at the type the element's holds)
+                        Expr::Index(a, i, _) if let Expr::Path(None, p) = &**a
+                            && let Some(name) = ident(p)
+                            && let Some(slot) = env.iter().rposition(|(key, value)| key == name && matches!(value, CVal::Record(Expr::Array(items)) if items.first().is_some_and(|item| matches!(item, Expr::Tuple(_))))) =>
+                        {
+                            let i = prog.eval_const(&put(prog, i, env)?, 0)?;
+                            let i = usize::try_from(i).map_err(|_| "index out of bounds in constant")?;
+                            let value = put(prog, &rhs, env)?;
+                            let CVal::Record(Expr::Array(items)) = &env[slot].1 else { return Err(bad()) };
+                            let Expr::Tuple(old) = items.get(i).ok_or("index out of bounds in constant")? else { return Err(bad()) };
+                            let Expr::Tuple(new) = strip_parens(&value) else { return Err(bad()) };
+                            if new.len() != old.len() {
+                                return Err(bad());
+                            }
+                            let new = new.iter().zip(old).map(|(item, old)| {
+                                let kind = prog.eval_t(old, 0, None)?.1;
+                                let (bits, _) = prog.eval_t(item, 0, kind)?;
+                                Ok(crate::program::typed_lit(kind.map_or(bits, |kind| kind.wrap(bits)), kind, crate::parse::expr_pos(item)))
+                            }).collect::<R<Vec<_>>>()?;
+                            let CVal::Record(Expr::Array(items)) = &mut env[slot].1 else { return Err(bad()) };
+                            items[i] = Expr::Tuple(new);
                         }
                         Expr::Index(a, i, _) => {
                             let Expr::Path(None, p) = &**a else { return Err(bad()) };

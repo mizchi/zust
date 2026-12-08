@@ -572,6 +572,11 @@ pub const VARIADIC: &str = "...";
 /// FnSig::quals' mark of a result that binds an associated type to an `impl Trait` (`-> impl Tr<Assoc = impl Sized>`)
 pub const RET_BINDING_IMPL: &str = "#ret_binding_impl";
 
+/// FnSig::quals' mark of a result written `impl Future<Output = T>` (kept as `__AsyncFut<T>`) whose bounds capture no
+/// lifetime before edition 2024 (regions::captures_no_lifetime_nested): its hidden type may hold no borrow of a
+/// parameter (E0700)
+pub const OPAQUE_FUTURE: &str = "#opaque_future";
+
 /// the initializer text of a `static X: T;` declared in an extern block
 pub const EXTERN_STATIC: &str = "__exr_extern_static";
 /// the initializer text Program keeps for such a static: this, then its line in the extern block, a space and the symbol
@@ -716,6 +721,34 @@ pub fn expr_pos(e: &Expr) -> Pos {
             _ => b.spos.get(0).unwrap_or_default(),
         },
         _ => Pos::default(),
+    }
+}
+
+/// Find a path in a const default outside scopes that can introduce shadowing bindings.
+fn const_default_path(expr: &Expr, matches: &impl Fn(&Path, bool) -> bool) -> Option<Pos> {
+    let walk = |expr| const_default_path(expr, matches);
+    let path_pos = |path: &Path, type_head| {
+        (!path.global && !path.segs.is_empty() && matches(path, type_head)).then_some(path.pos)
+    };
+    match expr {
+        Expr::Path(None, path) => path_pos(path, path.segs.len() > 1),
+        Expr::Struct(path, fields, rest) => path_pos(path, true)
+            .or_else(|| fields.iter().find_map(|(_, value)| walk(value)))
+            .or_else(|| rest.as_deref().and_then(walk)),
+        Expr::Call(f, args) | Expr::MethodCall(f, _, _, args, _) => walk(f).or_else(|| args.iter().find_map(walk)),
+        Expr::Ref(_, value) | Expr::RawRef(_, value) | Expr::Unary(_, value, _) | Expr::Paren(value)
+        | Expr::Cast(value, _) | Expr::Field(value, _, _) | Expr::Try(value) => walk(value),
+        Expr::Binary(_, lhs, rhs, _) | Expr::Index(lhs, rhs, _) | Expr::Repeat(lhs, rhs) => {
+            walk(lhs).or_else(|| walk(rhs))
+        }
+        Expr::Tuple(items) | Expr::Array(items) => items.iter().find_map(walk),
+        Expr::Block(_, _, block) | Expr::Const(block) if block.stmts.iter().all(|s| matches!(s, Stmt::Expr(..))) => {
+            block.stmts.iter().find_map(|stmt| match stmt {
+                Stmt::Expr(value, _) => walk(value),
+                _ => None,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -910,13 +943,22 @@ pub struct Spos(Option<Box<BlockSource>>);
 
 #[derive(Clone, Debug)]
 enum BlockSource {
-    Positions(Vec<(u32, Pos)>),
+    Positions { entries: Vec<(u32, Pos)>, edition: Option<u16> },
     Assignment(usize),
 }
 
 impl Spos {
     pub fn of(v: Vec<(u32, Pos)>) -> Spos {
-        Spos((!v.is_empty()).then(|| Box::new(BlockSource::Positions(v))))
+        Spos::with_edition(v, None)
+    }
+    pub fn with_edition(entries: Vec<(u32, Pos)>, edition: Option<u16>) -> Spos {
+        Spos((!entries.is_empty() || edition.is_some()).then(|| Box::new(BlockSource::Positions { entries, edition })))
+    }
+    pub fn edition(&self) -> Option<u16> {
+        match self.0.as_deref() {
+            Some(BlockSource::Positions { edition, .. }) => *edition,
+            _ => None,
+        }
     }
     pub fn assignment(index: usize) -> Spos {
         Spos(Some(Box::new(BlockSource::Assignment(index))))
@@ -932,7 +974,7 @@ impl Spos {
     }
     pub fn entries(&self) -> &[(u32, Pos)] {
         match self.0.as_deref() {
-            Some(BlockSource::Positions(entries)) => entries,
+            Some(BlockSource::Positions { entries, .. }) => entries,
             _ => &[],
         }
     }
@@ -945,7 +987,8 @@ impl Spos {
         if let Some(BlockSource::Assignment(i)) = self.0.as_deref() {
             return i.checked_add_signed(by).filter(|_| *i >= from).map_or_else(Spos::default, Spos::assignment);
         }
-        Spos::of(self.entries().iter().filter(|e| e.0 as usize >= from).map(|&(i, p)| ((i as isize + by) as u32, p)).collect())
+        let entries = self.entries().iter().filter(|e| e.0 as usize >= from).map(|&(i, p)| ((i as isize + by) as u32, p)).collect();
+        Spos::with_edition(entries, self.edition())
     }
 }
 
@@ -1311,11 +1354,12 @@ pub fn parse_file(src: &str) -> R<File> {
     parse_file_recording(src, None, false, None, false).map(|(f, _)| f)
 }
 
-/// Parse a slice of a source with macro span provenance in the full source.
-pub(crate) fn parse_trait_member(src: &str) -> R<File> {
+/// Parse a trait member or a function signature without its body.
+pub fn parse_trait_member(src: &str) -> R<File> {
     parse_file_recording(src, None, false, None, true).map(|(file, _)| file)
 }
 
+/// Parse a slice of a source with macro span provenance in the full source.
 pub fn parse_file_with_macro_spans(src: &str, spans: &crate::macro_spans::MacroSpans, offset: usize) -> R<File> {
     parse_file_recording(src, None, false, Some((spans, offset)), false).map(|(f, _)| f)
 }
@@ -3115,6 +3159,17 @@ impl Parser<'_> {
                 }
             } else if self.is_open("(") {
                 let args = self.call_args()?;
+                // (`({ E::V })(x)`, a constructor a macro wrote as a block (tokio's `select_variant!`): the call of
+                // `E::V`. Only a path of several segments, which no local is: a local's block moves it, a call by
+                // name borrows it)
+                if let Expr::Paren(inner) = &mut e
+                    && let Expr::Block(None, false, b) = &mut **inner
+                    && let [Stmt::Expr(Expr::Path(None, p), false)] = b.stmts.as_slice()
+                    && p.segs.len() > 1
+                {
+                    let Some(Stmt::Expr(path, _)) = b.stmts.pop() else { unreachable!() };
+                    **inner = path;
+                }
                 if let Some((spans, offset)) = self.macro_spans {
                     let mut callee = &mut e;
                     while let Expr::Paren(inner) = callee {
@@ -3795,6 +3850,7 @@ impl Parser<'_> {
     // ------------------------------------------------ Statements, blocks
 
     pub fn block(&mut self) -> R<Block> {
+        let open = self.i;
         self.expect_open("{")?;
         self.fragment_inner_attrs()?;
         let mut stmts = Vec::new();
@@ -3866,7 +3922,13 @@ impl Parser<'_> {
             stmts.push(st);
         }
         self.expect_close("}")?;
-        Ok(Block { stmts, spos: Spos::of(spos) })
+        let edition = self.macro_spans.and_then(|(spans, offset)| {
+            let open = spans.at(offset + self.toks[open].lo as usize);
+            let close = spans.at(offset + self.toks[self.i - 1].lo as usize);
+            let context = open.joined(close);
+            (context.expansion != 0 || open.metavariable.is_some() || close.metavariable.is_some()).then_some(context.edition)
+        });
+        Ok(Block { stmts, spos: Spos::with_edition(spos, edition) })
     }
 
     fn specialization_modifier(&self, at: usize) -> bool {
@@ -4074,6 +4136,9 @@ impl Parser<'_> {
         if !defaults.is_empty() {
             self.forward_default(&g, &defaults)?;
         }
+        if !self.fragment && self.gdefaults.iter().any(|entry| entry.3) {
+            self.forward_const_default(&g)?;
+        }
         Ok(g)
     }
 
@@ -4131,6 +4196,40 @@ impl Parser<'_> {
                     && g.params[pi..].iter().any(|p| matches!(p, GParam::Ty(n, ..) | GParam::Const(n, ..) if *n == t.text))
                 {
                     return Err(format!("{}:{}: generic parameter defaults cannot reference parameters before they are declared (E0128)", t.line, t.col + 1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// E0128 also applies to a const parameter's default that names itself or a later parameter.
+    #[cold]
+    fn forward_const_default(&self, g: &Generics) -> R<()> {
+        for (index, param) in g.params.iter().enumerate() {
+            let GParam::Const(_, _, Some(default)) = param else { continue };
+            let refers_forward = |path: &Path, type_head: bool| {
+                let name = &path.segs[0].name;
+                g.params.iter().position(|param| match param {
+                    GParam::Const(param, ..) => !type_head && param == name,
+                    GParam::Ty(param, ..) => type_head && param == name,
+                    _ => false,
+                }).is_some_and(|target| target >= index)
+            };
+            if let Some(p) = const_default_path(default, &refers_forward) {
+                return Err(format!("{}:{}: generic parameter defaults cannot reference parameters before they are declared (E0128)", p.line, p.col + 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `Self` of a struct, enum or union is unavailable in its const parameter defaults.
+    #[cold]
+    fn data_const_default(&self, g: &Generics) -> R<()> {
+        if !self.fragment {
+            for param in &g.params {
+                let GParam::Const(_, _, Some(default)) = param else { continue };
+                if let Some(p) = const_default_path(default, &|path, _| path.segs[0].name == "Self") {
+                    return Err(format!("{}:{}: generic parameters cannot use `Self` in their defaults (E0735)", p.line, p.col + 1));
                 }
             }
         }
@@ -4428,9 +4527,13 @@ impl Parser<'_> {
         let ret = if self.eat_punct("->") { Some(self.ty()?) } else { None };
         // (`-> impl Future<Output = T>` (+ Send ..): the future an `async fn` gives, `__AsyncFut<T>`, so that a trait's
         // `async fn` and an impl's desugared one agree; acg coerces another future to it, see async_fut_ty)
+        let mut no_capture = false;
         let ret = match ret {
             Some(Ty::Impl(bs)) => match future_output_bound(&bs) {
-                Some(t) => Some(async_fut_ty(t, self.pos())),
+                Some(t) => {
+                    no_capture = crate::regions::captures_no_lifetime_nested(&bs);
+                    Some(async_fut_ty(t, self.pos()))
+                }
                 None => Some(Ty::Impl(bs)),
             },
             r => r,
@@ -4444,6 +4547,9 @@ impl Parser<'_> {
         let mut quals = quals;
         if variadic {
             quals.push(VARIADIC.to_string());
+        }
+        if no_capture && !quals.iter().any(|q| q == "async") {
+            quals.push(OPAQUE_FUTURE.to_string());
         }
         if ret.is_some() {
             for k in ret_at + 1..self.i.saturating_sub(1) {
@@ -4507,6 +4613,10 @@ impl Parser<'_> {
     pub fn item(&mut self) -> R<Item> {
         let attr_start = self.i;
         let attrs = self.attrs()?;
+        if !attrs.is_empty() && (self.is_close() || self.at_end()) {
+            let attr = &self.toks[attr_start];
+            return Err(format!("{}:{}: expected item after attributes", attr.line, attr.col + 1));
+        }
         let (line, col) = self.tok(0).map(|t| (t.line, t.col)).unwrap_or_default();
         let vis = self.vis()?;
         self.init_text = String::new();
@@ -4659,6 +4769,7 @@ impl Parser<'_> {
                 let n = self.decl_ident()?;
                 let mut g = self.generics()?;
                 if !self.gdefaults.is_empty() {
+                    self.data_const_default(&g)?;
                     self.misplaced_default(&g, true);
                 }
                 let w0 = self.i;
@@ -4679,6 +4790,7 @@ impl Parser<'_> {
                 let n = self.decl_ident()?;
                 let mut g = self.generics()?;
                 if !self.gdefaults.is_empty() {
+                    self.data_const_default(&g)?;
                     self.misplaced_default(&g, true);
                 }
                 self.where_clause(&mut g)?;
@@ -4875,6 +4987,9 @@ impl Parser<'_> {
             }
             "const" => {
                 self.i += 1;
+                if self.in_extern {
+                    return Err(self.err_plain("extern items cannot be `const`"));
+                }
                 let n = if self.eat_ident("_") { "_".to_string() } else { self.ident()? };
                 // (no type before the value, `const FOO = 1;` / `const FOO: = 1;`: rustc's error after the name or the
                 // colon, reported after the parse as its type check reports it)

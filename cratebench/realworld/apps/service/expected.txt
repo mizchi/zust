@@ -1,0 +1,21 @@
+ 0 POST /tasks -> {"result":"created","id":"5a5a0000-0000-4000-8000-000000000001"}
+ 1 POST /tasks -> {"result":"created","id":"5a5a0000-0000-4000-8000-000000000002"}
+ 2 POST /tasks -> {"result":"created","id":"5a5a0000-0000-4000-8000-000000000003"}
+ 3 POST /tasks -> {"result":"error","status":400,"message":"title must not be empty"}
+ 4 POST /tasks -> {"result":"error","status":400,"message":"bad request body: unknown field `colour`, expected one of `title`, `priority`, `labels`, `due` at line 1 column 26"}
+ 5 POST /tasks -> {"result":"created","id":"5a5a0000-0000-4000-8000-000000000004"}
+ 6 GET /tasks -> {"result":"list","tasks":[{"id":"5a5a0000-0000-4000-8000-000000000004","title":"Urgent page","status":"todo","priority":"urgent","labels":["ops"],"createdAt":"2026-01-05T09:35:00","due":"2025-12-30","fields":{}},{"id":"5a5a0000-0000-4000-8000-000000000001","title":"Write the parser","status":"todo","priority":"high","labels":["core"],"createdAt":"2026-01-05T09:30:00","due":"2026-01-10","fields":{}},{"id":"5a5a0000-0000-4000-8000-000000000002","title":"Fix the flaky test","status":"todo","priority":"normal","labels":["ci","core"],"createdAt":"2026-01-05T09:31:00","fields":{}},{"id":"5a5a0000-0000-4000-8000-000000000003","title":"Release notes","status":"todo","priority":"low","labels":[],"createdAt":"2026-01-05T09:32:00","due":"2026-02-01","fields":{}}]}
+ 7 GET /tasks -> {"result":"list","tasks":[{"id":"5a5a0000-0000-4000-8000-000000000004","title":"Urgent page","status":"todo","priority":"urgent","labels":["ops"],"createdAt":"2026-01-05T09:35:00","due":"2025-12-30","fields":{}},{"id":"5a5a0000-0000-4000-8000-000000000001","title":"Write the parser","status":"todo","priority":"high","labels":["core"],"createdAt":"2026-01-05T09:30:00","due":"2026-01-10","fields":{}},{"id":"5a5a0000-0000-4000-8000-000000000002","title":"Fix the flaky test","status":"todo","priority":"normal","labels":["ci","core"],"createdAt":"2026-01-05T09:31:00","fields":{}}]}
+ 8 PATCH /tasks/5a5a0000-0000-4000-8000-000000000001 -> {"result":"task","task":{"id":"5a5a0000-0000-4000-8000-000000000001","title":"Write the parser","status":"in_progress","priority":"high","labels":["core","parser"],"createdAt":"2026-01-05T09:30:00","due":"2026-01-10","fields":{}}}
+ 9 PATCH /tasks/5a5a0000-0000-4000-8000-000000000002 -> {"result":"error","status":409,"message":"cannot move a task from Todo to Blocked"}
+10 PATCH /tasks/5a5a0000-0000-4000-8000-000000000001 -> {"result":"task","task":{"id":"5a5a0000-0000-4000-8000-000000000001","title":"Write the parser","status":"done","priority":"normal","labels":["core","parser"],"createdAt":"2026-01-05T09:30:00","due":"2026-01-10","fields":{}}}
+11 GET /tasks/5a5a0000-0000-4000-8000-000000000001 -> {"result":"task","task":{"id":"5a5a0000-0000-4000-8000-000000000001","title":"Write the parser","status":"done","priority":"normal","labels":["core","parser"],"createdAt":"2026-01-05T09:30:00","due":"2026-01-10","fields":{}}}
+12 GET /tasks/5a5a0000-0000-4000-8000-0000000000ff -> {"result":"error","status":404,"message":"task 5a5a0000-0000-4000-8000-0000000000ff not found"}
+13 GET /tasks/5a5a0000-0000-4000-8000-00000000000z -> {"result":"error","status":404,"message":"no route for GET /tasks/5a5a0000-0000-4000-8000-00000000000z"}
+14 DELETE /tasks/5a5a0000-0000-4000-8000-000000000003 -> {"result":"deleted","id":"5a5a0000-0000-4000-8000-000000000003"}
+15 GET /summary -> {"result":"summary","total":3,"byStatus":{"todo":2,"done":1},"overdue":["5a5a0000-0000-4000-8000-000000000004"],"labels":{"core":2,"ci":1,"ops":1,"parser":1}}
+16 GET /summary -> {"result":"error","status":400,"message":"bad date \"15/01/2026\""}
+17 PUT /tasks -> {"result":"error","status":404,"message":"no route for PUT /tasks"}
+18 unparsable request
+left: Urgent page, Write the parser, Fix the flaky test
+done

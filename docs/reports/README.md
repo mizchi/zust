@@ -217,3 +217,11 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-06 | [Design notes: a store of per-crate outputs shared by projects (F)](2026-12-06-02-shared-store-design.md) |
 | 2026-12-06 | [Design notes: a prepared interface of a dependency crate (rmeta)](2026-12-06-03-rmeta-design.md) |
 | 2026-12-07 | [Region (lifetime) checking, part 114: lifetime errors of syntax, generic arguments and lints (higher-ranked bounds, 72)](2026-12-07-01-region-check-114.md) |
+| 2026-12-07 | [Real-world benchmark apps: where zago is slow on application-shaped code](2026-12-07-02-realworld-bench.md) |
+| 2026-12-07 | [Region (lifetime) checking, part 115: lifetime errors of async fns and async blocks (higher-ranked bounds, 73)](2026-12-07-03-region-check-115.md) |
+| 2026-12-07 | [Region (lifetime) checking, part 116: calls of `impl Trait` results that capture no lifetime (regex-syntax)](2026-12-07-04-region-check-116.md) |
+| 2026-12-07 | [Real-world apps under four build tools: zago, cargo, forge (and blaze)](2026-12-07-05-realworld-tools.md) |
+| 2026-12-08 | [Region (lifetime) checking, part 117: precise capturing lists, the `impl Trait` capture lints, and calls of results that name an elided lifetime](2026-12-08-01-region-check-117.md) |
+| 2026-12-08 | [Region (lifetime) checking, part 118: closures as the hidden type of `impl Fn` results, `use<..>` lists in every edition, and calls of results whose hidden type holds no reference](2026-12-08-02-region-check-118.md) |
+| 2026-12-08 | [Region (lifetime) checking, part 119: values read through `&'static` fields of what a parameter points to, and placeholder checks of generic fns whose closures call methods of their bounds](2026-12-08-03-region-check-119.md) |
+| 2026-12-08 | [Region (lifetime) checking, part 120: `&mut` places moved where the expected type is a type parameter, `for` loops over `&mut` places, and trait path calls whose types the path leaves open](2026-12-08-04-region-check-120.md) |

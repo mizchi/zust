@@ -1,19 +1,18 @@
-//! Transport for the experimental zustc-built derive worker. The corresponding worker source is in zago.
+//! Transport for the experimental zustc-built proc-macro worker. The corresponding worker source is in zago.
 
 use super::{Kind, Lib};
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub enum Artifact {
     Dylib(PathBuf),
-    Worker { path: PathBuf, derives: Vec<String> },
+    Worker { path: PathBuf, macros: Vec<(String, Kind)> },
 }
 
 impl Artifact {
@@ -38,10 +37,9 @@ impl Workers {
     pub fn load(&mut self, name: &str, artifact: &Artifact, time: bool) -> Result<Lib, String> {
         match artifact {
             Artifact::Dylib(path) => super::load(name, path),
-            Artifact::Worker { path, derives } => {
+            Artifact::Worker { path, macros } => {
                 let worker = self.0.entry(path.clone()).or_insert_with(|| Arc::new(Mutex::new(Worker { path: path.clone(), process: None, time })));
-                let macros = derives.iter().map(|derive| (derive.clone(), Kind::Derive)).collect();
-                Ok(Lib { name: name.into(), backend: Backend::Worker(worker.clone()), macros, via: vec![], named: true })
+                Ok(Lib { name: name.into(), backend: Backend::Worker(worker.clone()), macros: macros.clone(), via: vec![], named: true })
             }
         }
     }
@@ -97,11 +95,15 @@ impl Process {
 }
 
 impl Worker {
-    pub(super) fn expand(&mut self, name: &str, body: &str, env: &[(String, String)]) -> Result<String, String> {
+    pub(super) fn expand(&mut self, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
         let start = Instant::now();
-        let tokens: TokenStream = body.parse().map_err(|e| format!("the input of `{name}` cannot be read as tokens: {e}"))?;
-        let mut request = format!("ZPM2\t{name}\t");
-        encode_tokens(tokens, &mut request);
+        let parse = |source: &str| source.parse::<TokenStream>().map_err(|e| format!("the input of `{name}` cannot be read as tokens: {e}"));
+        let mut request = format!("ZPM2\t{}\t", kind.worker_export(name));
+        encode_tokens(parse(body)?, &mut request);
+        if let Some(attr) = attr {
+            request.push('\t');
+            encode_tokens(parse(attr)?, &mut request);
+        }
         request.push('\n');
         let encoded = start.elapsed();
         if self.process.as_ref().is_none_or(|p| p.env != env) {
@@ -123,9 +125,7 @@ impl Worker {
         if let Some(message) = standalone_compile_error(tokens.clone()) {
             return Err(message);
         }
-        // Use the same one-line source rendering as the toolchain path.
-        let tree = super::parse_json(&super::flat(tokens, 6))?;
-        let output = super::unflat(&tree, 6)?;
+        let output = render_tokens(tokens);
         if self.time {
             let execution = Duration::from_nanos(nanos);
             eprintln!("  expanded {name}: encode {:.2} ms, transfer and worker framing {:.2} ms, macro {:.2} ms, output {:.2} ms",
@@ -135,7 +135,7 @@ impl Worker {
     }
 }
 
-/// A derive may return a single `compile_error!` as its entire expansion. Report it at the invocation.
+/// Report a single `compile_error!` expansion at the invocation.
 fn standalone_compile_error(tokens: TokenStream) -> Option<String> {
     let mut outer = tokens.into_iter();
     match (outer.next(), outer.next()) {
@@ -170,8 +170,59 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+/// Use the same spacing and literal rendering as the toolchain's FlatTree decoder.
+fn render_tokens(tokens: TokenStream) -> String {
+    let mut out = String::new();
+    let mut stack = vec![(tokens.into_iter(), None)];
+    while let Some((tokens, close)) = stack.last_mut() {
+        match tokens.next() {
+            Some(TokenTree::Group(group)) => {
+                let close = match group.delimiter() {
+                    Delimiter::Parenthesis => { out.push('('); Some(')') }
+                    Delimiter::Brace => { out.push('{'); Some('}') }
+                    Delimiter::Bracket => { out.push('['); Some(']') }
+                    Delimiter::None => None,
+                };
+                stack.push((group.stream().into_iter(), close));
+            }
+            Some(TokenTree::Ident(ident)) => {
+                out.push_str(&ident.to_string());
+                out.push(' ');
+            }
+            Some(TokenTree::Literal(literal)) => {
+                let text = literal.to_string();
+                if text.contains(['\r', '\n']) {
+                    let (kind, start, end, suffix) = super::split_lit(&text);
+                    super::lit_text(&mut out, (kind & 255) as u8, (kind >> 8) as usize, &text[start..end], &text[suffix..]);
+                } else {
+                    out.push_str(&text);
+                }
+                out.push(' ');
+            }
+            Some(TokenTree::Punct(punct)) => {
+                out.push(punct.as_char());
+                if punct.spacing() == Spacing::Alone {
+                    out.push(' ');
+                }
+            }
+            None => {
+                if let Some(close) = *close {
+                    out.push(close);
+                }
+                stack.pop();
+                if !stack.is_empty() {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
 // The worker uses a single call-site span. Group records enclose their children; every source token is hex encoded.
 fn encode_tokens(tokens: TokenStream, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     for token in tokens {
         let (tag, text) = match token {
             TokenTree::Ident(t) => ('i', t.to_string()),
@@ -189,16 +240,40 @@ fn encode_tokens(tokens: TokenStream, out: &mut String) {
         };
         out.push(tag);
         for b in text.bytes() {
-            write!(out, "{b:02x}").expect("writing to a String");
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
         }
         out.push(';');
     }
 }
 
 fn decode_hex(text: &str) -> Result<String, String> {
-    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let (pairs, tail) = text.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() {
         return Err("invalid hex in output".into());
     }
-    let bytes = (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("validated hex")).collect();
+    let digit = |b| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let bytes = pairs.iter().map(|&[hi, lo]| Some((digit(hi)? << 4) | digit(lo)?))
+        .collect::<Option<Vec<_>>>().ok_or("invalid hex in output")?;
     String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_renders_the_same_source_as_flat_tree() {
+        let source = "/// doc\nfn r#type<'a>(x: &'a u8) { a::b!([1u8, 0xff, 1.2e-3f64, b'\\n', \"a\nb\", r##\"a\nb\"##]); }";
+        let tokens: TokenStream = source.parse().unwrap();
+        let transparent = proc_macro2::Group::new(Delimiter::None, tokens);
+        let tokens: TokenStream = [TokenTree::Group(transparent)].into_iter().collect();
+        let tree = super::super::parse_json(&super::super::flat(tokens.clone(), 6)).unwrap();
+        assert_eq!(render_tokens(tokens), super::super::unflat(&tree, 6).unwrap());
+    }
 }

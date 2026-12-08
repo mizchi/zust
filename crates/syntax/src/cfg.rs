@@ -42,7 +42,15 @@ impl CfgSet {
     pub fn env_var(&self, name: &str) -> Option<String> {
         match self.env.iter().rev().find(|(k, _)| k == name) {
             Some((_, v)) => Some(v.clone()),
-            None => std::env::var(name).ok(),
+            None => {
+                let v = std::env::var(name).ok();
+                ENV_READS.with(|r| {
+                    if let Some(r) = r.borrow_mut().as_mut() {
+                        r.push((name.to_string(), v.clone()));
+                    }
+                });
+                v
+            }
         }
     }
 
@@ -254,10 +262,9 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
                 k = m + 1;
                 continue;
             }
-            // A match or block in the condition can be followed by an operator.
-            // After the complete statement, a token such as && may start a
-            // separate expression instead.
-            if b == b"{" && matches!(t(j), b"if" | b"while") && cond_goes_on(s, toks, m + 1)
+            // A match or block in the condition can be followed by an operator or the body.
+            // After the complete statement, `&&x` or a block can be a separate expression.
+            if b == b"{" && matches!(t(j), b"if" | b"while") && (t(m + 1) == b"{" || cond_goes_on(s, toks, m + 1))
                 && std::str::from_utf8(&s[toks[j].1..toks[m].2]).is_ok_and(|prefix| !crate::parse::valid_expr_fragment(prefix))
             {
                 k = m + 1;
@@ -1005,6 +1012,17 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             }
         }
         if (name == b"cfg" || name == b"cfg_attr") && t(lb + 2) == b"(" {
+            if !inner {
+                let mut target = rb + 1;
+                while t(target) == b"#" && t(target + 1) == b"[" {
+                    target = matching(s, &toks, target + 1) + 1;
+                }
+                // Leave unattached attributes for the parser to diagnose.
+                if target == toks.len() || is_close(t(target)) {
+                    i = rb + 1;
+                    continue;
+                }
+            }
             let pclose = matching(s, &toks, lb + 2);
             let (mut v, after) = eval(s, &toks, lb + 3, c);
             changed = true;
@@ -1178,6 +1196,16 @@ mod tests {
     fn cfg_on_if_keeps_the_next_reference_statement() {
         let src = "fn f() { #[cfg(any())] if true {} &&side_effect(); }";
         assert_eq!(run(src, &[]), "fn f() { &&side_effect(); }");
+    }
+
+    #[test]
+    fn cfg_on_a_condition_with_match_keeps_the_next_block() {
+        let src = "fn f() { #[cfg(any())] if match x { _ => true } && match y { _ => true } { hidden(); } { after(); } }";
+        assert_eq!(run(src, &[]), "fn f() { { after(); } }");
+        let src = "fn f() { #[cfg(any())] while match x { _ => true } { hidden(); } after(); }";
+        assert_eq!(run(src, &[]), "fn f() { after(); }");
+        let src = "fn f() { #[cfg(any())] if true {} { after(); } }";
+        assert_eq!(run(src, &[]), "fn f() { { after(); } }");
     }
 
     #[test]
@@ -2231,4 +2259,24 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
         }
     }
     None
+}
+
+thread_local! {
+    static ENV_READS: std::cell::RefCell<Option<Vec<(String, Option<String>)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// f's result, and the variables of the process's environment that `env!` / `option_env!` read during it (CfgSet::
+/// env_var, for a name the crate's own environment does not give), with the values they had
+pub fn recording_env_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, Option<String>)>) {
+    let outer = ENV_READS.with(|r| r.borrow_mut().replace(vec![]));
+    let v = f();
+    let reads = ENV_READS.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default();
+    if let Some(reads) = Some(&reads).filter(|r| !r.is_empty()) {
+        ENV_READS.with(|r| {
+            if let Some(o) = r.borrow_mut().as_mut() {
+                o.extend(reads.iter().cloned());
+            }
+        });
+    }
+    (v, reads)
 }

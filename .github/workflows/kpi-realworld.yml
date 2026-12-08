@@ -1,0 +1,133 @@
+name: KPI (realworld)
+
+# Every push to main: the KPIs of bench/realworld.py's two heavy apps, `rw-async` (tokio::sync and futures, 14 crates)
+# and `rw-service` (26 crates), which take 6 and 11 minutes under valgrind and so are not measured on every pull request
+# as `rw-errors` and `rw-derive` are (kpi.yml). Each is measured on a runner of its own (bench/kpi_track.py --only), main's
+# counts are checked against their ceilings in bench/kpi_ratchet.txt (one above its ceiling is a ::warning::), and the
+# ceilings main measures below by more than their tolerance are lowered, in a commit on main that skips CI.
+#
+# Its own concurrency group, which a new push does not cancel (kpi.yml's does): main moves more often than every 15
+# minutes, and a run cancelled each time would never measure. GitHub keeps one run pending at most, the newest.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+concurrency:
+  group: kpi-realworld
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [rw-async, rw-service]
+    name: measure (${{ matrix.part }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # (as in kpi.yml: the release profile as it is, with its LTO; kache and rust-cache for the build only)
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: v2.3.1
+          cache-executables: true
+          pr-comment: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+          shared-key: kpi
+          save-if: "false"
+      - name: Restore valgrind's packages
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/apt-debs
+          key: apt-valgrind-ubuntu-24.04-v1
+      - name: Install wild, and valgrind in the background
+        run: |
+          command -v wild || cargo install --locked wild-linker@0.11.0
+          { bash scripts/ci_install_valgrind.sh >~/valgrind-install.log 2>&1 </dev/null && echo 0 || echo 1; } >~/valgrind-install.done 2>/dev/null &
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Wait for valgrind
+        run: |
+          while [ ! -s ~/valgrind-install.done ]; do sleep 1; done
+          cat ~/valgrind-install.log
+          [ "$(cat ~/valgrind-install.done)" = 0 ] || { echo "valgrind's install failed"; exit 1; }
+          valgrind --version
+      # (the environment as kpi.yml's plan writes it, which the ceilings are kept by)
+      - name: Measure
+        env:
+          PART: ${{ matrix.part }}
+          OUT: ${{ runner.temp }}/kpi/${{ matrix.part }}.txt
+        run: |
+          mkdir -p "$(dirname "$OUT")"
+          python3 bench/kpi_track.py "$PART" --dry-run --only "$PART" | tee "$OUT"
+          echo "measured-with: $(rustc -V) | $(valgrind --version) | ${ImageOS:-} | $(ldd --version 2>&1 | sed -n 1p)" | tee -a "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kpi-realworld-${{ matrix.part }}
+          path: ${{ runner.temp }}/kpi/${{ matrix.part }}.txt
+          retention-days: 7
+
+  # (as kpi.yml's ratchet job, for these KPIs only. The file is shared with that job, which commits to it after most
+  # pushes, so a change of the file since this commit does not stop this one: what is checked is that the lines of
+  # these KPIs, and the environment's, are still what this commit had)
+  ratchet:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kpi-realworld-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: true
+      - name: Lower the ceilings to main's KPIs
+        run: |
+          cat "$RUNNER_TEMP"/parts/*.txt > "$RUNNER_TEMP/head.txt"
+          envs=$(grep -h '^measured-with: ' "$RUNNER_TEMP"/parts/*.txt | sort -u)
+          [ "$(echo "$envs" | wc -l)" = 1 ] || { echo "::error::the parts were measured in different environments: $envs"; exit 1; }
+          env_now="${envs#measured-with: }"
+          python3 bench/kpi_ratchet.py check bench/kpi_ratchet.txt --head "$RUNNER_TEMP/head.txt" --env "$env_now" --warn | tee -a "$GITHUB_STEP_SUMMARY"
+          # (a ceiling file of another environment is measured anew by kpi.yml's next run, which resets every ceiling)
+          if ! python3 -c "import sys; sys.path.insert(0, 'bench'); import kpi_ratchet; sys.exit(kpi_ratchet.read(sys.argv[1])['env'] != sys.argv[2])" bench/kpi_ratchet.txt "$env_now"; then
+            echo "bench/kpi_ratchet.txt is of another environment: left to kpi.yml"; exit 0
+          fi
+          ours() { git show "$1:bench/kpi_ratchet.txt" | grep -E '^(env|rw async |rw service )' || true; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for i in 1 2 3 4; do
+            git fetch -q origin main
+            if [ "$(ours "$GITHUB_SHA")" != "$(ours FETCH_HEAD)" ]; then
+              echo "the ceilings of rw async / rw service, or the environment, changed on main after ${GITHUB_SHA::7}: left to the next push"; exit 0
+            fi
+            git reset -q --hard FETCH_HEAD
+            python3 bench/kpi_ratchet.py tighten bench/kpi_ratchet.txt --head "$RUNNER_TEMP/head.txt" --env "$env_now" --sha "${GITHUB_SHA::8}" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            if git diff --quiet -- bench/kpi_ratchet.txt; then exit 0; fi
+            git commit -q -m "KPI ratchet (realworld): ceilings measured on ${GITHUB_SHA::7} [skip ci]" bench/kpi_ratchet.txt
+            if git push -q origin HEAD:main; then exit 0; fi
+            sleep $((i * 5))
+          done
+          echo "::warning::could not push bench/kpi_ratchet.txt (main moved on); the next push to main lowers the ceilings"

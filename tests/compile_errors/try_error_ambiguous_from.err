@@ -1,0 +1,1 @@
+23:31: cannot infer type parameter `T`; use turbofish (`f::<T>`) or annotate the fn pointer type
