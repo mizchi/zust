@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796731617854,
+  "lastUpdate": 1796731626180,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -370760,6 +370760,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/175a5114b8b50577145d1f56d8f6ed616e5c5485"
         },
         "date": 1796730726886,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.82,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6043,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b5a57edf4deb6effeda7663fd2aef5c973fad8b3",
+          "message": "Default to zustc proc-macro workers for Linux x86-64 debug builds (#1519)\n\n* Use owned array iterator types during collect overload selection\n\n* Resolve blanket associated functions through the caller bound\n\n* Default to zustc proc-macro workers for Linux x86-64 debug builds\n\n* Reuse proc-macro workers before loading their sources\n\n* Render proc-macro worker output without FlatTree JSON\n\n* Restore missing stubs for cached nested proc macros",
+          "timestamp": "2026-12-08T20:55:17+09:00",
+          "tree_id": "03a4d8f87d9794b94c9531f7ccc2f55cfad45823",
+          "url": "https://github.com/mizchi/zust/commit/b5a57edf4deb6effeda7663fd2aef5c973fad8b3"
+        },
+        "date": 1796731624949,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
