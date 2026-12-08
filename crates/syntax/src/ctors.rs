@@ -176,6 +176,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut repl: Vec<(usize, usize, String)> = vec![];
     let mut impls: Option<Vec<(usize, usize, String)>> = None;
     let mut tuple_variants = None;
+    let mut alias_prim: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
     while k < toks.len() {
         if toks[k].0 != 0 || skip[k] {
@@ -232,7 +233,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
         {
             let owner = matches!(ty, "From" | "Into" | "ToString" | "ToOwned" | "Clone" | "AsRef" | "AsMut" | "TryFrom" | "TryInto" | "Borrow" | "str")
-                || crate::types::Ty::prim(ty).is_some();
+                || crate::types::Ty::prim(ty).is_some()
+                // (or an alias of one, `type Limb = u64;` and `ORDER.map(Limb::from)` (ring); by name once, each
+                // reading of an alias scans the source)
+                || !ty.is_empty() && *alias_prim.entry(ty.to_string()).or_insert_with(|| primitive_alias(s, &toks, ty).is_some());
             if owner {
                 repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
                 k = last + 1;
