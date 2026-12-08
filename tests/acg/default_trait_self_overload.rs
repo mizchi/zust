@@ -1,5 +1,6 @@
 struct Number(u32);
 struct Predicate(u32);
+struct Label;
 
 type Parsed<T> = Result<T, &'static str>;
 
@@ -8,7 +9,9 @@ fn split() -> Parsed<Vec<u32>> {
 }
 
 trait FromMeta: Sized {
-    fn from_list(input: &[u32]) -> Parsed<Self>;
+    fn from_list(_: &[u32]) -> Parsed<Self> {
+        Err("unsupported list")
+    }
 
     fn from_word() -> Parsed<Self> {
         Err("unsupported")
@@ -35,8 +38,11 @@ impl FromMeta for Vec<Predicate> {
     }
 }
 
+impl FromMeta for Vec<Label> {}
+
 fn main() {
     let number = Vec::<Number>::from_meta(true).unwrap();
     let predicate = Vec::<Predicate>::from_meta(true).unwrap();
     println!("{} {}", number[0].0, predicate[0].0);
+    println!("{:?}", Vec::<Label>::from_meta(true).err());
 }
