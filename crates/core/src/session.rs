@@ -8881,7 +8881,17 @@ fn private_path(
         // (whether a path from token k followed by `{` may be a struct literal or pattern: not a definition's name, an
         // impl's or a fn's return type, nor the expression of an `if` / `while` / `match` / `for`)
         let literal_at = |k: usize| {
-            let j = if after_colons(k) { k.wrapping_sub(3) } else { k.wrapping_sub(1) };
+            let mut j = if after_colons(k) { k.wrapping_sub(3) } else { k.wrapping_sub(1) };
+            // (a reference or pointer type's `&` / `&mut` / `&'a` / `*const`, before a return type's name: `-> &Style {`
+            // is a fn's body, not a literal)
+            loop {
+                match t(j) {
+                    b"&" | b"&&" | b"mut" | b"*" | b"const" => j = j.wrapping_sub(1),
+                    p if p.len() > 1 && p[0] == b'\'' && p[p.len() - 1] != b'\'' => j = j.wrapping_sub(1),
+                    _ if t(j.wrapping_sub(1)) == b"'" => j = j.wrapping_sub(2),
+                    _ => break,
+                }
+            }
             let p = t(j);
             !(matches!(p, b"struct" | b"enum" | b"union" | b"trait" | b"impl" | b"for" | b"mod" | b"fn" | b"if" | b"while" | b"match" | b"in" | b"dyn" | b"where" | b"type")
                 || p == b">" && t(j.wrapping_sub(1)) == b"-")
