@@ -15,6 +15,7 @@ core::arch::x86_64 intrinsics zustc supports|cannot find value `(_mm\w*|__cpuid\
 no method (named )?`[^`]*` (on type|on|found for) `	256	methods zustc does not find (std methods the prelude lacks; lookup)
 expected (an? [a-z ]+|`[^`]*`) \(found	257	parser: syntax zustc does not parse
 no rules expected|no rules of `[^`]*` matched this call	258	macro_rules: calls zustc's matcher rejects
+src/params\.rs:\d+:\d+: lifetime may not live long enough \(`'ps` must outlive `'[kv]`\)	1417	slice iter() loses its element lifetimes
 mismatched types: expected `&(mut )?(\[[\w#]+\]|T|str)`, found `&(mut )?\w+__[^`]+`	301	deref coercion through a program's own `Deref` impl
 mismatched types: expected `T0`, found `regex_syntax__(ast__Ast|ast__ClassSet|hir__Hir)`|found `&\[Box<[^`]*>\]`|found `&Box<\[	302	a generic's `&Box<T>` argument not deref-coerced to the `&T` the expected type fixes
 mismatched types: expected `String`, found `Cow`|mismatched types: expected `percent_encoding__PercentEncode`|mismatched types: expected `__CowStr`|mismatched types: expected `&str`, found `(C|__impl\d+)`	303	`Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy`
@@ -26,6 +27,7 @@ mismatched types: expected `usize`, found `\w+__\w+`	319	a program's `Index<Id>`
 mismatched types: expected `T0`, found `f(32|64)`	320	float literals for a generic's parameter left unsolved (`T0`)
 mismatched types: expected `(\w+__\w+)<[A-Z][^`]*>`, found `\1<[^`]*>`	321	a generic type's default parameters taken where inference gives them
 mismatched types: expected	259	mismatched types (to sort by cause)
+src/util/map_err\.rs:\d+:\d+: the type parameter `Error` is not constrained.*\(E0207\)	1420	an associated type name mistaken for an input parameter
 missing generics for `	260	`missing generics for` a type used without its parameters
 the trait bound `[^`]*` is not satisfied \(E0277\)	261	false E0277: a bound zustc does not see
 cannot infer the `[^`]*` return type of	262	cannot infer an `impl Trait` return type
@@ -41,7 +43,9 @@ cannot infer type parameter	659	type parameters left unsolved (const generics, `
 is not satisfied \(for `[^`]*`\) \(E0277\)	660	false E0277 from recursive impls (typenum)
 is not satisfied \(for `[^`]*`\)$	661	E0277: std impls the prelude lacks, found as a bound
 cannot find constant	662	a const generic parameter in an associated const / repeat length
+src/ordered_set\.rs:\d+:\d+: the parameter type `T` may not live long enough .*\(E0309\)	1419	declared outlives bounds lost at the field traversal limit
 cannot be dereferenced	663	`**x` through a Deref impl
 unsupported array constant	664	a static array built by a loop in a const block
 is forbidden as the type of a const generic parameter	665	a const generic typed by an integer alias
 unsupported item	667	a macro call in item position
+src/rwlock\.rs:\d+:\d+: cannot borrow `s` as mutable because it is also borrowed as immutable	1415	a loan kept after copying a shared-reference field through Deref

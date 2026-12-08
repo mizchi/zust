@@ -2237,11 +2237,25 @@ impl Inf<'_> {
             matches!(t, Some(Ty::Struct(_)))
         };
         let adt = is_adt(self, l) || is_adt(self, r);
-        if adt && !self.prog.primitive_binary_operators.is_empty()
-            && let (Some(lhs), Some(rhs)) = (self.resolve(l), self.resolve(r))
-            && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
-        {
-            return self.apply_recv(Some(id), vec![r], l);
+        if adt && !self.prog.primitive_binary_operators.is_empty() && let Some(rhs) = self.resolve(r) {
+            if let Some(lhs) = self.resolve(l) {
+                if let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op) {
+                    return self.apply_recv(Some(id), vec![r], l);
+                }
+            } else {
+                let left = self.find(l) as usize;
+                if self.int_lit[left] {
+                    // The right operand determines the literal's type if it has one integer operator.
+                    let mut candidates = self.prog.primitive_binary_operators.iter().filter(|&&(lhs, right, operator, _)| {
+                        lhs.is_int() && right == rhs && operator == op
+                    });
+                    if let Some(&(lhs, _, _, id)) = candidates.next() && candidates.next().is_none() {
+                        let ty = self.known(lhs);
+                        self.unify(l, ty);
+                        return self.apply_recv(Some(id), vec![r], l);
+                    }
+                }
+            }
         }
         let (l, r) = if adt || matches!(op, "&&" | "||" | "<<" | ">>" | "<<=" | ">>=") {
             (l, r)
@@ -5571,24 +5585,8 @@ impl Inf<'_> {
                 Some(Ty::Struct(s)) if self.prog.structs[s as usize].name.starts_with("Vec") => self.prog.structs[s as usize].args.first().copied(),
                 _ => None,
             };
-            if let Some(e @ Ty::Struct(es)) = elem {
-                let base = self.prog.base_of(es);
-                if let Some(&vec) = self.prog.struct_index.get("Vec") {
-                    if n == "concat" && base == vec {
-                        return self.known(e);
-                    }
-                    if n == "join" && self.prog.struct_index.get("Cow") == Some(&base)
-                        && let Some(&t) = self.prog.structs[es as usize].args.first()
-                    {
-                        let element = self.known(t);
-                        return self.adt(vec, vec![element]);
-                    }
-                }
-            }
-            if elem.is_some() || t.is_none() {
-                if let Some(&ss) = self.prog.struct_index.get("String") {
-                    return self.known(Ty::Struct(ss));
-                }
+            if (elem.is_some() || t.is_none()) && let Some(result) = self.join_result(n, elem) {
+                return result;
             }
         }
         if callee.is_none() && matches!(n, "cmp" | "partial_cmp") && avs.len() == 1 {
@@ -5853,6 +5851,22 @@ impl Inf<'_> {
         true
     }
 
+    fn join_result(&mut self, method: &str, elem: Option<Ty>) -> Option<u32> {
+        if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
+            let base = self.prog.base_of(sid);
+            if method == "concat" && base == vec {
+                return Some(self.known(element));
+            }
+            if method == "join" && self.prog.struct_index.get("Cow") == Some(&base)
+                && let Some(&element) = self.prog.structs[sid as usize].args.first()
+            {
+                let element = self.known(element);
+                return Some(self.adt(vec, vec![element]));
+            }
+        }
+        self.prog.struct_index.get("String").copied().map(|sid| self.known(Ty::Struct(sid)))
+    }
+
     /// 配列 / スライスの受け手の組み込みメソッド
     fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         let mut avs = vec![];
@@ -6004,6 +6018,13 @@ impl Inf<'_> {
                     Some(t) => self.known(t),
                     None => self.var(),
                 }
+            }
+            "join" | "concat" if avs.len() <= 1 && self.prog.index.contains_key("__exr_join_str") => {
+                let root = self.find(el);
+                if n == "concat" && matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.is_vec(base)) {
+                    return el;
+                }
+                self.resolve(el).and_then(|element| self.join_result(n, Some(element))).unwrap_or_else(|| self.var())
             }
             "as_slice" | "as_mut_slice" => {
                 let sl = self.with(Shape::Slc(el));

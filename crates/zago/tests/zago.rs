@@ -201,7 +201,7 @@ pub fn describe(input: TokenStream) -> TokenStream {
     let mut tokens = input.into_iter();
     tokens.next();
     if let Some(TokenTree::Ident(ident)) = tokens.next() {
-        let name = ident.to_string();
+        let name = format!("{}", &proc_macro::Ident::new(&ident.to_string(), ident.span()));
         if name == "Alpha" {
             let mut joint = false;
             if let Some(TokenTree::Group(group)) = tokens.next() {
