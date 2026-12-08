@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-08, c1730e2<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-08, f1bfa67<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -49,7 +49,7 @@ same run.
 | const generics | <!-- ui:const-generics -->82.2% (83 / 101) | <!-- cf:const-generics -->72.9% (94 / 129) | `generic_const_exprs`; `type_name` of a const generic instance ([const-generic-type_name](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/const-generics/const-generic-type_name.rs)) |
 | generic associated types | <!-- ui:generic-associated-types -->100.0% (45 / 45) | <!-- cf:generic-associated-types -->78.7% (48 / 61) | |
 | casts | <!-- ui:cast -->89.7% (26 / 29) | <!-- cf:cast -->81.2% (39 / 48) | `as _` / `as *const _` take the source or expected type; a pointer of unknown kind is E0641 |
-| `impl Trait` | <!-- ui:impl-trait -->86.4% (102 / 118) | <!-- cf:impl-trait -->64.4% (105 / 163) | type alias `impl Trait` (TAIT). Return position works, also nested (`-> Option<impl Debug>`), in trait methods and generic fns (typed per instance) |
+| `impl Trait` | <!-- ui:impl-trait -->86.4% (102 / 118) | <!-- cf:impl-trait -->69.3% (113 / 163) | type alias `impl Trait` (TAIT). Return position works, also nested (`-> Option<impl Debug>`), in trait methods and generic fns (typed per instance) |
 | layout | <!-- ui:packed,layout -->87.1% (27 / 31) | <!-- cf:packed,layout -->80.0% (16 / 20) | `repr(packed)` / `repr(align)` are ignored ([packed-struct-size](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/packed/packed-struct-size.rs)); no niche optimization (see enums) |
 
 Also supported, with no directory of their own: type aliases and paths (`impl foo::Point`) as impl self types,
@@ -133,11 +133,11 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 66 | [const-cast-different-types.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-cast-different-types.rs), [const-cast-wrong-type.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-cast-wrong-type.rs), [const-eval-array-len-in-impl.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval-array-len-in-impl.rs) |
 | check | array length must be a literal or a const | 4 | [const_let_assign3.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const_let_assign3.rs), [control-flow/feature-gate-const-if-match.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/control-flow/feature-gate-const-if-match.rs), [issue-66342.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/issue-66342.rs) |
-| fail, wrong line | array length must be a literal or a const | 4 | [const-eval/issue-52475.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval/issue-52475.rs), [const-mut-refs/issue-76510.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-mut-refs/issue-76510.rs), [long-constant-evaluation-cause-dead-code.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/long-constant-evaluation-cause-dead-code.rs) |
+| fail, wrong line | array length must be a literal or a const | 3 | [const-mut-refs/issue-76510.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-mut-refs/issue-76510.rs), [long-constant-evaluation-cause-dead-code.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/long-constant-evaluation-cause-dead-code.rs), [promoted_running_out_of_memory_issue-130687.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/promoted_running_out_of_memory_issue-130687.rs) |
 | check | unsupported expression in constant | 2 | [associated_const_generic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/associated_const_generic.rs), [const-eval/duration_conversion.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval/duration_conversion.rs) |
+| fail, timeout | timeout | 2 | [const-eval/issue-52475.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval/issue-52475.rs), [recursive-block.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/recursive-block.rs) |
 | run | in static `…`: unsupported statement in a const fn | 2 | [locals-in-const-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/locals-in-const-fn.rs), [promotion-mutable-ref.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/promotion-mutable-ref.rs) |
-| run | unsupported path in constant | 2 | [assoc-const.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/assoc-const.rs), [issue-44255.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/issue-44255.rs) |
-| | 27 other reasons | 27 | |
+| | 27 other reasons | 28 | |
 
 </details>
 
@@ -183,20 +183,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>impl-trait</code>: 74 failing (pass tests 102 / 118 · compile-fail 105 / 163)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 45 | [apit/arg-position-impl-trait-too-long.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/apit/arg-position-impl-trait-too-long.rs), [apit/impl-generic-mismatch-ab.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/apit/impl-generic-mismatch-ab.rs), [auto-trait-leakage/auto-trait-contains-err.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/auto-trait-leakage/auto-trait-contains-err.rs) |
-| fail, wrong line | cannot infer the `…` return type of `…` | 6 | [cross-return-site-inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/cross-return-site-inference.rs), [fallback_inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/fallback_inference.rs), [in-trait/issue-102140.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-trait/issue-102140.rs) |
-| check | cannot infer the `…` return type of `…` | 5 | [defining-use-uncaptured-non-universal-region.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/defining-use-uncaptured-non-universal-region.rs), [lifetime-ambiguity-regression.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/lifetime-ambiguity-regression.rs), [nested-hkl-lifetime.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/nested-hkl-lifetime.rs) |
-| check | unsupported expression in constant | 3 | [in-ctfe/array-len-size-of.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len-size-of.rs), [in-ctfe/array-len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len.rs), [in-ctfe/enum-discr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/enum-discr.rs) |
-| check | mismatched types: expected `…`, found `…` | 2 | [question_mark.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/question_mark.rs), [trait_upcasting.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/trait_upcasting.rs) |
-| check | type annotations needed (the return type of `…` is not known from its body) | 2 | [unsize_adt.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/unsize_adt.rs), [unsize_slice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/unsize_slice.rs) |
-| | 9 other reasons | 11 | |
-
-</details>
-
 <details><summary><code>parser</code>: 67 failing (pass tests 94 / 99 · compile-fail 692 / 754)</summary>
 
 | kind | reason | tests | examples |
@@ -208,6 +194,20 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | expected an item (found `…`) | 2 | [issues/issue-21146.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/issues/issue-21146.rs), [issues/issue-62895.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/issues/issue-62895.rs) |
 | fail, wrong line | no `…` function | 2 | [issues/issue-30318.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/issues/issue-30318.rs), [shebang/shebang-doc-comment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/shebang/shebang-doc-comment.rs) |
 | | 25 other reasons | 25 | |
+
+</details>
+
+<details><summary><code>impl-trait</code>: 66 failing (pass tests 102 / 118 · compile-fail 113 / 163)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail | accepted: no error reported | 37 | [apit/arg-position-impl-trait-too-long.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/apit/arg-position-impl-trait-too-long.rs), [apit/impl-generic-mismatch-ab.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/apit/impl-generic-mismatch-ab.rs), [auto-trait-leakage/auto-trait-contains-err.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/auto-trait-leakage/auto-trait-contains-err.rs) |
+| fail, wrong line | cannot infer the `…` return type of `…` | 6 | [cross-return-site-inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/cross-return-site-inference.rs), [fallback_inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/fallback_inference.rs), [in-trait/issue-102140.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-trait/issue-102140.rs) |
+| check | cannot infer the `…` return type of `…` | 5 | [defining-use-uncaptured-non-universal-region.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/defining-use-uncaptured-non-universal-region.rs), [lifetime-ambiguity-regression.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/lifetime-ambiguity-regression.rs), [nested-hkl-lifetime.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/nested-hkl-lifetime.rs) |
+| check | unsupported expression in constant | 3 | [in-ctfe/array-len-size-of.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len-size-of.rs), [in-ctfe/array-len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len.rs), [in-ctfe/enum-discr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/enum-discr.rs) |
+| check | mismatched types: expected `…`, found `…` | 2 | [question_mark.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/question_mark.rs), [trait_upcasting.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/trait_upcasting.rs) |
+| check | type annotations needed (the return type of `…` is not known from its body) | 2 | [unsize_adt.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/unsize_adt.rs), [unsize_slice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/unsize_slice.rs) |
+| | 9 other reasons | 11 | |
 
 </details>
 
