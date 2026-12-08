@@ -41,7 +41,8 @@ enum FragmentOrigin {
 struct Rule {
     pat: Vec<Pt>,
     body: Vec<Pt>,
-    lets: std::cell::OnceCell<Vec<String>>,
+    /// body_lets: the names its `let`s bind, and those its match arms bind (renamed only where an argument names them)
+    lets: std::cell::OnceCell<(Vec<String>, Vec<String>)>,
     edition: u16,
     external: bool,
 }
@@ -1688,7 +1689,7 @@ fn attributed_block_statement(mut body: String) -> String {
 
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
-fn body_lets(body: &[Pt], out: &mut Vec<String>) {
+fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>) {
     let mut i = 0;
     while i < body.len() {
         match &body[i] {
@@ -1744,14 +1745,14 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>) {
                 let names: Vec<&Pt> = inner.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
                 if let [Pt::Tok(TokenTree::Ident(n))] = names[..] {
                     let n = n.to_string();
-                    if !matches!(n.as_str(), "_" | "true" | "false" | "self" | "super" | "crate") && n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && !out.contains(&n) {
-                        out.push(n);
+                    if !matches!(n.as_str(), "_" | "true" | "false" | "self" | "super" | "crate") && n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && !arms.contains(&n) {
+                        arms.push(n);
                     }
                 } else {
-                    body_lets(inner, out);
+                    body_lets(inner, out, arms);
                 }
             }
-            Pt::Group(_, inner) | Pt::Rep(inner, _, _) => body_lets(inner, out),
+            Pt::Group(_, inner) | Pt::Rep(inner, _, _) => body_lets(inner, out, arms),
             _ => {}
         }
         i += 1;
@@ -1873,6 +1874,28 @@ fn captured_hygiene_depth(token: &TokenTree, names: &[String]) -> usize {
     }
 }
 
+/// Whether a binding's tokens hold the identifier `name` (also with hygiene suffixes)
+fn bind_names(binding: &Bind, name: &str) -> bool {
+    fn tok(t: &TokenTree, name: &str) -> bool {
+        match t {
+            TokenTree::Group(g) => g.stream().into_iter().any(|t| tok(&t, name)),
+            TokenTree::Ident(i) => {
+                let w = i.to_string();
+                let mut b = w.as_str();
+                while let Some(x) = b.strip_suffix("__mh") {
+                    b = x;
+                }
+                b == name
+            }
+            _ => false,
+        }
+    }
+    match binding {
+        Bind::One(tokens, ..) => tokens.iter().any(|t| tok(t, name)),
+        Bind::Many(inner) => inner.iter().any(|b| bind_names(b, name)),
+    }
+}
+
 fn binding_hygiene_depth(binding: &Bind, names: &[String]) -> usize {
     match binding {
         Bind::One(tokens, ..) => tokens.iter().map(|t| captured_hygiene_depth(t, names)).max().unwrap_or(0),
@@ -1881,11 +1904,26 @@ fn binding_hygiene_depth(binding: &Bind, names: &[String]) -> usize {
 }
 
 fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>, input_has_hygiene: bool) -> Result<(), String> {
-    let lets = rule.lets.get_or_init(|| {
-        let mut names = vec![];
-        body_lets(&rule.body, &mut names);
-        names
+    let (lets, arms) = rule.lets.get_or_init(|| {
+        let (mut names, mut arms) = (vec![], vec![]);
+        body_lets(&rule.body, &mut names, &mut arms);
+        arms.retain(|n| !names.contains(n));
+        (names, arms)
     });
+    // (a match arm's binding is renamed only where an argument names it (`read!(buf)` with `Markup(buf) => $buf = buf`):
+    // elsewhere renaming it changes nothing, and most macros' arms (`Ok(val) => val`) are expanded often)
+    let with_arms;
+    let lets: &Vec<String> = if arms.is_empty() {
+        lets
+    } else {
+        let named: Vec<&String> = arms.iter().filter(|n| binds.values().any(|b| bind_names(b, n))).collect();
+        if named.is_empty() {
+            lets
+        } else {
+            with_arms = lets.iter().chain(named).cloned().collect::<Vec<String>>();
+            &with_arms
+        }
+    };
     // Recursive macros can forward a local bound by an earlier expansion of the same rule.
     let captured = if input_has_hygiene && !lets.is_empty() {
         binds.values().map(|b| binding_hygiene_depth(b, lets)).max().unwrap_or(0)

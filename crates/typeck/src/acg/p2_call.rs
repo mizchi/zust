@@ -9056,9 +9056,11 @@ impl Cx<'_> {
         // `&'b mut Vec<u8>`): rustc selects that impl before it checks the argument, so the argument is coerced to a
         // `&mut` and reborrowed, not moved (quick-xml's read_to_end!))
         if self.bk_on()
+            && sig0.generics.iter().any(|(_, bounds)| bounds.iter().any(|b| b.contains('<')))
             && args.iter().zip(&sig0.params[skip..]).any(|(a, &pt)| {
                 matches!(pt, Ty::Param(g) if sol.get(g as usize).is_some_and(Option::is_none))
                     && matches!(strip_paren(a), Expr::Path(..) | Expr::Field(..))
+                    && matches!(self.peek(a), Some(Ty::Ref(true, _)))
             })
         {
             let mut inferred = sol.clone();
