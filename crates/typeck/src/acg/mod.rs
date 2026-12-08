@@ -620,12 +620,14 @@ impl<'p> Cx<'p> {
             sret: None,
             fresh: Default::default(),
             env_rigid: false,
+            concrete_generic_inst: false,
             self_where_traits: vec![],
             ret_call: None,
             dst_hint: None,
             unsize_to: None,
             adt_targs: None,
             peek_ret: None,
+            option_map_hint: None,
             peek_m: 0,
             frefs: HashMap::default(),
             lets: Default::default(),
@@ -892,6 +894,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.concrete_generic_inst = !placeholder && prog.sigs[root as usize].is_generic();
     cx.closure_body = root != body_id;
     cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
@@ -1203,9 +1206,35 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                     out.insert(n);
                 }
             }
+            // (`x %= &b` with the program's `impl RemAssign<&BigUint> for u32`: its `rem_assign(&mut self, ..)`, as
+            // compound assignment lowers it)
+            Expr::AssignOp(op, r, ..) if !mm.is_empty() => {
+                let m = match op.as_str() {
+                    "+" => "add_assign",
+                    "-" => "sub_assign",
+                    "*" => "mul_assign",
+                    "/" => "div_assign",
+                    "%" => "rem_assign",
+                    "&" => "bitand_assign",
+                    "|" => "bitor_assign",
+                    "^" => "bitxor_assign",
+                    "<<" => "shl_assign",
+                    ">>" => "shr_assign",
+                    _ => "",
+                };
+                if mm.contains(m) && let Some(n) = root(r) {
+                    out.insert(n);
+                }
+            }
             Expr::Macro(p, g, span) => {
                 let name = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
                 if name == "asm" {
+                    if let Some(src) = crate::ast_closure::asm_div(g)
+                        && let Ok(e) = crate::parse::parse_expr_at(&src, span.at)
+                    {
+                        visit(&e, out, mm);
+                        return;
+                    }
                     if let Some((_, operands)) = p5_loops_macros::parse_asm(g, span.at) {
                         for operand in operands {
                             visit(&operand.value, out, mm);
@@ -1665,6 +1694,9 @@ pub struct Cx<'p> {
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
     /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
     pub env_rigid: bool,
+    /// A concrete instance of a generic fn (not its placeholder instance): what only the generic body decides (rustc
+    /// checks that alone) is left to the placeholder instance, zustc check's last round
+    pub concrete_generic_inst: bool,
     /// The traits a where clause of the fn bounds `Self` by (`where Self: Contains<T>`), by their last segment
     pub self_where_traits: Vec<String>,
     /// 戻り値になる呼び出しの式 (関数の末尾・return の式): その呼び出しには sret の場所に直接書かせる
@@ -1681,6 +1713,8 @@ pub struct Cx<'p> {
     /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
     /// hint for the parameters only its result names, when the call has no expected type
     pub peek_ret: Option<(u32, Ty)>,
+    /// Expected result of a particular Option::map expression used as an as_ref receiver.
+    pub(crate) option_map_hint: Option<(usize, Ty)>,
     /// The method call being lowered, where nothing expects its result (its address; 0 for none): the next call with a
     /// receiver takes it (Cx::method_peek_hint)
     pub peek_m: usize,
@@ -3994,11 +4028,12 @@ impl Cx<'_> {
             found
         }
         // (`let V(s) = cap else { .. };` with cap held by value by the closure: `let t = cap;` first, as for match)
+        let macro_edition = blk.spos.edition();
         if !self.caps.is_empty()
             && blk.stmts.iter().any(|st| matches!(st, Stmt::Let(pat, _, Some(init), els, ..) if (!is_simple_let(pat) || els.is_some()) && self.takes_capture(init, &[pat])))
         {
             let mut stmts = vec![];
-            let mut spos = crate::parse::Spos::default();
+            let mut spos = crate::parse::Spos::with_edition(vec![], macro_edition);
             for (k, st) in blk.stmts.iter().enumerate() {
                 let assignment = blk.spos.is_assignment(k);
                 match st {
@@ -4022,8 +4057,8 @@ impl Cx<'_> {
             return self.block_stmts(nb, expected, propagate_divergence);
         }
         self.scopes.push(vec![]);
-        // (before edition 2024, the tail's temporaries outlive the block's locals: dropped after them, at the block's end.
-        // A plain block that is another's tail still drops them at its own end, where rustc leaves them to the outer one)
+        let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024;
+        // In older editions the tail's temporaries outlive the block's locals.
         let mut tail_t0: Option<usize> = None;
         let mut diverged = false;
         let mut result: V = (None, Ty::Unit);
@@ -4681,7 +4716,7 @@ impl Cx<'_> {
                     }
                     if last && !*semi {
                         result = self.detach_tail(r, t0, None);
-                        if self.edition() >= 2024 {
+                        if narrow_tail {
                             self.drop_tail_temps(t0, result);
                         } else {
                             tail_t0 = Some(t0);
@@ -4713,8 +4748,8 @@ impl Cx<'_> {
                     let ext0 = self.bk.direct.len();
                     // (edition 2024: a block's tail is a statement of its own for its temporaries, which go away at
                     // the end of the block (`{ String::new().as_str() }.len()` is E0716). Not the function's body)
-                    if !*semi && last && self.edition() >= 2024 && self.bk_on() && self.bk.tail != e as *const Expr as usize {
-                        if let e @ (Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) = strip_paren(e) {
+                    if !*semi && last && narrow_tail && self.bk_on() && self.bk.tail != e as *const Expr as usize {
+                        if let e @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) = strip_paren(e) {
                             borrowck::direct_temps(self.prog, e, &mut self.bk.direct);
                         }
                     }
@@ -4734,7 +4769,7 @@ impl Cx<'_> {
                     }
                     let watch = if last && !*semi { self.bk_watch_tail(e) } else { (vec![], self.bk.watch_at.len()) };
                     // (edition 2024: what the block's value holds, for its temporaries' end below)
-                    let tail24 = !*semi && last && self.edition() >= 2024 && self.bk_on() && !tail;
+                    let tail24 = !*semi && last && narrow_tail && self.bk_on() && !tail;
                     if tail24 {
                         self.bk_frame();
                     }
@@ -4818,7 +4853,7 @@ impl Cx<'_> {
                     }
                     if last && !*semi {
                         result = self.detach_tail(r, t0, exp);
-                        if self.edition() >= 2024 {
+                        if narrow_tail {
                             self.drop_tail_temps(t0, result);
                         } else {
                             tail_t0 = Some(t0);
@@ -4881,7 +4916,7 @@ impl Cx<'_> {
             self.bk_temps_end(bk_mark);
         }
         // (edition 2024: the tail expression's temporaries go away at the end of the block, before its locals)
-        if self.edition() >= 2024 {
+        if narrow_tail {
             // (a reference the block's value is, or holds, into one of them, is used after:
             // `{ String::new().as_str() }.len()`, `{ (String::new().as_str(),) }.0.len()` are E0716)
             let held = match (blk.stmts.last(), result.1) {
@@ -4902,7 +4937,9 @@ impl Cx<'_> {
             }
         }
         self.pop_scope();
-        if let Some(t0) = tail_t0 {
+        // A tail emitted by an older macro can borrow its temporaries through
+        // the containing expression. Keep their drop flags with that statement.
+        if macro_edition.is_none() && let Some(t0) = tail_t0 {
             self.drop_tail_temps(t0, result);
         }
         self.dead_stmt = dead0;
@@ -5026,6 +5063,9 @@ impl Cx<'_> {
 
     pub fn peek_syn(&self, e: &Expr) -> Option<Ty> {
         match e {
+            // (a range written as a value, `V::from(1..=n)` / `(1..).into()`: the prelude's range of its endpoints'
+            // type, unsuffixed literals a usize, as an overload's parameter is picked by it)
+            Expr::Range(..) => self.own_range_index_key(e),
             // (`(&raw mut s).drop_in_place()`: a raw pointer to what the place is)
             Expr::RawRef(m, x) => Some(Ty::Ptr(*m, intern(self.peek(x)?))),
             // (a float's const of a trait of the program's, `f64::EXP_OFFSET` (zmij's FloatTraits, an i32): as declared,
@@ -5207,6 +5247,7 @@ impl Cx<'_> {
                 if t == Ty::Str {
                     return match name.as_str() {
                         "trim" | "as_str" => Some(Ty::Ref(false, intern(Ty::Str))),
+                        "get_unchecked" | "get_unchecked_mut" if args.len() == 1 => Some(Ty::Ref(name == "get_unchecked_mut", intern(Ty::Str))),
                         "starts_with" | "ends_with" | "contains" | "is_empty" => Some(Ty::Bool),
                         "len" => Some(Ty::Usize),
                         _ => None,
@@ -5554,7 +5595,19 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    if let Some(i) = by_ty(t, &p.segs[1].name) {
+                    let method = &p.segs[1].name;
+                    if let Some(mut i) = by_ty(t, method) {
+                        // A default trait body can call impls for distinct instances of the same type.
+                        if g == "Self" {
+                            i = self.prog.fn_for_self_ty(i, t);
+                            if !self.self_fits(i, t)
+                                && let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref()
+                                && self.prog.trait_ngen.get(trait_name) == Some(&1)
+                                && let Some(default) = self.trait_default(trait_name, method, t)
+                            {
+                                i = default;
+                            }
+                        }
                         return Some((i, &self.prog.sigs[i as usize]));
                     }
                     // (still a parameter (`T::identity(t)` in a generic body): the one trait fn of that name, as
@@ -5965,8 +6018,16 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),
         (Ty::Struct(w), Ty::Struct(i)) if prog.base_of(w) == prog.base_of(i) => {
             let (wargs, iargs) = (&prog.structs[w as usize].args, &prog.structs[i as usize].args);
+            let base = prog.base_of(w);
+            // A slice coercion in a later use cannot make a Vec's element unsized.
+            if prog.is_prelude_ty(Ty::Struct(base))
+                && crate::prelude::unrenamed(&prog.structs[base as usize].name) == "Vec"
+                && iargs.first().is_some_and(|ty| ty.is_unsized())
+            {
+                return written;
+            }
             let args = wargs.iter().zip(iargs).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            prog.instantiate(prog.base_of(w), args).map(Ty::Struct).unwrap_or(written)
+            prog.instantiate(base, args).map(Ty::Struct).unwrap_or(written)
         }
         (Ty::Fn(w), Ty::Fn(i)) if w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();

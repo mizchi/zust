@@ -120,6 +120,22 @@
     "docs_reports_2026-12-07-04-region-check-116.ja": {
       "path": "docs/ja/reports/2026-12-07-04-region-check-116.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-07-05-realworld-tools.en": {
+      "path": "docs/reports/2026-12-07-05-realworld-tools.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-07-05-realworld-tools.ja": {
+      "path": "docs/ja/reports/2026-12-07-05-realworld-tools.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-08-01-region-check-117.en": {
+      "path": "docs/reports/2026-12-08-01-region-check-117.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-08-01-region-check-117.ja": {
+      "path": "docs/ja/reports/2026-12-08-01-region-check-117.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -286,6 +302,28 @@
       },
       "target": {
         "source": "docs_reports_2026-12-07-04-region-check-116.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-07-05-realworld-tools",
+      "topic": "The Japanese file docs/ja/reports/2026-12-07-05-realworld-tools.md is a faithful translation of docs/reports/2026-12-07-05-realworld-tools.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-07-05-realworld-tools.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-07-05-realworld-tools.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-08-01-region-check-117",
+      "topic": "The Japanese file docs/ja/reports/2026-12-08-01-region-check-117.md is a faithful translation of docs/reports/2026-12-08-01-region-check-117.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-08-01-region-check-117.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-08-01-region-check-117.ja"
       }
     }
   ]

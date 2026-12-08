@@ -369,6 +369,29 @@ impl Cx<'_> {
             let Some(value) = value else { return Ok((None, Ty::Never)) };
             return self.call_fn(id, Some((value, ty)), &[right], None, expected, self.op_pos(e));
         }
+        // (a number's compound assignment by the program's impl, `impl RemAssign<&BigUint> for u32` (num-bigint):
+        // `x %= &b` as its method, `x.rem_assign(&b)`)
+        if assign && !self.prog.primitive_binary_operators.is_empty()
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float())
+            && let Some(rhs) = self.peek(right)
+            && self.prog.primitive_binary_operator(lhs, rhs, &format!("{op}=")).is_some()
+        {
+            let m = match op {
+                "+" => "add_assign",
+                "-" => "sub_assign",
+                "*" => "mul_assign",
+                "/" => "div_assign",
+                "%" => "rem_assign",
+                "&" => "bitand_assign",
+                "|" => "bitor_assign",
+                "^" => "bitxor_assign",
+                "<<" => "shl_assign",
+                _ => "shr_assign",
+            };
+            let method = self.keep_expr(mcall(paren(left), m, vec![right.clone()]));
+            self.bk.op_assign_call = method as *const Expr as usize;
+            return self.expr(method, expected);
+        }
         // Operator overloading (`impl Add for V` / String + &str): `a.add(b)` / `a.add_assign(b)`
         if let Some(Ty::Struct(sid)) = left_ty {
             let (m, trait_name) = match (op, assign) {
@@ -1747,36 +1770,23 @@ impl Cx<'_> {
 
     /// Builds an enum value by writing the tag and each field to a temporary. args is (field index, expression)
     pub(crate) fn variant_value(&mut self, sid: u32, vi: usize, args: &[(usize, &Expr)], expected: Option<Ty>) -> R<V> {
-        let sid = self.cow_of_str(sid, args, expected).unwrap_or(sid);
+        let sid = self.prog.specialized_cow_variant(sid, expected)
+            .or_else(|| {
+                if self.prog.struct_index.get("Cow") != Some(&self.prog.base_of(sid)) {
+                    return None;
+                }
+                let argument = args.first()?.1;
+                // The argument's own type precedes an inferred slice coercion.
+                let ty = self.peek_syn(argument).or_else(|| self.peek(argument))?;
+                let infer_sized = self.adt_targs.as_ref().is_none_or(|types| types.iter().all(Option::is_none));
+                self.prog.cow_variant_from_arg(sid, vi, expected, ty, infer_sized)
+            })
+            .unwrap_or(sid);
         let r = self.adt_value(sid, Some(vi), args, expected, SP);
         if let Ok((_, t)) = &r {
             self.rg_variant(*t, vi, args);
         }
         r
-    }
-
-    /// `Cow::Borrowed(s)` / `Cow::Owned(s)` of a `Cow<str>` (the expected type, or an argument `&str` / `String`):
-    /// prelude's `__CowStr`, whose variants are in the same order. Prelude's `Cow<T>` stands for `Cow<[T]>` only
-    pub(crate) fn cow_of_str(&self, sid: u32, args: &[(usize, &Expr)], expected: Option<Ty>) -> Option<u32> {
-        let cow = *self.prog.struct_index.get("Cow")?;
-        if self.prog.base_of(sid) != cow {
-            return None;
-        }
-        let cs = *self.prog.struct_index.get("__CowStr")?;
-        match expected {
-            Some(Ty::Struct(e)) if e == cs => return Some(cs),
-            // (an instance inference settled on; `Cow<T0>` or the definition itself, still open, says nothing)
-            Some(t @ Ty::Struct(e)) if self.prog.base_of(e) == cow && e != cow && !self.prog.has_param(t) => return None,
-            _ => {}
-        }
-        let string = self.prog.struct_index.get("String").copied();
-        // (the argument's own type first: inference may have unified it with the slice `Cow`'s field)
-        let a = args.first()?.1;
-        match self.peek_syn(a).or_else(|| self.peek(a))? {
-            Ty::Ref(_, Ty::Str) => Some(cs),
-            Ty::Struct(s) if Some(s) == string => Some(cs),
-            _ => None,
-        }
     }
 
     /// Builds a struct (vi = None) / enum variant (vi = Some) value in a temporary. args is (field index,

@@ -175,6 +175,8 @@ pub struct Bk {
     /// what each one's value holds (watched), as a `let` of it would
     pub watch: crate::fxhash::FxSet<usize>,
     pub watched: HashMap<usize, Vec<Src>>,
+    /// Watched temporaries moved into a by-value receiver before the tail finishes.
+    pub(crate) consumed_temps: crate::fxhash::FxSet<usize>,
     /// The watched receivers that are method calls, by position (a call the lowering copies, as a method of what an
     /// auto-deref reaches (`y.borrow().clone()`), is not at its address): what their values hold
     pub watch_at: Vec<(Sp, Vec<Src>)>,
@@ -922,7 +924,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 /// The prelude's iterator and view types: raw pointers into what they were made from, so they hold the loan of it
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
-    "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug",
+    "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
     "__LinkedListIter", "__VecDrain", "StrDrain",
 ];
 
@@ -3529,9 +3531,18 @@ impl Cx<'_> {
             Expr::Index(b, _, _) => {
                 let (mut p, t) = self.bk_place(b)?;
                 let mut t = t?;
-                while let Ty::Ref(m, i) = t {
-                    p.proj.push(ref_deref(m));
-                    t = *i;
+                loop {
+                    match t {
+                        Ty::Ref(m, i) => {
+                            p.proj.push(ref_deref(m));
+                            t = *i;
+                        }
+                        Ty::Box(i) => {
+                            p.proj.push(Proj::Deref(true));
+                            t = *i;
+                        }
+                        _ => break,
+                    }
                 }
                 p.proj.push(Proj::Index);
                 let et = match t {
@@ -4153,8 +4164,16 @@ impl Cx<'_> {
         for a in added {
             self.bk.watch.remove(a);
             self.bk.watched.remove(a);
+            self.bk.consumed_temps.remove(a);
         }
         self.bk.watch_at.truncate(*mark);
+    }
+
+    pub(crate) fn bk_consume_tail_receiver(&mut self, recv: &Expr) {
+        let site = recv as *const Expr as usize;
+        if self.bk.watch.contains(&site) {
+            self.bk.consumed_temps.insert(site);
+        }
     }
 
     pub(crate) fn bk_tail_drop_temps(&mut self, e: &Expr) {
@@ -4164,6 +4183,9 @@ impl Cx<'_> {
         let mut temps = vec![];
         tail_temps(e, &mut temps, 0);
         for (recv, r) in temps {
+            if self.bk.consumed_temps.contains(&(recv as *const Expr as usize)) {
+                continue;
+            }
             let Some(t) = self.peek(r) else { continue };
             if !self.dropck(t, 0) {
                 continue;
@@ -4275,18 +4297,36 @@ impl Cx<'_> {
     /// parameters both name), never the receiver's own borrow
     pub(crate) fn bk_ret_names_no_region(&self, id: u32) -> bool {
         let sig = &self.prog.sigs[id as usize];
-        // (the program's own: the prelude writes no lifetimes, so its guards (`RefCell::borrow`'s `Ref<T>`) name none)
-        let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
-        if !user || !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) || sig.ret_from & crate::types::OPAQUE_FROM != 0 {
+        if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) || sig.ret_from & crate::types::OPAQUE_FROM != 0 {
             return false;
         }
         if matches!(sig.ret, Ty::Ref(..) | Ty::Dyn(_)) {
             return false;
         }
+        // (the prelude writes no lifetimes, so its guards (`RefCell::borrow`'s `Ref<T>`) name none either: only a
+        // result of its type parameters, `Option::take`'s `Option<T>` or `Vec::pop`'s, and no struct of its own)
+        let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
+        if !user {
+            return self.of_params_only(sig.ret);
+        }
         // (no written regions: a result of the type parameters only, `Poll<Result<T, E>>`)
         let Some(rs) = sig.regions.as_deref() else { return self.of_params(sig.ret) };
         rs.slots.len() == sig.params.len() + 1
             && rs.slots.last().is_some_and(|ret| ret.iter().all(|&c| c == crate::types::R_STATIC))
+    }
+
+    /// of_params with no struct but `Poll` / `Option` / `Result` (nor a raw pointer): a prelude struct may hold a
+    /// borrow its type does not show
+    fn of_params_only(&self, t: Ty) -> bool {
+        match t {
+            Ty::Param(_) => true,
+            Ty::Assoc(a) => matches!(a.base, Ty::Param(_)),
+            Ty::Struct(s) if matches!(self.std_struct_name(s), "Poll" | "Option" | "Result") => {
+                self.prog.structs[s as usize].args.iter().all(|&a| self.of_params_only(a))
+            }
+            Ty::Struct(_) | Ty::Ptr(..) | Ty::Box(_) | Ty::Array(..) | Ty::Slice(_) | Ty::Fn(_) => false,
+            t => !has_refs(self.prog, t, 0),
+        }
     }
 
     /// A type that holds references only through type parameters: a parameter, a parameter's associated type,

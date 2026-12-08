@@ -1,0 +1,1 @@
+10:53: mismatched types: expected a function item for `u8`, found one for `u16` (E0308)

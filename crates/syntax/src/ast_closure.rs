@@ -1790,6 +1790,10 @@ impl EHash {
     }
     fn block(&mut self, b: &Block, memo: &mut crate::fxhash::FxMap<usize, u64>) {
         self.n(0xb0 + b.stmts.len() as u64);
+        if let Some(edition) = b.spos.edition() {
+            self.n(0xaffd);
+            self.n(edition as u64);
+        }
         if let Some(index) = b.spos.assignment_index() {
             self.n(0xaffe);
             self.n(index as u64);
@@ -2297,4 +2301,78 @@ fn destructuring_assignees_do_not_move_captures() {
     }
     let construction = crate::parse::parse_expr("move || Field { value }").unwrap();
     assert!(moves_capture(&construction, &captures));
+}
+
+/// x86's unsigned `div` by inline assembly, num-bigint's div_wide: `asm!("div {0:r}", in(reg) d, inout("dx") hi =>
+/// rem, inout("ax") lo => quotient, options(..))` (`{0:e}` for 32 bits). The dividend is rdx:rax (edx:eax), the
+/// quotient goes to rax, the remainder to rdx. As Rust: a block that divides the wide value and assigns the two
+/// places, which inference and the code generator both read in place of the call. None for any other assembly
+pub fn asm_div(g: &str) -> Option<String> {
+    let inner = strip_delims(g)?;
+    let mut parts: Vec<String> = split_top_commas(inner)?.into_iter().map(|p| p.trim().to_string()).collect();
+    if parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    let (template, operands) = parts.split_first()?;
+    // (a macro_rules! call that gives the template, `div!()`, is expanded in parentheses and braces: `({ "div {0:r}" })`)
+    let mut template = template.as_str();
+    while let Some(t) = template.strip_prefix('(').and_then(|t| t.strip_suffix(')'))
+        .or_else(|| template.strip_prefix('{').and_then(|t| t.strip_suffix('}')))
+    {
+        template = t.trim();
+    }
+    let template = template.strip_prefix('"')?.strip_suffix('"')?;
+    let mut words = template.split_ascii_whitespace();
+    if words.next()? != "div" {
+        return None;
+    }
+    let (bits, out, wide) = match words.next()? {
+        // (not a bare `{0}`, whose width is the operand's type, unknown here)
+        "{0:r}" => (64, "u64", "u128"),
+        "{0:e}" => (32, "u32", "u64"),
+        _ => return None,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    let (mut divisor, mut high, mut low) = (None, None, None);
+    for (i, part) in operands.iter().enumerate() {
+        if let Some(list) = part.strip_prefix("options") {
+            let list = list.trim().strip_prefix('(')?.strip_suffix(')')?;
+            // (a division writes the flags)
+            if !list.split(',').map(str::trim).all(|o| matches!(o, "pure" | "nomem" | "nostack" | "readonly" | "")) {
+                return None;
+            }
+            continue;
+        }
+        let (dir, rest) = part.split_once('(')?;
+        let (class, expression) = rest.split_once(')')?;
+        let expression = expression.trim();
+        // (an operand with a block or a closure is no div_wide's; a bare `=>` below is the operand's arrow)
+        if expression.contains(['{', '|']) || expression.is_empty() {
+            return None;
+        }
+        match (dir.trim(), class.trim()) {
+            ("in", "reg") if i == 0 && !expression.contains("=>") => divisor = Some(expression.to_string()),
+            ("inout" | "inlateout", register) => {
+                let (input, output) = expression.split_once("=>")?;
+                let (input, output) = (input.trim().to_string(), output.trim().to_string());
+                if input.is_empty() || output.is_empty() || output == "_" {
+                    return None;
+                }
+                match register {
+                    "\"dx\"" | "\"edx\"" | "\"rdx\"" if high.is_none() => high = Some((input, output)),
+                    "\"ax\"" | "\"eax\"" | "\"rax\"" if low.is_none() => low = Some((input, output)),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (d, (hi, rem), (lo, quotient)) = (divisor?, high?, low?);
+    Some(format!(
+        "{{ let __zust_asm_n = ((({hi}) as {out} as {wide}) << {bits}) | (({lo}) as {out} as {wide}); \
+         let __zust_asm_d = ({d}) as {out} as {wide}; \
+         {rem} = (__zust_asm_n % __zust_asm_d) as {out}; {quotient} = (__zust_asm_n / __zust_asm_d) as {out}; }}"
+    ))
 }

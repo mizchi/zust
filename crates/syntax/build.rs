@@ -229,12 +229,12 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
         .chain(after.iter().map(word).filter(|w| number(w)))
         .find_map(|w| match w {
             "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "SplitTerminator" | "__SplitTerminatorFn" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices" | "EncodeUtf16"
-            | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
+            | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "EscapeDefault" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
             | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "RChunks" | "RChunksExact" | "RChunksMut" | "RChunksExactMut" | "Iter" | "IterMut" | "MaybeUninit"
             | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "__BtE" | "__BtOccupiedE" | "__BtVacantE" | "__BtIntoKeys" | "__BtIntoValues" | "__BtProjection" | "Entry" | "OccupiedEntry" | "VacantEntry" | "BtIter" | "BtIterMut"
             | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "__ExrStdinBuffer" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
             | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__StrError" | "Args" | "DefaultHasher" | "SipHasher" | "BuildHasherDefault" | "VarError"
-            | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
+            | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr" | "__CowSized"
             | "Ancestors" | "Component" | "Components" | "PrefixComponent" | "__PathIter" | "StripPrefixError"
             | "__Stdio" | "__Child" | "__ChildStdin" | "__ChildStdout" | "__ChildStderr" | "__RcWeak" | "__ArcWeak"
             | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "RangeFull" | "Fuse" | "Wrapping" | "Saturating"
@@ -307,6 +307,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Sized", "From", "Box", "T", "for", "Pin", "Box", "T"] => Some("__pin_from_box"),
         ["impl", "I", "Iterator", "Sized", "Iterator", "for", "Box", "I"] => Some("__boxed_iterator"),
         ["impl", "T", "From", "T", "for", "Option", "T"] => Some("__option_from"),
+        // (a pair of bounds as a range: only for a program that writes `Bound`, not for every one with a range)
+        ["impl", "T", "RangeBounds", "T", "for", "Bound", "T", "Bound", "T"] => Some("__bound_pair_range"),
         ["impl", "T", trait_name @ ("Deref" | "DerefMut"), "for", "Vec", "T"] => Some(*trait_name),
         ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
         // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
@@ -326,6 +328,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
         // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
         ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
+        [.., "FromStr", "for", "NonZero", "T"] => Some("__nonzero_from_str"),
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__FromIter", "for", "PathBuf"] => Some("__pathbuf_from_iter"),
         ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),

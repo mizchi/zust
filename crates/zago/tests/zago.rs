@@ -201,7 +201,7 @@ pub fn describe(input: TokenStream) -> TokenStream {
     let mut tokens = input.into_iter();
     tokens.next();
     if let Some(TokenTree::Ident(ident)) = tokens.next() {
-        let name = ident.to_string();
+        let name = format!("{}", &proc_macro::Ident::new(&ident.to_string(), ident.span()));
         if name == "Alpha" {
             let mut joint = false;
             if let Some(TokenTree::Group(group)) = tokens.next() {
@@ -271,6 +271,133 @@ pub fn describe(input: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn multiple_proc_macro_workers_run_without_the_toolchain_server() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("multiple-proc-macro-workers");
+    let macro_manifest = |name| {
+        format!(
+            r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+"#
+        )
+    };
+    let macro_source = |name, value| {
+        format!(
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn {name}(_: TokenStream) -> TokenStream {{ "{value}u32".parse().unwrap() }}
+"#
+        )
+    };
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nfirst_macro = { path = \"first_macro\" }\nsecond_macro = { path = \"second_macro\" }\n[workspace]\n"),
+        ("src/main.rs", r#"fn main() { println!("{}", first_macro::first!() + second_macro::second!()); }"#),
+        ("first_macro/Cargo.toml", &macro_manifest("first_macro")),
+        ("first_macro/src/lib.rs", &macro_source("first", 19)),
+        ("second_macro/Cargo.toml", &macro_manifest("second_macro")),
+        ("second_macro/src/lib.rs", &macro_source("second", 23)),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (cargo_ok, expected, cargo_err) = cargo(&["run", "--offline", "-q"], &manifest, &sc.0.join("cargo"));
+    assert!(cargo_ok, "{cargo_err}");
+    assert_eq!(expected, "42\n");
+    let (ok, got, err) = zago_no_pm(
+        &[
+            "run", "--offline", "--time",
+            "--experimental-proc-macro", "first_macro",
+            "--experimental-proc-macro", "second_macro",
+        ],
+        &manifest,
+        &sc.0.join("zust"),
+    );
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+    assert!(err.contains("proc-macro worker first_macro built by zustc"), "{err}");
+    assert!(err.contains("proc-macro worker second_macro built by zustc"), "{err}");
+}
+
+#[test]
+fn proc_macro_worker_expands_macros_in_host_dependencies() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("nested-proc-macro-workers");
+    let inner = |value| format!(r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {{ "{value}u32".parse().unwrap() }}
+"#);
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+outer = { path = "outer" }
+[workspace]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{}", outer::answer!()); }"#),
+        ("outer/Cargo.toml", r#"[package]
+name = "outer"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+bridge = { path = "../bridge" }
+"#),
+        ("outer/src/lib.rs", r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    bridge::answer().to_string().parse().unwrap()
+}
+"#),
+        ("bridge/Cargo.toml", r#"[package]
+name = "bridge"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+inside = { package = "inner", path = "../inner" }
+"#),
+        ("bridge/src/lib.rs", r#"pub fn answer() -> u32 { inside::answer!() }"#),
+        ("inner/Cargo.toml", r#"[package]
+name = "inner"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+"#),
+        ("inner/src/lib.rs", &inner(42)),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "--offline", "-q"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "42\n");
+    let args = ["run", "--offline", "--time", "--experimental-proc-macro", "outer"];
+    let target = sc.0.join("zust");
+    let (ok, got, err) = zago_no_pm(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+    assert!(err.contains("proc-macro worker inner built by zustc"), "{err}");
+    assert!(err.contains("proc-macro worker outer built by zustc"), "{err}");
+    sc.write(&[("inner/src/lib.rs", &inner(43))]);
+    let (ok, got, err) = zago_no_pm(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, "43\n");
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_function_and_attribute_macros() {
     let sc = Scratch::new("proc-macro-worker-kinds");
     sc.write(&[
@@ -279,7 +406,7 @@ fn zustc_proc_macro_worker_runs_function_and_attribute_macros() {
 #[worker::add(5)]
 fn base() -> u32 { 7 }
 
-#[worker::keep]
+#[worker::attr]
 fn kept() -> u32 { 1 }
 
 #[derive(worker::Value)]
@@ -287,7 +414,7 @@ struct Example;
 
 fn main() {
     assert_eq!(worker::text!(), "quoted \"text\"\n");
-    println!("{} {} {} {} {}", answer(), worker::twice!(3), kept(), Example::value(), worker::constant!());
+    println!("{} {} {} {} {}", answer(), worker::input!(3), kept(), Example::value(), worker::constant!());
 }
 "#),
         ("macro/Cargo.toml", "[package]\nname = \"worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
@@ -296,7 +423,7 @@ extern crate proc_macro;
 use proc_macro::{token_stream, Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
 #[proc_macro]
-pub fn twice(input: TokenStream) -> TokenStream {
+pub fn input(input: TokenStream) -> TokenStream {
     assert!(!input.is_empty());
     assert!(!format!("{:?}", input.clone().into_iter().next().unwrap().span()).is_empty());
     format!("({0}) + ({0})", input).parse().unwrap()
@@ -364,7 +491,7 @@ macro_rules! passthrough_attribute {
     };
 }
 
-passthrough_attribute!(keep);
+passthrough_attribute!(attr);
 
 #[proc_macro_derive(Value)]
 pub fn derive_value(_: TokenStream) -> TokenStream {
@@ -380,7 +507,7 @@ pub fn derive_value(_: TokenStream) -> TokenStream {
     let args = ["run", "--experimental-proc-macro", "worker", "--time"];
     let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
     assert!(ok && err.contains("proc-macro worker worker built by zustc"), "{err}");
-    for name in ["add", "keep", "twice", "constant", "text", "Value"] {
+    for name in ["add", "attr", "input", "constant", "text", "Value"] {
         assert!(err.contains(&format!("expanded {name}:")), "{err}");
     }
     assert_eq!(actual, expected);
@@ -509,6 +636,46 @@ fn zustc_proc_macro_worker_runs_serde_derive() {
     let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
     assert!(ok && err.contains("proc-macro worker serde_derive built by zustc"), "{err}");
     assert!(err.contains("expanded Serialize") && err.contains("expanded Deserialize"), "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn zustc_proc_macro_worker_runs_pin_project() {
+    let sc = Scratch::new("proc-macro-worker-pin-project");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\npin-project = \"=1.2.0\"\n[workspace]\n"),
+        ("src/main.rs", r#"
+use pin_project::pin_project;
+use std::pin::Pin;
+
+#[pin_project]
+struct Payload {
+    #[pin]
+    inner: u32,
+    label: u32,
+}
+
+fn main() {
+    let mut payload = Payload { inner: 40, label: 6 };
+    let fields = Pin::new(&mut payload).project();
+    *fields.inner.get_mut() += 2;
+    *fields.label += 1;
+    println!("{} {}", payload.inner, payload.label);
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "42 7\n");
+
+    let args = ["run", "--offline", "-j1", "--experimental-proc-macro", "pin-project-internal", "--build-script-compiler", "zustc", "--time"];
+    let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("proc-macro worker pin_project_internal built by zustc"), "{err}");
+    assert!(err.contains("expanded pin_project") && err.contains("expanded __PinProjectInternalDerive"), "{err}");
     assert_eq!(actual, expected);
 }
 

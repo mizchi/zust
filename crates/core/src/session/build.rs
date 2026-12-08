@@ -1550,6 +1550,8 @@ pub struct WsReport {
     /// The crates taken from the store shared by projects (Options::store), and those put there
     pub from_store: usize,
     pub stored: usize,
+    /// Whether the workspace stamp proved every crate fresh, so no crate's text was loaded
+    pub from_stamp: bool,
 }
 
 /// Sorts in dependency order (what is depended on comes first)
@@ -1737,6 +1739,115 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
             h.add(&m.len());
             h.add(&m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()));
         }
+    }
+}
+
+/// The size and modification time (ns) of a file, or None for none there
+fn file_stat(p: &std::path::Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((m.len(), t))
+}
+
+/// What a workspace build's no-op stamp (out_dir/zust-ws.stamp) records, besides its key: the files the loading read
+/// or looked for (`mod x;`'s places, absent ones too) and the variables of the process's environment `env!` read
+const WS_STAMP: &str = "zust-ws.stamp";
+
+impl Session {
+    /// The key of the workspace stamp: the compiler and the settings, each crate as specified and configured, its
+    /// fingerprint and object, each executable and what it was linked from, and the state of every file and variable
+    /// the loading read (`env`: the values, as the loading saw them or as they are now). None if an object, a
+    /// fingerprint or an executable is missing
+    fn ws_stamp_key(
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, files: &[std::path::PathBuf],
+        env: &[(String, Option<String>)],
+    ) -> Option<Key> {
+        let mut h = KeyHasher::new();
+        h.add("workspace stamp 1");
+        h.add(&self.cid);
+        h.add(&(self.opts.opt as u8));
+        h.add(&self.opts.backend_id());
+        h.add(&(wasm as u8));
+        for &i in order {
+            let c = &crates[i];
+            h.add(&format!("{c:?}"));
+            h.add(&format!("{:?}", workspace_cfg(&self.opts, c)));
+            add_crate_cfg(&mut h, c, &self.opts, true);
+            h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
+            h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
+            if !c.lib {
+                let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
+                let exe = if wasm { out_dir.join(format!("{exe_name}.wasm").as_str()) } else { out_dir.join(exe_name) };
+                h.add(&file_stat(exe.as_path())?);
+                h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
+            }
+        }
+        for f in files {
+            h.add(&f.to_string_lossy());
+            h.add(&file_stat(f));
+        }
+        for (k, v) in env {
+            h.add(k);
+            h.add(v);
+        }
+        Some(h.finish())
+    }
+
+    /// Whether the stamp an earlier build of this workspace left still holds: then nothing it read changed and every
+    /// crate is fresh, without loading a crate's text
+    fn ws_stamp_fresh(&self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool) -> bool {
+        let Ok(stamp) = std::fs::read_to_string(out_dir.join(WS_STAMP).as_path()) else { return false };
+        let mut lines = stamp.lines();
+        let Some(key) = lines.next() else { return false };
+        let mut files = vec![];
+        let mut env = vec![];
+        for l in lines {
+            match l.split_once(' ') {
+                Some(("f", p)) => files.push(std::path::PathBuf::from(p)),
+                Some(("e", k)) => env.push((k.to_string(), std::env::var(k).ok())),
+                _ => return false,
+            }
+        }
+        self.ws_stamp_key(crates, order, out_dir, wasm, &files, &env).is_some_and(|k| key_hex(k) == key)
+    }
+
+    /// Writes the workspace stamp for what this build loaded (`loaded_at`: when the loading started; a file changed
+    /// since may have been read in either state, so no stamp. A time of whole seconds may be a file system's coarse
+    /// one: then also none for one within 2 s before)
+    fn write_ws_stamp(
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool,
+        maps: &[Option<(String, crate::srcmap::SrcMap)>], env: &[(String, Option<String>)], loaded_at: std::time::SystemTime,
+    ) {
+        let mut files: Vec<std::path::PathBuf> = vec![];
+        for (_, m) in maps.iter().flatten() {
+            files.extend(m.inputs.iter().chain(&m.probes).chain(&m.included).cloned());
+        }
+        files.sort();
+        files.dedup();
+        let start = loaded_at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let late = |t: u128| t >= start || (t % 1_000_000_000 == 0 && t + 2_000_000_000 > start);
+        if files.iter().any(|f| file_stat(f).is_some_and(|(_, t)| late(t))) || files.iter().any(|f| f.to_str().is_none_or(|p| p.contains('\n'))) {
+            return;
+        }
+        let mut env: Vec<(String, Option<String>)> = env.to_vec();
+        env.sort();
+        env.dedup();
+        // (a variable read with two values in one loading: it changed during it)
+        if env.windows(2).any(|w| w[0].0 == w[1].0) || env.iter().any(|(k, _)| k.contains('\n') || k.contains(' ')) {
+            return;
+        }
+        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &files, &env) else { return };
+        let mut text = key_hex(key);
+        for f in &files {
+            text.push_str("\nf ");
+            text.push_str(f.to_str().unwrap_or_default());
+        }
+        for (k, _) in &env {
+            text.push_str("\ne ");
+            text.push_str(k);
+        }
+        text.push('\n');
+        let _ = std::fs::write(out_dir.join(WS_STAMP).as_path(), text);
     }
 }
 
@@ -2319,6 +2430,27 @@ impl Session {
         // (a check (check_workspace): a crate whose source cannot be read, or expanded, has that error, and the
         // crates that use it are not checked; the others are)
         let checking = self.ws_diags.is_some();
+        // (a no-op build: if nothing the last build read changed, every crate is fresh, and no text is loaded. Only
+        // after a build that ended well, and not for a check or an editor's unsaved texts)
+        let wasm = module_writer.is_some();
+        let stamped = !self.opts.no_cache && !checking && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        if stamped {
+            if self.ws_stamp_fresh(crates, &order, out_dir, wasm) {
+                let mut rep = WsReport { from_stamp: true, ..WsReport::default() };
+                for &i in &order {
+                    if self.opts.time {
+                        eprintln!("  {:<12} fresh", crates[i].name);
+                    }
+                    rep.crates.push((crates[i].name.clone(), BuildReport::default()));
+                }
+                if self.opts.time {
+                    eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
+                }
+                return Ok(rep);
+            }
+            // (not kept while this build runs: a build that stops leaves none)
+            let _ = std::fs::remove_file(out_dir.join(WS_STAMP).as_path());
+        }
         let mut prep_err: Vec<Option<String>> = vec![None; crates.len()];
         // (the crates check_workspace was given as failed)
         for c in self.ws_diags.as_mut().map(std::mem::take).unwrap_or_default() {
@@ -2328,6 +2460,8 @@ impl Session {
         }
         // (the sources of the crates read: name → (the text made into `pub mod name { .. }`, the file map))
         let mut loaded: Vec<Option<(String, crate::srcmap::SrcMap)>> = vec![None; crates.len()];
+        let loaded_at = std::time::SystemTime::now();
+        let (load, env_reads) = crate::cfg::recording_env_reads(|| -> R<()> {
         for &i in &order {
             let c = &crates[i];
             // Older workspace files have no edition metadata and historically skipped the loader's token checks.
@@ -2344,6 +2478,9 @@ impl Session {
             let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
             loaded[i] = Some((text, map));
         }
+        Ok(())
+        });
+        load?;
         let mut rep = WsReport::default();
         let mut changed = vec![false; crates.len()];
         // (transitive dependencies: in dependency order)
@@ -2683,19 +2820,39 @@ impl Session {
                         kh.add(&format!("{}:{c}:{a}:{o}", l.name));
                     }
                 }
-                let pkey = key_hex(kh.finish());
-                let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
                 let needs_lint_context = !macro_editions.is_empty()
                     && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
                 let track_macro_spans = mixed || needs_lint_context;
-                // The text cache format does not encode macro span provenance.
-                let cache_expansion = !self.opts.no_cache && !track_macro_spans;
+                // (with macro spans, the cache holds them too, and they follow the editions of the macros' definitions)
+                if track_macro_spans {
+                    kh.add("macro spans");
+                    kh.add(&macro_editions);
+                }
+                let pkey = key_hex(kh.finish());
+                let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
+                let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
                 if let Some(old) = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
                     if let Some((k, rest)) = old.split_once('\n') {
                         if k == pkey {
-                            if let Some((own_len, rest)) = rest.split_once('\n')
+                            // (with macro spans: the own text's and the interface's, each on a line of its own (empty for
+                            // none), before the texts)
+                            let (spans_ok, own_spans, stub_spans, rest) = match track_macro_spans {
+                                false => (true, None, None, rest),
+                                true => match rest.split_once('\n').and_then(|(own, rest)| Some((own, rest.split_once('\n')?))) {
+                                    Some((own, (stub, rest))) => {
+                                        let read = |t: &str| if t.is_empty() { Some(None) } else { crate::macro_spans::MacroSpans::from_text(t).map(Some) };
+                                        match (read(own), read(stub)) {
+                                            (Some(o), Some(s)) => (true, o, s, rest),
+                                            _ => (false, None, None, rest),
+                                        }
+                                    }
+                                    None => (false, None, None, rest),
+                                },
+                            };
+                            if spans_ok
+                                && let Some((own_len, rest)) = rest.split_once('\n')
                                 && let Some((exports_len, body)) = rest.split_once('\n')
                                 && let (Ok(own_len), Ok(exports_len)) = (own_len.parse::<usize>(), exports_len.parse::<usize>())
                                 && let Some(exports_start) = body.len().checked_sub(exports_len)
@@ -2706,7 +2863,11 @@ impl Session {
                                 if !pms.is_empty() && body.contains(crate::lexer::PM_MARK) {
                                     crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
-                                dep_v[i] = Some((body[own_len..exports_start].to_string(), map.clone()));
+                                let mut map = map;
+                                let mut stub_map = map.clone();
+                                map.macro_spans = own_spans;
+                                stub_map.macro_spans = stub_spans;
+                                dep_v[i] = Some((body[own_len..exports_start].to_string(), stub_map));
                                 own_v[i] = Some((body[..own_len].to_string(), map));
                                 crate::macros::append_dependency_macros(&mut defs[i], &body[exports_start..], &crates[i].name);
                                 continue;
@@ -2787,7 +2948,13 @@ impl Session {
                 let mut stub_map = map.clone();
                 let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
                 if cache_expansion {
-                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
+                    let spans = if track_macro_spans {
+                        let text = |m: &crate::srcmap::SrcMap| m.macro_spans.as_ref().map_or(String::new(), crate::macro_spans::MacroSpans::to_text);
+                        format!("{}\n{}\n", text(&map), text(&stub_map))
+                    } else {
+                        String::new()
+                    };
+                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{spans}{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
                 }
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 let _ = need_dep[i];
@@ -3063,6 +3230,9 @@ impl Session {
             if rep.stored > 0 {
                 st.gc(st.max);
             }
+        }
+        if stamped {
+            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
         }
         self.ctx = CrateCtx::default();
         if self.opts.time {

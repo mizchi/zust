@@ -190,7 +190,14 @@ fn diverging_macro(p: &Path) -> bool {
 }
 
 /// 必ず発散する式 (`return` / `break` / `continue` / `panic!(..)`)
-fn diverges(e: &Expr) -> bool {
+fn diverges(mut e: &Expr) -> bool {
+    e = crate::program::strip_parens(e);
+    // An expansion can wrap a return in a parenthesized block. A labelled
+    // block can also complete through a break to its label.
+    while let Expr::Block(None, _, block) = e {
+        let Some(Stmt::Expr(tail, _)) = block.stmts.last() else { return false };
+        e = crate::program::strip_parens(tail);
+    }
     match e {
         Expr::Return(..) | Expr::Break(..) | Expr::Continue(..) => true,
         Expr::Macro(p, _, _) => diverging_macro(p),
@@ -267,6 +274,28 @@ pub fn flatten_item_name(prog: &Program, t: Ty) -> Option<String> {
     let id = prog.method(sid, "into_iter")?;
     let sig = &prog.sigs[id as usize];
     (sig.has_self && sig.params.first() == Some(&t)).then(|| prog.structs[base as usize].name.clone())
+}
+
+/// Whether an inherent method takes precedence over the Iterator adapter.
+pub fn has_inherent_flatten(prog: &Program, receiver: Ty) -> bool {
+    let (sid, wrap) = match receiver {
+        Ty::Struct(sid) => (sid, None),
+        Ty::Ref(mutable, Ty::Struct(sid)) => (*sid, Some(mutable)),
+        _ => return false,
+    };
+    let Some(id) = prog.self_method_at(sid, "flatten", wrap) else { return false };
+    let sig = &prog.sigs[prog.inherent_overload_for(id, Ty::Struct(sid)) as usize];
+    if sig.impl_trait.is_some()
+        || !sig.self_ty.is_some_and(|ty| prog.match_ty(ty, Ty::Struct(sid), &mut vec![None; sig.generics.len()]))
+    {
+        return false;
+    }
+    let exact = match (wrap, sig.params.first()) {
+        (Some(r), Some(Ty::Ref(m, _))) => r == *m,
+        (None, Some(Ty::Struct(_) | Ty::Param(_))) => true,
+        _ => false,
+    };
+    exact || prog.normalize(receiver, "Iterator", "Item").is_none()
 }
 
 fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
@@ -611,11 +640,22 @@ fn infer_block(
     }
     // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
     let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
-    let into_bound = generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
+    // (or `x: impl Into<X>`, the unnamed parameter's bounds as written)
+    let into_bound = generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")))
+        || params.iter().any(|(_, t)| matches!(t, PTy::Impl(_)));
     for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
-        let (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) = (p, pty) else { continue };
-        let [seg] = &tp.segs[..] else { continue };
-        let Some((_, bs)) = generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+        let bs: Vec<String> = match (p, pty) {
+            (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) => {
+                let [seg] = &tp.segs[..] else { continue };
+                let Some((_, bs)) = generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+                bs.clone()
+            }
+            (Pat::Ident(_, _, _, None), PTy::Impl(ib)) => match crate::ast_summary::bound_names(ib) {
+                Ok(bs) => bs,
+                Err(_) => continue,
+            },
+            _ => continue,
+        };
         let targets: Vec<Ty> = bs
             .iter()
             .filter_map(|b| {
@@ -929,6 +969,18 @@ impl Inf<'_> {
             self.intrinsic_vals.push(v);
             return v;
         }
+        // A written owner such as Punctuated::<LitInt, Comma> can fix a parser's function type.
+        if let Some(id) = id
+            && p.segs.iter().rev().nth(1).is_some_and(|owner| !owner.args.is_empty())
+            && let Some(solved) = self.written_owner_parameters(id, p)
+            && let Some(types) = solved.into_iter().collect::<Option<Vec<_>>>()
+            && types.iter().all(|&ty| !self.prog.has_param(ty))
+        {
+            let sig = &self.prog.sigs[id as usize];
+            let params = sig.params.iter().map(|&ty| self.prog.subst(ty, &types)).collect();
+            let ret = self.prog.subst(sig.ret, &types);
+            return self.known(Ty::Fn(intern_fn(FnTy { params, ret })));
+        }
         match id {
             Some(id) if !self.prog.const_index.contains_key(&p.segs.last().unwrap().name)
                 && {
@@ -983,23 +1035,26 @@ impl Inf<'_> {
 
     /// Explicit type arguments on an inherent associated call constrain its impl parameters.
     fn constrain_written_owner(&mut self, id: u32, path: &Path) {
-        let prog = self.prog;
-        let sig = &prog.sigs[id as usize];
-        if !sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none()
-            && let Some(pattern) = sig.self_ty
-            && let Some(written) = prog.path_self(path, self.env).filter(|&t| params_are_holes(prog, t))
-        {
-            let mut solved = vec![None; sig.generics.len()];
-            if prog.match_ty_exact(pattern, written, &mut solved) {
-                for (index, ty) in solved.into_iter().enumerate() {
-                    if let Some(ty) = ty {
-                        // (a written `_`, `SmallVec::<[_; 8]>::new()`: a variable, which later uses decide)
-                        let v = if prog.has_param(ty) { self.s.known_g(ty, &mut vec![]) } else { self.known(ty) };
-                        self.pre_pv.push((index, v));
-                    }
-                }
+        let Some(types) = self.written_owner_parameters(id, path) else { return };
+        for (index, ty) in types.into_iter().enumerate() {
+            if let Some(ty) = ty {
+                // A later use can solve a hole in the written owner.
+                let value = if self.prog.has_param(ty) { self.s.known_g(ty, &mut vec![]) } else { self.known(ty) };
+                self.pre_pv.push((index, value));
             }
         }
+    }
+
+    fn written_owner_parameters(&self, id: u32, path: &Path) -> Option<Vec<Option<Ty>>> {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if sig.has_self || sig.impl_trait.is_some() || sig.trait_of.is_some() {
+            return None;
+        }
+        let pattern = sig.self_ty?;
+        let written = prog.path_self(path, self.env).filter(|&ty| params_are_holes(prog, ty))?;
+        let mut solved = vec![None; sig.generics.len()];
+        prog.match_ty_exact(pattern, written, &mut solved).then_some(solved)
     }
 
     fn fn_by(&self, p: &Path) -> Option<u32> {
@@ -1711,6 +1766,8 @@ impl Inf<'_> {
             Pat::TupleStruct(p, elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
                 let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p).or_else(|| self.variant_of_value(p, v)) {
+                    let value = self.resolve(v);
+                    let sid = self.prog.specialized_cow_variant(sid, value).unwrap_or(sid);
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, Some(vi)).into_iter().map(|f| f.1).collect()
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
@@ -2066,7 +2123,8 @@ impl Inf<'_> {
             return args.iter().map(|a| self.expr(a)).collect();
         }
         let prog = self.prog;
-        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].as_str())) {
+        // (by the group's name: a candidate's own may carry an overload suffix, `Big::pow#1`, which self_method_at gives)
+        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].split('#').next().unwrap_or(""))) {
             let sig = &prog.sigs[f as usize];
             let mut vars = vec![None; sig.generics.len()];
             if let Some(r) = recv { self.receiver_args(f, r, &mut vars); }
@@ -2236,11 +2294,25 @@ impl Inf<'_> {
             matches!(t, Some(Ty::Struct(_)))
         };
         let adt = is_adt(self, l) || is_adt(self, r);
-        if adt && !self.prog.primitive_binary_operators.is_empty()
-            && let (Some(lhs), Some(rhs)) = (self.resolve(l), self.resolve(r))
-            && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
-        {
-            return self.apply_recv(Some(id), vec![r], l);
+        if adt && !self.prog.primitive_binary_operators.is_empty() && let Some(rhs) = self.resolve(r) {
+            if let Some(lhs) = self.resolve(l) {
+                if let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op) {
+                    return self.apply_recv(Some(id), vec![r], l);
+                }
+            } else {
+                let left = self.find(l) as usize;
+                if self.int_lit[left] {
+                    // The right operand determines the literal's type if it has one integer operator.
+                    let mut candidates = self.prog.primitive_binary_operators.iter().filter(|&&(lhs, right, operator, _)| {
+                        lhs.is_int() && right == rhs && operator == op
+                    });
+                    if let Some(&(lhs, _, _, id)) = candidates.next() && candidates.next().is_none() {
+                        let ty = self.known(lhs);
+                        self.unify(l, ty);
+                        return self.apply_recv(Some(id), vec![r], l);
+                    }
+                }
+            }
         }
         let (l, r) = if adt || matches!(op, "&&" | "||" | "<<" | ">>" | "<<=" | ">>=") {
             (l, r)
@@ -2498,6 +2570,7 @@ impl Inf<'_> {
                         let ref_tr = self.prog.ref_impls_of.contains_key(tr.as_str());
                         let recv = match &args[0] {
                             a if ref_tr => ufcs_ref_recv(a, self.prog.trait_recv_kind(tr, ms).flatten()),
+                            a @ Expr::Ref(..) if self.prog.ufcs_keeps_ref(tr, ms) => Expr::Paren(Box::new(a.clone())),
                             Expr::Ref(_, e) => (**e).clone(),
                             a => a.clone(),
                         };
@@ -3092,6 +3165,17 @@ impl Inf<'_> {
             let Some(arguments) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
             let [place] = arguments.as_slice() else { return self.var() };
             return self.expr_kept(Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone())), false);
+        }
+        // (x86's `div` by inline assembly, num-bigint's div_wide: the Rust block that divides and assigns the two
+        //  places, as the code generator lowers it; recorded by position for it)
+        if p.segs.last().is_some_and(|s| s.name == "asm")
+            && let Some(src) = ast_closure::asm_div(g)
+            && let Ok(e) = crate::parse::parse_expr_at(&src, self.mbase)
+        {
+            self.pos_record += 1;
+            let v = self.expr_kept(e, false);
+            self.pos_record -= 1;
+            return v;
         }
         // (`(column!(), line!())` beside `(0, 0)`: the literals are u32s too)
         if matches!(name, "line" | "column") {
@@ -4022,6 +4106,8 @@ impl Inf<'_> {
                     return self.known(if segs[0].name == "f64" { Ty::F64 } else { Ty::F32 });
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
+                    let expected_type = expected.and_then(|value| self.resolve(value));
+                    let sid = self.prog.specialized_cow_variant(sid, expected_type).unwrap_or(sid);
                     // An unannotated collect can produce String or Vec. The Cow's uses decide which field it is.
                     if let [argument] = args
                         && let Expr::MethodCall(_, method, types, values, _) = crate::program::strip_parens(argument)
@@ -4041,17 +4127,24 @@ impl Inf<'_> {
                         return result;
                     }
                     let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);
-                    // (`Cow::Borrowed(s)` / `Cow::Owned(s)` of a `&str` / `String`: prelude's `__CowStr`, as the
-                    // code generator reads it; prelude's `Cow<T>` stands for `Cow<[T]>`)
-                    if let (Some(&cow), Some(&cs), Some(&(_, x))) = (self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr"), xs.first()) {
-                        if self.prog.base_of(sid) == cow {
-                            let string = self.prog.struct_index.get("String").copied();
-                            if matches!(self.resolve(x), Some(Ty::Ref(_, Ty::Str))) || self.resolve(x).is_some_and(|t| Some(t) == string.map(Ty::Struct)) {
-                                return self.adt_ctor(cs, Some(vi), xs);
-                            }
-                        }
-                    }
+                    let sid = if self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(sid)) {
+                        let infer_sized = self.variant_turbofish(p, sid).is_none_or(|t| self.prog.has_param(t));
+                        xs.first().and_then(|&(_, arg)| self.resolve(arg))
+                            .and_then(|arg| self.prog.cow_variant_from_arg(sid, vi, expected_type, arg, infer_sized))
+                            .unwrap_or(sid)
+                    } else {
+                        sid
+                    };
                     let v = self.adt_ctor(sid, Some(vi), xs);
+                    // A variant selected through Self constructs the enclosing impl's
+                    // instance, even when its fields do not use every type parameter.
+                    if let [owner, _] = segs.as_slice()
+                        && owner.name == "Self"
+                        && let Some(ty) = self.env.self_ty
+                    {
+                        let fixed = self.known(ty);
+                        self.unify(v, fixed);
+                    }
                     // (`SomeEnum::SomeVariant::<&u32>(&c)`: the instance the turbofish writes)
                     if p.segs.iter().any(|s| !s.args.is_empty()) {
                         if let Some(t) = self.variant_turbofish(p, sid) {
@@ -4372,7 +4465,22 @@ impl Inf<'_> {
             let s = &prog.sigs[*c as usize];
             s.has_self == s0.has_self && same_ty(s.self_ty) && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
         };
-        let Some(cands) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1 && c.iter().all(same)) else {
+        let Some(group) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1) else {
+            return id;
+        };
+        // (of a method call whose method self_method_at found among a trait's impls, also beside an inherent method of
+        // the name: that trait's impls for this Self, `self.data.pow(rhs)` of an `rhs: &u8` among num-bigint's
+        // `Pow<&BigUint> for BigUint`, `Pow<&u8> ..` beside `BigUint::pow(&self, u32)`)
+        let mine: Vec<u32>;
+        let cands: &Vec<u32> = if group.iter().all(same) {
+            group
+        } else if skip == 1 && base(id).is_some() {
+            mine = group.iter().copied().filter(same).collect();
+            if mine.len() < 2 {
+                return id;
+            }
+            &mine
+        } else {
             return id;
         };
         // (an integer literal not known yet, `r.end.saturating_sub(2)`: `{integer}`, which an integer parameter takes)
@@ -4836,7 +4944,9 @@ impl Inf<'_> {
         if n == "flatten" && args.is_empty() {
             let r = self.expr(recv);
             let name = self.assoc_var(r, "Item").and_then(|v| self.resolve(v)).and_then(|t| flatten_item_name(self.prog, t));
-            if let Some(name) = name {
+            if let Some(name) = name
+                && !self.resolve(r).is_some_and(|t| has_inherent_flatten(self.prog, t))
+            {
                 return self.expr_kept(flatten_into_iter(recv, &name), true);
             }
             // (the receiver inferred once: the lookup below takes it)
@@ -5253,6 +5363,15 @@ impl Inf<'_> {
             let Some(did) = self.prog.method(s0, "deref") else { break };
             // (a guard (RefCell's Ref / RefMut, MutexGuard) has none of these itself: `g.clone()` is the value's)
             let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut");
+            // (`to_owned` of a Clone struct is the struct, std's `impl<T: Clone> ToOwned for T` at its own step: a
+            //  derived Clone too, which has no entry among the methods. The result is the receiver's type, so a closure
+            //  returning it, `|| w.to_owned()`, has its type)
+            let own_clone = n == "to_owned" && args.is_empty() && !guard
+                && (self.prog.self_method(s0, "clone").is_some()
+                    || self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|t| t == "Clone")));
+            if own_clone {
+                return rv;
+            }
             if guard || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq") {
                 let r = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(r);
@@ -5330,9 +5449,15 @@ impl Inf<'_> {
             }
             let vec_id = self.prog.struct_index.get("Vec").copied();
             let opt_id = self.prog.struct_index.get("Option").copied();
+            let deque_id = self.prog.struct_index.get("VecDeque").copied().filter(|&id| {
+                self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            });
             let seq = match base {
                 Some(Ty::Ref(_, Ty::Slice(_))) | Some(Ty::Array(..)) => true,
-                Some(Ty::Struct(s)) => Some(self.prog.base_of(s)) == vec_id || Some(self.prog.base_of(s)) == opt_id,
+                Some(Ty::Struct(s)) => {
+                    let id = Some(self.prog.base_of(s));
+                    id == vec_id || id == opt_id || (!is_mut && id == deque_id)
+                }
                 _ => false,
             };
             let syntactic_array = matches!(&args[0], Expr::Array(_) | Expr::Repeat(..));
@@ -5548,24 +5673,8 @@ impl Inf<'_> {
                 Some(Ty::Struct(s)) if self.prog.structs[s as usize].name.starts_with("Vec") => self.prog.structs[s as usize].args.first().copied(),
                 _ => None,
             };
-            if let Some(e @ Ty::Struct(es)) = elem {
-                let base = self.prog.base_of(es);
-                if let Some(&vec) = self.prog.struct_index.get("Vec") {
-                    if n == "concat" && base == vec {
-                        return self.known(e);
-                    }
-                    if n == "join" && self.prog.struct_index.get("Cow") == Some(&base)
-                        && let Some(&t) = self.prog.structs[es as usize].args.first()
-                    {
-                        let element = self.known(t);
-                        return self.adt(vec, vec![element]);
-                    }
-                }
-            }
-            if elem.is_some() || t.is_none() {
-                if let Some(&ss) = self.prog.struct_index.get("String") {
-                    return self.known(Ty::Struct(ss));
-                }
+            if (elem.is_some() || t.is_none()) && let Some(result) = self.join_result(n, elem) {
+                return result;
             }
         }
         if callee.is_none() && matches!(n, "cmp" | "partial_cmp") && avs.len() == 1 {
@@ -5830,6 +5939,22 @@ impl Inf<'_> {
         true
     }
 
+    fn join_result(&mut self, method: &str, elem: Option<Ty>) -> Option<u32> {
+        if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
+            let base = self.prog.base_of(sid);
+            if method == "concat" && base == vec {
+                return Some(self.known(element));
+            }
+            if method == "join" && self.prog.struct_index.get("Cow") == Some(&base)
+                && let Some(&element) = self.prog.structs[sid as usize].args.first()
+            {
+                let element = self.known(element);
+                return Some(self.adt(vec, vec![element]));
+            }
+        }
+        self.prog.struct_index.get("String").copied().map(|sid| self.known(Ty::Struct(sid)))
+    }
+
     /// 配列 / スライスの受け手の組み込みメソッド
     fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         let mut avs = vec![];
@@ -5981,6 +6106,13 @@ impl Inf<'_> {
                     Some(t) => self.known(t),
                     None => self.var(),
                 }
+            }
+            "join" | "concat" if avs.len() <= 1 && self.prog.index.contains_key("__exr_join_str") => {
+                let root = self.find(el);
+                if n == "concat" && matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.is_vec(base)) {
+                    return el;
+                }
+                self.resolve(el).and_then(|element| self.join_result(n, Some(element))).unwrap_or_else(|| self.var())
             }
             "as_slice" | "as_mut_slice" => {
                 let sl = self.with(Shape::Slc(el));
@@ -6175,6 +6307,10 @@ impl Inf<'_> {
                 "as_ptr" => self.known(Ty::Ptr(false, intern(Ty::U8))),
                 "trim" | "trim_start" | "trim_end" => self.known(Ty::Ref(false, intern(Ty::Str))),
                 "starts_with" | "ends_with" | "contains" => self.known(Ty::Bool),
+                "get_unchecked" | "get_unchecked_mut" if avs.len() == 1 => {
+                    self.is_range_value(avs[0]);
+                    self.known(Ty::Ref(name == "get_unchecked_mut", intern(Ty::Str)))
+                }
                 // (`s.get(a..b)`: a str's sub-slice, if it is one (acg lowers it to `__exr_str_get_sub`))
                 "get" if matches!(args.first(), Some(Expr::Range(..))) => {
                     let sub = self.known(Ty::Ref(false, intern(Ty::Str)));

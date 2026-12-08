@@ -1519,6 +1519,14 @@ const _: () = { const N: u8 = 2; impl B { fn f() -> u8 { Writer.value() + N } } 
     }
 
     #[test]
+    fn lifted_impls_can_use_a_local_crate_alias() {
+        let src = "struct Payload; const _: () = { use support as alias; struct Projection(alias::Value); impl Payload { fn project(&self) -> Projection { Projection(alias::Value) } } };";
+        let out = hoisted_in(src, &["support"]);
+        assert!(out.contains("\nimpl Payload { fn project(&self) -> Projection__h"), "{out}");
+        assert!(out.contains("\nstruct Projection__h"), "{out}");
+    }
+
+    #[test]
     fn anon_const_items_with_observable_names_keep_their_scope() {
         let src = r##"struct A; struct B; struct C;
 const _: () = { const N: usize = 7; impl A { fn get() -> String { let _ = N; format!(r#"{:0N$}"#, 7) } } };
@@ -3375,7 +3383,7 @@ enum AnonBody<'a> {
 /// Keep compile-time items local when siblings that need to be visible outside can stand alone.
 /// An impl on an outer type may depend on the block's items, including through a helper.
 #[inline(never)]
-fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Option<AnonBody<'a>> {
+fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize, crates: &[String]) -> Option<AnonBody<'a>> {
     let tok = |k: usize| -> &'a [u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c;
     let ident = |k: usize| toks[k].0 == 0;
@@ -3400,7 +3408,17 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
             // A block-local crate binding must stay visible to paths in its impls.
             return Some(AnonBody::Keep);
         } else if d == 0 && ident(j) && tok(j) == b"use" {
-            scoped_traits = true;
+            let mut root = j + 1;
+            if root + 1 < toks.len() && is_sym(root, b':') && is_sym(root + 1, b':') {
+                root += 2;
+            }
+            // A crate alias only binds its module name. The hoister renames
+            // that binding with the other local items when moving the impl.
+            let crate_alias = root + 3 < toks.len()
+                && ident(root) && crates.iter().any(|name| name.as_bytes() == tok(root))
+                && tok(root + 1) == b"as" && ident(root + 2) && tok(root + 2) != b"_"
+                && is_sym(root + 3, b';');
+            scoped_traits |= !crate_alias;
         } else if d == 0 && ident(j) && tok(j) == b"trait" {
             // (a trait with no items, pin-project-lite's `trait MustNotImplDrop {}`, brings no method into scope)
             let mut b = j + 1;
@@ -4864,7 +4882,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                         let head = eq && anon_const_head(s, &toks, k);
                         let outer = head && wraps(k);
                         let inner = !head && k >= 6 && is_sym(k - 1, b"{") && eq_at(k - 1) && anon_const_head(s, &toks, k - 1) && wraps(k - 1);
-                        let anon = if head && !outer || inner { anon_body_types(s, &toks, k) } else { None };
+                        let anon = if head && !outer || inner { anon_body_types(s, &toks, k, crates) } else { None };
                         match anon {
                             Some(AnonBody::HoistTogether) => {
                                 fn_bodies.push((depth, k));

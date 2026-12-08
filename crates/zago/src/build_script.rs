@@ -214,18 +214,24 @@ impl<'a> Runner<'a> {
     }
 
     fn normal_closure(&self, roots: impl IntoIterator<Item = Node>) -> Vec<Node> {
-        fn visit(s: &Runner, m: Node, out: &mut Vec<Node>) {
+        self.normal_closure_until(roots, |_| false)
+    }
+
+    fn normal_closure_until(&self, roots: impl IntoIterator<Item = Node>, stop: impl Fn(Node) -> bool) -> Vec<Node> {
+        fn visit(s: &Runner, m: Node, out: &mut Vec<Node>, stop: &impl Fn(Node) -> bool) {
             if out.contains(&m) {
                 return;
             }
-            for (_, t) in s.edges(m, DepKind::Normal) {
-                visit(s, t, out);
+            if !stop(m) {
+                for (_, t) in s.edges(m, DepKind::Normal) {
+                    visit(s, t, out, stop);
+                }
             }
             out.push(m);
         }
         let mut out = vec![];
         for root in roots {
-            visit(self, root, &mut out);
+            visit(self, root, &mut out, &stop);
         }
         out
     }
@@ -373,26 +379,25 @@ impl<'a> Runner<'a> {
         Ok(zd.join("build-script-build"))
     }
 
-    /// Host libraries followed by the selected proc macro, which the caller turns into the worker binary.
-    pub(crate) fn proc_macro_worker_specs(&mut self, pm: Node) -> R<Vec<CrateSpec>> {
-        let mut crates: Vec<CrateSpec> = vec![];
-        for node in self.normal_closure([pm]) {
+    /// Host libraries and proc-macro dependencies followed by the worker's own crate.
+    /// Each dependency proc macro builds its own host libraries inside its worker.
+    pub(crate) fn proc_macro_worker_specs(&mut self, pm: Node) -> R<Vec<(Node, CrateSpec)>> {
+        let mut crates: Vec<(Node, CrateSpec)> = vec![];
+        let inputs = self.normal_closure_until([pm], |node| node != pm && self.g.pkgs[node.0].m.is_proc_macro());
+        for node in inputs {
             let package = &self.g.pkgs[node.0].m;
-            if node != pm && package.is_proc_macro() {
-                return Err(format!("host dependency `{}` is itself a proc-macro crate", package.name));
-            }
             let output = self.run(node)?;
             let mut spec = self.library_spec(node, output.as_ref())?;
-            if spec.name == "proc_macro" || spec.aliases.iter().any(|(alias, _)| alias == "proc_macro") || crates.iter().any(|c| c.name == spec.name) {
+            if spec.name == "proc_macro" || spec.aliases.iter().any(|(alias, _)| alias == "proc_macro") || crates.iter().any(|(_, c)| c.name == spec.name) {
                 return Err(format!("duplicate host library `{}`", spec.name));
             }
             // The worker supplies a text bridge. proc-macro2's fallback owns token parsing and generation;
             // its compiler wrapper and span probes describe the installed rustc's libproc_macro.
-            if self.g.pkgs[node.0].m.name == "proc-macro2" {
+            if package.name == "proc-macro2" {
                 spec.cfgs.retain(|(name, _)| !matches!(name.as_str(),
                     "wrap_proc_macro" | "proc_macro_span" | "proc_macro_span_file" | "proc_macro_span_location" | "super_unstable"));
             }
-            crates.push(spec);
+            crates.push((node, spec));
         }
         Ok(crates)
     }

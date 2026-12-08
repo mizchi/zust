@@ -1573,6 +1573,41 @@ fn from_impls_of_one_type_in_two_crates_link() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn inherent_and_consumer_trait_methods_keep_distinct_symbols() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_ws_inherent_and_trait_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib fields fields.rs\nbin app app.rs fields\n").unwrap();
+    std::fs::write(dir.join("fields.rs"), r#"
+pub struct Fields(pub usize);
+impl Fields {
+    pub fn len(&self) -> usize { self.0 }
+}
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+trait Len {
+    fn len(&self) -> usize;
+}
+impl Len for fields::Fields {
+    fn len(&self) -> usize { Self::len(self) + 1 }
+}
+fn main() {
+    let fields = fields::Fields(6);
+    println!("{} {}", fields.len(), Len::len(&fields));
+}
+"#).unwrap();
+
+    let target = dir.join("target");
+    let crates = read_workspace(&workspace).unwrap();
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0), ("6 7\n".to_string(), String::new(), Some(0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A `#![no_std]` library that uses std all the same (`extern crate std;`, as proc-macro2 does): its panics in a std
 /// program print their messages, a formatted one too, as rustc's build does. The prelude left the trap runtime and
 /// the formatted panic out of every build whose text said `no_std`, so its overflow ended the program by a silent
@@ -1692,6 +1727,50 @@ fn main() {
 }
 
 #[test]
+fn workspace_macro_tail_temporaries_use_the_braces_edition() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("macro_tail_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("macros.rs"), r#"
+#[macro_export]
+macro_rules! wrap {
+    ($value:expr) => {{ $value }};
+}
+#[macro_export]
+macro_rules! forward {
+    ($value:expr) => { $value };
+}
+"#).unwrap();
+    let ws = dir.join("ws.txt");
+    for (definition, consumer) in [(2021, 2024), (2024, 2021)] {
+        std::fs::write(&ws, format!("lib fixtures macros.rs edition={definition}\nbin app app.rs fixtures edition={consumer}\n")).unwrap();
+        let crates = zustc::session::read_workspace(&ws).unwrap();
+        for (mode, expression, edition) in [
+            ("wrapped", "fixtures::wrap!(pass(&String::from(\"hello\")))", definition),
+            ("forwarded", "fixtures::forward!({ pass(&String::from(\"hello\")) })", consumer),
+        ] {
+            std::fs::write(dir.join("app.rs"), format!(r#"
+fn pass(s: &String) -> &str {{ s.as_str() }}
+fn consume(s: &str) {{ println!("{{}}", s); }}
+fn main() {{ consume({expression}); }}
+"#)).unwrap();
+            let target = dir.join(format!("{definition}-{consumer}-{mode}"));
+            let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+            let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+            assert!(check[0].errors.is_empty() && check[1].blocked_by.is_none(), "{mode}: {check:?}");
+            if edition >= 2024 {
+                assert_eq!(check[1].errors.len(), 1, "{mode}: {check:?}");
+                assert!(format!("{:?}", check[1].errors[0]).contains("E0716"), "{mode}: {check:?}");
+            } else {
+                assert!(check[1].errors.is_empty(), "{mode}: {check:?}");
+                session.build_workspace(&crates, &target).unwrap();
+                let (out, err, code) = run(&target.join("app"), &dir, 0);
+                assert_eq!((out.as_str(), code), ("hello\n", Some(0)), "{mode}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
 fn workspace_environment_calls_use_macro_span_edition() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("env_call_macro_editions");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1773,6 +1852,108 @@ macro_rules! assertion {
             }
         }
     }
+}
+
+// A dependency that expands another edition's macros keeps their spans in its cached expansion (`<crate>.prep`): when
+// the binary changes, the library's expansion comes from the cache (the file is not written again), and the 2021
+// macro's `set_var` in its generic fn, checked in the 2024 binary, still needs no `unsafe`
+#[test]
+fn workspace_cached_expansion_keeps_macro_spans() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cached_expansion_macro_spans");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib macros macros.rs edition=2021\nlib wrapper wrapper.rs macros edition=2024\nbin app app.rs wrapper edition=2024\n").unwrap();
+    std::fs::write(dir.join("macros.rs"), "#[macro_export]\nmacro_rules! template {\n    ($value:expr) => { std::env::set_var(\"ZUST_SPAN_CACHE\", $value) };\n}\n").unwrap();
+    std::fs::write(dir.join("wrapper.rs"), "pub fn set<T: std::fmt::Display>(value: T) {\n    macros::template!(value.to_string());\n}\n").unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    let target = dir.join("target");
+    let mut written = None;
+    for (k, line) in ["", "    let _edited = 1;\n", "    let _edited = 2;\n"].iter().enumerate() {
+        std::fs::write(dir.join("app.rs"), format!("fn main() {{\n{line}    wrapper::set({k});\n    println!(\"{{}}\", std::env::var(\"ZUST_SPAN_CACHE\").unwrap());\n}}\n")).unwrap();
+        session.build_workspace(&crates, &target).unwrap_or_else(|e| panic!("build {k}: {e}"));
+        let (out, err, code) = run(&target.join("app"), &dir, 0);
+        assert_eq!((out.as_str(), code), (format!("{k}\n").as_str(), Some(0)), "build {k}: {err}");
+        // (the library's expansion is cached, with its spans on the line after the key)
+        let cached = std::fs::read_to_string(target.join("wrapper.prep")).unwrap_or_else(|e| panic!("build {k}: {e}"));
+        assert!(cached.lines().nth(1).is_some_and(|spans| spans.contains("2021.")), "build {k}: {}", &cached[..cached.len().min(300)]);
+        let modified = std::fs::metadata(target.join("wrapper.prep")).and_then(|m| m.modified()).unwrap();
+        if k > 0 {
+            assert_eq!(Some(modified), written, "build {k}: the library's expansion was made again, not read from its cache");
+        }
+        written = Some(modified);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A no-op build of a workspace is proved by the stamp the last build left (zust-ws.stamp), without loading a crate:
+// and every input the loading read takes it back. A module's file, a file `include_str!` reads, a variable
+// `option_env!` reads from the process's environment, a file at a place `mod x;` looks, the executable, and a build
+// that fails
+#[test]
+fn workspace_stamp_proves_a_no_op_and_each_input_takes_it_back() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("workspace_stamp");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    let var = format!("ZUST_WS_STAMP_TEST_{}", std::process::id());
+    // (the files written an hour back, as an editor writes them before a build: a file changed while the loading
+    // runs gives no stamp. Each change below another minute back, so its time differs)
+    let mut back = 3600;
+    let mut write = |path: &Path, text: &str| {
+        std::fs::write(path, text).unwrap();
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(back);
+        back -= 60;
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    };
+    write(&dir.join("ws.txt"), "lib lib lib/lib.rs edition=2021\nbin app app.rs lib edition=2021\n");
+    write(&dir.join("lib/lib.rs"), "mod part;\npub fn text() -> String { format!(\"{} {}\", part::PART, include_str!(\"note.txt\").trim()) }\n");
+    write(&dir.join("lib/part.rs"), "pub const PART: &str = \"one\";\n");
+    write(&dir.join("lib/note.txt"), "first\n");
+    write(&dir.join("app.rs"), &format!("fn main() {{\n    println!(\"{{}} {{}}\", lib::text(), option_env!(\"{var}\").unwrap_or(\"unset\"));\n}}\n"));
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let target = dir.join("target");
+    let build = |want: &str, from_stamp: bool, step: &str| {
+        let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+        let rep = session.build_workspace(&crates, &target).unwrap_or_else(|e| panic!("{step}: {e}"));
+        assert_eq!(rep.from_stamp, from_stamp, "{step}: {rep:?}");
+        let (out, err, code) = run(&target.join("app"), &dir, 0);
+        assert_eq!((out.as_str(), code), (format!("{want}\n").as_str(), Some(0)), "{step}: {err}");
+    };
+    build("one first unset", false, "first build");
+    build("one first unset", true, "no-op");
+    write(&dir.join("lib/part.rs"), "pub const PART: &str = \"two\";\n");
+    build("two first unset", false, "a module's file edited");
+    build("two first unset", true, "no-op after it");
+    write(&dir.join("lib/note.txt"), "second\n");
+    build("two second unset", false, "an included file edited");
+    build("two second unset", true, "no-op after it");
+    // SAFETY: the variable is this test's own (its name has the process's id); no other thread reads it
+    unsafe { std::env::set_var(&var, "set") };
+    build("two second set", false, "a variable option_env! reads set");
+    build("two second set", true, "no-op after it");
+    unsafe { std::env::remove_var(&var) };
+    build("two second unset", false, "the variable removed");
+    // (a file where `mod part;` looks besides part.rs: rustc reports both; here the build must look again)
+    std::fs::create_dir_all(dir.join("lib/part")).unwrap();
+    write(&dir.join("lib/part/mod.rs"), "pub const PART: &str = \"three\";\n");
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    let probed = session.build_workspace(&crates, &target);
+    assert!(probed.as_ref().is_err() || !probed.as_ref().unwrap().from_stamp, "a file at a probed place: {probed:?}");
+    std::fs::remove_dir_all(dir.join("lib/part")).unwrap();
+    build("two second unset", false, "the probed file removed");
+    std::fs::remove_file(target.join("app")).unwrap();
+    build("two second unset", false, "the executable removed");
+    build("two second unset", true, "no-op after it");
+    // (a build that fails leaves no stamp: fixing the file back to what it was builds again)
+    write(&dir.join("lib/part.rs"), "pub const PART: &str = 2;\n");
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    assert!(session.build_workspace(&crates, &target).is_err(), "a type error built");
+    assert!(!target.join("zust-ws.stamp").exists());
+    write(&dir.join("lib/part.rs"), "pub const PART: &str = \"two\";\n");
+    build("two second unset", false, "fixed after a failed build");
+    build("two second unset", true, "no-op after it");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

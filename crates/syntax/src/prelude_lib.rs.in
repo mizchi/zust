@@ -69,6 +69,32 @@ pub fn __core_drop<T>(_x: T) {}
 // `std::hint::black_box(x)`: 値をそのまま返す (最適化はしないので何もしなくてよい)
 // `std::hint::spin_loop()`: a hint to the processor in a busy-wait loop; nothing to do here
 pub fn __core_spin_loop() {}
+// core::arch::x86_64's (and x86's) add with carry and subtract with borrow (num-bigint's adc / sbb): a carry in that
+// is not 0 counts as 1, as the processor's flag; the result is written through `out`, the carry out returned, 0 or 1
+pub fn __core__addcarry_u64(c_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u64);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__addcarry_u32(c_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u32);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__subborrow_u64(b_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u64);
+    *out = d;
+    (b1 | b2) as u8
+}
+pub fn __core__subborrow_u32(b_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u32);
+    *out = d;
+    (b1 | b2) as u8
+}
 /// std::convert::identity
 pub fn __core_identity<T>(x: T) -> T {
     x
@@ -1931,6 +1957,16 @@ impl<T> Iterator for Windows<T> {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Windows<T> {
+    fn len(&self) -> usize {
+        if self.i + self.n <= self.len { self.len - self.i - self.n + 1 } else { 0 }
+    }
 }
 
 pub struct Chunks<T> {
@@ -1951,6 +1987,16 @@ impl<T> Iterator for Chunks<T> {
         } else {
             None
         }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Chunks<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i).div_ceil(self.n)
     }
 }
 
@@ -2260,6 +2306,16 @@ impl<T> Iterator for ChunksExact<T> {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksExact<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i) / self.n
+    }
 }
 
 fn __exr_slice_chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> {
@@ -2372,6 +2428,13 @@ impl<T> ChunksMut<T> {
         let left = self.len - self.i;
         let whole = left / self.n;
         whole + usize::from(left % self.n != 0)
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksMut<T> {
+    fn len(&self) -> usize {
+        let left = self.len - self.i;
+        left / self.n + usize::from(left % self.n != 0)
     }
 }
 
@@ -2557,6 +2620,20 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
             r.push(s[i][j].clone());
             j += 1;
         }
+        i += 1;
+    }
+    r
+}
+
+// (`Vec<Cow<str>>::join`, of a receiver that is no place: `xs.iter().map(..).collect::<Vec<_>>().join(" ")` (clap_builder))
+fn __exr_join_cowstr<G>(s: &[__CowStr], sep: &str) -> String {
+    let mut r = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        if i > 0 {
+            r.push_str(sep);
+        }
+        r.push_str(&*s[i]);
         i += 1;
     }
     r
@@ -9074,7 +9151,7 @@ pub enum Cow<T> {
 }
 
 // (`Cow<[T]>` shows as its slice, as std's: `{:?}` of `Cow::Borrowed(b"hi")` is `[104, 105]`)
-impl<T> Debug for Cow<T> {
+impl<T> Debug for Cow<[T]> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let s: &[T] = match self {
             Cow::Borrowed(s) => *s,
@@ -9100,7 +9177,7 @@ impl<T> Debug for Cow<T> {
 }
 
 // Join byte strings that can borrow their input or own the quoted bytes (shlex).
-fn __exr_join_cow<T: Clone>(parts: &[Cow<T>], separator: &[T]) -> Vec<T> {
+fn __exr_join_cow<T: Clone>(parts: &[Cow<[T]>], separator: &[T]) -> Vec<T> {
     let mut joined = Vec::new();
     let mut i = 0;
     while i < parts.len() {
@@ -9126,7 +9203,17 @@ fn __exr_join_cow_extend<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
     }
 }
 
-impl<T: Clone> Cow<T> {
+impl<T: Clone> Cow<[T]> {
+    pub fn to_mut(&mut self) -> &mut Vec<T> {
+        if let Cow::Borrowed(s) = self {
+            *self = Cow::Owned((*s).to_vec());
+        }
+        match self {
+            Cow::Owned(v) => v,
+            Cow::Borrowed(_) => unreachable!(),
+        }
+    }
+
     pub fn into_owned(self) -> Vec<T> {
         match self {
             Cow::Borrowed(s) => s.to_vec(),
@@ -9144,7 +9231,7 @@ impl<T: Clone> Cow<T> {
     }
 }
 
-impl<T> Deref for Cow<T> {
+impl<T> Deref for Cow<[T]> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         match self {
@@ -9156,26 +9243,78 @@ impl<T> Deref for Cow<T> {
 
 // (`s.into()` / `Cow::from(v)`: std's `From<&[T]>` / `From<Vec<T>>`, and `From<&str>` / `From<String>` for
 // `Cow<str>` (#256))
-impl<T> From<&[T]> for Cow<T> {
-    fn from(s: &[T]) -> Cow<T> {
+impl<T> From<&[T]> for Cow<[T]> {
+    fn from(s: &[T]) -> Cow<[T]> {
         Cow::Borrowed(s)
     }
 }
 
-impl<T> From<Vec<T>> for Cow<T> {
-    fn from(v: Vec<T>) -> Cow<T> {
+impl<T> From<Vec<T>> for Cow<[T]> {
+    fn from(v: Vec<T>) -> Cow<[T]> {
         Cow::Owned(v)
     }
 }
 
 // (`cow.clone()`: a Cow, Borrowed the same elements or Owned a copy, not the slice it derefs to. Inherent: the prelude
 // declares Clone only for a program's own impls)
-impl<T: Clone> Cow<T> {
-    pub fn clone(&self) -> Cow<T> {
+impl<T: Clone> Cow<[T]> {
+    pub fn clone(&self) -> Cow<[T]> {
         match self {
             Cow::Borrowed(s) => Cow::Borrowed(*s),
             Cow::Owned(v) => Cow::Owned(v.clone()),
         }
+    }
+}
+
+// For sized types with the standard Clone-based ToOwned, the owned value is a T.
+pub enum __CowSized<T> {
+    Borrowed(&T),
+    Owned(T),
+}
+
+impl<T> Deref for __CowSized<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+impl<T: Clone> __CowSized<T> {
+    pub fn to_mut(&mut self) -> &mut T {
+        if let Self::Borrowed(value) = self {
+            *self = Self::Owned(Clone::clone(*value));
+        }
+        match self {
+            Self::Owned(value) => value,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    pub fn into_owned(self) -> T {
+        match self {
+            Self::Borrowed(value) => Clone::clone(value),
+            Self::Owned(value) => value,
+        }
+    }
+
+    pub fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(value) => Self::Borrowed(*value),
+            Self::Owned(value) => Self::Owned(Clone::clone(value)),
+        }
+    }
+}
+
+impl<T> __CowSized<T> {
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
     }
 }
 
@@ -9232,6 +9371,16 @@ impl From<Box<str>> for String {
 }
 
 impl __CowStr {
+    pub fn to_mut(&mut self) -> &mut String {
+        if let __CowStr::Borrowed(s) = self {
+            *self = __CowStr::Owned(String::from(*s));
+        }
+        match self {
+            __CowStr::Owned(v) => v,
+            __CowStr::Borrowed(_) => unreachable!(),
+        }
+    }
+
     pub fn into_owned(self) -> String {
         match self {
             __CowStr::Borrowed(s) => String::from(s),
@@ -9522,6 +9671,14 @@ impl Ipv6Addr {
             i += 1;
         }
         b
+    }
+    pub const fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+        let bits = self.to_bits();
+        if bits >> 32 == 0xffff {
+            Some(Ipv4Addr::from_bits(bits as u32))
+        } else {
+            None
+        }
     }
 }
 
@@ -9874,6 +10031,12 @@ impl SocketAddr {
         match self {
             SocketAddr::V4(a) => a.port,
             SocketAddr::V6(a) => a.port,
+        }
+    }
+    pub fn set_port(&mut self, port: u16) {
+        match self {
+            SocketAddr::V4(a) => a.port = port,
+            SocketAddr::V6(a) => a.port = port,
         }
     }
     pub fn is_ipv4(&self) -> bool {
@@ -10861,12 +11024,23 @@ impl PathBuf {
     pub fn into_os_string(self) -> String {
         self.s
     }
+    // (`Box<Path>` is a `Box<str>` here)
+    pub fn into_boxed_path(self) -> Box<str> {
+        self.s.into_boxed_str()
+    }
 }
 
 // (`os_string.into_string()`: OsString is the prelude's String, UTF-8 already)
 impl String {
     pub fn into_string(self) -> Result<String, String> {
         Ok(self)
+    }
+    // (OsString's own, which a path names as a value: `iter.map(OsString::as_os_str)` (clap_builder))
+    pub fn as_os_str(&self) -> &str {
+        self.as_str()
+    }
+    pub fn into_boxed_os_str(self) -> Box<str> {
+        self.into_boxed_str()
     }
 }
 
@@ -15926,6 +16100,17 @@ impl<T> Bound<T> {
     }
 }
 
+// (std's `Bound<&T>::cloned`: `range.start_bound().cloned()`)
+impl<T: Clone> Bound<&T> {
+    pub fn cloned(self) -> Bound<T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x.clone()),
+            Bound::Excluded(x) => Bound::Excluded(x.clone()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+}
+
 // Normalize slice indexing bounds after evaluating the slice and its bound pair.
 fn __exr_slice_bound_pair(len: usize, bounds: (Bound<usize>, Bound<usize>)) -> (usize, usize) {
     let start = match bounds.0 {
@@ -16017,6 +16202,28 @@ impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
 pub trait RangeBounds<T> {
     fn start_bound(&self) -> Bound<&T>;
     fn end_bound(&self) -> Bound<&T>;
+    // (std's, by T's own order: the item past the start bound and before the end one)
+    fn contains(&self, item: &T) -> bool where T: PartialOrd {
+        (match self.start_bound() {
+            Bound::Included(s) => *s <= *item,
+            Bound::Excluded(s) => *s < *item,
+            Bound::Unbounded => true,
+        }) && (match self.end_bound() {
+            Bound::Included(e) => *item <= *e,
+            Bound::Excluded(e) => *item < *e,
+            Bound::Unbounded => true,
+        })
+    }
+}
+
+// (a pair of bounds as a range, `(Bound::Included(1), Bound::Unbounded)`)
+impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0.as_ref()
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1.as_ref()
+    }
 }
 
 impl<T> RangeBounds<T> for Range<T> {
@@ -16357,6 +16564,12 @@ impl Mul<u32> for Duration {
     type Output = Duration;
     fn mul(self, rhs: u32) -> Duration {
         self.checked_mul(rhs).expect("overflow when multiplying duration by scalar")
+    }
+}
+impl Mul<Duration> for u32 {
+    type Output = Duration;
+    fn mul(self, rhs: Duration) -> Duration {
+        rhs * self
     }
 }
 impl Div<u32> for Duration {
@@ -18728,6 +18941,13 @@ impl dyn Error + Send + Sync + 'static {
 impl Error for IoError {
     fn __err_mark(&self) {}
 }
+impl<T: Error + ?Sized> Error for Arc<T> {
+    fn __err_mark(&self) {}
+
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Error::source(self.as_ref())
+    }
+}
 // `io::Error::get_ref()`: the error `io::Error::new(kind, e)` holds. It is kept as its text (__IoCustom), so what
 // comes back shows e's Display and Debug; e's own type is not kept (`source()` is none, and `is::<E>()` /
 // `downcast_ref::<E>()` on it do not type: no such methods of `dyn Error + Send + Sync` here, where std's would find e)
@@ -19715,6 +19935,12 @@ fn __exr_hash<T>(x: &T) -> u64 {
     0
 }
 
+fn __exr_hash_with_trait<T: Hash>(x: &T) -> u64 {
+    let mut state = DefaultHasher::new();
+    Hash::hash(x, &mut state);
+    state.finish()
+}
+
 fn __exr_hash_bytes<G>(b: &[u8]) -> u64 {
     // FNV-1a
     let mut h: u64 = 0xcbf29ce484222325;
@@ -19888,12 +20114,17 @@ impl<K, V, S> HashMap<K, V, S> {
         let (ost, oks, ovs, ocap) = (self.st, self.__ks(), self.__vs(), self.cap);
         let nc = if ocap == 0 { 8 } else if self.len * 2 >= ocap { ocap * 2 } else { ocap };
         self.alloc(nc);
+        let mask = nc - 1;
         let mut i = 0;
         while i < ocap {
             if unsafe { *ost.add(i) } == 1 {
                 let k = unsafe { oks.add(i).read() };
                 let v = unsafe { ovs.add(i).read() };
-                let (j, _) = self.find(&k);
+                // Every occupied old slot owns an entry that needs its own new slot.
+                let mut j = (__exr_hash(&k) as usize) & mask;
+                while unsafe { *self.st.add(j) } != 0 {
+                    j = (j + 1) & mask;
+                }
                 unsafe {
                     self.st.add(j).write(1);
                     self.__ks().add(j).write(k);
@@ -20559,6 +20790,17 @@ impl<T, S> HashSet<T, S> {
     }
     pub fn insert(&mut self, x: T) -> bool {
         self.m.insert(x, ()).is_none()
+    }
+    pub fn replace(&mut self, x: T) -> Option<T> {
+        if !self.m.is_empty() {
+            let (index, found) = self.m.find(&x);
+            if found {
+                // Equal keys hash to the same probe sequence.
+                return Some(unsafe { core::mem::replace(&mut *self.m.__ks().add(index), x) });
+            }
+        }
+        self.m.insert(x, ());
+        None
     }
     pub fn contains(&self, x: &T) -> bool {
         self.m.contains_key(x)
@@ -23393,6 +23635,20 @@ pub trait FromStr {
     fn from_str(s: &str) -> Result<Self, Self::Err>;
 }
 
+impl<T: __ZeroablePrimitive + Default + PartialEq + FromStr<Err = ParseIntError>> FromStr for NonZero<T> {
+    type Err = ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = T::from_str(s)?;
+        let zero: T = Default::default();
+        if value == zero {
+            Err(ParseIntError { kind: IntErrorKind::Zero })
+        } else {
+            Ok(NonZero(value))
+        }
+    }
+}
+
 // 符号と絶対値 (u64) に読む。max は正の上限、neg_max は負の絶対値の上限
 fn __exr_parse_int<G>(s: &str, signed: bool, max: u64, neg_max: u64) -> Result<(bool, u64), ParseIntError> {
     let b = s.as_bytes();
@@ -24360,6 +24616,47 @@ impl<'a> Display for EscapeDebug<'a> {
 
 fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
     EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 }, first: true }
+}
+
+#[derive(Clone)]
+pub struct EscapeDefault<'a> {
+    rest: &'a str,
+    escaped: CharEscape,
+}
+
+impl<'a> Iterator for EscapeDefault<'a> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(c) = self.escaped.next() {
+            return Some(c);
+        }
+        let c = self.rest.chars().next()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        self.escaped = __exr_char_escape_default::<()>(c);
+        self.escaped.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let pending = self.escaped.n - self.escaped.i;
+        (pending, if self.rest.is_empty() { Some(pending) } else { None })
+    }
+}
+
+impl<'a> FusedIterator for EscapeDefault<'a> {}
+
+impl<'a> Display for EscapeDefault<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut pending = self.clone();
+        while let Some(c) = pending.next() {
+            f.write_char(c)?;
+        }
+        Ok(())
+    }
+}
+
+fn __exr_str_escape_default<'a, G>(s: &'a str) -> EscapeDefault<'a> {
+    EscapeDefault { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
 }
 
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`

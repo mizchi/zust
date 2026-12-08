@@ -585,8 +585,8 @@ pub struct Summary {
     pub impl_fn_quals: String,
     /// The type arguments of the trait of an `impl Trait<A, B> for S` header
     pub impl_trait_args: Vec<TySyn>,
-    /// The header's trait path writes a lifetime (`impl Tr<&'a u8>`, `impl Tr<&'static u8>`): its regions are not
-    /// all elided ones (regionck's impl_sig_mismatch)
+    /// The header's trait path or self type writes a lifetime (`impl Tr<&'a u8>`, `impl Tr<&'static u8>`,
+    /// `impl Tr<u8> for Option<&'static str>`): its regions are not all elided ones (regionck's impl_sig_mismatch)
     pub impl_trait_lts: bool,
     /// The (name, type, source of the expression) of `const N: T = e;`. Embedded as an expression at the use site
     pub consts: Vec<(String, TySyn, String)>,
