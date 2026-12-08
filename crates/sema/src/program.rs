@@ -4788,6 +4788,23 @@ impl Program {
                 }
             }
         }
+        // (an impl's method whose `impl Trait` result captures more of its arguments' lifetimes than the trait's
+        // declaration's, captures_more: of any impl, `impl Trait for ()` too, which the loops around do not all reach)
+        for (mi, ms) in p.sigs.iter().enumerate() {
+            if ms.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) != crate::types::OPAQUE_FROM || !ms.has_body {
+                continue;
+            }
+            let (Some(tr), Some(ii)) = (ms.impl_trait.as_deref(), p.item_of[mi]) else { continue };
+            if ii as usize >= user {
+                continue;
+            }
+            let m = p.names[mi].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
+            let decl_name = |d: u32| p.names[d as usize].rsplit("::").next().unwrap_or("");
+            let Some(&d) = p.traits.get(tr).and_then(|ds| ds.iter().find(|&&d| decl_name(d) == m)) else { continue };
+            if captures_more(&p.sigs[d as usize], ms) {
+                return Err(format!("{}:1: return type captures more lifetimes than trait definition", items[ii as usize].line));
+            }
+        }
         for (sid, tr) in &p.impls {
             if derived.contains(&(*sid, tr.clone())) {
                 continue;
@@ -16722,6 +16739,16 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         }
     }
     None
+}
+
+/// An impl's method whose `impl Trait` result captures an argument's lifetime that the trait's declaration of it does
+/// not (`use<'_>` in the impl, `use<Self>` in the trait; precise-capturing/rpitit-impl-captures-too-much.rs): its
+/// result may hold what a caller of the trait's method takes to be free. By SigSyn::ret_from's edition 2024 reading,
+/// which is an RPITIT's in every edition
+fn captures_more(decl: &FnSig, imp: &FnSig) -> bool {
+    let opaque = |s: &FnSig| s.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM;
+    let args = |s: &FnSig| s.ret_from & ((1 << 31) - 1);
+    opaque(decl) && opaque(imp) && decl.params.len() == imp.params.len() && args(imp) & !args(decl) != 0
 }
 
 /// An impl's method against the trait's declaration: E0195 when they have a different number of early-bound
