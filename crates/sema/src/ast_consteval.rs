@@ -636,6 +636,104 @@ fn written_type(prog: &Program, ty: &crate::parse::Ty) -> Option<Ty> {
     prog.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()
 }
 
+fn const_union_initializer(prog: &Program, expr: &Expr, depth: u32) -> Option<Expr> {
+    if depth > 32 {
+        return None;
+    }
+    match strip_parens(expr) {
+        expr @ Expr::Struct(_, _, None) => Some(expr.clone()),
+        Expr::Block(None, _, block) => match block.stmts.as_slice() {
+            [crate::parse::Stmt::Expr(value, false)] => const_union_initializer(prog, value, depth + 1),
+            _ => None,
+        },
+        Expr::Path(None, path) => {
+            let name = ident(path).map(str::to_owned).or_else(|| prog.module_const(path))?;
+            let def = &prog.consts[*prog.const_index.get(&name)? as usize];
+            if def.stat.is_some() {
+                return None;
+            }
+            const_union_initializer(prog, &crate::parse::parse_expr(&def.expr).ok()?, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Diagnose a scalar read from a different field of a union with a known initializer.
+/// Scalar writes cover their own representation. The rest of the union is uninitialized.
+#[cold]
+pub fn invalid_const_union_read(prog: &Program, base: &Expr, field: &str, depth: u32) -> Option<String> {
+    let Ty::Struct(sid) = prog.const_ty_of(base)? else { return None };
+    if !prog.unions.contains(&prog.structs[prog.base_of(sid) as usize].name) {
+        return None;
+    }
+    let (read, 0) = prog.field(sid, field)? else { return None };
+    if !(read.is_int() || read.is_float() || matches!(read, Ty::Bool | Ty::Char)) {
+        return None;
+    }
+    let read_width = prog.known_size_align(read, 0)?.0;
+    let initializer = const_union_initializer(prog, base, depth)?;
+    if prog.const_ty_of(&initializer) != Some(Ty::Struct(sid)) {
+        return None;
+    }
+    let Expr::Struct(_, fields, None) = &initializer else { return None };
+    let [(written, value)] = fields.as_slice() else { return None };
+    if written == field {
+        return None;
+    }
+    let (write, 0) = prog.field(sid, written)? else { return None };
+    let write_width = prog.known_size_align(write, 0)?.0;
+    let mut bytes = [0; 16];
+    let mut pointer = false;
+    match write {
+        ty if ty.is_int() || matches!(ty, Ty::Bool | Ty::Char) => {
+            let (raw, _) = prog.eval_t(value, depth + 1, It::of_ty(ty)).ok()?;
+            let raw = if ty == Ty::Bool { i128::from(bool_from_bits(raw)) } else { raw };
+            bytes = raw.to_le_bytes();
+        }
+        Ty::F32 => bytes[..4].copy_from_slice(&(eval_float(prog, value, depth + 1).ok()? as f32).to_le_bytes()),
+        Ty::F64 => bytes[..8].copy_from_slice(&eval_float(prog, value, depth + 1).ok()?.to_le_bytes()),
+        Ty::Unit if matches!(strip_parens(value), Expr::Tuple(values) if values.is_empty()) => {}
+        Ty::Ref(..) => {
+            let known_reference = match strip_parens(value) {
+                Expr::Ref(_, referent) => {
+                    matches!(strip_parens(referent), Expr::Lit(..))
+                        || matches!(strip_parens(referent), Expr::Tuple(values) if values.is_empty())
+                        || static_place(prog, referent).is_some()
+                }
+                Expr::Lit(text, _) => str_lit(text).is_some(),
+                _ => false,
+            };
+            if !known_reference {
+                return None;
+            }
+            let data = eval_at(prog, value, write, depth + 1).ok()?;
+            pointer = data.relocs.iter().any(|(offset, _)| *offset < read_width);
+            bytes.get_mut(..data.bytes.len())?.copy_from_slice(&data.bytes);
+        }
+        _ => return None,
+    }
+    if read_width > write_width {
+        return Some("reading uninitialized memory in a union field (E0080)".into());
+    }
+    if pointer {
+        return Some("unable to turn pointer into integer (E0080)".into());
+    }
+    bytes.get_mut(read_width as usize..)?.fill(0);
+    invalid_scalar_bits(read, u128::from_le_bytes(bytes)).map(|message| format!("{message} (E0080)"))
+}
+
+fn invalid_scalar_bits(ty: Ty, bits: u128) -> Option<String> {
+    match ty {
+        Ty::Bool if bits > 1 => Some(format!(
+            "constructing invalid value of type bool: encountered 0x{bits:02x}, but expected a boolean"
+        )),
+        Ty::Char if char::from_u32(bits as u32).is_none() => Some(format!(
+            "constructing invalid value of type char: encountered 0x{bits:x}, but expected a valid unicode scalar"
+        )),
+        _ => None,
+    }
+}
+
 fn transmute_integer_type(prog: &Program, expr: &Expr) -> Option<Ty> {
     use crate::lit::{Lit, lit};
 
@@ -710,16 +808,10 @@ pub fn invalid_transmute_value(prog: &Program, expr: &Expr, target: Ty) -> Optio
     let mask = u128::MAX >> (128 - 8 * width);
     let bits = value as u128 & mask;
     let message = match target {
-        Ty::Bool if bits > 1 => {
-            format!("constructing invalid value of type bool: encountered 0x{bits:02x}, but expected a boolean")
-        }
-        Ty::Char if char::from_u32(bits as u32).is_none() => {
-            format!("constructing invalid value of type char: encountered 0x{bits:x}, but expected a valid unicode scalar")
-        }
         Ty::Struct(id) if !prog.structs[id as usize].variants.iter().any(|variant| (variant.discr as u128 & mask) == bits) => {
             format!("constructing invalid value of type `{}`: encountered 0x{bits:x}, but expected a valid enum tag", prog.tn(target))
         }
-        _ => return None,
+        _ => invalid_scalar_bits(target, bits)?,
     };
     Some(report(message))
 }

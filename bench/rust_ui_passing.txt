@@ -2166,6 +2166,7 @@ compile-fail	consts/const-eval/const-eval-overflow2.rs
 compile-fail	consts/const-eval/const-eval-overflow2b.rs
 compile-fail	consts/const-eval/const-eval-overflow2c.rs
 compile-fail	consts/const-eval/const-eval-span.rs
+compile-fail	consts/const-eval/const-pointer-values-in-various-types.rs
 compile-fail	consts/const-eval/const_let.rs
 compile-fail	consts/const-eval/const_panic-normalize-tabs-115498.rs
 compile-fail	consts/const-eval/const_panic.rs
@@ -2209,6 +2210,7 @@ compile-fail	consts/const-eval/promoted_const_fn_fail.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
 run-pass	consts/const-eval/ptr_fragments.rs
+compile-fail	consts/const-eval/ref_to_int_match.rs
 compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
 compile-fail	consts/const-eval/size-of-t.rs
@@ -2218,8 +2220,12 @@ run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
 compile-fail	consts/const-eval/transmute-const.rs
 compile-fail	consts/const-eval/ub-enum.rs
+compile-fail	consts/const-eval/union-const-eval-field.rs
+compile-fail	consts/const-eval/union-ice.rs
+compile-fail	consts/const-eval/union-ub.rs
 compile-fail	consts/const-eval/union_promotion.rs
 compile-fail	consts/const-eval/unwind-abort.rs
+compile-fail	consts/const-eval/validate_uninhabited_zsts.rs
 run-pass	consts/const-eval/variance-const-eval-cycle.rs
 run-pass	consts/const-eval/write-to-uninhabited-enum-variant.rs
 check-pass	consts/const-eval/zst_operand_eval.rs
@@ -2508,6 +2514,7 @@ run-pass	consts/tuple-struct-constructors.rs
 check-pass	consts/unnormalized-param-env.rs
 check-pass	consts/unsafe_cell_in_const.rs
 check-pass	consts/unwind-abort.rs
+compile-fail	consts/validate_never_arrays.rs
 compile-fail	consts/write-to-static-mut-in-static.rs
 run-pass	consts/write_to_mut_ref_dest.rs
 compile-fail	consts/write_to_static_via_mut_ref.rs
