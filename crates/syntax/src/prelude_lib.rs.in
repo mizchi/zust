@@ -1933,6 +1933,12 @@ impl<T> Iterator for Windows<T> {
     }
 }
 
+impl<T> ExactSizeIterator for Windows<T> {
+    fn len(&self) -> usize {
+        if self.i + self.n <= self.len { self.len - self.i - self.n + 1 } else { 0 }
+    }
+}
+
 pub struct Chunks<T> {
     ptr: *const T,
     len: usize,
@@ -1951,6 +1957,12 @@ impl<T> Iterator for Chunks<T> {
         } else {
             None
         }
+    }
+}
+
+impl<T> ExactSizeIterator for Chunks<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i).div_ceil(self.n)
     }
 }
 
@@ -2262,6 +2274,12 @@ impl<T> Iterator for ChunksExact<T> {
     }
 }
 
+impl<T> ExactSizeIterator for ChunksExact<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i) / self.n
+    }
+}
+
 fn __exr_slice_chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> {
     if n == 0 {
         panic!("chunk size must be non-zero");
@@ -2372,6 +2390,13 @@ impl<T> ChunksMut<T> {
         let left = self.len - self.i;
         let whole = left / self.n;
         whole + usize::from(left % self.n != 0)
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksMut<T> {
+    fn len(&self) -> usize {
+        let left = self.len - self.i;
+        left / self.n + usize::from(left % self.n != 0)
     }
 }
 
