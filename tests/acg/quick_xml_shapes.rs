@@ -6,7 +6,7 @@ use std::io::BufRead;
 
 fn is_x(b: &u8) -> bool { *b == b'x' }
 fn call<P: FnMut(&u8) -> bool>(mut p: P) -> bool { p(&b'x') }
-fn gen<C: Fn(&u8) -> bool>(c: C) -> bool { call(&c) }
+fn via_generic<C: Fn(&u8) -> bool>(c: C) -> bool { call(&c) }
 
 fn esc<'a, F: Fn(u8) -> bool>(raw: impl Into<Cow<'a, str>>, f: F) -> Cow<'a, str> {
     let raw = raw.into();
@@ -64,7 +64,7 @@ impl<R: BufRead> Rd<R> {
 fn main() {
     let cl = |b: &u8| *b == b'y';
     println!("{}", call(&cl));
-    println!("{}", gen(is_x));
+    println!("{}", via_generic(is_x));
     println!("{}", call(&is_x));
     let mut it = b"aax".iter();
     println!("{:?}", it.position(&is_x));
