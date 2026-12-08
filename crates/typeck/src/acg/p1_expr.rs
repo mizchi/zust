@@ -1213,6 +1213,7 @@ impl Cx<'_> {
         let pd = std::mem::take(&mut self.bk.place_depth);
         let hint_only = std::mem::take(&mut self.bk.move_mut_hint);
         self.bk.exp_none = std::mem::take(&mut self.bk.move_mut_next) && (expected.is_none() || hint_only);
+        self.bk.exp_hint = std::mem::take(&mut self.bk.hint_next);
         // (a block's tail's receiver that is a temporary: what its value holds (bk_watch_tail))
         let watched = !self.bk.watch.is_empty() && self.bk.watch.contains(&(e as *const Expr as usize));
         // (or a copy of one: a method call at a watched position)
@@ -7504,13 +7505,34 @@ impl Cx<'_> {
     }
 
     fn call_bound(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
-        if !self.distinguish_bound_receivers {
-            return self.call_in(c, expected);
+        let moved_self = if self.bk_on() { self.ufcs_moved_self(c) } else { None };
+        let r = if !self.distinguish_bound_receivers {
+            self.call_in(c, expected)
+        } else {
+            let saved = std::mem::replace(&mut self.bound_call, c as *const Expr as usize);
+            let r = self.call_in(c, expected);
+            self.bound_call = saved;
+            r
+        };
+        if let (Ok(_), Some(first)) = (&r, moved_self) {
+            self.bk_acc(first, borrowck::Acc::Move);
         }
-        let saved = std::mem::replace(&mut self.bound_call, c as *const Expr as usize);
-        let r = self.call_in(c, expected);
-        self.bound_call = saved;
         r
+    }
+
+    /// The `&mut` place `Tr::m(v, ..)` passes for a `self` the trait's declaration takes by value (`Tr::h(v)` of an
+    /// `impl Tr for &mut u8`, `IntoIterator::into_iter(v)`): its type is the unknown `Self`, no coercion site, so v is
+    /// moved, not reborrowed as the receiver of `v.h()` is (E0382 when it is used after). Whatever the call is lowered
+    /// as (a method call, a path of the impl's fn)
+    fn ufcs_moved_self<'e>(&self, c: &'e Expr) -> Option<&'e Expr> {
+        let Expr::Call(func, cargs) = c else { return None };
+        let Expr::Path(None, p) = &**func else { return None };
+        let [tr, m] = p.segs.as_slice() else { return None };
+        let first = cargs.first()?;
+        if !tr.args.is_empty() || !matches!(strip_paren(first), Expr::Path(..) | Expr::Field(..)) || !self.prog.traits.contains_key(&tr.name) && tr.name != "IntoIterator" {
+            return None;
+        }
+        (matches!(self.peek(first), Some(Ty::Ref(true, _))) && self.trait_self_by_value(&tr.name, &m.name)).then_some(first)
     }
 
     /// An immediate call of one of two tuple variants with the same layout.
@@ -8781,6 +8803,8 @@ impl Cx<'_> {
             kept = true;
         }
         let id = chosen;
+        // (arguments the trait's declaration takes at a type the path does not fix before them: moved if `&mut`)
+        self.bk.open_args = if self.bk_on() { self.trait_open_args(func, id) } else { 0 };
         let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None);
         if kept {
             self.keep_overload.set(None);
@@ -8937,6 +8961,82 @@ fn diverging_tail(e: &Expr) -> bool {
         Expr::Return(..) => true,
         Expr::Macro(p, _, _) if p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "panic" | "unreachable" | "todo" | "unimplemented")) => has_unit_return(e),
         _ => false,
+    }
+}
+
+impl Cx<'_> {
+    /// The arguments (a bit each) of a path call of an impl's method `id` that its trait's declaration takes at a type
+    /// the path does not determine before the arguments are checked, so that they are no coercion site and a `&mut`
+    /// place passed is moved, not reborrowed (rustc's E0382 when it is used after): `Self` through the trait's path
+    /// (`Tr::h(v)` with an `impl Tr for &mut u8`), and a type parameter of the trait whose path writes no arguments
+    /// where more than one of its impls may be for the call's `Self` (`Other::handle(v)` with impls
+    /// `Trait<&'a mut E> for Other` and `Trait<U> for T where T: From<U>`); with one impl the selection fixes it first
+    pub(super) fn trait_open_args(&self, func: &Expr, id: u32) -> u64 {
+        let sig = &self.prog.sigs[id as usize];
+        let (Some(tr), Some(st)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return 0 };
+        let Expr::Path(None, p) = strip_paren(func) else { return 0 };
+        let [.., owner, last] = p.segs.as_slice() else { return 0 };
+        let m = last.name.as_str();
+        let Some(d) = self.prog.traits.get(tr).and_then(|ds| ds.iter().copied().find(|&d| d != id && self.prog.names[d as usize].rsplit("::").next() == Some(m))) else { return 0 };
+        let ds = &self.prog.sigs[d as usize];
+        if ds.generics.first().is_none_or(|g| g.0 != "Self") {
+            return 0;
+        }
+        // (the trait's own parameters: Param(1) to Param(k); the method's own follow)
+        let k = self.prog.impl_targs.get(tr).and_then(|es| es.first()).map_or(0, |e| e.1.len());
+        let via_trait = owner.name == tr;
+        let mut several = None;
+        let mut open = 0u64;
+        for (i, &dt) in ds.params.iter().enumerate().take(64) {
+            let Ty::Param(j) = dt else { continue };
+            let j = j as usize;
+            let o = if j == 0 {
+                via_trait
+            } else if j <= k && owner.args.is_empty() {
+                via_trait || *several.get_or_insert_with(|| self.trait_impls_for(tr, st) > 1)
+            } else {
+                false
+            };
+            if o {
+                open |= 1 << i;
+            }
+        }
+        open
+    }
+
+    /// Whether the declaration of `tr`'s method `m` takes `self` by value (`IntoIterator::into_iter`)
+    fn trait_self_by_value(&self, tr: &str, m: &str) -> bool {
+        if tr == "IntoIterator" && m == "into_iter" && !self.prog.user_traits.contains("IntoIterator") {
+            return true;
+        }
+        self.prog.traits.get(tr).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m))).is_some_and(|d| {
+            let ds = &self.prog.sigs[d as usize];
+            ds.has_self && ds.generics.first().is_some_and(|g| g.0 == "Self") && ds.params.first() == Some(&Ty::Param(0))
+        })
+    }
+
+    /// How many impls of the generic trait `tr` may be for `st` (up to 2): those whose self type matches it and whose
+    /// bounds on the parameters it fixes hold (a bound naming other parameters, `T: From<U>`, may)
+    fn trait_impls_for(&self, tr: &str, st: Ty) -> usize {
+        let Some(es) = self.prog.impl_targs.get(tr) else { return 0 };
+        let bounds = self.prog.impl_targ_bounds.get(tr);
+        let mut n = 0;
+        for (ei, e) in es.iter().enumerate() {
+            let mut sol = vec![None; e.2.max(1)];
+            if !self.prog.match_ty(e.0, st, &mut sol) {
+                continue;
+            }
+            let holds = bounds.and_then(|b| b.get(ei)).is_none_or(|ps| ps.iter().enumerate().all(|(pi, bs)| {
+                bs.iter().all(|b| b.contains('<') || sol.get(pi).copied().flatten().is_none_or(|t| self.prog.implements(t, b.trim())))
+            }));
+            if holds {
+                n += 1;
+                if n > 1 {
+                    break;
+                }
+            }
+        }
+        n
     }
 }
 

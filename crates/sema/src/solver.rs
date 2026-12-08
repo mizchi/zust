@@ -1129,6 +1129,29 @@ impl Solver<'_> {
                 if !b.contains('=') {
                     continue;
                 }
+                if !self.prog.callable_impl_bounds.is_empty() {
+                    let root = self.find(v);
+                    if matches!(self.shape[root as usize], Some(Shape::Known(Ty::Fn(_)) | Shape::Fnp(..)))
+                        && self.known_in_full(v, 0)
+                        && let Some(callback @ Ty::Fn(_)) = self.resolve(v)
+                    {
+                        let inferred: Vec<_> = pv.iter().map(|slot| {
+                            let slot = (*slot)?;
+                            self.known_in_full(slot, 0).then(|| self.resolve(slot)).flatten()
+                        }).collect();
+                        if let Some(answer) = self.prog.infer_callable_assoc_bound(callback, b, &names, &inferred) {
+                            for ((slot, previous), ty) in pv.iter_mut().zip(inferred).zip(answer) {
+                                let Some(ty) = ty.filter(|_| previous.is_none()) else { continue };
+                                let value = self.known(ty);
+                                if let Some(existing) = *slot {
+                                    self.unify(existing, value);
+                                } else {
+                                    *slot = Some(value);
+                                }
+                            }
+                        }
+                    }
+                }
                 let tuple_trait = if b.contains("Item") || future {
                     None
                 } else {

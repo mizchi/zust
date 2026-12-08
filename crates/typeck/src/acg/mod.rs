@@ -4659,6 +4659,7 @@ impl Cx<'_> {
                     self.bk.move_mut_next = ann_ty.is_none();
                     // (`let b = a;`: what the type inference found is not an annotation; not of a macro's `let`)
                     self.bk.move_mut_hint = ann_ty.is_none() && !name.starts_with("__exr_") && matches!(strip_paren(init), Expr::Path(None, _));
+                    self.bk.hint_next = ann_ty.is_none() && !name.starts_with("__exr_");
                     let ext0 = self.bk.direct.len();
                     let ext1 = self.bk.extended.len();
                     if self.bk_on() {
@@ -4883,6 +4884,8 @@ impl Cx<'_> {
                         self.bk_frame();
                     }
                     self.bk.move_mut_next = last && !*semi;
+                    // (a statement's value has no expected type: `Box::new(v);` moves a `&mut` place in)
+                    self.bk.hint_next = exp.is_none();
                     // (a statement's temporaries borrowed by its outermost call, or by an assignment (`x = &f();`: no
                     // `let` extends them): they go away at its end)
                     let ext0 = self.bk.direct.len();

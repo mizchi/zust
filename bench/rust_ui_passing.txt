@@ -1256,6 +1256,7 @@ compile-fail	borrowck/moved-value-in-closure-suggestion-64559.rs
 compile-fail	borrowck/moved-value-suggest-reborrow-issue-127285.rs
 compile-fail	borrowck/multiple-mutable-borrows-error-65131.rs
 compile-fail	borrowck/mut-borrow-conflict-in-closures-vec.rs
+compile-fail	borrowck/mut-borrow-in-loop-2.rs
 compile-fail	borrowck/mut-borrow-in-loop.rs
 compile-fail	borrowck/mut-borrow-of-mut-ref.rs
 compile-fail	borrowck/mut-borrow-outside-loop.rs
@@ -1278,6 +1279,7 @@ compile-fail	borrowck/reassignment_immutable_fields_twice.rs
 check-pass	borrowck/reborrow-in-loop-match-recursive-enum.rs
 run-pass	borrowck/reborrow-in-match-ref-mut-option.rs
 compile-fail	borrowck/reborrow-in-match-suggest-deref.rs
+compile-fail	borrowck/reborrow-sugg-move-then-borrow.rs
 run-pass	borrowck/ref-mut-rebind-does-not-affect-outer.rs
 run-pass	borrowck/refcell-borrow-comparison-12033.rs
 run-pass	borrowck/region-checker-map-closure-13665.rs
@@ -1899,6 +1901,7 @@ compile-fail	const-generics/associated-const-bindings/unconstrained_impl_param.r
 check-pass	const-generics/associated-type-bound.rs
 check-pass	const-generics/backcompat/unevaluated-consts.rs
 compile-fail	const-generics/bad-const-generic-exprs.rs
+compile-fail	const-generics/bad-generic-in-copy-impl.rs
 compile-fail	const-generics/bad-subst-const-kind.rs
 compile-fail	const-generics/ban-self-when-feature-not-enabled.rs
 run-pass	const-generics/broken-mir-1.rs

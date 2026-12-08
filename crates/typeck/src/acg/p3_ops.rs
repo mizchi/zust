@@ -1859,6 +1859,8 @@ impl Cx<'_> {
         if !self.rg.on && !self.prog.adt_regions.is_empty() {
             self.rg_adt_on(self.prog.base_of(base));
         }
+        // (an unannotated `let`'s initializer (`let p = P(v);`): its expected type is only what inference found)
+        let let_hint = std::mem::take(&mut self.bk.exp_hint);
         // (where the return value is written: not passed to calls inside the field expressions)
         let hint = self.dst_hint.take();
         // (nor the object a `Box::new(..)` argument is coerced to: that binds the boxed value's own type, not a call's
@@ -1909,18 +1911,39 @@ impl Cx<'_> {
             sol = ta;
         }
         let mut vals = vec![];
+        // (the type arguments the fields before have given, where the expected type is only a hint)
+        let mut hint_sol = (let_hint && inst.is_some()).then(|| sol.clone());
         for &(fi, e) in args {
             let exp = match inst {
                 Some(i) => Some(fields_of(self, i)[fi].1),
                 None => Some(self.prog.dyn_unmarked(self.prog.partial_subst(gen_fields[fi].1, &sol))).filter(|&t| !self.prog.has_param(t)),
             };
+            // (a field whose type is a type parameter not known yet (`P(v)`, `Some(v)`, `(v, 1)`, `P { t: v }` with
+            // v: `&mut T`): no coercion site, so a `&mut` place there is moved, not reborrowed (E0382 when it is used
+            // after), as an argument for a type parameter of a fn is. Also where the expected type is an unannotated
+            // `let`'s, which inference found: no coercion to it)
+            let param_field = if let Some(hint) = &hint_sol {
+                matches!(self.prog.partial_subst(gen_fields[fi].1, hint), Ty::Param(_))
+            } else {
+                exp.is_none() && matches!(self.prog.partial_subst(gen_fields[fi].1, &sol), Ty::Param(_))
+            };
+            let moved = self.bk_on() && param_field && matches!(strip_paren(e), Expr::Path(..) | Expr::Field(..));
+            if moved {
+                self.bk.move_mut_next = true;
+                self.bk.move_mut_hint = exp.is_some();
+            }
+            // (nor for what such a field holds: `(Box::new(v), 1)`, `Some(P(v))`)
+            self.bk.hint_next = param_field;
             let (v, vt) = self.expr(e, exp)?;
             if vt == Ty::Never {
                 return Ok((None, Ty::Never));
             }
+            if let Some(hint) = &mut hint_sol {
+                self.prog.match_ty(gen_fields[fi].1, vt, hint);
+            }
             // (a field's value is a coercion site: a place of a `&mut` where a reference is expected is reborrowed, and
             // the value holds the loan (`S { f: x }` with `f: &i32`, then `*x = 1` while it lives, E0506))
-            if let Some(w @ Ty::Ref(..)) = exp {
+            if let (Some(w @ Ty::Ref(..)), false) = (exp, moved) {
                 self.bk_reborrow_let(e, w);
             }
             if inst.is_none() {
