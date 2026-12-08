@@ -95,22 +95,19 @@ impl Program {
                     return Err(signature_error(line, &format!("p{i}"), name, tr));
                 }
             }
-            let async_future = |ret| matches!(ret, Ty::Struct(sid) if self.is_async_fut(sid));
-            let expected = match declaration.map(|sig| &sig.ret) {
+            let return_shape = |signature: &FnSig, written: Option<&crate::types::SigSyn>| match written.map(|sig| &sig.ret) {
                 Some(ret) if syn_has_assoc(ret) => None,
-                // The stored signature erases a nested opaque return. Recover its outer shape;
-                // the inference holes stand for the opaque types, which the impl may refine.
+                // Read both signatures' outer shapes from syntax when lowering has erased
+                // a nested opaque type. Inference holes stand for the opaque components.
                 Some(TySyn::App(tag, inner)) if tag == OPAQUE_NESTED => inner.first().and_then(|t| {
-                    let generics: Vec<_> = decl.generics.iter().map(|(n, _)| n.as_str()).collect();
+                    let generics: Vec<_> = signature.generics.iter().map(|(n, _)| n.as_str()).collect();
                     self.resolve_g(t, &generics).ok()
                 }),
                 Some(TySyn::Named(name)) if name == OPAQUE_RET => None,
-                _ if opaque_return(decl) || async_future(decl.ret) => None,
-                _ => Some(decl.ret),
+                _ if opaque_return(signature) || matches!(signature.ret, Ty::Struct(sid) if self.is_async_fut(sid)) => None,
+                _ => Some(signature.ret),
             };
-            if !opaque_return(method) && !async_future(method.ret) && !implementation.is_some_and(|sig| syn_has_assoc(&sig.ret))
-                && expected.is_some_and(|ret| differs(ret, method.ret))
-            {
+            if return_shape(decl, declaration).zip(return_shape(method, implementation)).is_some_and(|(a, b)| differs(a, b)) {
                 return Err(signature_error(line, "r", name, tr));
             }
         }
