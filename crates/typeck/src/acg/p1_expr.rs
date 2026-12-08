@@ -1634,6 +1634,7 @@ impl Cx<'_> {
             // (and a CString's to a `&CStr`, quote's `Literal::c_string(self)` with `self: &CString`)
             let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
                 || (!m2 && self.prog.is_prelude_rc(base))
+                || (!m2 && self.std_struct_name(base) == "__CowSized")
                 || (!m2 && self.prog.structs[base as usize].name == "CString" && matches!(wi, Ty::Struct(c) if self.prog.structs[*c as usize].name == "CStr"))
                 // std::io's vectored buffer wrappers dereference to their byte slices.
                 || (matches!(wi, Ty::Slice(Ty::U8))
