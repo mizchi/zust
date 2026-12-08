@@ -3348,6 +3348,7 @@ impl Session {
             prog.tdb.add_where(ii, extra, all);
             where_all.insert(ii, all);
         }
+        prog.finish_const_callable_layouts()?;
         let read_all = |ii: usize| -> bool { where_all.get(&ii).copied().unwrap_or(true) };
         // (a fn's where clauses on what is not a parameter under a binder of their own, `fn need<T>() where for<'a> &'a
         // T: Foo<'static>`, from its header's text: obligations of its calls, the binder's lifetimes placeholders
