@@ -7744,6 +7744,11 @@ impl Cx<'_> {
                 if s2.iter().any(Option::is_none) {
                     self.solve_from_fn_bounds(isig, &mut s2);
                 }
+                // (and one only a binding of another one's bound says, `impl<T, P> AnyValueParser for P where P:
+                // TypedValueParser<Value = T>` (clap_builder's, behind `Box<dyn AnyValueParser>`): P's Value)
+                if s2.iter().any(Option::is_none) {
+                    self.solve_from_bindings(isig, &mut s2);
+                }
                 let Some(iargs) = s2.into_iter().collect::<Option<Vec<Ty>>>() else {
                     return err(span, format!("cannot infer the type parameters of `{}`", self.prog.names[imp as usize]));
                 };
@@ -11737,7 +11742,11 @@ impl Cx<'_> {
                     })
             })
         });
-        if !(targ_blanket || bound_on_reference || ref_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
+        // (a fn pointer, and a name two traits declare that both have a blanket impl for it: the bound's trait's
+        // (clap_builder's `impl<F: Fn(&str) -> Result<T, E>, ..> TypedValueParser for F` beside `impl<T, P:
+        // TypedValueParser<Value = T>> AnyValueParser for P`, both with `parse_ref`))
+        let fn_multi = matches!(t, Ty::Fn(_)) && self.prog.multi_blanket_methods.contains(method);
+        if !(targ_blanket || bound_on_reference || ref_multi || fn_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -12977,6 +12986,44 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// The parameters of sig that only the bindings of a solved one's bounds give (`P: Typed<Value = T>`, P solved):
+    /// each binding's projection of the solved type, matched against what the binding writes
+    #[cold]
+    #[inline(never)]
+    fn solve_from_bindings(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        for (k, (_, bs)) in sig.generics.iter().enumerate() {
+            let Some(t) = sol.get(k).copied().flatten().filter(|&t| !self.prog.has_param(t)) else { continue };
+            for b in bs.iter().filter(|b| b.contains('=') && crate::ast_summary::parse_fn_bound(b).is_none()) {
+                let tr = b.split('<').next().unwrap_or(b).trim();
+                for (name, syn) in crate::ast_summary::assoc_bindings(b) {
+                    let Ok(want) = self.prog.resolve_bound_g(&syn, &names, sig.self_ty) else { continue };
+                    if !self.prog.has_param(want) {
+                        continue;
+                    }
+                    // (the type's own impl first: normalize knows none where a blanket impl's parameters are not
+                    // solved by the type alone, clap_builder's `impl<F, T, E> TypedValueParser for F where F: Fn(&str)
+                    // -> Result<T, E>` beside its parsers' impls; and by the name last: that blanket impl's for a fn
+                    // pointer, and a placeholder's in a generic body, `<P as TypedValueParser>::Value#`)
+                    let concrete = |g: &Ty| !self.prog.has_param(*g);
+                    let got = self
+                        .prog
+                        .assoc_of_trait(t, &name, tr)
+                        .filter(concrete)
+                        .or_else(|| self.prog.normalize(t, tr, &name))
+                        .or_else(|| self.prog.assoc_of(t, &name).filter(concrete));
+                    // (on a copy: a match that fails part way leaves nothing behind)
+                    let mut s2 = sol.to_vec();
+                    if let Some(got) = got
+                        && self.prog.match_ty(want, got, &mut s2)
+                    {
+                        sol.copy_from_slice(&s2);
+                    }
+                }
+            }
+        }
+    }
+
     /// The parameters of a fn that only another parameter's Fn bound names (`F: FnOnce(A) -> Result<T>`), from what
     /// that one, solved, is called as: a closure's, a fn's or a fn pointer's parameters and result
     #[cold]
