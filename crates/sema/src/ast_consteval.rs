@@ -616,7 +616,15 @@ fn const_byte_storage(prog: &Program, ty: Ty, depth: u32) -> bool {
     }
 }
 
-fn const_transmute_storage(prog: &Program, e: &Expr, target: Ty, depth: u32) -> Option<R<DataVal>> {
+#[cold]
+fn const_transmute_storage(prog: &Program, mut e: &Expr, target: Ty, depth: u32) -> Option<R<DataVal>> {
+    loop {
+        match e {
+            Expr::Paren(inner) => e = inner,
+            Expr::Block(None, _, b) if let [crate::parse::Stmt::Expr(inner, false)] = b.stmts.as_slice() => e = inner,
+            _ => break,
+        }
+    }
     let Expr::Call(function, args) = e else { return None };
     let (Expr::Path(None, path), [source]) = (strip_parens(function), args.as_slice()) else { return None };
     if path.segs.last().is_none_or(|method| !method.args.is_empty()) {
@@ -646,24 +654,23 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         return Err("constant is too deeply nested".to_string());
     }
     let mut e = e;
-    let mut unsafe_block = false;
     // (parentheses, and a block of only its tail (`unsafe { &X }`): the expression inside)
     loop {
         match e {
             Expr::Paren(x) => e = x,
-            Expr::Block(None, is_unsafe, b) if b.stmts.len() == 1 && matches!(&b.stmts[0], crate::parse::Stmt::Expr(_, false)) => {
-                unsafe_block |= *is_unsafe;
-                let crate::parse::Stmt::Expr(x, _) = &b.stmts[0] else { unreachable!() };
+            Expr::Block(None, is_unsafe, b) if let [crate::parse::Stmt::Expr(x, false)] = b.stmts.as_slice() => {
+                if *is_unsafe && matches!(ty, Ty::Unit | Ty::Array(..) | Ty::Struct(_))
+                    && let Some(source) = const_transmute_storage(prog, x, ty, depth)
+                {
+                    let source = source?;
+                    v.bytes[off as usize..off as usize + source.bytes.len()].copy_from_slice(&source.bytes);
+                    v.relocs.extend(source.relocs.into_iter().map(|(at, target)| (off + at, target)));
+                    return Ok(());
+                }
                 e = x;
             }
             _ => break,
         }
-    }
-    if unsafe_block && let Some(source) = const_transmute_storage(prog, e, ty, depth) {
-        let source = source?;
-        v.bytes[off as usize..off as usize + source.bytes.len()].copy_from_slice(&source.bytes);
-        v.relocs.extend(source.relocs.into_iter().map(|(at, target)| (off + at, target)));
-        return Ok(());
     }
     if matches!(ty, Ty::Array(..) | Ty::Struct(_))
         && let Expr::MethodCall(receiver, name, generics, args, _) = e

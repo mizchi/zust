@@ -4,5 +4,5 @@ const WORD: u32 = 42;
 static STORAGE: [MaybeUninit<u8>; 8] = unsafe { core::mem::transmute(WORD) };
 
 fn main() {
-    assert_eq!(STORAGE.len(), 8);
+    println!("{}", unsafe { STORAGE[0].assume_init() });
 }
