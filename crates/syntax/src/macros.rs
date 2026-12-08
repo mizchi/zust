@@ -3078,7 +3078,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
                     if open == 0 || !sym(open - 1, b'#') {
                         break;
                     }
-                    macro_use |= attr == open + 3 && tk(open + 1) == b"macro_use";
+                    macro_use |= crate::srcmap::is_macro_use_attr(&text[toks[open].2..toks[attr - 1].1]);
                     attr = open - 1;
                 }
                 if macro_use {

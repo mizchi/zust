@@ -809,11 +809,15 @@ fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, 
         .and_then(|rest| rest.strip_prefix('=')).and_then(|value| cfg::str_value(cfg::blank_comments(value).trim()))
     {
         *path = Some(value);
-    } else if let Some(trailing) = attr.strip_prefix("r#").unwrap_or(attr).strip_prefix("macro_use")
-        && cfg::trim_trivia(trailing).is_empty()
-    {
+    } else if is_macro_use_attr(attr) {
         *macro_use = true;
     }
+}
+
+pub(crate) fn is_macro_use_attr(attr: &str) -> bool {
+    let attr = crate::cfg::trim_trivia(attr);
+    attr.strip_prefix("r#").unwrap_or(attr).strip_prefix("macro_use")
+        .is_some_and(|trailing| crate::cfg::trim_trivia(trailing).is_empty())
 }
 
 /// Diagnose malformed metadata in a module's written path attributes before using any path.
@@ -1252,6 +1256,17 @@ fn main() {}
         assert!(expanded.contains("42u32"), "{expanded}");
         assert!(!expanded.contains("81u32"), "{expanded}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_raw_macro_use_keeps_the_local_macro_in_scope() {
+        let source = format!(
+            "pub mod app {{ #[r#macro_use] mod local {{ macro_rules! report {{ () => {{ 42u32 }}; }} }}\n             fn main() {{ let value = report!(); }} }}{} macro_rules! report {{ () => {{ 81u32 }}; }}",
+            crate::macros::DEP_MACROS_MARKER,
+        );
+        let expanded = crate::macros::expand_with_crate_root(&source, None, &[], Some("app")).unwrap().unwrap();
+        assert!(expanded.contains("42u32"), "{expanded}");
+        assert!(!expanded.contains("81u32"), "{expanded}");
     }
 
     /// A line below `#[macro_use] mod m;` maps back to its own line of the file: the module's body is put in place
