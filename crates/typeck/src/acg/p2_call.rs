@@ -2244,10 +2244,11 @@ impl Cx<'_> {
                 }
             }
         }
-        // `s.get_unchecked(i)` / `get_unchecked_mut(a..)` (配列・スライス・Vec): `&s[i]` / `&mut s[a..]` (範囲は検査する)
+        // Lower unchecked indexing of arrays, slices, strings and Vecs through
+        // ordinary indexing, while requiring an unsafe context.
         if matches!(method, "get_unchecked" | "get_unchecked_mut") && margs.len() == 1 {
             let seq = match self.peek(recv).map(|t| self.strip_refs(t)) {
-                Some(Ty::Array(..) | Ty::Slice(_)) => true,
+                Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
                 Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
                 _ => false,
             };

@@ -5210,6 +5210,7 @@ impl Cx<'_> {
                 if t == Ty::Str {
                     return match name.as_str() {
                         "trim" | "as_str" => Some(Ty::Ref(false, intern(Ty::Str))),
+                        "get_unchecked" | "get_unchecked_mut" if args.len() == 1 => Some(Ty::Ref(name == "get_unchecked_mut", intern(Ty::Str))),
                         "starts_with" | "ends_with" | "contains" | "is_empty" => Some(Ty::Bool),
                         "len" => Some(Ty::Usize),
                         _ => None,
