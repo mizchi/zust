@@ -3883,9 +3883,9 @@ pub trait Iterator {
     {
         Cloned { iter: self }
     }
-    fn flat_map<U, B, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, F, U, B>
+    fn flat_map<U, B, F: FnMut(Self::Item) -> U, S>(self, f: F) -> FlatMap<Self, F, U, B, S>
     where
-        U: __Flat<__FlatItem = B>,
+        U: __Flat<__FlatItem = B, __FlatStorage = S>,
     {
         FlatMap { iter: self, f: f, cur: None, cursor: 0 }
     }
@@ -4704,16 +4704,17 @@ impl<I: Iterator + ?Sized> Iterator for Box<I> {
 // flat_map / flatten: 中身 (Vec / Option / Result / イテレータ) を順に回す。IntoIterator の代わりに __Flat
 pub trait __Flat {
     type __FlatItem;
+    type __FlatStorage;
 }
 
-pub struct FlatMap<I, F, U, B> {
+pub struct FlatMap<I, F, U, B, S> {
     iter: I,
     f: F,
-    cur: Option<U>,
+    cur: Option<S>,
     cursor: usize,
 }
 
-impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B> {
+impl<I: Iterator, F: FnMut(I::Item) -> U, U, B, S> Iterator for FlatMap<I, F, U, B, S> {
     type Item = B;
     fn next(&mut self) -> Option<B> {
         loop {
@@ -4737,7 +4738,7 @@ impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B>
 
 // (a Vec being gone through is reversed, its elements popped: the ones not taken are turned back before they are
 // dropped, so that they go first to last, as std's. The rest of `iter` goes first, as std's)
-impl<I, F, U, B> Drop for FlatMap<I, F, U, B> {
+impl<I, F, U, B, S> Drop for FlatMap<I, F, U, B, S> {
     fn drop(&mut self) {
         if let Some(u) = &mut self.cur {
             u.__flat_prep();

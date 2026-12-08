@@ -722,10 +722,9 @@ pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: cra
     cx.vtable_entries(vt.concrete, vt.object, layout, Sp::default())
 }
 
-/// A Result yields its Ok value once. Take the whole Result out of the
-/// iterator's current slot so the next call cannot yield it again.
-fn flat_result_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
-    use crate::parse::{Expr, Stmt};
+/// Select the storage operation for the concrete inner iterator.
+fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
+    use crate::parse::Stmt;
 
     let (owner, method) = match prog.names[body_id as usize].as_str() {
         "FlatMap::next" => ("FlatMap", "next"),
@@ -738,7 +737,32 @@ fn flat_result_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Op
         return None;
     }
     let Some(Ty::Ref(true, Ty::Struct(sid))) = sig.params.first() else { return None };
-    let Some(Ty::Struct(inner)) = prog.structs[*sid as usize].args.iter().rev().nth(1) else { return None };
+    let args = &prog.structs[*sid as usize].args;
+    let inner = if owner == "FlatMap" {
+        let [_, _, source, _, storage] = args.as_slice() else { return None };
+        if source != storage {
+            if method != "next" {
+                return None;
+            }
+            let body = "loop {
+                if let Some(inner) = &mut self.cur {
+                    if let Some(item) = inner.__flat_next(&mut self.cursor) { return Some(item); }
+                }
+                match self.iter.next() {
+                    Some(item) => self.cur = Some(IntoIterator::into_iter((self.f)(item))),
+                    None => return None,
+                }
+            }";
+            let mut item = f.clone();
+            item.block.stmts = vec![Stmt::Expr(crate::parse::parse_expr(body).ok()?, false)];
+            return Some(item);
+        }
+        source
+    } else {
+        args.get(1)?
+    };
+    // Take the whole Result out so that the next call cannot yield its Ok value again.
+    let Ty::Struct(inner) = inner else { return None };
     if prog.struct_index.get("Result") != Some(&prog.base_of(*inner)) {
         return None;
     }
@@ -789,8 +813,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     } else {
         f
     };
-    let flat_result = flat_result_body(prog, body_id, &sig, f);
-    let f = flat_result.as_ref().unwrap_or(f);
+    let flat_adapter = flat_adapter_body(prog, body_id, &sig, f);
+    let f = flat_adapter.as_ref().unwrap_or(f);
     // クロージャの本体: キャプチャ (名前, 変数の型, by-ref か, オフセット)
     let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
     if let Some(cd) = prog.closures.get(&body_id) {
