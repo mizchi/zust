@@ -788,7 +788,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env), fnmut_ret, where_bound) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.contains(&id), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id))
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id))
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -978,11 +978,16 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // parameter by a lifetime: what T must outlive for it (E0310, E0311, E0309))
     // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
     // (rg_env_bound_args), "lifetime may not live long enough")
-    if recheck || recheck_static || recheck_env {
+    if recheck || recheck_static.is_some() || recheck_env {
         let kept = |e: &String| {
+            // A generic function without a concrete instance can still contain an
+            // ordinary type mismatch (for example, assigning an integer to a String).
+            let concrete_mismatch = recheck_static == Some(false) && e.split_once("mismatched types: expected `")
+                .is_some_and(|(_, types)| !types.contains('#') && placeholder_mismatch(e, &[], &[]));
             (recheck && (e.contains("moved value") || e.contains("cannot move out")))
-                || (recheck_static && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
+                || (recheck_static.is_some() && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
+                || concrete_mismatch
         };
         let ok = r.is_ok();
         let mut e = match r {
@@ -991,7 +996,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         };
         // (the region check, where the T: 'static of the types is required; run again forced as compile's other
         // instances are)
-        if (recheck_static || recheck_env) && ok && e.as_ref().is_none_or(|e| !kept(e)) {
+        if (recheck_static.is_some() || recheck_env) && ok && e.as_ref().is_none_or(|e| !kept(e)) {
             if cx.rg.rerun && !force_rg {
                 *rerun_out = true;
             } else if let Err(re) = cx.rg_check() {

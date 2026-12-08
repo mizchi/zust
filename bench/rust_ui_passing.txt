@@ -440,6 +440,7 @@ check-pass	associated-types/size-of-assoc-type-output.rs
 run-pass	associated-types/sized-recursive-type-via-associated-type.rs
 compile-fail	associated-types/suggest-assoc-type-from-bounds.rs
 check-pass	associated-types/supertrait-bound-references-own-associated-type.rs
+compile-fail	associated-types/trait-with-supertraits-needing-sized-self.rs
 compile-fail	associated-types/unconstrained-lifetime-assoc-type.rs
 compile-fail	associated-types/unconstrained-lifetime-in-projection.rs
 check-pass	associated-types/unioned-keys-with-associated-type-23442.rs
@@ -3618,6 +3619,7 @@ check-pass	generic-associated-types/ice-add-outlives-bounds-unexpected-regions-1
 compile-fail	generic-associated-types/issue-101020.rs
 check-pass	generic-associated-types/issue-102333.rs
 compile-fail	generic-associated-types/issue-102335-gat.rs
+compile-fail	generic-associated-types/issue-119942-unsatisified-gat-bound-during-assoc-ty-selection.rs
 compile-fail	generic-associated-types/issue-47206-where-clause.rs
 check-pass	generic-associated-types/issue-58694-parameter-out-of-range.rs
 check-pass	generic-associated-types/issue-62326-parameter-out-of-range.rs
@@ -3746,6 +3748,7 @@ run-pass	generics/issue-2936.rs
 run-pass	generics/issue-333.rs
 compile-fail	generics/issue-59508-1.rs
 compile-fail	generics/issue-59508.rs
+compile-fail	generics/issue-61631-default-type-param-can-reference-self-in-trait.rs
 compile-fail	generics/issue-61631-default-type-param-cannot-reference-self.rs
 compile-fail	generics/issue-80512-param-reordering-with-defaults.rs
 compile-fail	generics/issue-83556.rs
@@ -3995,6 +3998,7 @@ compile-fail	impl-trait/in-trait/suggest-missing-item.rs
 compile-fail	impl-trait/in-trait/trait-more-generics-than-impl.rs
 compile-fail	impl-trait/in-trait/unconstrained-lt.rs
 check-pass	impl-trait/in-trait/variances-of-gat.rs
+compile-fail	impl-trait/in-trait/wf-bounds.rs
 check-pass	impl-trait/in-trait/where-clause.rs
 check-pass	impl-trait/inside-item-nested-in-anon-const.rs
 compile-fail	impl-trait/issues/infinite-impl-trait-issue-38064.rs
@@ -8904,6 +8908,7 @@ check-pass	trait-bounds/anonymous-parameters-13775.rs
 compile-fail	trait-bounds/apit-unsized.rs
 compile-fail	trait-bounds/argument-with-unnecessary-method-call.rs
 compile-fail	trait-bounds/deep-level-send-bound-check-issue-40827.rs
+compile-fail	trait-bounds/enum-unit-variant-trait-bound.rs
 compile-fail	trait-bounds/false-span-in-trait-bound-label.rs
 compile-fail	trait-bounds/fix-dyn-sized-fn-param-sugg.rs
 compile-fail	trait-bounds/for-binder-placement-error-39089.rs
@@ -9116,6 +9121,7 @@ check-pass	traits/issue-23003-overflow.rs
 run-pass	traits/issue-23003.rs
 run-pass	traits/issue-23825.rs
 check-pass	traits/issue-2611-3.rs
+compile-fail	traits/issue-28576.rs
 compile-fail	traits/issue-32963.rs
 compile-fail	traits/issue-33140.rs
 check-pass	traits/issue-33187.rs
