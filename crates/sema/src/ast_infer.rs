@@ -2813,6 +2813,11 @@ impl Inf<'_> {
                             segs.remove(0);
                         }
                         match Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) {
+                            Some(t) if t.is_int() && p.segs.len() == 2 && segs[1] == "saturating_add"
+                                && p.segs.iter().all(|seg| seg.args.is_empty()) && self.fn_by(p).is_none() =>
+                            {
+                                self.known(Ty::Fn(intern_fn(FnTy { params: vec![t, t], ret: t })))
+                            }
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
                             // (`char::UNICODE_VERSION`: a `(u8, u8, u8)`)
                             Some(Ty::Char) if segs.len() == 2 && segs[1] == "UNICODE_VERSION" => {

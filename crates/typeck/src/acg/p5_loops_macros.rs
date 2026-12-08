@@ -4019,6 +4019,20 @@ impl Cx<'_> {
         if let Some(id) = item {
             return self.fn_value(e, id, _expected);
         }
+        // An inherent integer operation can also be used as a function item.
+        if q.is_none() && let [owner, method] = p.segs.as_slice()
+            && method.name == "saturating_add" && owner.args.is_empty() && method.args.is_empty()
+            && Ty::prim(&owner.name).is_some_and(Ty::is_int)
+            && let Some(&id) = self.prog.index.get("__exr_int_saturating_add")
+        {
+            let integer = crate::parse::Ty::Path(None, Path { segs: vec![owner.clone()], ..p.clone() });
+            if self.parse_ty(&integer).is_ok_and(Ty::is_int) {
+                let mut shim = path_of("__exr_int_saturating_add");
+                shim.segs[0].args.push(GArg::Ty(integer));
+                let shim = self.keep_expr(Expr::Path(None, shim));
+                return self.fn_value(shim, id, _expected);
+            }
+        }
         if q.is_none() && let [owner, method] = p.segs.as_slice()
             && owner.name == "Box" && method.name == "from" && method.args.is_empty()
             && !self.prog.struct_index.contains_key("Box") && !self.prog.aliases.contains_key("Box")

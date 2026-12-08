@@ -288,6 +288,9 @@ pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) 
 fn __exr_default<T>() -> T {
     loop {}
 }
+fn __exr_int_saturating_add<T>(left: T, right: T) -> T {
+    left.saturating_add(right)
+}
 pub unsafe fn __core_read_volatile<T>(p: *const T) -> T {
     unsafe { p.read_volatile() }
 }
