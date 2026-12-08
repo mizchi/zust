@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796731609822,
+  "lastUpdate": 1796731617854,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -307231,6 +307231,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 91.989,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b5a57edf4deb6effeda7663fd2aef5c973fad8b3",
+          "message": "Default to zustc proc-macro workers for Linux x86-64 debug builds (#1519)\n\n* Use owned array iterator types during collect overload selection\n\n* Resolve blanket associated functions through the caller bound\n\n* Default to zustc proc-macro workers for Linux x86-64 debug builds\n\n* Reuse proc-macro workers before loading their sources\n\n* Render proc-macro worker output without FlatTree JSON\n\n* Restore missing stubs for cached nested proc macros",
+          "timestamp": "2026-12-08T20:55:17+09:00",
+          "tree_id": "03a4d8f87d9794b94c9531f7ccc2f55cfad45823",
+          "url": "https://github.com/mizchi/zust/commit/b5a57edf4deb6effeda7663fd2aef5c973fad8b3"
+        },
+        "date": 1796731616604,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75.862,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.965,
             "unit": "%"
           }
         ]
