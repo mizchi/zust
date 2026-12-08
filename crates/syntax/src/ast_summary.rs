@@ -5074,7 +5074,8 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         let lts: Vec<u8> = p.segs.last().map(|s| s.args.iter().filter_map(|a| if let crate::parse::GArg::Lifetime(l) = a { Some(code(l)) } else { None }).collect()).unwrap_or_default();
         r.trait_lts = lts;
     }
-    sm.impl_trait_lts = tr.as_ref().is_some_and(|(_, p)| crate::regions::path_names_lt(p));
+    // (or the self type writes one: `impl Tr<S> for Option<&'static str>`)
+    sm.impl_trait_lts = tr.as_ref().is_some_and(|(_, p)| crate::regions::path_names_lt(p) || crate::regions::names_lt(self_ty));
     sm.impl_head = tr.as_ref().filter(|(neg, _)| !*neg).and_then(|(_, p)| crate::regions::impl_head(g, self_ty, p));
     // (E0261: the header names only the lifetimes it declares; E0207: a lifetime parameter an associated type
     // names must be constrained by the self type or the trait)

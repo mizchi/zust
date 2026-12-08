@@ -1,0 +1,5 @@
+ValueRange { start: 3, end: 3 }
+ValueRange { start: 1, end: 18446744073709551615 }
+ValueRange { start: 2, end: 4 }
+ValueRange { start: 7, end: 9 }
+Some(ValueRange { start: 0, end: 18446744073709551615 })
