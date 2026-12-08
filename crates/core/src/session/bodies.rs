@@ -2,7 +2,7 @@
 //!
 //! A crate's build reads its dependencies' interfaces whole, but compiles the bodies of only the generic fns it calls.
 //! After a build, the bodies of the dependency fns no compiled fn called or referenced are recorded
-//! (`<crate>.bodies`, next to the crate's object). The next build of the crate replaces those bodies with a call of
+//! (`<crate>.bodies`, next to the crate's object). The next build of the crate replaces those bodies with
 //! `stub::DROPPED_BODY` before the text is prepared (Session::ws_source), so that every stage reads less. A fn the
 //! crate's code starts calling makes that build fail; it is then built again with every body
 //! (Session::build_one), and the record is written again.
