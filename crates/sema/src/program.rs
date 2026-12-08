@@ -751,6 +751,14 @@ struct ConstConstructor {
 }
 
 #[derive(Clone)]
+struct ConstPointerLayout {
+    signature: SigSyn,
+    element: usize,
+    count: usize,
+    align: bool,
+}
+
+#[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
     pub track_caller: FxSet<u32>,
@@ -1014,6 +1022,8 @@ pub struct Program {
     /// Associated const functions defined for specific instances of a generic type.
     const_fn_specializations: FxMap<String, ConstFnSpecializations>,
     const_constructors: FxMap<String, ConstConstructor>,
+    const_pointer_layouts: FxMap<String, ConstPointerLayout>,
+    early_const_fn_items: FxMap<String, SigSyn>,
     /// Same-named fns of separate trait impls for one type (`impl From<&str> for P`, `impl From<String> for P`):
     /// the first name → the candidates (later ones are named like `P::from#1`). The caller picks by argument types
     pub overloads: FxMap<String, Vec<u32>>,
@@ -2771,6 +2781,8 @@ impl Program {
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
             const_constructors: Default::default(),
+            const_pointer_layouts: Default::default(),
+            early_const_fn_items: Default::default(),
             overloads: Default::default(),
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
@@ -2866,6 +2878,14 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if let Some(name) = n.strip_suffix("#const-pointer-layout") {
+                    if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
+                        && let Some(layout) = Self::const_pointer_layout(sig, b)
+                    {
+                        p.const_pointer_layouts.insert(name.to_owned(), layout);
+                    }
+                    continue;
+                }
                 if let Some(name) = n.strip_suffix("#const-generic") {
                     let body = name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
                     p.const_generic_fns.insert(name.to_string(), (ps.clone(), body));
@@ -2967,6 +2987,15 @@ impl Program {
                     if !e.contains(&b) {
                         e.push(b);
                     }
+                }
+            }
+        }
+        if !p.const_pointer_layouts.is_empty() {
+            for (name, signature) in sums[..user.min(sums.len())].iter().flat_map(|sm| &sm.fns) {
+                if signature.impl_of.is_none() && signature.trait_of.is_none() && signature.generics.is_empty()
+                    && !signature.is_extern && !signature.foreign_abi && !signature.is_unsafe && signature.regions.is_none()
+                {
+                    p.early_const_fn_items.insert(name.clone(), signature.clone());
                 }
             }
         }
@@ -9784,6 +9813,16 @@ impl Program {
             return Err(format!("cannot find constant `{name}`"));
         };
         let e = self.const_initializer(name, &self.consts[ci as usize].expr)?;
+        // Evaluate a direct initializer, where both function names are item names.
+        if !self.const_pointer_layouts.is_empty() && !name.contains("::")
+            && (self.consts[ci as usize].ty == Ty::Usize || self.consts[ci as usize].ty == Ty::Unit
+                && self.early_syn.get(&ci).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Usize))
+            && let crate::parse::Expr::Call(function, args) = strip_parens(&e)
+            && let crate::parse::Expr::Path(None, path) = strip_parens(function)
+            && let Some(value) = self.eval_const_pointer_layout(path, args, depth + 1)
+        {
+            return Ok((value, It::of_ty(Ty::Usize)));
+        }
         // (evaluated as the declared type: an unsuffixed literal is one (`const M: u8 = !0;` is 255), and
         // `const A: u8 = 255 + 1;` overflows)
         let decl = It::of_ty(self.consts[ci as usize].ty);
@@ -10078,6 +10117,83 @@ impl Program {
     /// error, `!` and `<<` keep its bits (`!0u8` is 255, so `!0u8 as u16` is 255)
     pub(crate) fn eval_t(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
         self.eval_t_in(e, depth, want, None)
+    }
+
+    fn const_pointer_layout(signature: &SigSyn, source: &str) -> Option<ConstPointerLayout> {
+        let crate::parse::Expr::Block(None, false, body) = crate::parse::parse_expr(source).ok()? else { return None };
+        let (element, count, align) = crate::ast_summary::fn_pointer_array_layout(&body, source)?;
+        let [(first, first_bounds), (second, second_bounds)] = signature.generics.as_slice() else { return None };
+        let [TySyn::FnPtr(pointer)] = signature.params.as_slice() else { return None };
+        if !signature.is_const || signature.is_unsafe || signature.foreign_abi || !signature.preds.is_empty()
+            || !signature.hr_outlives.is_empty() || !signature.own_unsized.is_empty()
+            || signature.ret != TySyn::Prim(Ty::Usize) || pointer.last() != Some(&TySyn::Named(element.to_owned()))
+        {
+            return None;
+        }
+        let (element, count) = if first == element && first_bounds.is_empty() && second == count
+            && declared_const_param(second_bounds) == Some("usize")
+        {
+            (0, 1)
+        } else if second == element && second_bounds.is_empty() && first == count
+            && declared_const_param(first_bounds) == Some("usize")
+        {
+            (1, 0)
+        } else {
+            return None;
+        };
+        Some(ConstPointerLayout { signature: signature.clone(), element, count, align })
+    }
+
+    /// Evaluate a layout helper with an ordinary function item as its only argument.
+    #[cold]
+    fn eval_const_pointer_layout(
+        &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32,
+    ) -> Option<i128> {
+        use crate::parse::{Expr, GArg};
+        let ([function], [argument]) = (path.segs.as_slice(), args) else { return None };
+        let Expr::Path(None, item_path) = strip_parens(argument) else { return None };
+        let [item] = item_path.segs.as_slice() else { return None };
+        if path.global || item_path.global || !item.args.is_empty() || depth > 64 {
+            return None;
+        }
+        let layout = self.const_pointer_layouts.get(&function.name)?;
+        if function.args.len() != 2 {
+            return None;
+        }
+        let names: Vec<_> = layout.signature.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;
+        let item = self.early_const_fn_items.get(&item.name)?;
+        let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
+        let ret = self.resolve(&item.ret).ok()?;
+        let actual = Ty::Fn(intern_fn(FnTy { params, ret }));
+        let mut solved = [None; 2];
+        if self.has_param(actual) || ret.is_unsized() || !self.match_ty_exact(expected, actual, &mut solved) {
+            return None;
+        }
+        let element = solved[layout.element]?;
+        let GArg::Ty(written) = &function.args[layout.element] else { return None };
+        if !matches!(written, crate::parse::Ty::Infer) {
+            let written = crate::ast_types::tysyn(written, None).ok()?;
+            if self.resolve(&written).ok()? != element {
+                return None;
+            }
+        }
+        let length;
+        let count = match &function.args[layout.count] {
+            GArg::Const(value) => value,
+            GArg::Ty(ty) => {
+                length = crate::parse::parse_expr(&crate::parse::ty_text(ty)).ok()?;
+                &length
+            }
+            _ => return None,
+        };
+        let (count, kind) = self.eval_t(count, depth + 1, It::of_ty(Ty::Usize)).ok()?;
+        if kind.is_some_and(|kind| !kind.ptr || kind.signed) {
+            return None;
+        }
+        let count = u32::try_from(count).ok().filter(|&count| count < CONST_LEN_BASE)?;
+        let (size, align) = self.known_size_align(Ty::Array(intern(element), count), 0)?;
+        Some(i128::from(if layout.align { align.max(1) } else { size }))
     }
 
     fn eval_t_in(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
