@@ -1,20 +1,19 @@
-use super::{FnSig, HOLE, ITERATOR_ITEM, Program, R, declared_const_param, impl_trait_of, syn_has_assoc};
+use super::{FnSig, HOLE, ITERATOR_ITEM, Program, R, declared_const_param, syn_has_assoc};
 use crate::lexer::{ItemKind, SrcItem};
 use crate::types::{CONST_LEN_BASE, OPAQUE_FROM, OPAQUE_NESTED, OPAQUE_RET, Summary, Ty, TySyn};
 
 impl Program {
     pub(super) fn check_trait_signature_types(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> R<()> {
         for (mi, method) in self.sigs.iter().enumerate() {
+            let Some(implemented) = method.impl_trait.as_deref() else { continue };
             let Some(ii) = self.item_of[mi].map(|i| i as usize).filter(|&i| i < user) else { continue };
             let ItemKind::ImplMember(header) = items[ii].kind else { continue };
-            let Some(implemented) = method.impl_trait.as_deref() else { continue };
             let tr = implemented.split('<').next().unwrap_or(implemented).trim();
             let tr = tr.rsplit("::").next().unwrap_or(tr);
-            let name = method_name(&self.names[mi]);
             let user_trait = self.user_traits.contains(tr);
-            if !user_trait && !matches!((tr, name), ("From", "from") | ("Iterator", "next")) {
-                continue;
-            }
+            if !user_trait && !matches!(tr, "From" | "Iterator") { continue; }
+            let name = method_name(&self.names[mi]);
+            if !user_trait && !matches!((tr, name), ("From", "from") | ("Iterator", "next")) { continue; }
             let Some(declarations) = self.traits.get(tr) else { continue };
             let find = |name| declarations.iter().find(|&&di| method_name(&self.names[di as usize]) == name);
             let Some(&di) = find(name).or_else(|| {
@@ -24,7 +23,8 @@ impl Program {
             let decl = &self.sigs[di as usize];
             let name = method_name(&self.names[di as usize]);
             let ntrait = self.trait_params.get(tr).map_or(0, Vec::len);
-            let impl_params = &sums[header as usize].impl_generics;
+            let implementation_header = &sums[header as usize];
+            let impl_params = &implementation_header.impl_generics;
             let (Some(decl_own), Some(impl_own)) = (decl.generics.get(ntrait + 1..), method.generics.get(impl_params.len()..)) else { continue };
             if decl_own.len() != impl_own.len() || decl.generics.len().max(method.generics.len()) >= HOLE as usize {
                 continue;
@@ -45,8 +45,12 @@ impl Program {
                 continue;
             }
             let Some(self_ty) = method.self_ty else { continue };
-            let names: Vec<_> = impl_params.iter().map(|(name, _)| name.as_str()).collect();
-            let (_, Some(mut trait_args)) = impl_trait_of(self, items, sums, ii, &names) else { continue };
+            let mut trait_args = Vec::new();
+            if !implementation_header.impl_trait_args.is_empty() {
+                let names: Vec<_> = impl_params.iter().map(|(name, _)| name.as_str()).collect();
+                let Ok(args) = implementation_header.impl_trait_args.iter().map(|ty| self.resolve_g(ty, &names)).collect::<R<Vec<_>>>() else { continue };
+                trait_args = args;
+            }
 
             // The prelude models conversion with a simplified signature. Rust's From<T>
             // instead takes T and returns Self. Iterator::next has one well-defined projection.
@@ -66,25 +70,35 @@ impl Program {
                 continue;
             }
 
-            if self.fill_trait_type_defaults(tr, self_ty, &mut trait_args).is_err() || trait_args.len() != ntrait {
+            if trait_args.len() < ntrait && self.fill_trait_type_defaults(tr, self_ty, &mut trait_args).is_err() {
                 continue;
             }
-            if decl_own.iter().chain(impl_own).any(|(name, _)| name.starts_with("__impl")) {
+            if trait_args.len() != ntrait || decl_own.iter().chain(impl_own).any(|(name, _)| name.starts_with("__impl")) {
                 continue;
             }
             // Rebase the declaration onto the impl's parameters. Parameters introduced by
             // the method are rigid and correspond by position, not by name or use site.
-            let args: Vec<_> = std::iter::once(self_ty).chain(trait_args).chain(impl_own.iter().enumerate().map(|(i, (_, bounds))| {
+            let nargs = 1 + trait_args.len() + impl_own.len();
+            let arguments = std::iter::once(self_ty).chain(trait_args).chain(impl_own.iter().enumerate().map(|(i, (_, bounds))| {
                 let index = impl_params.len() + i;
                 if declared_const_param(bounds).is_some() {
                     Ty::Array(&Ty::Unit, CONST_LEN_BASE + index as u32)
                 } else {
                     Ty::Param(index as u8)
                 }
-            })).collect();
+            }));
+            let mut inline = [Ty::Unit; 6];
+            let remaining;
+            let args = if let Some(args) = inline.get_mut(..nargs) {
+                for (slot, ty) in args.iter_mut().zip(arguments) { *slot = ty; }
+                &*args
+            } else {
+                remaining = arguments.collect::<Vec<_>>();
+                &remaining
+            };
             let declaration = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, sig)| sig);
             let implementation = sums[ii].fns.first().map(|(_, sig)| sig);
-            let differs = |a, b| self.signature_type_differs(self.subst(a, &args), b, &method.generics, 0);
+            let differs = |a, b| self.signature_type_differs(self.subst(a, args), b, &method.generics, 0);
             let parameters = decl.params.iter().zip(&method.params).enumerate().skip(usize::from(decl.has_self));
             for (i, (&a, &b)) in parameters {
                 // Substitution can normalize an associated type using another impl of the
