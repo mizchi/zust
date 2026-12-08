@@ -458,9 +458,8 @@ pub fn items(src: &str) -> Vec<StubItem> {
     out
 }
 
-/// What a dropped body becomes: a call of a fn no crate defines, so that a build that type-checks or compiles a body
-/// it dropped fails (and is built again with every body) instead of compiling something else
-pub const DROPPED_BODY: &str = "__zust_dropped_body";
+/// Calling an integer literal fails whenever the compiler reaches a dropped body, independent of names in scope.
+pub const DROPPED_BODY: &str = "0u8()";
 
 /// The fns of an interface text, each with its place: the (0-based) line of its `fn` and its number among the fns on
 /// that line (macro output puts many on one line). A fn in a fn's body is not one (prep moves it out of the body); nor
@@ -563,7 +562,7 @@ fn body_places(s: &[u8], toks: &[Tok], close: &[usize]) -> Vec<((u32, u32), (usi
     out
 }
 
-/// The interface text src with the bodies of the fns whose place `drop` takes replaced by a call of DROPPED_BODY, their
+/// The interface text src with the bodies of the fns whose place `drop` takes replaced by DROPPED_BODY, their
 /// newlines kept (the lines of what follows do not move). Kept whatever `drop` says: the bodies of `const fn`s, of fns
 /// returning `impl Trait`, and of the fns of forwarding impls (body_places). (text, number of bodies dropped)
 pub fn drop_bodies_with_spans(src: &str, drop: &dyn Fn(u32, u32) -> bool, spans: Option<&mut MacroSpans>) -> (String, usize) {
@@ -582,7 +581,7 @@ pub fn drop_bodies_with_spans(src: &str, drop: &dyn Fn(u32, u32) -> bool, spans:
         let st = out.len();
         out.push(' ');
         out.push_str(DROPPED_BODY);
-        out.push_str("() ");
+        out.push(' ');
         out.extend(s[a..z].iter().filter(|&&c| c == b'\n').map(|_| '\n'));
         edits.push((a, z, out.len() - st));
         last = z;
@@ -636,15 +635,15 @@ mod tests {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// A dropped body becomes a call of DROPPED_BODY with its newlines; fns are placed by line and number on the line
+    /// A dropped body keeps its newlines; fns are placed by line and number on the line
     #[test]
     fn drop_bodies_by_place() {
         let src = "pub fn a<T>(x: T) -> T {\n    x\n}\nfn b() { 1 } fn c() { fn inner() {} 2 }\nfn d() {}\n";
         let (out, n) = drop_bodies_with_spans(src, &|l, o| (l, o) == (0, 0) || (l, o) == (3, 1), None);
         assert_eq!(n, 2, "{out}");
         assert_eq!(out.matches('\n').count(), src.matches('\n').count(), "{out}");
-        assert!(out.starts_with("pub fn a<T>(x: T) -> T { __zust_dropped_body() \n\n}"), "{out}");
-        assert!(out.contains("fn b() { 1 } fn c() { __zust_dropped_body() }"), "{out}");
+        assert!(out.starts_with("pub fn a<T>(x: T) -> T { 0u8() \n\n}"), "{out}");
+        assert!(out.contains("fn b() { 1 } fn c() { 0u8() }"), "{out}");
         // (an empty body is left as it is)
         let (_, n) = drop_bodies_with_spans(src, &|l, _| l == 4, None);
         assert_eq!(n, 0);
@@ -657,7 +656,7 @@ mod tests {
         let src = "pub const fn k() -> u8 { 1 }\nfn it() -> impl Iterator<Item = u8> { 0..1 }\nfn sp(&self) -> Option<(u8, Bomb<'_, impl FnOnce(&Self) -> u8>)> { None }\nimpl<'a, T: Tr> Tr for &'a T {\n    fn m(&self) { (**self).m() }\n}\nmacro_rules! mk { () => { fn made() { 3 } } }\nimpl Tr for S {\n    fn m(&self) { 4 }\n}\n";
         let (out, n) = drop_bodies_with_spans(src, &|_, _| true, None);
         assert_eq!(n, 1, "{out}");
-        assert!(out.contains("fn m(&self) { __zust_dropped_body() }") && out.contains("(**self).m()") && out.contains("fn made() { 3 }"), "{out}");
+        assert!(out.contains("fn m(&self) { 0u8() }") && out.contains("(**self).m()") && out.contains("fn made() { 3 }"), "{out}");
     }
 
     /// A pruned item takes its outer doc comments with it: one left before the end of a module documents nothing

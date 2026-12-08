@@ -2,7 +2,7 @@
 //!
 //! A crate's build reads its dependencies' interfaces whole, but compiles the bodies of only the generic fns it calls.
 //! After a build, the bodies of the dependency fns no compiled fn called or referenced are recorded
-//! (`<crate>.bodies`, next to the crate's object). The next build of the crate replaces those bodies with a call of
+//! (`<crate>.bodies`, next to the crate's object). The next build of the crate replaces those bodies with
 //! `stub::DROPPED_BODY` before the text is prepared (Session::ws_source), so that every stage reads less. A fn the
 //! crate's code starts calling makes that build fail; it is then built again with every body
 //! (Session::build_one), and the record is written again.
@@ -60,6 +60,15 @@ pub(super) fn text_fp(t: &str) -> Key {
 pub(super) fn err_line(e: &str) -> Option<usize> {
     let d = e.find(|c: char| !c.is_ascii_digit())?;
     (d > 0 && e[d..].starts_with(':')).then(|| e[..d].parse().ok()).flatten()
+}
+
+/// Whether a build that left bodies out and failed with an error at the combined source's `line` may have needed
+/// one: an error not in the crate's own `own_lines` lines (in a dependency's, where a body left out is, or at no
+/// line). An error in the crate's own lines is its own: the bodies left out are not compiled, and those it reads
+/// without compiling (stub::drop_bodies_with_spans) are kept, so it is the error a build with every body gives, shown
+/// without building again
+pub(super) fn may_need_a_body(line: Option<usize>, own_lines: usize) -> bool {
+    line.is_none_or(|l| l > own_lines)
 }
 
 impl BodyRecord {
@@ -326,6 +335,11 @@ mod tests {
         let need = used.needed(Some(20), &deps, &ranges);
         assert!(need.deps.values().all(|d| d.keep_all));
         assert_eq!(err_line("105:8: cannot infer"), Some(105));
+        // (an error in the crate's own lines (here 1..=50) is its own; one in a dependency's, or at no line, may need
+        // a body)
+        assert!(!may_need_a_body(Some(20), 50));
+        assert!(may_need_a_body(Some(105), 50));
+        assert!(may_need_a_body(None, 50));
         assert_eq!(err_line("crate `x`: 105:8"), None);
     }
 }

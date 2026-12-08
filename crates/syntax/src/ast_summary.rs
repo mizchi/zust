@@ -1178,6 +1178,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         symbol: symbol,
         is_extern: is_extern,
         extern_rust: false,
+        foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
         variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
@@ -5956,6 +5957,27 @@ pub fn marker_args(text: &str, in_fn: bool) -> u8 {
     m
 }
 
+/// The two array parameters and the operation of a const layout helper.
+pub fn fn_pointer_array_layout<'a>(body: &'a Block, source: &str) -> Option<(&'a str, &'a str, bool)> {
+    // The parser normalizes core/std paths. Require an absolute path in the original token text.
+    if !source.starts_with("{ :: core :: mem :: ") && !source.starts_with("{ :: std :: mem :: ") {
+        return None;
+    }
+    let [Stmt::Expr(Expr::Call(callee, args), false)] = body.stmts.as_slice() else { return None };
+    let Expr::Path(None, path) = callee.as_ref() else { return None };
+    let [root, module, query] = path.segs.as_slice() else { return None };
+    if !args.is_empty() || !matches!(root.name.as_str(), "core" | "std") || module.name != "mem" {
+        return None;
+    }
+    if !root.args.is_empty() || !module.args.is_empty() || !matches!(query.name.as_str(), "size_of" | "align_of") {
+        return None;
+    }
+    let [crate::parse::GArg::Ty(PTy::Array(element, length))] = query.args.as_slice() else { return None };
+    let (PTy::Path(None, element), Expr::Path(None, length)) = (element.as_ref(), length.as_ref()) else { return None };
+    let name = |path: &Path| !path.global && matches!(path.segs.as_slice(), [segment] if segment.args.is_empty());
+    (name(element) && name(length)).then(|| (&*element.segs[0].name, &*length.segs[0].name, query.name == "align_of"))
+}
+
 pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> {
     let mut sm = summarize_item(src, it, owner)?;
     let in_fn = !sm.fns.is_empty() && sm.structs.is_empty() && sm.enums.is_empty() && sm.unions.is_empty();
@@ -6066,6 +6088,16 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
         }
     }
     let mut sm = summarize(item, owner)?;
+    if owner.is_none()
+        && let ItemKind::Fn(sig, Some(body)) = &item.kind
+        && !sig.generics.params.is_empty()
+        && sig.quals.iter().any(|qualifier| qualifier == "const")
+        && matches!(sig.params.as_slice(), [(Pat::Wild, PTy::Fn(..))])
+        && fn_pointer_array_layout(body, &item.init_text).is_some()
+        && fn_quals(&text).split(',').all(|qualifier| matches!(qualifier, "p" | "eRust"))
+    {
+        sm.const_fns.push((format!("{}#const-pointer-layout", sig.name), vec![], item.init_text.clone()));
+    }
     if matches!(it.kind, LexKind::ImplHeader) && text.contains("fn") {
         sm.impl_fn_quals = fn_quals(&text);
     }

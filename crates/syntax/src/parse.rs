@@ -4547,6 +4547,10 @@ impl Parser<'_> {
     pub fn item(&mut self) -> R<Item> {
         let attr_start = self.i;
         let attrs = self.attrs()?;
+        if !attrs.is_empty() && (self.is_close() || self.at_end()) {
+            let attr = &self.toks[attr_start];
+            return Err(format!("{}:{}: expected item after attributes", attr.line, attr.col + 1));
+        }
         let (line, col) = self.tok(0).map(|t| (t.line, t.col)).unwrap_or_default();
         let vis = self.vis()?;
         self.init_text = String::new();
@@ -4915,6 +4919,9 @@ impl Parser<'_> {
             }
             "const" => {
                 self.i += 1;
+                if self.in_extern {
+                    return Err(self.err_plain("extern items cannot be `const`"));
+                }
                 let n = if self.eat_ident("_") { "_".to_string() } else { self.ident()? };
                 // (no type before the value, `const FOO = 1;` / `const FOO: = 1;`: rustc's error after the name or the
                 // colon, reported after the parse as its type check reports it)

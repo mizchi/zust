@@ -3930,7 +3930,12 @@ impl Cx<'_> {
                 // default it replaces)
                 if p.segs.len() >= 2 {
                     let tseg = &p.segs[p.segs.len() - 2];
-                    match self.blanket_const(t, Some(&tseg.name), Some(&tseg.args), &last.name) {
+                    let arguments: Option<Vec<_>> = tseg.args.iter().filter_map(|argument| match argument {
+                        GArg::Ty(ty) => Some(crate::ast_types::tysyn(ty, None).ok()),
+                        GArg::Const(value) => Some(crate::ast_types::const_arg_syn(value).ok()),
+                        _ => None,
+                    }).collect();
+                    match self.blanket_const(t, Some(&tseg.name), arguments.as_deref(), &last.name) {
                         Some(Ok(ci)) => return self.const_value(e, ci, _expected),
                         Some(Err(())) => return unsupported_path(Some(q), p),
                         None => {}
@@ -4436,7 +4441,7 @@ impl Cx<'_> {
     /// `impl<T> A for T` and `impl<T> B for T`, or one trait's with other arguments, `impl<T> Pick<u8> for T` and `..
     /// Pick<u16> ..`), the one whose trait arguments the path writes (args), else none: Some(Err) for a path that
     /// names the trait, None for one that does not
-    pub(crate) fn blanket_const(&self, t: Ty, tr: Option<&str>, args: Option<&[crate::parse::GArg]>, n: &str) -> Option<Result<u32, ()>> {
+    fn blanket_const(&self, t: Ty, tr: Option<&str>, want: Option<&[crate::types::TySyn]>, n: &str) -> Option<Result<u32, ()>> {
         if self.prog.blanket_consts.is_empty() {
             return None;
         }
@@ -4448,18 +4453,6 @@ impl Cx<'_> {
             }
             found.push(ci);
         }
-        // (the trait's arguments the path writes, as an impl's: `<() as Pick<u16>>::C`)
-        // (a const argument as the impl's summary keeps it, `[(); 3]` of `PickN<(), 3>`: `PickN<(), 4>` is not `impl<T>
-        // PickN<T, 3> for T`'s)
-        let want: Option<Vec<crate::types::TySyn>> = args.and_then(|a| {
-            a.iter()
-                .filter_map(|a| match a {
-                    crate::parse::GArg::Ty(t) => Some(crate::ast_types::tysyn(t, None).ok()),
-                    crate::parse::GArg::Const(e) => Some(crate::ast_types::const_arg_syn(e).ok()),
-                    _ => None,
-                })
-                .collect()
-        });
         // (argument by argument: one of the impl's that names its parameter tells nothing here (`impl<T> Pick<T, u8> for
         // T`), the others are the path's (`<() as Pick<(), u16>>::C` is not that impl's))
         // (the arguments both write, by place: those one of them leaves to the trait's defaults are not compared;
@@ -4468,7 +4461,7 @@ impl Cx<'_> {
             let (_, g, bargs) = &self.prog.blanket_consts[ci];
             let names_g = |b: &crate::types::TySyn| format!("{b:?}").contains(&format!("Named({g:?})"));
             let differ = |w: &crate::types::TySyn, b: &crate::types::TySyn| matches!((self.prog.resolve_g(w, &[]), self.prog.resolve_g(b, &[])), (Ok(x), Ok(y)) if x != y);
-            want.as_ref().is_none_or(|w| w.iter().zip(bargs).all(|(w, b)| w == b || names_g(b) || !differ(w, b)))
+            want.is_none_or(|w| w.iter().zip(bargs).all(|(w, b)| w == b || names_g(b) || !differ(w, b)))
         };
         if found.len() > 1 {
             if tr.is_none() {
@@ -4547,7 +4540,7 @@ impl Cx<'_> {
 
     /// Different traits can index the same associated constant under separate qualified keys.
     #[cold]
-    fn const_from_bounds(&self, owner: &str, name: &str, bounds: &[String]) -> Option<u32> {
+    fn const_from_bounds(&self, owner: &str, ty: Option<Ty>, name: &str, bounds: &[String]) -> Option<Result<u32, ()>> {
         let mut pending: Vec<&str> = bounds.iter().map(String::as_str).collect();
         let mut seen = Vec::new();
         let mut found = None;
@@ -4558,15 +4551,23 @@ impl Cx<'_> {
                 continue;
             }
             seen.push(tr);
-            if let Some(&ci) = self.prog.const_index.get(&format!("{owner} as {tr}::{name}")) {
+            let constant = self.prog.const_index.get(&format!("{owner} as {tr}::{name}")).copied().map(Ok)
+                .or_else(|| {
+                    let ty = ty.filter(|_| !self.prog.blanket_consts.is_empty())?;
+                    let (_, arguments) = crate::ast_summary::bound_args(bound)?;
+                    self.blanket_const(ty, Some(tr), Some(&arguments), name)
+                })
+                .or_else(|| self.prog.const_index.get(&format!("{tr}::{name}")).copied().map(Ok));
+            if let Some(constant) = constant {
+                let Ok(ci) = constant else { return Some(Err(())) };
                 if found.is_some_and(|previous| previous != ci) {
-                    return None;
+                    return Some(Err(()));
                 }
                 found = Some(ci);
             }
             pending.extend(self.prog.trait_supers.get(tr).into_iter().flatten().map(String::as_str));
         }
-        found
+        found.map(Ok)
     }
 
     pub(crate) fn const_of_inner(&self, e: &Expr) -> Option<u32> {
@@ -4637,9 +4638,9 @@ impl Cx<'_> {
             }?;
             if let Some((bounds, _)) = bounds
                 && self.prog.const_by_last.get(&n).is_some_and(|items| items.len() > 1)
-                && let Some(ci) = self.const_from_bounds(&base, &n, bounds)
+                && let Some(constant) = self.const_from_bounds(&base, ty, &n, bounds)
             {
-                return Some(ci);
+                return constant.ok();
             }
             if let Some(&ci) = self.prog.const_index.get(&format!("{base}::{n}")) {
                 return Some(ci);
@@ -4687,16 +4688,30 @@ impl Cx<'_> {
                 if let Some(b) = self.blanket_const(t, None, None, &n) {
                     return b.ok();
                 }
+                let in_scope = self.traits_in_scope();
+                let crate_of = |item: u32| self.prog.item_crate.get(item as usize).copied().filter(|&id| id != u32::MAX);
+                let caller_crate = self.prog.item_of.get(self.root as usize).copied().flatten().and_then(crate_of);
                 let mut found = None;
+                let mut ambiguous = false;
                 for &ci in self.prog.const_by_last.get(&n).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    let name = &self.prog.consts[ci as usize].name;
+                    let constant = &self.prog.consts[ci as usize];
+                    let name = &constant.name;
                     let Some(head) = name.strip_suffix(n.as_str()).and_then(|x| x.strip_suffix("::")) else { continue };
                     if self.prog.trait_decls.contains(head) {
                         if self.prog.implements(t, head) {
-                            if found.is_some() {
-                                return None;
+                            let priority = if in_scope.is_some_and(|traits| traits.iter().any(|tr| tr == head)) {
+                                2
+                            } else {
+                                u8::from(caller_crate.is_some() && caller_crate == crate_of(constant.item))
+                            };
+                            match found {
+                                Some((previous, _)) if previous == priority => ambiguous = true,
+                                Some((previous, _)) if previous > priority => {}
+                                _ => {
+                                    found = Some((priority, ci));
+                                    ambiguous = false;
+                                }
                             }
-                            found = Some(ci);
                         }
                         continue;
                     }
@@ -4706,7 +4721,7 @@ impl Cx<'_> {
                         return None;
                     }
                 }
-                return found;
+                return (!ambiguous).then_some(found).flatten().map(|(_, ci)| ci);
             }
             // (a type named as written, `u8::C` / `S::C`, of a blanket impl's const: as for a type parameter's)
             if ty.is_none() && !self.prog.blanket_consts.is_empty() {

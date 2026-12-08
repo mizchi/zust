@@ -6495,7 +6495,11 @@ impl Cx<'_> {
         }
         // (the reborrows the region check found must outlive the function)
         if self.rg.on && !self.rg.rerun && self.rg.closure.is_none() {
-            let loan = |p: usize| bk.loan_of.get(&p).or_else(|| bk.recv_loans.get(&p)).copied();
+            // (a receiver's borrow (RECV_KEY): its loan, of the call; else the borrow of the expression at the address)
+            let loan = |p: usize| {
+                let (k, recv) = (p & !super::regionck::RECV_KEY, p & super::regionck::RECV_KEY != 0);
+                if recv { bk.recv_loans.get(&k).or_else(|| bk.loan_of.get(&k)) } else { bk.loan_of.get(&k).or_else(|| bk.recv_loans.get(&k)) }.copied()
+            };
             let mut f: Vec<u32> = self.rg.forever().into_iter().filter_map(loan).collect();
             f.sort_unstable();
             f.dedup();

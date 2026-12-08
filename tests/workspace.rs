@@ -2460,6 +2460,7 @@ pub fn thrice<T: Clone + std::fmt::Debug>(x: T) -> String {
 }
 pub fn opaque<T: Clone>(x: T) -> impl Iterator<Item = T> { std::iter::repeat(x).take(2) }
 pub fn spare<T: Clone>(x: T) -> Vec<T> { vec![x.clone(), x] }
+pub fn __zust_dropped_body() -> String { String::from("original name") }
 pub struct Wrap<T>(pub T);
 impl<T: std::fmt::Display> Wrap<T> {
     pub fn show(&self) -> String { format!("<{}>", self.0) }
@@ -2474,25 +2475,29 @@ impl<T: std::fmt::Display> Wrap<T> {
         session.build_workspace(&crates, &target).map(|rep| rep.crates.into_iter().find(|(n, _)| n == "app").unwrap().1)
     };
     // (`later` names the fns v2 calls, so that they are not pruned, but is not compiled: their bodies are left out)
-    let v1 = "fn main() { let (a, b) = helper::twice(1u8); println!(\"{a} {b} {}\", helper::Wrap(3).show()); }\n\
+    // The dependency can use the name of the earlier placeholder as an ordinary function.
+    let v1 = "fn main() { let (a, b) = helper::twice(1u8); println!(\"{a} {b} {} {}\", helper::Wrap(3).show(), helper::__zust_dropped_body()); }\n\
               #[allow(dead_code)]\nfn later() -> String { helper::spare(0u8); helper::thrice(1u8) + &helper::Wrap(2).unused() }\n";
     let r = build(v1).unwrap();
     assert_eq!(r.bodies_dropped, 0, "{r:?}");
     let r = build(&format!("{v1}// edited\n")).unwrap();
     assert!(r.bodies_dropped >= 3 && !r.bodies_retried, "{r:?}");
-    assert_eq!(run(&target.join("app"), &dir, 0).0, "1 1 <3>\n");
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "1 1 <3> original name\n");
     // (a fn whose body the last build left out)
-    let v2 = "fn main() { println!(\"{} {}\", helper::thrice(7u8), helper::Wrap('x').unused()); }\n\
+    let v2 = "fn main() { println!(\"{} {} {}\", helper::thrice(7u8), helper::Wrap('x').unused(), helper::__zust_dropped_body()); }\n\
               #[allow(dead_code)]\nfn later() { helper::spare(0u8); }\n";
     let r = build(v2).unwrap();
     assert!(r.bodies_retried, "{r:?}");
-    assert_eq!(run(&target.join("app"), &dir, 0).0, "777 [x]\n");
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "777 [x] original name\n");
     let r = build(&format!("{v2}// edited\n")).unwrap();
     assert!(r.bodies_dropped >= 1 && !r.bodies_retried, "{r:?}");
-    assert_eq!(run(&target.join("app"), &dir, 0).0, "777 [x]\n");
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "777 [x] original name\n");
     // (`spare` is left out still: while the dependency's text is the same, the bodies left out only become fewer)
-    // (an error of the crate's own code: the one shown is the build's with every body)
+    // (an error of the crate's own code: shown from the build that left bodies out, as a build with every body shows it)
     let e = build("fn main() { let x: u8 = helper::thrice(7u8); println!(\"{x}\"); }\n").unwrap_err();
-    assert!(e.contains("app.rs:1:") && !e.contains("__zust_dropped_body"), "{e}");
+    assert!(e.contains("app.rs:1:") && e.contains("mismatched types"), "{e}");
+    std::fs::write(&app, "fn main() { let x: u8 = helper::thrice(7u8); println!(\"{x}\"); }\n").unwrap();
+    let all = Session::new(Options { no_cache: true, ..Options::default() }).build_workspace(&crates, &target).unwrap_err();
+    assert_eq!(e, all);
     std::fs::remove_dir_all(dir).unwrap();
 }

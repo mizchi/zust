@@ -13,18 +13,18 @@ LSP session	10.0865	1	61c00e5b
 traits check	1184.104	0.5	32f97bd8
 traits edit	304.6	0.5	ef4341ab
 crates no-op	3.019	2	dcfe6354
-crates edit	322.821	0.5	828abedf
+crates edit	319.772	0.5	9d4d6d0e
 patterns check	786.143	0.5	fb2bb6ae
 patterns edit	260.428	0.5	808cef83
 rw errors no-op	10.725	2	dcfe6354
-rw errors edit-app	490.833	0.5	fb2bb6ae
+rw errors edit-app	488.16	0.5	9d4d6d0e
 rw errors edit-type	629.012	0.5	fb2bb6ae
 rw derive no-op	13.696	2	dcfe6354
 rw derive edit-app	11451.081	0.5	fb2bb6ae
-rw derive edit-type	12213.529	0.5	8112109b
+rw derive edit-type	9986.136	0.5	9d4d6d0e
 rw async no-op	19.996	2	ec3c2e34
-rw async edit-app	19306.676	0.5	ccb0a1b0
-rw async edit-type	19306.341	0.5	ccb0a1b0
+rw async edit-app	16935.345	0.5	9d4d6d0e
+rw async edit-type	16636.929	0.5	9d4d6d0e
 rw service no-op	39.305	2	ec3c2e34
-rw service edit-app	39607.17	0.5	ccb0a1b0
-rw service edit-type	39636.254	0.5	ccb0a1b0
+rw service edit-app	31635.361	0.5	9d4d6d0e
+rw service edit-type	30849.117	0.5	9d4d6d0e

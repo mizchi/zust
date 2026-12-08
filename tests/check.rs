@@ -2,6 +2,50 @@
 use zustc::{Options, Session};
 
 #[test]
+fn doc_attributes_validate_aliases_and_follow_lint_levels() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "#![deny(invalid_doc_attributes)]\n#[allow(invalid_doc_attributes)]\n#[doc(unknown)]\npub fn item() {}\nfn main() {}",
+        "#![deny(invalid_doc_attributes)]\n#[allow(invalid_doc_attributes)] mod nested { #[doc(unknown)] pub fn item() {} }\nfn main() {}",
+        "#![deny(invalid_doc_attributes)]\n#[cfg(any())] #[doc(unknown)] pub fn item() {}\nfn main() {}",
+        "#![deny(unused_attributes)]\n#[allow(unused_attributes)]\n#[doc(alias = \"lookup\", alias(\"lookup\"))]\npub fn item() {}\nfn main() {}",
+        "macro_rules! compile_error { ($message:literal) => { \"generated docs\" } }\n#[doc = compile_error!(\"shadowed\")] pub fn item() {}\nfn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    for (source, line, message) in [
+        ("#![deny(invalid_doc_attributes)]\n#[doc(unknown)] mod nested {}\nfn main() {}", 2, "unknown `doc` attribute"),
+        ("#![deny(invalid_doc_attributes)]\n#[cfg_attr(all(), doc(test(unknown)))] pub fn item() {}\nfn main() {}", 2, "unknown `doc(test)` attribute"),
+        ("#![allow(invalid_doc_attributes)]\n#[doc(alias(5))] pub struct Item;\nfn main() {}", 2, "expected a string literal"),
+        ("#[doc(alias = \"Item\")] pub struct Item;\nfn main() {}", 1, "same as the item's name"),
+        ("#![deny(unused_attributes)]\n#[doc(alias = \"find me\")]\n#[doc(alias(\"find me\"))] pub struct Item;\nfn main() {}", 3, "doc alias is duplicated"),
+        ("#[doc = compile_error!(\"invalid docs\")] pub fn item() {}\nfn main() {}", 1, "invalid docs"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn extern_items_are_parsed_before_configuration() {
+    let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("fn main() {}\n#[cfg(any())]\nextern \"C\" {\n    const X: u8;\n}", 4, "extern items cannot be `const`"),
+        ("fn main() {}\nextern \"C\" {\n    #[cfg(any())]\n    #[allow(dead_code)]\n}", 3, "expected item after attributes"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() {}\nextern \"C\" { #[cfg(any())] static X: u8; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn generic_ordering_uses_the_rhs_from_its_bound() {
     let source = r#"use std::cmp::Ordering;
 struct Score(i32);
@@ -1524,6 +1568,65 @@ fn associated_type_feature_gates() {
         "trait T { type Result; } struct S; impl T for S { type Result = u8; }\nfn main() {}",
     ] {
         assert!(session.check(input).is_empty(), "{input}");
+    }
+}
+
+#[test]
+fn receiver_types_follow_the_declared_self() {
+    let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let valid = r#"use std::{pin::Pin, rc::Rc, sync::Arc};
+struct Owner<T>(T);
+type Owned<T> = Box<Rc<Arc<T>>>;
+trait Trait {
+    fn pinned(self: Pin<Box<Self>>);
+}
+impl<T> Trait for Owner<T> {
+    fn pinned(self: Pin<Box<Self>>) {}
+}
+impl<T> Owner<T> {
+    fn owned(self: Owned<Self>) {}
+    fn nested(self: &&Self) {}
+}
+trait Input { type Output; }
+struct Flatten<F, O>(F, O);
+trait Status {
+    fn status(&self);
+    fn projection(self: Pin<&Self>);
+}
+impl<F: Input> Status for Flatten<F, F::Output> {
+    fn status(&self) {}
+    fn projection(self: Pin<&Self>) {}
+}
+fn main() {}
+"#;
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let raw = "struct S;\nimpl S { fn invalid(self: *const Self) {} }\nfn main() {}";
+    let invalid = "trait Test<T> {\n    fn invalid(self: T);\n}\nfn main() {}";
+    let wrapper = r#"struct Wrapper<T: ?Sized>(Box<T>);
+impl<T: ?Sized> std::ops::Deref for Wrapper<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &*self.0 }
+}
+struct S;
+impl S { fn invalid(self: Box<Wrapper<Self>>) {} }
+fn main() {}
+"#;
+    let trait_wrapper = wrapper.replace("impl S { fn invalid(self: Box<Wrapper<Self>>) {} }",
+        "trait Method { fn invalid(self: Box<Wrapper<Self>>); }");
+    let invalid_projection = "trait Input { type Output; }\nstruct Flatten<F, O>(F, O);\nimpl<F: Input> Flatten<F, F::Output> {\n    fn invalid(self: Box<Flatten<u8, F::Output>>) {}\n}\nfn main() {}";
+    for (source, line, message) in [
+        (raw, 2, "without the `arbitrary_self_types_pointers` feature"),
+        (invalid, 2, "invalid `self` parameter type: `T`"),
+        (wrapper, 7, "without the `arbitrary_self_types` feature"),
+        (&trait_wrapper, 7, "without the `arbitrary_self_types` feature"),
+        (invalid_projection, 4, "invalid `self` parameter type"),
+    ] {
+        let errors = check(source);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].line, line, "{errors:?}");
+        assert!(errors[0].msg.contains(message), "{errors:?}");
     }
 }
 

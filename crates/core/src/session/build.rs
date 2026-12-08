@@ -2282,7 +2282,8 @@ impl Session {
         }
         let mut r = BuildReport::default();
         // (the dependency bodies the last build reached none of are left out (session/bodies.rs). If one was needed,
-        // or anything else fails, the crate is built again with every body: an error comes from that build)
+        // or an error is not in the crate's own lines, the crate is built again with every body: an error comes from
+        // that build. One in its own lines is the crate's, shown at once (bodies::may_need_a_body))
         let bp = out_dir.join(format!("{}.bodies", c.name).as_str());
         let record = (!self.opts.no_cache && bodies::enabled()).then(|| bodies::BodyRecord::read(bp.as_path()));
         let all = bodies::BodyRecord::default();
@@ -2308,7 +2309,7 @@ impl Session {
                     r.bodies_dropped = dropped;
                     break x;
                 }
-                Err((line, e)) if dropped > 0 => {
+                Err((line, e)) if dropped > 0 && bodies::may_need_a_body(line, self.ctx.own_lines as usize) => {
                     if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
                         eprintln!("crate `{}`: built again with every dependency body: {e}", c.name);
                     }

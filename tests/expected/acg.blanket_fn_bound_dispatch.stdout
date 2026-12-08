@@ -1,0 +1,8 @@
+Ok("true")
+Ok("false/3")
+Err("invalid digit found in string")
+Ok("12/3")
+Ok(true)
+Ok(201)
+Ok(true)
+Ok("7")
