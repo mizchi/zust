@@ -461,6 +461,22 @@ fn main() {
 }
 
 #[test]
+fn well_formed_trait_bounds_check_type_arguments() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Requires<T: Eq + ?Sized> {}\n\
+                  fn check<A, T: PartialEq + Eq>()\n\
+                      where A: Requires<T> {}\n\
+                  trait Caller: Eq { fn call<A>() where A: Requires<Self> {} }\n\
+                  fn main() {}\n";
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replace("PartialEq + Eq", "PartialEq"));
+    assert!(errors.iter().any(|error| error.line == 3 && error.msg.contains("T: Eq") && error.msg.contains("E0277")), "{errors:?}");
+    let errors = check(&source.replace("Caller: Eq", "Caller"));
+    assert!(errors.iter().any(|error| error.line == 4 && error.msg.contains("Self: Eq") && error.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
 fn well_formed_types_use_blanket_impls_for_parameters() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"
