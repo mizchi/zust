@@ -1573,6 +1573,41 @@ fn from_impls_of_one_type_in_two_crates_link() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn inherent_and_consumer_trait_methods_keep_distinct_symbols() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_ws_inherent_and_trait_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib fields fields.rs\nbin app app.rs fields\n").unwrap();
+    std::fs::write(dir.join("fields.rs"), r#"
+pub struct Fields(pub usize);
+impl Fields {
+    pub fn len(&self) -> usize { self.0 }
+}
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+trait Len {
+    fn len(&self) -> usize;
+}
+impl Len for fields::Fields {
+    fn len(&self) -> usize { Self::len(self) + 1 }
+}
+fn main() {
+    let fields = fields::Fields(6);
+    println!("{} {}", fields.len(), Len::len(&fields));
+}
+"#).unwrap();
+
+    let target = dir.join("target");
+    let crates = read_workspace(&workspace).unwrap();
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0), ("6 7\n".to_string(), String::new(), Some(0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A `#![no_std]` library that uses std all the same (`extern crate std;`, as proc-macro2 does): its panics in a std
 /// program print their messages, a formatted one too, as rustc's build does. The prelude left the trap runtime and
 /// the formatted panic out of every build whose text said `no_std`, so its overflow ended the program by a silent

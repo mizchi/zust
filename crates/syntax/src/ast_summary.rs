@@ -1106,6 +1106,11 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             let t: String = t.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             format!("{t}.")
         }
+        // A trait in the consumer's root can be unqualified even when its receiver
+        // comes from another crate. Its impl still needs its own symbol.
+        Some((t, _, base)) if !t.contains("__") && base.split_once("__").is_some_and(|(prefix, _)| !prefix.is_empty()) => {
+            format!("{t}.")
+        }
         _ => String::new(),
     };
     let symbol = match owner {
