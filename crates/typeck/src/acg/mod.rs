@@ -5576,6 +5576,8 @@ impl Cx<'_> {
                         }
                     }
                     if let Some(i) = by_ty(t, &p.segs[1].name) {
+                        // A default trait body can call impls for distinct instances of the same type.
+                        let i = if g == "Self" { self.prog.fn_for_self_ty(i, t) } else { i };
                         return Some((i, &self.prog.sigs[i as usize]));
                     }
                     // (still a parameter (`T::identity(t)` in a generic body): the one trait fn of that name, as
