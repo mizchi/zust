@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796759729098,
+  "lastUpdate": 1796759736428,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -316386,6 +316386,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e6875fbc954c23efd045419dd64e71b34456343d"
         },
         "date": 1796759109487,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 82.609,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 95.238,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.797,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c9658ab3bb6a8014121c8512ab72860bbf958c25",
+          "message": "Keep the KPI baseline available throughout a workflow run (#1569)\n\nRestore the baseline during planning and pass it to report as a run artifact. Continue measuring and caching the base when its cache entry is absent.",
+          "timestamp": "2026-12-09T04:36:58+09:00",
+          "tree_id": "c334b655551a0adeedc300821de320fe0153728b",
+          "url": "https://github.com/mizchi/zust/commit/c9658ab3bb6a8014121c8512ab72860bbf958c25"
+        },
+        "date": 1796759735363,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
