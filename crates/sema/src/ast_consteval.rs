@@ -665,18 +665,52 @@ fn const_transmute_storage(prog: &Program, mut e: &Expr, target: Ty, depth: u32)
     if !intrinsic || !const_byte_storage(prog, target, 0) {
         return None;
     }
-    let Expr::Path(None, source_path) = strip_parens(source) else { return None };
-    let source_def = &prog.consts[*prog.const_index.get(ident(source_path)?)? as usize];
-    if source_def.stat.is_some() {
-        return None;
-    }
-    let source_ty = source_def.ty;
+    let constructor;
+    let (source_ty, source) = if let Expr::Path(None, source_path) = strip_parens(source) {
+        let source_def = &prog.consts[*prog.const_index.get(ident(source_path)?)? as usize];
+        if source_def.stat.is_some() {
+            return None;
+        }
+        (source_def.ty, source)
+    } else {
+        let (ty, path) = prog.const_callable_constructor(source, depth + 1)?;
+        constructor = callable_constructor_body(prog, path, ty, depth + 1)?;
+        (ty, &constructor)
+    };
     let (source_size, _) = prog.known_size_align(source_ty, 0)?;
     let (target_size, _) = prog.known_size_align(target, 0)?;
     if source_size != target_size {
         return Some(Err("cannot transmute between types of different sizes (E0512)".into()));
     }
     Some(eval_at(prog, source, source_ty, depth + 1))
+}
+
+fn callable_constructor_body(prog: &Program, path: &Path, ty: Ty, depth: u32) -> Option<Expr> {
+    let Ty::Struct(_) = ty else { return None };
+    let name = prog.const_fn_name(path)?;
+    let id = prog.fn_for_self_ty(*prog.index.get(name)?, ty);
+    let signature = &prog.sigs[id as usize];
+    let (parameters, body) = prog.const_fns.get(&prog.names[id as usize])?;
+    if !signature.is_const || signature.is_unsafe || signature.impl_trait.is_some()
+        || !signature.params.is_empty() || !parameters.is_empty()
+    {
+        return None;
+    }
+    let mut inferred = vec![None; signature.generics.len()];
+    if !signature.self_ty.is_some_and(|owner| prog.match_ty_exact(owner, ty, &mut inferred))
+        || !prog.impl_sized_args_fit(id, &inferred) || !prog.impl_bounds_hold(id, ty)
+    {
+        return None;
+    }
+    let inferred = inferred.into_iter().collect::<Option<Vec<_>>>()?;
+    if prog.subst(signature.ret, &inferred) != ty {
+        return None;
+    }
+    let bindings = signature.generics.iter().zip(inferred).filter_map(|((name, _), ty)| {
+        let value = ty.const_argument_bits()?;
+        Some((name.clone(), Expr::Lit(format!("{value}usize"), path.pos)))
+    }).collect();
+    inline_enum_const_fn(prog, parameters, body, &[], bindings, depth).ok()
 }
 
 fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
