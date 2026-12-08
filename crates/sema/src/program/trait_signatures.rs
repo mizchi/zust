@@ -7,10 +7,8 @@ impl Program {
         for &(mi, ii, header) in methods {
             let method = &self.sigs[mi];
             let Some(implemented) = method.impl_trait.as_deref() else { continue };
-            let tr = implemented.split('<').next().unwrap_or(implemented).trim();
-            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            let tr = trait_name(implemented);
             let user_trait = self.user_traits.contains(tr);
-            if !user_trait && !matches!(tr, "From" | "Iterator") { continue; }
             let name = method_name(&self.names[mi]);
             let implementation_header = &sums[header];
             let impl_params = &implementation_header.impl_generics;
@@ -73,6 +71,16 @@ impl Program {
             if decl.has_self != method.has_self || decl.params.len() != method.params.len() || !method.has_body {
                 continue;
             }
+            let declaration = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, sig)| sig);
+            let implementation = sums[ii].fns.first().map(|(_, sig)| sig);
+            let first = usize::from(decl.has_self);
+            let nested_opaque = |sig: Option<&crate::types::SigSyn>| sig.is_some_and(|s| matches!(&s.ret, TySyn::App(tag, _) if tag == OPAQUE_NESTED));
+            let same_concrete = |a, b| a == b && !self.has_param(a);
+            let same_return = same_concrete(decl.ret, method.ret) && !nested_opaque(declaration) && !nested_opaque(implementation);
+            // Matching concrete types need no substitution of the impl's trait arguments.
+            if same_return && decl.params.iter().zip(&method.params).skip(first).all(|(&a, &b)| same_concrete(a, b)) {
+                continue;
+            }
             let Some(self_ty) = method.self_ty else { continue };
             let mut trait_args = Vec::new();
             if !implementation_header.impl_trait_args.is_empty() {
@@ -107,11 +115,8 @@ impl Program {
                 remaining = arguments.collect::<Vec<_>>();
                 &remaining
             };
-            let declaration = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, sig)| sig);
-            let implementation = sums[ii].fns.first().map(|(_, sig)| sig);
             let differs = |a, b| self.signature_type_differs(self.subst(a, args), b, &method.generics, 0);
-            let same_concrete = |a, b| a == b && !self.has_param(a);
-            let parameters = decl.params.iter().zip(&method.params).enumerate().skip(usize::from(decl.has_self));
+            let parameters = decl.params.iter().zip(&method.params).enumerate().skip(first);
             for (i, (&a, &b)) in parameters {
                 if same_concrete(a, b) { continue; }
                 // Substitution can normalize an associated type using another impl of the
@@ -122,8 +127,7 @@ impl Program {
                     return Err(signature_error(line, &format!("p{i}"), name, tr));
                 }
             }
-            let nested_opaque = |sig: Option<&crate::types::SigSyn>| sig.is_some_and(|s| matches!(&s.ret, TySyn::App(tag, _) if tag == OPAQUE_NESTED));
-            if same_concrete(decl.ret, method.ret) && !nested_opaque(declaration) && !nested_opaque(implementation) {
+            if same_return {
                 continue;
             }
             let return_shape = |signature: &FnSig, written: Option<&crate::types::SigSyn>| match written.map(|sig| &sig.ret) {
@@ -171,6 +175,11 @@ impl Program {
             _ => true,
         }
     }
+}
+
+pub(super) fn trait_name(name: &str) -> &str {
+    let head = name.split('<').next().unwrap_or(name).trim();
+    head.rsplit("::").next().unwrap_or(head)
 }
 
 fn method_name(name: &str) -> &str {

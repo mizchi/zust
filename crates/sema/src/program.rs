@@ -4148,6 +4148,13 @@ impl Program {
                 };
                 // (the fn `P::from#1` of a same-named trait impl is found by `from` too)
                 let last = name.rsplit("::").next().unwrap().split('#').next().unwrap().to_string();
+                if ii < user && !ss.is_extern
+                    && let crate::lexer::ItemKind::ImplMember(header) = it.kind
+                    && let Some(tr) = ss.impl_trait.as_deref().map(trait_signatures::trait_name)
+                    && (matches!((tr, last.as_str()), ("From", "from") | ("Iterator", "next")) || p.user_traits.contains(tr))
+                {
+                    trait_method_checks.push((p.sigs.len(), ii, header as usize));
+                }
                 // (`io::stdin()` / `mem::swap(..)` are the prelude's `__core_*`: make them findable by the name's tail)
                 if let Some(short) = last.strip_prefix("__core_") {
                     let short = short.to_string();
@@ -4194,11 +4201,6 @@ impl Program {
                         return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
                     }
                     p.track_caller.insert(p.sigs.len() as u32);
-                }
-                if ss.impl_trait.is_some() && ii < user && !ss.is_extern
-                    && let crate::lexer::ItemKind::ImplMember(header) = it.kind
-                {
-                    trait_method_checks.push((p.sigs.len(), ii, header as usize));
                 }
                 p.sigs.push(FnSig {
                     params,
