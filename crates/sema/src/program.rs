@@ -4924,12 +4924,12 @@ impl Program {
             matches!(s.ret, Ty::Struct(x) if p.is_async_fut(x)) || s.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM
         };
         // Whether the required methods are implemented (codegen makes the bodies of derived ones)
-        let derived: HashSet<(u32, String)> = sums
-            .iter()
-            .flat_map(|sm| sm.derives.iter())
-            .filter_map(|(tn, ds)| p.struct_index.get(tn).map(|&sid| (sid, ds)))
-            .flat_map(|(sid, ds)| ds.iter().map(move |d| (sid, d.clone())))
-            .collect();
+        let mut derived = FxMap::<u32, Vec<&str>>::default();
+        for (name, traits) in sums.iter().flat_map(|sm| &sm.derives) {
+            if let Some(&sid) = p.struct_index.get(name) {
+                derived.entry(sid).or_default().extend(traits.iter().map(String::as_str));
+            }
+        }
         // (E0195 for the methods of an impl of a type that is not a struct (`impl<'a> Foo<'a> for &'a isize`), which
         // the loop below does not reach: the method's own early-bound lifetimes are the trait's)
         {
@@ -4974,7 +4974,7 @@ impl Program {
             }
         }
         for (sid, tr) in &p.impls {
-            if derived.contains(&(*sid, tr.clone())) {
+            if derived.get(sid).is_some_and(|traits| traits.contains(&tr.as_str())) {
                 continue;
             }
             let Some(decls) = p.traits.get(tr) else {
