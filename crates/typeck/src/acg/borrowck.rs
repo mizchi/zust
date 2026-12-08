@@ -3529,9 +3529,18 @@ impl Cx<'_> {
             Expr::Index(b, _, _) => {
                 let (mut p, t) = self.bk_place(b)?;
                 let mut t = t?;
-                while let Ty::Ref(m, i) = t {
-                    p.proj.push(ref_deref(m));
-                    t = *i;
+                loop {
+                    match t {
+                        Ty::Ref(m, i) => {
+                            p.proj.push(ref_deref(m));
+                            t = *i;
+                        }
+                        Ty::Box(i) => {
+                            p.proj.push(Proj::Deref(true));
+                            t = *i;
+                        }
+                        _ => break,
+                    }
                 }
                 p.proj.push(Proj::Index);
                 let et = match t {
@@ -4267,6 +4276,56 @@ impl Cx<'_> {
                 }
                 None
             }
+        }
+    }
+
+    /// A `&self` / `&mut self` method whose result's type names no lifetime (`fn poll_recv(&self, cx: &mut
+    /// Context<'_>) -> Poll<Result<T, RecvError>>`): the result can hold what the receiver points to (of the type
+    /// parameters both name), never the receiver's own borrow
+    pub(crate) fn bk_ret_names_no_region(&self, id: u32) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) || sig.ret_from & crate::types::OPAQUE_FROM != 0 {
+            return false;
+        }
+        if matches!(sig.ret, Ty::Ref(..) | Ty::Dyn(_)) {
+            return false;
+        }
+        // (the prelude writes no lifetimes, so its guards (`RefCell::borrow`'s `Ref<T>`) name none either: only a
+        // result of its type parameters, `Option::take`'s `Option<T>` or `Vec::pop`'s, and no struct of its own)
+        let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
+        if !user {
+            return self.of_params_only(sig.ret);
+        }
+        // (no written regions: a result of the type parameters only, `Poll<Result<T, E>>`)
+        let Some(rs) = sig.regions.as_deref() else { return self.of_params(sig.ret) };
+        rs.slots.len() == sig.params.len() + 1
+            && rs.slots.last().is_some_and(|ret| ret.iter().all(|&c| c == crate::types::R_STATIC))
+    }
+
+    /// of_params with no struct but `Poll` / `Option` / `Result` (nor a raw pointer): a prelude struct may hold a
+    /// borrow its type does not show
+    fn of_params_only(&self, t: Ty) -> bool {
+        match t {
+            Ty::Param(_) => true,
+            Ty::Assoc(a) => matches!(a.base, Ty::Param(_)),
+            Ty::Struct(s) if matches!(self.std_struct_name(s), "Poll" | "Option" | "Result") => {
+                self.prog.structs[s as usize].args.iter().all(|&a| self.of_params_only(a))
+            }
+            Ty::Struct(_) | Ty::Ptr(..) | Ty::Box(_) | Ty::Array(..) | Ty::Slice(_) | Ty::Fn(_) => false,
+            t => !has_refs(self.prog, t, 0),
+        }
+    }
+
+    /// A type that holds references only through type parameters: a parameter, a parameter's associated type,
+    /// `Poll` / `Option` / `Result` of those, or a type that holds none
+    pub(crate) fn of_params(&self, t: Ty) -> bool {
+        match t {
+            Ty::Param(_) => true,
+            Ty::Assoc(a) => matches!(a.base, Ty::Param(_)),
+            Ty::Struct(s) if matches!(self.std_struct_name(s), "Poll" | "Option" | "Result") => {
+                self.prog.structs[s as usize].args.iter().all(|&a| self.of_params(a))
+            }
+            t => !has_refs(self.prog, t, 0),
         }
     }
 

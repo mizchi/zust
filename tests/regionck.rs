@@ -66,6 +66,24 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn slice_iterator_preserves_the_element_regions() {
+    let source = r#"struct Entry<'key, 'value>(&'key [u8], &'value [u8]);
+fn entries<'a, 'key, 'value>(xs: &'a ARRAY) -> std::slice::Iter<'a, Entry<'key, 'value>> {
+    xs.iter()
+}
+fn main() {}
+"#;
+    for ty in ["[Entry<'key, 'value>; 3]", "[Entry<'key, 'value>]"] {
+        let source = source.replace("ARRAY", ty);
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{ty}: {errors:?}");
+
+        let invalid = source.replace("Iter<'a, Entry<'key, 'value>>", "Iter<'a, Entry<'key, 'static>>");
+        errors_at(&invalid, &[(3, "lifetime may not live long enough")], ty);
+    }
+}
+
+#[test]
 fn captured_callable_accepts_borrows_local_to_the_closure() {
     let source = r#"
 struct Counter(u64);
@@ -1602,6 +1620,30 @@ fn move_closure_assigns_immutable_capture() {
     let d = check("fn main() {\n    let x = 0;\n    (move || {\n        x = 1;\n    })()\n}\n");
     assert!(d.len() == 1 && d[0].0 == 4 && d[0].1.contains("E0594"), "{d:?}");
     assert_eq!(check("struct S(String);\nstruct T<'a>(&'a mut S);\nfn main() {\n    let mut s = S(String::new());\n    let t = T(&mut s);\n    let mut c = move || {\n        t.0.0 = String::from(\"new\");\n    };\n    c();\n    let y = 1;\n    let g = move || y + 1;\n    g();\n    let mut z = 0;\n    let mut h = move || z += 1;\n    h();\n}\n"), vec![]);
+}
+
+#[test]
+fn indexed_writes_through_captured_mutable_slices() {
+    errors_at(r#"async fn write(buf: &mut [u8]) {
+    buf[0] = 1;
+}
+fn move_write(buf: &mut [u8]) {
+    (move || { buf[0] += 1; })();
+}
+fn move_write_owned() {
+    let buf = [0u8];
+    (move || { buf[0] = 2; })();
+}
+fn move_write_boxed() {
+    let buf = Box::new([0u8]);
+    (move || { (*buf)[0] = 3; })();
+}
+fn move_write_nested_boxed() {
+    let buf = Box::new([[0u8]]);
+    (move || { buf[0][0] = 4; })();
+}
+fn main() {}
+"#, &[(9, "E0594"), (13, "E0594"), (17, "E0594")], "indexed assignments in closures and async functions");
 }
 
 /// A type parameter bounded by `Fn` / `FnMut` / `FnOnce` in a generic fn nothing calls: its calls are checked against
@@ -8820,6 +8862,41 @@ fn trait_object_coercions_keep_concrete_call_result_regions() {
 }
 
 #[test]
+fn borrowed_associated_types_keep_their_object_regions() {
+    errors_at(r#"use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+trait Behavior<T> {}
+struct Inner<'a, P: Behavior<T> + ?Sized, T>(&'a P, PhantomData<T>);
+struct Outer<'a, T>(Inner<'a, dyn Behavior<T> + 'a, T>);
+impl<'a, T> Deref for Outer<'a, T> {
+    type Target = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+impl<'a, T> DerefMut for Outer<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+struct Wrong<'a, 'b, T>(Inner<'a, dyn Behavior<T> + 'a, T>, Inner<'b, dyn Behavior<T> + 'b, T>);
+trait BorrowTarget {
+    type Target: ?Sized;
+    fn borrow_target(&self) -> &Self::Target;
+}
+impl<'a, 'b, T> BorrowTarget for Wrong<'a, 'b, T> {
+    type Target = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn borrow_target(&self) -> &Self::Target { &self.1 }
+}
+trait Identity {
+    type Item;
+    fn identity<'s>(value: &'s Self::Item) -> &'s Self::Item;
+}
+impl<'a, T> Identity for Outer<'a, T> {
+    type Item = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn identity<'s>(value: &'s Self::Item) -> &'s Self::Item { value }
+}
+fn main() {}
+"#, &[(20, "'b` must outlive `'a")], "borrowed associated types and their object lifetimes");
+}
+
+#[test]
 fn trait_objects_in_legacy_methods_use_impl_header_regions() {
     let src = "#![allow(bare_trait_objects)]\ntrait Obj<'a> {}\ntrait Tr<'a, 'b> { fn f(&self, x: &Obj<'a>); }\nstruct S;\nimpl<'q, 'p> Tr<'p, 'q> for S { fn f(&self, _: &Obj<'p>) {} }\nfn main() {}";
     let errors = check_ed(src, 2018);
@@ -10132,6 +10209,29 @@ async fn j(x: &u8) { let b: Box<dyn Fn() -> u8> = Box::new(move || 1); let _ = b
 async fn k(x: &'static str) { require_static(async move { x.len() }); }
 fn main() {}
 "#, &[], "no error");
+}
+
+#[test]
+fn nested_iterator_fields_imply_declared_outlives_bounds() {
+    let source = r#"
+struct Entries<'a, T>(std::slice::Iter<'a, T>);
+struct Keys<'a, T>(Entries<'a, T>);
+struct Iter<'a, T>(Keys<'a, T>);
+
+impl<'a, T> Clone for Entries<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+impl<'a, T> Clone for Keys<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+impl<'a, T> Clone for Iter<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]

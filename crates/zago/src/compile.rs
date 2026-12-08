@@ -131,7 +131,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node) -> R<Ar
     text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream, attr: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
     for entry in &entries {
         let args = if entry.kind == Kind::Attr { "attr, input" } else { "input" };
-        text.push_str(&format!("        {:?} => {}({args}),\n", entry.kind.worker_export(&entry.name), entry.function));
+        text.push_str(&format!("        {:?} => crate::{}({args}),\n", entry.kind.worker_export(&entry.name), entry.function));
     }
     text.push_str("        _ => panic!(\"unknown proc macro requested by the compiler\"),\n    }\n}\nfn main() { proc_macro::__zpm_run(__zpm_dispatch); }\n");
     let dir = bs.out.join("proc-macro-workers").join(&spec.name);

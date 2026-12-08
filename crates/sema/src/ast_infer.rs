@@ -800,6 +800,13 @@ impl Inf<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
     }
 
+    /// A match can unsize a boxed arm to another arm's trait object.
+    fn boxed_trait_arm(&mut self, a: u32, b: u32) -> Option<u32> {
+        let (ar, br) = (self.find(a), self.find(b));
+        let (Some(Shape::Bx(ap)), Some(Shape::Bx(bp))) = (self.shape[ar as usize], self.shape[br as usize]) else { return None };
+        Some(if self.box_object_target(ap, bp)? == ap { a } else { b })
+    }
+
     /// The variants in a match can select the destination of a concrete `From` conversion.
     fn match_into_type(&mut self, mut scrutinee: &Expr, arms: &[crate::parse::Arm], mark: usize) -> Option<Ty> {
         while let Expr::Paren(inner) = scrutinee {
@@ -1722,7 +1729,22 @@ impl Inf<'_> {
             }
             Pat::Tuple(elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
-                let base = self.prog.tuple_base(elems.len());
+                // (with a `..`, `(_, fut, ..)` of tokio's `join!`: the tuple the value is, whose arity the pattern
+                // does not say; one not known yet is left to what the value's own type says later)
+                let base = if elems.iter().any(|p| matches!(p, Pat::Rest)) {
+                    let r = self.find(v);
+                    let sid = match self.shape[r as usize] {
+                        Some(Shape::Adt(sid, ..)) => sid,
+                        Some(Shape::Known(Ty::Struct(sid))) => sid,
+                        _ => return,
+                    };
+                    if !self.prog.is_tuple(sid) {
+                        return;
+                    }
+                    self.prog.base_of(sid)
+                } else {
+                    self.prog.tuple_base(elems.len())
+                };
                 let fts: Vec<u32> = self.pat_fields(v, base, None).into_iter().map(|f| f.1).collect();
                 self.pat_elems(elems, &fts, mode);
             }
@@ -2044,7 +2066,8 @@ impl Inf<'_> {
             return args.iter().map(|a| self.expr(a)).collect();
         }
         let prog = self.prog;
-        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].as_str())) {
+        // (by the group's name: a candidate's own may carry an overload suffix, `Big::pow#1`, which self_method_at gives)
+        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].split('#').next().unwrap_or(""))) {
             let sig = &prog.sigs[f as usize];
             let mut vars = vec![None; sig.generics.len()];
             if let Some(r) = recv { self.receiver_args(f, r, &mut vars); }
@@ -2214,11 +2237,25 @@ impl Inf<'_> {
             matches!(t, Some(Ty::Struct(_)))
         };
         let adt = is_adt(self, l) || is_adt(self, r);
-        if adt && !self.prog.primitive_binary_operators.is_empty()
-            && let (Some(lhs), Some(rhs)) = (self.resolve(l), self.resolve(r))
-            && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
-        {
-            return self.apply_recv(Some(id), vec![r], l);
+        if adt && !self.prog.primitive_binary_operators.is_empty() && let Some(rhs) = self.resolve(r) {
+            if let Some(lhs) = self.resolve(l) {
+                if let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op) {
+                    return self.apply_recv(Some(id), vec![r], l);
+                }
+            } else {
+                let left = self.find(l) as usize;
+                if self.int_lit[left] {
+                    // The right operand determines the literal's type if it has one integer operator.
+                    let mut candidates = self.prog.primitive_binary_operators.iter().filter(|&&(lhs, right, operator, _)| {
+                        lhs.is_int() && right == rhs && operator == op
+                    });
+                    if let Some(&(lhs, _, _, id)) = candidates.next() && candidates.next().is_none() {
+                        let ty = self.known(lhs);
+                        self.unify(l, ty);
+                        return self.apply_recv(Some(id), vec![r], l);
+                    }
+                }
+            }
         }
         let (l, r) = if adt || matches!(op, "&&" | "||" | "<<" | ">>" | "<<=" | ">>=") {
             (l, r)
@@ -2476,6 +2513,7 @@ impl Inf<'_> {
                         let ref_tr = self.prog.ref_impls_of.contains_key(tr.as_str());
                         let recv = match &args[0] {
                             a if ref_tr => ufcs_ref_recv(a, self.prog.trait_recv_kind(tr, ms).flatten()),
+                            a @ Expr::Ref(..) if self.prog.ufcs_keeps_ref(tr, ms) => Expr::Paren(Box::new(a.clone())),
                             Expr::Ref(_, e) => (**e).clone(),
                             a => a.clone(),
                         };
@@ -2758,7 +2796,7 @@ impl Inf<'_> {
                     let known = self.known(ty);
                     self.unify(sv, known);
                 }
-                let r = self.var();
+                let mut r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
                 for arm in arms {
@@ -2784,7 +2822,11 @@ impl Inf<'_> {
                             _ => None,
                         });
                     }
-                    self.unify(r, next);
+                    if let Some(result) = self.boxed_trait_arm(r, next) {
+                        r = result;
+                    } else {
+                        self.unify(r, next);
+                    }
                     self.scopes.pop();
                 }
                 // The match's common reference is independent of arm order.
@@ -4346,7 +4388,22 @@ impl Inf<'_> {
             let s = &prog.sigs[*c as usize];
             s.has_self == s0.has_self && same_ty(s.self_ty) && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
         };
-        let Some(cands) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1 && c.iter().all(same)) else {
+        let Some(group) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1) else {
+            return id;
+        };
+        // (of a method call whose method self_method_at found among a trait's impls, also beside an inherent method of
+        // the name: that trait's impls for this Self, `self.data.pow(rhs)` of an `rhs: &u8` among num-bigint's
+        // `Pow<&BigUint> for BigUint`, `Pow<&u8> ..` beside `BigUint::pow(&self, u32)`)
+        let mine: Vec<u32>;
+        let cands: &Vec<u32> = if group.iter().all(same) {
+            group
+        } else if skip == 1 && base(id).is_some() {
+            mine = group.iter().copied().filter(same).collect();
+            if mine.len() < 2 {
+                return id;
+            }
+            &mine
+        } else {
             return id;
         };
         // (an integer literal not known yet, `r.end.saturating_sub(2)`: `{integer}`, which an integer parameter takes)
@@ -4726,7 +4783,12 @@ impl Inf<'_> {
             Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
             // (a program's future whose arguments are still open (`Timeout<F::IntoFuture>` of a generic body, solved
             // later): its Output is no type known here, not the future itself)
-            Some(Shape::Adt(sid, _, _)) if self.prog.method(sid, "poll").is_some() => self.var(),
+            // (one whose arguments are variables, `JoinHandle<?T>` of `spawn(..)`: the impl's Output over them,
+            // `Result<?T, JoinError>`, so that the value's type is the future's, not one a literal's default settles)
+            Some(Shape::Adt(sid, _, _)) if self.prog.method(sid, "poll").is_some() => {
+                let name = format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC);
+                self.assoc_var(v, &name).unwrap_or_else(|| self.var())
+            }
             _ => v,
         }
     }
@@ -5299,9 +5361,15 @@ impl Inf<'_> {
             }
             let vec_id = self.prog.struct_index.get("Vec").copied();
             let opt_id = self.prog.struct_index.get("Option").copied();
+            let deque_id = self.prog.struct_index.get("VecDeque").copied().filter(|&id| {
+                self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            });
             let seq = match base {
                 Some(Ty::Ref(_, Ty::Slice(_))) | Some(Ty::Array(..)) => true,
-                Some(Ty::Struct(s)) => Some(self.prog.base_of(s)) == vec_id || Some(self.prog.base_of(s)) == opt_id,
+                Some(Ty::Struct(s)) => {
+                    let id = Some(self.prog.base_of(s));
+                    id == vec_id || id == opt_id || (!is_mut && id == deque_id)
+                }
                 _ => false,
             };
             let syntactic_array = matches!(&args[0], Expr::Array(_) | Expr::Repeat(..));
@@ -5517,24 +5585,8 @@ impl Inf<'_> {
                 Some(Ty::Struct(s)) if self.prog.structs[s as usize].name.starts_with("Vec") => self.prog.structs[s as usize].args.first().copied(),
                 _ => None,
             };
-            if let Some(e @ Ty::Struct(es)) = elem {
-                let base = self.prog.base_of(es);
-                if let Some(&vec) = self.prog.struct_index.get("Vec") {
-                    if n == "concat" && base == vec {
-                        return self.known(e);
-                    }
-                    if n == "join" && self.prog.struct_index.get("Cow") == Some(&base)
-                        && let Some(&t) = self.prog.structs[es as usize].args.first()
-                    {
-                        let element = self.known(t);
-                        return self.adt(vec, vec![element]);
-                    }
-                }
-            }
-            if elem.is_some() || t.is_none() {
-                if let Some(&ss) = self.prog.struct_index.get("String") {
-                    return self.known(Ty::Struct(ss));
-                }
+            if (elem.is_some() || t.is_none()) && let Some(result) = self.join_result(n, elem) {
+                return result;
             }
         }
         if callee.is_none() && matches!(n, "cmp" | "partial_cmp") && avs.len() == 1 {
@@ -5799,6 +5851,22 @@ impl Inf<'_> {
         true
     }
 
+    fn join_result(&mut self, method: &str, elem: Option<Ty>) -> Option<u32> {
+        if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
+            let base = self.prog.base_of(sid);
+            if method == "concat" && base == vec {
+                return Some(self.known(element));
+            }
+            if method == "join" && self.prog.struct_index.get("Cow") == Some(&base)
+                && let Some(&element) = self.prog.structs[sid as usize].args.first()
+            {
+                let element = self.known(element);
+                return Some(self.adt(vec, vec![element]));
+            }
+        }
+        self.prog.struct_index.get("String").copied().map(|sid| self.known(Ty::Struct(sid)))
+    }
+
     /// 配列 / スライスの受け手の組み込みメソッド
     fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         let mut avs = vec![];
@@ -5950,6 +6018,13 @@ impl Inf<'_> {
                     Some(t) => self.known(t),
                     None => self.var(),
                 }
+            }
+            "join" | "concat" if avs.len() <= 1 && self.prog.index.contains_key("__exr_join_str") => {
+                let root = self.find(el);
+                if n == "concat" && matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.is_vec(base)) {
+                    return el;
+                }
+                self.resolve(el).and_then(|element| self.join_result(n, Some(element))).unwrap_or_else(|| self.var())
             }
             "as_slice" | "as_mut_slice" => {
                 let sl = self.with(Shape::Slc(el));

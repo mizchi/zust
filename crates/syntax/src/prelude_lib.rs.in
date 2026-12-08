@@ -9108,6 +9108,16 @@ fn __exr_join_cow_extend<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
 }
 
 impl<T: Clone> Cow<T> {
+    pub fn to_mut(&mut self) -> &mut Vec<T> {
+        if let Cow::Borrowed(s) = self {
+            *self = Cow::Owned((*s).to_vec());
+        }
+        match self {
+            Cow::Owned(v) => v,
+            Cow::Borrowed(_) => unreachable!(),
+        }
+    }
+
     pub fn into_owned(self) -> Vec<T> {
         match self {
             Cow::Borrowed(s) => s.to_vec(),
@@ -9213,6 +9223,16 @@ impl From<Box<str>> for String {
 }
 
 impl __CowStr {
+    pub fn to_mut(&mut self) -> &mut String {
+        if let __CowStr::Borrowed(s) = self {
+            *self = __CowStr::Owned(String::from(*s));
+        }
+        match self {
+            __CowStr::Owned(v) => v,
+            __CowStr::Borrowed(_) => unreachable!(),
+        }
+    }
+
     pub fn into_owned(self) -> String {
         match self {
             __CowStr::Borrowed(s) => String::from(s),
@@ -9503,6 +9523,14 @@ impl Ipv6Addr {
             i += 1;
         }
         b
+    }
+    pub const fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+        let bits = self.to_bits();
+        if bits >> 32 == 0xffff {
+            Some(Ipv4Addr::from_bits(bits as u32))
+        } else {
+            None
+        }
     }
 }
 
@@ -16338,6 +16366,12 @@ impl Mul<u32> for Duration {
     type Output = Duration;
     fn mul(self, rhs: u32) -> Duration {
         self.checked_mul(rhs).expect("overflow when multiplying duration by scalar")
+    }
+}
+impl Mul<Duration> for u32 {
+    type Output = Duration;
+    fn mul(self, rhs: Duration) -> Duration {
+        rhs * self
     }
 }
 impl Div<u32> for Duration {

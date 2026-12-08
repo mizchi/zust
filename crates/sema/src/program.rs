@@ -3664,12 +3664,13 @@ impl Program {
         // (each trait impl's own associated types, by its header: `Self::X` in its methods' signatures is its own X, with
         // the impl's parameters as they are, also when X names a parameter only the trait's arguments bind (`impl<E>
         // Structure<E> for Slice { type FfiPtr = (*const E::FfiUnit, usize); }`, which no lookup by Slice can fill))
-        let mut own_assocs: FxMap<usize, Vec<(String, Vec<String>, TySyn)>> = FxMap::default();
+        let mut own_assocs: FxMap<usize, Vec<(&AssocSyn, Option<&[u8]>)>> = FxMap::default();
         for (ii, sm) in sums.iter().enumerate() {
             if let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) {
                 if sums.get(h as usize).is_some_and(|x| x.impl_trait.is_some()) {
-                    for a in &sm.assocs {
-                        own_assocs.entry(h as usize).or_default().push((a.name.clone(), a.generics.clone(), a.value.clone()));
+                    for (i, a) in sm.assocs.iter().enumerate() {
+                        let regions = sm.assoc_regions.iter().find(|(k, _)| *k as usize == i).map(|(_, codes)| codes.as_slice());
+                        own_assocs.entry(h as usize).or_default().push((a, regions));
                     }
                 }
             }
@@ -3685,11 +3686,17 @@ impl Program {
             let twin = sums.iter().enumerate().find(|(j, x)| {
                 *j != h && x.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == base) && x.impl_self_ty == sm.impl_self_ty && x.impl_trait_args == sm.impl_trait_args && gn(x) == gn(sm)
             });
-            if let Some(v) = twin.and_then(|(j, _)| own_assocs.get(&j)).cloned() {
+            if let Some((j, other)) = twin && let Some(v) = own_assocs.get(&j).cloned() {
+                // The lifetime codes in an associated value refer to its own impl header.
+                let matching_regions = match (&sm.hdr_regions, &other.hdr_regions) {
+                    (Some(a), Some(b)) => a.lts == b.lts && a.self_slots == b.self_slots && a.trait_lts == b.trait_lts,
+                    (None, None) => true,
+                    _ => false,
+                };
                 let mine = own_assocs.entry(h).or_default();
-                for a in v {
-                    if !mine.iter().any(|m| m.0 == a.0) {
-                        mine.push(a);
+                for (assoc, regions) in v {
+                    if !mine.iter().any(|(a, _)| a.name == assoc.name) {
+                        mine.push((assoc, regions.filter(|_| matching_regions)));
                     }
                 }
             }
@@ -3803,15 +3810,26 @@ impl Program {
                 // (`Self::X` of the impl's own X: see own_assocs)
                 // (a generic associated type, `type Output<O> = O`: its own parameters after the mark, which the
                 // signature's `Self::Output<X>` gives)
+                let mut borrowed_assoc_regions = vec![];
                 let mut own: Vec<(String, Vec<String>, TySyn)> = match (it.kind, &ss.self_ty) {
-                    (crate::lexer::ItemKind::ImplMember(h), Some(_)) => own_assocs
+                    (crate::lexer::ItemKind::ImplMember(h), Some(self_ty)) => own_assocs
                         .get(&(h as usize))
                         .into_iter()
                         .flatten()
-                        .filter_map(|(n, g, v)| {
+                        .filter_map(|(assoc, regions)| {
+                            let AssocSyn { name: n, generics: g, value: v, .. } = assoc;
                             let k = g.iter().position(|x| x == "#gat").unwrap_or(g.len());
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
+                                if k == g.len() && let Some(codes) = regions {
+                                    for (i, ty) in ss.params.iter().chain([&ss.ret]).enumerate() {
+                                        if matches!(ty, TySyn::Ref(_, inner)
+                                            if matches!(&**inner, TySyn::Assoc(base, name) if &**base == self_ty && name == n))
+                                        {
+                                            borrowed_assoc_regions.push((i, *codes));
+                                        }
+                                    }
+                                }
                                 let mut value = v.clone();
                                 if let TySyn::Array(_, length) = &mut value
                                     && let Some(Ok(n)) = p.impl_array_length(length, items, h)
@@ -4038,6 +4056,16 @@ impl Program {
                     is_const: ss.is_const,
                     regions: p.alias_spliced(&ss).or_else(|| ss.regions.as_deref().cloned()).map(|r| {
                         let mut r = r;
+                        // Keep the reference's own region and use the associated
+                        // definition's written regions for its referent.
+                        for (i, codes) in borrowed_assoc_regions {
+                            if let Some(slots) = r.slots.get_mut(i)
+                                && matches!(slots.as_slice(), [_, crate::types::R_ELIDED_ADT])
+                            {
+                                slots.truncate(1);
+                                slots.extend_from_slice(codes);
+                            }
+                        }
                         // (a result that is a projection: the slots of its part that is the result's type, the value
                         // its impl gives (`<&'b &'a () as ToArg<&'b str>>::Arg` with `type Arg = T;`: `&'b str`'s))
                         if !r.ret_proj.is_empty() && r.slots.last().is_some_and(|l| l.as_slice() == [crate::types::R_UNKNOWN]) {
@@ -5072,7 +5100,6 @@ impl Program {
             if let [lhs, rhs] = sg.params.as_slice()
                 && (lhs.is_int() || lhs.is_float())
                 && sg.has_self && !sg.is_generic()
-                && p.item_of[i].is_some_and(|item| item < p.prelude_from)
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
             {
                 let trait_name = written_trait.strip_prefix("std::ops::")
@@ -7517,6 +7544,16 @@ impl Program {
     pub fn trait_method_shares_builtin_name(&self, tr: &str, method: &str) -> bool {
         self.tdb.user.contains(tr) && (crate::ast_infer::is_builtin_scalar_method(method)
             || self.user_trait_methods(method).iter().any(|(name, _)| name == tr))
+    }
+
+    /// Whether `Tr::m(&x, ..)` keeps its `&` as the method call's receiver: tr's method m takes `self` by value and
+    /// the program has an impl of tr for a reference to a type of its own (`impl Pow<u8> for &Big`, `Big::__ref_pow`),
+    /// so Self is the reference, `(&x).m(..)`'s by-value step, not x's (num-bigint's `Pow::pow(&b, 2u8)`)
+    pub fn ufcs_keeps_ref(&self, tr: &str, m: &str) -> bool {
+        if self.trait_recv_kind(tr, m) != Some(None) {
+            return false;
+        }
+        self.ref_impls.iter().any(|(_, it)| it.split('<').next().unwrap_or(it).trim() == tr)
     }
 
     /// How trait tr declares its method m to take self (`&self`: Some(Some(false)), `&mut self`: Some(Some(true)),
@@ -13341,6 +13378,37 @@ impl Program {
         })
     }
 
+    /// Recover a callable's signature from an associated type fixed by the caller.
+    pub fn projected_callable(&self, bounds: &[String], name: &str, output: Ty) -> Option<Ty> {
+        let (name, trait_name) = crate::ast_types::split_trait_assoc(name);
+        let mut inferred = None;
+        for def in &self.assocs {
+            let Some((params, ret)) = &def.fn_bound else { continue };
+            if def.name != name || def.ngat != 0
+                || trait_name.is_some_and(|name| name != def.trait_name)
+                || !def.trait_args.as_ref().is_some_and(Vec::is_empty)
+                || !bounds.iter().any(|bound| bound.rsplit("::").next() == Some(def.trait_name.as_str()))
+            {
+                continue;
+            }
+            let mut solution = vec![None; def.ngen];
+            if !self.match_ty_exact(def.value, output, &mut solution) || self.partial_subst(def.value, &solution) != output {
+                continue;
+            }
+            let params: Vec<_> = params.iter().map(|&param| self.partial_subst(param, &solution)).collect();
+            let ret = self.partial_subst(*ret, &solution);
+            if params.iter().chain([&ret]).any(|&ty| self.has_param(ty)) {
+                continue;
+            }
+            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret }));
+            if inferred.is_some_and(|previous| previous != candidate) {
+                return None;
+            }
+            inferred = Some(candidate);
+        }
+        inferred
+    }
+
     /// The F of the prelude's `AssertUnwindSafe<F>`, which is callable as F is, without arguments (std's `impl<R, F:
     /// FnOnce() -> R> FnOnce<()> for AssertUnwindSafe<F>`): `catch_unwind(AssertUnwindSafe(|| ..))`
     pub fn unwind_safe_inner(&self, t: Ty) -> Option<Ty> {
@@ -14860,7 +14928,21 @@ impl Program {
     pub fn self_method_at(&self, sid: u32, name: &str, wrap: Option<bool>) -> Option<u32> {
         let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
         let &id = self.index.get(&key)?;
-        if self.sigs[id as usize].has_self {
+        // (the one fn of the name with `self`: it. With others, their receivers' steps decide below, `Big(1).pow(2u8)`
+        // with `impl Big { fn pow(&self, u32) }` beside `impl Pow<u8> for Big { fn pow(self, u8) }` is Pow's (num-bigint))
+        // (only among plain receivers, `self` / `&self` / `&mut self`: one of `self: Pin<&mut Self>` beside BufRead's
+        // `consume(&mut self)` is for a receiver the steps below do not rank)
+        let base = self.base_of(sid);
+        let plain = |c: u32| match self.sigs[c as usize].params.first() {
+            Some(Ty::Ref(..) | Ty::Param(_)) => true,
+            Some(Ty::Struct(s)) => self.base_of(*s) == base,
+            _ => false,
+        };
+        let others = |g: &Vec<u32>| {
+            let mut with_self = g.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
+            with_self.clone().any(|c| c != id) && with_self.all(plain)
+        };
+        if self.sigs[id as usize].has_self && self.overloads.get(&key).is_none_or(|g| !others(g)) {
             return Some(id);
         }
         // (one with `self` among the fns of the name in other impls of the type, as rustc's probe picks it: the receiver
@@ -17308,6 +17390,22 @@ impl Program {
             }
         }
         let q = self.strip_mods_p(p)?;
+        // (one a module re-exports, `support::poll_fn` of `mod support { pub use std::future::poll_fn; }` (tokio's
+        // `join!` / `select!`): the std fn, as for a bare name)
+        if n > 1 && q.segs.len() == 1 && !q.global {
+            if let Some((_, m, orig)) = self.std_fn_imports.iter().find(|(f, _, _)| *f == q.segs[0].name) {
+                if !self.index.contains_key(&q.segs[0].name) {
+                    let mut r = q.clone();
+                    r.segs[0].name = orig.clone();
+                    r.segs.insert(0, r.segs[0].clone());
+                    r.segs[0].name = m.clone();
+                    r.segs[0].args = false;
+                    if let Some(id) = self.fn_by_p_inner(&r, self_sid) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
         self.fn_by_p_inner(&q, self_sid)
     }
 

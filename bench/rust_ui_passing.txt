@@ -619,6 +619,7 @@ compile-fail	async-await/issues/issue-95307.rs
 compile-fail	async-await/issues/non-async-enclosing-span.rs
 compile-fail	async-await/labeled-break-in-async-fn-ice-66702.rs
 check-pass	async-await/missed-capture-issue-107414.rs
+compile-fail	async-await/missing-return-in-async-block.rs
 run-pass	async-await/multiple-lifetimes/elided.rs
 run-pass	async-await/multiple-lifetimes/fn-ptr.rs
 check-pass	async-await/multiple-lifetimes/hrtb.rs
@@ -5826,6 +5827,7 @@ compile-fail	nll/issue-30438-a.rs
 compile-fail	nll/issue-30438-b.rs
 compile-fail	nll/issue-30438-c.rs
 compile-fail	nll/issue-31567.rs
+check-pass	nll/issue-32382-index-assoc-type-with-lifetime.rs
 compile-fail	nll/issue-40510-1.rs
 check-pass	nll/issue-40510-2.rs
 compile-fail	nll/issue-40510-3.rs

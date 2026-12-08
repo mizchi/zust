@@ -1,0 +1,3 @@
+Ready(Ok("one")) true
+Some("two") true
+Ready(3)
