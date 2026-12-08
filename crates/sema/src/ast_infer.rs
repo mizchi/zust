@@ -1953,32 +1953,25 @@ impl Inf<'_> {
                         Some(t) => {
                             let k = self.known(t);
                             self.unify(v, k);
-                            // (`let v: Vec<_> = it.collect();`: what the collect yields is known before the statements
-                            // after it, as rustc selects the `FromIterator` impl there. Not from how they use it:
-                            // `&v[0]` returned as a `&str` is a `&&str` coerced, not an element of type `str`)
-                            let mut call = init.as_ref();
-                            while let Some(Expr::Paren(x)) = call {
-                                call = Some(x);
-                            }
-                            if !self.s.collects.is_empty() && matches!(call, Some(Expr::MethodCall(_, m, _, _, _)) if m == "collect") {
-                                self.s.ready_collects();
-                            }
                             // A slice binding keeps the written slice shape even when its element type is inferred
                             // from an initializer that borrows an array or Vec.
                             if self.prog.has_param(t) && !matches!(t, Ty::Ref(_, Ty::Slice(_))) { v } else { k }
                         }
-                        // (and `let v = it.collect::<Vec<_>>();`, whose turbofish writes the type the same way)
-                        None => {
-                            let mut call = init.as_ref();
-                            while let Some(Expr::Paren(x)) = call {
-                                call = Some(x);
-                            }
-                            if !self.s.collects.is_empty() && matches!(call, Some(Expr::MethodCall(_, m, tf, _, _)) if m == "collect" && !tf.is_empty()) {
-                                self.s.ready_collects();
-                            }
-                            v
-                        }
+                        None => v,
                     };
+                    // A written collection shape determines its item before later uses
+                    // can coerce it, including when `?` unwraps a fallible collect.
+                    if !self.s.collects.is_empty() {
+                        let mut call = init.as_ref();
+                        while let Some(Expr::Paren(x) | Expr::Try(x)) = call {
+                            call = Some(x);
+                        }
+                        if matches!(call, Some(Expr::MethodCall(_, m, tf, _, _))
+                            if m == "collect" && (ann.is_some() || !tf.is_empty()))
+                        {
+                            self.s.ready_collects();
+                        }
+                    }
                     if self.no_record == 0 {
                         self.lets.push((stmt_key(st), v));
                     }
