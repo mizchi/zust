@@ -6481,7 +6481,7 @@ impl Cx<'_> {
         self.prog.index_method(t, key, "index").map(|(_, _, out)| out).filter(|&o| !self.prog.has_param(o))
     }
 
-    fn own_range_index_key(&self, rg: &Expr) -> Option<Ty> {
+    pub(crate) fn own_range_index_key(&self, rg: &Expr) -> Option<Ty> {
         let Expr::Range(lo, hi, incl) = rg else { return None };
         let name = match (lo.is_some(), hi.is_some(), *incl) {
             (true, true, false) => "Range",

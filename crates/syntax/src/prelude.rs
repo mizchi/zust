@@ -3281,8 +3281,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__fwr");
     }
     // A fallible integer trait projection can name the error without calling the conversion.
-    if need.contains("TryFrom") || need.contains("TryInto") {
-        need.insert("TryFromIntError");
+    // (and a bound `T: TryFrom<i64>` holds of `i64` by std's reflexive impl, whose error is Infallible)
+    if need.contains("TryFrom") || need.contains("TryInto") || sc.has("TryFrom") || sc.has("TryInto") {
+        need.extend(["TryFromIntError", "Infallible"]);
     }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {

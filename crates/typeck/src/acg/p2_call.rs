@@ -7473,20 +7473,27 @@ impl Cx<'_> {
                 // the methods of the name are looked through)
                 let tr = tr0?;
                 let prog = self.prog;
-                let mut bl = prog.fns_named(&m)?.iter().copied().filter(|&c| {
+                let mut bl: Vec<u32> = prog.fns_named(&m)?.iter().copied().filter(|&c| {
                     let bsig = &prog.sigs[c as usize];
                     matches!(bsig.self_ty, Some(Ty::Param(_))) && bsig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr)
-                });
-                // (one only: two blanket impls of a generic trait (`impl<T> A<u8> for T`, `impl<T> A<u16> for T`) are
-                // told apart by the trait's arguments, which are not kept for each method)
-                let bid = bl.next()?;
-                if bl.next().is_some() {
+                }).collect();
+                // (two blanket impls of a generic trait (`impl<T: Into<Str>> A<Str> for T`, `impl<T: Into<String>>
+                // A<String> for T`) told apart by the trait's arguments the call has, when the headers name none of the
+                // impls' parameters: the one whose header has them)
+                let known = args.len() > 1 && args[1..].iter().all(|&a| !prog.has_param(a) && !has_hole(prog, a));
+                if bl.len() > 1 && known {
+                    bl.retain(|c| prog.impl_fn_targs.get(c).is_some_and(|ia| ia.len() + 1 == args.len() && ia[..] == args[1..]));
+                }
+                // (one only: otherwise two blanket impls are told apart by the trait's arguments, which are not kept for
+                // each method)
+                let bid = *bl.first()?;
+                if bl.len() > 1 {
                     ambiguous.set(true);
                     return None;
                 }
                 // (the trait's arguments the call has (after Self) are those of the blanket impl's header)
                 if let Some(es) = self.prog.impl_targs.get(tr) {
-                    let mut bes = es.iter().filter(|e| matches!(e.0, Ty::Param(_)));
+                    let mut bes = es.iter().filter(|e| matches!(e.0, Ty::Param(_)) && (!known || e.1.iter().any(|&a| prog.has_param(a)) || e.1[..] == args[1..]));
                     if let Some((st, targs, ng)) = bes.next() {
                         if bes.next().is_some() {
                             ambiguous.set(true);
@@ -11294,7 +11301,20 @@ impl Cx<'_> {
         // A reference supplied for a type parameter can also expose a built-in method of its referent.
         let ref_inherent = matches!(t, Ty::Ref(..)) && self.explicit_trait.is_none()
             && Program::std_inherent(self.strip_refs(t), method);
-        if !(bound_on_reference || ref_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
+        // (a bound of a trait whose blanket impls are told apart by the trait's arguments: the bound's arguments choose
+        // the impl, not the first that holds for the type (`l: impl IntoResettable<Str>` with `l = &str`, beside
+        // `impl<I: Into<String>> IntoResettable<String> for I` and `impl<I: Into<Str>> IntoResettable<Str> for I`))
+        let targ_blanket = self.prog.sigs.get(self.root as usize).is_some_and(|s| {
+            s.generics.iter().any(|(g, bs)| {
+                *g == declared
+                    && bs.iter().any(|b| {
+                        b.contains('<')
+                            && self.prog.impl_targs.get(b.split('<').next().unwrap_or(b).trim())
+                                .is_some_and(|es| es.iter().filter(|e| matches!(e.0, Ty::Param(_))).nth(1).is_some())
+                    })
+            })
+        });
+        if !(targ_blanket || bound_on_reference || ref_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -11366,6 +11386,11 @@ impl Cx<'_> {
                             }
                         }).or_else(|| self.trait_default(tr, method, t))
                     };
+                    // (the trait's declaration, for how it takes self: the impl is the one the bound's arguments name)
+                    let id = id.or_else(|| {
+                        targ_blanket.then(|| self.prog.traits.get(tr.as_str())?.iter().copied()
+                            .find(|&d| self.prog.names[d as usize].rsplit("::").next().and_then(|n| n.split('#').next()) == Some(method))).flatten()
+                    });
                     id.map(|id| (id, tr.as_str()))
                 }) else {
                     continue;
