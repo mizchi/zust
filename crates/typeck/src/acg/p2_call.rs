@@ -1464,6 +1464,37 @@ impl Cx<'_> {
         self.prog.instantiate(self.prog.base_of(result), vec![**item]).ok().map(Ty::Struct)
     }
 
+    /// Result::map_err keeps the receiver's success type. It can determine the
+    /// result of a generic receiver call before its associated error is solved.
+    fn result_map_err_receiver_hint(&self, recv: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        let Ty::Struct(result) = expected? else { return None };
+        if self.std_struct_name(result) != "Result" {
+            return None;
+        }
+        let [success, _] = self.prog.structs[result as usize].args.as_slice() else { return None };
+        if self.prog.has_param(*success) || has_hole(self.prog, *success) {
+            return None;
+        }
+        let Expr::Call(function, _) = strip_paren(recv) else { return None };
+        let Expr::Path(None, path) = strip_paren(function) else { return None };
+        if path.segs.iter().any(|segment| !segment.args.is_empty()) {
+            return None;
+        }
+        let sig = &self.prog.sigs[self.fn_item(function)? as usize];
+        let Ty::Struct(source) = sig.ret else { return None };
+        if !sig.is_generic() || self.prog.base_of(source) != self.prog.base_of(result) {
+            return None;
+        }
+        let [pattern, _] = self.prog.structs[source as usize].args.as_slice() else { return None };
+        let mut solved = vec![None; sig.generics.len()];
+        if !self.prog.match_ty_exact(*pattern, *success, &mut solved) {
+            return None;
+        }
+        self.solve_assoc_bounds(sig, &mut solved);
+        let ty = self.prog.partial_subst(sig.ret, &solved);
+        (!self.prog.has_param(ty) && !has_hole(self.prog, ty)).then_some(ty)
+    }
+
     /// An inherent `into` whose receiver matches the method probe before conversions.
     fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
@@ -3410,6 +3441,9 @@ impl Cx<'_> {
                 self.bk_frame();
             }
             let hint = self.uninit_receiver_hint(recv, method, expected).or_else(|| {
+                if method == "map_err" && self.explicit_trait.is_none() && gargs.is_empty() && margs.len() == 1 {
+                    return self.result_map_err_receiver_hint(recv, expected);
+                }
                 if !matches!(method, "unwrap" | "unwrap_or_else") {
                     return None;
                 }
