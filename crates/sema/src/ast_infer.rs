@@ -5452,13 +5452,22 @@ impl Inf<'_> {
             let deque_id = self.prog.struct_index.get("VecDeque").copied().filter(|&id| {
                 self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
             });
+            // The item type of an Option can still be open. Converting it
+            // to an iterator lets chain's Item equality constrain that type.
+            let argument = self.find(avs[0]);
+            let open_option = base.is_none()
+                && callee.is_some_and(|id| self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
+                    && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from))
+                && matches!(self.shape[argument as usize], Some(Shape::Adt(id, _, _))
+                    if Some(id) == opt_id
+                        && self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.std_items_from));
             let seq = match base {
                 Some(Ty::Ref(_, Ty::Slice(_))) | Some(Ty::Array(..)) => true,
                 Some(Ty::Struct(s)) => {
                     let id = Some(self.prog.base_of(s));
                     id == vec_id || id == opt_id || (!is_mut && id == deque_id)
                 }
-                _ => false,
+                _ => open_option,
             };
             let syntactic_array = matches!(&args[0], Expr::Array(_) | Expr::Repeat(..));
             // (a value, or a reference to one, of a type with the program's IntoIterator impl for it, `zip(self)` of a
