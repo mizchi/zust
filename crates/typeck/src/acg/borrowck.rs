@@ -243,6 +243,10 @@ pub struct Bk {
     /// The expression being lowered is such an initializer (taken by adt_value; any expression lowered inside it
     /// clears it)
     pub exp_hint: bool,
+    /// The written annotation of the `let` whose initializer is next, where it has holes (`let o: Option<_> = Some(v);`):
+    /// what fills a hole is only what inference found, as with no annotation. Set with each hint_next of true (None
+    /// where no annotation goes with it), and taken by what reads exp_hint when it is set
+    pub hint_ann_next: Option<Ty>,
     /// The place the pattern being bound matches (the scrutinee, then its parts)
     pub pat_path: Option<BPlace>,
     /// The method call an operator was rewritten to (its address)

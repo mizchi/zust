@@ -1711,6 +1711,7 @@ impl Cx<'_> {
     /// `vec![a, b, c]` / `vec![x; n]`: expands to Vec::with_capacity and push
     pub(crate) fn vec_macro(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>) -> R<V> {
         let span = SP;
+        let first_open = self.elems_first_open(expected, true);
         let mut elem = match expected {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).map(|f| f.2),
             // When the Vec is borrowed as a slice, its element type is the slice's element type.
@@ -1819,12 +1820,14 @@ impl Cx<'_> {
             }
         }
         let mut vals = vec![];
-        for a in kept {
+        for (k, a) in kept.into_iter().enumerate() {
             // (`vec![&f()]`: a macro's arguments are not extended, the temporary goes away with the statement)
             let d0 = self.bk.direct.len();
             if self.bk_on() && !self.bk.macro_let {
                 borrowck::direct_ref(self.prog, a, &mut self.bk.direct);
             }
+            let moved = k == 0 && self.elem_first_hint(first_open, a, elem);
+            let want = elem;
             let r = self.expr(a, elem);
             self.bk.direct.truncate(d0);
             let r = r.and_then(|(v, t)| if t == Ty::Never { Ok((v, t)) } else { match elem { Some(e) => self.same(SP, t, e).map(|_| (v, t)), None => Ok((v, t)) } });
@@ -1842,6 +1845,11 @@ impl Cx<'_> {
                     self.lub_fnptr -= 1;
                 }
                 return Ok((None, Ty::Never));
+            }
+            // (an element coerced to the type known before it, the expected one's or the first element's: a place of a
+            // `&mut` is reborrowed, and the Vec holds the loan (`vec![v, w]`, then `*w = 1` while it lives, E0506))
+            if let (Some(w @ Ty::Ref(..)), false) = (want, moved) {
+                self.bk_reborrow_let(a, w);
             }
             if elem.is_none() {
                 elem = Some(t);
@@ -3047,6 +3055,8 @@ impl Cx<'_> {
             // (`Box::new(v)` of a `&mut` place: `T` is no coercion site unless the turbofish or an annotation gave it, so
             // the reference is moved in, not reborrowed (an unannotated `let`'s inferred type does not count))
             let let_hint = std::mem::take(&mut self.bk.exp_hint);
+            // (an annotation whose content is a hole, `let b: Box<_> = Box::new(v);`, is as none)
+            let let_hint = let_hint && self.bk.hint_ann_next.take().is_none_or(|a| matches!(a, Ty::Box(Ty::Param(crate::program::HOLE))));
             if self.bk_on()
                 && (inner.is_none() || let_hint && p.segs[n - 2].args.is_empty())
                 && matches!(crate::acg::strip_paren(&cargs[0]), Expr::Path(..) | Expr::Field(..))

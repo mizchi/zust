@@ -8846,6 +8846,9 @@ impl Cx<'_> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
         let open_args = std::mem::take(&mut self.bk.open_args);
+        // (an unannotated `let`'s initializer, or an argument for a type parameter not known yet: Bk::exp_hint)
+        let let_hint = std::mem::take(&mut self.bk.exp_hint);
+        let hint_ann = if let_hint { self.bk.hint_ann_next.take() } else { None };
         // (the receiver's region tree is this call's: the calls in the arguments must not take it)
         let rg_recv = if recv.is_some() { self.rg.recv.take() } else { None };
         let rg_sp = std::mem::take(&mut self.rg.call_sp);
@@ -8960,6 +8963,24 @@ impl Cx<'_> {
                 }
             }
         }
+        // (the type arguments known without the expected type, where that is only what inference found (`let r =
+        // Rc::new(v);`): an argument for one still unknown is no coercion site, so a `&mut` place there is moved (E0382
+        // when it is used after). Of an annotation with holes (`let r: Rc<_> = ..`), its written arguments are known)
+        let mut arg_sol = (let_hint && self.bk_on() && sig0.params[skip.min(sig0.params.len())..].iter().any(|t| matches!(t, Ty::Param(_)))).then(|| sol.clone());
+        if let (Some(hs), Some(a)) = (&mut arg_sol, hint_ann) {
+            if !matches!(a, Ty::Param(crate::program::HOLE)) {
+                let mut s2 = hs.clone();
+                if self.prog.match_ty(sig0.ret, a, &mut s2) {
+                    for (h, x) in hs.iter_mut().zip(s2) {
+                        if h.is_none() && x != Some(Ty::Param(crate::program::HOLE)) {
+                            *h = x;
+                        }
+                    }
+                } else {
+                    arg_sol = None;
+                }
+            }
+        }
         // 期待型が戻り値と同じ型の (具体的な) インスタンスなら、そこから型パラメータを解いておく
         // (`let r: RefCell<Vec<String>> = RefCell::new(vec![]);` の空の vec![] の要素型)
         let result_hint = expected.or_else(|| {
@@ -9034,6 +9055,9 @@ impl Cx<'_> {
             };
             if let Some(ft) = ft {
                 self.prog.match_ty(pt, ft, &mut sol);
+                if let Some(hs) = &mut arg_sol {
+                    self.prog.match_ty(pt, ft, hs);
+                }
             }
         }
         let mut deref_args: Vec<(usize, Expr)> = vec![];
@@ -9118,6 +9142,12 @@ impl Cx<'_> {
             vals.push((r, rt, span));
             if sig0.self_ty.is_none() {
                 self.trait_args_from_receiver(&sig0, &mut sol);
+            }
+            if let Some(hs) = &mut arg_sol {
+                self.prog.match_ty(sig0.params[0], rt, hs);
+                if sig0.self_ty.is_none() {
+                    self.trait_args_from_receiver(&sig0, hs);
+                }
             }
         }
         // `Iterator` を受ける引数に Vec / &Vec / スライス / 配列を渡したら (IntoIterator 相当) イテレータにする
@@ -9431,8 +9461,26 @@ impl Cx<'_> {
             // (an argument for a type parameter not known yet (`fn g<T>(x: T)`): no coercion site, so a `&mut` local
             // passed is moved, not reborrowed (E0382 when it is used after))
             // (also one the trait's declaration takes at a type its path does not fix: `Tr::h(v)`, Cx::trait_open_args)
-            let open = open_args != 0 && i + skip < u64::BITS as usize && open_args & (1 << (i + skip)) != 0;
+            let open = open_args != 0 && i + skip < u64::BITS as usize && open_args & (1 << (i + skip)) != 0
+                || arg_sol.as_ref().is_some_and(|hs| matches!(pt, Ty::Param(_)) && matches!(self.prog.partial_subst(pt, hs), Ty::Param(_)));
             let to_param = exp.is_none() && matches!(pt, Ty::Param(_)) || open;
+            // (but a type parameter the expected result gives, where that is no inference's guess (`let r: &mut u8 =
+            // one(v);`): rustc takes the argument's expected type from it, a coercion site, so a `&mut` place there is
+            // reborrowed)
+            let exp_ref = if to_param && !open && !let_hint && self.bk_on() && matches!(strip_paren(a), Expr::Path(..) | Expr::Field(..)) {
+                expected
+                    .and_then(|et| {
+                        let mut s2 = sol.clone();
+                        self.prog.match_ty(sig0.ret, et, &mut s2).then(|| self.prog.partial_subst(pt, &s2))
+                    })
+                    .and_then(|t| match t {
+                        Ty::Ref(m, _) => Some(m),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            let to_param = to_param && exp_ref.is_none();
             if exp.is_none()
                 && let Ty::Param(param) = pt
                 && is_unsuffixed_int_lit(a)
@@ -9830,6 +9878,9 @@ impl Cx<'_> {
             // (what the argument for a type parameter not known yet is checked against is only what inference found:
             // `g(Box::new(v))` / `g(Some(v))` move a `&mut` place in, as at the parameter itself)
             self.bk.hint_next = to_param;
+            if to_param {
+                self.bk.hint_ann_next = None;
+            }
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
@@ -9880,15 +9931,19 @@ impl Cx<'_> {
             // (and where a `&` is: a shared reborrow, `pick(x, &b)` is `pick(&*x, &b)`)
             // (without the region check, a result the signature says borrows from the argument holds the reborrow:
             // `let r = pick(x, &b); *x = 1; use(r)` is E0506)
-            match (pt, self.prog.partial_subst(pt, &sol)) {
-                (Ty::Ref(m, _), _) | (_, Ty::Ref(m, _)) if !open => {
-                    if let Some(ln) = self.bk_reborrow_arg(a, m, true) {
-                        if !apart && !self.rg.on && self.bk_ret_from(id, i + skip) {
-                            self.bk.src(borrowck::Src::Loan(ln));
-                        }
+            let reborrow = match (pt, self.prog.partial_subst(pt, &sol)) {
+                (Ty::Ref(m, _), _) | (_, Ty::Ref(m, _)) if !open => Some(m),
+                _ => exp_ref,
+            };
+            if let Some(m) = reborrow {
+                if let Some(ln) = self.bk_reborrow_arg(a, m, true) {
+                    // (also where the parameter is a type parameter the result has: `let r: &mut u8 = one(v);` holds the
+                    // reborrow of `*v`, as `one::<&mut u8>(v)` does)
+                    let in_ret = matches!(pt, Ty::Param(g) if param_in(self.prog, sig0.ret, g));
+                    if !apart && !self.rg.on && (in_ret || self.bk_ret_from(id, i + skip)) {
+                        self.bk.src(borrowck::Src::Loan(ln));
                     }
                 }
-                _ => {}
             }
             // (a closure written where a bound wants `Fn` / `FnMut`: it is that, so its body moving out what it captures
             // by value (`|| { let s = val; }`) is E0507, at the move. Passed by name, it is E0525 (above))
@@ -10280,6 +10335,9 @@ impl Cx<'_> {
                 }
             }
             self.prog.match_ty(pt, t, &mut sol);
+            if let Some(hs) = &mut arg_sol {
+                self.prog.match_ty(pt, t, hs);
+            }
             // (`()` の引数は値を持たない: 渡すときに飛ばす)
             let v = match v {
                 Some(v) => v,
@@ -13280,6 +13338,17 @@ fn closure_declares(e: &Expr, n: &str, depth: u32) -> bool {
         Expr::Closure(_, ins, _, b, _) => ins.iter().any(|(q, _)| pat_names(q, n)) || closure_declares(b, n, depth + 1),
         Expr::If(c, t, el) => closure_declares(c, n, depth + 1) || closure_declares(&Expr::Block(None, false, t.clone()), n, depth + 1) || el.as_ref().is_some_and(|x| closure_declares(x, n, depth + 1)),
         Expr::Let(q, x) => pat_names(q, n) || closure_declares(x, n, depth + 1),
+        _ => false,
+    }
+}
+
+/// Whether the type parameter g occurs in t
+fn param_in(prog: &crate::program::Program, t: Ty, g: u8) -> bool {
+    match t {
+        Ty::Param(x) => x == g,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => param_in(prog, *i, g),
+        Ty::Struct(sid) => prog.structs[sid as usize].symbolic && prog.structs[sid as usize].args.iter().any(|&a| param_in(prog, a, g)),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| param_in(prog, a, g)),
         _ => false,
     }
 }
