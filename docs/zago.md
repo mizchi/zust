@@ -259,8 +259,8 @@ The edited run changed only the caller of the generated method.
 
 A crate's build reads its dependencies' interfaces whole, but compiles only the generic fns it calls. After each
 build, zustc records in `<crate>.bodies` (next to the crate's object in the target directory) the dependency fns
-whose bodies no compiled fn called or referenced. The next build of that crate replaces those bodies with a call of
-an undefined `__zust_dropped_body()` before the text is prepared, so every stage reads less. On the realworld apps,
+whose bodies no compiled fn called or referenced. The next build of that crate replaces those bodies with the
+invalid call `0u8()` before the text is prepared, so every stage reads less. On the realworld apps,
 an edit to the app's `main.rs` with dependencies unchanged builds the app crate 20–24% faster (derive 1393 → 1116
 ms, service 6114 → 4655 ms, async 2644 → 2085 ms; [measurements](https://github.com/mizchi/zust/issues/1287)).
 
