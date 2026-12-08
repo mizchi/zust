@@ -2303,8 +2303,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
             need.extend(["__range_debug", "__open_range_debug"]);
         }
-        // (`{:?}` of a raw pointer)
-        if sc.has("*const") || sc.has("*mut") {
+        // A debug argument can be a raw pointer without a written pointer type.
+        if sc.has("?}") || sc.has("*const") || sc.has("*mut") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
