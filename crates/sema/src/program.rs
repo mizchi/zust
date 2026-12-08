@@ -5138,7 +5138,15 @@ impl Program {
         // (the traits such impls are of: their default `&mut self` methods take the local's address too)
         let mut scalar_traits: Vec<&str> = vec![];
         for (i, sg) in p.sigs.iter().enumerate() {
-            if let [lhs, rhs] = sg.params.as_slice()
+            // (and a compound assignment's, `impl RemAssign<&BigUint> for u32` (num-bigint): `x %= &b` as "%=", by
+            // the number its `&mut self` is of)
+            let lhs_of = |t: &Ty| match t {
+                Ty::Ref(true, inner) => Some((**inner, true)),
+                t => Some((*t, false)),
+            };
+            if let [lhs0, rhs] = sg.params.as_slice()
+                && let Some((lhs, by_mut)) = lhs_of(lhs0)
+                && let lhs = &lhs
                 && (lhs.is_int() || lhs.is_float())
                 && sg.has_self && !sg.is_generic()
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
@@ -5162,8 +5170,19 @@ impl Program {
                     ("BitXor", "bitxor") => "^",
                     ("Shl", "shl") => "<<",
                     ("Shr", "shr") => ">>",
+                    ("AddAssign", "add_assign") => "+=",
+                    ("SubAssign", "sub_assign") => "-=",
+                    ("MulAssign", "mul_assign") => "*=",
+                    ("DivAssign", "div_assign") => "/=",
+                    ("RemAssign", "rem_assign") => "%=",
+                    ("BitAndAssign", "bitand_assign") => "&=",
+                    ("BitOrAssign", "bitor_assign") => "|=",
+                    ("BitXorAssign", "bitxor_assign") => "^=",
+                    ("ShlAssign", "shl_assign") => "<<=",
+                    ("ShrAssign", "shr_assign") => ">>=",
                     _ => "",
                 };
+                let op = if op.ends_with('=') == by_mut { op } else { "" };
                 if !op.is_empty() && matches!(nominal, Ty::Struct(_))
                     && !p.user_traits.contains(trait_name)
                 {

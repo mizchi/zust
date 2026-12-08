@@ -12098,7 +12098,11 @@ impl Cx<'_> {
         // (`U::from(x)` in a generic fn with `U: From<u8>`: U's instance, when it is a number and x a number std
         // converts to it losslessly; a program's own `impl From<Code> for u32` is called as written)
         if Ty::prim(ty).is_none() && p.segs[1].name == "from" && cargs.len() == 1 {
-            if let Some(&(_, t)) = self.env.params.iter().rev().find(|(n, _)| n == ty) {
+            // (not a parameter whose bounds give `from` through another trait and no From: num-traits'
+            // `T::from(BITS)` with `T: PrimInt` is NumCast's, an Option)
+            let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|g| g.0 == ty));
+            let other_from = bounds.map(|g| &g.1).is_some_and(|bs| !bs.is_empty() && !bs.iter().any(|b| self.prog.bound_implies(b, &["From"], false, 0)));
+            if let Some(&(_, t)) = self.env.params.iter().rev().find(|(n, _)| n == ty).filter(|_| !other_from) {
                 if (t.is_int() || t.is_float()) && self.peek(&cargs[0]).is_some_and(|a| crate::program::prim_from(a, t)) {
                     return Some(paren(Expr::Cast(Box::new(paren(cargs[0].clone())), ty_named(&self.prog.tn(t)))));
                 }

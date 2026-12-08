@@ -643,7 +643,13 @@ impl Cx<'_> {
                 user && cx.prog.method(sid, if m { "iter_mut" } else { "iter" }).is_some_and(|id| !cx.bk_ret_from(id, 0))
             };
             let by_iter = by_iter.filter(|&(inner, m)| !own_iter_free(self, inner, m));
-            if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0))) {
+            // (not a struct of the program's that derefs to the slice, `a.data.iter_mut()` with `impl DerefMut for
+            // BigDigits` (num-bigint): its deref_mut call borrows the place itself, after this loan would)
+            let user_deref = |cx: &Self, inner: &Expr| {
+                matches!(cx.peek(inner), Some(Ty::Struct(sid)) if cx.vec_fields(sid).is_none()
+                    && cx.prog.method(sid, "iter").is_none() && cx.prog.method(sid, "deref").is_some())
+            };
+            if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0) && !user_deref(self, x.0))) {
                 let t0 = self.bk.call_temps.len();
                 self.bk.recv_deref = true;
                 let lo = self.bk_loan_only(inner, m);

@@ -369,6 +369,29 @@ impl Cx<'_> {
             let Some(value) = value else { return Ok((None, Ty::Never)) };
             return self.call_fn(id, Some((value, ty)), &[right], None, expected, self.op_pos(e));
         }
+        // (a number's compound assignment by the program's impl, `impl RemAssign<&BigUint> for u32` (num-bigint):
+        // `x %= &b` as its method, `x.rem_assign(&b)`)
+        if assign && !self.prog.primitive_binary_operators.is_empty()
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float())
+            && let Some(rhs) = self.peek(right)
+            && self.prog.primitive_binary_operator(lhs, rhs, &format!("{op}=")).is_some()
+        {
+            let m = match op {
+                "+" => "add_assign",
+                "-" => "sub_assign",
+                "*" => "mul_assign",
+                "/" => "div_assign",
+                "%" => "rem_assign",
+                "&" => "bitand_assign",
+                "|" => "bitor_assign",
+                "^" => "bitxor_assign",
+                "<<" => "shl_assign",
+                _ => "shr_assign",
+            };
+            let method = self.keep_expr(mcall(paren(left), m, vec![right.clone()]));
+            self.bk.op_assign_call = method as *const Expr as usize;
+            return self.expr(method, expected);
+        }
         // Operator overloading (`impl Add for V` / String + &str): `a.add(b)` / `a.add_assign(b)`
         if let Some(Ty::Struct(sid)) = left_ty {
             let (m, trait_name) = match (op, assign) {
