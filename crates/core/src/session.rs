@@ -2932,7 +2932,8 @@ impl Session {
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
-        if has_mod_word && src0.contains("trait") {
+        // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
+        if (has_mod_word || own_lines != 0) && src0.contains("trait") {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
