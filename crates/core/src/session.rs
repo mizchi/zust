@@ -17730,7 +17730,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 g.recheck.insert(iid);
             }
             if recheck_static {
-                g.recheck_static.insert(iid);
+                g.recheck_static.insert(iid, made.contains_key(&(id as u32)));
             }
             if recheck_env {
                 g.recheck_env.insert(iid);

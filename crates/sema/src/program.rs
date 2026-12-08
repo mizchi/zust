@@ -1573,11 +1573,9 @@ pub struct Insts {
     /// Of those, the instances of fns that instances were made of with `Copy` types only (session's
     /// placeholder_wave): checked for what moving a T does, nothing else
     pub recheck: FxSet<u32>,
-    /// Of those, the instances of fns that instances were made of whose bodies name a struct or an enum of the
-    /// program's that bounds a type parameter by 'static (session's placeholder_wave): checked for the T: 'static
-    /// that its well-formedness needs (E0310), nothing else (an instance's T may be a type with a region the check
-    /// takes as fresh)
-    pub recheck_static: FxSet<u32>,
+    /// Instances checked for what their type parameters must outlive. The value tracks
+    /// whether there is also a concrete instance that has checked ordinary type errors.
+    pub recheck_static: FxMap<u32, bool>,
     /// Of those, the instances of fns that instances were made of whose bounds' trait arguments name their lifetimes
     /// (`G: Get<&'a i32>`, session's placeholder_wave): checked for the regions a callee's bound that one proves has
     /// (regionck's rg_env_bound_args), which an instance's impl is no proof of; region errors only
@@ -1731,7 +1729,7 @@ impl Insts {
             imp_cache: HashMap::default(),
             lenient: false,
             recheck: FxSet::default(),
-            recheck_static: FxSet::default(),
+            recheck_static: FxMap::default(),
             recheck_env: FxSet::default(),
             record_only: FxSet::default(),
             where_bound: FxSet::default(),

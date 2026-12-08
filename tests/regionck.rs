@@ -10612,7 +10612,9 @@ fn part120_placeholder_checks_of_fns_calling_lifetime_bounded_fns() {
     let into = format!("{need}pub struct Cp(u32);\nimpl From<Cp> for u32 {{ fn from(c: Cp) -> u32 {{ c.0 }} }}\npub fn deconstruct<T: Into<u32> + Copy>(b: &T) -> u32 {{ need((*b).into()) }}\npub fn pick<T: Into<u32> + Copy>(v: &[T], i: usize) -> Cp {{ Cp(need(v[i].into())) }}\n");
     // (still reported: a `move` closure that holds the parameter, given a fn that requires 'static of it)
     let static_closure = "trait Test { fn test(&self) -> u32; }\nfn needs<F: FnOnce() + 'static>(f: F) { f() }\npub fn n<T: Into<u32> + Copy>(b: &T) -> u32 { (*b).into() }\nfn bad<T: Test>(t: T) { needs(move || { t.test(); }); }\n".to_string();
-    let cases = [(konst, None), (encode, None), (into, None), (static_closure, Some((4, E0310)))];
+    let concrete_mismatch = "trait Test { fn test(&self) -> u32; }\nfn needs<F: FnOnce() + 'static>(f: F) { f() }\nfn bad<T: Test>(t: T) { let _: String = 1; needs(move || { t.test(); }); }\n".to_string();
+    let cases = [(konst, None), (encode, None), (into, None), (static_closure, Some((4, E0310))),
+        (concrete_mismatch, Some((3, "mismatched types: expected `String`, found `i32`")))];
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);
 }
