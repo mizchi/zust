@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796756762790,
+  "lastUpdate": 1796756769533,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -315213,6 +315213,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 87.57,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "13fa69b0f9273087c96170b0f29dde6605969f7e",
+          "message": "Preserve proc-macro scopes and recover failed native workers (#1561)\n\n* Preserve proc-macro scopes and recover failed native workers\n\n* Keep proc-macro panics on the native diagnostic path\n\n* Classify broken worker pipes and test spawn failures portably\n\n* Avoid proc-macro scope scans and fallback copies on hot paths\n\n* Scan lifted-item markers without rescanning ordinary source\n\n* Vectorize proc-macro marker searches\n\n* Reuse lifted-item markers for source positions\n\n* Keep standalone workspace lockfiles in sync",
+          "timestamp": "2026-12-09T03:53:32+09:00",
+          "tree_id": "52bc3773e8877f8f788c92d9d6f994a503f9296c",
+          "url": "https://github.com/mizchi/zust/commit/13fa69b0f9273087c96170b0f29dde6605969f7e"
+        },
+        "date": 1796756768818,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 94.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 69.697,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.376,
             "unit": "%"
           }
         ]
