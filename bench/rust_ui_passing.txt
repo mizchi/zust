@@ -7329,6 +7329,7 @@ compile-fail	proc-macro/exports.rs
 check-pass	proc-macro/extern-prelude-extern-crate-proc-macro.rs
 compile-fail	proc-macro/illegal-proc-macro-derive-use.rs
 compile-fail	proc-macro/issue-118455-skip-err-builtin.rs
+compile-fail	proc-macro/issue-83469-global-alloc-invalid-stmt.rs
 compile-fail	proc-macro/issue-89566-suggest-fix-invalid-top-level-macro-attr.rs
 compile-fail	proc-macro/macro-namespace-reserved-2.rs
 compile-fail	proc-macro/macros-in-extern-derive.rs
