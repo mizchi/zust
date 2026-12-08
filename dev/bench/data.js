@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796704955972,
+  "lastUpdate": 1796704961726,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -360743,6 +360743,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3fe26ea537db325375bc1a6e0f8d9a15a2959e1e"
         },
         "date": 1796704010594,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1662,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.79,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6041,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0a87fbebc77ca14c8129758d9b4f604417d5eb37",
+          "message": "Support inferred bool and nonzero integer parsing (#1484)\n\n* Support inferred bool and nonzero integer parsing\n\n* Include the default helper for nonzero parsing",
+          "timestamp": "2026-12-08T13:32:48+09:00",
+          "tree_id": "d86ee7863dfdee3941b57729758874a4dc01aa52",
+          "url": "https://github.com/mizchi/zust/commit/0a87fbebc77ca14c8129758d9b4f604417d5eb37"
+        },
+        "date": 1796704960753,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
