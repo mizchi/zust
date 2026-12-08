@@ -2200,6 +2200,8 @@ check-pass	consts/const-eval/stable-metric/dominators-edge-case.rs
 check-pass	consts/const-eval/static-promotion-issue-101363.rs
 run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
+compile-fail	consts/const-eval/transmute-const.rs
+compile-fail	consts/const-eval/ub-enum.rs
 compile-fail	consts/const-eval/union_promotion.rs
 compile-fail	consts/const-eval/unwind-abort.rs
 run-pass	consts/const-eval/variance-const-eval-cycle.rs
@@ -5093,8 +5095,10 @@ check-pass	lint/unused/unused-attr-repr-packed-c-order.rs
 check-pass	lint/unused/unused-braces-attrs-issue-141549.rs
 compile-fail	lint/unused/unused-doc-comments-edge-cases.rs
 check-pass	lint/unused/unused-field-in-pat-field.rs
+compile-fail	lint/unused/unused-macro-rules-malformed-rule.rs
 compile-fail	lint/unused/unused-macro-with-bad-frag-spec.rs
 compile-fail	lint/unused/unused-macro-with-follow-violation.rs
+compile-fail	lint/unused/unused-macros-malformed-rule.rs
 compile-fail	lint/unused/unused-mut-warning-captured-var.rs
 check-pass	lint/unused/unused-never-binding-issue-158783.rs
 compile-fail	lint/unused/unused-parens-assign-expr-in-ret-issue-131989.rs
@@ -5289,6 +5293,7 @@ check-pass	macros/macro-delimiter-significance.rs
 check-pass	macros/macro-doc-comments.rs
 check-pass	macros/macro-doc-escapes.rs
 run-pass	macros/macro-doc-raw-str-hashes.rs
+compile-fail	macros/macro-error.rs
 compile-fail	macros/macro-expansion-empty-span-147255.rs
 check-pass	macros/macro-expansion-module-structure-9110.rs
 compile-fail	macros/macro-expansion-tests.rs

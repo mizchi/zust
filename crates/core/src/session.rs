@@ -17012,8 +17012,12 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
         let scalar = c.ty.is_int() || c.ty == Ty::Bool;
         let error = a.prog.const_error_origin(|| {
             if scalar && a.prog.const_index.contains_key(&c.name) {
-                a.prog.const_int(&c.name, 0).err()
-            } else if scalar || matches!(c.ty, Ty::Unit | Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
+                match a.prog.const_int(&c.name, 0) {
+                    Ok(_) => None,
+                    Err(error) if error.ends_with("(E0080)") => Some(error),
+                    Err(_) => crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty)),
+                }
+            } else if scalar || matches!(c.ty, Ty::Char | Ty::Unit | Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
         });
@@ -17166,7 +17170,14 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
 fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<String> {
     use crate::parse::Expr;
     if ty.is_int() || ty == Ty::Bool {
-        return prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)"));
+        match prog.eval_const_placed(e, ty) {
+            Ok(_) => return None,
+            Err(error) if error.ends_with("(E0080)") => return Some(error),
+            Err(_) => {}
+        }
+    }
+    if let Some(error) = crate::ast_consteval::invalid_transmute_value(prog, e, ty) {
+        return Some(error);
     }
     let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
         [crate::parse::Stmt::Expr(x, false)] => const_value_error(prog, x, ty),

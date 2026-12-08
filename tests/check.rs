@@ -7077,6 +7077,34 @@ fn main() {}
 }
 
 #[test]
+fn opaque_result_keeps_the_loans_of_a_captured_generic_value() {
+    let source = r#"
+trait Put { fn put(&mut self, byte: u8); }
+impl Put for Vec<u8> { fn put(&mut self, byte: u8) { self.push(byte) } }
+impl<T: Put + ?Sized> Put for &mut T { fn put(&mut self, byte: u8) { (**self).put(byte) } }
+fn wrap<T: Put>(value: T) -> impl Put { value }
+
+fn main() {
+    let mut bytes: Vec<u8> = vec![];
+    let mut writer = wrap(&mut bytes);
+    writer.put(8);
+    println!("{:?}", bytes);
+}
+"#;
+    for edition in [2021, 2024] {
+        let mut session = Session::new(Options { jobs: 1, edition, ..Options::default() });
+        for (before_read, line) in [("", 11), ("let _moved = writer;\n    ", 12)] {
+            let source = source.replace("println!", &format!("{before_read}println!"));
+            let diagnostics = session.check(&source);
+            assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains("mutably borrowed")), "{diagnostics:?}");
+        }
+        let dropped = source.replace("println!", "drop(writer);\n    println!");
+        let diagnostics = session.check(&dropped);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn map_entries_keep_the_map_borrowed() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     for (map, module) in [("HashMap", "hash_map"), ("BTreeMap", "btree_map")] {

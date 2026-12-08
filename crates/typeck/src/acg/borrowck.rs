@@ -191,7 +191,7 @@ pub struct Bk {
     pub last_call: Option<(u32, bool)>,
     /// The method calls whose result `impl Trait` captures their arguments' borrows (method_call records them): it
     /// holds them whatever its hidden type is (bk_opaque_call)
-    pub opaque_mcalls: Vec<usize>,
+    pub opaque_mcalls: Vec<(usize, u32)>,
     /// The loans of implicit reborrows (`f(x)` with x: `&mut T`: bk_reborrow_arg)
     pub implicit: Vec<u32>,
     /// The loans that are two-phase borrows' reservations (shared loans of a `&mut self` receiver while the arguments
@@ -4450,23 +4450,28 @@ impl Cx<'_> {
 
     /// Whether init calls a function whose `impl Trait` result may borrow from some argument.
     pub(crate) fn bk_opaque_call(&self, init: &Expr) -> bool {
+        self.bk_borrowing_opaque_call(init).is_some()
+    }
+
+    fn bk_borrowing_opaque_call(&self, init: &Expr) -> Option<u32> {
         // (also the call a block ends with: `let it = { let k = 0u8; f(&k) };`)
         let mut e = strip_paren(init);
         for _ in 0..8 {
             match e {
                 Expr::Block(None, false, b) => match block_tail(b) {
                     Some(t) => e = strip_paren(t),
-                    None => return false,
+                    None => return None,
                 },
                 _ => break,
             }
         }
         if let Expr::MethodCall(..) = e {
-            return self.bk.opaque_mcalls.contains(&(e as *const Expr as usize));
+            let address = e as *const Expr as usize;
+            return self.bk.opaque_mcalls.iter().find(|&&(at, _)| at == address).map(|&(_, id)| id);
         }
-        let Expr::Call(f, _) = e else { return false };
-        let Some((id, sig)) = self.callee(f) else { return false };
-        self.bk_opaque_mask(id, sig.ret_from).is_some_and(|m| m & !(1 << 63) != 0)
+        let Expr::Call(f, _) = e else { return None };
+        let (id, sig) = self.callee(f)?;
+        (self.bk_opaque_mask(id, sig.ret_from)? & !(1 << 63) != 0).then_some(id)
     }
 
     /// Decode a result `impl Trait`'s capture mask using the defining function's edition.
@@ -5923,8 +5928,29 @@ impl Cx<'_> {
         if let Some(l) = self.bk_local_of(n) {
             // (a call's result `impl Trait` that captures its arguments' borrows (`let a = display_len(&x);`, edition
             //  2024) holds them whatever its hidden type is (`usize`))
-            if !self.bk.locals[l as usize].refs && self.bk_opaque_call(init) {
+            if let Some(callee) = self.bk_borrowing_opaque_call(init) {
                 self.bk.locals[l as usize].refs = true;
+                let sig = &self.prog.sigs[callee as usize];
+                let captures_value = self.bk_opaque_mask(callee, sig.ret_from).is_some_and(|mask| {
+                    sig.params.iter().take(31).enumerate().any(|(i, t)| mask & (1 << i) != 0 && matches!(t, Ty::Param(_)))
+                });
+                // A captured generic value may drop with its loans unless the opaque bounds give Copy.
+                if captures_value && self.bk.level >= 2 && !self.prog.opaque_static.get(&callee).copied().unwrap_or(false)
+                    && !self.prog.opaque_return_bounds.get(&callee).is_some_and(|bounds| {
+                        bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Copy"], false, 0))
+                    })
+                    && !self.bk.dropck_locals.contains(&l)
+                {
+                    self.bk.dropck_locals.push(l);
+                }
+            }
+            if !self.bk.dropck_locals.is_empty()
+                && let Expr::Path(None, path) = strip_paren(init)
+                && let Some(from) = super::ident_of(path).and_then(|name| self.bk_local_of(name))
+                && self.bk.dropck_locals.contains(&from) && !self.bk.dropck_locals.contains(&l)
+            {
+                self.bk.locals[l as usize].refs = true;
+                self.bk.dropck_locals.push(l);
             }
             // (an `async` block's future that owns a value whose `Drop` may see what it borrows (`let c = async {
             // drop(x); };` with x: NeedsDrop<'_>): dropping the future drops it, at the local's scope's end as the
