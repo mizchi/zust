@@ -5768,6 +5768,21 @@ fn an_array_length_or_a_discriminant_zustc_cannot_evaluate_is_reported_where_it_
 }
 
 #[test]
+fn standard_iterator_aggregates_check_the_item_type() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, message) in [
+        ("fn main() {\n    let values: &[f64] = &[1.0];\n    let _: Vec<f64> = values.into_iter().collect();\n}", "cannot be built from an iterator over elements of type `&f64`"),
+        ("fn main() {\n    let _: i32 = [()].iter().sum();\n}", "Sum<&()>"),
+        ("fn main() {\n    let _ = [()].iter().product::<i32>();\n}", "Product<&()>"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() { let values: &[f64] = &[1.0]; let _: Vec<&f64> = values.iter().collect(); let _: Vec<f64> = values.iter().copied().collect(); let _: i32 = [1, 2].iter().sum(); let _: i32 = [1, 2].iter().product(); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn a_turbofish_collect_s_elements_a_ref_array_s_and_an_unimported_collection_beside_another_error() {
     let errs = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
