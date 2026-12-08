@@ -6452,6 +6452,32 @@ impl Cx<'_> {
         Some((s0.params[1..].iter().map(|&p| self.prog.subst(p, args)).collect(), self.prog.subst(s0.ret, args)))
     }
 
+    /// A wrapped Vec collects wrapped elements. Infer its element and error
+    /// types separately from the corresponding positions of the iterator item.
+    fn collect_wrapped_vec_type(&self, target: Ty, item: Ty) -> Option<Ty> {
+        let (Ty::Struct(target), Ty::Struct(item)) = (target, item) else { return None };
+        let base = self.prog.base_of(target);
+        if !matches!(self.std_struct_name(target), "Option" | "Result") || self.prog.base_of(item) != base {
+            return None;
+        }
+        let mut args = self.prog.structs[target as usize].args.clone();
+        let item_args = &self.prog.structs[item as usize].args;
+        let [Ty::Struct(vector), ..] = args.as_slice() else { return None };
+        if self.std_struct_name(*vector) != "Vec" || item_args.len() != args.len() {
+            return None;
+        }
+        let &[element] = self.prog.structs[*vector as usize].args.as_slice() else { return None };
+        if has_hole(self.prog, element) && crate::acg::hole_fits(self.prog, element, item_args[0]) {
+            args[0] = Ty::Struct(self.prog.instantiate(self.prog.base_of(*vector), vec![item_args[0]]).ok()?);
+        }
+        for (arg, &item_arg) in args.iter_mut().zip(item_args).skip(1) {
+            if has_hole(self.prog, *arg) && crate::acg::hole_fits(self.prog, *arg, item_arg) {
+                *arg = item_arg;
+            }
+        }
+        self.prog.instantiate(base, args).ok().map(Ty::Struct)
+    }
+
     /// Solves type parameters from associated type bounds (`I: Iterator<Item = T>` /
     /// `where Self: Iterator<Item = &T>`). The `_` of `collect::<Vec<_>>()` is filled with `Self::Item`
     pub(crate) fn solve_assoc_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
@@ -6494,6 +6520,10 @@ impl Cx<'_> {
             }
             let item = sol.first().copied().flatten().filter(|&s| !self.prog.has_param(s)).and_then(|s| self.prog.assoc_of(s, "Item"));
             if let Some(item) = item {
+                if let Some(target) = self.collect_wrapped_vec_type(t, item) {
+                    sol[g] = Some(target);
+                    continue;
+                }
                 let mut args: Vec<Ty> = (0..=crate::program::HOLE).map(Ty::Param).collect();
                 args[crate::program::HOLE as usize] = item;
                 sol[g] = Some(self.prog.subst(t, &args));
