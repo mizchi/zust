@@ -2259,6 +2259,7 @@ check-pass	consts/const-match-pattern-arm.rs
 run-pass	consts/const-meth-pattern.rs
 check-pass	consts/const-mut-refs/const_mut_address_of.rs
 check-pass	consts/const-mut-refs/const_mut_refs.rs
+compile-fail	consts/const-mut-refs/mut_ref_in_final.rs
 run-pass	consts/const-needs_drop.rs
 run-pass	consts/const-negation.rs
 run-pass	consts/const-negative.rs
@@ -2359,6 +2360,8 @@ run-pass	consts/issue-13902.rs
 run-pass	consts/issue-17074.rs
 compile-fail	consts/issue-17458.rs
 run-pass	consts/issue-17718-borrow-interior.rs
+compile-fail	consts/issue-17718-const-bad-values.rs
+compile-fail	consts/issue-17718-const-borrow.rs
 compile-fail	consts/issue-17718-constants-not-static.rs
 check-pass	consts/issue-17718-references.rs
 run-pass	consts/issue-17756.rs
@@ -2464,6 +2467,7 @@ compile-fail	consts/recursive-const-stack-overflow.rs
 compile-fail	consts/recursive-static-write.rs
 check-pass	consts/recursive-type.rs
 run-pass	consts/references.rs
+compile-fail	consts/refs-to-cell-in-final.rs
 run-pass	consts/repeat_match.rs
 run-pass	consts/return-in-const-fn.rs
 run-pass	consts/rvalue-static-promotion.rs
@@ -2493,6 +2497,7 @@ check-pass	consts/unsafe_cell_in_const.rs
 check-pass	consts/unwind-abort.rs
 compile-fail	consts/write-to-static-mut-in-static.rs
 run-pass	consts/write_to_mut_ref_dest.rs
+compile-fail	consts/write_to_static_via_mut_ref.rs
 compile-fail	contracts/internal_machinery/internal-feature-gating.rs
 compile-fail	coroutine/coroutine-in-orphaned-anon-const.rs
 check-pass	coroutine/issue-53548-1.rs
@@ -2962,6 +2967,7 @@ compile-fail	error-codes/E0004-2.rs
 compile-fail	error-codes/E0004.rs
 compile-fail	error-codes/E0005.rs
 compile-fail	error-codes/E0015.rs
+compile-fail	error-codes/E0017.rs
 compile-fail	error-codes/E0023.rs
 compile-fail	error-codes/E0025.rs
 compile-fail	error-codes/E0026.rs
@@ -8312,6 +8318,7 @@ check-pass	static/static-string-slice-9249.rs
 run-pass	static/static-struct-initialization-5688.rs
 check-pass	static/static-struct-with-option-8578.rs
 compile-fail	static/static-vec-repeat-not-constant.rs
+compile-fail	statics/check-immutable-mut-slices.rs
 run-pass	statics/conditional-static-declaration-16010.rs
 build-pass	statics/enum-with-static-str-variant-13214.rs
 compile-fail	statics/extern-static-in-static-ice-143174.rs

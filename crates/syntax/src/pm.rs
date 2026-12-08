@@ -245,10 +245,33 @@ pub fn expand(lib: &Lib, name: &str, attr: Option<&str>, body: &str, env: &[(Str
     } else {
         Kind::Bang
     };
-    expand_kind(lib, kind, name, attr, body, env)
+    expand_kind(lib, kind, name, attr, body, env).map_err(|error| error.message)
 }
 
-pub(crate) fn expand_kind(lib: &Lib, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
+#[derive(Debug)]
+pub(crate) struct ExpansionError {
+    pub(crate) message: String,
+    pub(crate) span: Option<InputSpan>,
+}
+
+impl From<String> for ExpansionError {
+    fn from(message: String) -> Self {
+        Self { message, span: None }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct InputSpan {
+    pub(crate) attribute: bool,
+    pub(crate) range: std::ops::Range<usize>,
+}
+
+pub(crate) fn diagnostic_at(text: &str, offset: usize, message: &str) -> String {
+    let pos = crate::parse::pos_at(text, offset, crate::parse::Pos { line: 1, col: 0 });
+    format!("{}:{}: {message}", pos.line, pos.col + 1)
+}
+
+pub(crate) fn expand_kind(lib: &Lib, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, ExpansionError> {
     let out = match &lib.backend {
         worker::Backend::Dylib(path) => expand_dylib(path, name, attr, body, env)?,
         worker::Backend::Worker { worker, fallback } => worker.lock().unwrap_or_else(|e| e.into_inner())
@@ -961,24 +984,35 @@ pub fn expand_items(text: &str, libs: &[Lib], env: &[(String, String)]) -> Resul
             continue;
         };
         let (a, e) = (toks[k].1, toks[ae].2);
-        // (an error at the use: `line:col: ..`)
-        let line = b[..a].iter().filter(|&&c| c == b'\n').count() + 1;
-        let col = text[b[..a].iter().rposition(|&c| c == b'\n').map_or(0, |x| x + 1)..a].chars().count() + 1;
-        let here = |e: String| format!("{line}:{col}: {e}");
         let iend = toks[end].2;
         let mut input = String::with_capacity(iend - start);
         input.push_str(&text[start..a]);
         input.push_str(&text[e..iend]);
+        let locate_error = |error: ExpansionError, args_start: usize| {
+            let offset = error.span.map_or(a, |span| {
+                let offset = span.range.start;
+                if span.attribute {
+                    args_start + offset
+                } else if offset < a - start {
+                    start + offset
+                } else {
+                    // The item input skips the attribute currently being expanded.
+                    e + (offset - (a - start))
+                }
+            });
+            diagnostic_at(text, offset, &error.message)
+        };
         let out = if let Some((lib, name)) = found {
             // (the arguments: `#[m(..)]`, `#[m]`; `#[m = ..]` gives what follows `=`)
-            let args = if j < ae && opens(j) && close[j] + 1 == ae {
-                &text[toks[j].2..toks[close[j]].1]
+            let (args_start, args_end) = if j < ae && opens(j) && close[j] + 1 == ae {
+                (toks[j].2, toks[close[j]].1)
             } else if sym(j, b'=') {
-                &text[toks[j].2..toks[ae].1]
+                (toks[j].2, toks[ae].1)
             } else {
-                ""
+                (a, a)
             };
-            expand_kind(lib, Kind::Attr, &name, Some(args), &input, env).map_err(here)?
+            expand_kind(lib, Kind::Attr, &name, Some(&text[args_start..args_end]), &input, env)
+                .map_err(|error| locate_error(error, args_start))?
         } else {
             // (the item keeps the derives that are not proc macros'; the derives' output goes after it)
             let keep: Vec<&str> = derives.iter().filter(|d| d.2.is_none()).map(|d| &text[d.0..d.1]).collect();
@@ -992,11 +1026,15 @@ pub fn expand_items(text: &str, libs: &[Lib], env: &[(String, String)]) -> Resul
             // then the item goes as tokens, read from its lines)
             // (and so does one with a literal, whose line breaks are its own: written `\n` there)
             let lit = s.contains('"') || s.contains('\'');
-            let mut s = if lit || s.contains("//") || s.contains("/*") { one_line(&s).map_err(here)? } else { s.replace(['\n', '\r'], " ") };
+            let mut s = if lit || s.contains("//") || s.contains("/*") {
+                one_line(&s).map_err(|error| diagnostic_at(text, a, &error))?
+            } else {
+                s.replace(['\n', '\r'], " ")
+            };
             for (_, _, d) in &derives {
                 if let Some((lib, name)) = d {
                     s.push(' ');
-                    s.push_str(&expand_kind(lib, Kind::Derive, name, None, &input, env).map_err(here)?);
+                    s.push_str(&expand_kind(lib, Kind::Derive, name, None, &input, env).map_err(|error| locate_error(error, a))?);
                 }
             }
             s
