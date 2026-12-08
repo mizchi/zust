@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796714334341,
+  "lastUpdate": 1796714340091,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -365566,6 +365566,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/28a8051a35b6b0e50aeb2699450f62401796c655"
         },
         "date": 1796713314328,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6042,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9cc81e69ce530556e9a2922da304632dc9323090",
+          "message": "Collect Result into the requested collection (#1413)\n\n* Collect Result into the requested collection\n\n* Resolve nested iterator item bounds during fallible collection\n\n* Skip debug format specifiers in the Result collection gate",
+          "timestamp": "2026-12-08T16:08:47+09:00",
+          "tree_id": "2b2501e3c694f37e363560a0f52b5c274f170472",
+          "url": "https://github.com/mizchi/zust/commit/9cc81e69ce530556e9a2922da304632dc9323090"
+        },
+        "date": 1796714339424,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
