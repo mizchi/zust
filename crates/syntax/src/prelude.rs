@@ -2346,6 +2346,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert(helper);
         }
     }
+    if need.contains("saturating_add") {
+        need.insert("__exr_int_saturating_add");
+    }
     // (`__core_ptr_swap`, whose definition is looked up as `ptr_swap`)
     if ptr_path && sc.has("ptr::swap") {
         need.insert("ptr_swap");
