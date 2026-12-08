@@ -811,11 +811,13 @@ impl Cx<'_> {
             Expr::Ref(_, x) => x,
             e => e,
         });
+        // (an owned Vec, whatever its elements: the loop takes its buffer, so that the place can be assigned in the
+        // body (#1291: `for x in xs.into_iter() { xs = vec![..] }` read the new Vec, its old buffer freed))
         let owned_vec = match base_ty {
             Some(Ty::Struct(sid)) if !matches!(e, Expr::Ref(..))
                 && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from) =>
             {
-                self.vec_fields(sid).filter(|&(_, _, item)| self.needs_drop(item))
+                self.vec_fields(sid)
             }
             _ => None,
         };
@@ -1079,7 +1081,9 @@ impl Cx<'_> {
         } else {
             iv
         };
-        if let Some(tail) = tail {
+        // (the elements not visited yet, for the tail's drop: none to drop, only the buffer to free, when they need no
+        // drop)
+        if let Some(tail) = tail.filter(|_| self.needs_drop(elem)) {
             if rev {
                 self.b.ins().stack_store(idx, tail, FOR_TAIL_END);
             } else {
