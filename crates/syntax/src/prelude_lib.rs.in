@@ -16588,6 +16588,16 @@ impl Div<u32> for Duration {
         self.checked_div(rhs).expect("divide by zero error when dividing duration by scalar")
     }
 }
+impl MulAssign<u32> for Duration {
+    fn mul_assign(&mut self, rhs: u32) {
+        *self = *self * rhs;
+    }
+}
+impl DivAssign<u32> for Duration {
+    fn div_assign(&mut self, rhs: u32) {
+        *self = *self / rhs;
+    }
+}
 
 unsafe extern "C" {
     #[link_name = "nanosleep"]
