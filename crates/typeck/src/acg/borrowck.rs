@@ -3529,9 +3529,18 @@ impl Cx<'_> {
             Expr::Index(b, _, _) => {
                 let (mut p, t) = self.bk_place(b)?;
                 let mut t = t?;
-                while let Ty::Ref(m, i) = t {
-                    p.proj.push(ref_deref(m));
-                    t = *i;
+                loop {
+                    match t {
+                        Ty::Ref(m, i) => {
+                            p.proj.push(ref_deref(m));
+                            t = *i;
+                        }
+                        Ty::Box(i) => {
+                            p.proj.push(Proj::Deref(true));
+                            t = *i;
+                        }
+                        _ => break,
+                    }
                 }
                 p.proj.push(Proj::Index);
                 let et = match t {

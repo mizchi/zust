@@ -4976,11 +4976,23 @@ impl Cx<'_> {
         let owned = |l: &Expr| self.bk_rooted_at_pub(strip_paren(l), n).is_some_and(|(p, t)| p.owned_len_pub() == p.proj.len() && (p.proj.is_empty() || !matches!(t, Some(Ty::Ref(..)))));
         match e {
             Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) => {
-                let mut b: &Expr = l;
-                while let Expr::Index(x, _, _) = strip_paren(b) {
-                    b = x;
-                }
-                if owned(b) {
+                // Keep the index projection so autoderef distinguishes assigning
+                // an owned element from writing through a captured reference.
+                let writes_owned = if matches!(strip_paren(l), Expr::Index(..)) {
+                    let capture = self.lookup(n).and_then(|(loc, _)| self.bk.by_loc.get(&loc));
+                    let mut indexed = &**l;
+                    loop {
+                        if let Some((p, t)) = self.bk_place(indexed) {
+                            let through_reference = !std::ptr::eq(indexed, &**l) && matches!(t, Some(Ty::Ref(..)));
+                            break capture == Some(&p.local) && p.owned_len_pub() == p.proj.len() && !through_reference;
+                        }
+                        let Expr::Index(base, _, _) = strip_paren(indexed) else { break false };
+                        indexed = base;
+                    }
+                } else {
+                    owned(l)
+                };
+                if writes_owned {
                     return Some((borrowck::pos(e), true));
                 }
             }
