@@ -22780,15 +22780,24 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let ii = prog.struct_item[sid as usize] as usize;
         let (Some(it), Some(sm)) = (items.get(ii), sums.get(ii)) else { continue };
         let fields: Vec<&[(String, Ty, u32)]> = if sd.is_enum { sd.variants.iter().map(|v| v.fields.as_slice()).collect() } else { vec![sd.fields.as_slice()] };
-        // (comments blanked: a trait's name in one is no bound)
-        let text = blank_comments(src.get(it.start..it.end).unwrap_or(""));
+        let text = std::cell::OnceCell::new();
         let bounds = |n: &str| sm.adt_bounds.iter().find(|(p, _)| p == n).map(|(_, b)| b.clone()).unwrap_or_default();
         for (vi, fs) in fields.iter().enumerate() {
             for (fi, (_, ft, _)) in fs.iter().enumerate() {
                 let mut ns = vec![];
                 needs(prog, sums, user, *ft, &mut ns, 0);
-                if let Some(m) = failing(&ns, &sm.adt_generics, &bounds, &text) {
-                    let (l, c) = field_pos(&text, sd.is_enum, vi, fi).unwrap_or((0, 0));
+                if ns.is_empty() {
+                    continue;
+                }
+                // Attributes and comments do not supply bounds for the declaration's parameters.
+                let (text, declaration) = text.get_or_init(|| {
+                    let text = blank_comments(src.get(it.start..it.end).unwrap_or(""));
+                    let (declaration, _) = after_attrs(&text);
+                    let declaration = text.len() - declaration.len();
+                    (text, declaration)
+                });
+                if let Some(m) = failing(&ns, &sm.adt_generics, &bounds, &text[*declaration..]) {
+                    let (l, c) = field_pos(text, sd.is_enum, vi, fi).unwrap_or((0, 0));
                     return Some(format!("{}:{}: {m}", it.line + l, c + 1));
                 }
             }
@@ -22982,6 +22991,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
         let Some(it) = items.get(ii as usize) else { continue };
         let sd = &prog.structs[sid as usize];
         let fields: Vec<&[(String, Ty, u32)]> = if sd.is_enum { sd.variants.iter().map(|v| v.fields.as_slice()).collect() } else { vec![sd.fields.as_slice()] };
+        // These derives copy packed fields before borrowing them. Eq and Default do not read the fields.
+        let packed_read = prog.packed.contains_key(&sd.name) && derives.iter().any(|name| {
+            matches!(name.as_str(), "Clone" | "Debug" | "Hash" | "PartialEq" | "PartialOrd" | "Ord")
+        });
         let clone_without_where = derives.iter().any(|name| name == "Clone")
             && !it.idents.iter().any(|&(start, end)| &src[start as usize..end as usize] == "where");
         let mut bad: Option<(usize, usize, String)> = None;
@@ -22998,7 +23011,16 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                     bad = Some((vi, fi, message));
                     break 'fields;
                 }
-                if prog.has_param(*ft) {
+                let symbolic = prog.has_param(*ft);
+                if packed_read && (matches!(ft, Ty::Box(_) | Ty::Ref(true, _))
+                    || if symbolic { prog.needs_drop(*ft) } else { prog.maybe_unsized(*ft) || !prog.implements(*ft, "Copy") })
+                {
+                    let ty = crate::traits::display_ty(prog, *ft);
+                    let message = format!("cannot move out of a shared reference: `{ty}` does not implement `Copy` (E0507)");
+                    bad = Some((vi, fi, message));
+                    break 'fields;
+                }
+                if symbolic {
                     continue;
                 }
                 for d in derives {

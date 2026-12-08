@@ -2560,6 +2560,8 @@ compile-fail	derives/deriving-non-type.rs
 compile-fail	derives/deriving-with-repr-packed-2.rs
 run-pass	derives/deriving-with-repr-packed-3.rs
 compile-fail	derives/deriving-with-repr-packed-move-errors.rs
+compile-fail	derives/deriving-with-repr-packed-no-clone-suggestion.rs
+compile-fail	derives/deriving-with-repr-packed.rs
 compile-fail	derives/eq-ord/derive-eq-check-all-variants.rs
 run-pass	derives/eq-ord/derive-partial-ord-discriminant-64bit.rs
 run-pass	derives/eq-ord/derive-partial-ord-discriminant.rs
@@ -8663,6 +8665,9 @@ compile-fail	suggestions/method-missing-parentheses.rs
 compile-fail	suggestions/mismatched-types-numeric-from.rs
 compile-fail	suggestions/missing-assoc-fn.rs
 check-pass	suggestions/missing-assoc-type-bound-restriction.rs
+compile-fail	suggestions/missing-bound-in-derive-copy-impl-2.rs
+compile-fail	suggestions/missing-bound-in-derive-copy-impl-3.rs
+compile-fail	suggestions/missing-bound-in-derive-copy-impl.rs
 compile-fail	suggestions/missing-bound-in-manual-copy-impl.rs
 compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
 compile-fail	suggestions/missing-lt-for-hrtb.rs
