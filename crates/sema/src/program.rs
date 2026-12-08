@@ -4993,14 +4993,15 @@ impl Program {
                 if !matches!(tr.as_str(), "Display" | "Debug") {
                     if let Some(mi) = p.method(*sid, m).filter(|&mi| p.sigs[mi as usize].impl_trait.as_deref() == Some(tr.as_str()) && mi != d) {
                         let (ds, ms) = (&p.sigs[d as usize], &p.sigs[mi as usize]);
-                        let line = p.item_of[mi as usize].map_or(String::new(), |ii| format!("{}:1: ", items[ii as usize].line));
+                        let line = || p.item_of[mi as usize].map_or(String::new(), |ii| format!("{}:1: ", items[ii as usize].line));
                         // (E0185 / E0186: a receiver on one side only)
                         if ds.has_self != ms.has_self {
-                            return Err(receiver_mismatch(&line, m, if ms.has_self { ms } else { ds }, ms.has_self));
+                            return Err(receiver_mismatch(&line(), m, if ms.has_self { ms } else { ds }, ms.has_self));
                         }
                         if ds.params.len() != ms.params.len() && ds.has_self == ms.has_self {
                             return Err(format!(
-                                "{line}method `{m}` has {} parameters but the declaration in trait `{tr}::{m}` has {} (E0050)",
+                                "{}method `{m}` has {} parameters but the declaration in trait `{tr}::{m}` has {} (E0050)",
+                                line(),
                                 ms.params.len(),
                                 ds.params.len()
                             ));
@@ -5026,12 +5027,12 @@ impl Program {
                             }
                         }).then(|| "p0".to_string());
                         if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr, p.item_of[mi as usize].and_then(impl_regions), user as u32)) {
-                            return Err(format!("{line}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)"));
+                            return Err(format!("{}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", line()));
                         }
                         // (E0195: the method's own lifetimes that bounds make early-bound, and how many bounds each has,
                         // are the trait's: `fn bar<'a, 'b: 'a>` in the trait, `fn bar<'a, 'b>` in the impl)
                         if let Some(e) = early_mismatch(ds, ms, m, (captures_all(ds), captures_all(ms))) {
-                            return Err(format!("{line}{e}"));
+                            return Err(format!("{}{e}", line()));
                         }
                         // (a parameter's reference the trait leaves to the caller (elided, or the method's own lifetime)
                         // that the impl ties to one of its header's (`fn next(&'a mut self)`): less general, E0308)
@@ -5044,7 +5045,7 @@ impl Program {
                                 let dc = dr.and_then(|r| r.slots.get(i)).and_then(|s| s.first().copied()).unwrap_or(crate::types::R_ELIDED);
                                 let free = dc == crate::types::R_ELIDED || dr.is_some_and(|r| dc >= r.outer && (dc as usize) < r.lts.len());
                                 if free && mr.slots.get(i).and_then(|s| s.first()).is_some_and(|&c| c < mr.outer) {
-                                    return Err(format!("{line}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)"));
+                                    return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                                 }
                             }
                         }
