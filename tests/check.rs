@@ -1923,6 +1923,30 @@ fn unused_import_after_attributes() {
 }
 
 #[test]
+fn unused_imports_without_bindings() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (src, expected) in [
+        ("mod m {}\npub use m::*;", Some((3, "m::*"))),
+        ("mod m { const HIDDEN: u8 = 0; }\npub use m::*;", Some((3, "m::*"))),
+        ("mod m { pub struct Kept; }\npub use m::*;", None),
+        ("mod m { pub use std::fs::*; }\npub use m::*;", None),
+        ("mod m { pub mod n {} }\nuse m::{n::{}};", Some((3, "n::{}"))),
+        ("mod m { pub trait T {} }\npub use m::T as _;", None),
+        ("mod m { pub struct S; }\npub use m::S as _;", Some((3, "m::S as _"))),
+        ("mod m { pub struct S; }\n#[allow(unused_imports)] pub use m::S as _;", None),
+        ("#[allow(unused_imports)] mod m { pub mod n {} pub use n::*; }", None),
+        ("#[allow(unused_imports)] mod m { pub mod n {} #[deny(unused_imports)] pub use n::*; }", Some((2, "n::*"))),
+    ] {
+        let source = format!("#![deny(unused_imports)]\n{src}\nfn main() {{}}");
+        let diagnostics = session.check(&source);
+        let first = diagnostics.first().map(|d| (d.line, d.msg.clone()));
+        assert_eq!(first, expected.map(|(line, name)| (line, format!("unused import: `{name}`"))), "{source}");
+    }
+    let diagnostics = session.check("mod m {}\n#[deny(unused_imports)]\npub use m::*;\nfn main() {}");
+    assert_eq!(diagnostics.first().map(|d| (d.line, d.msg.as_str())), Some((3, "unused import: `m::*`")));
+}
+
+#[test]
 fn must_use_discarded_values() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     for (statement, message) in [
