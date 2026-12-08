@@ -2663,8 +2663,13 @@ impl Program {
 
     /// Like build_with_edition, with per-item editions and lint settings needed during layout.
     pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>) -> R<Program> {
+        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[])
+    }
+
+    /// Dependency signatures are checked during compilation of their owning crate.
+    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -2673,7 +2678,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
@@ -4975,7 +4980,7 @@ impl Program {
             let i = ii as usize;
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
         };
-        p.check_trait_signature_types(items, sums, &user_impl_methods)?;
+        p.check_trait_signature_types(items, sums, &user_impl_methods, dependency_items)?;
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
         let captures_all = |s: &FnSig| {

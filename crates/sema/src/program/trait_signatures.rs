@@ -3,8 +3,9 @@ use crate::lexer::SrcItem;
 use crate::types::{CONST_LEN_BASE, OPAQUE_FROM, OPAQUE_NESTED, OPAQUE_RET, Summary, Ty, TySyn};
 
 impl Program {
-    pub(super) fn check_trait_signature_types(&self, items: &[SrcItem], sums: &[Summary], methods: &[(usize, usize)]) -> R<()> {
+    pub(super) fn check_trait_signature_types(&self, items: &[SrcItem], sums: &[Summary], methods: &[(usize, usize)], dependency_items: &[bool]) -> R<()> {
         for &(mi, ii) in methods {
+            if dependency_items.get(ii) == Some(&true) { continue; }
             let crate::lexer::ItemKind::ImplMember(header) = items[ii].kind else { continue };
             let method = &self.sigs[mi];
             let Some(implemented) = method.impl_trait.as_deref() else { continue };
