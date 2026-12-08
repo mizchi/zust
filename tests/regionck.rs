@@ -10600,6 +10600,71 @@ fn part119_generic_fns_whose_closures_call_bound_methods() {
 }
 
 #[test]
+fn part120_mut_refs_moved_into_type_parameters() {
+    // (a `&mut` place where the expected type is a type parameter not known yet is moved, not reborrowed: a field of an
+    // ADT literal or a tuple element whose type is a parameter (also under an unannotated `let`, whose inferred type is
+    // no expectation), `Box::new`'s argument, and what an argument for a generic fn's parameter holds. With the type
+    // known (an annotation, a turbofish, an earlier field, a parameter's type), it is reborrowed. Each as rustc 1.97)
+    const MOVED: &str = "moved value";
+    let cases = [
+        ("fn f(v: &mut u8) { let _o = Some(v); *v = 1; }\n", Some((1, MOVED))),
+        ("struct P<T>(T);\nfn f(v: &mut u8) { let _p = P(v); *v = 1; }\n", Some((2, MOVED))),
+        ("struct P<T> { t: T }\nfn f(v: &mut u8) { let _p = P { t: v }; *v = 1; }\n", Some((2, MOVED))),
+        ("fn f(v: &mut u8) { let _t = (v, 1); *v = 1; }\n", Some((1, MOVED))),
+        ("fn f(v: &mut u8) { let _b = Box::new(v); *v = 1; }\n", Some((1, MOVED))),
+        ("fn f(v: &mut u8) { drop(Box::new(v)); *v = 1; }\n", Some((1, MOVED))),
+        ("fn f(v: &mut u8) { let _b = (Box::new(v), 1); *v = 1; }\n", Some((1, MOVED))),
+        ("fn g<T>(_t: T) {}\nfn f(v: &mut u8) { g(Some(v)); *v = 1; }\n", Some((2, MOVED))),
+        ("fn id<T>(t: T) -> T { t }\nfn f(v: &mut u8) { let _o = id(v); *v = 1; }\n", Some((2, MOVED))),
+        ("fn f(v: &mut u8) { let o: Option<&mut u8> = Some(v); drop(o); *v = 1; }\n", None),
+        ("fn h(_o: Option<&mut u8>) {}\nfn f(v: &mut u8) { h(Some(v)); *v = 1; }\n", None),
+        ("struct P2<T>(T, T);\nfn f(x: &mut u8, v: &mut u8) { let _p = P2(x, v); *v = 1; }\n", None),
+        ("fn f(v: &mut u8) { let b = Box::<&mut u8>::new(v); drop(b); *v = 1; }\n", None),
+        ("fn f(v: &mut u8) { let b: Box<&mut u8> = Box::new(v); drop(b); *v = 1; }\n", None),
+        ("fn g<T>(_t: T) {}\nfn f(v: &mut u8) { g::<Option<&mut u8>>(Some(v)); *v = 1; }\n", None),
+        ("fn f(v: &mut u8) { let o = Some(&mut *v); drop(o); *v = 1; }\n", None),
+        ("fn f(v: &mut u8) { let o = Some(v); if let Some(x) = o { *x = 2; } }\n", None),
+        ("fn f<'a>(v: &'a mut u8, w: &mut Vec<Option<&'a mut u8>>) { w.push(Some(v)); }\n", None),
+        ("fn f(v: &mut u8) -> Option<Box<&mut u8>> { Some(Box::new(v)) }\n", None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|&(s, e)| (s, e, e)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part120_mut_refs_moved_by_loops_and_trait_paths() {
+    // (`for _ in s` with s: `&mut S` and an `impl IntoIterator for &mut S` (or a `&mut` iterator) moves s, as
+    // `IntoIterator::into_iter(s)` does; so does a trait path call whose declaration takes the argument at a type the
+    // path leaves open: `Self` by value through the trait's path (`Tr::h(v)`), or a type parameter of the trait where
+    // two impls may be for the type (`Other::handle(v)`, borrowck/mut-borrow-in-loop-2.rs). With one impl, a qualified
+    // path, a reborrow written or a method call, it is reborrowed. Each as rustc 1.97)
+    const MOVED: &str = "moved value";
+    let s = "struct S;\nimpl IntoIterator for &mut S { type IntoIter = std::vec::IntoIter<()>; type Item = (); fn into_iter(self) -> Self::IntoIter { vec![].into_iter() } }\nfn h(_s: &mut S) {}\n";
+    let o = "struct Other;\ntrait Trait<T> { fn handle(value: T) -> Self; }\nimpl<'a> Trait<&'a mut u8> for Other { fn handle(_: &'a mut u8) -> Self { Other } }\n";
+    let u = "impl Trait<u32> for Other { fn handle(_: u32) -> Self { Other } }\n";
+    let t = "trait Tr { fn h(self); }\nimpl Tr for &mut u8 { fn h(self) {} }\n";
+    let cases = [
+        (format!("{s}fn f(s: &mut S) {{ for _ in s {{}} h(s); }}\n"), Some((4, MOVED))),
+        (format!("{s}fn f(s: &mut S) {{ for _ in &mut *s {{}} h(s); for _ in s {{}} }}\n"), None),
+        ("fn f(it: &mut std::slice::Iter<u8>) { for _ in it {} it.next(); }\n".to_string(), Some((1, MOVED))),
+        ("fn f(it: &mut std::slice::Iter<u8>) { for _ in &mut *it {} it.next(); for _ in it.by_ref() {} it.next(); }\n".to_string(), None),
+        (format!("{o}fn f(v: &mut u8) {{ for _ in 0..3 {{ Other::handle(v); }} }}\n"), None),
+        (format!("{o}{u}fn f(v: &mut u8) {{ for _ in 0..3 {{ Other::handle(v); }} }}\n"), Some((5, MOVED))),
+        (format!("{o}{u}fn f(v: &mut u8) {{ for _ in 0..3 {{ Other::handle(&mut *v); <Other as Trait<&mut u8>>::handle(v); }} }}\n"), None),
+        (format!("{o}impl<T, U> Trait<U> for T where T: From<U> {{ fn handle(_: U) -> Self {{ unimplemented!() }} }}\nfn f(v: &mut u8) {{ for _ in 0..3 {{ Other::handle(v); }} }}\n"), Some((5, MOVED))),
+        (format!("{o}impl<T: std::fmt::Display, U> Trait<U> for T {{ fn handle(_: U) -> Self {{ unimplemented!() }} }}\nfn f(v: &mut u8) {{ for _ in 0..3 {{ Other::handle(v); }} }}\n"), None),
+        (format!("{t}fn f(v: &mut u8) {{ Tr::h(v); *v = 1; }}\n"), Some((3, MOVED))),
+        (format!("{t}fn f(v: &mut u8) {{ v.h(); <&mut u8 as Tr>::h(v); Tr::h(&mut *v); *v = 1; }}\n"), None),
+        ("fn f(v: &mut Vec<u8>) { let it = IntoIterator::into_iter(v); drop(it); v.push(1); }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut Vec<u8>) { let it = v.into_iter(); drop(it); v.push(1); }\n".to_string(), None),
+        ("use std::collections::HashMap;\nfn f(m: &mut HashMap<u8, u8>) { for (_, v) in m { *v = 1; } m.clear(); }\n".to_string(), Some((2, MOVED))),
+        ("use std::collections::HashMap;\nfn f(m: &mut HashMap<u8, u8>) { for (_, v) in &mut *m { *v = 1; } m.clear(); }\n".to_string(), None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
 fn part120_placeholder_checks_of_fns_calling_lifetime_bounded_fns() {
     // (the placeholder checks part 119 widened to generic fns calling a fn that bounds a type parameter by any lifetime
     // (url's dependencies, each accepted by rustc 1.97): not a fn with a const parameter, whose body reads `N`; not a
