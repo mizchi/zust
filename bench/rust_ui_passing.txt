@@ -2204,6 +2204,8 @@ check-pass	consts/const-eval/stable-metric/dominators-edge-case.rs
 check-pass	consts/const-eval/static-promotion-issue-101363.rs
 run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
+compile-fail	consts/const-eval/transmute-const.rs
+compile-fail	consts/const-eval/ub-enum.rs
 compile-fail	consts/const-eval/union_promotion.rs
 compile-fail	consts/const-eval/unwind-abort.rs
 run-pass	consts/const-eval/variance-const-eval-cycle.rs
