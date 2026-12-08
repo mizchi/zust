@@ -1438,6 +1438,23 @@ impl Cx<'_> {
         self.prog.instantiate(id, vec![expected]).ok().map(Ty::Struct)
     }
 
+    /// The result of Option::as_ref fixes the output type of a preceding Option::map.
+    fn option_as_ref_receiver_hint(&self, recv: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        let Ty::Struct(result) = expected? else { return None };
+        if self.std_struct_name(result) != "Option" {
+            return None;
+        }
+        let [Ty::Ref(false, item)] = self.prog.structs[result as usize].args.as_slice() else { return None };
+        if self.prog.has_param(**item) || has_hole(self.prog, **item) {
+            return None;
+        }
+        let Expr::MethodCall(_, name, _, _, _) = strip_paren(recv) else { return None };
+        if name != "map" {
+            return None;
+        }
+        self.prog.instantiate(self.prog.base_of(result), vec![**item]).ok().map(Ty::Struct)
+    }
+
     /// An inherent `into` whose receiver matches the method probe before conversions.
     fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
@@ -3373,7 +3390,16 @@ impl Cx<'_> {
                 (matches!(self.std_struct_name(id), "Option" | "Result") && !self.prog.has_param(ty)
                     && !has_hole(self.prog, ty)).then_some(ty)
             });
-            let r = self.expr(recv, hint);
+            let r = if method == "as_ref" && self.explicit_trait.is_none() && gargs.is_empty() && margs.is_empty()
+                && let Some(target) = self.option_as_ref_receiver_hint(recv, expected)
+            {
+                let previous = self.option_map_hint.replace((strip_paren(recv) as *const Expr as usize, target));
+                let result = self.expr(recv, hint);
+                self.option_map_hint = previous;
+                result
+            } else {
+                self.expr(recv, hint)
+            };
             let srcs = if watch { self.bk_frame_end() } else { vec![] };
             let r = r?;
             if !srcs.is_empty() && self.dropck(r.1, 0) {
@@ -3537,6 +3563,14 @@ impl Cx<'_> {
         // (the receiver's type before the derefs: `(*self).into_abi()` of a `&str` that type inference did not record
         // reaches `str`; `impl Tr for &str`'s `str::__ref_into_abi` is its method)
         let p0_ty = p.ty();
+        let expected = expected.or_else(|| {
+            let (site, hint) = self.option_map_hint?;
+            if site != e as *const Expr as usize || self.explicit_trait.is_some() {
+                return None;
+            }
+            let Ty::Struct(source) = self.strip_refs(p0_ty) else { return None };
+            (self.std_struct_name(source) == "Option").then_some(hint)
+        });
         // (the receiver's place as evaluated, before the derefs below: a fallback that calls an impl for the reference
         // takes its value from here, not from the receiver evaluated again (`refs[next()]` once))
         let p_recv = p;
