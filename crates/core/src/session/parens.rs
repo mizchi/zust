@@ -603,6 +603,10 @@ pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str,
                 if word(j, "unsafe") {
                     j = skip(j + 6);
                 }
+                if lint_name == "unused_imports" && word(j, "use") {
+                    statements.extend(lints.map(|(level, names)| (at, statement, level, names)));
+                    continue;
+                }
                 let container = word(j, "mod") || word(j, "impl") || word(j, "trait") || word(j, "auto");
                 if !container {
                     if !matches!(lint_name, "unused_attributes" | "unreachable_code") {
