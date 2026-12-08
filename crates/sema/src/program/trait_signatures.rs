@@ -1,19 +1,51 @@
 use super::{FnSig, HOLE, ITERATOR_ITEM, Program, R, declared_const_param, syn_has_assoc};
-use crate::lexer::{ItemKind, SrcItem};
+use crate::lexer::SrcItem;
 use crate::types::{CONST_LEN_BASE, OPAQUE_FROM, OPAQUE_NESTED, OPAQUE_RET, Summary, Ty, TySyn};
 
 impl Program {
-    pub(super) fn check_trait_signature_types(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> R<()> {
-        for (mi, method) in self.sigs.iter().enumerate() {
+    pub(super) fn check_trait_signature_types(&self, items: &[SrcItem], sums: &[Summary], methods: &[(usize, usize, usize)]) -> R<()> {
+        for &(mi, ii, header) in methods {
+            let method = &self.sigs[mi];
             let Some(implemented) = method.impl_trait.as_deref() else { continue };
-            let Some(ii) = self.item_of[mi].map(|i| i as usize).filter(|&i| i < user) else { continue };
-            let ItemKind::ImplMember(header) = items[ii].kind else { continue };
             let tr = implemented.split('<').next().unwrap_or(implemented).trim();
             let tr = tr.rsplit("::").next().unwrap_or(tr);
             let user_trait = self.user_traits.contains(tr);
             if !user_trait && !matches!(tr, "From" | "Iterator") { continue; }
             let name = method_name(&self.names[mi]);
-            if !user_trait && !matches!((tr, name), ("From", "from") | ("Iterator", "next")) { continue; }
+            let implementation_header = &sums[header];
+            let impl_params = &implementation_header.impl_generics;
+            let line = items[ii].line;
+            if !user_trait {
+                if !method.has_body || method.generics.len() != impl_params.len() { continue; }
+                let (Some(self_ty), [parameter]) = (method.self_ty, method.params.as_slice()) else { continue };
+                let part = match (tr, name, method.has_self, implementation_header.impl_trait_args.as_slice()) {
+                    ("From", "from", false, [expected]) => {
+                        // The prelude's simplified From declaration does not have Rust's types.
+                        let names: Vec<_> = impl_params.iter().map(|(name, _)| name.as_str()).collect();
+                        let Ok(expected) = self.resolve_g(expected, &names) else { continue };
+                        if self.signature_type_differs(expected, *parameter, &method.generics, 0) { Some("p0") }
+                        else if self.signature_type_differs(self_ty, method.ret, &method.generics, 0) { Some("r") }
+                        else { None }
+                    }
+                    ("Iterator", "next", true, []) => {
+                        let Some(item) = self.assoc_of(self_ty, ITERATOR_ITEM) else { continue };
+                        let Some(&option) = self.struct_index.get("Option") else { continue };
+                        // A return type already elaborated to Option<Item> proves the match
+                        // without constructing a second instance of the same type.
+                        if let Ty::Struct(sid) = method.ret && self.base_of(sid) == option
+                            && self.structs[sid as usize].args.as_slice() == [item]
+                        {
+                            continue;
+                        }
+                        self.instantiate(option, vec![item]).ok()
+                            .filter(|&ret| self.signature_type_differs(Ty::Struct(ret), method.ret, &method.generics, 0))
+                            .map(|_| "r")
+                    }
+                    _ => None,
+                };
+                if let Some(part) = part { return Err(signature_error(line, part, name, tr)); }
+                continue;
+            }
             let Some(declarations) = self.traits.get(tr) else { continue };
             let find = |name| declarations.iter().find(|&&di| method_name(&self.names[di as usize]) == name);
             let Some(&di) = find(name).or_else(|| {
@@ -23,8 +55,6 @@ impl Program {
             let decl = &self.sigs[di as usize];
             let name = method_name(&self.names[di as usize]);
             let ntrait = self.trait_params.get(tr).map_or(0, Vec::len);
-            let implementation_header = &sums[header as usize];
-            let impl_params = &implementation_header.impl_generics;
             let (Some(decl_own), Some(impl_own)) = (decl.generics.get(ntrait + 1..), method.generics.get(impl_params.len()..)) else { continue };
             if decl_own.len() != impl_own.len() || decl.generics.len().max(method.generics.len()) >= HOLE as usize {
                 continue;
@@ -37,7 +67,6 @@ impl Program {
                     _ => true,
                 }
             });
-            let line = items[ii].line;
             if mismatched_kind {
                 return Err(format!("{line}:1: \u{6}f\u{6}{kind} `{name}` has an incompatible generic parameter for trait `{tr}` (E0053)"));
             }
@@ -50,24 +79,6 @@ impl Program {
                 let names: Vec<_> = impl_params.iter().map(|(name, _)| name.as_str()).collect();
                 let Ok(args) = implementation_header.impl_trait_args.iter().map(|ty| self.resolve_g(ty, &names)).collect::<R<Vec<_>>>() else { continue };
                 trait_args = args;
-            }
-
-            // The prelude models conversion with a simplified signature. Rust's From<T>
-            // instead takes T and returns Self. Iterator::next has one well-defined projection.
-            if !user_trait {
-                let result = match (tr, &trait_args[..], method.params.as_slice()) {
-                    ("From", [want], [got]) if self.signature_type_differs(*want, *got, &method.generics, 0) => Some("p0"),
-                    ("From", [_], [_]) if self.signature_type_differs(self_ty, method.ret, &method.generics, 0) => Some("r"),
-                    ("Iterator", [], [_]) => self.assoc_of(self_ty, ITERATOR_ITEM)
-                        .zip(self.struct_index.get("Option"))
-                        .and_then(|(item, &option)| self.instantiate(option, vec![item]).ok())
-                        .filter(|&ret| self.signature_type_differs(Ty::Struct(ret), method.ret, &method.generics, 0)).map(|_| "r"),
-                    _ => None,
-                };
-                if let Some(part) = result {
-                    return Err(signature_error(line, part, name, tr));
-                }
-                continue;
             }
 
             if trait_args.len() < ntrait && self.fill_trait_type_defaults(tr, self_ty, &mut trait_args).is_err() {

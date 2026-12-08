@@ -3858,6 +3858,7 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let mut trait_method_checks = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
                 p.edition = p.edition_of_item(ii, edition);
@@ -4193,6 +4194,11 @@ impl Program {
                         return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
                     }
                     p.track_caller.insert(p.sigs.len() as u32);
+                }
+                if ss.impl_trait.is_some() && ii < user && !ss.is_extern
+                    && let crate::lexer::ItemKind::ImplMember(header) = it.kind
+                {
+                    trait_method_checks.push((p.sigs.len(), ii, header as usize));
                 }
                 p.sigs.push(FnSig {
                     params,
@@ -4911,7 +4917,7 @@ impl Program {
             let i = ii as usize;
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
         };
-        p.check_trait_signature_types(items, sums, user)?;
+        p.check_trait_signature_types(items, sums, &trait_method_checks)?;
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
         let captures_all = |s: &FnSig| {
