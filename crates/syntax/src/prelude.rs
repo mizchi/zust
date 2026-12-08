@@ -2635,6 +2635,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("HashMap") {
         // (and its hasher, S, of the default `RandomState`)
         need.extend(["__exr_hash", "__exr_hash_bytes", "RandomState"]);
+        if need.contains("hash") && user_items.iter().any(|item| {
+            matches!(item.kind, ItemKind::ImplMember(_))
+                && crate::lexer::prelude_item_name(user_src, &item.idents, true, None) == Some("hash")
+        }) {
+            need.extend(["__exr_hash_with_trait", "DefaultHasher", "Hash", "Hasher", "hash", "finish"]);
+        }
         // (a `Cow<str>` key hashes by its text)
         if need.contains("__CowStr") {
             need.insert("__cow_str_hash");
