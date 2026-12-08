@@ -5138,7 +5138,15 @@ impl Program {
         // (the traits such impls are of: their default `&mut self` methods take the local's address too)
         let mut scalar_traits: Vec<&str> = vec![];
         for (i, sg) in p.sigs.iter().enumerate() {
-            if let [lhs, rhs] = sg.params.as_slice()
+            // (and a compound assignment's, `impl RemAssign<&BigUint> for u32` (num-bigint): `x %= &b` as "%=", by
+            // the number its `&mut self` is of)
+            let lhs_of = |t: &Ty| match t {
+                Ty::Ref(true, inner) => Some((**inner, true)),
+                t => Some((*t, false)),
+            };
+            if let [lhs0, rhs] = sg.params.as_slice()
+                && let Some((lhs, by_mut)) = lhs_of(lhs0)
+                && let lhs = &lhs
                 && (lhs.is_int() || lhs.is_float())
                 && sg.has_self && !sg.is_generic()
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
@@ -5162,8 +5170,19 @@ impl Program {
                     ("BitXor", "bitxor") => "^",
                     ("Shl", "shl") => "<<",
                     ("Shr", "shr") => ">>",
+                    ("AddAssign", "add_assign") => "+=",
+                    ("SubAssign", "sub_assign") => "-=",
+                    ("MulAssign", "mul_assign") => "*=",
+                    ("DivAssign", "div_assign") => "/=",
+                    ("RemAssign", "rem_assign") => "%=",
+                    ("BitAndAssign", "bitand_assign") => "&=",
+                    ("BitOrAssign", "bitor_assign") => "|=",
+                    ("BitXorAssign", "bitxor_assign") => "^=",
+                    ("ShlAssign", "shl_assign") => "<<=",
+                    ("ShrAssign", "shr_assign") => ">>=",
                     _ => "",
                 };
+                let op = if op.ends_with('=') == by_mut { op } else { "" };
                 if !op.is_empty() && matches!(nominal, Ty::Struct(_))
                     && !p.user_traits.contains(trait_name)
                 {
@@ -5966,6 +5985,14 @@ impl Program {
         }
         // (`Box<T>` is Clone / PartialEq / Eq / PartialOrd / Ord / Debug / Display / Hash / Default when T is)
         if let Ty::Box(i) = t {
+            // (`Box<str>` / `Box<[T]>` too, which std clones and defaults by their contents: an unsized type is neither
+            // itself (clap_builder's `impl ValueParserFactory for Box<str>`, whose parser's values are Clone)
+            match (*i, tr) {
+                (Ty::Str, "Clone" | "Default") => return true,
+                (Ty::Slice(e), "Clone") => return self.implements(*e, tr),
+                (Ty::Slice(_), "Default") => return true,
+                _ => {}
+            }
             if matches!(tr, "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash" | "Default") {
                 return self.implements(*i, tr);
             }
@@ -12037,6 +12064,27 @@ impl Program {
         }
         let target_base = self.base_of(target);
         matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized").then_some(target)
+    }
+
+    /// Select the standard Cow's representation from its constructor argument.
+    pub fn cow_variant_from_arg(&self, constructor: u32, variant: usize, expected: Option<Ty>, argument: Ty, infer_sized: bool) -> Option<u32> {
+        let base = self.base_of(constructor);
+        if !self.is_prelude_cow_slice(base)
+            || expected.is_some_and(|ty| matches!(ty, Ty::Struct(id) if id != base && self.base_of(id) == base && !self.has_param(ty)))
+        {
+            return None;
+        }
+        match argument {
+            Ty::Ref(_, Ty::Str) => self.struct_index.get("__CowStr").copied(),
+            Ty::Struct(id) if self.struct_index.get("String") == Some(&id) => self.struct_index.get("__CowStr").copied(),
+            Ty::Ref(_, borrowed)
+                if infer_sized && self.structs[base as usize].variants[variant].name == "Borrowed"
+                    && !self.has_param(*borrowed) && !self.maybe_unsized(*borrowed) =>
+            {
+                self.instantiate(*self.struct_index.get("__CowSized")?, vec![*borrowed]).ok()
+            }
+            _ => None,
+        }
     }
 
     fn is_prelude_cow_slice(&self, base: u32) -> bool {

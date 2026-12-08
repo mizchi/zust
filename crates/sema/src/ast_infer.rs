@@ -969,6 +969,18 @@ impl Inf<'_> {
             self.intrinsic_vals.push(v);
             return v;
         }
+        // A written owner such as Punctuated::<LitInt, Comma> can fix a parser's function type.
+        if let Some(id) = id
+            && p.segs.iter().rev().nth(1).is_some_and(|owner| !owner.args.is_empty())
+            && let Some(solved) = self.written_owner_parameters(id, p)
+            && let Some(types) = solved.into_iter().collect::<Option<Vec<_>>>()
+            && types.iter().all(|&ty| !self.prog.has_param(ty))
+        {
+            let sig = &self.prog.sigs[id as usize];
+            let params = sig.params.iter().map(|&ty| self.prog.subst(ty, &types)).collect();
+            let ret = self.prog.subst(sig.ret, &types);
+            return self.known(Ty::Fn(intern_fn(FnTy { params, ret })));
+        }
         match id {
             Some(id) if !self.prog.const_index.contains_key(&p.segs.last().unwrap().name)
                 && {
@@ -1023,23 +1035,26 @@ impl Inf<'_> {
 
     /// Explicit type arguments on an inherent associated call constrain its impl parameters.
     fn constrain_written_owner(&mut self, id: u32, path: &Path) {
-        let prog = self.prog;
-        let sig = &prog.sigs[id as usize];
-        if !sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none()
-            && let Some(pattern) = sig.self_ty
-            && let Some(written) = prog.path_self(path, self.env).filter(|&t| params_are_holes(prog, t))
-        {
-            let mut solved = vec![None; sig.generics.len()];
-            if prog.match_ty_exact(pattern, written, &mut solved) {
-                for (index, ty) in solved.into_iter().enumerate() {
-                    if let Some(ty) = ty {
-                        // (a written `_`, `SmallVec::<[_; 8]>::new()`: a variable, which later uses decide)
-                        let v = if prog.has_param(ty) { self.s.known_g(ty, &mut vec![]) } else { self.known(ty) };
-                        self.pre_pv.push((index, v));
-                    }
-                }
+        let Some(types) = self.written_owner_parameters(id, path) else { return };
+        for (index, ty) in types.into_iter().enumerate() {
+            if let Some(ty) = ty {
+                // A later use can solve a hole in the written owner.
+                let value = if self.prog.has_param(ty) { self.s.known_g(ty, &mut vec![]) } else { self.known(ty) };
+                self.pre_pv.push((index, value));
             }
         }
+    }
+
+    fn written_owner_parameters(&self, id: u32, path: &Path) -> Option<Vec<Option<Ty>>> {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if sig.has_self || sig.impl_trait.is_some() || sig.trait_of.is_some() {
+            return None;
+        }
+        let pattern = sig.self_ty?;
+        let written = prog.path_self(path, self.env).filter(|&ty| params_are_holes(prog, ty))?;
+        let mut solved = vec![None; sig.generics.len()];
+        prog.match_ty_exact(pattern, written, &mut solved).then_some(solved)
     }
 
     fn fn_by(&self, p: &Path) -> Option<u32> {
@@ -4112,16 +4127,14 @@ impl Inf<'_> {
                         return result;
                     }
                     let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);
-                    // (`Cow::Borrowed(s)` / `Cow::Owned(s)` of a `&str` / `String`: prelude's `__CowStr`, as the
-                    // code generator reads it; prelude's `Cow<T>` stands for `Cow<[T]>`)
-                    if let (Some(&cow), Some(&cs), Some(&(_, x))) = (self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr"), xs.first()) {
-                        if self.prog.base_of(sid) == cow {
-                            let string = self.prog.struct_index.get("String").copied();
-                            if matches!(self.resolve(x), Some(Ty::Ref(_, Ty::Str))) || self.resolve(x).is_some_and(|t| Some(t) == string.map(Ty::Struct)) {
-                                return self.adt_ctor(cs, Some(vi), xs);
-                            }
-                        }
-                    }
+                    let sid = if self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(sid)) {
+                        let infer_sized = self.variant_turbofish(p, sid).is_none_or(|t| self.prog.has_param(t));
+                        xs.first().and_then(|&(_, arg)| self.resolve(arg))
+                            .and_then(|arg| self.prog.cow_variant_from_arg(sid, vi, expected_type, arg, infer_sized))
+                            .unwrap_or(sid)
+                    } else {
+                        sid
+                    };
                     let v = self.adt_ctor(sid, Some(vi), xs);
                     // A variant selected through Self constructs the enclosing impl's
                     // instance, even when its fields do not use every type parameter.

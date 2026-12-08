@@ -5204,7 +5204,20 @@ impl Cx<'_> {
     #[allow(clippy::too_many_arguments)]
     fn user_from_iter(&self, e: &Expr, recv: &Expr, gargs: &[GArg], expected: Option<Ty>, m: &str, via: &str, tr: &str) -> Option<(u32, Ty)> {
         let target = match gargs {
-            [GArg::Ty(t)] => self.parse_ty(t).ok(),
+            // (a collection of one parameter written with a hole, `collect::<FlatSet<_>>()` (clap_builder): of the
+            // iterator's Item)
+            [GArg::Ty(t)] => self.parse_ty(t).ok().and_then(|t| {
+                let Ty::Struct(s) = t else { return Some(t) };
+                let st = &self.prog.structs[s as usize];
+                if !has_hole(self.prog, t) {
+                    return Some(t);
+                }
+                if !matches!(st.args.as_slice(), [Ty::Param(crate::program::HOLE)]) {
+                    return None;
+                }
+                let item = self.peek(recv).and_then(|r| self.prog.assoc_of(r, "Item")).filter(|&i| !has_hole(self.prog, i) && !self.prog.has_param(i))?;
+                self.prog.instantiate(self.prog.base_of(s), vec![item]).ok().map(Ty::Struct)
+            }),
             [] => expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()),
             _ => None,
         }?;
@@ -8735,6 +8748,8 @@ impl Cx<'_> {
             let same_shape = match (hint, sig0.ret) {
                 (Ty::Struct(es), Ty::Struct(rs)) => self.prog.base_of(es) == self.prog.base_of(rs),
                 (Ty::Fn(_), Ty::Fn(_)) => true,
+                (_, Ty::Param(_)) if self.prog.names[id as usize] == "Option::map_or_else"
+                    && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from) => true,
                 _ => false,
             };
             if same_shape && !self.prog.has_param(hint) && self.prog.has_param(sig0.ret) {
@@ -12151,7 +12166,11 @@ impl Cx<'_> {
         // (`U::from(x)` in a generic fn with `U: From<u8>`: U's instance, when it is a number and x a number std
         // converts to it losslessly; a program's own `impl From<Code> for u32` is called as written)
         if Ty::prim(ty).is_none() && p.segs[1].name == "from" && cargs.len() == 1 {
-            if let Some(&(_, t)) = self.env.params.iter().rev().find(|(n, _)| n == ty) {
+            // (not a parameter whose bounds give `from` through another trait and no From: num-traits'
+            // `T::from(BITS)` with `T: PrimInt` is NumCast's, an Option)
+            let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|g| g.0 == ty));
+            let other_from = bounds.map(|g| &g.1).is_some_and(|bs| !bs.is_empty() && !bs.iter().any(|b| self.prog.bound_implies(b, &["From"], false, 0)));
+            if let Some(&(_, t)) = self.env.params.iter().rev().find(|(n, _)| n == ty).filter(|_| !other_from) {
                 if (t.is_int() || t.is_float()) && self.peek(&cargs[0]).is_some_and(|a| crate::program::prim_from(a, t)) {
                     return Some(paren(Expr::Cast(Box::new(paren(cargs[0].clone())), ty_named(&self.prog.tn(t)))));
                 }

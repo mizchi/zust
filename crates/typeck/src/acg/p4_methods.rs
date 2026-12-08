@@ -258,6 +258,7 @@ impl Cx<'_> {
                 let f = match elem {
                     Ty::Ref(_, Ty::Str) => "__exr_join_str",
                     Ty::Struct(es) if self.prog.structs[es as usize].name == "String" => "__exr_join_string",
+                    Ty::Struct(es) if name == "join" && self.prog.structs[es as usize].name == "__CowStr" && self.prog.index.contains_key("__exr_join_cowstr") => "__exr_join_cowstr",
                     t => return err(SP, format!("`{name}` on elements of type `{}` is not supported", self.prog.tn(t))),
                 };
                 let fat = self.make_fat_v(base, len);
