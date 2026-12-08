@@ -1025,6 +1025,17 @@ pub struct Program {
     /// zust_syntax::lexer::trait_scopes of the program's own source: where two scopes define traits of one name, the
     /// traits in scope on each line (pick_overload chooses the impl of the one in scope at the call)
     pub trait_scopes: Vec<(u32, u32, Vec<String>)>,
+    /// The program's own source, when it has modules or traits whose scopes traits_out_of_scope may need (empty
+    /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
+    pub own_src: String,
+    pub own_last_line: u32,
+    /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
+    /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
+    /// be in scope (bit i for the i-th name)
+    pub prim_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
+    /// (method_named_traits), for self_method_at
+    pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// When the program implements a trait for `()`: the traits declared at the top level of its root
     /// (lexer::root_traits), whose methods a `()` receiver's method call takes; else empty
     pub unit_traits: Vec<String>,
@@ -1611,7 +1622,7 @@ pub struct CloRg {
 
 /// Program::prim_picks: a clone of the program starts it afresh
 #[derive(Default)]
-pub struct PrimPicks(std::sync::Mutex<FxMap<String, FxMap<(Ty, Option<String>), Option<PrimPick>>>>);
+pub struct PrimPicks(std::sync::Mutex<FxMap<String, FxMap<(Ty, Option<String>, u64), Option<PrimPick>>>>);
 
 impl Clone for PrimPicks {
     fn clone(&self) -> Self {
@@ -2256,7 +2267,7 @@ impl Program {
     /// While the result lives, blanket_method goes by the traits in scope at the item of the fn `body` (a closure's is
     /// its fn's). None when no blanket method's name is given twice, where nothing depends on it
     pub fn scope_guard(&self, body: u32) -> Option<ScopeGuard> {
-        if self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()) {
+        if (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty())) && self.own_src.is_empty() {
             return None;
         }
         let mut b = body;
@@ -2312,6 +2323,85 @@ impl Program {
         }
         deny && self.future_imports.iter().rev().find(|&&(start, end, _)| start <= position && position < end)
             .is_none_or(|&(_, _, imports)| imports == 0)
+    }
+
+    /// Which of traits (as bits of their positions, the first 64) are surely not in scope at the item being compiled
+    /// (scope_guard): the module there never names them, nor imports a glob (prim_trait_scopes). rustc's probe passes
+    /// over a trait not in scope, so a primitive's own method of the name is the call's
+    fn traits_out_of_scope(&self, traits: &[(String, Option<bool>)]) -> u64 {
+        self.hidden_traits(&self.prim_trait_scopes, || self.prim_named_traits(), traits.iter().map(|(tr, _)| tr.as_str()))
+    }
+
+    /// Which of traits (bits of their positions, the first 64) the module of the item being compiled surely does not
+    /// have in scope, by the scopes of table (made from names() the first time)
+    fn hidden_traits<'a>(
+        &self, table: &std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>, names: impl FnOnce() -> Vec<String>,
+        traits: impl Iterator<Item = &'a str>,
+    ) -> u64 {
+        if self.own_src.is_empty() {
+            return 0;
+        }
+        let Some(line) = SCOPE_ITEM.with(|c| c.get()).and_then(|ii| self.item_lines.get(ii as usize).copied()) else { return 0 };
+        if line == 0 || line > self.own_last_line {
+            return 0;
+        }
+        let (names, scopes) = table.get_or_init(|| {
+            let names = names();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let scopes = if names.is_empty() { vec![] } else { crate::lexer::trait_name_scopes(&self.own_src, None, &refs) };
+            (names, scopes)
+        });
+        let Some(&(_, _, bits)) = scopes.iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
+            return 0;
+        };
+        if bits & 1 << 63 != 0 {
+            return 0;
+        }
+        let mut out = 0u64;
+        for (i, tr) in traits.enumerate().take(64) {
+            let short = trait_short_name(tr);
+            if names.iter().take(63).position(|n| n == short).is_some_and(|b| bits & 1 << b == 0) {
+                out |= 1 << i;
+            }
+        }
+        out
+    }
+
+    /// The traits of the program (not the prelude's, which every module has in scope: `impl IntoIterator for S` beside
+    /// `S::into_iter(&self)`), by their own names, whose impl gives a type a method taking `self` beside an inherent
+    /// method of the name taking `self` (`impl Pow<u8> for BigUint`'s `pow` beside `BigUint::pow(&self, u32)`)
+    fn method_named_traits(&self) -> Vec<String> {
+        let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+        let mut out: Vec<String> = vec![];
+        for group in self.overloads.values() {
+            let with_self = || group.iter().map(|&c| &self.sigs[c as usize]).filter(|sig| sig.has_self);
+            if !with_self().any(|sig| sig.impl_trait.is_none()) {
+                continue;
+            }
+            for tr in with_self().filter_map(|sig| sig.impl_trait.as_deref()) {
+                let short = trait_short_name(tr);
+                if declared.contains(short) && !out.iter().any(|o| o == short) {
+                    out.push(short.to_string());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own
+    /// names
+    pub fn prim_named_traits(&self) -> Vec<String> {
+        self.user_trait_methods("");
+        let mut out: Vec<String> = vec![];
+        for (tr, _) in self.user_methods.get().into_iter().flat_map(|m| m.values()).flatten() {
+            let short = trait_short_name(tr);
+            if !short.is_empty() && !out.iter().any(|o| o == short) {
+                out.push(short.to_string());
+            }
+        }
+        out.sort();
+        out
     }
 
     /// trait_scopes at item ii: the traits of a colliding name in scope there (the innermost scope around its source
@@ -2683,6 +2773,10 @@ impl Program {
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
             trait_scopes: vec![],
+            own_src: String::new(),
+            own_last_line: 0,
+            prim_trait_scopes: Default::default(),
+            method_trait_scopes: Default::default(),
             unit_traits: vec![],
             item_lines: vec![],
             by_last: FxMap::default(),
@@ -5769,6 +5863,11 @@ impl Program {
     /// the rest of the answers are written case by case and are `Yes` or `No`. A `Maybe` lost on the way (through
     /// a derived impl's or a `Box`'s arguments) becomes `Yes`, which accepts, as before
     pub fn evaluate(&self, t: Ty, tr: &str) -> Certainty {
+        // (a program's type with `impl AsRef<OsStr>` / `AsRef<Path>` / `AsRef<str>`: what std's `P: AsRef<Path>` takes,
+        // the prelude's __AsPathStr, whose `__as_path_str` is that `as_ref` (path_str_as_ref))
+        if tr == "__AsPathStr" && let Ty::Struct(sid) = t && self.path_str_as_ref(sid).is_some() {
+            return Certainty::Yes;
+        }
         let b = if self.blanket_traits.contains(tr) { self.blanket_certainty(t, tr) } else { Certainty::No };
         if b == Certainty::Yes {
             return b;
@@ -7532,11 +7631,19 @@ impl Program {
             // receiver already matches before any autoref or deref.
             return (named.is_none() && self.builtin_at_receiver(rt, m)).then_some(PrimPick::Own);
         }
-        let key = (rt, named.map(str::to_string));
+        // (a call that names no trait, in a module where some of them are not in scope: rustc's probe passes over
+        // those, so the walk goes by the others, the primitive's own method first where none is; cached by them)
+        let hidden = if named.is_none() && !self.own_src.is_empty() { self.traits_out_of_scope(traits) } else { 0 };
+        let key = (rt, named.map(str::to_string), hidden);
         if let Some(p) = self.prim_picks.0.lock().ok().and_then(|c| c.get(m).and_then(|c| c.get(&key)).copied()) {
             return p;
         }
-        let p = self.prim_probe_walk(rt, m, named, traits);
+        let p = if hidden == 0 {
+            self.prim_probe_walk(rt, m, named, traits)
+        } else {
+            let seen: Vec<(String, Option<bool>)> = traits.iter().enumerate().filter(|&(i, _)| i >= 64 || hidden & 1 << i == 0).map(|(_, t)| t.clone()).collect();
+            self.prim_probe_walk(rt, m, named, &seen)
+        };
         if let Ok(mut c) = self.prim_picks.0.lock() {
             c.entry(m.to_string()).or_default().insert(key, p);
         }
@@ -10623,6 +10730,7 @@ impl Program {
                         let dst = It { signed: true, ..t.unwrap() };
                         (dst.wrap(v), Some(dst))
                     }
+                    ("is_power_of_two", []) if unsigned && t != Some(It::BOOL) => return boolean(u.is_power_of_two()),
                     ("count_ones", []) => (u.count_ones() as i128, u32t),
                     ("count_zeros", []) => ((bits - u.count_ones()) as i128, u32t),
                     ("trailing_zeros", []) => (u.trailing_zeros().min(bits) as i128, u32t),
@@ -15182,6 +15290,27 @@ impl Program {
                 self.structs[self.base_of(sid) as usize].name
             ))
             .copied()
+            .or_else(|| if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None })
+    }
+
+    /// Of a program's type's `as_ref`s, the one that gives its text as a path (`impl AsRef<OsStr>` / `AsRef<Path>` /
+    /// `AsRef<str>`, all `&str` here, the prelude's Path and OsStr being str): the first the program declares, as
+    /// clap_builder's OsStr has `AsRef<OsStr>` before `AsRef<Path>`, whose `Path::new(self)` goes through the first.
+    /// None for a prelude type, which has its own __AsPathStr impl
+    pub fn path_str_as_ref(&self, sid: u32) -> Option<u32> {
+        let b = self.base_of(sid);
+        if self.struct_item.get(b as usize).is_none_or(|&i| i >= self.prelude_from) {
+            return None;
+        }
+        let key = format!("{}::as_ref", self.structs[b as usize].name);
+        let text = |&id: &u32| {
+            let sig = &self.sigs[id as usize];
+            sig.has_self
+                && sig.params.len() == 1
+                && sig.impl_trait.as_deref() == Some("AsRef")
+                && matches!(sig.ret, Ty::Ref(false, Ty::Str))
+        };
+        self.index.get(&key).copied().into_iter().chain(self.overloads.get(&key).into_iter().flatten().copied()).filter(text).min()
     }
 
     /// The method named name a method call on sid's type finds among its impls: one with `self`. An associated
@@ -15196,7 +15325,9 @@ impl Program {
     /// (Some(true)), or None by value (also through a Box or a deref)
     pub fn self_method_at(&self, sid: u32, name: &str, wrap: Option<bool>) -> Option<u32> {
         let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
-        let &id = self.index.get(&key)?;
+        let Some(&id) = self.index.get(&key) else {
+            return if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None };
+        };
         // (the one fn of the name with `self`: it. With others, their receivers' steps decide below, `Big(1).pow(2u8)`
         // with `impl Big { fn pow(&self, u32) }` beside `impl Pow<u8> for Big { fn pow(self, u8) }` is Pow's (num-bigint))
         // (only among plain receivers, `self` / `&self` / `&mut self`: one of `self: Pin<&mut Self>` beside BufRead's
@@ -15240,9 +15371,18 @@ impl Program {
             })
         };
         let inherent_self = group.iter().any(|&c| self.sigs[c as usize].has_self && self.sigs[c as usize].impl_trait.is_none());
+        // (nor one of a trait the module of the call surely does not have in scope (hidden_traits), as rustc's probe
+        // passes over it: `b.pow(5)` of num-bigint's `BigUint::pow(&self, u32)` in a crate that does not import
+        // num-traits' `Pow`, whose `impl Pow<u8> for BigUint` takes `self`)
+        let hidden = if inherent_self && !self.own_src.is_empty() {
+            self.hidden_traits(&self.method_trait_scopes, || self.method_named_traits(), group.iter().map(|&c| self.sigs[c as usize].impl_trait.as_deref().unwrap_or("")))
+        } else {
+            0
+        };
+        let out_of_scope = |c: u32| group.iter().position(|&g| g == c).is_some_and(|i| i < 64 && hidden & 1 << i != 0);
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
-            if inherent_self && std_op(c) {
+            if inherent_self && (std_op(c) || out_of_scope(c)) {
                 return (4, true);
             }
             let step = match (sig.params.first(), wrap) {
@@ -17808,6 +17948,17 @@ impl Program {
             {
                 return self.index.get(&format!("{ty}::{}", name(n - 1))).copied();
             }
+            // (`std::ffi::OsString::from(name)` (clap_builder's os_str.rs): a std type the prelude has as an alias, OsString
+            // = String, whose associated functions are the underlying type's, as `OsString::from` under a `use` is. Not an
+            // alias of an instance, `NonZeroU8 = NonZero<u8>`: the type arguments are the alias's, which the path does not
+            // write. Nor a module's segment, `std::sync::atomic::spin_loop_hint` beside a program's `type atomic`)
+            let plain = |owner: &str| self.struct_index.get(owner).is_some_and(|&sid| self.structs[sid as usize].generics.is_empty());
+            if n == 4 && ty.starts_with(|c: char| c.is_ascii_uppercase()) && !self.struct_index.contains_key(ty)
+                && let Some(owner) = self.alias_base(ty).filter(|owner| owner != ty && plain(owner))
+                && let Some(&id) = self.index.get(&format!("{owner}::{}", name(n - 1)))
+            {
+                return Some(id);
+            }
         }
         // `std::process::exit` / `process::exit` (under another name, so it does not clash with the user's `exit`)
         // `fs::read_to_string` / `fs::write` / `env::args` and the like are the prelude's `__core_*`
@@ -18385,4 +18536,12 @@ mod subst_tests {
         }
         assert_eq!(p.const_usize("2usize.pow(3)"), Ok(8));
     }
+}
+
+/// A trait's own name, without its path, its crate's flattening prefix or its arguments (`num_traits__pow__Pow<u8>` is
+/// `Pow`)
+fn trait_short_name(tr: &str) -> &str {
+    let tr = tr.split('<').next().unwrap_or(tr).trim();
+    let tr = tr.rsplit("::").next().unwrap_or(tr);
+    tr.rsplit("__").next().unwrap_or(tr)
 }

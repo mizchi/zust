@@ -10525,3 +10525,76 @@ fn part118_calls_of_impl_trait_results_whose_hidden_type_holds_no_reference() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part119_copies_and_borrows_through_static_fields() {
+    // (what a value read through a `&'static` field of what a parameter points to holds (`let a = m.a;`, a copy of
+    // the `&'static` reference; `&m.a.0`, a borrow through its deref) is 'static, not the parameter's reference: a
+    // returned closure that holds it captures no lifetime. Not the field's own place (`&m.a`), nor another field's.
+    // Each as rustc 1.97)
+    const E0700: &str = "captures lifetime that does not appear in bounds (E0700)";
+    const OUTLIVES: &str = "lifetime may not live long enough";
+    let m = "struct M { a: &'static (u8, u8), b: (u8, u8) }\n";
+    let cases = [
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 {{ let a = m.a; move || a.0 }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = m.a; move || a.0 }}\n"), None, None),
+        (format!("{m}fn f<'x>(m: &'x M) -> impl Fn() -> u8 + 'static {{ let a = m.a; move || a.0 }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = &m.a.0; move || *a }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = m.a.1; move || a }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + 'static {{ let a: &'static u8 = &m.a.0; move || *a }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = &m.a.0; let b = m.a; move || *a + b.1 }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 {{ let a = &m.a.0; move || *a }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = &m.a; move || a.0 }}\n"), Some((2, E0700)), Some((2, E0700))),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = &m.b.0; move || *a }}\n"), Some((2, E0700)), Some((2, E0700))),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + 'static {{ let a = &(*m.a).1; let b = &m.b; move || *a + b.0 }}\n"), Some((2, OUTLIVES)), Some((2, OUTLIVES))),
+        ("struct M<'x> { a: &'x u8 }\nfn f<'x>(m: &M<'x>) -> impl Fn() -> u8 + use<> { let a = m.a; move || *a }\n".to_string(), Some((2, E0700)), Some((2, E0700))),
+        ("struct M { a: &'static u8, b: Box<u8> }\nfn f(m: &M) -> impl Fn() -> u8 { let a = &m.b; move || **a }\n".to_string(), Some((2, E0700)), None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+    // (in edition 2024 the result without a bound captures the parameter's lifetime all the same: a call's result
+    // holds the borrow it was given (E0597), where `use<>` and `+ 'static` hold none)
+    let src = "struct M { a: &'static u8 }\nfn f(m: &M) -> impl Fn() -> u8 { let a = m.a; move || *a }\nfn g(m: &M) -> impl Fn() -> u8 + use<> { let a = m.a; move || *a }\nfn h<'x>(m: &'x M) -> impl Fn() -> u8 + 'static { let a = m.a; move || *a }\nfn main() {\n    let c = { let m = Box::new(M { a: &7 }); f(&*m) };\n    let d = { let m = Box::new(M { a: &8 }); g(&*m) };\n    let e = { let m = Box::new(M { a: &9 }); h(&*m) };\n    println!(\"{} {} {}\", c(), d(), e());\n}\n";
+    let d = check_ed(src, 2021);
+    assert!(d.is_empty(), "edition 2021\n{d:?}");
+    let d = check_ed(src, 2024);
+    assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("`m` does not live long enough"), "edition 2024\n{d:?}");
+}
+
+#[test]
+fn part119_generic_fns_whose_closures_call_bound_methods() {
+    // (a generic fn whose body calls a method of its parameter's bound is checked with placeholders when it also calls
+    // a fn of the program's that bounds a type parameter by 'static: a `move` closure that holds the parameter is not
+    // 'static (E0310), whatever the closure does with it. Each as rustc 1.97)
+    const E0310: &str = "may not live long enough (it must outlive `'static`) (E0310)";
+    let pre = "trait Test { fn test(&self); }\nfn need<F: FnOnce() + 'static>(f: F) { f() }\n";
+    let cases = [
+        ("fn a<T: Test>(t: T) { need(move || t.test()); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { need(move || { t.test(); }); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { need(move || drop(t)); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { need(move || { let x = &t; x.test() }); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { let c = move || t.test(); need(c); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { need(move || Test::test(&t)); }\n", Some((3, E0310))),
+        ("fn a<T: Test + 'static>(t: T) { need(move || t.test()); }\n", None),
+        ("fn a<T: Test>(t: T) where T: 'static { need(move || { let x = &t; x.test() }); }\n", None),
+        ("fn a<T: Test>(t: T) { let c = move || t.test(); c(); }\n", None),
+    ];
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (format!("{pre}{s}"), *e, *e)).collect();
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+    // (also a callee that bounds it by another lifetime, `F: 'a` of a method of `impl<'a> Foo<'a>`: the closure must
+    // outlive the region the receiver's type gives 'a (E0311, suggestions/lifetimes/missing-lifetimes-in-signature-2.rs))
+    const E0311: &str = "may not live long enough (it must outlive `'_`) (E0311)";
+    let pre = "struct Foo<'a> { x: &'a mut &'a i32 }\nimpl<'a> Foo<'a> {\n    fn bar<F, T>(&self, f: F) where F: FnOnce(&Foo<'a>) -> T, F: 'a {}\n}\ntrait Test { fn test(&self); }\n";
+    let cases = [
+        ("fn func<T: Test>(_dummy: &Foo, foo: &Foo, t: T) { foo.bar(move |_| { t.test(); }); }\n", Some((6, E0311))),
+        ("fn func<T: Test>(foo: &Foo, t: T) { foo.bar(move |_| t.test()); }\n", Some((6, E0311))),
+        ("fn func<'a, T: Test + 'a>(_dummy: &Foo, foo: &Foo<'a>, t: T) { foo.bar(move |_| { t.test(); }); }\n", None),
+        ("fn func<'a, T: Test>(foo: &Foo<'a>, t: T) where T: 'a { foo.bar(move |_| t.test()); }\n", None),
+        ("fn func<T: Test>(foo: &Foo, t: T) { t.test(); foo.bar(move |_| ()); }\n", None),
+        ("fn func<T: Test + 'static>(foo: &Foo, t: T) { foo.bar(move |_| t.test()); }\n", None),
+    ];
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (format!("{pre}{s}"), *e, *e)).collect();
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}

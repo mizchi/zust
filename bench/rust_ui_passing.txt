@@ -4689,6 +4689,7 @@ compile-fail	lifetimes/missing-lifetime-specifier-13497.rs
 compile-fail	lifetimes/mut-ref-owned-suggestion.rs
 compile-fail	lifetimes/nested-binder-print.rs
 check-pass	lifetimes/nested.rs
+check-pass	lifetimes/no-lt-elision-in-variant-path-seg-as-enum-path-seg-has-gen-args.rs
 check-pass	lifetimes/no-spurious-ref-outlives-data.rs
 compile-fail	lifetimes/no_lending_iterators.rs
 compile-fail	lifetimes/noisy-follow-up-erro.rs
@@ -6105,6 +6106,7 @@ run-pass	object-lifetime/object-lifetime-default-from-rptr-mut.rs
 compile-fail	object-lifetime/object-lifetime-default-from-rptr-struct-error.rs
 run-pass	object-lifetime/object-lifetime-default-from-rptr-struct.rs
 run-pass	object-lifetime/object-lifetime-default-from-rptr.rs
+check-pass	object-lifetime/object-lifetime-default-enum-variant.rs
 check-pass	object-lifetime/object-lifetime-default-inferred-args.rs
 compile-fail	object-lifetime/object-lifetime-default-mybox.rs
 check-pass	object-lifetime/object-lifetime-default-resolved-gat.rs
@@ -8609,6 +8611,7 @@ compile-fail	suggestions/let-binding-init-expr-as-ty.rs
 compile-fail	suggestions/let-binding-suggest-issue-133713.rs
 compile-fail	suggestions/lifetimes/explicit-lifetime-suggestion-in-proper-span-issue-121267.rs
 compile-fail	suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs
+compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-2.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-before-const.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature.rs
 compile-fail	suggestions/lifetimes/suggest-using-tick-underscore-lifetime-in-return-trait-object.rs

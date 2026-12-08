@@ -145,7 +145,8 @@ zago run
 
 ## proc-macro の依存
 
-proc macro は動く (mizchi/zust#29、方式 A)。rustc が proc-macro の依存を dylib に、その依存を rlib にビルドする。
+Linux x86-64 のデバッグビルドでは、既定で [zustc の worker](#zustc-の-proc-macro-worker) を使う。
+ツールチェインのサーバーを使う場合は、rustc が proc-macro の依存を dylib に、その依存を rlib にビルドする。
 それらのビルドスクリプトが先に走り、ビルドしたものはビルドスクリプトのホスト用ライブラリと同じように取っておく。
 zustc には、そのクレートを、その名前のスタブのライブラリと、横に置いた dylib として渡す (ワークスペースのファイルの
 `pm=PATH`)。ツールチェインの proc-macro サーバ (rustc の sysroot の `libexec/rust-analyzer-proc-macro-srv`。`rustc`
@@ -178,7 +179,7 @@ zustc には、そのクレートを、その名前のスタブのライブラ�
     エラーは使っているところを指す。
   - ビルドスクリプトのビルド用の依存に proc macro があるもの: そのスクリプトは rustc がビルドする。
 
-サーバがないとき (`ZUSTC_PROC_MACRO_SRV` が空で設定されている、またはツールチェインにない) は、proc-macro の依存は
+rustc 経路でサーバーがないとき (`ZUSTC_PROC_MACRO_SRV` が空で設定されている、またはツールチェインにない) は、proc-macro の依存は
 その名前のスタブのライブラリだけになる。なので、それを再エクスポートするだけのクレートはビルドできる
 (`pub use thiserror_impl::*;` や、serde の `derive` feature)。zustc は知らない属性を黙って捨てるので、そのときは
 proc macro を使うと、何もビルドする前にエラーになる:
@@ -191,22 +192,25 @@ proc macro を使うと、何もビルドする前にエラーになる:
     は、その feature が有効なら数える;
 - 関数のようなマクロ (`html!(..)`) は、#29 を示す `compile_error!` に展開する。
 
-### zustc でビルドする実験的な proc-macro worker
+### zustc の proc-macro worker
 
-既定ではツールチェーンのサーバーを使う。Linux x86-64 ホストで
-`zago build --experimental-proc-macro <package> --time` を指定すると、依存を
-[#1268](https://github.com/mizchi/zust/issues/1268) の実験対象にできる。複数のパッケージを選ぶには、フラグを繰り返し指定する。
-対象パッケージは derive、属性マクロ、
-関数形式マクロを公開でき、通常のホスト用ライブラリに依存できる。zago は対象とその依存を zustc のワークスペースでビルドし、
-最初の展開時に worker を起動する。ホスト側の feature、依存の別名、ビルドスクリプトの出力は通常経路と
-同じリゾルバと実行処理で扱う。スクリプトをビルドするコンパイラは `--build-script-compiler` で選ぶ。
-ホスト用ライブラリ自体が proc-macro crate である場合は未対応。
+Linux x86-64 のデバッグビルドでは、proc-macro の依存に zustc の worker を使う。
+worker のビルドに失敗し、ツールチェインに proc-macro サーバーがあれば、その依存を rustc でビルドする。
+リリースビルドとほかのホストでは、ツールチェインのサーバーを使う。
+`ZUST_STORE` を有効にした場合も、サーバーがあれば使う。プロジェクト間でキャッシュ済みのホストライブラリを再利用できる。
+明示的に選ぶには `--proc-macro-compiler rustc`、Linux x86-64 で zustc に限定するには
+`--proc-macro-compiler zustc` を指定する。
+
+zago は proc-macro パッケージとホスト用の依存を zustc のワークスペースでビルドし、最初の展開時に worker を起動する。
+ホスト側の feature、依存の別名、ビルドスクリプトの出力は通常経路と同じ処理で扱う。
+スクリプトのコンパイラは `--build-script-compiler` で選べる。
+ホスト用ライブラリの依存にある proc macro も worker で実行する。
 
 worker は呼び出し位置の span を持つトークン木を受け取る。属性マクロには引数と対象アイテムを別々の
 ストリームで渡せる。worker は入力から返されたトークンか、`TokenStream::from_str` で作った生成ソースを
 テキストに変換する。worker のホスト依存では `proc-macro2` の
-フォールバックのパーサーとフォーマッターを使い、テキストで受け渡す。ほかの proc-macro パッケージは
-ツールチェーンのサーバーを使う。計測にはホスト側のビルド、worker の起動、転送、マクロの実行、
+フォールバックのパーサーとフォーマッターを使い、テキストで受け渡す。
+計測にはホスト側のビルド、worker の起動、転送、マクロの実行、
 出力の変換が含まれる。
 
 統合テストの derive は `proc-macro2` 1.0.107、`syn` 3.0.10、`quote` 1.0.47 を使う。
