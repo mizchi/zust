@@ -9392,7 +9392,7 @@ impl Cx<'_> {
             // (an argument for a type parameter not known yet (`fn g<T>(x: T)`): no coercion site, so a `&mut` local
             // passed is moved, not reborrowed (E0382 when it is used after))
             // (also one the trait's declaration takes at a type its path does not fix: `Tr::h(v)`, Cx::trait_open_args)
-            let open = open_args >> (i + skip).min(63) & 1 != 0;
+            let open = open_args != 0 && i + skip < u64::BITS as usize && open_args & (1 << (i + skip)) != 0;
             let to_param = exp.is_none() && matches!(pt, Ty::Param(_)) || open;
             if exp.is_none()
                 && let Ty::Param(param) = pt
