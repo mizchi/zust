@@ -326,14 +326,22 @@ impl Rmeta {
 /// comment of its own is read as a mark too (the lines after it, to the next mark, as written at its line)
 pub const HOIST_MARK: &str = "/*zust:line=";
 
-fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+fn hoist_mark_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
     // Search for one uncommon byte before checking the prefix. Most prepared
     // sources have no marks, and the single-byte search skips their bodies.
-    text.match_indices('z').filter_map(|(z, _)| {
+    let bytes = text.as_bytes();
+    memchr::memchr_iter(b'z', bytes).filter_map(|z| {
         let start = z.checked_sub(2)?;
-        let bytes = text.as_bytes();
-        ((start == 0 || bytes[start - 1] == b'\n') && bytes[start..].starts_with(HOIST_MARK.as_bytes())).then_some(start)
+        bytes[start..].starts_with(HOIST_MARK.as_bytes()).then_some(start)
     })
+}
+
+pub fn has_hoist_mark(text: &str) -> bool {
+    hoist_mark_offsets(text).next().is_some()
+}
+
+fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    hoist_mark_offsets(text).filter(|&start| start == 0 || text.as_bytes()[start - 1] == b'\n')
 }
 
 /// The lifted pieces that carry their original trait scope, by byte range in the prepared source.
@@ -431,7 +439,7 @@ pub fn hoisted_at(marks: &[(usize, usize)], line: usize) -> Option<usize> {
 
 /// The line an error at `line` of the preprocessed text was written on, when it is in a hoisted item (HOIST_MARK)
 pub fn hoisted_line(text: &str, line: usize) -> Option<usize> {
-    if !text.contains(HOIST_MARK) {
+    if !has_hoist_mark(text) {
         return None;
     }
     let mut best: Option<(usize, usize)> = None;

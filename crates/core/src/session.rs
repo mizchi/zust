@@ -1652,7 +1652,7 @@ impl Session {
                             let line_start = src[..it.start.min(src.len())].rfind('\n').map_or(0, |p| p + 1);
                             let hoisted = src[line_start..].starts_with(crate::prep::HOIST_MARK) || src[it.start.min(src.len())..].starts_with(crate::prep::HOIST_MARK);
                             let unseen = hoisted || ["`Self` is only available in impls", "cannot find type `", "cannot find value `"].iter().any(|m| e.contains(m));
-                            if unseen && self.ctx.map.inputs.is_empty() && src.contains(crate::prep::HOIST_MARK) {
+                            if unseen && self.ctx.map.inputs.is_empty() && crate::prep::has_hoist_mark(&src) {
                                 if let Some(o) = outer_generics(src0, &crate::lexer::tokenize(src0.as_bytes())) {
                                     return o;
                                 }
@@ -1692,7 +1692,7 @@ impl Session {
         }
         // (E0401: an item in a fn body that names a generic parameter, or `Self`, of an item around it; read where an
         // item was moved out of a fn body, after the items parse)
-        if self.ctx.map.inputs.is_empty() && src.contains(crate::prep::HOIST_MARK) {
+        if self.ctx.map.inputs.is_empty() && crate::prep::has_hoist_mark(&src) {
             let own;
             let toks: &[(u8, usize, usize)] = match &src0_toks {
                 Some(t) => t,
@@ -4725,7 +4725,7 @@ fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
     let hoisted = items.iter().any(|it| {
         let gap = src.get(prev..it.start).unwrap_or("");
         prev = prev.max(it.end);
-        gap.contains(crate::prep::HOIST_MARK)
+        crate::prep::has_hoist_mark(gap)
     });
     let marks = if hoisted { crate::prep::hoist_marks(&src[..last.end]) } else { Vec::new() };
     let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };

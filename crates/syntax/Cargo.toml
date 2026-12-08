@@ -7,6 +7,7 @@ description = "zustc の構文の層: 字句解析・構文木・cfg・マクロ
 build = "build.rs"
 
 [dependencies]
+memchr = "2"
 zust-base = { path = "../base" }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 unicode-ident = "1"
