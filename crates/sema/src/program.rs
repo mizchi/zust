@@ -5863,6 +5863,11 @@ impl Program {
     /// the rest of the answers are written case by case and are `Yes` or `No`. A `Maybe` lost on the way (through
     /// a derived impl's or a `Box`'s arguments) becomes `Yes`, which accepts, as before
     pub fn evaluate(&self, t: Ty, tr: &str) -> Certainty {
+        // (a program's type with `impl AsRef<OsStr>` / `AsRef<Path>` / `AsRef<str>`: what std's `P: AsRef<Path>` takes,
+        // the prelude's __AsPathStr, whose `__as_path_str` is that `as_ref` (path_str_as_ref))
+        if tr == "__AsPathStr" && let Ty::Struct(sid) = t && self.path_str_as_ref(sid).is_some() {
+            return Certainty::Yes;
+        }
         let b = if self.blanket_traits.contains(tr) { self.blanket_certainty(t, tr) } else { Certainty::No };
         if b == Certainty::Yes {
             return b;
@@ -15285,6 +15290,27 @@ impl Program {
                 self.structs[self.base_of(sid) as usize].name
             ))
             .copied()
+            .or_else(|| if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None })
+    }
+
+    /// Of a program's type's `as_ref`s, the one that gives its text as a path (`impl AsRef<OsStr>` / `AsRef<Path>` /
+    /// `AsRef<str>`, all `&str` here, the prelude's Path and OsStr being str): the first the program declares, as
+    /// clap_builder's OsStr has `AsRef<OsStr>` before `AsRef<Path>`, whose `Path::new(self)` goes through the first.
+    /// None for a prelude type, which has its own __AsPathStr impl
+    pub fn path_str_as_ref(&self, sid: u32) -> Option<u32> {
+        let b = self.base_of(sid);
+        if self.struct_item.get(b as usize).is_none_or(|&i| i >= self.prelude_from) {
+            return None;
+        }
+        let key = format!("{}::as_ref", self.structs[b as usize].name);
+        let text = |&id: &u32| {
+            let sig = &self.sigs[id as usize];
+            sig.has_self
+                && sig.params.len() == 1
+                && sig.impl_trait.as_deref() == Some("AsRef")
+                && matches!(sig.ret, Ty::Ref(false, Ty::Str))
+        };
+        self.index.get(&key).copied().into_iter().chain(self.overloads.get(&key).into_iter().flatten().copied()).filter(text).min()
     }
 
     /// The method named name a method call on sid's type finds among its impls: one with `self`. An associated
@@ -15299,7 +15325,9 @@ impl Program {
     /// (Some(true)), or None by value (also through a Box or a deref)
     pub fn self_method_at(&self, sid: u32, name: &str, wrap: Option<bool>) -> Option<u32> {
         let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
-        let &id = self.index.get(&key)?;
+        let Some(&id) = self.index.get(&key) else {
+            return if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None };
+        };
         // (the one fn of the name with `self`: it. With others, their receivers' steps decide below, `Big(1).pow(2u8)`
         // with `impl Big { fn pow(&self, u32) }` beside `impl Pow<u8> for Big { fn pow(self, u8) }` is Pow's (num-bigint))
         // (only among plain receivers, `self` / `&self` / `&mut self`: one of `self: Pin<&mut Self>` beside BufRead's
@@ -17923,9 +17951,9 @@ impl Program {
             // (`std::ffi::OsString::from(name)` (clap_builder's os_str.rs): a std type the prelude has as an alias, OsString
             // = String, whose associated functions are the underlying type's, as `OsString::from` under a `use` is. Not an
             // alias of an instance, `NonZeroU8 = NonZero<u8>`: the type arguments are the alias's, which the path does not
-            // write)
+            // write. Nor a module's segment, `std::sync::atomic::spin_loop_hint` beside a program's `type atomic`)
             let plain = |owner: &str| self.struct_index.get(owner).is_some_and(|&sid| self.structs[sid as usize].generics.is_empty());
-            if n == 4 && !self.struct_index.contains_key(ty)
+            if n == 4 && ty.starts_with(|c: char| c.is_ascii_uppercase()) && !self.struct_index.contains_key(ty)
                 && let Some(owner) = self.alias_base(ty).filter(|owner| owner != ty && plain(owner))
                 && let Some(&id) = self.index.get(&format!("{owner}::{}", name(n - 1)))
             {
