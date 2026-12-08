@@ -29,6 +29,7 @@ options:
   -j <n>                         parallel jobs
   -v                             print the zustc workspace (also written to target/zust/<profile>/zago-ws.txt)
   --build-script-compiler <c>    auto (zustc, else rustc; default), zustc or rustc
+  --proc-macro-compiler <c>      auto (zustc first on Linux x86-64 debug builds), zustc or rustc
   --time                         zustc's timings
   --filter-platform <triple>     (metadata) only the dependencies of that platform
   --lib / --test <name>          (test) only the lib's unit tests / that integration test (also --bin <name>,
@@ -115,6 +116,9 @@ fn main() {
             "--time" => o.time = true,
             "--build-script-compiler" => {
                 o.bs_compiler = zago::build_script::Compiler::parse(&val(&a)).unwrap_or_else(|| die("`--build-script-compiler` is auto, zustc or rustc"))
+            }
+            "--proc-macro-compiler" => {
+                o.pm_compiler = zago::build_script::Compiler::parse(&val(&a)).unwrap_or_else(|| die("`--proc-macro-compiler` is auto, zustc or rustc"))
             }
             "--no-cache" => o.no_cache = true,
             "--filter-platform" => filter = Some(val(&a)),

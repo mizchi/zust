@@ -22,6 +22,10 @@ name: KPI
 # The sections are measured in three parts on runners side by side, the base's beside the head's (`plan` lists the parts,
 # a `measure` job measures one, `report` puts them together): an instruction count is the same on any runner of the image, so a part's numbers do not depend on where
 # it ran. A base whose bench/kpi_track.py has no --only is measured whole on one runner.
+#
+# bench/realworld.py's apps are parts of their own (rw-errors, rw-derive: zago on thiserror/anyhow and on serde's
+# derives, each on a runner beside the others; a base from before them is measured without them). rw-async and
+# rw-service take 6 and 11 minutes, so they are not measured here but on every push to main by kpi-realworld.yml.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -107,9 +111,10 @@ jobs:
           key: ${{ steps.keys.outputs.base }}
           lookup-only: true
       # (each part on a runner of its own: gen5000; traits, crates and patterns side by side; the LSP session alone,
-      # as its count moves with how often the client polls. With two parts, the second (the three, then the LSP
-      # session) took 1:54 on a runner where gen5000 took 0:44. A part's runner builds the workspace (1:40), so the
-      # wall time is the build and the longest part)
+      # as its count moves with how often the client polls; and each of bench/realworld.py's apps measured here (its
+      # cold build under valgrind comes first: about 1 minute for errors, 3.5 for derive). With two parts, the second
+      # (the three, then the LSP session) took 1:54 on a runner where gen5000 took 0:44. A part's runner builds the
+      # workspace (1:40), so the wall time is the build and the longest part)
       - name: List the parts to measure
         id: parts
         env:
@@ -119,11 +124,15 @@ jobs:
         run: |
           parts=""
           add() { parts="$parts${parts:+,}{\"side\":\"$1\",\"sha\":\"$2\",\"part\":\"$3\"}"; }
-          for p in gen5000 traits,crates,patterns lsp; do add head "$HEAD_SHA" "$p"; done
+          for p in gen5000 traits,crates,patterns lsp rw-errors rw-derive; do add head "$HEAD_SHA" "$p"; done
           if [ "$MEASURE_BASE" = true ]; then
             # (grep without -q reads all of it: git show is not cut off, which pipefail would take for a failure)
             if git show "$BASE_SHA:bench/kpi_track.py" | grep -- '"--only"' >/dev/null; then
               for p in gen5000 traits,crates,patterns lsp; do add base "$BASE_SHA" "$p"; done
+              # (a base from before bench/realworld.py's sections has no rw KPIs: the comment shows them as new)
+              if git show "$BASE_SHA:bench/kpi_track.py" | grep -- 'def realworld_kpis' >/dev/null; then
+                for p in rw-errors rw-derive; do add base "$BASE_SHA" "$p"; done
+              fi
             else
               add base "$BASE_SHA" all
             fi
@@ -258,6 +267,7 @@ jobs:
       - name: Put the parts together
         env:
           PLANNED: ${{ needs.plan.outputs.env }}
+          PARTS: ${{ needs.plan.outputs.parts }}
         run: |
           mkdir -p ~/kpi
           ls -l "$RUNNER_TEMP/parts"
@@ -265,11 +275,12 @@ jobs:
           if ls "$RUNNER_TEMP"/parts/base-*.txt >/dev/null 2>&1; then
             cat "$RUNNER_TEMP"/parts/base-*.txt > ~/kpi/base.txt
           fi
-          # (every KPI once, and every part measured where plan keyed it: a base kept in the cache is compared with
-          # later heads)
-          for f in ~/kpi/head.txt ~/kpi/base.txt; do
+          # (every KPI of the parts measured once, and every part measured where plan keyed it: a base kept in the
+          # cache is compared with later heads)
+          for side in head base; do
+            f=~/kpi/$side.txt
             [ -f "$f" ] || continue
-            python3 -c "import sys; sys.path.insert(0, 'bench'); import kpi_pr; got = kpi_pr.parse(sys.argv[1]); miss = [k for k in kpi_pr.KPIS if k not in got]; sys.exit(f'{sys.argv[1]}: no {miss}' if miss else 0)" "$f"
+            python3 -c "import json, os, sys; sys.path.insert(0, 'bench'); import kpi_pr; got = kpi_pr.parse(sys.argv[1]); parts = [p['part'] for p in json.loads(os.environ['PARTS']) if p['side'] == sys.argv[2]]; miss = [k for k in kpi_pr.expected(parts) if k not in got]; sys.exit(f'{sys.argv[1]}: no {miss}' if miss else 0)" "$f" "$side"
           done
           for f in "$RUNNER_TEMP"/parts/*.txt; do
             if [ "$(grep '^measured-with:' "$f" || true)" != "measured-with: $PLANNED" ]; then

@@ -147,7 +147,8 @@ Every crate also gets cargo's variables for `env!` / `option_env!`: `CARGO_PKG_*
 
 ## Proc-macro dependencies
 
-Proc macros run (mizchi/zust#29, backend A). rustc builds a proc-macro dependency as a dylib, and its dependencies as
+Linux x86-64 debug builds use [zustc workers](#zustc-proc-macro-workers) by default. With the toolchain server,
+rustc builds a proc-macro dependency as a dylib, and its dependencies as
 rlibs. Their build scripts run first, and the builds are kept as the build scripts' host libraries are. zustc gets the
 crate as a stub library of its name with the dylib beside it (`pm=PATH` in the workspace file). The toolchain's
 proc-macro server (`libexec/rust-analyzer-proc-macro-srv` in rustc's sysroot, from the `rustc` component) loads the
@@ -179,7 +180,7 @@ dylib and expands each use:
     the use.
   - A proc macro among a build script's build-dependencies: rustc builds that script.
 
-Without the server (`ZUSTC_PROC_MACRO_SRV` set and empty, or a toolchain without it), a proc-macro dependency is a
+When the rustc path has no server (`ZUSTC_PROC_MACRO_SRV` set and empty, or a toolchain without it), a proc-macro dependency is a
 stub library of its name only, so a crate that only re-exports it builds (`pub use thiserror_impl::*;`, serde's
 `derive` feature). zustc would drop an unknown attribute silently, so using a proc macro is then an error before
 anything is built:
@@ -191,6 +192,90 @@ anything is built:
   - The proc-macro crate's root is read with its features, so `#[cfg_attr(feature = "x", proc_macro_attribute)]`
     counts when the feature is on;
 - a function-like macro (`html!(..)`) expands to a `compile_error!` naming #29.
+
+### zustc proc-macro workers
+
+Linux x86-64 debug builds use zustc workers for proc-macro dependencies. If a worker fails to build and the toolchain
+has a proc-macro server, zago builds that dependency with rustc. Release builds and other hosts use the toolchain
+server. Builds using `ZUST_STORE` also use the server when it is available, so they can reuse cached host libraries
+across projects. Use `--proc-macro-compiler rustc` to select it explicitly or `--proc-macro-compiler zustc` to require workers
+on Linux x86-64.
+
+zago builds each proc-macro package and its host libraries in a zustc workspace and starts its worker at the first
+expansion. Host features, renamed dependencies, and build-script output use the normal resolver and runner.
+`--build-script-compiler` chooses how to compile build scripts. Proc macros needed by host libraries also use workers.
+
+The worker accepts input token trees at call-site spans. An attribute macro receives its arguments and item
+as separate streams. The worker renders returned input tokens or generated source from `TokenStream::from_str`.
+Within the worker's host graph, `proc-macro2` uses its fallback parser and formatter over a text bridge. The timings cover the host build, worker startup, transfer,
+macro execution and output conversion.
+
+The worker test builds a derive with `proc-macro2` 1.0.107, `syn` 3.0.10, and `quote` 1.0.47.
+The derive parses the input with `syn`, interpolates the parsed identifier with `quote!`, and returns the
+generated code through the worker. With the toolchain server disabled, the app prints the same value as the
+Cargo build. The test uses `--build-script-compiler zustc`, including for the `proc-macro2` build script, which
+still queries rustc for its own capability probes. [Worker tests](../crates/zago/tests/zago.rs)
+
+`displaydoc` 0.2.7 runs through the worker for a unit struct and a tuple struct that interpolates its field.
+The test runs each derive in isolation and compares the executable's output with Cargo. Combining these two derives
+in one module still fails in zago with either backend because the generated helper traits lose their separate scopes.
+
+`thiserror-impl` 2.0.21 expands a unit struct, and tuple and named-field patterns in both structs and enums.
+Their output matches Cargo with the toolchain server disabled. The real-world `errors` benchmark also runs in
+that mode with the `thiserror-impl` worker and matches its expected output.
+`serde_derive` 1.0.229 builds with zustc and runs 26 `Serialize` and 26 `Deserialize` expansions in the
+real-world `derive` benchmark. With the toolchain proc-macro server disabled, the executable matches
+the benchmark's expected output, including JSON round trips and rejection of invalid input.
+`yoke-derive` 0.8.4 expands `Yokeable` for a struct with a borrowed field. The fixture matches Cargo with
+the toolchain server disabled. The `icu_normalizer` 2.4.0 survey configuration also builds with the
+`yoke-derive` worker selected and the toolchain server enabled for other macros such as `displaydoc`.
+
+In the first experiment on 2026-12-07, the dependency-free `Describe` test fixture produced these median `zago build --offline --time -j 1`
+wall times over five alternating runs per path in Colima's Linux x86-64 container on Apple Silicon (Rosetta).
+Each cold run used a new target directory with the shared store disabled.
+
+| Scenario | Toolchain server | zustc worker |
+| --- | ---: | ---: |
+| Empty target | 1,584 ms | 716 ms |
+| No changes | 218 ms | 35 ms |
+| Edit outside the derive input | 697 ms | 322 ms |
+| Edit to a derive input | 653 ms | 333 ms |
+
+The no-op run reuses the worker executable and runs zero expansions. Both edited runs expand the two derives again
+because the expansion cache works at crate granularity. These wall times include tool startup. In this environment
+`rustc --print sysroot` alone took 114 ms (median of five).
+
+The derive using `syn` and `quote` took the following wall times in the same environment, with the shared store
+disabled and a new target directory for each cold run (median of three alternating runs per path).
+The edited run changed only the caller of the generated method.
+
+| Scenario | Toolchain server | zustc worker |
+| --- | ---: | ---: |
+| Empty target | 8,796 ms | 5,839 ms |
+| No changes | 258 ms | 174 ms |
+| Edit outside the derive input | 697 ms | 446 ms |
+
+## Rebuilding a crate: dependency bodies left out
+
+A crate's build reads its dependencies' interfaces whole, but compiles only the generic fns it calls. After each
+build, zustc records in `<crate>.bodies` (next to the crate's object in the target directory) the dependency fns
+whose bodies no compiled fn called or referenced. The next build of that crate replaces those bodies with the
+invalid call `0u8()` before the text is prepared, so every stage reads less. On the realworld apps,
+an edit to the app's `main.rs` with dependencies unchanged builds the app crate 20–24% faster (derive 1393 → 1116
+ms, service 6114 → 4655 ms, async 2644 → 2085 ms; [measurements](https://github.com/mizchi/zust/issues/1287)).
+
+- A body that is needed again makes the build fail. That happens when the edit calls a fn the crate did not call
+  before, and the crate is then built again with every body. An error in the crate's own code is shown from the
+  first build, without building again: the bodies left out are not compiled, so it is the error the build with every
+  body gives. Any other error is the one of the build with every body. The miss costs the failed attempt, and the next build recompiles the fns whose keys changed (derive: about
+  3 s more over the two builds).
+- Kept whatever the record says: the bodies of `const fn`s, of fns returning `impl Trait` (also inside a type), and
+  of the fns of forwarding impls (`impl .. for &T`, `&mut T`, `Box<T>`), which zust reads without compiling them.
+  A body whose absence made a build fail without being compiled is kept from then on.
+- A dependency's places count only while its interface text is the one they were recorded from (the record holds
+  its fingerprint). While the text is the same, the set of bodies left out only shrinks, so the fns' cache keys stay
+  those of the last build.
+- `ZUSTC_DROP_BODIES=0` turns it off; `--no-cache` builds never use it.
 
 ## The store shared by projects
 

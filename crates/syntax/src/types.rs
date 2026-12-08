@@ -326,6 +326,8 @@ pub struct SigSyn {
     pub is_extern: bool,
     /// Whether a foreign declaration explicitly uses the Rust ABI.
     pub extern_rust: bool,
+    /// Whether a function definition uses an ABI other than Rust.
+    pub foreign_abi: bool,
     /// A C variadic fn's (parse::VARIADIC): the arguments past the named ones are passed as they are
     pub variadic: bool,
     pub is_main: bool,
@@ -358,6 +360,10 @@ pub struct SigSyn {
     pub ret_from: u64,
     /// The regions of the signature (None: it writes no reference and no lifetime, so every region in it is elided)
     pub regions: Option<Box<RSigSyn>>,
+    /// A top-level `impl Trait` result's regions::opaque_static_code (2: written `+ 'static`, 1: its bounds name no
+    /// lifetime, 0: neither or not such a result). Its callers' result regions depend on it (regionck's rg_call), so it
+    /// is in the summary, and so in the fingerprint a caller's check record is kept by
+    pub opaque_static: u8,
     /// The fn's own where clauses on other than a parameter (`where T::A: Bar`, `where <T as Tr>::A: Bar`, `where
     /// W<T>: Bar`): the type, the trait of a qualified path (`Tr`; empty otherwise), the bounds. The trait solver
     /// proves them as goals once the parameters are known (issue #2)
@@ -581,8 +587,8 @@ pub struct Summary {
     pub impl_fn_quals: String,
     /// The type arguments of the trait of an `impl Trait<A, B> for S` header
     pub impl_trait_args: Vec<TySyn>,
-    /// The header's trait path writes a lifetime (`impl Tr<&'a u8>`, `impl Tr<&'static u8>`): its regions are not
-    /// all elided ones (regionck's impl_sig_mismatch)
+    /// The header's trait path or self type writes a lifetime (`impl Tr<&'a u8>`, `impl Tr<&'static u8>`,
+    /// `impl Tr<u8> for Option<&'static str>`): its regions are not all elided ones (regionck's impl_sig_mismatch)
     pub impl_trait_lts: bool,
     /// The (name, type, source of the expression) of `const N: T = e;`. Embedded as an expression at the use site
     pub consts: Vec<(String, TySyn, String)>,

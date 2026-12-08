@@ -222,7 +222,11 @@ Every change that touches the compiler or the analyzer is measured before it is 
   - the shapes of application code (`bench/gen_patterns.py mix`): an interpreter, record processing, error handling
     with `?`, state machines, trait-object plugins, zero-copy parsing with lifetimes, `macro_rules!`, nested modules
     and generic containers;
-  - with `--lsp`, a zust-analyzer session.
+  - with `--lsp`, a zust-analyzer session;
+  - zago on `bench/realworld.py`'s apps (`cratebench/realworld/apps/`): a no-op build, an edit in `fn main` and a doc
+    comment on a type with derives, on thiserror/anyhow (`rw-errors`) and serde (`rw-derive`). The two heavy apps,
+    tokio/futures (`rw-async`) and a service over 26 crates (`rw-service`), are measured only with
+    `--only rw-async,rw-service` (6 and 11 minutes).
 
   `python3 bench/patterns.py` measures each of those patterns alone (a cold build, `check`, an edit build; with
   `--instructions`, counted) and checks that zustc's build prints what rustc's does. A new pattern goes in
@@ -317,7 +321,8 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
   `ZUSTC_BENCH_LINKER=wild` (`bench/budget.txt` also holds wild sizes).
 - `.github/workflows/kpi.yml` runs on every push to a pull request. It measures the head and the merge base with
   `bench/kpi_track.py --dry-run --only <sections>` (a zust-analyzer session included), in three parts on runners side
-  by side, the base's beside the head's: gen5000; traits, crates and patterns; the LSP session. The base's KPIs are
+  by side, the base's beside the head's: gen5000; traits, crates and patterns; the LSP session; `rw-errors`;
+  `rw-derive`. The base's KPIs are
   kept by the environment they are measured in (toolchain, valgrind, OS, C library), which every part checks it has.
   Only the job that comments may write to the pull request. An instruction count is the same on any runner of the
   image. The base's numbers are cached, so a base measured before is not measured again.
@@ -327,6 +332,9 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
   and on every push to main the `ratchet` job lowers the ceilings that main measures below, in a commit of its own that
   skips CI. The ceilings hold in the environment they were measured in: in another one nothing is checked, and the
   next push to main measures them anew.
+- `.github/workflows/kpi-realworld.yml` runs on every push to main: `rw-async` and `rw-service`, too slow for every pull
+  request, each on a runner of its own. Main's counts are checked against their ceilings (one above is a warning), and
+  the ceilings main measures below are lowered, as the `ratchet` job does. A new push does not cancel a run of it.
 - `.github/workflows/bench.yml` runs `bench/ci_bench.py` on every push to main and stores the results in `dev/bench/`
   on the gh-pages branch with
   [github-action-benchmark](https://github.com/benchmark-action/github-action-benchmark). The dashboard is at

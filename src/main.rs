@@ -187,6 +187,8 @@ fn main() {
         s.cfg_err = cfg_err;
         if map.inputs.len() == 1 {
             s.externs = std::mem::take(&mut map.externs);
+            // (the file as written was looked at for that: Session::cfg_checked)
+            s.cfg_checked = true;
         }
         let diags = s.check(&src);
         for d in &diags {

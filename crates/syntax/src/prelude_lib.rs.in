@@ -69,6 +69,32 @@ pub fn __core_drop<T>(_x: T) {}
 // `std::hint::black_box(x)`: 値をそのまま返す (最適化はしないので何もしなくてよい)
 // `std::hint::spin_loop()`: a hint to the processor in a busy-wait loop; nothing to do here
 pub fn __core_spin_loop() {}
+// core::arch::x86_64's (and x86's) add with carry and subtract with borrow (num-bigint's adc / sbb): a carry in that
+// is not 0 counts as 1, as the processor's flag; the result is written through `out`, the carry out returned, 0 or 1
+pub fn __core__addcarry_u64(c_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u64);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__addcarry_u32(c_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u32);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__subborrow_u64(b_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u64);
+    *out = d;
+    (b1 | b2) as u8
+}
+pub fn __core__subborrow_u32(b_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u32);
+    *out = d;
+    (b1 | b2) as u8
+}
 /// std::convert::identity
 pub fn __core_identity<T>(x: T) -> T {
     x
@@ -262,13 +288,14 @@ pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) 
 fn __exr_default<T>() -> T {
     loop {}
 }
-pub unsafe fn __core_read_volatile<T: Copy>(p: *const T) -> T {
-    unsafe { *p }
+fn __exr_int_saturating_add<T>(left: T, right: T) -> T {
+    left.saturating_add(right)
 }
-pub unsafe fn __core_write_volatile<T: Copy>(p: *mut T, v: T) {
-    unsafe {
-        *p = v;
-    }
+pub unsafe fn __core_read_volatile<T>(p: *const T) -> T {
+    unsafe { p.read_volatile() }
+}
+pub unsafe fn __core_write_volatile<T>(p: *mut T, v: T) {
+    unsafe { p.write_volatile(v) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -353,6 +380,15 @@ impl Option<String> {
     }
 }
 
+impl<'a, T: ?Sized> Option<&'a T> {
+    pub fn as_deref<G>(&self) -> Option<&T> {
+        match self {
+            Some(reference) => Some(*reference),
+            None => None,
+        }
+    }
+}
+
 pub fn __exr_option_as_deref<T: Deref>(option: &Option<T>) -> Option<&T::Target> {
     match option {
         Some(value) => Some(Deref::deref(value)),
@@ -432,7 +468,7 @@ impl<T> Option<T> {
         }
     }
     pub fn __flat_prep(&mut self) {}
-    pub fn __flat_next(&mut self) -> Option<T> {
+    pub fn __flat_next(&mut self, _cursor: &mut usize) -> Option<T> {
         self.take()
     }
     pub fn zip<U>(self, o: Option<U>) -> Option<(T, U)> {
@@ -1428,6 +1464,11 @@ impl<T> Vec<T> {
         self.len += other.len;
         other.len = 0;
     }
+    pub fn from_iter<I: IntoIterator<Item = T>>(source: I) -> Self {
+        let mut values = Vec::new();
+        values.extend(source.into_iter());
+        values
+    }
     // `v.extend(it)`。イテレータでない引数 (Vec / 配列 / 参照) は codegen が into_iter / iter にする
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
         let mut it = it;
@@ -1577,7 +1618,7 @@ impl<T> Vec<T> {
     }
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
-    pub fn splice<I>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
+    pub fn splice<I: IntoIterator<Item = T>>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
         if r.start > r.end {
             panic!("slice index starts at {} but ends at {}", r.start, r.end);
         }
@@ -1591,7 +1632,7 @@ impl<T> Vec<T> {
     pub fn __flat_prep(&mut self) {
         self.reverse();
     }
-    pub fn __flat_next(&mut self) -> Option<T> {
+    pub fn __flat_next(&mut self, _cursor: &mut usize) -> Option<T> {
         self.pop()
     }
     pub fn first_mut(&mut self) -> Option<&mut T> {
@@ -1833,6 +1874,17 @@ impl<T> Vec<T> {
         __core_forget(self);
         unsafe { __core_transmute::<(*mut T, usize), Box<[T]>>((p, n)) }
     }
+    pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, make: F) {
+        if n <= self.len {
+            self.truncate(n);
+            return;
+        }
+        self.reserve(n - self.len);
+        let mut make = make;
+        while self.len < n {
+            self.push(make());
+        }
+    }
     pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, f: F) {
         let mut f = f;
         __exr_merge_sort(self.ptr, self.len, |a: &T, b: &T| __exr_ord_i32::<()>(&f(a, b)) < 0);
@@ -1917,6 +1969,16 @@ impl<T> Iterator for Windows<T> {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Windows<T> {
+    fn len(&self) -> usize {
+        if self.i + self.n <= self.len { self.len - self.i - self.n + 1 } else { 0 }
+    }
 }
 
 pub struct Chunks<T> {
@@ -1937,6 +1999,16 @@ impl<T> Iterator for Chunks<T> {
         } else {
             None
         }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Chunks<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i).div_ceil(self.n)
     }
 }
 
@@ -1988,6 +2060,18 @@ fn __exr_slice_split_at_mut_checked<T>(s: &mut [T], mid: usize) -> Option<(&mut 
     } else {
         None
     }
+}
+
+fn __exr_slice_as_ptr_range<T>(slice: &[T]) -> Range<*const T> {
+    let start = slice.as_ptr();
+    let end = unsafe { start.add(slice.len()) };
+    Range { start, end }
+}
+
+fn __exr_slice_as_mut_ptr_range<T>(slice: &mut [T]) -> Range<*mut T> {
+    let start = slice.as_mut_ptr();
+    let end = unsafe { start.add(slice.len()) };
+    Range { start, end }
 }
 
 // `s.split_first()` / `s.split_last()`: the end element and the rest, None when s is empty
@@ -2234,6 +2318,16 @@ impl<T> Iterator for ChunksExact<T> {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksExact<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i) / self.n
+    }
 }
 
 fn __exr_slice_chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> {
@@ -2256,6 +2350,14 @@ fn __exr_slice_first_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
         return None;
     }
     unsafe { Some(&*(s.as_ptr() as *const [T; N])) }
+}
+
+fn __exr_slice_last_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
+    let len = s.len();
+    if len < N {
+        return None;
+    }
+    unsafe { Some(&*(s.as_ptr().add(len - N) as *const [T; N])) }
 }
 
 fn __exr_slice_as_chunks<const N: usize, T>(s: &[T]) -> (&[[T; N]], &[T]) {
@@ -2338,6 +2440,13 @@ impl<T> ChunksMut<T> {
         let left = self.len - self.i;
         let whole = left / self.n;
         whole + usize::from(left % self.n != 0)
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksMut<T> {
+    fn len(&self) -> usize {
+        let left = self.len - self.i;
+        left / self.n + usize::from(left % self.n != 0)
     }
 }
 
@@ -2523,6 +2632,20 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
             r.push(s[i][j].clone());
             j += 1;
         }
+        i += 1;
+    }
+    r
+}
+
+// (`Vec<Cow<str>>::join`, of a receiver that is no place: `xs.iter().map(..).collect::<Vec<_>>().join(" ")` (clap_builder))
+fn __exr_join_cowstr<G>(s: &[__CowStr], sep: &str) -> String {
+    let mut r = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        if i > 0 {
+            r.push_str(sep);
+        }
+        r.push_str(&*s[i]);
         i += 1;
     }
     r
@@ -3763,22 +3886,22 @@ pub trait Iterator {
     {
         Cloned { iter: self }
     }
-    fn flat_map<U, B, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, F, U, B>
+    fn flat_map<U, B, F: FnMut(Self::Item) -> U, S>(self, f: F) -> FlatMap<Self, F, U, B, S>
     where
-        U: __Flat<__FlatItem = B>,
+        U: __Flat<__FlatItem = B, __FlatStorage = S>,
     {
-        FlatMap { iter: self, f: f, cur: None }
+        FlatMap { iter: self, f: f, cur: None, cursor: 0 }
     }
     fn flatten<U, B>(self) -> Flatten<Self, U, B>
     where
         Self: Iterator<Item = U>,
         U: __Flat<__FlatItem = B>,
     {
-        Flatten { iter: self, cur: None }
+        Flatten { iter: self, cur: None, cursor: 0 }
     }
     // (flat_map / flatten の中身として回すとき: イテレータはそのまま)
     fn __flat_prep(&mut self) {}
-    fn __flat_next(&mut self) -> Option<Self::Item> {
+    fn __flat_next(&mut self, _cursor: &mut usize) -> Option<Self::Item> {
         self.next()
     }
     fn by_ref(&mut self) -> &mut Self {
@@ -4160,7 +4283,7 @@ impl<T> __FromIter for Vec<T> {
     }
 }
 
-// `Option<Vec<T>>` / `Result<Vec<T>, E>`: 途中で None / Err があればそれ
+// `Option<Vec<T>>` stops at the first None.
 impl<T> __FromIter for Option<Vec<T>> {
     fn __from_iter<I: Iterator>(it: I) -> Option<Vec<T>> {
         let mut it = it;
@@ -4175,17 +4298,30 @@ impl<T> __FromIter for Option<Vec<T>> {
     }
 }
 
-impl<T, E> __FromIter for Result<Vec<T>, E> {
-    fn __from_iter<I: Iterator>(it: I) -> Result<Vec<T>, E> {
-        let mut it = it;
-        let mut v = Vec::new();
-        while let Some(x) = it.next() {
-            match x {
-                Ok(y) => v.push(y),
-                Err(e) => return Err(e),
+struct __ExrResultValues<'a, I, E>(I, &'a mut Option<E>);
+
+impl<I: Iterator<Item = Result<T, E>>, T, E> Iterator for __ExrResultValues<'_, I, E> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        match self.0.next()? {
+            Ok(value) => Some(value),
+            Err(failure) => {
+                *self.1 = Some(failure);
+                None
             }
         }
-        Ok(v)
+    }
+}
+
+impl<C, E> __FromIter for Result<C, E> {
+    fn __from_iter<I: Iterator>(input: I) -> Result<C, E> {
+        let mut error: Option<E> = None;
+        let value: C = __ExrResultValues(input, &mut error).collect();
+        match error {
+            Some(error) => Err(error),
+            None => Ok(value),
+        }
     }
 }
 
@@ -4584,20 +4720,22 @@ impl<I: Iterator + ?Sized> Iterator for Box<I> {
 // flat_map / flatten: 中身 (Vec / Option / Result / イテレータ) を順に回す。IntoIterator の代わりに __Flat
 pub trait __Flat {
     type __FlatItem;
+    type __FlatStorage;
 }
 
-pub struct FlatMap<I, F, U, B> {
+pub struct FlatMap<I, F, U, B, S> {
     iter: I,
     f: F,
-    cur: Option<U>,
+    cur: Option<S>,
+    cursor: usize,
 }
 
-impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B> {
+impl<I: Iterator, F: FnMut(I::Item) -> U, U, B, S> Iterator for FlatMap<I, F, U, B, S> {
     type Item = B;
     fn next(&mut self) -> Option<B> {
         loop {
             if let Some(u) = &mut self.cur {
-                if let Some(x) = u.__flat_next() {
+                if let Some(x) = u.__flat_next(&mut self.cursor) {
                     return Some(x);
                 }
             }
@@ -4606,6 +4744,7 @@ impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B>
                     let mut u = (self.f)(a);
                     u.__flat_prep();
                     self.cur = Some(u);
+                    self.cursor = 0;
                 }
                 None => return None,
             }
@@ -4615,7 +4754,7 @@ impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B>
 
 // (a Vec being gone through is reversed, its elements popped: the ones not taken are turned back before they are
 // dropped, so that they go first to last, as std's. The rest of `iter` goes first, as std's)
-impl<I, F, U, B> Drop for FlatMap<I, F, U, B> {
+impl<I, F, U, B, S> Drop for FlatMap<I, F, U, B, S> {
     fn drop(&mut self) {
         if let Some(u) = &mut self.cur {
             u.__flat_prep();
@@ -4626,6 +4765,7 @@ impl<I, F, U, B> Drop for FlatMap<I, F, U, B> {
 pub struct Flatten<I, U, B> {
     iter: I,
     cur: Option<U>,
+    cursor: usize,
 }
 
 impl<I, U, B> Drop for Flatten<I, U, B> {
@@ -4641,7 +4781,7 @@ impl<I: Iterator, U, B> Iterator for Flatten<I, U, B> {
     fn next(&mut self) -> Option<B> {
         loop {
             if let Some(u) = &mut self.cur {
-                if let Some(x) = u.__flat_next() {
+                if let Some(x) = u.__flat_next(&mut self.cursor) {
                     return Some(x);
                 }
             }
@@ -4650,6 +4790,7 @@ impl<I: Iterator, U, B> Iterator for Flatten<I, U, B> {
                     let mut u = a;
                     u.__flat_prep();
                     self.cur = Some(u);
+                    self.cursor = 0;
                 }
                 None => return None,
             }
@@ -4787,6 +4928,12 @@ impl<I: Iterator, T> Peekable<I, T> {
             None => false,
         };
         if ok { self.next() } else { None }
+    }
+    pub fn next_if_eq<U: ?Sized>(&mut self, expected: &U) -> Option<T>
+    where
+        T: PartialEq<U>,
+    {
+        self.next_if(|next| next == expected)
     }
 }
 
@@ -5242,9 +5389,9 @@ pub struct Iter<T> {
     i: usize,
 }
 
-impl<T> Iterator for Iter<T> {
-    type Item = &T;
-    fn next(&mut self) -> Option<&T> {
+impl<'a, T: 'a> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<&'a T> {
         if self.i < self.len {
             let p = unsafe { &*self.ptr.add(self.i) };
             self.i += 1;
@@ -5255,7 +5402,7 @@ impl<T> Iterator for Iter<T> {
     }
 }
 
-impl<T> Iter<T> {
+impl<'a, T: 'a> Iter<'a, T> {
     pub fn len(&self) -> usize {
         self.len - self.i
     }
@@ -5263,11 +5410,11 @@ impl<T> Iter<T> {
     pub fn size_hint(&self) -> (usize, Option<usize>) {
         (self.len - self.i, Some(self.len - self.i))
     }
-    pub fn as_slice(&self) -> &[T] {
+    pub fn as_slice(&self) -> &'a [T] {
         let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *const T } else { self.ptr };
         unsafe { core::slice::from_raw_parts(data.add(self.i), self.len - self.i) }
     }
-    pub fn next_back(&mut self) -> Option<&T> {
+    pub fn next_back(&mut self) -> Option<&'a T> {
         if self.i < self.len {
             self.len -= 1;
             Some(unsafe { &*self.ptr.add(self.len) })
@@ -5276,7 +5423,7 @@ impl<T> Iter<T> {
         }
     }
     // (std's slice::Iter is Clone for any T: `I: Clone` of syn's punctuated.rs `IterTrait` blanket impl)
-    pub fn clone(&self) -> Iter<T> {
+    pub fn clone(&self) -> Iter<'a, T> {
         Iter { ptr: self.ptr, len: self.len, i: self.i }
     }
 }
@@ -5317,7 +5464,7 @@ impl<T> Iterator for IterMut<T> {
     }
 }
 
-fn __exr_slice_iter<T>(s: &[T]) -> Iter<T> {
+fn __exr_slice_iter<'a, T>(s: &'a [T]) -> Iter<'a, T> {
     Iter {
         ptr: s.as_ptr(),
         len: s.len(),
@@ -5576,7 +5723,7 @@ impl<T> Drop for IntoIter<T> {
 }
 
 impl<T> Vec<T> {
-    pub fn iter(&self) -> Iter<T> {
+    pub fn iter(&self) -> Iter<'_, T> {
         Iter {
             ptr: self.ptr as *const T,
             len: self.len,
@@ -9017,7 +9164,7 @@ pub enum Cow<T> {
 }
 
 // (`Cow<[T]>` shows as its slice, as std's: `{:?}` of `Cow::Borrowed(b"hi")` is `[104, 105]`)
-impl<T> Debug for Cow<T> {
+impl<T> Debug for Cow<[T]> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let s: &[T] = match self {
             Cow::Borrowed(s) => *s,
@@ -9043,7 +9190,7 @@ impl<T> Debug for Cow<T> {
 }
 
 // Join byte strings that can borrow their input or own the quoted bytes (shlex).
-fn __exr_join_cow<T: Clone>(parts: &[Cow<T>], separator: &[T]) -> Vec<T> {
+fn __exr_join_cow<T: Clone>(parts: &[Cow<[T]>], separator: &[T]) -> Vec<T> {
     let mut joined = Vec::new();
     let mut i = 0;
     while i < parts.len() {
@@ -9069,7 +9216,17 @@ fn __exr_join_cow_extend<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
     }
 }
 
-impl<T: Clone> Cow<T> {
+impl<T: Clone> Cow<[T]> {
+    pub fn to_mut(&mut self) -> &mut Vec<T> {
+        if let Cow::Borrowed(s) = self {
+            *self = Cow::Owned((*s).to_vec());
+        }
+        match self {
+            Cow::Owned(v) => v,
+            Cow::Borrowed(_) => unreachable!(),
+        }
+    }
+
     pub fn into_owned(self) -> Vec<T> {
         match self {
             Cow::Borrowed(s) => s.to_vec(),
@@ -9087,7 +9244,7 @@ impl<T: Clone> Cow<T> {
     }
 }
 
-impl<T> Deref for Cow<T> {
+impl<T> Deref for Cow<[T]> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         match self {
@@ -9099,26 +9256,78 @@ impl<T> Deref for Cow<T> {
 
 // (`s.into()` / `Cow::from(v)`: std's `From<&[T]>` / `From<Vec<T>>`, and `From<&str>` / `From<String>` for
 // `Cow<str>` (#256))
-impl<T> From<&[T]> for Cow<T> {
-    fn from(s: &[T]) -> Cow<T> {
+impl<T> From<&[T]> for Cow<[T]> {
+    fn from(s: &[T]) -> Cow<[T]> {
         Cow::Borrowed(s)
     }
 }
 
-impl<T> From<Vec<T>> for Cow<T> {
-    fn from(v: Vec<T>) -> Cow<T> {
+impl<T> From<Vec<T>> for Cow<[T]> {
+    fn from(v: Vec<T>) -> Cow<[T]> {
         Cow::Owned(v)
     }
 }
 
 // (`cow.clone()`: a Cow, Borrowed the same elements or Owned a copy, not the slice it derefs to. Inherent: the prelude
 // declares Clone only for a program's own impls)
-impl<T: Clone> Cow<T> {
-    pub fn clone(&self) -> Cow<T> {
+impl<T: Clone> Cow<[T]> {
+    pub fn clone(&self) -> Cow<[T]> {
         match self {
             Cow::Borrowed(s) => Cow::Borrowed(*s),
             Cow::Owned(v) => Cow::Owned(v.clone()),
         }
+    }
+}
+
+// For sized types with the standard Clone-based ToOwned, the owned value is a T.
+pub enum __CowSized<T> {
+    Borrowed(&T),
+    Owned(T),
+}
+
+impl<T> Deref for __CowSized<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+impl<T: Clone> __CowSized<T> {
+    pub fn to_mut(&mut self) -> &mut T {
+        if let Self::Borrowed(value) = self {
+            *self = Self::Owned(Clone::clone(*value));
+        }
+        match self {
+            Self::Owned(value) => value,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    pub fn into_owned(self) -> T {
+        match self {
+            Self::Borrowed(value) => Clone::clone(value),
+            Self::Owned(value) => value,
+        }
+    }
+
+    pub fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(value) => Self::Borrowed(*value),
+            Self::Owned(value) => Self::Owned(Clone::clone(value)),
+        }
+    }
+}
+
+impl<T> __CowSized<T> {
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
     }
 }
 
@@ -9175,6 +9384,16 @@ impl From<Box<str>> for String {
 }
 
 impl __CowStr {
+    pub fn to_mut(&mut self) -> &mut String {
+        if let __CowStr::Borrowed(s) = self {
+            *self = __CowStr::Owned(String::from(*s));
+        }
+        match self {
+            __CowStr::Owned(v) => v,
+            __CowStr::Borrowed(_) => unreachable!(),
+        }
+    }
+
     pub fn into_owned(self) -> String {
         match self {
             __CowStr::Borrowed(s) => String::from(s),
@@ -9465,6 +9684,14 @@ impl Ipv6Addr {
             i += 1;
         }
         b
+    }
+    pub const fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+        let bits = self.to_bits();
+        if bits >> 32 == 0xffff {
+            Some(Ipv4Addr::from_bits(bits as u32))
+        } else {
+            None
+        }
     }
 }
 
@@ -9817,6 +10044,12 @@ impl SocketAddr {
         match self {
             SocketAddr::V4(a) => a.port,
             SocketAddr::V6(a) => a.port,
+        }
+    }
+    pub fn set_port(&mut self, port: u16) {
+        match self {
+            SocketAddr::V4(a) => a.port = port,
+            SocketAddr::V6(a) => a.port = port,
         }
     }
     pub fn is_ipv4(&self) -> bool {
@@ -10804,12 +11037,23 @@ impl PathBuf {
     pub fn into_os_string(self) -> String {
         self.s
     }
+    // (`Box<Path>` is a `Box<str>` here)
+    pub fn into_boxed_path(self) -> Box<str> {
+        self.s.into_boxed_str()
+    }
 }
 
 // (`os_string.into_string()`: OsString is the prelude's String, UTF-8 already)
 impl String {
     pub fn into_string(self) -> Result<String, String> {
         Ok(self)
+    }
+    // (OsString's own, which a path names as a value: `iter.map(OsString::as_os_str)` (clap_builder))
+    pub fn as_os_str(&self) -> &str {
+        self.as_str()
+    }
+    pub fn into_boxed_os_str(self) -> Box<str> {
+        self.into_boxed_str()
     }
 }
 
@@ -13419,6 +13663,12 @@ impl<T: ?Sized> Debug for Rc<T> {
     }
 }
 
+impl<T: ?Sized> Pointer for Rc<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.p, f)
+    }
+}
+
 impl<T: ?Sized> Display for Rc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_display(self.as_ref(), f);
@@ -13936,6 +14186,12 @@ impl<T: ?Sized> Debug for Arc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(self.as_ref(), f);
         Ok(())
+    }
+}
+
+impl<T: ?Sized> Pointer for Arc<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.p, f)
     }
 }
 
@@ -15869,6 +16125,17 @@ impl<T> Bound<T> {
     }
 }
 
+// (std's `Bound<&T>::cloned`: `range.start_bound().cloned()`)
+impl<T: Clone> Bound<&T> {
+    pub fn cloned(self) -> Bound<T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x.clone()),
+            Bound::Excluded(x) => Bound::Excluded(x.clone()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+}
+
 // Normalize slice indexing bounds after evaluating the slice and its bound pair.
 fn __exr_slice_bound_pair(len: usize, bounds: (Bound<usize>, Bound<usize>)) -> (usize, usize) {
     let start = match bounds.0 {
@@ -15960,6 +16227,28 @@ impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
 pub trait RangeBounds<T> {
     fn start_bound(&self) -> Bound<&T>;
     fn end_bound(&self) -> Bound<&T>;
+    // (std's, by T's own order: the item past the start bound and before the end one)
+    fn contains(&self, item: &T) -> bool where T: PartialOrd {
+        (match self.start_bound() {
+            Bound::Included(s) => *s <= *item,
+            Bound::Excluded(s) => *s < *item,
+            Bound::Unbounded => true,
+        }) && (match self.end_bound() {
+            Bound::Included(e) => *item <= *e,
+            Bound::Excluded(e) => *item < *e,
+            Bound::Unbounded => true,
+        })
+    }
+}
+
+// (a pair of bounds as a range, `(Bound::Included(1), Bound::Unbounded)`)
+impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0.as_ref()
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1.as_ref()
+    }
 }
 
 impl<T> RangeBounds<T> for Range<T> {
@@ -16005,6 +16294,61 @@ impl<T> RangeBounds<T> for RangeToInclusive<T> {
     }
     fn end_bound(&self) -> Bound<&T> {
         Bound::Included(&self.end)
+    }
+}
+
+// (std's ranges of references: `.range(r.start()..=r.end())` is a `RangeBounds<i64>`)
+impl<T> RangeBounds<T> for (Bound<&T>, Bound<&T>) {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1
+    }
+}
+
+impl<T> RangeBounds<T> for Range<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Excluded(self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for RangeInclusive<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Included(self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for RangeFrom<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+}
+
+impl<T> RangeBounds<T> for RangeTo<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Excluded(self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for RangeToInclusive<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Included(self.end)
     }
 }
 
@@ -16302,10 +16646,26 @@ impl Mul<u32> for Duration {
         self.checked_mul(rhs).expect("overflow when multiplying duration by scalar")
     }
 }
+impl Mul<Duration> for u32 {
+    type Output = Duration;
+    fn mul(self, rhs: Duration) -> Duration {
+        rhs * self
+    }
+}
 impl Div<u32> for Duration {
     type Output = Duration;
     fn div(self, rhs: u32) -> Duration {
         self.checked_div(rhs).expect("divide by zero error when dividing duration by scalar")
+    }
+}
+impl MulAssign<u32> for Duration {
+    fn mul_assign(&mut self, rhs: u32) {
+        *self = *self * rhs;
+    }
+}
+impl DivAssign<u32> for Duration {
+    fn div_assign(&mut self, rhs: u32) {
+        *self = *self / rhs;
     }
 }
 
@@ -17089,24 +17449,237 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
     __PollFn { f, _t: None }
 }
 
-// (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll runs it to the end (an `.await` in
-// it polls where it stands). This is also the representation of an opaque future result.
+// (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll. The first poll runs it on a stack
+// of its own (a coroutine, __Coro): an `.await` in it that finds its future pending switches back to the poll, which
+// gives Pending, and the next poll switches to it again, to poll that future once more. Where there is no such stack
+// (wasm, or no memory for one) the first poll runs the body to its end, an `.await` in it polling where it stands.
+// This is also the representation of an opaque future result.
 pub struct __AsyncFut<T> {
     f: Box<dyn FnMut(&mut Context<'_>) -> Poll<T>>,
 }
 impl<T> Future for __AsyncFut<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        (unsafe { self.get_unchecked_mut() }.f)(cx)
+        let me = unsafe { self.get_unchecked_mut() };
+        // (whether the poll is an `.await`'s of this future, which it marked: then its body, not begun, runs where
+        // the `.await` stands, on the stack of the body that awaits. By the address and the type: a future that holds
+        // this one first (`Timeout { value, .. }`) has its address, and polls more than this one while it waits)
+        let at = me as *mut __AsyncFut<T> as *mut u8;
+        unsafe {
+            let tc = __exr_coro_tls();
+            let inline = (*tc).inline == at && (*tc).inline_ty == TypeId::of::<__AsyncFut<T>>() && !(*tc).coro.is_null();
+            (*tc).inline = if inline { 1usize as *mut u8 } else { 0usize as *mut u8 };
+        }
+        (me.f)(cx)
     }
 }
 unsafe impl<T> Send for __AsyncFut<T> {}
 unsafe impl<T> Sync for __AsyncFut<T> {}
+
+unsafe extern "C" {
+    #[link_name = "getcontext"]
+    fn __exr_getcontext(u: *mut u8) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "makecontext"]
+    fn __exr_makecontext(u: *mut u8, f: extern "C" fn(), argc: i32);
+}
+unsafe extern "C" {
+    #[link_name = "swapcontext"]
+    fn __exr_swapcontext(from: *mut u8, to: *mut u8) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "mmap"]
+    fn __exr_mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+}
+unsafe extern "C" {
+    #[link_name = "munmap"]
+    fn __exr_munmap(a: *mut u8, n: usize) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "mprotect"]
+    fn __exr_mprotect(a: *mut u8, n: usize, prot: i32) -> i32;
+}
+// (an async body's stack: 1 MiB reserved, its pages made as it reaches them, the lowest one a guard)
+const __EXR_CORO_STACK: usize = 1048576;
+// (room for one libc ucontext_t: 936 bytes on x86-64, 4560 on AArch64)
+const __EXR_CORO_UC: usize = 5120;
+// An async body running on its own stack: the poll's saved context then the body's at `uc` (malloc's, so 16-aligned),
+// the stack, the poll's `&mut Context` while it runs, the body until it begins, and the body that ran on this
+// thread before this one was switched to (bodies poll bodies)
+struct __Coro {
+    uc: *mut u8,
+    stack: *mut u8,
+    cx: *mut u8,
+    run: Option<Box<dyn FnOnce()>>,
+    done: bool,
+    prev: *mut __Coro,
+}
+// What a thread keeps for the async bodies: the body running on it (null: none), whether the next poll of an
+// `__AsyncFut` is an `.await`'s of it (the awaited future's address and type, then 1 for yes), and the freed stacks
+// kept for the next bodies, unmapped when the thread ends
+struct __CoroTls {
+    coro: *mut __Coro,
+    inline: *mut u8,
+    inline_ty: TypeId,
+    stacks: Vec<*mut u8>,
+}
+impl Drop for __CoroTls {
+    fn drop(&mut self) {
+        loop {
+            match self.stacks.pop() {
+                Some(p) => unsafe {
+                    __exr_munmap(p, __EXR_CORO_STACK);
+                },
+                None => break,
+            }
+        }
+    }
+}
+static __EXR_CORO_KEY: __TlsKey = __TlsKey::new();
+fn __exr_coro_tls() -> *mut __CoroTls {
+    let slot = __exr_tls_slot::<__CoroTls>(&__EXR_CORO_KEY);
+    unsafe {
+        if slot.is_null() {
+            __exr_tls_destroyed();
+        }
+        if (*slot).is_none() {
+            *slot = Some(__CoroTls { coro: 0usize as *mut __Coro, inline: 0usize as *mut u8, inline_ty: TypeId { t: 0 }, stacks: Vec::new() });
+            __exr_tls_made::<__CoroTls>(&__EXR_CORO_KEY);
+        }
+        match &mut *slot {
+            Some(t) => t as *mut __CoroTls,
+            None => 0usize as *mut __CoroTls,
+        }
+    }
+}
+fn __exr_coro_stack() -> *mut u8 {
+    unsafe {
+        let tc = __exr_coro_tls();
+        if let Some(p) = (*tc).stacks.pop() {
+            return p;
+        }
+        // (PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, the same on both Linux ABIs)
+        let p = __exr_mmap(0usize as *mut u8, __EXR_CORO_STACK, 3, 16418, -1, 0);
+        if p as usize == usize::MAX {
+            return 0usize as *mut u8;
+        }
+        __exr_mprotect(p, 4096, 0);
+        p
+    }
+}
+// (a coroutine ready to run its body, or null where there is none to have)
+fn __exr_coro_new(run: Box<dyn FnOnce()>) -> Result<*mut __Coro, Box<dyn FnOnce()>> {
+    unsafe {
+        let uc = __exr_malloc(2 * __EXR_CORO_UC);
+        if uc.is_null() {
+            return Err(run);
+        }
+        let co = uc.add(__EXR_CORO_UC);
+        if __exr_getcontext(co) != 0 {
+            __exr_free(uc);
+            return Err(run);
+        }
+        let stack = __exr_coro_stack();
+        if stack.is_null() {
+            __exr_free(uc);
+            return Err(run);
+        }
+        // (ucontext_t's uc_link (8), uc_stack.ss_sp (16) and uc_stack.ss_size (32), the same on both Linux ABIs)
+        *(co.add(8) as *mut usize) = 0;
+        *(co.add(16) as *mut *mut u8) = stack;
+        *(co.add(32) as *mut usize) = __EXR_CORO_STACK;
+        __exr_makecontext(co, __exr_coro_entry, 0);
+        Ok(Box::into_raw(Box::new(__Coro { uc: uc, stack: stack, cx: 0usize as *mut u8, run: Some(run), done: false, prev: 0usize as *mut __Coro })))
+    }
+}
+extern "C" fn __exr_coro_entry() {
+    unsafe {
+        let co = (*__exr_coro_tls()).coro;
+        if let Some(run) = (*co).run.take() {
+            run();
+        }
+        // (the body may have been resumed on another thread: this one's current body is still co)
+        let co = (*__exr_coro_tls()).coro;
+        (*co).done = true;
+        __exr_swapcontext((*co).uc.add(__EXR_CORO_UC), (*co).uc);
+    }
+}
+// (switches to the body, with the poll's context, until it ends (true) or waits (false))
+fn __exr_coro_resume(co: *mut __Coro, cx: &mut Context<'_>) -> bool {
+    unsafe {
+        let tc = __exr_coro_tls();
+        (*co).cx = cx as *mut Context<'_> as *mut u8;
+        (*co).prev = (*tc).coro;
+        (*tc).coro = co;
+        __exr_swapcontext((*co).uc, (*co).uc.add(__EXR_CORO_UC));
+        (*tc).coro = (*co).prev;
+        (*co).done
+    }
+}
+// (the body that waits switches back to its poll)
+fn __exr_coro_suspend(co: *mut __Coro) {
+    unsafe {
+        __exr_swapcontext((*co).uc.add(__EXR_CORO_UC), (*co).uc);
+    }
+}
+// A coroutine's owner, in the future's poll closure: dropping it frees the coroutine. The stack of a body that waits
+// is not freed (it holds the body's values, which are not dropped, and what they lent may still be reached)
+struct __CoroOwner {
+    co: *mut __Coro,
+}
+impl Drop for __CoroOwner {
+    fn drop(&mut self) {
+        let co = self.co;
+        if co.is_null() {
+            return;
+        }
+        self.co = 0usize as *mut __Coro;
+        unsafe {
+            if (*co).done || (*co).run.is_some() {
+                let tc = __exr_coro_tls();
+                if (*tc).stacks.len() < 16 {
+                    (*tc).stacks.push((*co).stack);
+                } else {
+                    __exr_munmap((*co).stack, __EXR_CORO_STACK);
+                }
+            }
+            __exr_free((*co).uc);
+            drop(Box::from_raw(co));
+        }
+    }
+}
 pub fn __exr_async<T, F: FnOnce() -> T>(f: F) -> __AsyncFut<T> {
     let mut f = Some(f);
-    __AsyncFut { f: Box::new(move |_cx: &mut Context<'_>| {
-        let f = f.take().expect("`async fn` resumed after completion");
-        Poll::Ready(f())
+    let mut owner = __CoroOwner { co: 0usize as *mut __Coro };
+    let mut out: Box<Option<T>> = Box::new(None);
+    __AsyncFut { f: Box::new(move |cx: &mut Context<'_>| {
+        let inline = unsafe {
+            let tc = __exr_coro_tls();
+            let i = !(*tc).inline.is_null();
+            (*tc).inline = 0usize as *mut u8;
+            i
+        };
+        if owner.co.is_null() {
+            let f = f.take().expect("`async fn` resumed after completion");
+            if inline {
+                return Poll::Ready(f());
+            }
+            let slot: *mut Option<T> = &mut *out;
+            match __exr_coro_new(Box::new(move || unsafe { *slot = Some(f()); })) {
+                Ok(co) => owner.co = co,
+                Err(run) => {
+                    run();
+                    return Poll::Ready(out.take().unwrap());
+                }
+            }
+        }
+        if !__exr_coro_resume(owner.co, cx) {
+            return Poll::Pending;
+        }
+        // (freed now: a later poll finds no body to begin and panics)
+        drop(core::mem::replace(&mut owner, __CoroOwner { co: 0usize as *mut __Coro }));
+        Poll::Ready(out.take().expect("`async fn` resumed after completion"))
     }) }
 }
 // (a non-`move` `async |a| body`'s future: the call's arguments move in, the body uses what the closure captures)
@@ -17149,21 +17722,30 @@ impl<F: Future> Future for AssertUnwindSafe<F> {
 // (`fut.await` of a future the program implements or gets (not an async fn's result, which is its value): polled
 // where it stands, with a no-op waker, until it is ready. A future that stays pending until another thread wakes it
 // waits for that thread, yielding to it)
+// In an async body on its own stack, the future is polled with the body's poll's context, and while it is pending
+// the body switches back to that poll (which gives Pending) until it is polled again
 pub fn __exr_await<F: Future>(mut f: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        match Future::poll(unsafe { Pin::new_unchecked(&mut f) }, &mut cx) {
-            Poll::Ready(v) => return v,
-            Poll::Pending => __core_yield_now(),
-        }
-    }
+    __exr_await_mut(&mut f)
 }
 pub fn __exr_await_mut<F: Future + ?Sized>(f: &mut F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
+    let mut noop = Context::from_waker(Waker::noop());
     loop {
-        match F::poll(unsafe { Pin::new_unchecked(&mut *f) }, &mut cx) {
+        let co = unsafe { (*__exr_coro_tls()).coro };
+        let cx: &mut Context<'_> = if co.is_null() { &mut noop } else { unsafe { &mut *((*co).cx as *mut Context<'_>) } };
+        // (an async fn's future, not begun, runs its body here: see `__AsyncFut`'s poll)
+        unsafe {
+            let tc = __exr_coro_tls();
+            (*tc).inline = f as *mut F as *mut u8;
+            (*tc).inline_ty = TypeId::of::<F>();
+        }
+        let r = F::poll(unsafe { Pin::new_unchecked(&mut *f) }, cx);
+        unsafe {
+            (*__exr_coro_tls()).inline = 0usize as *mut u8;
+        }
+        match r {
             Poll::Ready(v) => return v,
-            Poll::Pending => __core_yield_now(),
+            Poll::Pending if co.is_null() => __core_yield_now(),
+            Poll::Pending => __exr_coro_suspend(co),
         }
     }
 }
@@ -18449,6 +19031,13 @@ impl dyn Error + Send + Sync + 'static {
 impl Error for IoError {
     fn __err_mark(&self) {}
 }
+impl<T: Error + ?Sized> Error for Arc<T> {
+    fn __err_mark(&self) {}
+
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Error::source(self.as_ref())
+    }
+}
 // `io::Error::get_ref()`: the error `io::Error::new(kind, e)` holds. It is kept as its text (__IoCustom), so what
 // comes back shows e's Display and Debug; e's own type is not kept (`source()` is none, and `is::<E>()` /
 // `downcast_ref::<E>()` on it do not type: no such methods of `dyn Error + Send + Sync` here, where std's would find e)
@@ -18568,6 +19157,11 @@ pub trait IntoIterator {
 // `s.as_ref()`, `b.borrow()` and `collect()` their meaning for the std types itself)
 pub trait AsRef {
     fn as_ref(&self) -> &Self;
+}
+impl AsRef<str> for String {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
 }
 pub trait AsMut {
     fn as_mut(&mut self) -> &mut Self;
@@ -19431,6 +20025,12 @@ fn __exr_hash<T>(x: &T) -> u64 {
     0
 }
 
+fn __exr_hash_with_trait<T: Hash>(x: &T) -> u64 {
+    let mut state = DefaultHasher::new();
+    Hash::hash(x, &mut state);
+    state.finish()
+}
+
 fn __exr_hash_bytes<G>(b: &[u8]) -> u64 {
     // FNV-1a
     let mut h: u64 = 0xcbf29ce484222325;
@@ -19604,12 +20204,17 @@ impl<K, V, S> HashMap<K, V, S> {
         let (ost, oks, ovs, ocap) = (self.st, self.__ks(), self.__vs(), self.cap);
         let nc = if ocap == 0 { 8 } else if self.len * 2 >= ocap { ocap * 2 } else { ocap };
         self.alloc(nc);
+        let mask = nc - 1;
         let mut i = 0;
         while i < ocap {
             if unsafe { *ost.add(i) } == 1 {
                 let k = unsafe { oks.add(i).read() };
                 let v = unsafe { ovs.add(i).read() };
-                let (j, _) = self.find(&k);
+                // Every occupied old slot owns an entry that needs its own new slot.
+                let mut j = (__exr_hash(&k) as usize) & mask;
+                while unsafe { *self.st.add(j) } != 0 {
+                    j = (j + 1) & mask;
+                }
                 unsafe {
                     self.st.add(j).write(1);
                     self.__ks().add(j).write(k);
@@ -20275,6 +20880,17 @@ impl<T, S> HashSet<T, S> {
     }
     pub fn insert(&mut self, x: T) -> bool {
         self.m.insert(x, ()).is_none()
+    }
+    pub fn replace(&mut self, x: T) -> Option<T> {
+        if !self.m.is_empty() {
+            let (index, found) = self.m.find(&x);
+            if found {
+                // Equal keys hash to the same probe sequence.
+                return Some(unsafe { core::mem::replace(&mut *self.m.__ks().add(index), x) });
+            }
+        }
+        self.m.insert(x, ());
+        None
     }
     pub fn contains(&self, x: &T) -> bool {
         self.m.contains_key(x)
@@ -21200,6 +21816,12 @@ impl<T> BTreeSet<T> {
     pub fn iter(&self) -> __SetHeapIter<'_, T, false> {
         __SetHeapIter { inner: self.v.iter(), borrow: PhantomData }
     }
+    pub fn __flat_prep(&self) {}
+    pub fn __flat_next<'a>(&'a self, cursor: &mut usize) -> Option<&'a T> {
+        let item = self.v.get(*cursor)?;
+        *cursor += 1;
+        Some(item)
+    }
     pub fn into_iter(self) -> IntoIter<T> {
         let mut s = self;
         let v = Vec { ptr: s.v.ptr, cap: s.v.cap, len: s.v.len };
@@ -21611,6 +22233,14 @@ impl<T: PartialEq> VecDeque<T> {
         }
         false
     }
+}
+
+pub fn __exr_deque_into_vec<T>(mut deque: VecDeque<T>) -> Vec<T> {
+    let mut vec = Vec::with_capacity(deque.len());
+    while let Some(item) = deque.pop_front() {
+        vec.push(item);
+    }
+    vec
 }
 
 impl<T> Drop for VecDeque<T> {
@@ -23095,6 +23725,20 @@ pub trait FromStr {
     fn from_str(s: &str) -> Result<Self, Self::Err>;
 }
 
+impl<T: __ZeroablePrimitive + Default + PartialEq + FromStr<Err = ParseIntError>> FromStr for NonZero<T> {
+    type Err = ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = T::from_str(s)?;
+        let zero: T = Default::default();
+        if value == zero {
+            Err(ParseIntError { kind: IntErrorKind::Zero })
+        } else {
+            Ok(NonZero(value))
+        }
+    }
+}
+
 // 符号と絶対値 (u64) に読む。max は正の上限、neg_max は負の絶対値の上限
 fn __exr_parse_int<G>(s: &str, signed: bool, max: u64, neg_max: u64) -> Result<(bool, u64), ParseIntError> {
     let b = s.as_bytes();
@@ -23550,6 +24194,51 @@ impl __Radix for u128 {
         }
     }
 }
+
+// `u32::from_le_bytes` / `from_be_bytes` / `from_ne_bytes` as fns (`.map(u32::from_le_bytes)`, ring): a call is
+// built in, these are the values, kept only where a value names one (x86-64 is little-endian)
+fn __exr_u8_from_le_bytes(b: [u8; 1]) -> u8 { unsafe { __core_transmute::<[u8; 1], u8>(b) } }
+fn __exr_u8_from_be_bytes(b: [u8; 1]) -> u8 { unsafe { __core_transmute::<[u8; 1], u8>(b) }.swap_bytes() }
+fn __exr_u8_from_ne_bytes(b: [u8; 1]) -> u8 { unsafe { __core_transmute::<[u8; 1], u8>(b) } }
+fn __exr_u16_from_le_bytes(b: [u8; 2]) -> u16 { unsafe { __core_transmute::<[u8; 2], u16>(b) } }
+fn __exr_u16_from_be_bytes(b: [u8; 2]) -> u16 { unsafe { __core_transmute::<[u8; 2], u16>(b) }.swap_bytes() }
+fn __exr_u16_from_ne_bytes(b: [u8; 2]) -> u16 { unsafe { __core_transmute::<[u8; 2], u16>(b) } }
+fn __exr_u32_from_le_bytes(b: [u8; 4]) -> u32 { unsafe { __core_transmute::<[u8; 4], u32>(b) } }
+fn __exr_u32_from_be_bytes(b: [u8; 4]) -> u32 { unsafe { __core_transmute::<[u8; 4], u32>(b) }.swap_bytes() }
+fn __exr_u32_from_ne_bytes(b: [u8; 4]) -> u32 { unsafe { __core_transmute::<[u8; 4], u32>(b) } }
+fn __exr_u64_from_le_bytes(b: [u8; 8]) -> u64 { unsafe { __core_transmute::<[u8; 8], u64>(b) } }
+fn __exr_u64_from_be_bytes(b: [u8; 8]) -> u64 { unsafe { __core_transmute::<[u8; 8], u64>(b) }.swap_bytes() }
+fn __exr_u64_from_ne_bytes(b: [u8; 8]) -> u64 { unsafe { __core_transmute::<[u8; 8], u64>(b) } }
+fn __exr_u128_from_le_bytes(b: [u8; 16]) -> u128 { unsafe { __core_transmute::<[u8; 16], u128>(b) } }
+fn __exr_u128_from_be_bytes(b: [u8; 16]) -> u128 { unsafe { __core_transmute::<[u8; 16], u128>(b) }.swap_bytes() }
+fn __exr_u128_from_ne_bytes(b: [u8; 16]) -> u128 { unsafe { __core_transmute::<[u8; 16], u128>(b) } }
+fn __exr_usize_from_le_bytes(b: [u8; 8]) -> usize { unsafe { __core_transmute::<[u8; 8], usize>(b) } }
+fn __exr_usize_from_be_bytes(b: [u8; 8]) -> usize { unsafe { __core_transmute::<[u8; 8], usize>(b) }.swap_bytes() }
+fn __exr_usize_from_ne_bytes(b: [u8; 8]) -> usize { unsafe { __core_transmute::<[u8; 8], usize>(b) } }
+fn __exr_i8_from_le_bytes(b: [u8; 1]) -> i8 { unsafe { __core_transmute::<[u8; 1], i8>(b) } }
+fn __exr_i8_from_be_bytes(b: [u8; 1]) -> i8 { unsafe { __core_transmute::<[u8; 1], i8>(b) }.swap_bytes() }
+fn __exr_i8_from_ne_bytes(b: [u8; 1]) -> i8 { unsafe { __core_transmute::<[u8; 1], i8>(b) } }
+fn __exr_i16_from_le_bytes(b: [u8; 2]) -> i16 { unsafe { __core_transmute::<[u8; 2], i16>(b) } }
+fn __exr_i16_from_be_bytes(b: [u8; 2]) -> i16 { unsafe { __core_transmute::<[u8; 2], i16>(b) }.swap_bytes() }
+fn __exr_i16_from_ne_bytes(b: [u8; 2]) -> i16 { unsafe { __core_transmute::<[u8; 2], i16>(b) } }
+fn __exr_i32_from_le_bytes(b: [u8; 4]) -> i32 { unsafe { __core_transmute::<[u8; 4], i32>(b) } }
+fn __exr_i32_from_be_bytes(b: [u8; 4]) -> i32 { unsafe { __core_transmute::<[u8; 4], i32>(b) }.swap_bytes() }
+fn __exr_i32_from_ne_bytes(b: [u8; 4]) -> i32 { unsafe { __core_transmute::<[u8; 4], i32>(b) } }
+fn __exr_i64_from_le_bytes(b: [u8; 8]) -> i64 { unsafe { __core_transmute::<[u8; 8], i64>(b) } }
+fn __exr_i64_from_be_bytes(b: [u8; 8]) -> i64 { unsafe { __core_transmute::<[u8; 8], i64>(b) }.swap_bytes() }
+fn __exr_i64_from_ne_bytes(b: [u8; 8]) -> i64 { unsafe { __core_transmute::<[u8; 8], i64>(b) } }
+fn __exr_i128_from_le_bytes(b: [u8; 16]) -> i128 { unsafe { __core_transmute::<[u8; 16], i128>(b) } }
+fn __exr_i128_from_be_bytes(b: [u8; 16]) -> i128 { unsafe { __core_transmute::<[u8; 16], i128>(b) }.swap_bytes() }
+fn __exr_i128_from_ne_bytes(b: [u8; 16]) -> i128 { unsafe { __core_transmute::<[u8; 16], i128>(b) } }
+fn __exr_isize_from_le_bytes(b: [u8; 8]) -> isize { unsafe { __core_transmute::<[u8; 8], isize>(b) } }
+fn __exr_isize_from_be_bytes(b: [u8; 8]) -> isize { unsafe { __core_transmute::<[u8; 8], isize>(b) }.swap_bytes() }
+fn __exr_isize_from_ne_bytes(b: [u8; 8]) -> isize { unsafe { __core_transmute::<[u8; 8], isize>(b) } }
+fn __exr_f32_from_le_bytes(b: [u8; 4]) -> f32 { unsafe { __core_transmute::<[u8; 4], f32>(b) } }
+fn __exr_f32_from_be_bytes(b: [u8; 4]) -> f32 { f32::from_bits(unsafe { __core_transmute::<[u8; 4], u32>(b) }.swap_bytes()) }
+fn __exr_f32_from_ne_bytes(b: [u8; 4]) -> f32 { unsafe { __core_transmute::<[u8; 4], f32>(b) } }
+fn __exr_f64_from_le_bytes(b: [u8; 8]) -> f64 { unsafe { __core_transmute::<[u8; 8], f64>(b) } }
+fn __exr_f64_from_be_bytes(b: [u8; 8]) -> f64 { f64::from_bits(unsafe { __core_transmute::<[u8; 8], u64>(b) }.swap_bytes()) }
+fn __exr_f64_from_ne_bytes(b: [u8; 8]) -> f64 { unsafe { __core_transmute::<[u8; 8], f64>(b) } }
 
 fn __exr_str_parse<T: FromStr>(s: &str) -> Result<T, T::Err> {
     <T as FromStr>::from_str(s)
@@ -24062,6 +24751,47 @@ impl<'a> Display for EscapeDebug<'a> {
 
 fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
     EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 }, first: true }
+}
+
+#[derive(Clone)]
+pub struct EscapeDefault<'a> {
+    rest: &'a str,
+    escaped: CharEscape,
+}
+
+impl<'a> Iterator for EscapeDefault<'a> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(c) = self.escaped.next() {
+            return Some(c);
+        }
+        let c = self.rest.chars().next()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        self.escaped = __exr_char_escape_default::<()>(c);
+        self.escaped.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let pending = self.escaped.n - self.escaped.i;
+        (pending, if self.rest.is_empty() { Some(pending) } else { None })
+    }
+}
+
+impl<'a> FusedIterator for EscapeDefault<'a> {}
+
+impl<'a> Display for EscapeDefault<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut pending = self.clone();
+        while let Some(c) = pending.next() {
+            f.write_char(c)?;
+        }
+        Ok(())
+    }
+}
+
+fn __exr_str_escape_default<'a, G>(s: &'a str) -> EscapeDefault<'a> {
+    EscapeDefault { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
 }
 
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`

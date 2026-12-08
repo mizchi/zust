@@ -36,7 +36,7 @@ impl Cx<'_> {
     }
 
     /// The receiver is known to be a slice, an array or a Vec (through references): no str
-    fn slice_recv(&self, recv: &Expr) -> bool {
+    pub(crate) fn slice_recv(&self, recv: &Expr) -> bool {
         match self.peek(recv).map(|t| self.strip_refs(t)) {
             Some(Ty::Slice(_) | Ty::Array(..)) => true,
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
@@ -107,7 +107,7 @@ impl Cx<'_> {
         Ok((Some(out), Ty::Struct(rs)))
     }
 
-    pub(crate) fn builtin_method(&mut self, mc: &Expr) -> R<Option<V>> {
+    pub(crate) fn builtin_method(&mut self, mc: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
@@ -153,8 +153,11 @@ impl Cx<'_> {
             "rchunks_exact" => Some(("__exr_slice_rchunks_exact", false)),
             "rchunks_mut" => Some(("__exr_slice_rchunks_mut", true)),
             "rchunks_exact_mut" => Some(("__exr_slice_rchunks_exact_mut", true)),
+            "as_ptr_range" => Some(("__exr_slice_as_ptr_range", false)),
+            "as_mut_ptr_range" => Some(("__exr_slice_as_mut_ptr_range", true)),
             "split_first_chunk" => Some(("__exr_slice_split_first_chunk", false)),
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
+            "last_chunk" => Some(("__exr_slice_last_chunk", false)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
             "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
@@ -208,6 +211,13 @@ impl Cx<'_> {
                 Some(Ty::Struct(sid)) => self.vec_fields(sid).is_none(),
                 _ => false,
             };
+            // (a join of elements that are text by `Borrow<str>` (clap's `Vec<Id>`) or a `Cow<str>`: std's
+            // `[S]::join` for `S: Borrow<str>`, as the join of the elements' `&str`s)
+            // (a place only: the receiver is written again in the block, and a closure in it would be another)
+            if !own && name == "join" && mc_args.len() == 1 && is_place_expr(mc_recv) && let Some(ne) = self.join_borrowed_strs(mc_recv, &mc_args[0]) {
+                let ne = self.keep_expr(ne);
+                return self.expr(ne, None).map(Some);
+            }
             if !own {
                 // (a temporary receiver `vec![..].join(..)` is evaluated with a `&` added and dropped at the end of the statement)
                 let r = &*mc_recv;
@@ -248,6 +258,7 @@ impl Cx<'_> {
                 let f = match elem {
                     Ty::Ref(_, Ty::Str) => "__exr_join_str",
                     Ty::Struct(es) if self.prog.structs[es as usize].name == "String" => "__exr_join_string",
+                    Ty::Struct(es) if name == "join" && self.prog.structs[es as usize].name == "__CowStr" && self.prog.index.contains_key("__exr_join_cowstr") => "__exr_join_cowstr",
                     t => return err(SP, format!("`{name}` on elements of type `{}` is not supported", self.prog.tn(t))),
                 };
                 let fat = self.make_fat_v(base, len);
@@ -405,7 +416,7 @@ impl Cx<'_> {
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
-                if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug") {
+                if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
                     self.bk_builtin_recv(mc, r, false, true);
                 }
                 // These iterators retain the loan of the String and of an explicitly borrowed temporary.
@@ -490,7 +501,7 @@ impl Cx<'_> {
                 // Chunk and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
-                        | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
+                        | "__exr_slice_last_chunk" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
@@ -506,7 +517,9 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                let result = if tf.is_none()
+                let result = if f == "__exr_slice_last_chunk" {
+                    expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
+                } else if tf.is_none()
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
                 {
                     self.lets.get(&(mc as *const Expr as usize)).copied()
@@ -2466,4 +2479,42 @@ impl Cx<'_> {
         }
         self.bk_push(ev);
     }
+
+    /// `v.join(sep)` of elements that are text by a `Borrow<str>` of the program's or a `Cow<str>`:
+    /// `{ let __zjr = &v; let __zjs = sep; let mut __zjv: Vec<&str> = ..; for __zjx in __zjr.iter() { __zjv.push(..) } __zjv.join(__zjs) }`
+    fn join_borrowed_strs(&self, recv: &Expr, sep: &Expr) -> Option<Expr> {
+        let el = match self.strip_refs(self.peek(recv)?) {
+            Ty::Slice(e) | Ty::Array(e, _) => *e,
+            Ty::Struct(sid) => self.vec_fields(sid)?.2,
+            _ => return None,
+        };
+        let Ty::Struct(es) = el else { return None };
+        let body = if self.prog.structs[self.prog.base_of(es) as usize].name == "__CowStr" {
+            "&**__zjx".to_string()
+        } else {
+            let prog = self.prog;
+            let borrows = prog.fns_named("borrow")?.iter().any(|&c| {
+                let sig = &prog.sigs[c as usize];
+                // (the impl's trait is kept without its arguments: `Borrow<str>` is the one that gives a `&str`)
+                sig.self_ty == Some(el)
+                    && sig.ret == Ty::Ref(false, intern(Ty::Str))
+                    && sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == Some("Borrow"))
+            });
+            if !borrows {
+                return None;
+            }
+            format!("<{} as Borrow<str>>::borrow(__zjx)", prog.tn(el))
+        };
+        // (a loop, not iterator adapters: the prelude has only what the source names)
+        let Expr::Block(_, _, rest) = crate::parse::parse_expr(&format!(
+            "{{ let mut __zjv: Vec<&str> = Vec::new(); for __zjx in __zjr.iter() {{ __zjv.push({body}); }} __zjv.join(__zjs) }}"
+        )).ok()? else { return None };
+        let mut stmts = vec![
+            Stmt::Let(Pat::Ident(false, false, "__zjr".into(), None), None, Some(Expr::Ref(false, Box::new(Expr::Paren(Box::new(recv.clone()))))), None, Default::default()),
+            Stmt::Let(Pat::Ident(false, false, "__zjs".into(), None), None, Some(sep.clone()), None, Default::default()),
+        ];
+        stmts.extend(rest.stmts);
+        Some(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }))
+    }
+
 }

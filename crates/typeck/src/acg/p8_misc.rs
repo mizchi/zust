@@ -802,7 +802,8 @@ impl Cx<'_> {
         if !cargs.is_empty() || path.segs.last().map(|s| s.name != "default").unwrap_or(true) {
             return Ok(None);
         }
-        if !self.prog.index.contains_key("__exr_default") {
+        // An unqualified `default()` can name a local callable or a free function.
+        if qself.is_none() && path.segs.len() == 1 || !self.prog.index.contains_key("__exr_default") {
             return Ok(None);
         }
         // For `X::default()`, if X has its own default (a hand-written impl Default for X / its own fn), call it
@@ -1018,6 +1019,74 @@ impl Cx<'_> {
         r
     }
 
+    /// A generic associated constant's instance at a use: the self type the use names (`Holder::<u8>::C`, or the one
+    /// its value's type implies), its value's type, and the impl's parameters as they are bound there
+    pub(crate) fn generic_const_inst(&self, p: &Expr, ci: u32, hint: Option<Ty>) -> Option<(Ty, Option<Ty>, Vec<(String, Ty)>)> {
+        let prog = self.prog;
+        // (the type the use names: `T` of `T::C`, `Holder<u8>` of `Holder::<u8>::C`, `u8` of `<u8 as Tr>::C`)
+        let use_ty = |this: &Self| match p {
+            Expr::Path(Some(q), _) => this.parse_ty(q).ok(),
+            Expr::Path(None, path) => prog.path_self(path, &this.env),
+            _ => None,
+        };
+        let decl = prog.const_generics.get(&ci)?;
+        let written = use_ty(self);
+        let mut sol = vec![None; decl.params.len()];
+        let from_written = written.filter(|&ty| !prog.has_param(ty));
+        let self_ty = if let Some(ty) = from_written {
+            if !crate::traits::mtch(prog, decl.self_ty, ty, &mut sol, false, 0) {
+                return None;
+            }
+            ty
+        } else {
+            let value_ty = decl.value_ty?;
+            let want = hint.filter(|&ty| !prog.has_param(ty))?;
+            if !prog.match_ty_exact(value_ty, want, &mut sol) {
+                return None;
+            }
+            let ty = prog.partial_subst(decl.self_ty, &sol);
+            if prog.has_param(ty) || written.is_some_and(|w| w != ty && !prog.fits_holes(w, ty, 0)) {
+                return None;
+            }
+            ty
+        };
+        if let (Some((trait_name, formals)), Expr::Path(Some(_), path)) = (&decl.trait_args, p)
+            && let Some(qualifier) = path.segs.len().checked_sub(2).and_then(|i| path.segs.get(i))
+            && &qualifier.name == trait_name
+            && let Some(mut arguments) = self.const_qualifier_args(qualifier).or_else(|| qualifier.args.is_empty().then(Vec::new))
+        {
+            let mut formals = formals.clone();
+            prog.fill_trait_type_defaults(trait_name, decl.self_ty, &mut formals).ok()?;
+            prog.fill_trait_type_defaults(trait_name, self_ty, &mut arguments).ok()?;
+            if formals.len() < arguments.len()
+                || !formals.iter().zip(arguments).all(|(&formal, argument)| {
+                    if argument == Ty::Param(crate::program::HOLE) {
+                        return true;
+                    }
+                    let bound = prog.partial_subst(formal, &sol);
+                    prog.fits_holes(argument, bound, 0)
+                        || crate::traits::mtch(prog, formal, argument, &mut sol, false, 0)
+                })
+            {
+                return None;
+            }
+        }
+        if let (Some((params, ret)), Ty::Fn(f)) = (&decl.fn_bound, self_ty)
+            && params.len() == f.params.len()
+        {
+            // A bound such as `F: FnOnce() -> T` identifies T from the callable's signature.
+            let mut candidate = sol.clone();
+            if params.iter().zip(&f.params).all(|(&pat, &arg)| prog.match_ty_exact(pat, arg, &mut candidate))
+                && prog.match_ty_exact(*ret, f.ret, &mut candidate)
+            {
+                sol = candidate;
+            }
+        }
+        let value_ty = decl.value_ty.map(|ty| prog.partial_subst(ty, &sol)).filter(|&ty| !prog.has_param(ty));
+        let bound = decl.params.iter().zip(sol).filter_map(|(name, ty)| Some((name.clone(), ty?))).collect::<Vec<_>>();
+        Some((self_ty, value_ty, bound))
+    }
+
     fn const_value_in(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
         if !self.prog.static_self_consts.is_empty() {
             self.rg_static_self_const(p, ci);
@@ -1078,63 +1147,7 @@ impl Cx<'_> {
             _ => None,
         };
         let mut t = t;
-        let inst = prog.const_generics.get(&ci).and_then(|decl| {
-            let written = use_ty(self);
-            let mut sol = vec![None; decl.params.len()];
-            let from_written = written.filter(|&ty| !prog.has_param(ty));
-            let self_ty = if let Some(ty) = from_written {
-                if !crate::traits::mtch(prog, decl.self_ty, ty, &mut sol, false, 0) {
-                    return None;
-                }
-                ty
-            } else {
-                let value_ty = decl.value_ty?;
-                let want = hint.filter(|&ty| !prog.has_param(ty))?;
-                if !prog.match_ty_exact(value_ty, want, &mut sol) {
-                    return None;
-                }
-                let ty = prog.partial_subst(decl.self_ty, &sol);
-                if prog.has_param(ty) || written.is_some_and(|w| w != ty && !prog.fits_holes(w, ty, 0)) {
-                    return None;
-                }
-                ty
-            };
-            if let (Some((trait_name, formals)), Expr::Path(Some(_), path)) = (&decl.trait_args, p)
-                && let Some(qualifier) = path.segs.len().checked_sub(2).and_then(|i| path.segs.get(i))
-                && &qualifier.name == trait_name
-                && let Some(mut arguments) = self.const_qualifier_args(qualifier).or_else(|| qualifier.args.is_empty().then(Vec::new))
-            {
-                let mut formals = formals.clone();
-                prog.fill_trait_type_defaults(trait_name, decl.self_ty, &mut formals).ok()?;
-                prog.fill_trait_type_defaults(trait_name, self_ty, &mut arguments).ok()?;
-                if formals.len() < arguments.len()
-                    || !formals.iter().zip(arguments).all(|(&formal, argument)| {
-                        if argument == Ty::Param(crate::program::HOLE) {
-                            return true;
-                        }
-                        let bound = prog.partial_subst(formal, &sol);
-                        prog.fits_holes(argument, bound, 0)
-                            || crate::traits::mtch(prog, formal, argument, &mut sol, false, 0)
-                    })
-                {
-                    return None;
-                }
-            }
-            if let (Some((params, ret)), Ty::Fn(f)) = (&decl.fn_bound, self_ty)
-                && params.len() == f.params.len()
-            {
-                // A bound such as `F: FnOnce() -> T` identifies T from the callable's signature.
-                let mut candidate = sol.clone();
-                if params.iter().zip(&f.params).all(|(&pat, &arg)| prog.match_ty_exact(pat, arg, &mut candidate))
-                    && prog.match_ty_exact(*ret, f.ret, &mut candidate)
-                {
-                    sol = candidate;
-                }
-            }
-            let value_ty = decl.value_ty.map(|ty| prog.partial_subst(ty, &sol)).filter(|&ty| !prog.has_param(ty));
-            let bound = decl.params.iter().zip(sol).filter_map(|(name, ty)| Some((name.clone(), ty?))).collect::<Vec<_>>();
-            Some((self_ty, value_ty, bound))
-        });
+        let inst = self.generic_const_inst(p, ci, hint);
         // Different instances of a generic associated constant can refer to each other without forming a cycle.
         thread_local! {
             static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>, Vec<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };

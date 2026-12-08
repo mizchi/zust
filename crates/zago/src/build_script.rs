@@ -210,18 +210,28 @@ impl<'a> Runner<'a> {
 
     /// The host libraries the build script of n needs, dependencies first
     fn host_closure(&self, n: Node) -> Vec<Node> {
-        fn visit(s: &Runner, m: Node, out: &mut Vec<Node>) {
+        self.normal_closure(self.edges(n, DepKind::Build).into_iter().map(|(_, dep)| dep))
+    }
+
+    fn normal_closure(&self, roots: impl IntoIterator<Item = Node>) -> Vec<Node> {
+        self.normal_closure_until(roots, |_| false)
+    }
+
+    fn normal_closure_until(&self, roots: impl IntoIterator<Item = Node>, stop: impl Fn(Node) -> bool) -> Vec<Node> {
+        fn visit(s: &Runner, m: Node, out: &mut Vec<Node>, stop: &impl Fn(Node) -> bool) {
             if out.contains(&m) {
                 return;
             }
-            for (_, t) in s.edges(m, DepKind::Normal) {
-                visit(s, t, out);
+            if !stop(m) {
+                for (_, t) in s.edges(m, DepKind::Normal) {
+                    visit(s, t, out, stop);
+                }
             }
             out.push(m);
         }
         let mut out = vec![];
-        for (_, t) in self.edges(n, DepKind::Build) {
-            visit(self, t, &mut out);
+        for root in roots {
+            visit(self, root, &mut out, &stop);
         }
         out
     }
@@ -300,6 +310,30 @@ impl<'a> Runner<'a> {
         (deps, aliases)
     }
 
+    fn library_spec(&self, node: Node, output: Option<&Output>) -> R<CrateSpec> {
+        let package = &self.g.pkgs[node.0].m;
+        let lib = package.lib.as_ref().ok_or_else(|| format!("`{}` has no library", package.name))?;
+        let (deps, aliases) = self.zustc_deps(node, DepKind::Normal);
+        let (cfgs, env) = crate_env(package, &lib.name, output);
+        Ok(CrateSpec {
+            name: lib.name.clone(),
+            root: lib.path.clone(),
+            display: lib.path.display().to_string(),
+            lib: true,
+            edition: Some(parse_edition(&lib.edition)?),
+            deps,
+            aliases,
+            features: self.r.nodes[&node].features.iter().cloned().collect(),
+            exe: None,
+            cfgs,
+            env,
+            proc_macro: None,
+            proc_macro_key: None,
+            shared: false,
+            test: false,
+        })
+    }
+
     fn compile_zustc(&self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
         let mut crates: Vec<CrateSpec> = vec![];
         for &m in closure {
@@ -311,25 +345,7 @@ impl<'a> Runner<'a> {
             if crates.iter().any(|c| c.name == lib.name) {
                 return Err(format!("two versions of `{}` among its build-dependencies", p.name));
             }
-            let (deps, aliases) = self.zustc_deps(m, DepKind::Normal);
-            let (cfgs, env) = crate_env(p, &lib.name, outs.get(&m).cloned().flatten().as_ref());
-            crates.push(CrateSpec {
-                name: lib.name.clone(),
-                root: lib.path.clone(),
-                display: lib.path.display().to_string(),
-                lib: true,
-                edition: Some(parse_edition(&lib.edition)?),
-                deps,
-                aliases,
-                features: self.r.nodes[&m].features.iter().cloned().collect(),
-                exe: None,
-                cfgs,
-                env,
-                proc_macro: None,
-                proc_macro_key: None,
-                shared: false,
-                test: false,
-            });
+            crates.push(self.library_spec(m, outs.get(&m).and_then(Option::as_ref))?);
         }
         let pk = &self.g.pkgs[n.0].m;
         let (deps, aliases) = self.zustc_deps(n, DepKind::Build);
@@ -363,20 +379,33 @@ impl<'a> Runner<'a> {
         Ok(zd.join("build-script-build"))
     }
 
+    /// Host libraries and proc-macro dependencies followed by the worker's own crate.
+    /// Each dependency proc macro builds its own host libraries inside its worker.
+    pub(crate) fn proc_macro_worker_specs(&mut self, pm: Node) -> R<Vec<(Node, CrateSpec)>> {
+        let mut crates: Vec<(Node, CrateSpec)> = vec![];
+        let inputs = self.normal_closure_until([pm], |node| node != pm && self.g.pkgs[node.0].m.is_proc_macro());
+        for node in inputs {
+            let package = &self.g.pkgs[node.0].m;
+            let output = self.run(node)?;
+            let mut spec = self.library_spec(node, output.as_ref())?;
+            if spec.name == "proc_macro" || spec.aliases.iter().any(|(alias, _)| alias == "proc_macro") || crates.iter().any(|(_, c)| c.name == spec.name) {
+                return Err(format!("duplicate host library `{}`", spec.name));
+            }
+            // The worker supplies a text bridge. proc-macro2's fallback owns token parsing and generation;
+            // its compiler wrapper and span probes describe the installed rustc's libproc_macro.
+            if package.name == "proc-macro2" {
+                spec.cfgs.retain(|(name, _)| !matches!(name.as_str(),
+                    "wrap_proc_macro" | "proc_macro_span" | "proc_macro_span_file" | "proc_macro_span_location" | "super_unstable"));
+            }
+            crates.push((node, spec));
+        }
+        Ok(crates)
+    }
+
     /// A proc-macro crate (a host node) as rustc builds it: a dylib, with its dependencies as rlibs (their build scripts
     /// run first). zustc runs its macros through the toolchain's proc-macro server
     pub fn proc_macro_dylib(&mut self, pm: Node) -> R<PathBuf> {
-        fn visit(s: &Runner, m: Node, out: &mut Vec<Node>) {
-            if out.contains(&m) {
-                return;
-            }
-            for (_, t) in s.edges(m, DepKind::Normal) {
-                visit(s, t, out);
-            }
-            out.push(m);
-        }
-        let mut closure = vec![];
-        visit(self, pm, &mut closure);
+        let closure = self.normal_closure([pm]);
         let mut outs: BTreeMap<Node, Option<Output>> = BTreeMap::new();
         for &m in &closure {
             let o = self.run(m)?;
@@ -388,19 +417,7 @@ impl<'a> Runner<'a> {
 
     /// The host libraries of several proc-macro crates at once (their build scripts first): one graph, built in waves
     pub fn prebuild_proc_macros(&mut self, pms: &[Node]) -> R<()> {
-        fn visit(s: &Runner, m: Node, out: &mut Vec<Node>) {
-            if out.contains(&m) {
-                return;
-            }
-            for (_, t) in s.edges(m, DepKind::Normal) {
-                visit(s, t, out);
-            }
-            out.push(m);
-        }
-        let mut closure = vec![];
-        for &pm in pms {
-            visit(self, pm, &mut closure);
-        }
+        let closure = self.normal_closure(pms.iter().copied());
         let mut outs: BTreeMap<Node, Option<Output>> = BTreeMap::new();
         for &m in &closure {
             let o = self.run(m)?;

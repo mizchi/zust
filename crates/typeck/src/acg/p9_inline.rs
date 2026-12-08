@@ -80,8 +80,8 @@ impl<'p> Cx<'p> {
         if body_id == self.root || self.prog.track_caller.contains(&body_id) {
             return Ok(None);
         }
-        let flat_result = super::flat_result_body(self.prog, body_id, sig, f);
-        let f = flat_result.as_ref().unwrap_or(f);
+        let flat_adapter = super::flat_adapter_body(self.prog, body_id, sig, f);
+        let f = flat_adapter.as_ref().unwrap_or(f);
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)
         let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
         let (root, base_k) = match self.prog.closures.get(&body_id) {
@@ -108,7 +108,7 @@ impl<'p> Cx<'p> {
         let distinguish_bound_receivers = super::needs_bound_receiver(self.prog, root);
         let gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
         // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
-        let cached = if flat_result.is_none() { self.inl.inferred.lock().unwrap().get(&target).cloned() } else { None };
+        let cached = if flat_adapter.is_none() { self.inl.inferred.lock().unwrap().get(&target).cloned() } else { None };
         let (lets, margs, texts) = match cached {
             Some(x) => x,
             None => {
@@ -119,7 +119,7 @@ impl<'p> Cx<'p> {
                     return Ok(None);
                 }
                 let inferred = (lets, std::sync::Arc::new(margs), texts);
-                if flat_result.is_some() {
+                if flat_adapter.is_some() {
                     inferred
                 } else {
                     // (the entry already there, if another thread inferred the callee meanwhile: the one the cache keeps)

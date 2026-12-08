@@ -26,6 +26,7 @@ run-pass	abi/extern/extern-return-TwoU16s.rs
 run-pass	abi/extern/extern-return-TwoU32s.rs
 run-pass	abi/extern/extern-return-TwoU64s.rs
 run-pass	abi/extern/extern-return-TwoU8s.rs
+compile-fail	abi/invalid-self-parameter-type-56806.rs
 run-pass	abi/issues/issue-62350-sysv-neg-reg-counts.rs
 run-pass	abi/issues/issue-97463-broken-abi-leaked-uninit-data.rs
 run-pass	abi/mir/mir_codegen_calls_variadic.rs
@@ -439,6 +440,7 @@ check-pass	associated-types/size-of-assoc-type-output.rs
 run-pass	associated-types/sized-recursive-type-via-associated-type.rs
 compile-fail	associated-types/suggest-assoc-type-from-bounds.rs
 check-pass	associated-types/supertrait-bound-references-own-associated-type.rs
+compile-fail	associated-types/trait-with-supertraits-needing-sized-self.rs
 compile-fail	associated-types/unconstrained-lifetime-assoc-type.rs
 compile-fail	associated-types/unconstrained-lifetime-in-projection.rs
 check-pass	associated-types/unioned-keys-with-associated-type-23442.rs
@@ -503,10 +505,12 @@ compile-fail	async-await/dont-print-desugared-async.rs
 compile-fail	async-await/dont-suggest-await-on-method-return-mismatch.rs
 compile-fail	async-await/dont-suggest-missing-await.rs
 build-pass	async-await/drop-and-assign.rs
+compile-fail	async-await/drop-live-upvar.rs
 check-pass	async-await/drop-option-future.rs
 compile-fail	async-await/drop-order/drop-order-locals-are-hidden.rs
 compile-fail	async-await/drop-track-bad-field-in-fru.rs
 check-pass	async-await/expansion-in-attrs.rs
+compile-fail	async-await/feature-self-return-type.rs
 compile-fail	async-await/field-assign-nonsend.rs
 build-pass	async-await/field-assign.rs
 compile-fail	async-await/field-in-sync.rs
@@ -538,6 +542,7 @@ check-pass	async-await/in-trait/implied-bounds.rs
 check-pass	async-await/in-trait/issue-102138.rs
 check-pass	async-await/in-trait/issue-102310.rs
 check-pass	async-await/in-trait/issue-104678.rs
+compile-fail	async-await/in-trait/lifetime-mismatch.rs
 check-pass	async-await/in-trait/nested-rpit.rs
 compile-fail	async-await/in-trait/return-not-existing-pair.rs
 compile-fail	async-await/in-trait/return-not-existing-type-wrapping-rpitit.rs
@@ -555,6 +560,7 @@ check-pass	async-await/issue-63832-await-short-temporary-lifetime-1.rs
 check-pass	async-await/issue-63832-await-short-temporary-lifetime.rs
 check-pass	async-await/issue-64130-4-async-move.rs
 check-pass	async-await/issue-64391.rs
+compile-fail	async-await/issue-66312.rs
 compile-fail	async-await/issue-66387-if-without-else.rs
 compile-fail	async-await/issue-67651.rs
 compile-fail	async-await/issue-67765-async-diagnostic.rs
@@ -570,7 +576,9 @@ compile-fail	async-await/issue-73541.rs
 compile-fail	async-await/issue-73741-type-err.rs
 compile-fail	async-await/issue-74047.rs
 compile-fail	async-await/issue-74072-lifetime-name-annotations.rs
+compile-fail	async-await/issue-74497-lifetime-in-opaque.rs
 compile-fail	async-await/issue-75785-confusing-named-region.rs
+compile-fail	async-await/issue-76547.rs
 compile-fail	async-await/issue-77993-2.rs
 check-pass	async-await/issue-78115.rs
 compile-fail	async-await/issue-84841.rs
@@ -590,8 +598,10 @@ check-pass	async-await/issues/issue-60518.rs
 compile-fail	async-await/issues/issue-61187.rs
 compile-fail	async-await/issues/issue-62009-1.rs
 compile-fail	async-await/issues/issue-62009-2.rs
+compile-fail	async-await/issues/issue-62097.rs
 check-pass	async-await/issues/issue-62517-1.rs
 check-pass	async-await/issues/issue-62517-2.rs
+compile-fail	async-await/issues/issue-63388-1.rs
 check-pass	async-await/issues/issue-63388-3.rs
 check-pass	async-await/issues/issue-63388-4.rs
 check-pass	async-await/issues/issue-64391-2.rs
@@ -605,11 +615,14 @@ compile-fail	async-await/issues/issue-66958-non-copy-infered-type-arg.rs
 build-pass	async-await/issues/issue-67611-static-mut-refs.rs
 check-pass	async-await/issues/issue-69307-nested.rs
 check-pass	async-await/issues/issue-69307.rs
+compile-fail	async-await/issues/issue-72312.rs
 check-pass	async-await/issues/issue-78600.rs
+compile-fail	async-await/issues/issue-78938-async-block.rs
 compile-fail	async-await/issues/issue-95307.rs
 compile-fail	async-await/issues/non-async-enclosing-span.rs
 compile-fail	async-await/labeled-break-in-async-fn-ice-66702.rs
 check-pass	async-await/missed-capture-issue-107414.rs
+compile-fail	async-await/missing-return-in-async-block.rs
 run-pass	async-await/multiple-lifetimes/elided.rs
 run-pass	async-await/multiple-lifetimes/fn-ptr.rs
 check-pass	async-await/multiple-lifetimes/hrtb.rs
@@ -632,6 +645,7 @@ check-pass	async-await/recursive-async-auto-trait-overflow.rs
 compile-fail	async-await/recursive-async-impl-trait-type.rs
 check-pass	async-await/return-ty-raw-ptr-coercion.rs
 check-pass	async-await/return-ty-unsize-coercion.rs
+compile-fail	async-await/spurious-static-bound-issue-115376.rs
 compile-fail	async-await/suggest-async-fn-for-returned-future-ineligible-issue-159495.rs
 compile-fail	async-await/suggest-async-fn-for-returned-future-issue-159495.rs
 compile-fail	async-await/suggest-missing-await-closure.rs
@@ -665,6 +679,9 @@ compile-fail	attributes/crate-type-macro-not-crate.rs
 compile-fail	attributes/crate-type-non-crate.rs
 compile-fail	attributes/custom_attr_multisegment_error.rs
 check-pass	attributes/decl_macro_ty_in_attr_macro.rs
+compile-fail	attributes/doc-attr-compile-error.rs
+compile-fail	attributes/doc-attr.rs
+compile-fail	attributes/doc-test-literal.rs
 compile-fail	attributes/expected-word.rs
 compile-fail	attributes/export/crate-type.rs
 check-pass	attributes/fn-align-nameres-ambiguity-143834.rs
@@ -722,6 +739,7 @@ check-pass	auto-traits/auto-trait-projection-recursion.rs
 run-pass	auto-traits/auto-traits-type-parameter.rs
 compile-fail	auto-traits/hashmap-send-requires-send-contents.rs
 compile-fail	auto-traits/issue-117789.rs
+check-pass	autoref-autoderef/auto-deref-on-cow-regression-91489.rs
 run-pass	autoref-autoderef/auto-ref-bounded-ty-param.rs
 run-pass	autoref-autoderef/auto-ref-sliceable.rs
 run-pass	autoref-autoderef/auto-ref.rs
@@ -1237,6 +1255,7 @@ compile-fail	borrowck/moved-value-in-closure-suggestion-64559.rs
 compile-fail	borrowck/moved-value-suggest-reborrow-issue-127285.rs
 compile-fail	borrowck/multiple-mutable-borrows-error-65131.rs
 compile-fail	borrowck/mut-borrow-conflict-in-closures-vec.rs
+compile-fail	borrowck/mut-borrow-in-loop-2.rs
 compile-fail	borrowck/mut-borrow-in-loop.rs
 compile-fail	borrowck/mut-borrow-of-mut-ref.rs
 compile-fail	borrowck/mut-borrow-outside-loop.rs
@@ -1259,6 +1278,7 @@ compile-fail	borrowck/reassignment_immutable_fields_twice.rs
 check-pass	borrowck/reborrow-in-loop-match-recursive-enum.rs
 run-pass	borrowck/reborrow-in-match-ref-mut-option.rs
 compile-fail	borrowck/reborrow-in-match-suggest-deref.rs
+compile-fail	borrowck/reborrow-sugg-move-then-borrow.rs
 run-pass	borrowck/ref-mut-rebind-does-not-affect-outer.rs
 run-pass	borrowck/refcell-borrow-comparison-12033.rs
 run-pass	borrowck/region-checker-map-closure-13665.rs
@@ -1879,6 +1899,7 @@ compile-fail	const-generics/associated-const-bindings/unconstrained_impl_param.r
 check-pass	const-generics/associated-type-bound.rs
 check-pass	const-generics/backcompat/unevaluated-consts.rs
 compile-fail	const-generics/bad-const-generic-exprs.rs
+compile-fail	const-generics/bad-generic-in-copy-impl.rs
 compile-fail	const-generics/bad-subst-const-kind.rs
 compile-fail	const-generics/ban-self-when-feature-not-enabled.rs
 run-pass	const-generics/broken-mir-1.rs
@@ -1902,8 +1923,10 @@ run-pass	const-generics/defaults/const-default.rs
 run-pass	const-generics/defaults/const-param-as-default-value.rs
 compile-fail	const-generics/defaults/const-param-default-body-param-env-ice.rs
 run-pass	const-generics/defaults/const-param-in-ty-defaults.rs
+compile-fail	const-generics/defaults/default-const-param-cannot-reference-self.rs
 compile-fail	const-generics/defaults/default-on-impl.rs
 compile-fail	const-generics/defaults/doesnt_infer.rs
+compile-fail	const-generics/defaults/forward-declared.rs
 compile-fail	const-generics/defaults/intermixed-lifetime.rs
 compile-fail	const-generics/defaults/mismatch.rs
 compile-fail	const-generics/defaults/param-order-err-pretty-prints-default.rs
@@ -3200,6 +3223,8 @@ compile-fail	feature-gates/feature-gate-allocator_internals.rs
 compile-fail	feature-gates/feature-gate-allow-internal-unstable-struct.rs
 compile-fail	feature-gates/feature-gate-allow-internal-unstable.rs
 compile-fail	feature-gates/feature-gate-apx-target-feature.rs
+compile-fail	feature-gates/feature-gate-arbitrary-self-types.rs
+compile-fail	feature-gates/feature-gate-arbitrary_self_types-raw-pointer.rs
 compile-fail	feature-gates/feature-gate-asm_const_ptr.rs
 compile-fail	feature-gates/feature-gate-asm_goto_with_outputs.rs
 compile-fail	feature-gates/feature-gate-asm_unwind.rs
@@ -3238,6 +3263,7 @@ compile-fail	feature-gates/feature-gate-diagnostic-on-move.rs
 check-pass	feature-gates/feature-gate-diagnostic-on-type-error-malformed-args.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-type-error.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-unmatched-args.rs
+compile-fail	feature-gates/feature-gate-dispatch-from-dyn-cell.rs
 compile-fail	feature-gates/feature-gate-doc_cfg.rs
 compile-fail	feature-gates/feature-gate-doc_masked.rs
 compile-fail	feature-gates/feature-gate-doc_notable_trait.rs
@@ -3516,6 +3542,7 @@ run-pass	for-loop-while/while-loop-constraints-2.rs
 run-pass	for-loop-while/while-prelude-drop.rs
 run-pass	for-loop-while/while-with-break.rs
 run-pass	for-loop-while/while.rs
+check-pass	foreign/extern-rust-ffi-warning-64593.rs
 run-pass	foreign/foreign-fn-linkname.rs
 compile-fail	foreign/foreign-fn-return-lifetime.rs
 run-pass	foreign/foreign-fn-with-more-than-8-byte-arg-size.rs
@@ -3595,6 +3622,7 @@ check-pass	generic-associated-types/ice-add-outlives-bounds-unexpected-regions-1
 compile-fail	generic-associated-types/issue-101020.rs
 check-pass	generic-associated-types/issue-102333.rs
 compile-fail	generic-associated-types/issue-102335-gat.rs
+compile-fail	generic-associated-types/issue-119942-unsatisified-gat-bound-during-assoc-ty-selection.rs
 compile-fail	generic-associated-types/issue-47206-where-clause.rs
 check-pass	generic-associated-types/issue-58694-parameter-out-of-range.rs
 check-pass	generic-associated-types/issue-62326-parameter-out-of-range.rs
@@ -3723,6 +3751,7 @@ run-pass	generics/issue-2936.rs
 run-pass	generics/issue-333.rs
 compile-fail	generics/issue-59508-1.rs
 compile-fail	generics/issue-59508.rs
+compile-fail	generics/issue-61631-default-type-param-can-reference-self-in-trait.rs
 compile-fail	generics/issue-61631-default-type-param-cannot-reference-self.rs
 compile-fail	generics/issue-80512-param-reordering-with-defaults.rs
 compile-fail	generics/issue-83556.rs
@@ -3927,6 +3956,7 @@ compile-fail	impl-trait/impl_trait_projections.rs
 check-pass	impl-trait/in-ctfe/fully_monomorphic_const_eval.rs
 check-pass	impl-trait/in-ctfe/match-arm-exhaustive.rs
 check-pass	impl-trait/in-trait/assumed-wf-bounds-in-impl.rs
+compile-fail	impl-trait/in-trait/async-and-ret-ref.rs
 compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit-2.rs
 compile-fail	impl-trait/in-trait/bad-projection-from-opaque.rs
 check-pass	impl-trait/in-trait/box-coerce-span-in-default.rs
@@ -3971,6 +4001,7 @@ compile-fail	impl-trait/in-trait/suggest-missing-item.rs
 compile-fail	impl-trait/in-trait/trait-more-generics-than-impl.rs
 compile-fail	impl-trait/in-trait/unconstrained-lt.rs
 check-pass	impl-trait/in-trait/variances-of-gat.rs
+compile-fail	impl-trait/in-trait/wf-bounds.rs
 check-pass	impl-trait/in-trait/where-clause.rs
 check-pass	impl-trait/inside-item-nested-in-anon-const.rs
 compile-fail	impl-trait/issues/infinite-impl-trait-issue-38064.rs
@@ -4026,6 +4057,7 @@ compile-fail	impl-trait/must_outlive_least_region_or_bound.rs
 check-pass	impl-trait/needs_least_region_or_bound.rs
 check-pass	impl-trait/nested-return-type.rs
 check-pass	impl-trait/nested-return-type3.rs
+compile-fail	impl-trait/nested-return-type4.rs
 compile-fail	impl-trait/nested-rpit-hrtb-2.rs
 compile-fail	impl-trait/nested-rpit-hrtb.rs
 check-pass	impl-trait/nested-rpit-with-anonymous-lifetimes.rs
@@ -4040,6 +4072,7 @@ compile-fail	impl-trait/precise-capturing/apit.rs
 compile-fail	impl-trait/precise-capturing/bad-lifetimes.rs
 compile-fail	impl-trait/precise-capturing/bad-params.rs
 compile-fail	impl-trait/precise-capturing/bound-modifiers.rs
+compile-fail	impl-trait/precise-capturing/capture-parent-arg.rs
 check-pass	impl-trait/precise-capturing/elided.rs
 compile-fail	impl-trait/precise-capturing/forgot-to-capture-const.rs
 compile-fail	impl-trait/precise-capturing/forgot-to-capture-lifetime.rs
@@ -4050,9 +4083,16 @@ check-pass	impl-trait/precise-capturing/nested-default-type-param-assoc-ty-15540
 compile-fail	impl-trait/precise-capturing/ordering.rs
 check-pass	impl-trait/precise-capturing/outlives.rs
 check-pass	impl-trait/precise-capturing/overcaptures-2024-but-fine.rs
+compile-fail	impl-trait/precise-capturing/overcaptures-2024-machine-applicable.rs
+compile-fail	impl-trait/precise-capturing/overcaptures-2024.rs
 compile-fail	impl-trait/precise-capturing/parenthesized.rs
+compile-fail	impl-trait/precise-capturing/redundant-machine-applicable.rs
+compile-fail	impl-trait/precise-capturing/redundant.rs
+compile-fail	impl-trait/precise-capturing/rpitit-captures-more-method-lifetimes.rs
+compile-fail	impl-trait/precise-capturing/rpitit-impl-captures-too-much.rs
 check-pass	impl-trait/precise-capturing/rpitit-outlives-2.rs
 check-pass	impl-trait/precise-capturing/rpitit-outlives.rs
+compile-fail	impl-trait/precise-capturing/rpitit.rs
 check-pass	impl-trait/precise-capturing/self-capture.rs
 compile-fail	impl-trait/precise-capturing/unexpected-token.rs
 compile-fail	impl-trait/printing-binder.rs
@@ -4400,6 +4440,7 @@ compile-fail	intrinsics/incorrect-transmute.rs
 run-pass	intrinsics/intrinsics-math.rs
 check-pass	intrinsics/issue-84297-reifying-copy.rs
 compile-fail	intrinsics/unchecked_math_unstable.rs
+run-pass	intrinsics/volatile-composite-types.rs
 check-pass	iterators/array.rs
 compile-fail	iterators/bound.rs
 run-pass	iterators/bytes-iterator-clone-12677.rs
@@ -4665,6 +4706,7 @@ compile-fail	lifetimes/missing-lifetime-specifier-13497.rs
 compile-fail	lifetimes/mut-ref-owned-suggestion.rs
 compile-fail	lifetimes/nested-binder-print.rs
 check-pass	lifetimes/nested.rs
+check-pass	lifetimes/no-lt-elision-in-variant-path-seg-as-enum-path-seg-has-gen-args.rs
 check-pass	lifetimes/no-spurious-ref-outlives-data.rs
 compile-fail	lifetimes/no_lending_iterators.rs
 compile-fail	lifetimes/noisy-follow-up-erro.rs
@@ -4693,6 +4735,7 @@ check-pass	lifetimes/struct-lifetime-inference-15735.rs
 run-pass	lifetimes/struct-with-lifetime-parameters-9259.rs
 compile-fail	lifetimes/suggest-introducing-and-adding-missing-lifetime.rs
 compile-fail	lifetimes/tail-expr-in-nested-expr.rs
+compile-fail	lifetimes/temporary-lifetime-extension-tuple-ctor.rs
 run-pass	lifetimes/temporary-lifetime-extension.rs
 compile-fail	lifetimes/trait-impl-mismatch-elided-lifetime-issue-65866.rs
 run-pass	lifetimes/trait-method-lifetime-bounds.rs
@@ -4819,7 +4862,11 @@ compile-fail	lint/ice-const-prop-unions-known-panics-lint-123710.rs
 build-pass	lint/ice-unions-known-panics-lint-issue-121534.rs
 run-pass	lint/improper-ctypes/allow-phantomdata-in-ffi.rs
 check-pass	lint/improper-ctypes/ice-irregular-recursive-types.rs
+compile-fail	lint/improper-ctypes/lint-113436-1.rs
 compile-fail	lint/improper-ctypes/lint-cstr.rs
+compile-fail	lint/improper-ctypes/lint-fn.rs
+compile-fail	lint/improper-ctypes/lint-non-recursion-limit.rs
+compile-fail	lint/improper-ctypes/lint-option-nonnull-unsized.rs
 check-pass	lint/improper-ctypes/mustpass-113436.rs
 check-pass	lint/improper-ctypes/mustpass-113900.rs
 check-pass	lint/improper-ctypes/mustpass-134060.rs
@@ -4828,6 +4875,7 @@ check-pass	lint/improper-ctypes/mustpass-73249-4.rs
 check-pass	lint/improper-ctypes/mustpass-73249.rs
 check-pass	lint/improper-ctypes/mustpass-73747.rs
 compile-fail	lint/improper-ctypes/nonzero-char.rs
+compile-fail	lint/improper-ctypes/repr-rust-is-undefined.rs
 check-pass	lint/inert-attr-macro.rs
 check-pass	lint/int_to_ptr-no_std.rs
 check-pass	lint/int_to_ptr-unsized.rs
@@ -5432,6 +5480,7 @@ compile-fail	methods/dont-suggest-import-on-deref-err.rs
 compile-fail	methods/duplicate-method-call-on-self.rs
 compile-fail	methods/field-method-suggestion-using-return-ty.rs
 compile-fail	methods/filter-relevant-fn-bounds.rs
+compile-fail	methods/generic-method-unsatisfied-bound.rs
 compile-fail	methods/ident-from-macro-expansion.rs
 check-pass	methods/inherent-method-on-dyn-with-default.rs
 run-pass	methods/inherent-method-resolution-on-deref-type-53843.rs
@@ -5811,6 +5860,7 @@ compile-fail	nll/issue-30438-a.rs
 compile-fail	nll/issue-30438-b.rs
 compile-fail	nll/issue-30438-c.rs
 compile-fail	nll/issue-31567.rs
+check-pass	nll/issue-32382-index-assoc-type-with-lifetime.rs
 compile-fail	nll/issue-40510-1.rs
 check-pass	nll/issue-40510-2.rs
 compile-fail	nll/issue-40510-3.rs
@@ -6070,6 +6120,7 @@ compile-fail	numeric/uppercase-base-prefix.rs
 check-pass	object-lifetime/object-lifetime-default-assoc-ty-self-ty-static.rs
 run-pass	object-lifetime/object-lifetime-default-default-to-static.rs
 compile-fail	object-lifetime/object-lifetime-default-elision.rs
+check-pass	object-lifetime/object-lifetime-default-enum-variant.rs
 compile-fail	object-lifetime/object-lifetime-default-from-box-error.rs
 run-pass	object-lifetime/object-lifetime-default-from-ref-struct.rs
 compile-fail	object-lifetime/object-lifetime-default-from-rptr-box-error.rs
@@ -6211,6 +6262,7 @@ compile-fail	parser/attribute/attr-incomplete.rs
 compile-fail	parser/attribute/attr-stmt-expr-attr-bad.rs
 compile-fail	parser/attribute/attr-with-a-semicolon.rs
 compile-fail	parser/attribute/attribute-with-no-generics-in-parameter-list.rs
+compile-fail	parser/attribute/attrs-after-extern-mod.rs
 compile-fail	parser/bad-crate-name.rs
 compile-fail	parser/bad-escape-suggest-raw-string.rs
 compile-fail	parser/bad-fn-ptr-qualifier.rs
@@ -6331,6 +6383,7 @@ compile-fail	parser/fn-header-semantic-fail.rs
 check-pass	parser/fn-header-syntactic-pass.rs
 check-pass	parser/fn-returns-fn-pointer.rs
 compile-fail	parser/foreign-const-semantic-fail.rs
+compile-fail	parser/foreign-const-syntactic-fail.rs
 compile-fail	parser/foreign-escapes.rs
 compile-fail	parser/foreign-static-semantic-fail.rs
 check-pass	parser/foreign-static-syntactic-pass.rs
@@ -7974,8 +8027,14 @@ compile-fail	rust-2024/unsafe-extern-blocks/safe-impl-trait.rs
 compile-fail	rust-2024/unsafe-extern-blocks/safe-trait.rs
 compile-fail	rustdoc/cfg-rustdoc.rs
 compile-fail	rustdoc/check-doc-alias-attr-location.rs
+compile-fail	rustdoc/check-doc-alias-attr.rs
+compile-fail	rustdoc/deny-invalid-doc-attrs.rs
+compile-fail	rustdoc/doc-alias-same-name.rs
 check-pass	rustdoc/doc-alias-use-item-list-stem.rs
+compile-fail	rustdoc/doc-primitive.rs
 check-pass	rustdoc/doc-test-attr-pass.rs
+compile-fail	rustdoc/doc-test-attr.rs
+compile-fail	rustdoc/duplicate_doc_alias.rs
 compile-fail	rustdoc/feature-gate-doc_primitive.rs
 check-pass	rustdoc/hidden-doc-associated-item.rs
 compile-fail	rustdoc/unterminated-doc-comment.rs
@@ -7985,11 +8044,13 @@ compile-fail	self/arbitrary_self_types_needing_mut_pin.rs
 check-pass	self/arbitrary_self_types_pin_lifetime-async.rs
 check-pass	self/arbitrary_self_types_pin_lifetime.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_impl_trait.rs
+compile-fail	self/arbitrary_self_types_pin_lifetime_mismatch-async.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_mismatch.rs
 compile-fail	self/arbitrary_self_types_pin_needing_borrow.rs
 run-pass	self/builtin-superkinds-self-type.rs
 run-pass	self/by-value-self-in-mut-slot.rs
 compile-fail	self/class-missing-self.rs
+compile-fail	self/dispatch-dyn-incompatible-that-does-not-deref.rs
 check-pass	self/dispatch-from-dyn-layout-2.rs
 run-pass	self/dyn-compatibility-sized-self-by-value-self.rs
 run-pass	self/dyn-compatibility-sized-self-generic-method.rs
@@ -8004,6 +8065,7 @@ check-pass	self/elision/lt-alias-async.rs
 check-pass	self/elision/lt-alias.rs
 check-pass	self/elision/lt-assoc-async.rs
 check-pass	self/elision/lt-assoc.rs
+compile-fail	self/elision/lt-ref-self-async.rs
 compile-fail	self/elision/lt-ref-self.rs
 check-pass	self/elision/lt-self-async.rs
 check-pass	self/elision/lt-self.rs
@@ -8013,11 +8075,15 @@ compile-fail	self/elision/nested-item.rs
 compile-fail	self/elision/no-shadow-pin-self.rs
 check-pass	self/elision/ref-alias-async.rs
 check-pass	self/elision/ref-alias.rs
+compile-fail	self/elision/ref-assoc-async.rs
 compile-fail	self/elision/ref-assoc.rs
 check-pass	self/elision/ref-mut-alias-async.rs
 check-pass	self/elision/ref-mut-alias.rs
+compile-fail	self/elision/ref-mut-self-async.rs
 compile-fail	self/elision/ref-mut-self.rs
+compile-fail	self/elision/ref-mut-struct-async.rs
 compile-fail	self/elision/ref-mut-struct.rs
+compile-fail	self/elision/ref-struct-async.rs
 compile-fail	self/elision/ref-struct.rs
 check-pass	self/elision/self-async.rs
 check-pass	self/elision/self.rs
@@ -8123,6 +8189,7 @@ compile-fail	span/issue-24805-dropck-trait-has-items.rs
 compile-fail	span/issue-24895-copy-clone-dropck.rs
 compile-fail	span/issue-25199.rs
 compile-fail	span/issue-26656.rs
+compile-fail	span/issue-27522.rs
 compile-fail	span/issue-29106.rs
 compile-fail	span/issue-29595.rs
 compile-fail	span/issue-33884.rs
@@ -8576,10 +8643,12 @@ compile-fail	suggestions/let-binding-init-expr-as-ty.rs
 compile-fail	suggestions/let-binding-suggest-issue-133713.rs
 compile-fail	suggestions/lifetimes/explicit-lifetime-suggestion-in-proper-span-issue-121267.rs
 compile-fail	suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs
+compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-2.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-before-const.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature.rs
 compile-fail	suggestions/lifetimes/suggest-using-tick-underscore-lifetime-in-return-trait-object.rs
 compile-fail	suggestions/lifetimes/type-param-bound-scope.rs
+compile-fail	suggestions/lifetimes/type-param-missing-lifetime.rs
 compile-fail	suggestions/many-type-ascription.rs
 compile-fail	suggestions/match-ergonomics.rs
 compile-fail	suggestions/match-needing-semi.rs
@@ -8784,6 +8853,7 @@ run-pass	threads-sendsync/issue-4446.rs
 run-pass	threads-sendsync/issue-4448.rs
 run-pass	threads-sendsync/issue-8827.rs
 run-pass	threads-sendsync/issue-9396.rs
+run-pass	threads-sendsync/mpsc_stress.rs
 compile-fail	threads-sendsync/rc-is-not-send.rs
 check-pass	threads-sendsync/recursive-thread-spawn.rs
 run-pass	threads-sendsync/send-is-not-static-par-for.rs
@@ -8841,6 +8911,7 @@ check-pass	trait-bounds/anonymous-parameters-13775.rs
 compile-fail	trait-bounds/apit-unsized.rs
 compile-fail	trait-bounds/argument-with-unnecessary-method-call.rs
 compile-fail	trait-bounds/deep-level-send-bound-check-issue-40827.rs
+compile-fail	trait-bounds/enum-unit-variant-trait-bound.rs
 compile-fail	trait-bounds/false-span-in-trait-bound-label.rs
 compile-fail	trait-bounds/fix-dyn-sized-fn-param-sugg.rs
 compile-fail	trait-bounds/for-binder-placement-error-39089.rs
@@ -9053,6 +9124,7 @@ check-pass	traits/issue-23003-overflow.rs
 run-pass	traits/issue-23003.rs
 run-pass	traits/issue-23825.rs
 check-pass	traits/issue-2611-3.rs
+compile-fail	traits/issue-28576.rs
 compile-fail	traits/issue-32963.rs
 compile-fail	traits/issue-33140.rs
 check-pass	traits/issue-33187.rs
@@ -9101,6 +9173,7 @@ run-pass	traits/method-on-deeply-nested-struct-perf.rs
 run-pass	traits/monad.rs
 run-pass	traits/multidispatch-conditional-impl-not-considered.rs
 compile-fail	traits/multidispatch-convert-ambig-dest.rs
+run-pass	traits/multidispatch1.rs
 run-pass	traits/multidispatch2.rs
 run-pass	traits/mut-trait-in-struct-8249.rs
 compile-fail	traits/negative-impls/feature-gate-negative_impls.rs
@@ -9901,6 +9974,7 @@ run-pass	whitespace/vertical_tab_lexer.rs
 run-pass	windows-subsystem/console.rs
 compile-fail	windows-subsystem/windows-subsystem-invalid.rs
 run-pass	windows-subsystem/windows.rs
+run-pass	zero-sized/write-volatile-zst.rs
 run-pass	zero-sized/zero-size-type-destructors.rs
 run-pass	zero-sized/zero-sized-binary-heap-push.rs
 run-pass	zero-sized/zero-sized-btreemap-insert.rs

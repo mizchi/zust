@@ -7,6 +7,8 @@
 //! (or one of the derives) is an error before anything is built. The check reads each crate as zustc does (its module
 //! tree, its cfgs evaluated) by zustc's tokens, and follows `use .. as` renames.
 
+use zust_core::pm::Kind;
+
 /// The macros a proc-macro crate defines (read from its root file)
 #[derive(Debug, Default, PartialEq)]
 pub struct Macros {
@@ -175,6 +177,72 @@ pub fn macros_of(src: &str) -> Macros {
         k = j + 1;
     }
     m
+}
+
+pub(crate) struct WorkerEntry {
+    pub name: String,
+    pub function: String,
+    pub kind: Kind,
+}
+
+fn worker_kind(tk: &Toks<'_>, k: usize) -> Option<Kind> {
+    if (tk.text(k), tk.text(k + 1)) != ("#", "[") {
+        return None;
+    }
+    match tk.text(k + 2) {
+        "proc_macro_derive" if tk.text(k + 3) == "(" => Some(Kind::Derive),
+        "proc_macro_attribute" => Some(Kind::Attr),
+        "proc_macro" => Some(Kind::Bang),
+        _ => None,
+    }
+}
+
+/// Lower proc-macro declarations to ordinary functions and retain their exports for dispatch.
+pub(crate) fn worker_input(src: &str, cfg: &zust_core::cfg::CfgSet) -> Result<(String, Vec<WorkerEntry>), String> {
+    let original = Toks::new(src);
+    let has_template = (0..original.t.len()).any(|k| {
+        original.text(k) == "macro_rules" && original.text(k + 1) == "!"
+            && matches!(original.text(k + 3), "{" | "[" | "(")
+            && (k + 4..original.close_of(k + 3)).any(|i| worker_kind(&original, i).is_some())
+    });
+    // Only emitted declarations are exports. Other workers retain their normal expansion order.
+    let expanded = if has_template { zust_core::macros::expand_cfg(src, Some(cfg))? } else { None };
+    let tk = expanded.as_deref().map_or(original, Toks::new);
+    let mut removes = vec![];
+    let mut entries: Vec<WorkerEntry> = vec![];
+    for k in 0..tk.t.len() {
+        let Some(kind) = worker_kind(&tk, k) else { continue };
+        let end = tk.close_of(k + 1);
+        let mut f = end + 1;
+        while tk.text(f) == "#" && tk.text(f + 1) == "[" {
+            f = tk.close_of(f + 1) + 1;
+        }
+        if tk.text(f) == "pub" {
+            f += 1;
+        }
+        if tk.text(f) != "fn" || !tk.ident(f + 1) {
+            return Err(format!("`{}` must declare a worker function", tk.text(k + 2)));
+        }
+        let function = tk.text(f + 1).to_string();
+        let name = if kind == Kind::Derive {
+            tk.name(k + 4).ok_or("derive is missing its exported name")?.0
+        } else {
+            plain(&function).to_string()
+        };
+        if entries.iter().any(|entry| entry.kind == kind && entry.name == name) {
+            return Err(format!("duplicate worker export `{}`", kind.worker_export(&name)));
+        }
+        entries.push(WorkerEntry { name, function, kind });
+        removes.push(tk.t[k].1..tk.t[end].2);
+    }
+    if entries.is_empty() {
+        return Err("the experimental worker requires at least one proc-macro export".into());
+    }
+    let mut lowered = expanded.unwrap_or_else(|| src.to_string());
+    for range in removes.into_iter().rev() {
+        lowered.replace_range(range, "");
+    }
+    Ok((lowered, entries))
 }
 
 /// The stub library: a `compile_error!` macro for each function-like macro

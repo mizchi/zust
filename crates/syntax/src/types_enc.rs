@@ -132,6 +132,7 @@ crate::enc_struct!(SigSyn {
     symbol,
     is_extern,
     extern_rust,
+    foreign_abi,
     variadic,
     is_main,
     impl_of,
@@ -151,6 +152,7 @@ crate::enc_struct!(SigSyn {
     own_unsized,
     hr_outlives,
     track_caller,
+    opaque_static,
 });
 crate::enc_struct!(RSigSyn { lts, slots, outlives, ty_outlives, outer, self_slots, derived, derived_ty, ret_proj });
 crate::enc_struct!(RImplSyn { lts, self_slots, outlives, ty_outlives, free, wf_pairs, wf_vague, trait_lts, self_paths });

@@ -1,0 +1,1 @@
+3:31: closure may outlive the current function, but it borrows `b`, which is owned by the current function (E0373)

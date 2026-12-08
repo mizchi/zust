@@ -1,0 +1,25 @@
+customer 1 Ada tier=Gold tags=1 billing=false
+customer 2 Grace tier=Basic tags=0 billing=true
+customer 3 Linus tier=StaffMember tags=2 billing=false
+product TEE-01 Usd InStock { quantity: 40 } color=red organic=true sizes=[S,M,L] weight=0.2
+product MUG-02 Eur Backorder { days: 14 } 
+product CAP-03 Jpy Discontinued color=blue
+order o-100 Paid items=1 total=3599 events=2
+order o-101 Shipped items=2 total=2999 events=0
+order o-102 Cancelled items=0 total=0 events=0
+command create for 1: 1 items
+command cancel o-101: customer request
+command restock MUG-02 +25
+command tier 2 -> Silver
+settings page_size=25 flags=2 rates=2
+customers: 648 bytes, 968 pretty, checksum 02db86af0aed1493
+products: 473 bytes, 784 pretty, checksum dcfc42fd9c063f16
+orders: 945 bytes, 1786 pretty, checksum 1c689bf224913c7b
+commands: 318 bytes, 632 pretty, checksum 61ec2cc155ad7cd3
+settings: 160 bytes, 270 pretty, checksum a7c987463ea77663
+warehouses: 115 bytes, 233 pretty, checksum e31e89519ca93018
+page: 986 bytes, 2036 pretty, checksum 98890778f263cd9d
+error: 118 bytes, 160 pretty, checksum 62be8f5c3a5a2df4
+rejected: true
+value: status="PAID" first sku="TEE-01"
+done

@@ -1,0 +1,16 @@
+a before 0
+b before 0
+a after 0
+a before 1
+b after 0
+b before 1
+a after 1
+a before 2
+b after 1
+task 1 ready 10 in round 2
+a after 2
+task 0 ready 30 in round 3
+c before 0
+d before 0
+d after 0
+done [Some(30), Some(10)]

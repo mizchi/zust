@@ -1,0 +1,345 @@
+//! The dependency fn bodies a workspace crate's build leaves out.
+//!
+//! A crate's build reads its dependencies' interfaces whole, but compiles the bodies of only the generic fns it calls.
+//! After a build, the bodies of the dependency fns no compiled fn called or referenced are recorded
+//! (`<crate>.bodies`, next to the crate's object). The next build of the crate replaces those bodies with
+//! `stub::DROPPED_BODY` before the text is prepared (Session::ws_source), so that every stage reads less. A fn the
+//! crate's code starts calling makes that build fail; it is then built again with every body
+//! (Session::build_one), and the record is written again.
+//!
+//! A fn is placed by its dependency's name, the line of its `fn` in the dependency's interface text, and its number
+//! among the fns of that line (stub::drop_bodies_with_spans). The places of a dependency count only while its
+//! interface text is the one they were recorded from: the record keeps each one's fingerprint.
+//! `ZUSTC_DROP_BODIES=0` turns it off.
+
+use super::*;
+
+/// The bodies to leave out of one crate's dependencies, by the dependency's name
+#[derive(Clone, Debug, Default)]
+pub(super) struct BodyRecord {
+    pub(super) deps: FxMap<String, DepBodies>,
+}
+
+/// One dependency's: the fingerprint of the interface text the places were recorded from, the places of the bodies to
+/// leave out (place()), and those of the bodies a build left out and needed (kept from then on: one read without
+/// being compiled, as the body of a fn whose `impl Trait` it returns is). `keep_all`: such a build's error was not
+/// in a body it left out
+#[derive(Clone, Debug, Default)]
+pub(super) struct DepBodies {
+    pub(super) fp: Key,
+    pub(super) drop: FxSet<u64>,
+    pub(super) keep: FxSet<u64>,
+    pub(super) keep_all: bool,
+}
+
+/// How many bodies of one dependency may be found needed before none of its bodies is left out
+const MAX_KEEP: usize = 16;
+
+/// The record's first line (another one, from another version, is read as empty)
+const HEADER: &str = "zust dropped bodies 1";
+
+/// A fn's place as a key: the line of its `fn` (0-based, in its dependency's interface text) and its number on the line
+pub(super) fn place(line: u32, ordinal: u32) -> u64 {
+    (line as u64) << 32 | ordinal as u64
+}
+
+/// Whether builds leave out bodies (`ZUSTC_DROP_BODIES=0` turns it off)
+pub(super) fn enabled() -> bool {
+    std::env::var_os("ZUSTC_DROP_BODIES").is_none_or(|v| v != "0")
+}
+
+/// The fingerprint of a dependency's interface text
+pub(super) fn text_fp(t: &str) -> Key {
+    let mut h = KeyHasher::new();
+    h.add("bodies-1");
+    h.add(t);
+    h.finish()
+}
+
+/// The line (of the combined source) an error of the analysis or the codegen is at: `line:col: message`
+pub(super) fn err_line(e: &str) -> Option<usize> {
+    let d = e.find(|c: char| !c.is_ascii_digit())?;
+    (d > 0 && e[d..].starts_with(':')).then(|| e[..d].parse().ok()).flatten()
+}
+
+/// Whether a build that left bodies out and failed with an error at the combined source's `line` may have needed
+/// one: an error not in the crate's own `own_lines` lines (in a dependency's, where a body left out is, or at no
+/// line). An error in the crate's own lines is its own: the bodies left out are not compiled, and those it reads
+/// without compiling (stub::drop_bodies_with_spans) are kept, so it is the error a build with every body gives, shown
+/// without building again
+pub(super) fn may_need_a_body(line: Option<usize>, own_lines: usize) -> bool {
+    line.is_none_or(|l| l > own_lines)
+}
+
+impl BodyRecord {
+    /// The record at p (empty when there is none or it cannot be read)
+    pub(super) fn read(p: &std::path::Path) -> BodyRecord {
+        let mut rec = BodyRecord::default();
+        let Ok(t) = std::fs::read_to_string(p) else { return rec };
+        let mut lines = t.lines();
+        if lines.next() != Some(HEADER) {
+            return rec;
+        }
+        let mut cur: Option<&mut DepBodies> = None;
+        for l in lines {
+            if let Some(h) = l.strip_prefix('=') {
+                let mut f = h.split('\t');
+                cur = match (f.next(), f.next().and_then(|x| u128::from_str_radix(x, 16).ok())) {
+                    (Some(name), Some(fp)) => Some(rec.deps.entry(name.to_string()).or_insert(DepBodies { fp, ..DepBodies::default() })),
+                    _ => None,
+                };
+                continue;
+            }
+            let Some(d) = cur.as_deref_mut() else { continue };
+            let (kept, l) = match l.strip_prefix('!') {
+                Some(r) => (true, r),
+                None => (false, l),
+            };
+            if kept && l == "*" {
+                d.keep_all = true;
+                continue;
+            }
+            let mut f = l.split('\t');
+            if let (Some(line), Some(o)) = (f.next().and_then(|x| x.parse().ok()), f.next().and_then(|x| x.parse().ok())) {
+                if kept { &mut d.keep } else { &mut d.drop }.insert(place(line, o));
+            }
+        }
+        rec
+    }
+
+    /// The places of the bodies to leave out of the dependency `name`, if its interface text (of fingerprint fp) is
+    /// the one they were recorded from
+    pub(super) fn places(&self, name: &str, fp: Key) -> Option<&FxSet<u64>> {
+        self.deps.get(name).filter(|d| d.fp == fp && !d.keep_all && !d.drop.is_empty()).map(|d| &d.drop)
+    }
+
+    /// A build that left out this record's bodies failed and succeeded with all of them, at `line` (of the combined
+    /// source, whose dependencies' texts start at `ranges`' lines, as `deps` names them): the bodies that left out
+    /// may have made the error, kept from then on. Those whose `fn` is on the last line with one before `line`, in its
+    /// dependency (the error of a body left out is in its first line); all the bodies of every dependency when the
+    /// error is not in a dependency's lines
+    pub(super) fn needed(&self, line: Option<usize>, deps: &[String], ranges: &[(u32, u32, Vec<usize>, u32)]) -> BodyRecord {
+        let mut out = BodyRecord::default();
+        let at = line.and_then(|l| ranges.iter().position(|r| (r.0 as usize) <= l && l < r.1 as usize).map(|k| (k, l - ranges[k].0 as usize)));
+        for (name, d) in &self.deps {
+            let mut n = DepBodies { fp: d.fp, ..DepBodies::default() };
+            match at {
+                Some((k, l)) if deps.get(k) == Some(name) => {
+                    let last = d.drop.iter().map(|&p| p >> 32).filter(|&pl| pl <= l as u64).max();
+                    n.keep = d.drop.iter().copied().filter(|&p| Some(p >> 32) == last).collect();
+                    n.keep_all = last.is_none();
+                }
+                Some(_) => {}
+                None => n.keep_all = !d.drop.is_empty(),
+            }
+            out.deps.insert(name.clone(), n);
+        }
+        out
+    }
+
+    /// The record of a build (the bodies it reached none of) made the one to write, from the record the build read
+    /// (`old`) and the bodies it found it needed (`needed`). For a dependency whose interface text is the one `old`
+    /// was recorded from, the bodies to leave out are only those `old` left out too: the set only shrinks, so that a
+    /// build after it reads the same text and selects the same prelude items, its fns' keys those of the fns the last
+    /// one compiled (an edit that stops calling a fn would otherwise change them all). The bodies `old` and `needed`
+    /// keep are kept
+    pub(super) fn settle(&mut self, old: &BodyRecord, needed: &BodyRecord) {
+        for (name, d) in &mut self.deps {
+            if let Some(o) = old.deps.get(name).filter(|o| o.fp == d.fp) {
+                d.drop.retain(|p| o.drop.contains(p));
+                d.keep_all |= o.keep_all;
+                d.keep.extend(o.keep.iter().copied());
+            }
+            if let Some(n) = needed.deps.get(name).filter(|n| n.fp == d.fp) {
+                d.keep_all |= n.keep_all;
+                d.keep.extend(n.keep.iter().copied());
+            }
+            // (a dependency whose bodies keep being needed one after another: none of them left out)
+            d.keep_all |= d.keep.len() > MAX_KEEP;
+            let keep = &d.keep;
+            d.drop.retain(|p| !keep.contains(p));
+        }
+    }
+
+    /// Writes the record to p (whole or not at all: a build that stops part way leaves the record before it)
+    pub(super) fn write(&self, p: &std::path::Path) {
+        let mut out = String::from(HEADER);
+        out.push('\n');
+        let mut names: Vec<&String> = self.deps.keys().collect();
+        names.sort();
+        let sorted = |s: &FxSet<u64>| {
+            let mut v: Vec<u64> = s.iter().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        for name in names {
+            let d = &self.deps[name];
+            out.push_str(&format!("={name}\t{:032x}\n", d.fp));
+            if d.keep_all {
+                out.push_str("!*\n");
+                continue;
+            }
+            for x in sorted(&d.keep) {
+                out.push_str(&format!("!{}\t{}\n", x >> 32, x & 0xffff_ffff));
+            }
+            for x in sorted(&d.drop) {
+                out.push_str(&format!("{}\t{}\n", x >> 32, x & 0xffff_ffff));
+            }
+        }
+        let tmp = p.with_extension("bodies.tmp");
+        if std::fs::write(tmp.as_path(), out).is_ok() && std::fs::rename(tmp.as_path(), p).is_err() {
+            let _ = std::fs::remove_file(tmp.as_path());
+        }
+    }
+}
+
+impl Session {
+    /// After a workspace crate's codegen: the record of the dependency fns with a body that no compiled fn called or
+    /// referenced (its calls, its vtables' slots, the fn pointers in its data), for the next build to leave out
+    /// (CrateCtx::body_record). Which of them are kept anyway is stub::drop_bodies_with_spans's
+    pub(super) fn record_bodies(&mut self, a: &Analysis, insts: &Insts, blobs: &FxMap<u32, Blob>) {
+        use crate::lexer::ItemKind;
+        let Some(fps) = &self.ctx.dep_fps else { return };
+        if self.ctx.dep_ranges.is_empty() {
+            return;
+        }
+        let items = &a.items;
+        let n = items.len().min(a.prog.prelude_from as usize);
+        let mut reached = vec![false; n];
+        let mut mark = |f: u32| {
+            if let Some(&Some(ii)) = a.prog.item_of.get(insts.body_of(f) as usize) {
+                if let Some(x) = reached.get_mut(ii as usize) {
+                    *x = true;
+                }
+            }
+        };
+        for (&id, b) in blobs {
+            mark(id);
+            for f in super::build::blob_fns(b) {
+                if f != u32::MAX && crate::acg::vt_lit(f).is_none() && (f as usize) < a.prog.names.len() {
+                    mark(f);
+                }
+            }
+        }
+        let src = &a.src;
+        let word = |&(s0, e0): &(u32, u32)| src.get(s0 as usize..e0 as usize).unwrap_or("");
+        let marks = crate::prep::hoist_marks(src);
+        // (each dependency fn item's line (of its `fn`, in the combined source) and place in it; an item moved out
+        // of a fn's body is not one (the interface text has it in the body))
+        let mut on_line: FxMap<usize, Vec<(usize, usize)>> = FxMap::default();
+        for (ii, it) in items.iter().enumerate().take(n) {
+            if !a.ext_items.get(ii).copied().unwrap_or(false) || !matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
+                continue;
+            }
+            if crate::prep::hoisted_at(&marks, it.line).is_some() {
+                continue;
+            }
+            // (`fn` and a name: `fn(u8)` is a type)
+            let Some(w) = it.idents.iter().find(|w| word(w) == "fn" && src.get(w.1 as usize..).is_some_and(|r| r.trim_start().starts_with(|c: char| c.is_alphabetic() || c == '_'))) else { continue };
+            let pos = w.0 as usize;
+            let line = it.line + src.get(it.start..pos).map_or(0, |t| t.matches('\n').count());
+            on_line.entry(line).or_default().push((pos, ii));
+        }
+        let mut rec = BodyRecord::default();
+        for (line, mut v) in on_line {
+            v.sort_unstable();
+            for (o, &(_, ii)) in v.iter().enumerate() {
+                if reached[ii] || !src.get(items[ii].start..items[ii].end).unwrap_or("").trim_end().ends_with('}') {
+                    continue;
+                }
+                let Some(k) = self.ctx.dep_ranges.iter().position(|r| (r.0 as usize) <= line && line < r.1 as usize) else { continue };
+                let (Some(name), Some(Some(fp))) = (self.ctx.deps.get(k), fps.get(k)) else { continue };
+                let at = self.ctx.dep_ranges[k].0 as usize;
+                rec.deps.entry(name.clone()).or_insert(DepBodies { fp: *fp, ..DepBodies::default() }).drop.insert(place((line - at) as u32, o as u32));
+            }
+        }
+        // (a dependency none of whose bodies is left out: its fingerprint, so that the next build reads it as recorded)
+        for (k, fp) in fps.iter().enumerate() {
+            if let (Some(fp), Some(name)) = (fp, self.ctx.deps.get(k)) {
+                rec.deps.entry(name.clone()).or_insert(DepBodies { fp: *fp, ..DepBodies::default() });
+            }
+        }
+        self.ctx.body_record = Some(rec);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dep(fp: &str, drop: &[(u32, u32)]) -> DepBodies {
+        DepBodies { fp: text_fp(fp), drop: drop.iter().map(|&(l, o)| place(l, o)).collect(), ..DepBodies::default() }
+    }
+
+    #[test]
+    fn record_round_trip() {
+        let dir = std::env::temp_dir().join(format!("zust-bodies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("app.bodies");
+        let mut rec = BodyRecord::default();
+        rec.deps.insert("serde".into(), dep("a", &[(3, 0), (3, 2), (70, 1)]));
+        let mut m = dep("b", &[(1, 0)]);
+        m.keep.insert(place(9, 0));
+        rec.deps.insert("memchr".into(), m);
+        rec.deps.insert("itoa".into(), DepBodies { fp: text_fp("c"), keep_all: true, ..DepBodies::default() });
+        rec.write(&p);
+        let back = BodyRecord::read(&p);
+        assert_eq!(back.places("serde", text_fp("a")).map(|s| s.len()), Some(3));
+        assert!(back.places("serde", text_fp("a")).unwrap().contains(&place(3, 2)));
+        // (another text: its places count no more)
+        assert!(back.places("serde", text_fp("a2")).is_none());
+        assert!(back.places("memchr", text_fp("b")).is_some_and(|s| s.contains(&place(1, 0)) && !s.contains(&place(9, 0))));
+        assert!(back.deps["memchr"].keep.contains(&place(9, 0)));
+        assert!(back.places("itoa", text_fp("c")).is_none() && back.deps["itoa"].keep_all);
+        // (a record of another version is empty)
+        std::fs::write(&p, "zust dropped bodies 0\n=serde\t00\n3\t0\n").unwrap();
+        assert!(BodyRecord::read(&p).deps.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A body left out and needed is kept by the records after it, while its dependency's text is the same
+    #[test]
+    fn needed_bodies_are_kept() {
+        let mut used = BodyRecord::default();
+        used.deps.insert("serde".into(), dep("a", &[(3, 0), (3, 1), (10, 0)]));
+        used.deps.insert("memchr".into(), dep("b", &[(5, 0)]));
+        // (serde's text from line 100 of the combined source, memchr's from 200)
+        let ranges = vec![(100, 150, vec![], 0), (200, 260, vec![], 0)];
+        let deps = vec!["serde".to_string(), "memchr".to_string()];
+        // (the error two lines below serde's fns of line 3)
+        let need = used.needed(Some(105), &deps, &ranges);
+        assert_eq!(need.deps["serde"].keep.len(), 2);
+        assert!(need.deps["memchr"].keep.is_empty() && !need.deps["memchr"].keep_all);
+        // (the next build records the same bodies again; those needed stay in)
+        let mut next = BodyRecord::default();
+        next.deps.insert("serde".into(), dep("a", &[(3, 0), (3, 1), (10, 0)]));
+        next.deps.insert("memchr".into(), dep("b", &[(5, 0)]));
+        next.settle(&used, &need);
+        assert_eq!(next.places("serde", text_fp("a")).map(|s| s.len()), Some(1));
+        // (and after that, from the record it wrote)
+        let mut third = BodyRecord::default();
+        third.deps.insert("serde".into(), dep("a", &[(3, 0), (3, 1), (10, 0)]));
+        third.settle(&next, &BodyRecord::default());
+        assert_eq!(third.places("serde", text_fp("a")).map(|s| s.len()), Some(1));
+        // (a body no longer reached is not left out while the text is the same: the set only shrinks)
+        let mut more = BodyRecord::default();
+        more.deps.insert("serde".into(), dep("a", &[(3, 0), (3, 1), (10, 0), (20, 0)]));
+        more.settle(&third, &BodyRecord::default());
+        assert!(more.places("serde", text_fp("a")).is_some_and(|s| s.len() == 1 && !s.contains(&place(20, 0))));
+        // (a new text of serde: its places are recorded afresh)
+        let mut new_text = BodyRecord::default();
+        new_text.deps.insert("serde".into(), dep("a2", &[(3, 0), (3, 1)]));
+        new_text.settle(&next, &BodyRecord::default());
+        assert_eq!(new_text.places("serde", text_fp("a2")).map(|s| s.len()), Some(2));
+        // (an error in the crate's own lines: every dependency's bodies kept)
+        let need = used.needed(Some(20), &deps, &ranges);
+        assert!(need.deps.values().all(|d| d.keep_all));
+        assert_eq!(err_line("105:8: cannot infer"), Some(105));
+        // (an error in the crate's own lines (here 1..=50) is its own; one in a dependency's, or at no line, may need
+        // a body)
+        assert!(!may_need_a_body(Some(20), 50));
+        assert!(may_need_a_body(Some(105), 50));
+        assert!(may_need_a_body(None, 50));
+        assert_eq!(err_line("crate `x`: 105:8"), None);
+    }
+}

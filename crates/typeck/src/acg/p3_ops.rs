@@ -66,6 +66,15 @@ impl Cx<'_> {
         }
     }
 
+    /// sid's type has an inherent method `m` of `self` beside its other impls' (`impl S { fn add(&self, u8) }` beside
+    /// `impl Add for S`): an operator's desugared call then names its trait (Program::self_method_at)
+    fn inherent_beside(&self, sid: u32, m: &str) -> bool {
+        let key = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        self.prog.overloads.get(&key).is_some_and(|g| {
+            g.iter().any(|&c| self.prog.sigs[c as usize].has_self && self.prog.sigs[c as usize].impl_trait.is_none())
+        })
+    }
+
     pub(crate) fn unary(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Unary(op, x, _) = e else { unreachable!() };
         let op = op.as_str();
@@ -75,6 +84,10 @@ impl Cx<'_> {
             if self.prog.method(sid, m).is_some() {
                 let ne = mcall(paren(x), m, vec![]);
                 let ne = self.keep_expr(ne);
+                // (the operator's trait where an inherent `neg(&self)` is a candidate too, as binary ones do)
+                if self.inherent_beside(sid, m) {
+                    self.explicit_traits.insert(ne as *const Expr as usize, if op == "-" { "Neg" } else { "Not" }.to_string());
+                }
                 return self.expr(ne, expected);
             }
         }
@@ -369,6 +382,29 @@ impl Cx<'_> {
             let Some(value) = value else { return Ok((None, Ty::Never)) };
             return self.call_fn(id, Some((value, ty)), &[right], None, expected, self.op_pos(e));
         }
+        // (a number's compound assignment by the program's impl, `impl RemAssign<&BigUint> for u32` (num-bigint):
+        // `x %= &b` as its method, `x.rem_assign(&b)`)
+        if assign && !self.prog.primitive_binary_operators.is_empty()
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float())
+            && let Some(rhs) = self.peek(right)
+            && self.prog.primitive_binary_operator(lhs, rhs, &format!("{op}=")).is_some()
+        {
+            let m = match op {
+                "+" => "add_assign",
+                "-" => "sub_assign",
+                "*" => "mul_assign",
+                "/" => "div_assign",
+                "%" => "rem_assign",
+                "&" => "bitand_assign",
+                "|" => "bitor_assign",
+                "^" => "bitxor_assign",
+                "<<" => "shl_assign",
+                _ => "shr_assign",
+            };
+            let method = self.keep_expr(mcall(paren(left), m, vec![right.clone()]));
+            self.bk.op_assign_call = method as *const Expr as usize;
+            return self.expr(method, expected);
+        }
         // Operator overloading (`impl Add for V` / String + &str): `a.add(b)` / `a.add_assign(b)`
         if let Some(Ty::Struct(sid)) = left_ty {
             let (m, trait_name) = match (op, assign) {
@@ -406,6 +442,23 @@ impl Cx<'_> {
                 }
                 if has_method {
                     let method = self.keep_expr(method);
+                    // (the operator's trait, not an inherent method of the name: `a + b` with `impl ops::Add for AsciiSet`
+                    // beside `impl AsciiSet { const fn add(&self, u8) }` (percent-encoding) is Add's)
+                    let tr = trait_name.map(str::to_string).unwrap_or_else(|| {
+                        let base = m.strip_suffix("_assign").unwrap_or(m);
+                        let cap = match base {
+                            "bitand" => "BitAnd".to_string(),
+                            "bitor" => "BitOr".to_string(),
+                            "bitxor" => "BitXor".to_string(),
+                            b => b[..1].to_ascii_uppercase() + &b[1..],
+                        };
+                        format!("{cap}Assign")
+                    });
+                    // (only where an inherent method of the name is a candidate too: among the trait's own impls
+                    // (`Add<usize>` / `Add<LengthHint>`) the ordinary choice by the operands stays)
+                    if self.inherent_beside(sid, m) {
+                        self.explicit_traits.insert(method as *const Expr as usize, tr);
+                    }
                     // A compound assignment reserves its mutable borrow while evaluating the right operand.
                     if assign {
                         self.bk.op_assign_call = method as *const Expr as usize;
@@ -630,10 +683,16 @@ impl Cx<'_> {
             l = tmp;
         }
         let rhint = if is_shift { self.peek(right) } else { deref_num(Some(lt)) };
-        // (`v < (1, 5)` / `v == 2`: a literal right side expects R of the left type's `PartialOrd<R>` / `PartialEq<R>`)
+        // A literal on the right can use the type from PartialOrd<R> or PartialEq<R>.
         let rhint = match op {
-            "<" | "<=" | ">" | ">=" => self.rhs_hint_from_impls(&self.prog.pord.clone(), lt, right).or(rhint),
-            "==" | "!=" => self.rhs_hint_from_impls(&self.prog.peq.clone(), lt, right).or(rhint),
+            "<" | "<=" | ">" | ">=" => self.rhs_hint_from_impls(&self.prog.pord, lt, right)
+                .or_else(|| match lt {
+                    Ty::Struct(id) => self.prog.structs[id as usize].placeholder.as_deref()
+                        .and_then(|bounds| self.placeholder_order_rhs(bounds, None)),
+                    _ => None,
+                })
+                .or(rhint),
+            "==" | "!=" => self.rhs_hint_from_impls(&self.prog.peq, lt, right).or(rhint),
             _ => rhint,
         };
         // (string / byte string literals keep their own type (`v == b"crate"`: v's Vec<u8> is not the expected type))
@@ -799,6 +858,13 @@ impl Cx<'_> {
                 let c = c.unwrap();
                 let e = self.ord_code_test(c, op);
                 return Ok((Some(e), Ty::Bool));
+            }
+            if let Ty::Struct(id) = lt
+                && let Some(bounds) = self.prog.structs[id as usize].placeholder.as_deref()
+                && self.placeholder_order_rhs(bounds, Some(rt)).is_some()
+            {
+                // Generic bodies checked with placeholders are never executed.
+                return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
             }
         }
         // Ordering of `&str` / `String`: the prelude's __exr_str_cmp
@@ -1080,6 +1146,27 @@ impl Cx<'_> {
                 self.b.ins().bor(x, y)
             }
         }
+    }
+
+    /// An explicit PartialOrd bound matching `want`, or a unique RHS type for inference.
+    #[cold]
+    fn placeholder_order_rhs(&self, bounds: &[String], want: Option<Ty>) -> Option<Ty> {
+        let mut found = None;
+        for bound in bounds {
+            if let Some((name, args)) = crate::ast_summary::bound_args(bound)
+                && name == "PartialOrd"
+                && let [rhs] = args.as_slice()
+                && let Ok(rhs) = self.prog.resolve_env(rhs, &self.env)
+            {
+                match want {
+                    Some(ty) if ty == rhs => return Some(rhs),
+                    Some(_) => continue,
+                    None if found.is_some_and(|ty| ty != rhs) => return None,
+                    None => found = Some(rhs),
+                }
+            }
+        }
+        found
     }
 
     /// The R of lt's comparison impls that fits the right side's shape (literal, tuple, array), if exactly one does
@@ -1747,36 +1834,23 @@ impl Cx<'_> {
 
     /// Builds an enum value by writing the tag and each field to a temporary. args is (field index, expression)
     pub(crate) fn variant_value(&mut self, sid: u32, vi: usize, args: &[(usize, &Expr)], expected: Option<Ty>) -> R<V> {
-        let sid = self.cow_of_str(sid, args, expected).unwrap_or(sid);
+        let sid = self.prog.specialized_cow_variant(sid, expected)
+            .or_else(|| {
+                if self.prog.struct_index.get("Cow") != Some(&self.prog.base_of(sid)) {
+                    return None;
+                }
+                let argument = args.first()?.1;
+                // The argument's own type precedes an inferred slice coercion.
+                let ty = self.peek_syn(argument).or_else(|| self.peek(argument))?;
+                let infer_sized = self.adt_targs.as_ref().is_none_or(|types| types.iter().all(Option::is_none));
+                self.prog.cow_variant_from_arg(sid, vi, expected, ty, infer_sized)
+            })
+            .unwrap_or(sid);
         let r = self.adt_value(sid, Some(vi), args, expected, SP);
         if let Ok((_, t)) = &r {
             self.rg_variant(*t, vi, args);
         }
         r
-    }
-
-    /// `Cow::Borrowed(s)` / `Cow::Owned(s)` of a `Cow<str>` (the expected type, or an argument `&str` / `String`):
-    /// prelude's `__CowStr`, whose variants are in the same order. Prelude's `Cow<T>` stands for `Cow<[T]>` only
-    pub(crate) fn cow_of_str(&self, sid: u32, args: &[(usize, &Expr)], expected: Option<Ty>) -> Option<u32> {
-        let cow = *self.prog.struct_index.get("Cow")?;
-        if self.prog.base_of(sid) != cow {
-            return None;
-        }
-        let cs = *self.prog.struct_index.get("__CowStr")?;
-        match expected {
-            Some(Ty::Struct(e)) if e == cs => return Some(cs),
-            // (an instance inference settled on; `Cow<T0>` or the definition itself, still open, says nothing)
-            Some(t @ Ty::Struct(e)) if self.prog.base_of(e) == cow && e != cow && !self.prog.has_param(t) => return None,
-            _ => {}
-        }
-        let string = self.prog.struct_index.get("String").copied();
-        // (the argument's own type first: inference may have unified it with the slice `Cow`'s field)
-        let a = args.first()?.1;
-        match self.peek_syn(a).or_else(|| self.peek(a))? {
-            Ty::Ref(_, Ty::Str) => Some(cs),
-            Ty::Struct(s) if Some(s) == string => Some(cs),
-            _ => None,
-        }
     }
 
     /// Builds a struct (vi = None) / enum variant (vi = Some) value in a temporary. args is (field index,
@@ -1785,6 +1859,8 @@ impl Cx<'_> {
         if !self.rg.on && !self.prog.adt_regions.is_empty() {
             self.rg_adt_on(self.prog.base_of(base));
         }
+        // (an unannotated `let`'s initializer (`let p = P(v);`): its expected type is only what inference found)
+        let let_hint = std::mem::take(&mut self.bk.exp_hint);
         // (where the return value is written: not passed to calls inside the field expressions)
         let hint = self.dst_hint.take();
         // (nor the object a `Box::new(..)` argument is coerced to: that binds the boxed value's own type, not a call's
@@ -1835,18 +1911,39 @@ impl Cx<'_> {
             sol = ta;
         }
         let mut vals = vec![];
+        // (the type arguments the fields before have given, where the expected type is only a hint)
+        let mut hint_sol = (let_hint && inst.is_some()).then(|| sol.clone());
         for &(fi, e) in args {
             let exp = match inst {
                 Some(i) => Some(fields_of(self, i)[fi].1),
                 None => Some(self.prog.dyn_unmarked(self.prog.partial_subst(gen_fields[fi].1, &sol))).filter(|&t| !self.prog.has_param(t)),
             };
+            // (a field whose type is a type parameter not known yet (`P(v)`, `Some(v)`, `(v, 1)`, `P { t: v }` with
+            // v: `&mut T`): no coercion site, so a `&mut` place there is moved, not reborrowed (E0382 when it is used
+            // after), as an argument for a type parameter of a fn is. Also where the expected type is an unannotated
+            // `let`'s, which inference found: no coercion to it)
+            let param_field = if let Some(hint) = &hint_sol {
+                matches!(self.prog.partial_subst(gen_fields[fi].1, hint), Ty::Param(_))
+            } else {
+                exp.is_none() && matches!(self.prog.partial_subst(gen_fields[fi].1, &sol), Ty::Param(_))
+            };
+            let moved = self.bk_on() && param_field && matches!(strip_paren(e), Expr::Path(..) | Expr::Field(..));
+            if moved {
+                self.bk.move_mut_next = true;
+                self.bk.move_mut_hint = exp.is_some();
+            }
+            // (nor for what such a field holds: `(Box::new(v), 1)`, `Some(P(v))`)
+            self.bk.hint_next = param_field;
             let (v, vt) = self.expr(e, exp)?;
             if vt == Ty::Never {
                 return Ok((None, Ty::Never));
             }
+            if let Some(hint) = &mut hint_sol {
+                self.prog.match_ty(gen_fields[fi].1, vt, hint);
+            }
             // (a field's value is a coercion site: a place of a `&mut` where a reference is expected is reborrowed, and
             // the value holds the loan (`S { f: x }` with `f: &i32`, then `*x = 1` while it lives, E0506))
-            if let Some(w @ Ty::Ref(..)) = exp {
+            if let (Some(w @ Ty::Ref(..)), false) = (exp, moved) {
                 self.bk_reborrow_let(e, w);
             }
             if inst.is_none() {
@@ -1866,6 +1963,15 @@ impl Cx<'_> {
             },
         };
         let t = Ty::Struct(inst);
+        // Even a fieldless constructor has to obey the enum's generic parameter bounds.
+        // A struct constructor also needs storage for a sized value before any coercion.
+        if self.user_code && self.inline_depth == 0 {
+            let bad = self.prog.sized_wf(t, 0).or_else(|| self.prog.maybe_unsized(t).then_some(t));
+            if let Some(bad) = bad {
+                let name = crate::traits::display_ty(self.prog, bad);
+                return err(span, format!("the size for values of type `{name}` cannot be known at compilation time (E0277)"));
+            }
+        }
         let a = match hint {
             Some(d) if t == self.ret => d,
             _ => self.temp_fresh(t),
