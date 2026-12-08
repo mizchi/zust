@@ -2544,20 +2544,34 @@ impl Cx<'_> {
     }
 
     /// Context for a generic function item passed to a call under `?`.
-    fn try_operand_hint(&self, operand: &Expr, output: Ty) -> Option<Ty> {
-        if self.prog.has_param(output) || has_hole(self.prog, output) {
-            return None;
-        }
-        let args = match strip_paren(operand) {
+    fn try_operand_hint(&self, operand: &Expr, output: Option<Ty>) -> Option<Ty> {
+        let operand = strip_paren(operand);
+        let args = match operand {
             Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args,
             _ => return None,
         };
+        let inferred = self.lets.get(&(operand as *const Expr as usize)).copied();
+        if output.is_none() && inferred.is_none() {
+            return None;
+        }
         if !args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic())) {
             return None;
         }
         let Ty::Struct(ret) = self.ret else { return None };
         let base = self.prog.base_of(ret);
-        let args = match self.std_struct_name(ret) {
+        let family = self.std_struct_name(ret);
+        // Inference can resolve the operand's error through a unique `From`
+        // impl. Keep that source type when lowering the generic callback.
+        if family == "Result"
+            && let Some(ty @ Ty::Struct(id)) = inferred
+            && self.prog.base_of(id) == base
+            && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
+            && output.is_none_or(|want| self.prog.structs[id as usize].args.first() == Some(&want))
+        {
+            return Some(ty);
+        }
+        let output = output.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))?;
+        let args = match family {
             "Result" => vec![output, Ty::Param(crate::program::HOLE)],
             "Option" => vec![output],
             _ => return None,
@@ -2590,7 +2604,7 @@ impl Cx<'_> {
             let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
             return self.expr(expression, Some(output));
         }
-        let operand_hint = expected.and_then(|output| self.try_operand_hint(texpr, output));
+        let operand_hint = self.try_operand_hint(texpr, expected);
         let Some(place) = self.scrutinee_as(texpr, operand_hint)? else {
             return Ok((None, Ty::Never));
         };
