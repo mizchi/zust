@@ -687,6 +687,21 @@ fn trait_object_alias_needs_indirection_in_a_return_type() {
 }
 
 #[test]
+fn named_array_lengths_require_usize() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, actual) in [
+        ("struct Buffer {\n    bytes: [u8; SIZE],\n}\nconst SIZE: u32 = 2;\nfn main() {}", 2, "u32"),
+        ("const SIZE: bool = true;\nenum Buffer {\n    Bytes([u8; SIZE]),\n}\nfn main() {}", 3, "bool"),
+        ("type Count = u8;\nconst SIZE: Count = 2;\nfn main() { let _ = [0u8; SIZE]; }", 3, "u8"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(&format!("expected `usize`, found `{actual}`"))), "{diagnostics:?}");
+    }
+    let diagnostics = check("type Count = usize;\nconst SIZE: Count = 2;\nstruct Buffer([u8; SIZE]);\nfn main() { let _ = Buffer([0; SIZE]); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn array_lengths_check_const_constructor_literals_before_wrapping() {
     let source = r#"
 struct Word<T>(T);

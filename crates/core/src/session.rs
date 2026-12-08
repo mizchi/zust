@@ -13136,12 +13136,29 @@ fn scope_end(b: &[u8], mut i: usize) -> usize {
 /// Where a part of a fn's signature starts in its item's text, as rustc points at it: `f` the signature (after the
 /// attributes), `p{i}` the `i`th parameter (a receiver itself, another parameter's type), `r` the result's type
 fn sig_part(text: &str, part: &str) -> Option<usize> {
-    if part == "array length" || part.starts_with("discriminant ") {
-        use crate::parse::{ItemKind, Ty};
+    if part.starts_with("array length") || part.starts_with("discriminant ") {
+        use crate::parse::{Fields, ItemKind, Ty};
+        fn field_length<'a>(fields: &'a Fields, name: &str) -> Option<&'a Expr> {
+            let ty = match fields {
+                Fields::Named(fields) => &fields.iter().find(|(field, _)| field == name)?.1,
+                Fields::Tuple(fields) => fields.get(name.parse::<usize>().ok()?)?,
+                Fields::Unit => return None,
+            };
+            let Ty::Array(_, length) = ty else { return None };
+            Some(length)
+        }
         let file = crate::parse::parse_file(text).ok()?;
         let [item] = file.items.as_slice() else { return None };
         let expression = match (&item.kind, part) {
             (ItemKind::Const(_, Some(Ty::Array(_, len)), _) | ItemKind::Static(_, _, Ty::Array(_, len), _), "array length") => len.as_ref(),
+            (ItemKind::Struct(_, _, fields) | ItemKind::Union(_, _, fields), part) => {
+                field_length(fields, part.strip_prefix("array length in field ")?)?
+            }
+            (ItemKind::Enum(_, _, variants), part) if let Some(field) = part.strip_prefix("array length in variant ") => {
+                let (variant, field) = field.split_once(' ')?;
+                let (_, fields, _) = variants.iter().find(|(name, _, _)| name == variant)?;
+                field_length(fields, field)?
+            }
             (ItemKind::Enum(_, _, variants), part) => {
                 let variant = part.strip_prefix("discriminant ")?;
                 let (_, _, discriminant) = variants.iter().find(|(name, _, _)| name == variant)?;
@@ -17504,10 +17521,13 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
     // tell (suggestions/suggest-impl-trait-lifetime.rs))
     // (or by another lifetime, `F: 'a` of a method of `impl<'a> Foo<'a>`: a closure that holds a parameter of the
     // caller's must outlive the region the call gives 'a (E0311, suggestions/lifetimes/missing-lifetimes-in-signature-2.rs))
+    // (not a trait impl's method: a call through a bound is the trait's declaration, whose own bounds are the ones
+    // required (`self.encode_var_ule_as_slices(..)` in EncodeAsVarULE's defaults is not ZeroVec's, of an impl whose
+    // `T: AsULE` is 'static, zerovec), and a call of the impl's on a concrete type is checked with its instance)
     let mut static_fns: Vec<&str> = (0..p.names.len())
         .filter(|&i| {
             let sig = &p.sigs[i];
-            (sig.regions.as_deref().is_some_and(|r| !r.ty_outlives.is_empty()) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with('\'') && b != "'_")))
+            sig.impl_trait.is_none() && (sig.regions.as_deref().is_some_and(|r| !r.ty_outlives.is_empty()) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with('\'') && b != "'_")))
                 && p.item_of[i].is_some_and(|ii| ii < p.prelude_from)
         })
         .map(|i| {
@@ -17529,6 +17549,15 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         {
             continue;
         }
+        // (a fn with a const parameter: a placeholder stands for a type, not for the value its body reads (`N` of
+        // `impl<const N: usize> TinyAsciiStr<N>`, "cannot find value `N`" in tinystr / zerovec). Checked with its
+        // instances only)
+        if sig.generics.iter().any(|(_, bs)| const_parameter_bound(bs)) {
+            if !wanted() {
+                continue;
+            }
+            skipped = true;
+        }
         // (a fn of which instances are made: checked with them. Unless every instance gives a `Copy` type for a
         // parameter its bounds do not make `Copy` (`dup(1u32)` of `fn dup<T>(x: T) -> (T, T) { (x, x) }`): those hide
         // what moving a T does, so the body is checked with placeholders too)
@@ -17546,7 +17575,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                     }))
         };
-        let (recheck, recheck_static, recheck_env) = match made.get(&(id as u32)) {
+        let (recheck, mut recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -17678,6 +17707,12 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             }
             skipped = true;
         }
+        // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
+        // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
+        // "expected PotentialCodePoint, found T" in icu_collections))
+        if calls_bound && !skipped {
+            recheck_static = true;
+        }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
         // the placeholder's too, marked `&` (only placeholder_method reads them: `v.t(..)` of `v: &V`, Self = &V))
         let ref_bounds = |n: &str| -> Vec<String> {
@@ -17712,7 +17747,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 g.recheck.insert(iid);
             }
             if recheck_static {
-                g.recheck_static.insert(iid);
+                g.recheck_static.insert(iid, made.contains_key(&(id as u32)));
             }
             if recheck_env {
                 g.recheck_env.insert(iid);
