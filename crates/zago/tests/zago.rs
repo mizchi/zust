@@ -1923,6 +1923,53 @@ pub fn label(value: Record) -> String {
     assert_eq!(got, want);
 }
 
+#[test]
+fn multiple_versions_of_a_proc_macro_run_like_cargo() {
+    let sc = Scratch::new("versioned-proc-macro");
+    let package = |v| format!("[package]\nname = \"probe\"\nversion = \"{v}.0.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n");
+    let source = |v| format!("extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn value(_: TokenStream) -> TokenStream {{ \"{v}\".parse().unwrap() }}\n");
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+exclude = ["old", "new", "facade"]
+
+[dependencies]
+old = { package = "probe", path = "old" }
+new = { package = "probe", path = "new" }
+facade = { path = "facade" }
+"#),
+        ("src/main.rs", "fn main() { println!(\"{} {} {}\", old::value!(), new::value!(), facade::value!()); }\n"),
+        ("old/Cargo.toml", &package(1)),
+        ("new/Cargo.toml", &package(2)),
+        ("old/src/lib.rs", &source(1)),
+        ("new/src/lib.rs", &source(2)),
+        ("facade/Cargo.toml", "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nprobe = { path = \"../new\" }\n"),
+        ("facade/src/lib.rs", "pub use probe::value;\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let zust_target = sc.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "{err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "{err}");
+    assert_eq!(expected, "1 2 2\n");
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let (ok, actual, err) = zago_no_server(&["run", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
+        assert!(ok, "{err}");
+        assert_eq!(actual, expected);
+    }
+    if zust_core::pm::server_path().is_some() {
+        let (ok, actual, err) = zago(&["run", "--proc-macro-compiler", "rustc"], &manifest, &zust_target);
+        assert!(ok, "{err}");
+        assert_eq!(actual, expected);
+    }
+}
+
 /// Proc macros a library re-exports, through that library under another name: `pub use pm::{answer, Describe};` in
 /// facade, and `f = { package = "facade" }` in the bin, which derives `f::Describe` and, imported, `Describe`, and calls
 /// `f::answer!()` beside a `macro_rules! answer` of its own (which a bare `answer!()` calls)
