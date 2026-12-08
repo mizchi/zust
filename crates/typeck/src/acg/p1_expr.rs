@@ -1415,21 +1415,6 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
-        // `&Vec<T>` → `&[T]`、`&String` → `&str`
-        if let (Some(want @ Ty::Ref(m2, Ty::Slice(_) | Ty::Str)), Some(v), Ty::Ref(m1, Ty::Struct(sid))) = (expected, v, t) {
-            if m1 || !m2 {
-                if let Some((fat, ft)) = self.deref_to_slice(v, *sid, m2) {
-                    let ok = match (want, ft) {
-                        (Ty::Ref(_, Ty::Str), Ty::Ref(_, Ty::Str)) => true,
-                        (Ty::Ref(_, Ty::Slice(we)), Ty::Ref(_, Ty::Slice(fe))) => fe == we,
-                        _ => false,
-                    };
-                    if ok {
-                        return Ok((Some(fat), want));
-                    }
-                }
-            }
-        }
         // `&mut T` → `&T` (`Box<T>` is a `&mut T` too, so it becomes `&T` here)
         if let (Some(want @ Ty::Ref(false, wi)), Ty::Ref(true, gi)) = (expected, t) {
             if wi == gi {
@@ -1622,6 +1607,14 @@ impl Cx<'_> {
             {
                 return Ok((dv, want));
             }
+        }
+        // Vec and String can still coerce to a slice or str after peeling references.
+        if let (Some(want @ Ty::Ref(m2, Ty::Slice(_) | Ty::Str)), Some(v), Ty::Ref(m1, Ty::Struct(sid))) = (expected, dv, dt)
+            && (m1 || !m2)
+            && let Some((fat, ft)) = self.deref_to_slice(v, *sid, m2)
+            && ft == want
+        {
+            return Ok((Some(fat), want));
         }
         if let (Some(want @ Ty::Ref(m, target @ (Ty::Str | Ty::Slice(_)))), Some(v0), Ty::Ref(m1, Ty::Box(inner @ Ty::Struct(sid)))) = (expected, dv, dt)
             && (m1 || !m)
