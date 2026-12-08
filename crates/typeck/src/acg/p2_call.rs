@@ -2942,7 +2942,11 @@ impl Cx<'_> {
                             let (_, ty) = self.expr(recv, Some(source))?;
                             return Ok(self.zero_of(if ty == Ty::Never { ty } else { converted }));
                         }
-                        if let Some(id) = self.prog.method(sid, "from") {
+                        let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
+                        // (a receiver inference has no type of: `T::from(x)` is a T, `std::ffi::OsString::from(name)`)
+                        let rt = rt.or_else(|| self.from_call_ty(recv));
+                        if let Some(id) = self.prog.method(sid, "from").filter(|_| !is_vec || !self.std_vec_from(rt)) {
+                            let id = self.from_for_source(sid, id, rt);
                             // An unsized receiver can be borrowed for From<&T> after autoderef.
                             let recv: &Expr = if self.peek(recv).is_some_and(Ty::is_unsized) {
                                 self.keep_expr(Expr::Ref(false, Box::new(paren(recv.clone()))))
@@ -2953,7 +2957,7 @@ impl Cx<'_> {
                             return self.call_fn(id, None, &args, None, Some(Ty::Struct(sid)), SP);
                         }
                         // (into a Vec: `Vec::from(x)`, by std's impls for x's type)
-                        if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec" && !self.prog.index.contains_key("Vec::from") {
+                        if is_vec && self.std_vec_from(rt) {
                             let written = if self.ann_init == e as *const Expr as usize { target } else { None };
                             if let Some(ne) = self.vec_from(SP, recv, written)? {
                                 return self.expr(ne, target);
@@ -8349,6 +8353,46 @@ impl Cx<'_> {
         }
         let by_implied = !self.prog.adt_regions.is_empty() && sig.params.iter().chain(std::iter::once(&sig.ret)).any(|&t| implies(self.prog, t, k, 0));
         by_outlives || by_trait || by_param || by_implied || bounds.iter().any(|b| b.trim() == "'static")
+    }
+
+    /// Of the struct's `from`s (`id` the one the lookup gives), the one whose parameter takes the source type: clap's
+    /// `impl From<OsStr> for PathBuf` beside the prelude's `From<String>`, for `OsString::from(name).into()`. Else id
+    pub(crate) fn from_for_source(&self, sid: u32, id: u32, source: Option<Ty>) -> u32 {
+        let Some(source) = source.filter(|&t| !self.prog.has_param(t)) else { return id };
+        let key = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        let Some(group) = self.prog.overloads.get(&key).filter(|g| g.len() > 1) else { return id };
+        let takes = |c: u32| self.from_takes(c, source);
+        if takes(id) {
+            return id;
+        }
+        group.iter().copied().find(|&c| takes(c)).unwrap_or(id)
+    }
+
+    /// The type of `T::from(x)` written with T's path (a `From::from`, whose result is Self): T, where T names a type
+    /// with no parameter left open
+    fn from_call_ty(&self, e: &Expr) -> Option<Ty> {
+        let Expr::Call(f, args) = strip_paren(e) else { return None };
+        let Expr::Path(None, path) = strip_paren(f) else { return None };
+        if args.len() != 1 || path.segs.len() < 2 || path.segs.last()?.name != "from" {
+            return None;
+        }
+        let mut owner = path.clone();
+        owner.segs.pop();
+        self.parse_ty(&crate::parse::Ty::Path(None, owner)).ok().filter(|&t| !self.prog.has_param(t) && !matches!(t, Ty::Struct(sid) if self.prog.is_placeholder(sid)))
+    }
+
+    /// Whether `from` fn c's parameter takes a value of type source
+    fn from_takes(&self, c: u32, source: Ty) -> bool {
+        let sig = &self.prog.sigs[c as usize];
+        sig.params.len() == 1 && self.prog.match_ty(sig.params[0], source, &mut vec![None; sig.generics.len()])
+    }
+
+    /// Whether the program's own `From` impls for Vec (`impl From<Str> for Vec<u8>`) leave std's to `Vec::from(x)` of
+    /// an x of this type: none of theirs takes it (a String's bytes, an array's elements)
+    pub(crate) fn std_vec_from(&self, source: Option<Ty>) -> bool {
+        let Some(group) = self.prog.overloads.get("Vec::from").map(|g| g.as_slice())
+            .or_else(|| self.prog.index.get("Vec::from").map(std::slice::from_ref)) else { return true };
+        source.is_some_and(|t| !self.prog.has_param(t) && !group.iter().any(|&c| self.from_takes(c, t)))
     }
 
     /// Program::trait_scopes at this function: the traits of a colliding name in scope where it is (the innermost

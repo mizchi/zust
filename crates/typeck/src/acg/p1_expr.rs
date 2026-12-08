@@ -7812,13 +7812,16 @@ impl Cx<'_> {
                 if self.peek(arg) == Some(want) {
                     return self.expr(arg, Some(want));
                 }
-                if let Some(id) = self.prog.method(sid, "from") {
+                let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
+                let source = self.peek(arg);
+                if let Some(id) = self.prog.method(sid, "from").filter(|_| !is_vec || !self.std_vec_from(source)) {
+                    let id = self.from_for_source(sid, id, source);
                     let args: [&Expr; 1] = [arg];
                     return self.call_fn(id, None, &args, None, Some(want), SP);
                 }
                 // (into a Vec: std's impls by the argument's type, as `Vec::from(x)`; `From::from(cow)` as a
                 // `Vec<u8>`)
-                if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec" && !self.prog.index.contains_key("Vec::from") {
+                if is_vec && self.std_vec_from(source) {
                     if let Some(ne) = self.vec_from(p.pos, arg, Some(want))? {
                         return self.expr(ne, expected);
                     }
