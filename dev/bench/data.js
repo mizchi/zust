@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796747926647,
+  "lastUpdate": 1796747934491,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -232264,6 +232264,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 254.195,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e57acd40d0a0eace335e291005ca6f65c510fb60",
+          "message": "Reject invalid reference-to-pointer casts (#1554)\n\n* Reject invalid reference-to-pointer casts\n\n* Share formatting of invalid reference casts\n\n* Infer the mutable reference returned by Box::leak",
+          "timestamp": "2026-12-09T01:20:57+09:00",
+          "tree_id": "b90f50010512eb50b5a926a0107a13585e8c01a6",
+          "url": "https://github.com/mizchi/zust/commit/e57acd40d0a0eace335e291005ca6f65c510fb60"
+        },
+        "date": 1796747933507,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.568,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.243,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.753,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 33.143,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.251,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.907,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.04,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 416.381,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 250.562,
             "unit": "MiB"
           }
         ]
