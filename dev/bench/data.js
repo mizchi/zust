@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796736605655,
+  "lastUpdate": 1796736612749,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -373357,6 +373357,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/791f33de1a54b4aa976bc1b30cc323a564333878"
         },
         "date": 1796735925984,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.91,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6050,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "98675fda4c98e4037878903daf7052bb5639aed7",
+          "message": "Distinguish method receiver loans from temporary borrows (#1538)\n\nAssociate region constraints with the receiver's autoref when a call's temporary has a separate loan. Cover the recursive Vec::append pattern used by clap_builder.",
+          "timestamp": "2026-12-08T22:13:14+09:00",
+          "tree_id": "bab08072df3f15905eade3a8840b368dbad9d626",
+          "url": "https://github.com/mizchi/zust/commit/98675fda4c98e4037878903daf7052bb5639aed7"
+        },
+        "date": 1796736611711,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
