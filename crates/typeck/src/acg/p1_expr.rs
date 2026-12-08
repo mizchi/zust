@@ -6334,12 +6334,19 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    let written: Option<Vec<Ty>> = ps.iter().map(|(_, t)| t.as_ref().and_then(|t| self.parse_ty(t).ok())).collect();
+                    // Body inference can determine the signature without a written annotation.
+                    // Reference lifetimes are not represented in the inferred function pointer type.
+                    let inferred = |key| self.lets.get(&key).copied().filter(|&ty| !has_ref(ty, 0));
+                    let params: Option<Vec<Ty>> = ps.iter().map(|(pat, ty)| {
+                        ty.as_ref().and_then(|ty| self.parse_ty(ty).ok())
+                            .or_else(|| inferred(pat as *const Pat as usize))
+                    }).collect();
                     let ret = match ret_ann {
                         Some(t) => self.parse_ty(t).ok(),
-                        None => self.peek(e).filter(|t| !matches!(t, Ty::Struct(s) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(*s)))),
+                        None => inferred(c as *const Expr as usize)
+                            .or_else(|| self.peek(e).filter(|t| !matches!(t, Ty::Struct(s) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(*s))))),
                     };
-                    match (written, ret) {
+                    match (params, ret) {
                         (Some(params), Some(ret)) => {
                             if !agree(&mut sig, (params, ret)) {
                                 return None;
