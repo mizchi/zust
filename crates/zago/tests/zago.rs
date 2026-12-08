@@ -325,6 +325,79 @@ pub fn {name}(_: TokenStream) -> TokenStream {{ "{value}u32".parse().unwrap() }}
 }
 
 #[test]
+fn proc_macro_worker_expands_macros_in_host_dependencies() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("nested-proc-macro-workers");
+    let inner = |value| format!(r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {{ "{value}u32".parse().unwrap() }}
+"#);
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+outer = { path = "outer" }
+[workspace]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{}", outer::answer!()); }"#),
+        ("outer/Cargo.toml", r#"[package]
+name = "outer"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+bridge = { path = "../bridge" }
+"#),
+        ("outer/src/lib.rs", r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    bridge::answer().to_string().parse().unwrap()
+}
+"#),
+        ("bridge/Cargo.toml", r#"[package]
+name = "bridge"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+inside = { package = "inner", path = "../inner" }
+"#),
+        ("bridge/src/lib.rs", r#"pub fn answer() -> u32 { inside::answer!() }"#),
+        ("inner/Cargo.toml", r#"[package]
+name = "inner"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+"#),
+        ("inner/src/lib.rs", &inner(42)),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "--offline", "-q"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "42\n");
+    let args = ["run", "--offline", "--time", "--experimental-proc-macro", "outer"];
+    let target = sc.0.join("zust");
+    let (ok, got, err) = zago_no_pm(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+    assert!(err.contains("proc-macro worker inner built by zustc"), "{err}");
+    assert!(err.contains("proc-macro worker outer built by zustc"), "{err}");
+    sc.write(&[("inner/src/lib.rs", &inner(43))]);
+    let (ok, got, err) = zago_no_pm(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, "43\n");
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_function_and_attribute_macros() {
     let sc = Scratch::new("proc-macro-worker-kinds");
     sc.write(&[
