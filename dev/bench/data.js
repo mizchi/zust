@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796700389251,
+  "lastUpdate": 1796700395518,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -358517,6 +358517,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f1bfa67369ed411c165c9f5abf8f6820b11003e8"
         },
         "date": 1796699690499,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1662,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.79,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6041,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f36936b91d4c59772cc4c3306437c7f1c9aa7e4d",
+          "message": "Build nested proc-macro worker dependencies (#1476)",
+          "timestamp": "2026-12-08T12:16:24+09:00",
+          "tree_id": "5154e247d5aa3ca625e641b17fe65ef1b7925696",
+          "url": "https://github.com/mizchi/zust/commit/f36936b91d4c59772cc4c3306437c7f1c9aa7e4d"
+        },
+        "date": 1796700394585,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
