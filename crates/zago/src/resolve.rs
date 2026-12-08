@@ -16,6 +16,7 @@ use crate::platform::Target;
 use crate::semver::{Version, VersionReq};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 type R<T> = Result<T, String>;
 
@@ -53,7 +54,10 @@ pub struct Edge {
 }
 
 #[derive(Clone, Debug)]
-pub struct Graph {
+pub struct Graph(Arc<GraphData>);
+
+#[derive(Debug)]
+pub struct GraphData {
     pub pkgs: Vec<Pkg>,
     /// per package: its locked dependencies, of every kind and platform
     pub edges: Vec<Vec<Edge>>,
@@ -64,6 +68,14 @@ pub struct Graph {
     pub ws_dir: PathBuf,
     /// "1", "2" or "3"
     pub resolver: String,
+}
+
+impl std::ops::Deref for Graph {
+    type Target = GraphData;
+
+    fn deref(&self) -> &GraphData {
+        &self.0
+    }
 }
 
 impl Graph {
@@ -222,7 +234,7 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
             Some("2021") => "2".into(),
             _ => "1".into(),
         });
-    let mut g = Graph { pkgs: vec![], edges: vec![], members: vec![], default_members: vec![], root: None, ws_dir: ws_dir.clone(), resolver };
+    let mut g = GraphData { pkgs: vec![], edges: vec![], members: vec![], default_members: vec![], root: None, ws_dir: ws_dir.clone(), resolver };
     // (locked package → loaded package)
     let mut of_lock: BTreeMap<usize, usize> = BTreeMap::new();
     // (path packages: the directory of each name and version, found through the members' path dependencies)
@@ -324,7 +336,7 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
         g.edges[k] = edges;
     }
     g.edges.resize_with(g.pkgs.len(), Vec::new);
-    Ok(g)
+    Ok(Graph(Arc::new(g)))
 }
 
 /// The locked package a declaration resolved to: among the dependent's locked dependencies, those of the declared
@@ -394,7 +406,7 @@ pub struct NodeState {
 
 #[derive(Clone)]
 pub struct Resolved {
-    pub nodes: BTreeMap<Node, NodeState>,
+    pub nodes: Arc<BTreeMap<Node, NodeState>>,
 }
 
 impl Resolved {
@@ -456,7 +468,7 @@ pub fn features(g: &Graph, o: &Opts) -> Resolved {
             }
         }
     }
-    Resolved { nodes: st.nodes }
+    Resolved { nodes: Arc::new(st.nodes) }
 }
 
 impl St<'_> {

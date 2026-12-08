@@ -576,7 +576,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             });
         }
         if !fallback_workers.is_empty() {
-            let make_fallback = bs.proc_macro_fallbacks();
+            let make_fallback = bs.into_proc_macro_fallbacks();
             for (i, node) in fallback_workers {
                 if let Some(Artifact::Worker { fallback, .. }) = &mut crates[i].proc_macro {
                     *fallback = Some(make_fallback(node));
