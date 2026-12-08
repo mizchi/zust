@@ -538,6 +538,7 @@ check-pass	async-await/in-trait/early-bound-1.rs
 check-pass	async-await/in-trait/early-bound-2.rs
 compile-fail	async-await/in-trait/fn-not-async-err.rs
 check-pass	async-await/in-trait/fn-not-async-err2.rs
+compile-fail	async-await/in-trait/generics-mismatch.rs
 check-pass	async-await/in-trait/hir-hash.rs
 check-pass	async-await/in-trait/implied-bounds.rs
 check-pass	async-await/in-trait/issue-102138.rs
@@ -1850,10 +1851,12 @@ compile-fail	collections/hashmap/hashset_generics.rs
 run-pass	collections/hashset-connected-border-12860.rs
 run-pass	collections/vecdeque-append-operation-54477.rs
 compile-fail	compare-method/bad-self-type.rs
+compile-fail	compare-method/issue-90444.rs
 compile-fail	compare-method/proj-outlives-region.rs
 compile-fail	compare-method/region-extra-2.rs
 compile-fail	compare-method/region-extra.rs
 compile-fail	compare-method/region-unrelated.rs
+compile-fail	compare-method/reordered-type-param.rs
 compile-fail	compare-method/trait-bound-on-type-parameter.rs
 compile-fail	compare-method/traits-misc-mismatch-1.rs
 check-pass	compiletest-self-test/dir.with.dots/test.rs
@@ -1931,6 +1934,7 @@ compile-fail	const-generics/defaults/doesnt_infer.rs
 compile-fail	const-generics/defaults/forward-declared.rs
 compile-fail	const-generics/defaults/intermixed-lifetime.rs
 compile-fail	const-generics/defaults/mismatch.rs
+compile-fail	const-generics/defaults/mismatched_ty_const_in_trait_impl.rs
 compile-fail	const-generics/defaults/param-order-err-pretty-prints-default.rs
 run-pass	const-generics/defaults/repr-c-issue-82792.rs
 compile-fail	const-generics/defaults/self-referential.rs
@@ -2006,6 +2010,7 @@ compile-fail	const-generics/issues/issue-76701-ty-param-in-const.rs
 compile-fail	const-generics/issues/issue-80062.rs
 compile-fail	const-generics/issues/issue-80375.rs
 compile-fail	const-generics/issues/issue-83466.rs
+compile-fail	const-generics/issues/issue-86820.rs
 compile-fail	const-generics/issues/issue-87493.rs
 build-pass	const-generics/issues/issue-97634.rs
 compile-fail	const-generics/lifetime-in-const-param.rs
@@ -3612,6 +3617,7 @@ compile-fail	generic-associated-types/collectivity-regression.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-1.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-2.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-3.rs
+compile-fail	generic-associated-types/const_params_have_right_type.rs
 check-pass	generic-associated-types/construct_with_other_type.rs
 compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
@@ -3968,6 +3974,7 @@ compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit-2.rs
 compile-fail	impl-trait/in-trait/bad-projection-from-opaque.rs
 check-pass	impl-trait/in-trait/box-coerce-span-in-default.rs
 check-pass	impl-trait/in-trait/deep-match-works.rs
+compile-fail	impl-trait/in-trait/deep-match.rs
 compile-fail	impl-trait/in-trait/default-body-type-err-2.rs
 check-pass	impl-trait/in-trait/default-body.rs
 check-pass	impl-trait/in-trait/default-method-binder-shifting.rs
@@ -9053,6 +9060,7 @@ run-pass	traits/early-vtbl-resolution.rs
 run-pass	traits/elaborate-type-region.rs
 compile-fail	traits/error-reporting/ambiguity-in-dropck-err-reporting.rs
 compile-fail	traits/error-reporting/conditionally-implemented-trait-158423.rs
+compile-fail	traits/error-reporting/incompatible-method-multiline.rs
 compile-fail	traits/error-reporting/incomplete-partial-ord-impl.rs
 run-pass	traits/error-trait-object-from-string.rs
 compile-fail	traits/eval-caching-error-region.rs

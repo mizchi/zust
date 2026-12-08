@@ -2833,15 +2833,20 @@ impl Session {
         let allow_overflowing_literals = lint_allowed("overflowing_literals");
         let allow_implicit_autorefs = lint_allowed("dangerous_implicit_autorefs");
         let layout_lints = (deny_bare, allow_overflowing_literals);
+        // Hoisted items belong to the crate where they were written.
+        let ol = self.ctx.own_lines as usize;
+        let marks = crate::prep::hoist_marks(&src);
+        let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
+        let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints));
+        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
         };
         let mut prog = match kept {
             Some(p) => p,
-            None => Program::build_with_item_editions(&items, &mut sums, need_main, user, edition, layout_lints, item_editions)
+            None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items)
                 .map_err(|e| {
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
@@ -3150,11 +3155,6 @@ impl Session {
                 }
             }
         }
-        let ol = self.ctx.own_lines as usize;
-        // (an item past this crate's own lines is a dependency's, but for one hoisted out of a fn body of this crate
-        // (prep::HOIST_MARK): hoisted items come last, and are this crate's when they were written in its lines)
-        let marks = crate::prep::hoist_marks(&src);
-        let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
         if let Some(err) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks) {
             return Err(err);
         }
@@ -3270,7 +3270,7 @@ impl Session {
         if let Some(e) = deferred_unused {
             return Err(e);
         }
-        if let Some(e) = sized_wf_error(&prog, &sums, &src, &items, user) {
+        if let Some(e) = sized_wf_error(&prog, &sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
         // (E0119: two impls of a trait of the program's that both apply to one goal, by the trait solver: their heads
@@ -7965,7 +7965,7 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
 /// or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool)) -> Key {
+fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool]) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
     h.add(&items.len());
@@ -7974,6 +7974,7 @@ fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, editi
     h.add(&edition);
     h.add(&deny_bare);
     h.add(&allow_overflowing_literals);
+    h.add(&ext_items);
     let mut first: FxMap<usize, u32> = FxMap::default();
     for (i, it) in items.iter().enumerate() {
         let (k, of) = match it.kind {
@@ -22299,8 +22300,35 @@ fn trait_self_implies_sized(
     false
 }
 
+/// Compare a GAT's type and const parameter kinds with the corresponding declaration.
+fn incompatible_gat_generics(prog: &Program, decl: &str, implemented: &str) -> bool {
+    use crate::parse::{GParam, ItemKind as ParsedItem};
+    if !decl.contains("const") && !implemented.contains("const") {
+        return false;
+    }
+    enum Parameter {
+        Type,
+        Const(Option<Ty>),
+    }
+    let parameters = |text: &str| {
+        let f = crate::parse::parse_trait_member(text).ok()?;
+        let ParsedItem::Type(_, g, ..) = &f.items.first()?.kind else { return None };
+        Some(g.params.iter().filter_map(|parameter| match parameter {
+            GParam::Lifetime(_) => None,
+            GParam::Ty(..) => Some(Parameter::Type),
+            GParam::Const(_, ty, _) => Some(Parameter::Const(crate::ast_types::tysyn(ty, None).ok().and_then(|ty| prog.resolve(&ty).ok()))),
+        }).collect::<Vec<_>>())
+    };
+    let (Some(decl), Some(implemented)) = (parameters(decl), parameters(implemented)) else { return false };
+    decl.len() == implemented.len() && decl.iter().zip(&implemented).any(|(a, b)| match (a, b) {
+        (Parameter::Type, Parameter::Type) => false,
+        (Parameter::Const(a), Parameter::Const(b)) => a.zip(*b).is_some_and(|(a, b)| a != b),
+        _ => true,
+    })
+}
+
 /// E0277, Sized: the program's definitions and signatures that put a maybe-unsized type where only a sized one may be
-fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext_items: &[bool]) -> Option<String> {
     // (a type that names a projection of a type other than the fn's parameters: `Big::Bytes`, `Vec<Big::Item>`)
     fn named_proj(t: &crate::types::TySyn, gn: &[&str]) -> bool {
         use crate::types::TySyn;
@@ -22435,10 +22463,22 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.rsplit("::").next().unwrap_or(tr);
             for assoc in &sm.assocs {
+                if !assoc.generics.iter().any(|n| n == "#gat") {
+                    continue;
+                }
+                if ext_items.get(ii) != Some(&true) && let Some(&decl) = trait_arguments.declarations().get(tr) {
+                    let declaration = items.iter().zip(sums).skip(decl + 1)
+                        .take_while(|(item, _)| item.kind == ItemKind::TraitMember(decl as u32))
+                        .find(|(_, sm)| sm.assoc_bounds.iter().any(|(_, n, _)| *n == assoc.name));
+                    if let Some((declaration, _)) = declaration
+                        && incompatible_gat_generics(prog, &src[declaration.start..declaration.end], &src[items[ii].start..items[ii].end])
+                    {
+                        let msg = format!("type `{}` has an incompatible generic parameter for trait `{tr}` (E0053)", assoc.name);
+                        return Some(at(&items[ii], None, msg));
+                    }
+                }
                 // The trait solver's ordinary associated-type checks do not visit GAT values.
-                if !assoc.generics.iter().any(|n| n == "#gat") || !prog.assoc_bounds.get(&(tr.to_owned(), assoc.name.clone()))
-                    .is_some_and(|bounds| bounds.iter().any(|b| b == "Sized"))
-                {
+                if !prog.assoc_bounds.get(&(tr.to_owned(), assoc.name.clone())).is_some_and(|bounds| bounds.iter().any(|b| b == "Sized")) {
                     continue;
                 }
                 let names: Vec<_> = assoc.generics.iter().map(String::as_str).filter(|n| !n.starts_with('#')).collect();

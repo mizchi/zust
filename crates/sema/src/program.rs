@@ -13,6 +13,8 @@ use crate::types::*;
 use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
 
+mod trait_signatures;
+
 pub type R<T> = Result<T, String>;
 
 
@@ -2679,8 +2681,13 @@ impl Program {
 
     /// Like build_with_edition, with per-item editions and lint settings needed during layout.
     pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>) -> R<Program> {
+        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[])
+    }
+
+    /// Dependency signatures are checked during compilation of their owning crate.
+    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -2689,7 +2696,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
@@ -3951,6 +3958,7 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let mut user_impl_methods = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
                 p.edition = p.edition_of_item(ii, edition);
@@ -4240,6 +4248,9 @@ impl Program {
                 };
                 // (the fn `P::from#1` of a same-named trait impl is found by `from` too)
                 let last = name.rsplit("::").next().unwrap().split('#').next().unwrap().to_string();
+                if ss.impl_trait.is_some() && ii < user && !ss.is_extern {
+                    user_impl_methods.push((p.sigs.len(), ii));
+                }
                 // (`io::stdin()` / `mem::swap(..)` are the prelude's `__core_*`: make them findable by the name's tail)
                 if let Some(short) = last.strip_prefix("__core_") {
                     let short = short.to_string();
@@ -4410,9 +4421,6 @@ impl Program {
             }
             if let Some(tr) = &sm.trait_decl {
                 p.traits.entry(tr.clone()).or_default();
-                if ii < user {
-                    p.user_traits.insert(tr.clone());
-                }
                 if let Some((_, ms)) = sm.trait_generics.iter().find(|g| g.0 == "#marker_supers") {
                     p.trait_marker_supers.insert(tr.clone(), ms.clone());
                 }
@@ -5004,27 +5012,23 @@ impl Program {
             let i = ii as usize;
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
         };
+        p.check_trait_signature_types(items, sums, &user_impl_methods, dependency_items)?;
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
         let captures_all = |s: &FnSig| {
             matches!(s.ret, Ty::Struct(x) if p.is_async_fut(x)) || s.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM
         };
         // Whether the required methods are implemented (codegen makes the bodies of derived ones)
-        let derived: HashSet<(u32, String)> = sums
-            .iter()
-            .flat_map(|sm| sm.derives.iter())
-            .filter_map(|(tn, ds)| p.struct_index.get(tn).map(|&sid| (sid, ds)))
-            .flat_map(|(sid, ds)| ds.iter().map(move |d| (sid, d.clone())))
+        let derived: FxSet<(u32, &str)> = sums.iter().flat_map(|sm| &sm.derives)
+            .filter_map(|(name, traits)| p.struct_index.get(name).map(|&sid| (sid, traits)))
+            .flat_map(|(sid, traits)| traits.iter().map(move |tr| (sid, tr.as_str())))
             .collect();
         // (E0195 for the methods of an impl of a type that is not a struct (`impl<'a> Foo<'a> for &'a isize`), which
         // the loop below does not reach: the method's own early-bound lifetimes are the trait's)
         {
-            for (mi, ms) in p.sigs.iter().enumerate() {
+            for &(mi, ii) in &user_impl_methods {
+                let ms = &p.sigs[mi];
                 let (Some(tr), None, true) = (ms.impl_trait.as_deref(), ms.impl_of, ms.has_body) else { continue };
-                let Some(ii) = p.item_of[mi] else { continue };
-                if ii as usize >= user {
-                    continue;
-                }
                 let m = p.names[mi].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
                 // (an impl of a reference names its methods `__ref_m`)
                 // (the declaration of the same name first: a method may be named `__ref_m` itself)
@@ -5035,32 +5039,30 @@ impl Program {
                 let m = p.names[d as usize].rsplit("::").next().unwrap_or(m);
                 let ds = &p.sigs[d as usize];
                 if let Some(e) = early_mismatch(ds, ms, m, (captures_all(ds), captures_all(ms))) {
-                    return Err(format!("{}:1: {e}", items[ii as usize].line));
+                    return Err(format!("{}:1: {e}", items[ii].line));
                 }
-                if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii), user as u32) {
-                    return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii as usize].line));
+                if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii as u32), user as u32) {
+                    return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii].line));
                 }
             }
         }
         // (an impl's method whose `impl Trait` result captures more of its arguments' lifetimes than the trait's
         // declaration's, captures_more: of any impl, `impl Trait for ()` too, which the loops around do not all reach)
-        for (mi, ms) in p.sigs.iter().enumerate() {
+        for &(mi, ii) in &user_impl_methods {
+            let ms = &p.sigs[mi];
             if ms.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) != crate::types::OPAQUE_FROM || !ms.has_body {
                 continue;
             }
-            let (Some(tr), Some(ii)) = (ms.impl_trait.as_deref(), p.item_of[mi]) else { continue };
-            if ii as usize >= user {
-                continue;
-            }
+            let Some(tr) = ms.impl_trait.as_deref() else { continue };
             let m = p.names[mi].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             let decl_name = |d: u32| p.names[d as usize].rsplit("::").next().unwrap_or("");
             let Some(&d) = p.traits.get(tr).and_then(|ds| ds.iter().find(|&&d| decl_name(d) == m)) else { continue };
             if captures_more(&p.sigs[d as usize], ms) {
-                return Err(format!("{}:1: return type captures more lifetimes than trait definition", items[ii as usize].line));
+                return Err(format!("{}:1: return type captures more lifetimes than trait definition", items[ii].line));
             }
         }
         for (sid, tr) in &p.impls {
-            if derived.contains(&(*sid, tr.clone())) {
+            if derived.contains(&(*sid, tr.as_str())) {
                 continue;
             }
             let Some(decls) = p.traits.get(tr) else {
@@ -5079,14 +5081,15 @@ impl Program {
                 if !matches!(tr.as_str(), "Display" | "Debug") {
                     if let Some(mi) = p.method(*sid, m).filter(|&mi| p.sigs[mi as usize].impl_trait.as_deref() == Some(tr.as_str()) && mi != d) {
                         let (ds, ms) = (&p.sigs[d as usize], &p.sigs[mi as usize]);
-                        let line = p.item_of[mi as usize].map_or(String::new(), |ii| format!("{}:1: ", items[ii as usize].line));
+                        let line = || p.item_of[mi as usize].map_or(String::new(), |ii| format!("{}:1: ", items[ii as usize].line));
                         // (E0185 / E0186: a receiver on one side only)
                         if ds.has_self != ms.has_self {
-                            return Err(receiver_mismatch(&line, m, if ms.has_self { ms } else { ds }, ms.has_self));
+                            return Err(receiver_mismatch(&line(), m, if ms.has_self { ms } else { ds }, ms.has_self));
                         }
                         if ds.params.len() != ms.params.len() && ds.has_self == ms.has_self {
                             return Err(format!(
-                                "{line}method `{m}` has {} parameters but the declaration in trait `{tr}::{m}` has {} (E0050)",
+                                "{}method `{m}` has {} parameters but the declaration in trait `{tr}::{m}` has {} (E0050)",
+                                line(),
                                 ms.params.len(),
                                 ds.params.len()
                             ));
@@ -5112,12 +5115,12 @@ impl Program {
                             }
                         }).then(|| "p0".to_string());
                         if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr, p.item_of[mi as usize].and_then(impl_regions), user as u32)) {
-                            return Err(format!("{line}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)"));
+                            return Err(format!("{}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", line()));
                         }
                         // (E0195: the method's own lifetimes that bounds make early-bound, and how many bounds each has,
                         // are the trait's: `fn bar<'a, 'b: 'a>` in the trait, `fn bar<'a, 'b>` in the impl)
                         if let Some(e) = early_mismatch(ds, ms, m, (captures_all(ds), captures_all(ms))) {
-                            return Err(format!("{line}{e}"));
+                            return Err(format!("{}{e}", line()));
                         }
                         // (a parameter's reference the trait leaves to the caller (elided, or the method's own lifetime)
                         // that the impl ties to one of its header's (`fn next(&'a mut self)`): less general, E0308)
@@ -5130,7 +5133,7 @@ impl Program {
                                 let dc = dr.and_then(|r| r.slots.get(i)).and_then(|s| s.first().copied()).unwrap_or(crate::types::R_ELIDED);
                                 let free = dc == crate::types::R_ELIDED || dr.is_some_and(|r| dc >= r.outer && (dc as usize) < r.lts.len());
                                 if free && mr.slots.get(i).and_then(|s| s.first()).is_some_and(|&c| c < mr.outer) {
-                                    return Err(format!("{line}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)"));
+                                    return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                                 }
                             }
                         }
@@ -5148,14 +5151,14 @@ impl Program {
             }
         }
         // (E0407: a method of a trait impl that the trait does not declare; for the program's own traits)
-        let user_traits: FxSet<&str> = sums[..user].iter().filter_map(|sm| sm.trait_decl.as_deref()).collect();
+        let user_traits = &p.user_traits;
         if !user_traits.is_empty() {
-            for (fi, s) in p.sigs.iter().enumerate() {
+            for &(fi, ii) in &user_impl_methods {
+                let s = &p.sigs[fi];
                 let Some(tr) = s.impl_trait.as_deref() else { continue };
                 // (`impl Tr<u8> for S`: the trait's own name)
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
-                let Some(ii) = p.item_of[fi] else { continue };
-                if ii as usize >= user || !user_traits.contains(tr) {
+                if !user_traits.contains(tr) {
                     continue;
                 }
                 // (the internal names of overloads `get#1` and of impls for references `__ref_foo`: the method's own)
@@ -5175,7 +5178,7 @@ impl Program {
                 }
                 let m = bare;
                 {
-                    return Err(format!("{}:1: method `{m}` is not a member of trait `{tr}` (E0407)", items[ii as usize].line));
+                    return Err(format!("{}:1: method `{m}` is not a member of trait `{tr}` (E0407)", items[ii].line));
                 }
             }
         }
