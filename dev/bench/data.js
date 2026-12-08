@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796759736428,
+  "lastUpdate": 1796759745413,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -381890,6 +381890,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e6875fbc954c23efd045419dd64e71b34456343d"
         },
         "date": 1796759116458,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2175,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 83.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6133,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c9658ab3bb6a8014121c8512ab72860bbf958c25",
+          "message": "Keep the KPI baseline available throughout a workflow run (#1569)\n\nRestore the baseline during planning and pass it to report as a run artifact. Continue measuring and caching the base when its cache entry is absent.",
+          "timestamp": "2026-12-09T04:36:58+09:00",
+          "tree_id": "c334b655551a0adeedc300821de320fe0153728b",
+          "url": "https://github.com/mizchi/zust/commit/c9658ab3bb6a8014121c8512ab72860bbf958c25"
+        },
+        "date": 1796759744324,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
