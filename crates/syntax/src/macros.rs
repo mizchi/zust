@@ -3021,7 +3021,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             } else { i += 1; }
         }
     }
-    // (name -> the tokens of its definitions' names, in order; exported: any of them is `#[macro_export]`)
+    // (name -> the tokens of its definitions' names, in order; exported: a local definition is `#[macro_export]`)
+    let dependency_start = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
     let mut defs: HashMap<&[u8], (Vec<usize>, bool)> = HashMap::default();
     let mut exported_builtin = Vec::new();
     for i in 0..toks.len().saturating_sub(3) {
@@ -3046,7 +3047,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             if exported && builtin(tk(i + 2)).is_some() { exported_builtin.push(i + 2); }
             let e = defs.entry(tk(i + 2)).or_default();
             e.0.push(i + 2);
-            e.1 |= exported;
+            e.1 |= exported && toks[i].1 < dependency_start;
         }
     }
     // (a name a `use` imports (`pub(crate) use m;`, a path-based binding) keeps its definitions' names: the
@@ -3116,6 +3117,20 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             }
         }
     }
+    let macro_use_module = |open: usize| {
+        if open < 2 || toks[open - 1].0 != 0 || tk(open - 2) != b"mod" {
+            return false;
+        }
+        let mut before = crate::srcmap::module_attr_start(b, &toks, open - 2);
+        while before >= 3 && sym(before - 1, b']') {
+            let Some(attribute) = (1..before - 1).rev().find(|&k| close[k] == before - 1 && sym(k - 1, b'#')) else { break };
+            if tk(attribute + 1) == b"macro_use" {
+                return true;
+            }
+            before = attribute - 1;
+        }
+        false
+    };
     let scope_end = |d: usize| -> usize {
         let mut o = encl[d];
         loop {
@@ -3123,11 +3138,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
                 return toks.len();
             }
             // (`#[macro_use] mod m {`: the scope goes on in the parent)
-            let is_mod = o >= 2 && toks[o - 1].0 == 0 && toks[o - 2].0 == 0 && tk(o - 2) == b"mod";
-            if is_mod && text[..toks[o - 2].1].trim_end().ends_with(']') && {
-                let before = &text[..toks[o - 2].1];
-                before.rfind("#[").is_some_and(|a| before[a..].contains("macro_use"))
-            } {
+            if macro_use_module(o) {
                 o = encl[o];
                 continue;
             }
@@ -3137,7 +3148,6 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     // A redefinition in the same scope is selected at the invocation's site, even when another macro
     // produces the invocation by substituting a callback's name.
     let mut textual = Vec::new();
-    let dependency_start = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
     dup.retain(|name, ds| {
         if original.is_some() && builtin(name).is_none() { return false; }
         if builtin(name).is_some() {
@@ -3145,13 +3155,19 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             ds.retain(|&d| !in_body[d] && toks[d].1 < dependency_start);
             return !ds.is_empty();
         }
+        if ds.iter().any(|&d| toks[d].1 >= dependency_start) {
+            // Retain the dependency's original name for its imports and qualified calls.
+            // The local definitions shadow it only in their textual scopes.
+            ds.retain(|&d| !in_body[d] && toks[d].1 < dependency_start);
+            if ds.is_empty() {
+                return false;
+            }
+            textual.push(*name);
+            return true;
+        }
         let mut scopes: Vec<usize> = ds.iter().filter(|&&d| !in_body[d]).map(|&d| encl[d]).collect();
         scopes.sort_unstable();
         if scopes.windows(2).any(|w| w[0] == w[1]) {
-            // Appended dependency definitions are imports and their offsets do not define textual scope.
-            if ds.iter().any(|&d| toks[d].1 >= dependency_start) {
-                return false;
-            }
             textual.push(*name);
             ds.retain(|&d| !in_body[d]);
         }
@@ -6089,6 +6105,25 @@ const VALUE: V = include!("value.rs");
         assert!(expand(own).is_err());
         let dep = format!("fn main() {{ m!(); }}\n{DEP_MACROS_MARKER}macro_rules! m {{ () => {{}}; }}\n");
         assert!(expand(&dep).is_ok(), "{:?}", expand(&dep).err());
+    }
+
+    #[test]
+    fn macro_use_module_shadows_dependency_macros_after_its_declaration() {
+        let src = format!(r#"
+            fn before() -> u32 {{ respond!(remote) }}
+            #[macro_use]
+            pub(self) mod local {{
+                macro_rules! respond {{ (input) => {{ 41 }}; }}
+            }}
+            fn after() -> u32 {{ respond!(input) }}
+            {DEP_MACROS_MARKER}
+            #[macro_export]
+            macro_rules! respond {{ (remote) => {{ 1 }}; }}
+        "#);
+        let out = expand(&src).unwrap().unwrap();
+        let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(out.contains("fn before() -> u32 { 1 }"), "{out}");
+        assert!(out.contains("fn after() -> u32 { 41 }"), "{out}");
     }
 
     /// A macro invoked in an `extern` block expands to items there (foreign fns), not to an expression: libc 0.2
