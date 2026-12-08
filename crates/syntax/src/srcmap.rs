@@ -815,9 +815,14 @@ fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, 
 }
 
 pub(crate) fn is_macro_use_attr(attr: &str) -> bool {
-    let attr = crate::cfg::trim_trivia(attr);
-    attr.strip_prefix("r#").unwrap_or(attr).strip_prefix("macro_use")
-        .is_some_and(|trailing| crate::cfg::trim_trivia(trailing).is_empty())
+    let is_macro_use = |item: &str| {
+        let item = crate::cfg::trim_trivia(item);
+        item.strip_prefix("r#").unwrap_or(item).strip_prefix("macro_use")
+            .is_some_and(|trailing| crate::cfg::trim_trivia(trailing).is_empty())
+    };
+    // cfg_attr strips its predicate in place and leaves its active entries comma-separated.
+    is_macro_use(attr) || (attr.contains("macro_use") && attr.contains(',')
+        && crate::cfg::attr_entries(attr).into_iter().any(is_macro_use))
 }
 
 /// Diagnose malformed metadata in a module's written path attributes before using any path.
@@ -1244,18 +1249,21 @@ fn main() {}
 
     #[test]
     fn outlined_macro_use_keeps_the_local_macro_ahead_of_dependency_names() {
-        let dir = tmp_crate("outlined_macro_shadow", &[
-            ("main.rs", "#[r#macro_use /* import the local macro */] mod local;\nfn main() { let value = report!(); }\n"),
-            ("local.rs", "macro_rules! report { () => { 42u32 }; }"),
-        ]);
         let cfg = crate::cfg::CfgSet::default();
-        let (source, _) = super::load_crate(&dir.join("main.rs"), "main.rs", &cfg).unwrap();
-        let dependency = "macro_rules! report { () => { 81u32 }; }";
-        let source = format!("pub mod app {{ {source} }}{} {dependency}", crate::macros::DEP_MACROS_MARKER);
-        let expanded = crate::macros::expand_with_crate_root(&source, Some(&cfg), &[], Some("app")).unwrap().unwrap();
-        assert!(expanded.contains("42u32"), "{expanded}");
-        assert!(!expanded.contains("81u32"), "{expanded}");
-        let _ = std::fs::remove_dir_all(&dir);
+        for attr in ["r#macro_use /* import the local macro */", "cfg_attr(all(), macro_use, allow(unused_macros))", "cfg_attr(all(), macro_use,)"] {
+            let main = format!("#[{attr}] mod local;\nfn main() {{ let value = report!(); }}\n");
+            let dir = tmp_crate("outlined_macro_shadow", &[
+                ("main.rs", &main),
+                ("local.rs", "macro_rules! report { () => { 42u32 }; }"),
+            ]);
+            let (source, _) = super::load_crate(&dir.join("main.rs"), "main.rs", &cfg).unwrap();
+            let dependency = "macro_rules! report { () => { 81u32 }; }";
+            let source = format!("pub mod app {{ {source} }}{} {dependency}", crate::macros::DEP_MACROS_MARKER);
+            let expanded = crate::macros::expand_with_crate_root(&source, Some(&cfg), &[], Some("app")).unwrap().unwrap();
+            assert!(expanded.contains("42u32"), "{attr}: {expanded}");
+            assert!(!expanded.contains("81u32"), "{attr}: {expanded}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
