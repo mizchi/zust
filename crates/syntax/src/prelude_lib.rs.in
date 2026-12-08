@@ -18743,6 +18743,13 @@ impl dyn Error + Send + Sync + 'static {
 impl Error for IoError {
     fn __err_mark(&self) {}
 }
+impl<T: Error + ?Sized> Error for Arc<T> {
+    fn __err_mark(&self) {}
+
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Error::source(self.as_ref())
+    }
+}
 // `io::Error::get_ref()`: the error `io::Error::new(kind, e)` holds. It is kept as its text (__IoCustom), so what
 // comes back shows e's Display and Debug; e's own type is not kept (`source()` is none, and `is::<E>()` /
 // `downcast_ref::<E>()` on it do not type: no such methods of `dyn Error + Send + Sync` here, where std's would find e)
