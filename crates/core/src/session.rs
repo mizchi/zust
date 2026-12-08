@@ -3033,7 +3033,7 @@ impl Session {
             // A block import was qualified before hoisting. It cannot make an
             // unqualified variant visible to a sibling block or another function.
             let line_start = src[..it.start].rfind('\n').map_or(0, |i| i + 1);
-            if src[line_start..it.start].starts_with(crate::prep::HOIST_MARK) { continue; }
+            let hoisted = src[line_start..it.start].starts_with(crate::prep::HOIST_MARK);
             let tree = src[start..it.end].as_bytes();
             let toks = lexer::tokenize(tree);
             let close = delimiter_ends(tree, &toks);
@@ -3041,6 +3041,14 @@ impl Session {
             use_tree_names(tree, &toks, &close, 0, &mut Vec::new(), &mut leaves);
             for (alias, path, _, module_only) in leaves {
                 if module_only { continue; }
+                if let Some(name) = path.last().and_then(|name| std::str::from_utf8(name).ok())
+                    && crate::prelude::OP_TRAITS.contains(&name)
+                {
+                    prog.operator_trait_imports.push(name.to_string());
+                } else if alias == b"*" && path.last().is_some_and(|name| *name == b"ops") {
+                    prog.operator_trait_imports.push("*".into());
+                }
+                if hoisted { continue; }
                 let (owner, name) = if alias == b"*" {
                     (path.last(), alias)
                 } else if let [.., owner, name] = path.as_slice() {

@@ -860,6 +860,8 @@ pub struct Program {
     /// the names the program's `use` declarations write (fn bodies' too): a value of one is imported, not undeclared,
     /// though zustc may not have it (`use std::convert::identity;`)
     pub use_names: FxSet<String>,
+    /// Standard operator traits named by imports, or `*` for an ops glob.
+    pub operator_trait_imports: Vec<String>,
     /// std's free fns the program's top-level `use`s bring in by their names, with their module and own name: `use
     /// std::fs::{read_link, read_to_string};` gives (read_link, fs, read_link) and (read_to_string, fs, ..), `use
     /// std::env::var as get_var;` (get_var, env, var), so a call of the bare name is the module's fn (iana-time-zone)
@@ -2690,6 +2692,7 @@ impl Program {
             ambiguous_methods: FxMap::default(),
             unbounded_blankets: FxSet::default(),
             use_names: FxSet::default(),
+            operator_trait_imports: vec![],
             std_fn_imports: vec![],
             fmt_imports: 0,
             fmt_scopes: vec![],
@@ -14928,6 +14931,9 @@ impl Program {
     pub fn self_method_at(&self, sid: u32, name: &str, wrap: Option<bool>) -> Option<u32> {
         let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
         let &id = self.index.get(&key)?;
+        let Some(group) = self.overloads.get(&key) else {
+            return self.sigs[id as usize].has_self.then_some(id);
+        };
         // (the one fn of the name with `self`: it. With others, their receivers' steps decide below, `Big(1).pow(2u8)`
         // with `impl Big { fn pow(&self, u32) }` beside `impl Pow<u8> for Big { fn pow(self, u8) }` is Pow's (num-bigint))
         // (only among plain receivers, `self` / `&self` / `&mut self`: one of `self: Pin<&mut Self>` beside BufRead's
@@ -14938,11 +14944,21 @@ impl Program {
             Some(Ty::Struct(s)) => self.base_of(*s) == base,
             _ => false,
         };
-        let others = |g: &Vec<u32>| {
-            let mut with_self = g.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
+        let inherent = |c: u32| self.sigs[c as usize].has_self && self.sigs[c as usize].impl_trait.is_none();
+        let has_inherent = inherent(id) || group.iter().copied().any(inherent);
+        let candidate = |c: u32| {
+            let sig = &self.sigs[c as usize];
+            sig.has_self && (!has_inherent || sig.impl_trait.as_deref().is_none_or(|tr| {
+                let tr = tr.split('<').next().unwrap_or(tr).trim();
+                !crate::prelude::OP_TRAITS.contains(&tr) || self.user_traits.contains(tr)
+                    || self.operator_trait_imports.iter().any(|name| name == tr || name == "*")
+            }))
+        };
+        let others = || {
+            let mut with_self = group.iter().copied().filter(|&c| candidate(c));
             with_self.clone().any(|c| c != id) && with_self.all(plain)
         };
-        if self.sigs[id as usize].has_self && self.overloads.get(&key).is_none_or(|g| !others(g)) {
+        if candidate(id) && !others() {
             return Some(id);
         }
         // (one with `self` among the fns of the name in other impls of the type, as rustc's probe picks it: the receiver
@@ -14951,7 +14967,6 @@ impl Program {
         // at one step an inherent method before the traits'. So `S(0).f()` with `impl Take for S { fn f(self) }` beside
         // `impl S { fn f(&self) }` is Take's and `(&s).f()` the inherent one; with `impl Other for S { unsafe fn
         // f(&self) }` instead, `S(0).f()` is the inherent one. One for sid's instance first)
-        let group = self.overloads.get(&key)?;
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
             let step = match (sig.params.first(), wrap) {
@@ -14968,7 +14983,7 @@ impl Program {
             let sig = &self.sigs[c as usize];
             sig.self_ty.is_some_and(|st| self.match_ty(st, t, &mut vec![None; sig.generics.len()]) && self.arg_refs_agree(st, t))
         };
-        let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
+        let with_self = || group.iter().copied().filter(|&c| candidate(c));
         with_self().filter(|&c| fits(c)).min_by_key(|&c| rank(c)).or_else(|| with_self().min_by_key(|&c| rank(c)))
     }
 
