@@ -2783,19 +2783,17 @@ impl Cx<'_> {
                     return Ok((Some(fat), to));
                 }
                 match (from, to) {
-                    // (`&[T; N]` / `*const [T; N]` as `*const [T]`: the fat pointer (address, N). Before the arm of
-                    // pointer to pointer, which keeps the thin value; `&T` gives no `*mut`)
-                    (Ty::Ref(false, Ty::Array(..)), Ty::Ptr(true, Ty::Slice(_))) | (Ty::Ref(false, Ty::Slice(_)), Ty::Ptr(true, Ty::Slice(_))) => {
-                        return err(SP, format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
+                    (Ty::Ref(false, _), Ty::Ptr(true, _)) => {
+                        return self.invalid_reference_cast(x, from, to);
                     }
+                    // An array can unsize to a slice, supplying the length of the fat pointer.
                     (Ty::Ref(_, Ty::Array(e, n)) | Ty::Ptr(_, Ty::Array(e, n)), Ty::Ptr(_, Ty::Slice(e2))) if e == e2 => {
                         let Some(a) = v else { return Ok((None, to)) };
                         let len = self.b.ins().iconst(types::I64, *n as i64);
                         return Ok((Some(self.make_fat_v(a, len)), to));
                     }
-                    // (`&[T]` as `*const [T]` / `&dyn Tr` as `*const dyn Tr`: the same fat pointer)
-                    (Ty::Ref(_, Ty::Slice(e)), Ty::Ptr(_, Ty::Slice(e2))) if e == e2 => return Ok((v, to)),
-                    (Ty::Ref(m, Ty::Dyn(a)), Ty::Ptr(pm, Ty::Dyn(b))) if (a == b || self.dyn_coerces(a, b)) && (m || !pm) => return Ok((v, to)),
+                    (Ty::Ref(_, Ty::Dyn(a)), Ty::Ptr(_, Ty::Dyn(b))) if self.dyn_coerces(a, b) => return Ok((v, to)),
+                    // An array reference can also cast directly to a pointer to its first element.
                     (Ty::Ref(_, a), Ty::Ptr(_, b)) if a == b || matches!(*a, Ty::Array(e, _) if e == b) => {
                         return Ok((v, to));
                     }
@@ -2817,25 +2815,18 @@ impl Cx<'_> {
                     // A reference or raw pointer to a sized struct can supply the metadata for its unsized tail.
                     (Ty::Ref(m, gi) | Ty::Ptr(m, gi), Ty::Ptr(pm, wi)) if wi.is_dst_struct() && let Some(meta) = self.unsize_tail(*wi, *gi) => {
                         if !m && pm {
-                            let from_name = self.prog.tn(from);
-                            let to_name = self.prog.tn(to);
-                            let message = if matches!(from, Ty::Ref(..)) {
-                                format!("casting `{from_name}` as `{to_name}` is invalid (E0606)")
-                            } else {
-                                format!("cannot cast thin pointer `{from_name}` to wide pointer `{to_name}` (E0607)")
-                            };
-                            return err(expr_start(x), message);
+                            return err(expr_start(x), format!("cannot cast thin pointer `{}` to wide pointer `{}` (E0607)", self.prog.tn(from), self.prog.tn(to)));
                         }
                         let Some(a) = v else { return Ok((None, to)) };
                         return Ok((Some(self.make_unsized(a, meta, SP)?), to));
                     }
                     // A reference to a sized value can unsize directly to a raw trait object.
-                    (Ty::Ref(m, inner), Ty::Ptr(pm, Ty::Dyn(tr))) if !inner.is_unsized() => {
-                        if !m && pm {
-                            return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
-                        }
+                    (Ty::Ref(_, inner), Ty::Ptr(_, Ty::Dyn(tr))) if !inner.is_unsized() => {
                         let Some(addr) = v else { return Ok((None, to)) };
                         return Ok((Some(self.to_dyn(addr, *inner, tr.as_str(), SP)?), to));
+                    }
+                    (Ty::Ref(_, _), Ty::Ptr(_, _)) => {
+                        return self.invalid_reference_cast(x, from, to);
                     }
                     // (`p as *const dyn Tr` with p: `*const S`: the unsizing to a (data, vtable) pair)
                     (Ty::Ptr(m, inner), Ty::Ptr(pm, Ty::Dyn(tr))) if !matches!(inner, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && (m || !pm) => {
@@ -5180,6 +5171,12 @@ impl Cx<'_> {
         let [bound] = bounds.as_slice() else { return None };
         let (_, _, crate::types::TySyn::Prim(Ty::Bool)) = crate::ast_summary::parse_fn_bound(bound)? else { return None };
         ident_of(captured)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_reference_cast(&self, source: &Expr, from: Ty, to: Ty) -> R<V> {
+        err(expr_start(source), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)))
     }
 
     /// Change the metadata to the selected supertrait table, preserving the data pointer.
