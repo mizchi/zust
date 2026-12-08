@@ -3068,13 +3068,23 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
                 return toks.len();
             }
             // (`#[macro_use] mod m {`: the scope goes on in the parent)
-            let is_mod = o >= 2 && toks[o - 1].0 == 0 && toks[o - 2].0 == 0 && tk(o - 2) == b"mod";
-            if is_mod && text[..toks[o - 2].1].trim_end().ends_with(']') && {
-                let before = &text[..toks[o - 2].1];
-                before.rfind("#[").is_some_and(|a| before[a..].contains("macro_use"))
-            } {
-                o = encl[o];
-                continue;
+            let is_mod = o >= 2 && toks[o - 1].0 == 0 && tk(o - 2) == b"mod";
+            if is_mod {
+                let visibility = crate::srcmap::module_attr_start(b, &toks, o - 2);
+                let mut attr = visibility;
+                let mut macro_use = false;
+                while attr > 0 && sym(attr - 1, b']') {
+                    let Some(open) = (0..attr - 1).rev().find(|&k| sym(k, b'[')) else { break };
+                    if open == 0 || !sym(open - 1, b'#') {
+                        break;
+                    }
+                    macro_use |= attr == open + 3 && tk(open + 1) == b"macro_use";
+                    attr = open - 1;
+                }
+                if macro_use {
+                    o = encl[o];
+                    continue;
+                }
             }
             return if close_of[o] == usize::MAX { toks.len() } else { close_of[o] };
         }
