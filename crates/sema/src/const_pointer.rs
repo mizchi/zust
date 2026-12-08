@@ -1,0 +1,234 @@
+use crate::parse::{Block, Expr, GArg, Pat, Pos, Stmt, Ty as ParsedTy};
+use crate::program::Program;
+use crate::types::{CONST_LEN_BASE, Ty, intern};
+
+#[derive(Clone, Copy)]
+struct Address {
+    bytes: i128,
+    align: u32,
+    offset: i128,
+    pointee: Ty,
+}
+
+#[derive(Clone, Copy)]
+enum Value {
+    Stored(Ty),
+    Borrowed(Ty),
+    Pointer(Address),
+    Unspecified,
+}
+
+struct InvalidAccess(Pos, String);
+type Check = Result<Option<Value>, InvalidAccess>;
+
+/// Check raw pointer operations whose allocation and access type are known from the initializer.
+pub fn invalid_access(program: &Program, expression: &Expr) -> Option<String> {
+    let InvalidAccess(pos, message) = evaluate(program, expression, &mut Vec::new(), 0).err()?;
+    Some(format!("{}:{}: {message} (E0080)", pos.line, pos.col + 1))
+}
+
+fn block<'a>(program: &Program, body: &'a Block, bindings: &mut Vec<(&'a str, Value)>, depth: u8) -> Check {
+    let outer = bindings.len();
+    let evaluation = (|| {
+        let unit = Value::Stored(Ty::Unit);
+        let mut result = unit;
+        for statement in &body.stmts {
+            result = match statement {
+                Stmt::Let(Pat::Ident(false, _, name, None), _, Some(value), None, _) => {
+                    let Some(value) = evaluate(program, value, bindings, depth + 1)? else { return Ok(None) };
+                    bindings.push((name, value));
+                    unit
+                }
+                Stmt::Let(Pat::Wild, _, Some(value), None, _) | Stmt::Expr(value, true) => {
+                    if evaluate(program, value, bindings, depth + 1)?.is_none() { return Ok(None); }
+                    unit
+                }
+                Stmt::Expr(value, false) => {
+                    let Some(value) = evaluate(program, value, bindings, depth + 1)? else { return Ok(None) };
+                    value
+                }
+                Stmt::Item(_) => unit,
+                _ => return Ok(None),
+            };
+        }
+        Ok(Some(result))
+    })();
+    bindings.truncate(outer);
+    evaluation
+}
+
+fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a str, Value)>, depth: u8) -> Check {
+    if depth >= 32 { return Ok(None); }
+    let resolve = |ty: &ParsedTy| program.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok();
+    let value = match expression {
+        Expr::Paren(inner) => return evaluate(program, inner, bindings, depth + 1),
+        Expr::Block(None, _, body) | Expr::Const(body) => return block(program, body, bindings, depth + 1),
+        Expr::If(condition, yes, no) => match &**condition {
+            Expr::Lit(lit, _) if lit == "true" => return block(program, yes, bindings, depth + 1),
+            Expr::Lit(lit, _) if lit == "false" => return no.as_deref().map_or(Ok(Some(Value::Stored(Ty::Unit))), |no| evaluate(program, no, bindings, depth + 1)),
+            _ => return Ok(None),
+        },
+        Expr::Lit(text, _) => match crate::lit::lit(text) {
+            Some(crate::lit::Lit::Int(value)) if value.suffix() == "f32" => Value::Stored(Ty::F32),
+            Some(crate::lit::Lit::Int(value)) if value.suffix() == "f64" => Value::Stored(Ty::F64),
+            Some(crate::lit::Lit::Int(value)) if value.suffix().is_empty() => Value::Unspecified,
+            Some(crate::lit::Lit::Int(value)) => {
+                let Some(ty) = Ty::from_suffix(value.suffix()) else { return Ok(None) };
+                Value::Stored(ty)
+            }
+            Some(crate::lit::Lit::Float(value)) if value.suffix() == "f32" => Value::Stored(Ty::F32),
+            Some(crate::lit::Lit::Float(value)) if value.suffix() == "f64" => Value::Stored(Ty::F64),
+            Some(crate::lit::Lit::Bool(_)) => Value::Stored(Ty::Bool),
+            Some(crate::lit::Lit::Char(_)) => Value::Stored(Ty::Char),
+            Some(crate::lit::Lit::Byte(_)) => Value::Stored(Ty::U8),
+            _ => return Ok(None),
+        },
+        Expr::Path(None, path) if !path.global && matches!(path.segs.as_slice(), [name] if name.args.is_empty()) => {
+            let name = path.segs[0].name.as_str();
+            if let Some((_, value)) = bindings.iter().rev().find(|(local, _)| *local == name) {
+                return Ok(Some(*value));
+            }
+            let Some(&index) = program.const_index.get(name) else { return Ok(None) };
+            let constant = &program.consts[index as usize];
+            if let Ty::Ptr(..) = constant.ty {
+                if constant.stat.is_some() { return Ok(None); }
+                let Ok(initializer) = crate::parse::parse_expr(&constant.expr) else { return Ok(None) };
+                // Each initializer reports its own diagnostic at its original source position.
+                return Ok(evaluate(program, &initializer, &mut Vec::new(), depth + 1).ok().flatten().filter(|value| matches!(value, Value::Pointer(_))));
+            }
+            Value::Stored(constant.ty)
+        }
+        Expr::Array(elements) => {
+            let mut element_type = None;
+            for element in elements {
+                let Some(Value::Stored(ty)) = evaluate(program, element, bindings, depth + 1)? else { return Ok(None) };
+                if element_type.replace(ty).is_some_and(|previous| previous != ty) { return Ok(None); }
+            }
+            let Some(element_type) = element_type else { return Ok(None) };
+            Value::Stored(Ty::Array(intern(element_type), elements.len() as u32))
+        }
+        Expr::Repeat(value, length) => {
+            let Some(Value::Stored(ty)) = evaluate(program, value, bindings, depth + 1)? else { return Ok(None) };
+            let Some(count) = integer(program, length, bindings).and_then(|n| u32::try_from(n).ok()).filter(|&n| n < CONST_LEN_BASE) else { return Ok(None) };
+            Value::Stored(Ty::Array(intern(ty), count))
+        }
+        Expr::Ref(_, value) => {
+            let Some(Value::Stored(ty)) = evaluate(program, value, bindings, depth + 1)? else { return Ok(None) };
+            Value::Borrowed(ty)
+        }
+        Expr::Cast(value, ty) => {
+            let Some(Ty::Ptr(_, pointee)) = resolve(ty) else { return Ok(None) };
+            let address = match evaluate(program, value, bindings, depth + 1)? {
+                Some(Value::Pointer(address)) => Address { pointee: *pointee, ..address },
+                Some(Value::Borrowed(referent)) => {
+                    let Some(address) = address_of(program, referent, *pointee) else { return Ok(None) };
+                    address
+                }
+                _ => return Ok(None),
+            };
+            Value::Pointer(address)
+        }
+        Expr::MethodCall(receiver, name, types, args, span) => {
+            let Some(receiver) = evaluate(program, receiver, bindings, depth + 1)? else { return Ok(None) };
+            let address = match receiver {
+                Value::Stored(ty @ Ty::Array(element, _)) | Value::Borrowed(ty @ Ty::Array(element, _))
+                    if matches!(name.as_str(), "as_ptr" | "as_mut_ptr") && types.is_empty() && args.is_empty() => {
+                    let Some(address) = address_of(program, ty, *element) else { return Ok(None) };
+                    return Ok(Some(Value::Pointer(address)));
+                }
+                Value::Pointer(address) => address,
+                _ => return Ok(None),
+            };
+            match (name.as_str(), types.as_slice(), args.as_slice()) {
+                ("cast", [GArg::Ty(ty)], []) => {
+                    let Some(pointee) = resolve(ty) else { return Ok(None) };
+                    Value::Pointer(Address { pointee, ..address })
+                }
+                ("read" | "read_unaligned", [], []) => {
+                    check_access(program, address, span.at, name == "read")?;
+                    Value::Stored(address.pointee)
+                }
+                ("write" | "write_unaligned", [], [value]) => {
+                    if evaluate(program, value, bindings, depth + 1)?.is_some() {
+                        check_access(program, address, span.at, name == "write")?;
+                    }
+                    return Ok(None);
+                }
+                (name, [], [count]) if matches!(name, "add" | "sub" | "offset" | "byte_add" | "byte_sub" | "byte_offset") => {
+                    let Some(count) = integer(program, count, bindings) else { return Ok(None) };
+                    if count < 0 && !name.ends_with("offset") { return Ok(None); }
+                    let Some((size, _)) = layout(program, address.pointee) else { return Ok(None) };
+                    let stride = if name.starts_with("byte_") { 1 } else { size };
+                    let delta = count.checked_mul(stride).and_then(|n| if name.ends_with("sub") { n.checked_neg() } else { Some(n) });
+                    let Some(delta) = delta.filter(|&n| i64::try_from(n).is_ok()) else {
+                        return Err(InvalidAccess(span.at, "pointer offset does not fit in an `isize`".into()));
+                    };
+                    let offset = address.offset + delta;
+                    if offset < 0 || offset > address.bytes {
+                        return Err(InvalidAccess(span.at, "pointer offset is outside its allocation".into()));
+                    }
+                    Value::Pointer(Address { offset, ..address })
+                }
+                _ => return Ok(None),
+            }
+        }
+        Expr::Unary(op, operand, span) if op == "*" => {
+            let Some(Value::Pointer(address)) = evaluate(program, operand, bindings, depth + 1)? else { return Ok(None) };
+            check_access(program, address, span.at, true)?;
+            Value::Stored(address.pointee)
+        }
+        Expr::Assign(place, value) => {
+            // A write can invalidate local values. Report a proven invalid access,
+            // then stop following this execution when the write is otherwise valid.
+            if evaluate(program, value, bindings, depth + 1)?.is_some() {
+                evaluate(program, place, bindings, depth + 1)?;
+            }
+            return Ok(None);
+        }
+        Expr::Tuple(values) if values.is_empty() => Value::Stored(Ty::Unit),
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+fn integer(program: &Program, e: &Expr, bindings: &[(&str, Value)]) -> Option<i128> {
+    match e {
+        Expr::Lit(..) => {}
+        Expr::Unary(op, operand, _) if op == "-" => return integer(program, operand, bindings)?.checked_neg(),
+        Expr::Path(None, path) if path.segs.first().is_some_and(|first| !bindings.iter().any(|(name, _)| *name == first.name)) => {}
+        _ => return None,
+    }
+    program.eval_const(e, 0).ok()
+}
+
+fn layout(program: &Program, ty: Ty) -> Option<(i128, u32)> {
+    if program.has_param(ty) || program.maybe_unsized(ty) { return None; }
+    if let Ty::Array(element, count) = ty {
+        if count >= CONST_LEN_BASE { return None; }
+        let (size, align) = layout(program, *element)?;
+        return Some((size.checked_mul(i128::from(count))?, align));
+    }
+    let (size, align) = program.size_align(ty);
+    Some((i128::from(size), align))
+}
+
+fn address_of(program: &Program, allocation: Ty, pointee: Ty) -> Option<Address> {
+    let (bytes, align) = layout(program, allocation)?;
+    i64::try_from(bytes).ok().map(|_| Address { bytes, align, offset: 0, pointee })
+}
+
+fn check_access(program: &Program, address: Address, position: Pos, aligned: bool) -> Result<(), InvalidAccess> {
+    let Some((size, required)) = layout(program, address.pointee) else { return Ok(()) };
+    if size == 0 { return Ok(()); }
+    if address.offset >= address.bytes {
+        return Err(InvalidAccess(position, "pointer is at or beyond the end of the allocation".into()));
+    }
+    if size > address.bytes - address.offset {
+        return Err(InvalidAccess(position, format!("pointer is only {} bytes from the end of the allocation", address.bytes - address.offset)));
+    }
+    let guaranteed = (1u128 << address.offset.trailing_zeros().min(32)).min(u128::from(address.align));
+    if aligned && u128::from(required) > guaranteed {
+        return Err(InvalidAccess(position, format!("accessing memory based on a pointer with alignment {guaranteed}, but alignment {required} is required")));
+    }
+    Ok(())
+}

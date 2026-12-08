@@ -2082,6 +2082,7 @@ compile-fail	const-generics/unused-type-param-suggestion.rs
 check-pass	const-generics/unused_braces.rs
 check-pass	const-generics/using-static-as-const-arg.rs
 compile-fail	const-generics/wrong-normalization.rs
+compile-fail	const-ptr/out_of_bounds_read.rs
 run-pass	const-ptr/pointer-address-stability.rs
 check-pass	const_prop/const-prop-overflowing-casts.rs
 build-pass	const_prop/ice-issue-96944.rs
@@ -2210,6 +2211,7 @@ compile-fail	consts/const-eval/promoted_const_fn_fail.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
 run-pass	consts/const-eval/ptr_fragments.rs
+compile-fail	consts/const-eval/raw-pointer-ub.rs
 compile-fail	consts/const-eval/ref_to_int_match.rs
 compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
@@ -2470,6 +2472,7 @@ compile-fail	consts/non-constant-value-in-nested-const.rs
 run-pass	consts/non-scalar-cast.rs
 check-pass	consts/non-sync-references-in-const.rs
 run-pass	consts/offset_from.rs
+compile-fail	consts/offset_ub.rs
 run-pass	consts/oncecell-const-init-57781.rs
 run-pass	consts/packed_pattern.rs
 run-pass	consts/packed_pattern2.rs
@@ -2481,6 +2484,7 @@ compile-fail	consts/promoted-type-error-issue-133968.rs
 run-pass	consts/promoted_const_call4.rs
 check-pass	consts/promotion-drop-type-static-lifetime-86672.rs
 check-pass	consts/raw-ptr-const.rs
+compile-fail	consts/raw-ptr-temp-const.rs
 check-pass	consts/raw_pointer_promoted.rs
 compile-fail	consts/recursive-const-stack-overflow.rs
 compile-fail	consts/recursive-static-write.rs

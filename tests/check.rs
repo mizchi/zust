@@ -458,6 +458,26 @@ fn impl_trait_is_checked_in_nested_type_positions() {
 }
 
 #[test]
+fn const_raw_pointer_operations_check_known_allocations() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "const DATA: [u32; 2] = [1, 2];\n\
+                  const PTR: *const u32 = unsafe { DATA.as_ptr().add(2) };\n\
+                  const VALUE: u32 = unsafe { DATA.as_ptr().byte_add(1).read_unaligned() };\n\
+                  const UNUSED: u32 = if false { unsafe { PTR.read() } } else { 0 };\n\
+                  fn main() {}";
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (bad, line, message) in [
+        (source.replace("if false", "if true"), 4, "at or beyond the end of the allocation"),
+        (source.replace("add(2)", "add(3)"), 2, "pointer offset is outside its allocation"),
+        (source.replace(".read_unaligned()", ".read()"), 3, "but alignment 4 is required"),
+    ] {
+        let diagnostics = check(&bad);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message) && d.msg.contains("E0080")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn byte_literals_reject_unescaped_non_ascii() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let diagnostics = check(r#"fn main() { let _ = b'\xE9'; let _ = b"\xE9"; let _ = br"abc"; let _ = "é"; }"#);

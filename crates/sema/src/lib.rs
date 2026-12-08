@@ -5,6 +5,7 @@ pub use zust_syntax::*;
 
 pub mod ast_consteval;
 pub mod ast_infer;
+pub mod const_pointer;
 pub mod lit;
 pub mod macro_text;
 pub mod program;
