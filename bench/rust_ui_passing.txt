@@ -89,6 +89,7 @@ run-pass	array-slice-vec/fixed_length_copy.rs
 run-pass	array-slice-vec/huge-largest-array.rs
 run-pass	array-slice-vec/issue-15730.rs
 run-pass	array-slice-vec/issue-18425.rs
+compile-fail	array-slice-vec/issue-69103-extra-binding-subslice.rs
 run-pass	array-slice-vec/ivec-pass-by-value.rs
 run-pass	array-slice-vec/mut-vstore-expr.rs
 run-pass	array-slice-vec/mutability-inherits-through-fixed-length-vec.rs
@@ -6861,6 +6862,7 @@ compile-fail	parser/pat-ranges-3.rs
 compile-fail	parser/pat-ref-enum.rs
 compile-fail	parser/pat-tuple-1.rs
 check-pass	parser/pat-tuple-2.rs
+compile-fail	parser/pat-tuple-3.rs
 run-pass	parser/pattern-matching-with-double-references-61475.rs
 run-pass	parser/pub-method-after-attribute.rs
 compile-fail	parser/public-instead-of-pub-1.rs
