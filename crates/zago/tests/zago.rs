@@ -426,6 +426,7 @@ struct Example;
 
 fn main() {
     assert_eq!(worker::text!(), "quoted \"text\"\n");
+    assert_eq!(worker::source!((a  + /* untouched */ b)), "(a  + /* untouched */ b)");
     println!("{} {} {} {} {}", answer(), worker::input!(3), kept(), Example::value(), worker::constant!());
 }
 "#),
@@ -433,6 +434,15 @@ fn main() {
         ("macro/src/lib.rs", r#"
 extern crate proc_macro;
 use proc_macro::{token_stream, Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
+
+#[proc_macro]
+pub fn source(input: TokenStream) -> TokenStream {
+    let mut token = input.into_iter().next().unwrap();
+    let span = token.span();
+    token.set_span(Span::mixed_site().located_at(span));
+    let text = token.span().source_text().unwrap();
+    TokenTree::from(Literal::string(&text)).into()
+}
 
 #[proc_macro]
 pub fn input(input: TokenStream) -> TokenStream {
@@ -896,6 +906,72 @@ fn zustc_proc_macro_worker_runs_displaydoc() {
         }
         assert_eq!(actual, cargo_output);
     }
+    sc.write(&[("src/main.rs", r#"
+#[derive(displaydoc::Display)]
+/// ready
+struct Unit;
+#[derive(displaydoc::Display)]
+/// value {0}
+struct Example(u32);
+fn main() { println!("{} {}", Unit, Example(42)); }
+"#)]);
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "{err}");
+    let (ok, actual, err) = zago_no_server(&args, &manifest, &zust_target);
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+    if zust_core::pm::server_path().is_some() {
+        let (ok, actual, err) = zago(&["run", "--proc-macro-compiler", "rustc"], &manifest, &zust_target);
+        assert!(ok, "{err}");
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn auto_proc_macro_falls_back_after_worker_exits() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || zust_core::pm::server_path().is_none() {
+        return;
+    }
+    let sc = Scratch::new("proc-macro-worker-runtime-fallback");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nfallback_probe = { path = \"pm\" }\n[workspace]\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"fallback_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    let generated: TokenStream = "42u32".parse().unwrap();
+    // The native shim currently renders generated source without implementing iteration over it.
+    generated.into_iter().next().unwrap().into()
+}
+
+#[proc_macro]
+pub fn reject(_: TokenStream) -> TokenStream {
+    "compile_error!(\"probe rejects this input\");".parse().unwrap()
+}
+"#),
+        ("src/main.rs", "fn main() { println!(\"{} {}\", fallback_probe::answer!(), fallback_probe::answer!()); }\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    let run = |args: &[&str]| run(Command::new(ZAGO).args(args).arg("--manifest-path").arg(&manifest)
+        .env("CARGO_TARGET_DIR", &target).env_remove("ZUST_STORE"));
+    let (ok, _, err) = run(&["run", "--proc-macro-compiler", "zustc"]);
+    assert!(!ok && err.contains("proc-macro worker") && err.contains("for `answer`") && !err.contains("falling back"), "{err}");
+    let (ok, out, err) = run(&["run", "--time"]);
+    assert!(ok, "{err}");
+    assert_eq!(out, "42 42\n");
+    assert_eq!(err.matches("falling back to rustc").count(), 1, "{err}");
+    let (ok, _, err) = run(&["run", "--proc-macro-compiler", "zustc"]);
+    assert!(!ok && err.contains("for `answer`") && !err.contains("falling back"), "{err}");
+
+    sc.write(&[("src/main.rs", "fn main() { fallback_probe::reject!(); }\n")]);
+    let (ok, _, err) = run(&["run", "--time"]);
+    assert!(!ok && err.contains("probe rejects this input") && !err.contains("falling back"), "{err}");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-// The proc_macro library linked into the experimental zustc-built host worker.
+// The proc_macro library linked into the zustc-built host worker.
 #[derive(Clone)]
 pub enum TokenStream {
     Input(Vec<TokenTree>),
@@ -176,18 +176,61 @@ pub enum Delimiter { Parenthesis, Brace, Bracket, None }
 pub enum Spacing { Alone, Joint }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Span;
+pub struct Span {
+    request: u64,
+    attr: bool,
+    start: usize,
+    end: usize,
+}
+
+struct Source {
+    request: u64,
+    body: String,
+    attr: String,
+}
+
+static SOURCE: std::sync::Mutex<Source> = std::sync::Mutex::new(Source {
+    request: 0,
+    body: String::new(),
+    attr: String::new(),
+});
 
 impl Span {
-    pub fn call_site() -> Span { Span }
+    pub fn call_site() -> Span { Span { request: 0, attr: false, start: 0, end: 0 } }
+    pub fn mixed_site() -> Span { Span::call_site() }
+    pub fn located_at(&self, other: Span) -> Span { other }
+    pub fn resolved_at(&self, _: Span) -> Span { *self }
+
+    pub fn source_text(&self) -> Option<String> {
+        let source = SOURCE.lock().unwrap();
+        if self.request == 0 || self.request != source.request {
+            return None;
+        }
+        let input = if self.attr { &source.attr } else { &source.body };
+        input.get(self.start..self.end).map(str::to_owned)
+    }
 }
 
 #[derive(Clone)]
 pub enum TokenTree { Group(Group), Ident(Ident), Punct(Punct), Literal(Literal) }
 
 impl TokenTree {
-    pub fn span(&self) -> Span { Span::call_site() }
-    pub fn set_span(&mut self, _: Span) {}
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Group(value) => value.span(),
+            Self::Ident(value) => value.span(),
+            Self::Punct(value) => value.span(),
+            Self::Literal(value) => value.span(),
+        }
+    }
+    pub fn set_span(&mut self, span: Span) {
+        match self {
+            Self::Group(value) => value.set_span(span),
+            Self::Ident(value) => value.set_span(span),
+            Self::Punct(value) => value.set_span(span),
+            Self::Literal(value) => value.set_span(span),
+        }
+    }
 }
 
 impl From<Group> for TokenTree {
@@ -207,12 +250,13 @@ impl From<Literal> for TokenTree {
 }
 
 #[derive(Clone)]
-pub struct Ident(pub(crate) String);
+pub struct Ident(pub(crate) String, Span);
 
 impl Ident {
-    pub fn new(text: &str, _: Span) -> Self { Self(text.to_string()) }
+    pub fn new(text: &str, span: Span) -> Self { Self(text.to_string(), span) }
     pub fn to_string(&self) -> String { self.0.clone() }
-    pub fn span(&self) -> Span { Span::call_site() }
+    pub fn span(&self) -> Span { self.1 }
+    pub fn set_span(&mut self, span: Span) { self.1 = span; }
 }
 
 impl std::fmt::Display for Ident {
@@ -222,45 +266,46 @@ impl std::fmt::Display for Ident {
 }
 
 #[derive(Clone)]
-pub struct Literal(pub(crate) String);
+pub struct Literal(pub(crate) String, Span);
 
 impl Literal {
-    pub fn string(value: &str) -> Self { Self(format!("{value:?}")) }
+    pub fn string(value: &str) -> Self { Self(format!("{value:?}"), Span::call_site()) }
     pub fn to_string(&self) -> String { self.0.clone() }
-    pub fn span(&self) -> Span { Span::call_site() }
-    pub fn set_span(&mut self, _: Span) {}
+    pub fn span(&self) -> Span { self.1 }
+    pub fn set_span(&mut self, span: Span) { self.1 = span; }
 }
 
 impl std::str::FromStr for Literal {
     type Err = LexError;
 
     fn from_str(source: &str) -> Result<Literal, LexError> {
-        Ok(Literal(source.to_string()))
+        Ok(Literal(source.to_string(), Span::call_site()))
     }
 }
 
 #[derive(Clone)]
-pub struct Punct(pub(crate) char, pub(crate) Spacing);
+pub struct Punct(pub(crate) char, pub(crate) Spacing, Span);
 
 impl Punct {
     pub fn new(ch: char, spacing: Spacing) -> Self {
         assert!("!#$%&'*+,-./:;<=>?@^|~".contains(ch), "invalid proc-macro punctuation");
-        Self(ch, spacing)
+        Self(ch, spacing, Span::call_site())
     }
     pub fn as_char(&self) -> char { self.0 }
     pub fn spacing(&self) -> Spacing { self.1 }
-    pub fn set_span(&mut self, _: Span) {}
+    pub fn span(&self) -> Span { self.2 }
+    pub fn set_span(&mut self, span: Span) { self.2 = span; }
 }
 
 #[derive(Clone)]
-pub struct Group(pub(crate) Delimiter, pub(crate) TokenStream);
+pub struct Group(pub(crate) Delimiter, pub(crate) TokenStream, Span);
 
 impl Group {
-    pub fn new(delimiter: Delimiter, stream: TokenStream) -> Self { Self(delimiter, stream) }
+    pub fn new(delimiter: Delimiter, stream: TokenStream) -> Self { Self(delimiter, stream, Span::call_site()) }
     pub fn delimiter(&self) -> Delimiter { self.0 }
     pub fn stream(&self) -> TokenStream { self.1.clone() }
-    pub fn span(&self) -> Span { Span::call_site() }
-    pub fn set_span(&mut self, _: Span) {}
+    pub fn span(&self) -> Span { self.2 }
+    pub fn set_span(&mut self, span: Span) { self.2 = span; }
 }
 
 fn __zpm_decode(text: &str) -> String {
@@ -273,7 +318,7 @@ fn __zpm_decode(text: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-fn __zpm_tokens(parts: &[&str], at: &mut usize) -> TokenStream {
+fn __zpm_tokens(parts: &[&str], at: &mut usize, request: u64, attr: bool) -> TokenStream {
     let mut trees: Vec<TokenTree> = Vec::new();
     while *at < parts.len() {
         let part = parts[*at];
@@ -282,6 +327,9 @@ fn __zpm_tokens(parts: &[&str], at: &mut usize) -> TokenStream {
             break;
         }
         let tag = part.as_bytes()[0];
+        let (start, rest) = part[1..].split_once(':').unwrap();
+        let (end, text) = rest.split_once(':').unwrap();
+        let span = Span { request, attr, start: start.parse().unwrap(), end: end.parse().unwrap() };
         let delimiter = match tag {
             b'(' => Some(Delimiter::Parenthesis),
             b'[' => Some(Delimiter::Bracket),
@@ -290,14 +338,14 @@ fn __zpm_tokens(parts: &[&str], at: &mut usize) -> TokenStream {
             _ => None,
         };
         if let Some(delimiter) = delimiter {
-            trees.push(TokenTree::Group(Group(delimiter, __zpm_tokens(parts, at))));
+            trees.push(TokenTree::Group(Group(delimiter, __zpm_tokens(parts, at, request, attr), span)));
         } else {
-            let text = __zpm_decode(&part[1..]);
+            let text = __zpm_decode(text);
             match tag {
-                b'i' => trees.push(TokenTree::Ident(Ident(text))),
-                b'l' => trees.push(TokenTree::Literal(Literal(text))),
-                b'j' => trees.push(TokenTree::Punct(Punct(text.chars().next().unwrap(), Spacing::Joint))),
-                b'p' => trees.push(TokenTree::Punct(Punct(text.chars().next().unwrap(), Spacing::Alone))),
+                b'i' => trees.push(TokenTree::Ident(Ident(text, span))),
+                b'l' => trees.push(TokenTree::Literal(Literal(text, span))),
+                b'j' => trees.push(TokenTree::Punct(Punct(text.chars().next().unwrap(), Spacing::Joint, span))),
+                b'p' => trees.push(TokenTree::Punct(Punct(text.chars().next().unwrap(), Spacing::Alone, span))),
                 _ => panic!("invalid proc-macro worker token"),
             }
         }
@@ -305,26 +353,35 @@ fn __zpm_tokens(parts: &[&str], at: &mut usize) -> TokenStream {
     TokenStream::Input(trees)
 }
 
-fn __zpm_request_tokens(encoded: &str) -> TokenStream {
+fn __zpm_request_tokens(encoded: &str, request: u64, attr: bool) -> TokenStream {
     let parts: Vec<&str> = encoded.split(';').collect();
     let mut at = 0;
-    __zpm_tokens(&parts, &mut at)
+    __zpm_tokens(&parts, &mut at, request, attr)
 }
 
 pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut line = String::new();
+    let mut request_id = 0u64;
     loop {
         line.clear();
         if stdin.read_line(&mut line).unwrap() == 0 { break; }
         let request = line.strip_suffix("\n").unwrap_or(line.as_str());
         let request = request.strip_suffix("\r").unwrap_or(request);
-        let request = request.strip_prefix("ZPM2\t").expect("invalid proc-macro worker request");
-        let (name, request) = request.split_once('\t').expect("proc-macro worker request missing a name");
-        let (input, attr) = request.split_once('\t').unwrap_or((request, ""));
-        let input = __zpm_request_tokens(input);
-        let attr = __zpm_request_tokens(attr);
+        let request = request.strip_prefix("ZPM3\t").expect("invalid proc-macro worker request");
+        let mut fields = request.split('\t');
+        let name = fields.next().unwrap();
+        let input = fields.next().unwrap();
+        let attr = fields.next().unwrap();
+        request_id += 1;
+        *SOURCE.lock().unwrap() = Source {
+            request: request_id,
+            body: __zpm_decode(fields.next().unwrap()),
+            attr: __zpm_decode(fields.next().unwrap()),
+        };
+        let input = __zpm_request_tokens(input, request_id, false);
+        let attr = __zpm_request_tokens(attr, request_id, true);
         let start = std::time::Instant::now();
         let output = expand(name, input, attr);
         let nanos = start.elapsed().as_nanos() as u64;
@@ -338,7 +395,7 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
             encoded.push(hex[(byte >> 4) as usize] as char);
             encoded.push(hex[(byte & 15) as usize] as char);
         }
-        println!("ZPM2\t{nanos}\t{encoded}");
+        println!("ZPM3\t{nanos}\t{encoded}");
         stdout.flush().unwrap();
     }
 }

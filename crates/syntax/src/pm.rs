@@ -24,7 +24,7 @@ use std::str::FromStr;
 use std::sync::Mutex;
 
 mod worker;
-pub use worker::{Artifact, Workers};
+pub use worker::{Artifact, DylibFallback, Workers};
 
 /// What every expansion starts with: a comment, so the preprocessing knows that a line holds a proc macro's output
 /// (lexer::hoist_nested_items looks for items nested in bodies there, not only at the start of indented lines)
@@ -251,7 +251,8 @@ pub fn expand(lib: &Lib, name: &str, attr: Option<&str>, body: &str, env: &[(Str
 pub(crate) fn expand_kind(lib: &Lib, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
     let out = match &lib.backend {
         worker::Backend::Dylib(path) => expand_dylib(path, name, attr, body, env)?,
-        worker::Backend::Worker(w) => w.lock().unwrap_or_else(|e| e.into_inner()).expand(kind, name, attr, body, env)?,
+        worker::Backend::Worker { worker, fallback } => worker.lock().unwrap_or_else(|e| e.into_inner())
+            .expand_or_fallback(kind, name, attr, body, env, fallback.as_ref())?,
     };
     crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(format!("{MARK} {out}"))

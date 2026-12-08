@@ -52,7 +52,7 @@ pub struct Edge {
     pub to: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Graph {
     pub pkgs: Vec<Pkg>,
     /// per package: its locked dependencies, of every kind and platform
@@ -392,6 +392,7 @@ pub struct NodeState {
     pub on: BTreeSet<String>,
 }
 
+#[derive(Clone)]
 pub struct Resolved {
     pub nodes: BTreeMap<Node, NodeState>,
 }

@@ -133,7 +133,8 @@ fn prep_full_with_spans(
                 has_mod |= item.contains("mod ");
                 body.push('\n');
                 if let (Some(spans), Some(prior)) = (spans.as_deref_mut(), &before_move) {
-                    spans.copy_into_tail(body.len(), prior, pos, item.len());
+                    let prefix = lexer::hoist_trait_scope(&item).map_or(0, |(_, len)| len);
+                    spans.copy_into_tail(body.len() + prefix, prior, pos, item.len() - prefix);
                 }
                 body.push_str(&item);
             }
@@ -324,6 +325,23 @@ impl Rmeta {
 /// an error in it is reported at (a comment: no token, the item's hash stays). A line the program starts with such a
 /// comment of its own is read as a mark too (the lines after it, to the next mark, as written at its line)
 pub const HOIST_MARK: &str = "/*zust:line=";
+
+/// The lifted pieces that carry their original trait scope, by byte range in the prepared source.
+pub fn hoisted_trait_scopes(text: &str) -> Vec<(usize, usize, Vec<String>)> {
+    if !text.contains(lexer::HOIST_TRAIT_SCOPE) {
+        return vec![];
+    }
+    let marks: Vec<_> = text.match_indices(HOIST_MARK)
+        .filter_map(|(at, _)| {
+            (at == 0 || text.as_bytes()[at - 1] == b'\n').then_some(at)
+        }).collect();
+    marks.iter().enumerate().filter_map(|(i, &start)| {
+        let end = marks.get(i + 1).copied().unwrap_or(text.len());
+        let (_, piece) = text[start..end].split_once("*/")?;
+        let (names, _) = lexer::hoist_trait_scope(piece)?;
+        Some((start, end, names.split(',').map(str::to_owned).collect()))
+    }).collect()
+}
 
 fn hoist_mark(line0: usize) -> String {
     format!("{HOIST_MARK}{}*/", line0 + 1)

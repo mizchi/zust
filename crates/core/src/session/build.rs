@@ -1493,7 +1493,7 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
                 let (name, kind) = crate::pm::Kind::parse_worker_export(export);
                 (name.to_string(), kind)
             }).collect();
-            Some(crate::pm::Artifact::Worker { path: dir.join(ws_unescape(p)), macros })
+            Some(crate::pm::Artifact::Worker { path: dir.join(ws_unescape(p)), macros, fallback: None })
         } else {
             w[3..].iter().find_map(|s| s.strip_prefix("pm=")).map(|p| crate::pm::Artifact::Dylib(dir.join(ws_unescape(p))))
         };
@@ -1730,9 +1730,10 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
     if let Some(k) = c.proc_macro.as_ref().and(c.proc_macro_key.as_ref()) {
         h.add(k);
     } else if let Some(artifact) = &c.proc_macro {
-        if let crate::pm::Artifact::Worker { macros, .. } = artifact {
+        if let crate::pm::Artifact::Worker { macros, fallback, .. } = artifact {
             h.add("proc-macro worker");
             h.add(macros);
+            h.add(&fallback.is_some());
         }
         let p = artifact.path();
         h.add(p.as_os_str());

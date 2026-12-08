@@ -30,8 +30,8 @@ def uri(p):
 
 
 class Lsp:
-    def __init__(self, cmd, root, env=None):
-        self.p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    def __init__(self, cmd, root, env=None, stderr=subprocess.DEVNULL):
+        self.p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env)
         self.next_id = 1
         self.lock = threading.Lock()
         self.waiting = {}
