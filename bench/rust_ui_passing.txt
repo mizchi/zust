@@ -35,7 +35,11 @@ run-pass	abi/numbers-arithmetic/i128-ffi.rs
 build-pass	abi/return-ref-as-immediate-in-codegen.rs
 run-pass	abi/statics/static-mut-foreign.rs
 run-pass	abi/union/union-c-interop.rs
+compile-fail	allocator/allocator-args.rs
 run-pass	allocator/empty-alloc-nonnull-guarantee.rs
+compile-fail	allocator/function-allocator.rs
+compile-fail	allocator/not-an-allocator.rs
+compile-fail	allocator/two-allocators.rs
 run-pass	allocator/weak-uninhabited-type.rs
 compile-fail	anon-params/anon-params-denied-2018.rs
 check-pass	anon-params/anon-params-deprecated.rs

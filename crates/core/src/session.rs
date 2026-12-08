@@ -1441,6 +1441,7 @@ impl Session {
                 return Err(e);
             }
         }
+        let mut global_allocator = None;
         if self.ctx.map.inputs.is_empty() {
             if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps) {
                 return Err(e);
@@ -1456,7 +1457,7 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition())) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator)) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -2902,6 +2903,21 @@ impl Session {
         }
         if let Some(e) = cross_kind_duplicate(&prog, &src, &items, &sums, user) {
             return Err(e);
+        }
+        if let Some(item) = global_allocator
+            && let Some(def) = prog.consts.iter().find(|def| def.item == item && def.stat.is_some())
+        {
+            let trait_name = if prog.user_traits.contains("GlobalAlloc") { "__p_GlobalAlloc" } else { "GlobalAlloc" };
+            if !prog.implements(def.ty, trait_name) {
+                let item = &items[item as usize];
+                let decl = item_text(src[item.start..item.end].trim_start());
+                let start = item.end - decl.len();
+                let type_start = lexer::tokenize(decl.as_bytes()).into_iter()
+                    .find(|&(_, a, b)| &decl[a..b] == ":")
+                    .map_or(start, |(_, _, end)| skip_space(src.as_bytes(), start + end));
+                let pos = crate::parse::pos_at(&src, type_start, crate::parse::Pos { line: 1, col: 0 });
+                return Err(format!("{}:{}: the trait bound `{}: GlobalAlloc` is not satisfied (E0277)", pos.line, pos.col + 1, prog.tn(def.ty)));
+            }
         }
         // (E0405 / E0404: a fn's trait bound that names no trait in scope; a single file's, whose names are all its own
         // or std's)
@@ -6723,6 +6739,14 @@ fn crate_only_attr_msg(line: usize, name: &str) -> String {
 }
 
 /// Outer attributes on inline modules disappear when those modules are flattened.
+fn allocator_attrs<'a>(text: &'a str, attrs: &[(usize, &str, &str)]) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let possible = attrs.iter().any(|&(_, name, input)| name == "global_allocator" || input.contains("global_allocator"));
+    docattrs::metadata(text, if possible { attrs } else { &[] }).filter_map(|entry| {
+        let (name, input) = docattrs::name_and_input(entry);
+        (name == "global_allocator").then_some((entry, input))
+    })
+}
+
 fn attrs_on_inline_module(
     src: &str, cfg: &crate::cfg::CfgSet, root: parens::Levels, root_doc: &impl Fn() -> docattrs::Levels,
     leading: for<'a> fn(&'a str) -> Vec<(usize, &'a str, &'a str)>,
@@ -6736,7 +6760,7 @@ fn attrs_on_inline_module(
         let name = crate::cfg::trim_trivia(rest).trim_start_matches("r#");
         name.starts_with("doc") || name.starts_with("cfg_attr") && name[..name.find(']').unwrap_or(name.len())].contains("doc")
     });
-    if !has_doc && !crate::cfg::has_outer_crate_attr(src) {
+    if !has_doc && !crate::cfg::has_outer_crate_attr(src) && !src.contains("global_allocator") {
         return None;
     }
     let configured = crate::cfg::strip(src, cfg);
@@ -6769,6 +6793,15 @@ fn attrs_on_inline_module(
                 let start = toks[k].1;
                 let text = &src[start..toks[header].1];
                 let attrs = leading(text);
+                if let Some((entry, input)) = allocator_attrs(text, &attrs).next() {
+                    let (offset, message) = if crate::cfg::trim_trivia(input).is_empty() {
+                        (toks[header].1, "allocators must be statics")
+                    } else {
+                        (start + docattrs::offset(text, entry), "malformed `global_allocator` attribute input")
+                    };
+                    let line = src[..offset].matches('\n').count() + 1;
+                    return Some((line, format!("{line}:1: {message}")));
+                }
                 if let Some((at, name)) = docattrs::metadata(text, &attrs).find_map(|entry| {
                     let name = docattrs::name_and_input(entry).0;
                     CRATE_ONLY_ATTRS.contains(&name).then_some((docattrs::offset(text, entry), name))
@@ -6821,7 +6854,7 @@ fn lint_override_forbidden(name: &str, forbidden: &[String]) -> bool {
         && forbidden.iter().any(|lint| lint == name || lint_forbid_group(lint) == Some(name))
 }
 
-fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16) -> Option<String> {
+fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16, global_allocator: &mut Option<u32>) -> Option<String> {
     let lint_source = expanded_lints.unwrap_or(src0);
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
@@ -7261,7 +7294,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     let module_error = (any_attr || expanded_lints.is_some()).then(|| attrs_on_inline_module(
         lint_source, cfg, unused_levels, &root_doc, leading, &builtin_doc_error,
     )).flatten();
-    for it in items {
+    for (index, it) in items.iter().enumerate() {
         if let Some((_, msg)) = module_error.as_ref().filter(|(line, _)| *line < it.line) {
             return Some(msg.clone());
         }
@@ -7273,15 +7306,24 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             let word = |k: usize| it.idents.get(k).map_or("", |&(a, e)| split.get(a as usize..e as usize).unwrap_or(""));
             // (an extern block's items' attributes, `extern "C" { #[link_ordinal(1)] fn f(); }`: those at each item's start)
             if (0..6).any(|k| word(k) == "extern") && text.contains('#') {
+                let foreign = extern_block(text.as_bytes(), leading_attrs(text).len());
                 if let Some(b) = text.find('{') {
                     let mut k = b + 1;
                     loop {
-                        if let Some(&(at, name, _)) = leading(&text[k..]).iter().find(|&&(_, n, inp)| matches!(n, "link_name" | "link_ordinal") && !check(n, inp)) {
-                            let inp = leading(&text[k..]).iter().find(|&&(a, _, _)| a == at).map_or("", |x| x.2);
+                        let attrs = leading(&text[k..]);
+                        if let Some(&(at, name, inp)) = attrs.iter().find(|&&(_, n, inp)| matches!(n, "link_name" | "link_ordinal") && !check(n, inp)) {
                             return Some((k + at, attr_name_msg(name, inp.trim()).unwrap_or_else(|| format!("malformed `{name}` attribute input"))));
                         }
-                        if let Some(&(at, _, _)) = leading(&text[k..]).iter().find(|&&(_, n, _)| n == "derive") {
+                        if let Some(&(at, _, _)) = attrs.iter().find(|&&(_, n, _)| n == "derive") {
                             return Some((k + at, "`derive` may only be applied to `struct`s, `enum`s and `union`s (E0774)".to_string()));
+                        }
+                        if foreign && let Some((entry, input)) = allocator_attrs(&text[k..], &attrs).next() {
+                            if !crate::cfg::trim_trivia(input).is_empty() {
+                                return Some((k + docattrs::offset(&text[k..], entry), "malformed `global_allocator` attribute input".to_string()));
+                            }
+                            let start = skip_space(text.as_bytes(), k);
+                            let decl = start + leading_attrs(&text[start..]).len();
+                            return Some((decl, "allocators must be statics".to_string()));
                         }
                         match text[k..].find(';') {
                             Some(e) => k += e + 1,
@@ -7315,6 +7357,23 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             continue;
         }
         let attrs = leading(text);
+        for (entry, input) in allocator_attrs(text, &attrs) {
+            let base_line = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), it.line).unwrap_or(it.line);
+            if !crate::cfg::trim_trivia(input).is_empty() {
+                return Some(report(text, base_line, docattrs::offset(text, entry), "global_allocator", input));
+            }
+            let decl = item_text(trimmed);
+            let line = base_line + text[..text.len() - decl.len()].matches('\n').count();
+            let is_static = decl.strip_prefix("static").is_some_and(|rest| {
+                rest.starts_with(|c: char| c.is_whitespace() || c == '/')
+            });
+            if !is_static {
+                return Some(format!("{line}:1: allocators must be statics"));
+            }
+            if global_allocator.replace(index as u32).is_some() {
+                return Some(format!("{line}:1: cannot define multiple global allocators"));
+            }
+        }
         let mut deprecated = false;
         for &(at, name, input) in &attrs {
             let line = || it.line + text[..at].matches('\n').count();
