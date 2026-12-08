@@ -3700,6 +3700,21 @@ impl Cx<'_> {
                 return Ok(r);
             }
         }
+        // (`&X` of a `const X: S = S::styled();`, whose value a const fn's call gives: the constant evaluated into
+        // static data too where the evaluator reads it, as rustc promotes a named constant (clap's `&STYLES` of
+        // `impl Default for &'_ Styles`), not a copy in this frame that the reference outlives)
+        if !m && matches!(strip_paren(rexpr), Expr::Path(..))
+            && self.const_of(strip_paren(rexpr)).is_some_and(|id| self.prog.consts[id as usize].stat.is_none())
+            && !self.const_pure(strip_paren(rexpr), 0)
+        {
+            let inner_exp = match expected {
+                Some(Ty::Ref(_, i)) if !matches!(i, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) => Some(*i),
+                _ => None,
+            };
+            if let Some(r) = self.promote(strip_paren(rexpr), inner_exp) {
+                return Ok(r);
+            }
+        }
         let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.promote_blocked_val(b, t, 0));
         if !m {
             let promoted = |b: &Expr| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(Expr::Ref(false, Box::new(b.clone()))), Default::default()))));
@@ -4586,9 +4601,12 @@ impl Cx<'_> {
         if sol.iter().any(|s| s.is_none()) {
             let f = closure_synth(c);
             let sig = FnSig { params: sig0.params.iter().map(|&t| prog.partial_subst(t, &sol)).collect(), ret: Ty::Unit, ..sig0.clone() };
+            // (with the enclosing fn's type parameters, which the body may name: `|| E::value_variants().iter()..` in
+            // `impl<E: ValueEnum> EnumValueParser<E>` (clap), a result nothing else types)
             let env = TyEnv {
                 self_sid: self.env.self_sid,
-                params: sig0.generics.iter().zip(&sol).filter_map(|(g, s)| Some((g.0.clone(), (*s)?))).collect(),
+                params: self.env.params.iter().filter(|(n, _)| !sig0.generics.iter().any(|g| g.0 == *n)).cloned()
+                    .chain(sig0.generics.iter().zip(&sol).filter_map(|(g, s)| Some((g.0.clone(), (*s)?)))).collect(),
                 self_ty: self.env.self_ty,
             };
             let extra: Vec<(String, Ty)> = cd.captures.iter().zip(&caps).map(|(n, c)| (n.clone(), c.1)).collect();

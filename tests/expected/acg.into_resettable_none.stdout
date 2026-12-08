@@ -1,0 +1,2 @@
+None Some(OsS("o")) Some('v')
+Some(Styled("lh")) None None

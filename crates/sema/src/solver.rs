@@ -2230,8 +2230,35 @@ impl Solver<'_> {
             }
             true
         });
-        let Some((index, (st, params, n))) = candidates.next() else { return false };
-        if !literal && !matches!(st, Ty::Struct(_)) || candidates.next().is_some() {
+        let candidates: Vec<_> = candidates.collect();
+        // (a blanket impl, `impl<I: Into<StyledStr>> IntoResettable<StyledStr> for I`, whose `Into` bound the type
+        // cannot meet (no `From<Option<_>> for StyledStr`): not a candidate, as rustc's winnowing drops it. clap's
+        // `.long_help(None)` is then `Option<&'static str>`'s impl alone)
+        let candidates: Vec<_> = if literal || candidates.len() < 2 {
+            candidates
+        } else {
+            let bounds = prog.impl_targ_bounds.get(tr);
+            candidates.into_iter().filter(|&(index, (st, _, _))| {
+                let Ty::Param(g) = *st else { return true };
+                let Some(bs) = bounds.and_then(|all| all.get(index)).and_then(|b| b.get(g as usize)) else { return true };
+                bs.iter().all(|b| self.into_bound_may_hold(root, b))
+            }).collect()
+        };
+        let [(index, (st, params, n))] = candidates[..] else { return false };
+        // (a blanket impl alone, `impl<I: Into<ValueRange>> IntoResettable<ValueRange> for I`: its `Into` bound tells
+        // the type, the one `From` impl for ValueRange that the type fits (clap's `.num_args(1..)`: `RangeFrom<usize>`)
+        if let Ty::Param(g) = *st {
+            let bounds = prog.impl_targ_bounds.get(tr).and_then(|all| all.get(index)).and_then(|b| b.get(g as usize));
+            if bounds.is_some_and(|bs| bs.iter().any(|b| self.hint_into(root, b))) {
+                return true;
+            }
+            // (no `Into` bound to read: a literal is still the impl's Self, `Uniform::new(42)` of `impl<X: Sample>
+            // SampleBorrow<X> for X`)
+            if !literal {
+                return false;
+            }
+        }
+        if !literal && !matches!(st, Ty::Struct(_)) {
             return false;
         }
         let mut vars = vec![None; *n];
@@ -2284,6 +2311,62 @@ impl Solver<'_> {
             }
         }
         true
+    }
+
+    /// `v: Into<X>` (X written concretely) of v, an ADT not known in full: the one `From` impl for X whose source v fits
+    /// makes v that source (false: none, or more than one)
+    fn hint_into(&mut self, v: u32, b: &str) -> bool {
+        let Some((tr, args)) = crate::ast_summary::bound_args(b) else { return false };
+        let [arg] = &args[..] else { return false };
+        if tr != "Into" {
+            return false;
+        }
+        let prog = self.prog;
+        let Ok(target @ Ty::Struct(_)) = prog.resolve_g(arg, &[]) else { return false };
+        let r = self.find(v);
+        // (or an integer literal's, `.num_args(3)`: the one integer type among the impls' sources)
+        let literal = self.int_lit[r as usize] && self.shape[r as usize].is_none();
+        if !literal && (!matches!(self.shape[r as usize], Some(Shape::Adt(..))) || self.known_in_full(r, 0)) {
+            return false;
+        }
+        let mut fitting = prog.impl_targs.get("From").into_iter().flatten().filter(|&&(st, ref inputs, n)| {
+            let [input] = inputs[..] else { return false };
+            prog.match_ty(st, target, &mut vec![None; n.max(1)]) && if literal { input.is_int() } else { self.fits(r, input, 0) }
+        });
+        let Some(&(_, ref inputs, n)) = fitting.next() else { return false };
+        if fitting.next().is_some() || prog.has_param(inputs[0]) {
+            return false;
+        }
+        let input = inputs[0];
+        if literal {
+            let k = self.known(input);
+            self.unify(r, k);
+            return true;
+        }
+        let mut vars = vec![None; n.max(1)];
+        self.unify_pat(r, input, &mut vars, 0);
+        true
+    }
+
+    /// Whether `v: Into<X>` (X written concretely) may hold for v, an ADT not known in full: X is v's type, or some
+    /// `From` impl for X takes a type v may be. Any other bound may hold
+    fn into_bound_may_hold(&mut self, v: u32, b: &str) -> bool {
+        let Some((tr, args)) = crate::ast_summary::bound_args(b) else { return true };
+        let [arg] = &args[..] else { return true };
+        if tr != "Into" {
+            return true;
+        }
+        let prog = self.prog;
+        let Ok(target @ Ty::Struct(tsid)) = prog.resolve_g(arg, &[]) else { return true };
+        let r = self.find(v);
+        let Some(Shape::Adt(base, ..)) = self.shape[r as usize] else { return true };
+        if prog.base_of(tsid) == base {
+            return true;
+        }
+        prog.impl_targs.get("From").into_iter().flatten().any(|&(st, ref inputs, n)| {
+            let [input] = inputs[..] else { return false };
+            prog.match_ty(st, target, &mut vec![None; n.max(1)]) && self.fits(r, input, 0)
+        })
     }
 
     /// An `AsRef<[E]>` bound (E a primitive) on an array or slice whose element is not known: std's `impl<T, const N:
@@ -2546,6 +2629,19 @@ impl Solver<'_> {
             (Ty::Ref(m, x), Ty::Ref(n, y)) | (Ty::Ptr(m, x), Ty::Ptr(n, y)) => m == n && self.fits_ty(*x, *y, depth + 1, fit),
             (t, p) if !prog.has_param(p) => t == p,
             (t, p) => prog.match_ty(p, t, &mut vec![None; 64]),
+        }
+    }
+
+    /// The late bounds of the calls from `from` on, seen again (a call whose closure bodies were inferred after it);
+    /// they are kept for finish_late_bounds
+    pub fn retry_late_bounds(&mut self, from: usize) {
+        let prog = self.prog;
+        for i in from..self.late.len() {
+            let (id, mut pv) = self.late[i].clone();
+            self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
+            if let Some(slot) = self.late.get_mut(i) {
+                slot.1 = pv;
+            }
         }
     }
 

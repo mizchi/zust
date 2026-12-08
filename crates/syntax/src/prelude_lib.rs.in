@@ -4799,9 +4799,12 @@ impl<I: Iterator, U, B> Iterator for Flatten<I, U, B> {
 }
 
 // 参照の列 (&Vec<T> / &[T] / &[T; N]) の flatten: 中身を参照で順に (`it.flat_map(|x| x.iter())` と同じ)
+// (`back`: the sequence next_back goes through, as std's Flatten's backiter. Each end takes the other's when `iter` has
+// no more: clap's RawValues / ValuesRef call `next_back` of a `Vec<Vec<T>>`'s `iter().flatten()`)
 pub struct FlattenRef<I, T> {
     iter: I,
     cur: Option<Iter<T>>,
+    back: Option<Iter<T>>,
 }
 
 impl<I: Iterator, T> Iterator for FlattenRef<I, T> {
@@ -4815,14 +4818,40 @@ impl<I: Iterator, T> Iterator for FlattenRef<I, T> {
             }
             match self.iter.next() {
                 Some(a) => self.cur = Some(__exr_slice_iter(&a[..])),
-                None => return None,
+                None => {
+                    return match &mut self.back {
+                        Some(b) => b.next(),
+                        None => None,
+                    };
+                }
+            }
+        }
+    }
+}
+
+impl<I: Iterator, T> FlattenRef<I, T> {
+    pub fn next_back(&mut self) -> Option<&T> {
+        loop {
+            if let Some(b) = &mut self.back {
+                if let Some(x) = b.next_back() {
+                    return Some(x);
+                }
+            }
+            match self.iter.next_back() {
+                Some(a) => self.back = Some(__exr_slice_iter(&a[..])),
+                None => {
+                    return match &mut self.cur {
+                        Some(c) => c.next_back(),
+                        None => None,
+                    };
+                }
             }
         }
     }
 }
 
 fn __exr_flatten_ref<I: Iterator, T>(it: I) -> FlattenRef<I, T> {
-    FlattenRef { iter: it, cur: None }
+    FlattenRef { iter: it, cur: None, back: None }
 }
 
 pub struct Cycle<I> {
@@ -13728,6 +13757,19 @@ impl<T> Arc<T> {
             }
         }
         Some(v)
+    }
+}
+
+// (std's `Arc<dyn Any + Send + Sync>::downcast`: the same allocation as an `Arc<T>` when the value is a T, its
+// count kept (clap's AnyValue::downcast_into))
+impl Arc<dyn Any + Send + Sync> {
+    pub fn downcast<T: Any + Send + Sync>(self) -> Result<Arc<T>, Self> {
+        if (*self).is::<T>() {
+            let p = Arc::into_raw(self);
+            unsafe { Ok(Arc::from_raw(p as *const T)) }
+        } else {
+            Err(self)
+        }
     }
 }
 

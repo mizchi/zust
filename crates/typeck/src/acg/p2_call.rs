@@ -5818,6 +5818,40 @@ impl Cx<'_> {
         matches!(at, Ty::Ref(mt, _) if !matches!(x, Ty::Struct(_)) && self.prog.builtin_method(x, m) == Some(Some(mt)))
     }
 
+    /// prim_trait_method's call on a receiver `&..&X` (X a struct) where trait impls of the method's name are for X's
+    /// references at several levels, one with bounds on its parameters (`impl<E: ValueEnum> _impls_ValueEnum for
+    /// &&&&&_infer_ValueParser_for<E>`, `impl<P: FromStr> _impls_FromStr for _infer_ValueParser_for<P>`): rustc's
+    /// probe, each step the receiver one deref further, first by value then autoref'd, takes the first method whose
+    /// self type is that type and whose impl's bounds hold. None where the probe ends at X's own methods (the lookup's)
+    /// or no such impls are there
+    #[cold]
+    #[inline(never)]
+    fn ref_level_probe_call(&mut self, recv: &Expr, t: Ty, method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, at: Sp) -> R<Option<V>> {
+        if self.explicit_trait.as_ref().is_some_and(|(m, _)| m == method) {
+            return Ok(None);
+        }
+        let Some((id, j, k, n, autoref)) = self.prog.ref_level_probe(t, method) else { return Ok(None) };
+        // (X's own level: the lookup's, which finds it)
+        if j == 0 {
+            return Ok(None);
+        }
+        let mut a0 = recv.clone();
+        for _ in k..n {
+            a0 = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(a0), Default::default())));
+        }
+        if let Some(m) = autoref {
+            a0 = Expr::Ref(m, Box::new(a0));
+        }
+        let f = self.prog.names[id as usize].clone();
+        let mut args = vec![a0];
+        args.extend(margs.iter().cloned());
+        let c = Expr::Call(Box::new(with_targs(&f, gargs, at)), args);
+        self.keep_overload.set(Some(id));
+        let r = self.expr(&c, expected).map(Some);
+        self.keep_overload.set(None);
+        r
+    }
+
     /// prim_trait_method's call of a method of `impl Tr for &X` (`X::__ref_m`) on a receiver of type `&..&X` that the
     /// probe's derefs bring to the method's self type: Some(the call), or None where it does not apply (an impl for
     /// `&&X` beside it, a call that names its trait, a `self` method where X has a method of the name of its own)
@@ -6017,6 +6051,11 @@ impl Cx<'_> {
                 let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
                 return self.expr(&c, expected).map(Some);
             }
+        }
+        // (impls of traits of one method for `X<T>`, `&X<T>`, `&&X<T>`.. with bounds, `(&&&&&&x).value_parser()` of
+        // clap's autoref specialization: the probe's steps, each a level, pick the first whose bounds hold)
+        if matches!(t, Ty::Ref(..)) && let Some(r) = self.ref_level_probe_call(recv, t, method, gargs, margs, expected, msp.at)? {
+            return Ok(Some(r));
         }
         // (`impl Tr for &&str` / `for &&S`: `T::__ref___ref_m`, for a receiver of type &&T, as rustc probes: a method whose
         // self is the receiver as it is comes first (`impl Tr for &str`'s `&self` one), then one that takes it by

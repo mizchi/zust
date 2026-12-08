@@ -931,10 +931,16 @@ impl Cx<'_> {
             self.b.ins().store(mf(), len, dst, 8);
             return Ok(());
         }
-        // A hand-written `impl Default for S`
-        if let Ty::Struct(sid) = t {
+        // A hand-written `impl Default for S`, or `impl Default for &'_ S` (`S::__ref_default`: clap's `&Styles`, the
+        // reference `Option<&Styles>::unwrap_or_default` gives), not a null reference
+        let (mut base, mut refs) = (t, 0);
+        while let Ty::Ref(false, inner) = base {
+            base = *inner;
+            refs += 1;
+        }
+        if let Ty::Struct(sid) = base {
             let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
-            if let Some(&id) = self.prog.index.get(&format!("{bname}::default")) {
+            if let Some(&id) = self.prog.index.get(&format!("{bname}::{}default", "__ref_".repeat(refs))) {
                 let sig0 = self.prog.sigs[id as usize].clone();
                 let (fid, sig) = if sig0.is_generic() {
                     let mut sol = vec![None; sig0.generics.len()];

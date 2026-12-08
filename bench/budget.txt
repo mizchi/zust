@@ -63,7 +63,7 @@ int128.binary_bytes 61479
 int128.cache_bytes 124767
 int128.object_bytes 82824
 iter_vec_more.binary_bytes 77019
-iter_vec_more.cache_bytes 146000
+iter_vec_more.cache_bytes 153524
 iter_vec_more.object_bytes 118179
 iterators.binary_bytes 39958
 iterators.cache_bytes 74995

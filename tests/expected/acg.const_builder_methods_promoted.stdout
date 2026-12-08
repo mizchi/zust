@@ -1,0 +1,2 @@
+Styles { header: Style { fg: None, bg: None, underline: None, effects: Effects(9) }, error: Style { fg: Some(Ansi(Red)), bg: None, underline: None, effects: Effects(1) }, context: Style { fg: None, bg: None, underline: None, effects: Effects(0) }, context_value: None }
+Style { fg: None, bg: None, underline: None, effects: Effects(0) }
