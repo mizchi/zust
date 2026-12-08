@@ -3771,7 +3771,12 @@ impl Program {
                             };
                             return Err(format!("{line}:1: duplicate definition of `{name}`"));
                         }
-                        if group.iter().any(|&c| p.sigs[c as usize].self_ty != mine) {
+                        // A zero-argument constructor can also collide with a trait's on the same Self.
+                        if group.iter().any(|&c| {
+                            let other = &p.sigs[c as usize];
+                            other.self_ty != mine || (mine.is_some() && ss.params.is_empty() && other.params.is_empty()
+                                && ss.impl_trait.is_some() != other.impl_trait.is_some())
+                        }) {
                             p.self_ty_groups.insert(name.clone());
                         }
                         // (of trait impls' fns, the trait's arguments of each impl: `<Z0 as ToInt<i16>>::to_int()` chooses
@@ -14832,8 +14837,14 @@ impl Program {
 
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
+        if self.self_ty_groups.is_empty() {
+            return id;
+        }
         let name = &self.names[id as usize];
         let group = name.split('#').next().unwrap_or(name);
+        if !self.self_ty_groups.contains(group) {
+            return id;
+        }
         let sig = &self.sigs[id as usize];
         if sig.impl_trait.is_some() && sig.params.is_empty() && let Some(overloads) = self.overloads.get(group) {
             // A bare constructor such as Vec::new is inherent even when a trait for Vec<u8>
@@ -14852,9 +14863,6 @@ impl Program {
             if let (Some(candidate), None) = (inherent.next(), inherent.next()) {
                 return candidate;
             }
-        }
-        if !self.self_ty_groups.contains(group) {
-            return id;
         }
         match self.path_self(p, env) {
             Some(t) => self.fn_for_self_ty(id, t),

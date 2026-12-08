@@ -10,8 +10,16 @@ impl Construct for Vec<u8> {
     }
 }
 
+impl Construct for String {
+    fn new() -> Self {
+        String::from("trait")
+    }
+}
+
 fn main() {
     let words: Vec<u32> = Vec::new();
     let bytes = <Vec<u8> as Construct>::new();
-    println!("{} {}", words.len(), bytes[0]);
+    let text = String::new();
+    let from_trait = <String as Construct>::new();
+    println!("{} {} {} {}", words.len(), bytes[0], text.len(), from_trait);
 }
