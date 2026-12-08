@@ -1438,6 +1438,23 @@ impl Cx<'_> {
         self.prog.instantiate(id, vec![expected]).ok().map(Ty::Struct)
     }
 
+    /// The result of Option::as_ref fixes the output type of a preceding Option::map.
+    fn option_as_ref_receiver_hint(&self, recv: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        let Ty::Struct(result) = expected? else { return None };
+        if self.std_struct_name(result) != "Option" {
+            return None;
+        }
+        let [Ty::Ref(false, item)] = self.prog.structs[result as usize].args.as_slice() else { return None };
+        if self.prog.has_param(**item) || has_hole(self.prog, **item) {
+            return None;
+        }
+        let Expr::MethodCall(_, name, _, _, _) = strip_paren(recv) else { return None };
+        if name != "map" {
+            return None;
+        }
+        self.prog.instantiate(self.prog.base_of(result), vec![**item]).ok().map(Ty::Struct)
+    }
+
     /// An inherent `into` whose receiver matches the method probe before conversions.
     fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
@@ -2116,6 +2133,13 @@ impl Cx<'_> {
             let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string());
             let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
             let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
+            // (a program's own `impl From<X> for Box<dyn Error + ..>` for the receiver's type: that impl, before std's
+            // `From<E: Error>`, which X need not meet (anyhow's `impl From<Error> for Box<dyn StdError + Send + Sync>`))
+            if std_into && matches!(target, Ty::Box(Ty::Dyn(_))) && let Some(t) = rt.filter(|&t| !self.prog.has_param(t))
+                && let Some(id) = self.user_from_for_box(target, t)
+            {
+                return self.call_fn(id, None, &[&**recv], None, Some(target), SP);
+            }
             // (into a `Box<dyn Error>`: std's `From<&str>` / `From<String>` / `From<E: Error>` of it)
             if std_into && matches!(target, Ty::Box(Ty::Dyn(tr)) if crate::types::dyn_autos(tr).0 == "Error") && !rt.is_some_and(|t| matches!(t, Ty::Struct(sid) if own(sid))) {
                 let (v, t) = self.expr(recv, None)?;
@@ -2244,10 +2268,11 @@ impl Cx<'_> {
                 }
             }
         }
-        // `s.get_unchecked(i)` / `get_unchecked_mut(a..)` (配列・スライス・Vec): `&s[i]` / `&mut s[a..]` (範囲は検査する)
+        // Lower unchecked indexing of arrays, slices, strings and Vecs through
+        // ordinary indexing, while requiring an unsafe context.
         if matches!(method, "get_unchecked" | "get_unchecked_mut") && margs.len() == 1 {
             let seq = match self.peek(recv).map(|t| self.strip_refs(t)) {
-                Some(Ty::Array(..) | Ty::Slice(_)) => true,
+                Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
                 Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
                 _ => false,
             };
@@ -3372,7 +3397,16 @@ impl Cx<'_> {
                 (matches!(self.std_struct_name(id), "Option" | "Result") && !self.prog.has_param(ty)
                     && !has_hole(self.prog, ty)).then_some(ty)
             });
-            let r = self.expr(recv, hint);
+            let r = if method == "as_ref" && self.explicit_trait.is_none() && gargs.is_empty() && margs.is_empty()
+                && let Some(target) = self.option_as_ref_receiver_hint(recv, expected)
+            {
+                let previous = self.option_map_hint.replace((strip_paren(recv) as *const Expr as usize, target));
+                let result = self.expr(recv, hint);
+                self.option_map_hint = previous;
+                result
+            } else {
+                self.expr(recv, hint)
+            };
             let srcs = if watch { self.bk_frame_end() } else { vec![] };
             let r = r?;
             if !srcs.is_empty() && self.dropck(r.1, 0) {
@@ -3536,6 +3570,14 @@ impl Cx<'_> {
         // (the receiver's type before the derefs: `(*self).into_abi()` of a `&str` that type inference did not record
         // reaches `str`; `impl Tr for &str`'s `str::__ref_into_abi` is its method)
         let p0_ty = p.ty();
+        let expected = expected.or_else(|| {
+            let (site, hint) = self.option_map_hint?;
+            if site != e as *const Expr as usize || self.explicit_trait.is_some() {
+                return None;
+            }
+            let Ty::Struct(source) = self.strip_refs(p0_ty) else { return None };
+            (self.std_struct_name(source) == "Option").then_some(hint)
+        });
         // (the receiver's place as evaluated, before the derefs below: a fallback that calls an impl for the reference
         // takes its value from here, not from the receiver evaluated again (`refs[next()]` once))
         let p_recv = p;
@@ -4174,6 +4216,7 @@ impl Cx<'_> {
                     if let Some(h) = recv_holder {
                         self.bk_drop_held(&[h], SP);
                         self.bk_ev(borrowck::Ev::Def(h, vec![]));
+                        self.bk_consume_tail_receiver(recv);
                     }
                     return r;
                 }
@@ -4541,6 +4584,7 @@ impl Cx<'_> {
         if let Some(h) = consumed_holder {
             self.bk_drop_held(&[h], SP);
             self.bk_ev(borrowck::Ev::Def(h, vec![]));
+            self.bk_consume_tail_receiver(recv);
         }
         self.bk.store_args = stores0;
         self.rg_took_call(e);
@@ -7716,6 +7760,22 @@ impl Cx<'_> {
     }
 
     /// 同じ名前の trait impl の関数 (`P::from` が `From<&str>` と `From<String>`) から、最初の引数の型で選ぶ
+    /// The program's own `impl From<t> for target`, target a `Box<dyn Tr + ..>` (anyhow's `impl From<Error> for
+    /// Box<dyn StdError + Send + Sync + 'static>`): of the `Box::from` fns, the one whose self type is target and whose
+    /// parameter t is
+    pub(crate) fn user_from_for_box(&self, target: Ty, t: Ty) -> Option<u32> {
+        let key = "Box::from";
+        let group: Vec<u32> = self.prog.index.get(key).copied().into_iter().chain(self.prog.overloads.get(key).into_iter().flatten().copied()).collect();
+        group.into_iter().find(|&c| {
+            let sig = &self.prog.sigs[c as usize];
+            sig.generics.is_empty()
+                && sig.self_ty == Some(target)
+                && sig.params.len() == 1
+                && sig.params[0] == t
+                && sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == Some("From"))
+        })
+    }
+
     pub(crate) fn pick_overload(&self, id: u32, recv: Option<Ty>, args: &[&Expr], expected: Option<Ty>) -> u32 {
         if self.keep_overload.get() == Some(id) {
             self.keep_overload.set(None);
@@ -9631,15 +9691,15 @@ impl Cx<'_> {
             }
             // ジェネリックな `&[T]` に `&[U; N]` / `&Vec<U>` を渡したら、型を解く前にスライスにする
             let mut v = v;
-            if let (Ty::Ref(pm, Ty::Slice(_) | Ty::Str), Ty::Ref(am, Ty::Struct(sid)), Some(val)) = (pt, t, v) {
-                if am || !pm {
-                    if let Some((fat, ft)) = self.deref_to_slice(val, *sid, pm) {
-                        let want_str = matches!(pt, Ty::Ref(_, Ty::Str));
-                        if want_str == matches!(ft, Ty::Ref(_, Ty::Str)) {
-                            v = Some(fat);
-                            t = ft;
-                        }
-                    }
+            if let Ty::Ref(pm, Ty::Slice(_) | Ty::Str) = pt {
+                let (slice_value, slice_source) = self.deref_refs(v, t, pt);
+                if let (Some(val), Ty::Ref(am, Ty::Struct(sid))) = (slice_value, slice_source)
+                    && (am || !pm)
+                    && let Some((fat, ft)) = self.deref_to_slice(val, *sid, pm)
+                    && matches!(pt, Ty::Ref(_, Ty::Str)) == matches!(ft, Ty::Ref(_, Ty::Str))
+                {
+                    v = Some(fat);
+                    t = ft;
                 }
             }
             if let (Ty::Ref(pm, wi @ Ty::Struct(_)), Ty::Ref(am, gi), Some(val)) = (pt, t, v) {

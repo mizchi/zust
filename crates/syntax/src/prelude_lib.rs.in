@@ -9885,6 +9885,12 @@ impl SocketAddr {
             SocketAddr::V6(a) => a.port,
         }
     }
+    pub fn set_port(&mut self, port: u16) {
+        match self {
+            SocketAddr::V4(a) => a.port = port,
+            SocketAddr::V6(a) => a.port = port,
+        }
+    }
     pub fn is_ipv4(&self) -> bool {
         match self {
             SocketAddr::V4(_) => true,
@@ -19770,6 +19776,12 @@ fn __exr_hash<T>(x: &T) -> u64 {
     0
 }
 
+fn __exr_hash_with_trait<T: Hash>(x: &T) -> u64 {
+    let mut state = DefaultHasher::new();
+    Hash::hash(x, &mut state);
+    state.finish()
+}
+
 fn __exr_hash_bytes<G>(b: &[u8]) -> u64 {
     // FNV-1a
     let mut h: u64 = 0xcbf29ce484222325;
@@ -19943,12 +19955,17 @@ impl<K, V, S> HashMap<K, V, S> {
         let (ost, oks, ovs, ocap) = (self.st, self.__ks(), self.__vs(), self.cap);
         let nc = if ocap == 0 { 8 } else if self.len * 2 >= ocap { ocap * 2 } else { ocap };
         self.alloc(nc);
+        let mask = nc - 1;
         let mut i = 0;
         while i < ocap {
             if unsafe { *ost.add(i) } == 1 {
                 let k = unsafe { oks.add(i).read() };
                 let v = unsafe { ovs.add(i).read() };
-                let (j, _) = self.find(&k);
+                // Every occupied old slot owns an entry that needs its own new slot.
+                let mut j = (__exr_hash(&k) as usize) & mask;
+                while unsafe { *self.st.add(j) } != 0 {
+                    j = (j + 1) & mask;
+                }
                 unsafe {
                     self.st.add(j).write(1);
                     self.__ks().add(j).write(k);
@@ -20614,6 +20631,17 @@ impl<T, S> HashSet<T, S> {
     }
     pub fn insert(&mut self, x: T) -> bool {
         self.m.insert(x, ()).is_none()
+    }
+    pub fn replace(&mut self, x: T) -> Option<T> {
+        if !self.m.is_empty() {
+            let (index, found) = self.m.find(&x);
+            if found {
+                // Equal keys hash to the same probe sequence.
+                return Some(unsafe { core::mem::replace(&mut *self.m.__ks().add(index), x) });
+            }
+        }
+        self.m.insert(x, ());
+        None
     }
     pub fn contains(&self, x: &T) -> bool {
         self.m.contains_key(x)

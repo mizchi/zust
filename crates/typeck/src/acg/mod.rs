@@ -626,6 +626,7 @@ impl<'p> Cx<'p> {
             unsize_to: None,
             adt_targs: None,
             peek_ret: None,
+            option_map_hint: None,
             peek_m: 0,
             frefs: HashMap::default(),
             lets: Default::default(),
@@ -1681,6 +1682,8 @@ pub struct Cx<'p> {
     /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
     /// hint for the parameters only its result names, when the call has no expected type
     pub peek_ret: Option<(u32, Ty)>,
+    /// Expected result of a particular Option::map expression used as an as_ref receiver.
+    pub(crate) option_map_hint: Option<(usize, Ty)>,
     /// The method call being lowered, where nothing expects its result (its address; 0 for none): the next call with a
     /// receiver takes it (Cx::method_peek_hint)
     pub peek_m: usize,
@@ -5213,6 +5216,7 @@ impl Cx<'_> {
                 if t == Ty::Str {
                     return match name.as_str() {
                         "trim" | "as_str" => Some(Ty::Ref(false, intern(Ty::Str))),
+                        "get_unchecked" | "get_unchecked_mut" if args.len() == 1 => Some(Ty::Ref(name == "get_unchecked_mut", intern(Ty::Str))),
                         "starts_with" | "ends_with" | "contains" | "is_empty" => Some(Ty::Bool),
                         "len" => Some(Ty::Usize),
                         _ => None,
@@ -5971,8 +5975,16 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),
         (Ty::Struct(w), Ty::Struct(i)) if prog.base_of(w) == prog.base_of(i) => {
             let (wargs, iargs) = (&prog.structs[w as usize].args, &prog.structs[i as usize].args);
+            let base = prog.base_of(w);
+            // A slice coercion in a later use cannot make a Vec's element unsized.
+            if prog.is_prelude_ty(Ty::Struct(base))
+                && crate::prelude::unrenamed(&prog.structs[base as usize].name) == "Vec"
+                && iargs.first().is_some_and(|ty| ty.is_unsized())
+            {
+                return written;
+            }
             let args = wargs.iter().zip(iargs).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            prog.instantiate(prog.base_of(w), args).map(Ty::Struct).unwrap_or(written)
+            prog.instantiate(base, args).map(Ty::Struct).unwrap_or(written)
         }
         (Ty::Fn(w), Ty::Fn(i)) if w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();

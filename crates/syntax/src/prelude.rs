@@ -2303,8 +2303,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
             need.extend(["__range_debug", "__open_range_debug"]);
         }
-        // (`{:?}` of a raw pointer)
-        if sc.has("*const") || sc.has("*mut") {
+        // Slice and collection accessors can produce a raw pointer for Debug formatting.
+        let inferred_pointer = (need.contains("as_ptr") || need.contains("as_mut_ptr")) && sc.has("?}");
+        if inferred_pointer || sc.has("*const") || sc.has("*mut") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
@@ -2634,6 +2635,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("HashMap") {
         // (and its hasher, S, of the default `RandomState`)
         need.extend(["__exr_hash", "__exr_hash_bytes", "RandomState"]);
+        if need.contains("hash") && user_items.iter().any(|item| {
+            matches!(item.kind, ItemKind::ImplMember(_))
+                && crate::lexer::prelude_item_name(user_src, &item.idents, true, None) == Some("hash")
+        }) {
+            need.extend(["__exr_hash_with_trait", "DefaultHasher", "Hash", "Hasher", "hash", "finish"]);
+        }
         // (a `Cow<str>` key hashes by its text)
         if need.contains("__CowStr") {
             need.insert("__cow_str_hash");
