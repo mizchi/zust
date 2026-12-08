@@ -2783,7 +2783,7 @@ impl Cx<'_> {
                 }
                 match (from, to) {
                     (Ty::Ref(false, _), Ty::Ptr(true, _)) => {
-                        return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
+                        return self.invalid_reference_cast(x, from, to);
                     }
                     // An array can unsize to a slice, supplying the length of the fat pointer.
                     (Ty::Ref(_, Ty::Array(e, n)) | Ty::Ptr(_, Ty::Array(e, n)), Ty::Ptr(_, Ty::Slice(e2))) if e == e2 => {
@@ -2825,7 +2825,7 @@ impl Cx<'_> {
                         return Ok((Some(self.to_dyn(addr, *inner, tr.as_str(), SP)?), to));
                     }
                     (Ty::Ref(_, _), Ty::Ptr(_, _)) => {
-                        return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
+                        return self.invalid_reference_cast(x, from, to);
                     }
                     // (`p as *const dyn Tr` with p: `*const S`: the unsizing to a (data, vtable) pair)
                     (Ty::Ptr(m, inner), Ty::Ptr(pm, Ty::Dyn(tr))) if !matches!(inner, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && (m || !pm) => {
@@ -5170,6 +5170,12 @@ impl Cx<'_> {
         let [bound] = bounds.as_slice() else { return None };
         let (_, _, crate::types::TySyn::Prim(Ty::Bool)) = crate::ast_summary::parse_fn_bound(bound)? else { return None };
         ident_of(captured)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_reference_cast(&self, source: &Expr, from: Ty, to: Ty) -> R<V> {
+        err(expr_start(source), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)))
     }
 
     /// Change the metadata to the selected supertrait table, preserving the data pointer.
