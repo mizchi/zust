@@ -4068,6 +4068,15 @@ impl Inf<'_> {
                         }
                     }
                     let v = self.adt_ctor(sid, Some(vi), xs);
+                    // A variant selected through Self constructs the enclosing impl's
+                    // instance, even when its fields do not use every type parameter.
+                    if let [owner, _] = segs.as_slice()
+                        && owner.name == "Self"
+                        && let Some(ty) = self.env.self_ty
+                    {
+                        let fixed = self.known(ty);
+                        self.unify(v, fixed);
+                    }
                     // (`SomeEnum::SomeVariant::<&u32>(&c)`: the instance the turbofish writes)
                     if p.segs.iter().any(|s| !s.args.is_empty()) {
                         if let Some(t) = self.variant_turbofish(p, sid) {
