@@ -1924,6 +1924,7 @@ compile-fail	const-generics/ban-self-when-feature-not-enabled.rs
 run-pass	const-generics/broken-mir-1.rs
 run-pass	const-generics/broken-mir-2.rs
 check-pass	const-generics/cannot-infer-type-for-const-param.rs
+compile-fail	const-generics/check_const_arg_type_in_trait_object.rs
 run-pass	const-generics/coerce_unsized_array.rs
 run-pass	const-generics/concrete-const-as-fn-arg.rs
 run-pass	const-generics/concrete-const-impl-method.rs
@@ -2003,6 +2004,7 @@ compile-fail	const-generics/invalid-attributes-on-const-params-78957.rs
 compile-fail	const-generics/invalid-const-arg-for-type-param.rs
 compile-fail	const-generics/invalid-path-in-const.rs
 compile-fail	const-generics/invalid-rustc_legacy_const_generics-issue-123077.rs
+compile-fail	const-generics/issues/index_array_bad_type.rs
 check-pass	const-generics/issues/issue-60818-struct-constructors.rs
 build-pass	const-generics/issues/issue-61336-1.rs
 check-pass	const-generics/issues/issue-61422.rs
@@ -2073,6 +2075,7 @@ run-pass	const-generics/type-dependent/issue-71805.rs
 check-pass	const-generics/type-dependent/issue-73730.rs
 run-pass	const-generics/type-dependent/qpath.rs
 run-pass	const-generics/type-dependent/simple.rs
+compile-fail	const-generics/type_mismatch.rs
 compile-fail	const-generics/type_not_in_scope.rs
 run-pass	const-generics/uninferred-consts-during-codegen-1.rs
 run-pass	const-generics/uninferred-consts-during-codegen-2.rs
@@ -2210,6 +2213,7 @@ check-pass	consts/const-eval/promote_mutable_zst_mir_borrowck.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
+compile-fail	consts/const-eval/ptr-to-int-transmute-in-consts-issue-87525.rs
 run-pass	consts/const-eval/ptr_fragments.rs
 compile-fail	consts/const-eval/raw-pointer-ub.rs
 compile-fail	consts/const-eval/ref_to_int_match.rs
@@ -8351,6 +8355,7 @@ build-pass	static/issue-34194.rs
 compile-fail	static/issue-5216.rs
 compile-fail	static/missing-type.rs
 check-pass	static/raw-ref-deref-with-unsafe.rs
+compile-fail	static/raw-ref-deref-without-unsafe.rs
 check-pass	static/raw-ref-extern-static.rs
 check-pass	static/raw-ref-static-mut.rs
 run-pass	static/refer-to-other-statics-by-value.rs
@@ -9610,6 +9615,7 @@ compile-fail	typeck/consider-borrowing-141810-1.rs
 compile-fail	typeck/consider-borrowing-141810-2.rs
 compile-fail	typeck/consider-borrowing-141810-3.rs
 compile-fail	typeck/consider-borrowing-141810-4.rs
+compile-fail	typeck/const-in-fn-call-generics.rs
 compile-fail	typeck/conversion-methods.rs
 compile-fail	typeck/deref-multi.rs
 compile-fail	typeck/derive-sugg-arg-arity.rs
@@ -9922,6 +9928,7 @@ build-pass	unsafe/maybe-uninit-zero-sized-types.rs
 run-pass	unsafe/new-unsafe-pointers.rs
 compile-fail	unsafe/raw-pointer-field-access-error.rs
 compile-fail	unsafe/unsafe-block-without-braces.rs
+compile-fail	unsafe/unsafe-const-fn.rs
 compile-fail	unsafe/unsafe-fn-assign-deref-ptr.rs
 compile-fail	unsafe/unsafe-fn-autoderef.rs
 compile-fail	unsafe/unsafe-fn-called-from-safe.rs
@@ -10046,6 +10053,7 @@ check-pass	wf/unnormalized-projection-guides-inference.rs
 compile-fail	wf/wf-array-elem-sized.rs
 compile-fail	wf/wf-associated-const.rs
 compile-fail	wf/wf-complex-assoc-type.rs
+compile-fail	wf/wf-dyn-in-hrtb-bound-const-mismatch.rs
 check-pass	wf/wf-dyn-in-hrtb-bound-issue-157122.rs
 compile-fail	wf/wf-dyn-incompatible.rs
 compile-fail	wf/wf-fn-def-check-sig-2.rs

@@ -2,6 +2,20 @@
 use zustc::{Options, Session};
 
 #[test]
+fn constant_initializers_preserve_unsafe_call_errors() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = "const unsafe fn flip(x: u32) -> u32 { !x }\nconst VALUE: u32 = {\n    flip(1)\n};\nfn main() {}";
+    let diagnostics = session.check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 3, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("call to unsafe function `flip`") && diagnostics[0].msg.ends_with("(E0133)"), "{diagnostics:?}");
+
+    let allowed = source.replace("flip(1)", "unsafe { flip(1) }");
+    let diagnostics = session.check(&allowed);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn const_drop_checks_live_values() {
     let check = |body| {
         let preamble = "struct Resource; impl Drop for Resource { fn drop(&mut self) {} }";
@@ -1097,6 +1111,34 @@ fn traits_and_trait_impls_reject_explicit_const_methods() {
     }
     let diagnostics = session.check("struct S;\nimpl S { const fn f() {} }\nconst C: () = S::f();\nfn main() {}\n");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn ptr_to_integer_transmute_lint_uses_const_context_and_source_scope() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let body = r#"
+        const fn convert(value: *const u8) -> usize {
+            unsafe { std::mem::transmute(value) }
+        }
+        fn main() {}
+    "#;
+    let level = "#![deny(ptr_to_integer_transmute_in_consts)]";
+    let source = format!("{level}\n{body}");
+    let diagnostics = session.check(&source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 4, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("pointers cannot be transmuted to integers"), "{diagnostics:?}");
+
+    for source in [
+        body.to_owned(),
+        format!("{level}\n{}", body.replace("const fn", "fn")),
+        format!("{level}\n#[allow(ptr_to_integer_transmute_in_consts)]{body}"),
+        format!("#![deny(warnings)]\n#![allow(dead_code)]\n#[allow(warnings)]{body}"),
+        format!("{level}\n#[allow(ptr_to_integer_transmute_in_consts)]\nconst VALUE: usize = unsafe {{ core::mem::transmute(0usize as *const u8) }};\nfn main() {{}}"),
+    ] {
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
 }
 
 #[test]
@@ -8055,4 +8097,23 @@ fn rest_patterns_are_checked_in_their_enclosing_pattern() {
     let valid = "fn main() { let (..) = (0, 1); let [first, rest @ ..] = [0, 1]; let ((..), ..) = ((0, 1), 2); }";
     assert!(check(valid).is_empty(), "{valid}");
     assert!(check("#[cfg(any())] fn disabled() { let (.., ..) = (0, 1); } fn main() {}").is_empty());
+}
+
+#[test]
+fn const_arguments_keep_their_types_before_instantiation() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("struct S<const N: u8>([u8;\n    N]);\nfn main() {}", 2, "the constant `N` is not of type `usize`"),
+        ("trait Object<'a, const N: usize> {}\nfn f<const B: bool>(_: &dyn Object<'static, B>) {}\nfn main() {}", 2, "the constant `B` is not of type `usize`"),
+        ("fn f<const N: u8>() {}\nfn g<T>() {\n    f::<{ true }>();\n}\nfn main() {}", 3, "expected `u8`, found `bool`"),
+        ("struct S<T, const N: u8>(T);\nfn f<const N: usize>(_: S<(), N>) {}\nfn main() {}", 2, "the constant `N` is not of type `u8`"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+    let source = "type Size = usize;\nstruct S<const N: Size>([u8; N]);\ntrait Switch<const B: bool> {}\nfn f<const B: bool>(_: &dyn Switch<B>) {}\nfn g<const N: u8>() {}\nfn h<T>() { g::<{ 1u8 }>(); }\nfn main() {}";
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
 }

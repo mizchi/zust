@@ -10683,7 +10683,17 @@ impl Cx<'_> {
             self.rg_call(id, &sol, turbofish, args, &sig.params, sig.ret, rg_recv, skip == 1, if span.line == 0 { rg_sp } else { span });
         }
         if self.prog.names[id as usize] == "__core_transmute" && sig.params.len() == 1 {
-            self.check_transmute(sig.params[0], sig.ret, span)?;
+            let from = sig.params[0];
+            self.check_transmute(from, sig.ret, span)?;
+            if !self.prog.const_transmute_lints.is_empty() && self.user_code
+                && (self.const_fn || self.const_initializer) && matches!(from, Ty::Ptr(..)) && sig.ret.is_int()
+            {
+                let at = if span.line == 0 { rg_sp } else { span };
+                let (line, column) = self.origin.diagnostic_pos(at);
+                if self.prog.denies_const_transmute_at((line, column.saturating_sub(1))) {
+                    return err(at, "pointers cannot be transmuted to integers during const eval");
+                }
+            }
         }
         // (`size_of_val(s)` / `align_of_val(s)` of a slice or str: the length times the element's size, the element's
         //  alignment; the prelude's `size_of::<T>()` has no length)
