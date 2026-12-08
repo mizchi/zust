@@ -307,6 +307,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Sized", "From", "Box", "T", "for", "Pin", "Box", "T"] => Some("__pin_from_box"),
         ["impl", "I", "Iterator", "Sized", "Iterator", "for", "Box", "I"] => Some("__boxed_iterator"),
         ["impl", "T", "From", "T", "for", "Option", "T"] => Some("__option_from"),
+        // (a pair of bounds as a range: only for a program that writes `Bound`, not for every one with a range)
+        ["impl", "T", "RangeBounds", "T", "for", "Bound", "T", "Bound", "T"] => Some("__bound_pair_range"),
         ["impl", "T", trait_name @ ("Deref" | "DerefMut"), "for", "Vec", "T"] => Some(*trait_name),
         ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
         // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a

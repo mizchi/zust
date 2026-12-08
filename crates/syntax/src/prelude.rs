@@ -2397,6 +2397,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
+    if sc.has("Bound") {
+        need.insert("__bound_pair_range");
+    }
     if sc.has("Bound") || sc.has("RangeBounds") || sc.has("SliceIndex") {
         need.extend(["Bound", "__exr_slice_bound_pair"]);
     }
@@ -3940,6 +3943,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // Iterator's (default) methods only when Iterator is used (the max of `a.max(b)` does not look them up)
             if let ItemKind::TraitMember(h) = it.kind {
+                // (RangeBounds' `contains` only for a program that names the trait: a range's own `contains` is
+                // inherent, and the trait's is reached through a bound or an import that names it)
+                if name.as_deref() == Some("contains") && !sc.has("RangeBounds") && {
+                    let hd = &items()[h as usize].0;
+                    hd.kind == ItemKind::TraitHeader && hd.idents.iter().any(|&(a, b)| &PRELUDE[a as usize..b as usize] == "RangeBounds")
+                } {
+                    continue;
+                }
                 // (but ExactSizeIterator's own declaration for the ranges' `len`, whose impls are taken alone)
                 if !iter_lib && is_iterator_trait(h as usize) && !(range_len && gated_trait(h as usize) == Some("ExactSizeIterator")) {
                     continue;
