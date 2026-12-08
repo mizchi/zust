@@ -23,6 +23,7 @@ pub type R<T> = Result<T, String>;
 
 mod associated_names;
 mod bodies;
+mod const_argument_types;
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
 #[cfg(feature = "build")]
 mod build;
@@ -3299,6 +3300,9 @@ impl Session {
             return Err(e);
         }
         if let Some(e) = deferred_unused {
+            return Err(e);
+        }
+        if let Some(e) = const_argument_types::check(&prog, &sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
         if let Some(e) = sized_wf_error(&prog, &sums, &src, &items, user, &ext_items) {
