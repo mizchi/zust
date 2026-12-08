@@ -18,6 +18,9 @@ pub struct SrcMap {
     pub probes: Vec<PathBuf>,
     /// Whether it depends on more than the files read (include_str!, include_bytes!): stamps cannot prove it fresh
     pub volatile: bool,
+    /// The files `include!` / `include_str!` / `include_bytes!` read while loading (a workspace's no-op stamp
+    /// covers them, with `inputs` and `probes`)
+    pub included: Vec<PathBuf>,
     /// Where renaming a module shifted columns: (line, column, shift) (lexer::rename_module_collisions_fix)
     pub colfix: Vec<(u32, u32, i32)>,
     /// Edition provenance relative to the workspace's expanded source text.
@@ -369,7 +372,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         changed = crate::macros::expand_env(&raw, cfg);
     }
     // (an included file in the overlay is read from it, as a module's file is)
+    let included = std::cell::RefCell::new(Vec::new());
     let read = |p: &Path| -> std::io::Result<Vec<u8>> {
+        included.borrow_mut().push(p.to_path_buf());
         if !map.overlay.is_empty() {
             let k = file_key(p);
             if let Some(o) = map.overlay.iter().find(|o| o.0 == k) {
@@ -381,6 +386,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let inc = if directives {
         crate::macros::expand_includes_with(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new(".")), &read)
     } else { Ok(None) };
+    map.included.extend(included.into_inner());
     match inc {
         Ok(Some(s)) => {
             map.volatile = true;
