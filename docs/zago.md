@@ -255,6 +255,27 @@ The edited run changed only the caller of the generated method.
 | No changes | 258 ms | 174 ms |
 | Edit outside the derive input | 697 ms | 446 ms |
 
+## Rebuilding a crate: dependency bodies left out
+
+A crate's build reads its dependencies' interfaces whole, but compiles only the generic fns it calls. After each
+build, zustc records in `<crate>.bodies` (next to the crate's object in the target directory) the dependency fns
+whose bodies no compiled fn called or referenced. The next build of that crate replaces those bodies with a call of
+an undefined `__zust_dropped_body()` before the text is prepared, so every stage reads less. On the realworld apps,
+an edit to the app's `main.rs` with dependencies unchanged builds the app crate 20–24% faster (derive 1393 → 1116
+ms, service 6114 → 4655 ms, async 2644 → 2085 ms; [measurements](https://github.com/mizchi/zust/issues/1287)).
+
+- A body that is needed again makes the build fail. That happens when the edit calls a fn the crate did not call
+  before, and the crate is then built again with every body. An error is always the one the build with every body
+  gives. The miss costs the failed attempt, and the next build recompiles the fns whose keys changed (derive: about
+  3 s more over the two builds).
+- Kept whatever the record says: the bodies of `const fn`s, of fns returning `impl Trait` (also inside a type), and
+  of the fns of forwarding impls (`impl .. for &T`, `&mut T`, `Box<T>`), which zust reads without compiling them.
+  A body whose absence made a build fail without being compiled is kept from then on.
+- A dependency's places count only while its interface text is the one they were recorded from (the record holds
+  its fingerprint). While the text is the same, the set of bodies left out only shrinks, so the fns' cache keys stay
+  those of the last build.
+- `ZUSTC_DROP_BODIES=0` turns it off; `--no-cache` builds never use it.
+
 ## The store shared by projects
 
 With `ZUST_STORE=1` (or `ZUST_STORE=<dir>`), the crates of registry packages are shared between projects and target

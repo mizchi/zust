@@ -458,6 +458,142 @@ pub fn items(src: &str) -> Vec<StubItem> {
     out
 }
 
+/// What a dropped body becomes: a call of a fn no crate defines, so that a build that type-checks or compiles a body
+/// it dropped fails (and is built again with every body) instead of compiling something else
+pub const DROPPED_BODY: &str = "__zust_dropped_body";
+
+/// The fns of an interface text, each with its place: the (0-based) line of its `fn` and its number among the fns on
+/// that line (macro output puts many on one line). A fn in a fn's body is not one (prep moves it out of the body); nor
+/// is one in a `macro_rules!`. (place, the byte range of its body's inside, whether its body may be dropped)
+fn body_places(s: &[u8], toks: &[Tok], close: &[usize]) -> Vec<((u32, u32), (usize, usize), bool)> {
+    let n = toks.len();
+    let word = |k: usize| if toks[k].0 == 0 { &s[toks[k].1..toks[k].2] } else { &b""[..] };
+    let punct = |k: usize| if toks[k].0 == 1 { s[toks[k].1] } else { 0 };
+    let mut out = vec![];
+    let (mut line, mut at, mut ordinal) = (0u32, 0usize, 0u32);
+    // (the impls the walk is in: where each one's body ends, and whether it forwards to the referent: `impl .. for &T`,
+    // `for &mut T`, `for Box<T>`, whose `(**self).m(..)` zust reads to resolve calls through references)
+    let mut impls: Vec<(usize, bool)> = vec![];
+    let mut k = 0;
+    while k < n {
+        while impls.last().is_some_and(|&(end, _)| k > end) {
+            impls.pop();
+        }
+        if word(k) == b"macro_rules" && k + 2 < n && punct(k + 1) == b'!' {
+            // (`macro_rules! name { .. }`)
+            let mut j = k + 2;
+            while j < n && !matches!(punct(j), b'{' | b'(' | b'[') {
+                j += 1;
+            }
+            k = if j < n && close[j] != usize::MAX { close[j] + 1 } else { j };
+            continue;
+        }
+        if word(k) == b"impl" {
+            // (an impl's header: up to its `{`; none at a `;` (`-> impl Trait;`))
+            let mut j = k + 1;
+            while j < n && !matches!(punct(j), b'{' | b';') {
+                j += if matches!(punct(j), b'(' | b'[') && close[j] != usize::MAX { close[j] - j + 1 } else { 1 };
+            }
+            if j < n && punct(j) == b'{' && close[j] != usize::MAX {
+                let head: Vec<u8> = s[toks[k].2..toks[j].1].iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
+                let fwd = head.windows(4).any(|w| w == b"for&") || head.windows(7).any(|w| w == b"forBox<");
+                impls.push((close[j], fwd));
+                k = j + 1;
+                continue;
+            }
+            k += 1;
+            continue;
+        }
+        // (a fn item: `fn` and its name; `fn(u8)` is a type)
+        if !(word(k) == b"fn" && k + 1 < n && toks[k + 1].0 == 0) {
+            k += 1;
+            continue;
+        }
+        let nl = s[at..toks[k].1].iter().filter(|&&c| c == b'\n').count() as u32;
+        if nl > 0 {
+            ordinal = 0;
+        }
+        line += nl;
+        at = toks[k].1;
+        let me = ordinal;
+        ordinal += 1;
+        // (a `const fn`'s body is evaluated at compile time: its qualifiers are the words before `fn`)
+        let mut b = k;
+        let mut is_const = false;
+        while b > 0 {
+            b -= 1;
+            match word(b) {
+                b"const" => is_const = true,
+                b"unsafe" | b"async" | b"extern" | b"default" => {}
+                _ if toks[b].0 == 2 => {}
+                _ => break,
+            }
+        }
+        // (the body: the first `{` past the parameters and the brackets, or none at a `;`)
+        let mut j = k + 1;
+        let mut body = None;
+        while j < n {
+            match punct(j) {
+                b'(' | b'[' if close[j] != usize::MAX => {
+                    j = close[j] + 1;
+                    continue;
+                }
+                b'{' => {
+                    body = Some(j);
+                    break;
+                }
+                b';' => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        match body {
+            Some(q) if close[q] != usize::MAX => {
+                // (`-> impl Trait`, also in a tuple or an argument (`Option<(u8, Bomb<impl FnOnce()>)>`): the opaque
+                // type is the body's)
+                let opaque = (k + 1..q).any(|x| word(x) == b"impl");
+                let fwd = impls.last().is_some_and(|&(_, f)| f);
+                out.push(((line, me), (toks[q].2, toks[close[q]].1), !is_const && !opaque && !fwd && close[q] > q + 1));
+                // (the lines inside the body are counted at the next fn)
+                k = close[q] + 1;
+            }
+            _ => k = j.max(k + 1),
+        }
+    }
+    out
+}
+
+/// The interface text src with the bodies of the fns whose place `drop` takes replaced by a call of DROPPED_BODY, their
+/// newlines kept (the lines of what follows do not move). Kept whatever `drop` says: the bodies of `const fn`s, of fns
+/// returning `impl Trait`, and of the fns of forwarding impls (body_places). (text, number of bodies dropped)
+pub fn drop_bodies_with_spans(src: &str, drop: &dyn Fn(u32, u32) -> bool, spans: Option<&mut MacroSpans>) -> (String, usize) {
+    let s = src.as_bytes();
+    let toks = crate::lexer::tokenize(s);
+    let close = matching(s, &toks);
+    let cut: Vec<(usize, usize)> = body_places(s, &toks, &close).into_iter().filter(|&((l, o), _, may)| may && drop(l, o)).map(|(_, r, _)| r).collect();
+    if cut.is_empty() {
+        return (src.to_string(), 0);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    let mut edits = Vec::with_capacity(cut.len());
+    for &(a, z) in &cut {
+        out.push_str(&src[last..a]);
+        let st = out.len();
+        out.push(' ');
+        out.push_str(DROPPED_BODY);
+        out.push_str("() ");
+        out.extend(s[a..z].iter().filter(|&&c| c == b'\n').map(|_| '\n'));
+        edits.push((a, z, out.len() - st));
+        last = z;
+    }
+    out.push_str(&src[last..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
+    (out, cut.len())
+}
+
 /// Blanks out the items of src whose keep[k] is false (and that are not `use`) (newlines are kept)
 pub fn prune(src: &str, its: &[StubItem], keep: &[bool]) -> String {
     prune_with_spans(src, its, keep, None)
@@ -498,6 +634,30 @@ mod tests {
 
     fn norm(s: &str) -> String {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// A dropped body becomes a call of DROPPED_BODY with its newlines; fns are placed by line and number on the line
+    #[test]
+    fn drop_bodies_by_place() {
+        let src = "pub fn a<T>(x: T) -> T {\n    x\n}\nfn b() { 1 } fn c() { fn inner() {} 2 }\nfn d() {}\n";
+        let (out, n) = drop_bodies_with_spans(src, &|l, o| (l, o) == (0, 0) || (l, o) == (3, 1), None);
+        assert_eq!(n, 2, "{out}");
+        assert_eq!(out.matches('\n').count(), src.matches('\n').count(), "{out}");
+        assert!(out.starts_with("pub fn a<T>(x: T) -> T { __zust_dropped_body() \n\n}"), "{out}");
+        assert!(out.contains("fn b() { 1 } fn c() { __zust_dropped_body() }"), "{out}");
+        // (an empty body is left as it is)
+        let (_, n) = drop_bodies_with_spans(src, &|l, _| l == 4, None);
+        assert_eq!(n, 0);
+    }
+
+    /// The bodies zust reads without compiling them are kept whatever is asked: const fns, `-> impl Trait`, the fns of
+    /// forwarding impls; a `macro_rules!` holds no fn
+    #[test]
+    fn drop_bodies_keeps_what_is_read() {
+        let src = "pub const fn k() -> u8 { 1 }\nfn it() -> impl Iterator<Item = u8> { 0..1 }\nfn sp(&self) -> Option<(u8, Bomb<'_, impl FnOnce(&Self) -> u8>)> { None }\nimpl<'a, T: Tr> Tr for &'a T {\n    fn m(&self) { (**self).m() }\n}\nmacro_rules! mk { () => { fn made() { 3 } } }\nimpl Tr for S {\n    fn m(&self) { 4 }\n}\n";
+        let (out, n) = drop_bodies_with_spans(src, &|_, _| true, None);
+        assert_eq!(n, 1, "{out}");
+        assert!(out.contains("fn m(&self) { __zust_dropped_body() }") && out.contains("(**self).m()") && out.contains("fn made() { 3 }"), "{out}");
     }
 
     /// A pruned item takes its outer doc comments with it: one left before the end of a module documents nothing

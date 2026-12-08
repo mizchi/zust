@@ -9,7 +9,7 @@ type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 
 /// The fns (and instances) a Blob refers to: its calls and address-takings, its vtables' slots, and the fn pointers
 /// in its data
-fn blob_fns(b: &Blob) -> Vec<u32> {
+pub(super) fn blob_fns(b: &Blob) -> Vec<u32> {
     let mut v: Vec<u32> = b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None }).collect();
     v.extend(b.vtables.iter().flatten().copied());
     if !b.data_syms.is_empty() {
@@ -329,6 +329,7 @@ impl Session {
         collect_const_errors(a, src, &mut errors);
         if let Some(err) = errors.into_iter().next() { return Err(err); }
         let insts = insts.into_inner().unwrap();
+        self.record_bodies(a, &insts, &blobs);
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
@@ -1984,6 +1985,7 @@ impl Session {
         prune: (&[Option<Vec<crate::stub::StubItem>>], Option<&[(usize, usize)]>),
         i: usize,
         deps: &[usize],
+        drop: Option<&bodies::BodyRecord>,
     ) -> String {
         let c = &crates[i];
         // The source: own + the dependency crates (appended after it)
@@ -2000,6 +2002,8 @@ impl Session {
         src.push('\n');
         let no_prune = std::env::var_os("ZUSTC_NO_DEP_PRUNE").is_some();
         let mut ranges: Vec<(u32, u32, Vec<usize>, u32)> = vec![];
+        let mut dep_fps: Vec<Option<Key>> = vec![];
+        let mut bodies_dropped = 0;
         for &j in deps {
             let (t0, m) = dep_loaded[j].as_ref().unwrap();
             // (items not reachable by name are blanked out: flattening, summaries, Program and the prelude selection then get only what is used)
@@ -2020,6 +2024,23 @@ impl Session {
                 }
                 _ => t0.as_str(),
             };
+            // (the bodies the record leaves out (session/bodies.rs). Not a prepared interface's (ZUSTC_RMETA): its
+            // chunks are those of the text as it is)
+            let dropped;
+            let fp = (drop.is_some() && self.ws_rmeta.get(j).is_none_or(Option::is_none)).then(|| bodies::text_fp(t0));
+            let t: &str = match (fp, drop) {
+                (Some(fp), Some(rec)) => match rec.places(&crates[j].name, fp) {
+                    Some(set) => {
+                        let (out, n) = crate::stub::drop_bodies_with_spans(t, &|l, o| set.contains(&bodies::place(l, o)), spans.as_mut());
+                        bodies_dropped += n;
+                        dropped = out;
+                        dropped.as_str()
+                    }
+                    None => t,
+                },
+                _ => t,
+            };
+            dep_fps.push(fp);
             let f0 = map.files.len() as u32;
             for &(s, f, first) in &m.segs {
                 map.segs.push((s + at - 1, f + f0, first));
@@ -2077,6 +2098,9 @@ impl Session {
             dep_ranges: ranges,
             dep_editions,
             standalone_path: false,
+            dep_fps: drop.is_some().then_some(dep_fps),
+            bodies_dropped,
+            body_record: None,
         };
         self.sel.prep.rmeta = deps.iter().filter_map(|&j| self.ws_rmeta.get(j).cloned().flatten()).collect();
         self.sel.prep.rmeta_from = own_lines as usize;
@@ -2159,7 +2183,7 @@ impl Session {
         if !self.opts.no_cache {
             self.disk = crate::build_cache::BuildCache::open(out_dir.join(format!("{}.cache", crates[i].name).as_str()).as_path());
         }
-        let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps);
+        let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
         // (record_types: this crate's records, not another's of the same fns' names)
         let name = &crates[i].name;
         if self.record_types {
@@ -2256,18 +2280,56 @@ impl Session {
         if !self.opts.no_cache {
             self.disk = crate::build_cache::BuildCache::open(cp.as_path());
         }
-        let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps);
         let mut r = BuildReport::default();
-        let a = self.analyze(&src).map_err(|e| {
-            let e = self.unhoist_analysis_err(&src, e);
-            format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e))
-        })?;
+        // (the dependency bodies the last build reached none of are left out (session/bodies.rs). If one was needed,
+        // or anything else fails, the crate is built again with every body: an error comes from that build)
+        let bp = out_dir.join(format!("{}.bodies", c.name).as_str());
+        let record = (!self.opts.no_cache && bodies::enabled()).then(|| bodies::BodyRecord::read(bp.as_path()));
+        let all = bodies::BodyRecord::default();
+        let mut needed = bodies::BodyRecord::default();
+        let mut drop = record.as_ref();
+        let (a, obj) = loop {
+            let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, drop);
+            let dropped = self.ctx.bodies_dropped;
+            // (an error: at the combined source's line, and as it is shown)
+            let res = (|| {
+                let a = self.analyze(&src).map_err(|e| {
+                    let e = self.unhoist_analysis_err(&src, e);
+                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))
+                })?;
+                let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| {
+                    let e = build_const_err(e, &src, &a);
+                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))
+                })?;
+                Ok((a, obj))
+            })();
+            match res {
+                Ok(x) => {
+                    r.bodies_dropped = dropped;
+                    break x;
+                }
+                Err((line, e)) if dropped > 0 => {
+                    if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
+                        eprintln!("crate `{}`: built again with every dependency body: {e}", c.name);
+                    }
+                    if let Some(rec) = &record {
+                        needed = rec.needed(line, &self.ctx.deps, &self.ctx.dep_ranges);
+                    }
+                    r = BuildReport { bodies_retried: true, ..BuildReport::default() };
+                    drop = Some(&all);
+                }
+                Err((_, e)) => return Err(e),
+            }
+        };
         r.items_parsed = a.n_parsed;
-        let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&build_const_err(e, &src, &a))))?;
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
             self.save_cache_keep(cp.as_path())?;
             std::fs::write(fp_path.as_path(), fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
+            if let (Some(mut rec), Some(old)) = (self.ctx.body_record.take(), &record) {
+                rec.settle(old, &needed);
+                rec.write(bp.as_path());
+            }
         } else {
             // (the fingerprints of an earlier cached build no longer describe the object written here: without them the
             // next cached build compiles and links again)
@@ -3117,7 +3179,7 @@ impl Session {
                             Ok((rp, ch, ns)) => {
                                 buf.push(0);
                                 buf.push(ch as u8);
-                                for v in [rp.fns_compiled as u64, rp.fns_hit as u64, rp.items_parsed as u64, rp.object_bytes as u64, ns] {
+                                for v in [rp.fns_compiled as u64, rp.fns_hit as u64, rp.items_parsed as u64, rp.object_bytes as u64, ns, rp.bodies_dropped as u64, rp.bodies_retried as u64] {
                                     crate::build_cache::put_uv(&mut buf, v);
                                 }
                                 // (also return the cache entries made (summaries, fns' machine code): crates in later batches inherit them through fork and use them.
@@ -3156,11 +3218,11 @@ impl Session {
                     results[k] = match r.u8() {
                         Some(0) => {
                             let ch = r.u8().unwrap_or(1) != 0;
-                            let mut v = [0u64; 5];
+                            let mut v = [0u64; 7];
                             for x in v.iter_mut() {
                                 *x = r.uv().unwrap_or(0);
                             }
-                            let rp = BuildReport { fns_compiled: v[0] as usize, fns_hit: v[1] as usize, items_parsed: v[2] as usize, object_bytes: v[3] as usize, linked: false };
+                            let rp = BuildReport { fns_compiled: v[0] as usize, fns_hit: v[1] as usize, items_parsed: v[2] as usize, object_bytes: v[3] as usize, linked: false, bodies_dropped: v[5] as usize, bodies_retried: v[6] != 0 };
                             while r.pos < d.len() {
                                 let (Some(lo), Some(hi), Some(n)) = (r.u64(), r.u64(), r.uv()) else { break };
                                 let Some(body) = r.take(n as usize) else { break };
@@ -3196,7 +3258,12 @@ impl Session {
                 rep.objects_written += 1;
             }
             if self.opts.time {
-                eprintln!("  {:<12} {:>8.2} ms  {} fns compiled, {} hit, {} items parsed{}", crates[i].name, ns as f64 / 1e6, r.fns_compiled, r.fns_hit, r.items_parsed, if ch { "" } else { " (object unchanged)" });
+                let bodies = match (r.bodies_dropped, r.bodies_retried) {
+                    (_, true) => ", built again with every dependency body".to_string(),
+                    (0, _) => String::new(),
+                    (n, _) => format!(", {n} dependency bodies left out"),
+                };
+                eprintln!("  {:<12} {:>8.2} ms  {} fns compiled, {} hit, {} items parsed{bodies}{}", crates[i].name, ns as f64 / 1e6, r.fns_compiled, r.fns_hit, r.items_parsed, if ch { "" } else { " (object unchanged)" });
             }
             rep.crates.push((crates[i].name.clone(), r));
         }
