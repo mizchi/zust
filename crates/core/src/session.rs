@@ -21,10 +21,10 @@ use crate::types::{Summary, Ty};
 
 pub type R<T> = Result<T, String>;
 
-/// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
-#[cfg(feature = "build")]
 mod associated_names;
 mod bodies;
+/// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
+#[cfg(feature = "build")]
 mod build;
 mod dead;
 mod docattrs;
