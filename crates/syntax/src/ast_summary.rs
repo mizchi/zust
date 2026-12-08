@@ -1106,6 +1106,11 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             let t: String = t.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             format!("{t}.")
         }
+        // A trait in the consumer's root can be unqualified even when its receiver
+        // comes from another crate. Its impl still needs its own symbol.
+        Some((t, _, base)) if !t.contains("__") && base.split_once("__").is_some_and(|(prefix, _)| !prefix.is_empty()) => {
+            format!("{t}.")
+        }
         _ => String::new(),
     };
     let symbol = match owner {
@@ -5069,7 +5074,8 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         let lts: Vec<u8> = p.segs.last().map(|s| s.args.iter().filter_map(|a| if let crate::parse::GArg::Lifetime(l) = a { Some(code(l)) } else { None }).collect()).unwrap_or_default();
         r.trait_lts = lts;
     }
-    sm.impl_trait_lts = tr.as_ref().is_some_and(|(_, p)| crate::regions::path_names_lt(p));
+    // (or the self type writes one: `impl Tr<S> for Option<&'static str>`)
+    sm.impl_trait_lts = tr.as_ref().is_some_and(|(_, p)| crate::regions::path_names_lt(p) || crate::regions::names_lt(self_ty));
     sm.impl_head = tr.as_ref().filter(|(neg, _)| !*neg).and_then(|(_, p)| crate::regions::impl_head(g, self_ty, p));
     // (E0261: the header names only the lifetimes it declares; E0207: a lifetime parameter an associated type
     // names must be constrained by the self type or the trait)

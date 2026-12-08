@@ -895,6 +895,13 @@ impl Solver<'_> {
     }
     /// 型変数 v の関連型 name の型変数 (`Range<?T>` の Item → ?T、`Filter<I, P>` の Item → I の Item)
     pub fn assoc_var(&mut self, v: u32, name: &str) -> Option<u32> {
+        self.assoc_var_at(v, name, 0)
+    }
+
+    fn assoc_var_at(&mut self, v: u32, name: &str, depth: u8) -> Option<u32> {
+        if depth >= 16 {
+            return None;
+        }
         let r = self.find(v);
         match self.shape[r as usize] {
             Some(Shape::Known(t)) => {
@@ -938,6 +945,24 @@ impl Solver<'_> {
                     }
                 }
                 let value = def.value;
+                // An iterator wrapper can name Item = T with T introduced by bounds
+                // such as L: Iterator<Item = T> and R: Iterator<Item = T>.
+                if let Ty::Param(output) = value
+                    && pv.get(output as usize) == Some(&None)
+                {
+                    let mut item = None;
+                    for &input in prog.iterator_item_bounds(def) {
+                        if let Some(&Some(input)) = pv.get(input as usize)
+                            && let Some(actual) = self.assoc_var_at(input, crate::program::ITERATOR_ITEM, depth + 1)
+                        {
+                            if let Some(previous) = item {
+                                self.unify(previous, actual);
+                            }
+                            item = Some(actual);
+                        }
+                    }
+                    pv[output as usize] = item;
+                }
                 Some(self.known_g(value, &mut pv))
             }
             // (参照の型への impl の関連型: `impl IntoIterator for &Coll` の IntoIter)
