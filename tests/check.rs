@@ -3400,10 +3400,40 @@ fn format_string_errors_at_their_char() {
     assert_eq!(first(r##"let _ = format!(r#"{ \n"#);"##), at(26, "expected `}`, found `\\`"), "raw");
     assert_eq!(first(r#"let _ = format!("{ }", 1);"#), None, "white space only");
     assert_eq!(first(r#"let _ = format!("{x }", x = 1);"#), None, "white space after");
+    assert_eq!(first(r#"let _ = format!("{:}>3}", 2);"#), None, "closing brace as fill");
     // (a line continuation: the next line's char)
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let d = s.check("fn main() {\n    let _ = format!(\"  \\\n    { \\\n    b\");\n}\n");
     assert_eq!(d.first().map(|d| (d.line, d.msg.clone())), Some((4, "invalid format string: expected `}`, found `b`".to_string())), "continuation");
+}
+
+#[test]
+fn formatting_macros_report_unused_explicit_arguments() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (body, error) in [
+        (r#"println!("{}",
+    1,
+    2);"#, Some((4, "argument never used"))),
+        (r#"println!("text",
+    first = 1,
+    second = 2);"#, Some((3, "multiple unused formatting arguments"))),
+        (r#"println!("{used}", used = 1, extra = 2);"#, Some((2, "named argument never used"))),
+        (r#"let x = 1; println!("{x}", x);"#, Some((2, "redundant argument"))),
+        (r#"let x = 1; let y = 2; println!("{x} {y}", x, y);"#, Some((2, "redundant arguments"))),
+        (r#"let x = 1; println!("{1}", x, x = 2);"#, Some((2, "argument never used"))),
+        (r#"println!("{x}", x = 1, x = 2);"#, Some((2, "duplicate argument named `x`"))),
+        (r#"println!("{0} {0}", 1);"#, None),
+        (r#"println!("{0:1$}", 1, 3usize);"#, None),
+        (r#"println!("{0}", named = 1);"#, None),
+        (r#"println!("{:0$}", 3usize);"#, None),
+        (r#"println!("{:.*}", 2usize, 1.0);"#, None),
+        (r#"let width = 3usize; println!("{value:width$}", value = 1);"#, None),
+    ] {
+        let src = format!("fn main() {{\n{body}\n}}");
+        let diagnostics = session.check(&src);
+        let first = diagnostics.first().map(|d| (d.line, d.msg.as_str()));
+        assert_eq!(first, error, "{src}");
+    }
 }
 
 #[test]
