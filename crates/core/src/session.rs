@@ -30,6 +30,7 @@ mod dyncompat;
 mod ffi;
 mod lifetimes;
 mod parens;
+mod receiver;
 #[cfg(feature = "build")]
 pub use build::*;
 
@@ -2907,6 +2908,9 @@ impl Session {
         }
         // (E0191 at a `dyn Tr` in a type that leaves one of the trait's associated types without a value; before
         // E0038, as rustc)
+        if let Some(error) = receiver::check(&prog, &src, &items, user) {
+            return Err(error);
+        }
         // (one look at the program's own text for `dyn`, for this and E0038's check)
         let has_dyn = items[..user].last().is_some_and(|l| src[..l.end.min(src.len())].contains("dyn"));
         if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user])).flatten() {
@@ -13141,7 +13145,8 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
         return toks.get(a).map(|t| t.1);
     }
     let parameter = part.strip_prefix('m');
-    let receiver = part == "self";
+    let explicit_receiver = part == "explicit self";
+    let receiver = part == "self" || explicit_receiver;
     let index = if receiver { 0 } else { parameter.or_else(|| part.strip_prefix('p'))?.parse::<usize>().ok()? };
     let (a, b) = *params.get(index)?;
     if parameter.is_some() {
@@ -13149,6 +13154,9 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
     }
     // (the type after the pattern's `:`, not a path's `::`; a receiver without one (`&self`), itself)
     let colon = (a..b).find(|&c| tk(c) == ":" && (c + 1 >= b || tk(c + 1) != ":") && (c == a || tk(c - 1) != ":"));
+    if explicit_receiver {
+        return colon.and_then(|colon| toks.get(colon + 1)).map(|token| token.1);
+    }
     let start = if receiver && tk(a) == "mut" { a + 1 } else { a };
     Some(toks[colon.filter(|&c| c + 1 < b).map_or(start, |c| c + 1)].1)
 }
