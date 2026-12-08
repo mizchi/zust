@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796757546302,
+  "lastUpdate": 1796757555900,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -234316,6 +234316,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 259.148,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b8f306c76d97daa69d29b7c032fc878a735fddc2",
+          "message": "Restore analysis-only zust-core builds (#1564)\n\nRestore the build feature boundary on the backend module and the dependency body recorder. Analysis-only sessions continue to read body records and validate associated type names.",
+          "timestamp": "2026-12-09T04:08:16+09:00",
+          "tree_id": "f17e21cc82444018a0de04dbc2881e322bc80c6e",
+          "url": "https://github.com/mizchi/zust/commit/b8f306c76d97daa69d29b7c032fc878a735fddc2"
+        },
+        "date": 1796757554897,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.745,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.445,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.79,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 38.346,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.865,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.64,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 18.839,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 415.688,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 251.668,
             "unit": "MiB"
           }
         ]
