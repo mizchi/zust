@@ -2416,7 +2416,7 @@ impl Bk {
                                 let non_static = |l: u32| (self.params.contains(&l) && !self.static_params.contains(&l)) || derived.contains(&l);
                                 let through_param = ls.iter().any(|&ln| {
                                     let lp = &self.loans[ln as usize].place;
-                                    non_static(lp.local) && lp.owned_len() < lp.proj.len() && !self.static_rooted(lp)
+                                    non_static(lp.local) && lp.owned_len() < lp.proj.len() && !(self.static_rooted(lp) && !self.loans[ln as usize].capture)
                                 });
                                 let param_ref = srcs.iter().any(|s| matches!(s, Src::Local(l) if non_static(*l) && self.locals.get(*l as usize).is_some_and(|x| x.refs)));
                                 if through_param || param_ref {
@@ -4651,7 +4651,32 @@ impl Cx<'_> {
     ///
     /// Returns whether the closure holds a copy of the variable of which only the `Copy` parts it uses count: the
     /// code then empties the copy's parts that need dropping, and the variable stays where it was
-    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool) -> bool {
+    /// Edition 2021: whether a closure with no `move` that holds the parameter n by value uses it only through
+    /// `&'static` fields of what it points to (`|| drop(&m.a.0)` with `m: &MyStruct<'b>`, `a: &'static Int`,
+    /// Bk::static_fields). rustc truncates a capture by reference at its last deref of a shared reference, so its
+    /// closure holds `&*m.a`, which is 'static, and nothing of `m`
+    /// (closures/2229_closure_analysis/optimization/edge_case_run_pass.rs). Then the parameter is not counted.
+    ///
+    /// zustc's closure still holds the parameter and reads the field through it, so it must not outlive what the
+    /// parameter points to. So this is only for a result with an outlives bound (Bk::ret_outlives: `+ 'static`,
+    /// `+ 'a`), which zustc accepted before it checked the callable results. A result that captures no lifetime
+    /// (`-> impl Fn() -> u8` before 2024, `use<>`) keeps E0700, which rustc does not give there
+    pub(crate) fn bk_static_capture(&self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool) -> bool {
+        if !self.bk_on() || !by_move || consumes_param || !self.bk.ret_outlives || self.bk.static_fields.is_empty() || self.edition() < 2021 {
+            return false;
+        }
+        let Expr::Closure(false, _, _, body, _) = c else { return false };
+        if !matches!(t, Ty::Ref(false, _)) {
+            return false;
+        }
+        let Some(&l) = self.bk.by_loc.get(&loc) else { return false };
+        let mut paths: Vec<(BPlace, Option<Ty>, CapMode, Sp)> = vec![];
+        self.bk_cap_paths(body, n, &mut paths);
+        let mut own = paths.iter().filter(|x| x.0.local == l).peekable();
+        own.peek().is_some() && own.all(|x| self.bk.static_rooted(&x.0))
+    }
+
+    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool, static_rooted: bool) -> bool {
         if !self.bk_on() {
             return false;
         }
@@ -4665,16 +4690,8 @@ impl Cx<'_> {
             paths.push((BPlace { local: l, proj: vec![] }, Some(t), CapMode::Use, super::SP));
         }
         let move_kw = matches!(c, Expr::Closure(true, ..));
-        // (edition 2021: a closure with no `move` that uses a parameter only through a `&'static` field of what it
-        // points to (`|| drop(&m.a.0)` with `a: &'static Int`) holds a copy of that field, not the parameter: rustc
-        // truncates a capture by reference at its last deref of a shared reference, and below a `&'static` every
-        // region is 'static (closures/2229_closure_analysis/optimization/edge_case_run_pass.rs). Not with `move`,
-        // which captures the parameter itself)
-        let static_rooted = !move_kw && !consumes_param && self.bk.ret_no_capture && !self.bk.static_fields.is_empty() && self.edition() >= 2021 && {
-            let mut own = paths.iter().filter(|x| x.0.local == l).peekable();
-            own.peek().is_some() && own.all(|x| self.bk.static_rooted(&x.0))
-        };
-        // (the copy of the parameter that zustc's closure holds then is not a source of its value)
+        // (a parameter the closure uses only through `&'static` fields of what it points to (bk_static_capture): not
+        // a source of the closure's value)
         let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
         if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs && !static_rooted {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);

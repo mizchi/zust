@@ -10466,9 +10466,12 @@ fn part118_closures_as_hidden_types_of_impl_fn_results() {
         ),
         // (edition 2021: a closure with no `move` that uses a parameter only through a `&'static` field of what it
         // points to holds that field's reference, which is 'static (closures/2229_closure_analysis/optimization/
-        // edge_case_run_pass.rs). Not a use of another field, or with `move`)
+        // edge_case_run_pass.rs). Only against an outlives bound: zustc's closure holds the parameter, so a result
+        // that captures nothing (no bound before 2024, `use<>`) stays E0700, where rustc accepts it. Not a use of
+        // another field, or with `move`)
         ("struct Int(i32);\nstruct B<'a>(&'a i32);\nstruct M<'a> { a: &'static Int, b: B<'a>, x: i32 }\nfn f<'a, 'b>(m: &'a M<'b>) -> impl FnMut() + 'static { let c = || drop(&m.a.0); c }\n", None, None),
-        ("struct Int(i32);\nstruct M { a: &'static Int, x: i32 }\nfn f(m: &M) -> impl Fn() -> i32 { let c = || m.a.0; c }\n", None, None),
+        ("struct Int(i32);\nstruct M { a: &'static Int, x: i32 }\nfn f(m: &M) -> impl Fn() -> i32 { let c = || m.a.0; c }\n", Some((3, E0700)), None),
+        ("struct Int(i32);\nstruct M { a: &'static Int, x: i32 }\nfn f(m: &M) -> impl Fn() -> i32 + use<> { let c = || m.a.0; c }\n", Some((3, E0700)), Some((3, E0700))),
         ("struct Int(i32);\nstruct M { a: &'static Int, x: i32 }\nfn f(m: &M) -> impl Fn() -> i32 { let c = || m.x; c }\n", Some((3, E0700)), None),
         ("struct Int(i32);\nstruct B<'a>(&'a i32);\nstruct M<'a> { a: &'static Int, b: B<'a>, x: i32 }\nfn f<'a, 'b>(m: &'a M<'b>) -> impl FnMut() + 'static { let c = || drop(&m.x); c }\n", Some((4, OUTLIVES)), Some((4, OUTLIVES))),
         ("struct Int(i32);\nstruct B<'a>(&'a i32);\nstruct M<'a> { a: &'static Int, b: B<'a>, x: i32 }\nfn f<'a, 'b>(m: &'a M<'b>) -> impl FnMut() + 'static { let c = || drop(&m.b.0); c }\n", Some((4, OUTLIVES)), Some((4, OUTLIVES))),
