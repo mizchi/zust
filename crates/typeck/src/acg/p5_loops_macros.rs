@@ -3655,9 +3655,16 @@ impl Cx<'_> {
     fn fn_value_with_owner(&mut self, e: &Expr, id: u32, expected: Option<Ty>, owner: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
         // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
-        let id = match self.fn_value_bound.take() {
-            Some(bp) => self.overload_fitting(id, &bp),
+        let bound_params = self.fn_value_bound.take();
+        let id = match &bound_params {
+            Some(bp) => self.overload_fitting(id, bp),
             None => id,
+        };
+        // (`Cow::into_owned` where a `Cow<str>` is given, which the prelude has as a type of its own: that type's method)
+        let id = match (expected, &bound_params) {
+            (Some(Ty::Fn(f)), _) => self.cow_form_method(id, p, f.params.first().copied()),
+            (_, Some(bp)) => self.cow_form_method(id, p, bp.first().copied()),
+            _ => id,
         };
         // (`mem::transmute` is an intrinsic in std, which has no fn pointer: where the program asks for one, `let f:
         // fn(i64) -> i64 = transmute;`, a parameter or field of a fn pointer type, or an `if` / `else` of it and
@@ -3725,6 +3732,18 @@ impl Cx<'_> {
         let v = self.b.ins().func_addr(PTR, f);
         let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: sig.params.clone(), ret: sig.ret }));
         Ok((Some(v), t))
+    }
+
+    /// `Cow::m` as a fn value whose first parameter is given as a `Cow<str>` or a `Cow<T>` of a sized T, which the
+    /// prelude has as types of their own (`__CowStr`, `__CowSized`): their method m, not `Cow<[T]>`'s
+    #[cold]
+    fn cow_form_method(&self, id: u32, p: &Path, first: Option<Ty>) -> u32 {
+        let (Some(Ty::Struct(given)), Some(Ty::Struct(own))) = (first, self.prog.sigs[id as usize].self_ty) else { return id };
+        let (gb, ob) = (self.prog.base_of(given), self.prog.base_of(own));
+        if gb == ob || self.prog.structs[ob as usize].name != "Cow" || !matches!(self.prog.structs[gb as usize].name.as_str(), "__CowStr" | "__CowSized") {
+            return id;
+        }
+        p.segs.last().and_then(|m| self.prog.self_method(given, &m.name)).unwrap_or(id)
     }
 
     /// A qualified projection's associated type can supply the trait of a function item.

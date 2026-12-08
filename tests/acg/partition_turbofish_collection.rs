@@ -1,0 +1,20 @@
+// `partition::<Vec<_>, _>` writes the collection; a later use gives its element (hyper-util's dns.rs)
+struct Addrs {
+    v: Vec<u32>,
+}
+
+impl Addrs {
+    fn split(self, even: bool) -> (Vec<u32>, Vec<u32>) {
+        let (a, b) = self.v.into_iter().partition::<Vec<_>, _>(|x| (x % 2 == 0) == even);
+        (a, b)
+    }
+}
+
+fn main() {
+    println!("{:?}", Addrs { v: vec![1, 2, 3, 4] }.split(true));
+    let v = vec![5u32, 1, 7, 2];
+    let (big, small) = v.iter().copied().partition::<Vec<u32>, _>(|x| *x > 4);
+    println!("{:?} {:?}", big, small);
+    let (e, o): (Vec<i32>, Vec<i32>) = (1..7).partition(|x| x % 2 == 0);
+    println!("{:?} {:?}", e, o);
+}

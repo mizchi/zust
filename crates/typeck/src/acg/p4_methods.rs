@@ -158,6 +158,7 @@ impl Cx<'_> {
             "split_first_chunk" => Some(("__exr_slice_split_first_chunk", false)),
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
             "last_chunk" => Some(("__exr_slice_last_chunk", false)),
+            "split_last_chunk" => Some(("__exr_slice_split_last_chunk", false)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
             "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
@@ -517,7 +518,7 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                let result = if f == "__exr_slice_last_chunk" {
+                let result = if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
                     expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
                 } else if tf.is_none()
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")

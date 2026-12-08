@@ -1158,10 +1158,25 @@ impl Solver<'_> {
                     let root = self.find(v);
                     let Some(Shape::Adt(base, _, _)) = self.shape[root as usize] else { continue };
                     let Some((tr, arguments)) = crate::ast_summary::bound_args(b) else { continue };
-                    if !self.prog.is_tuple(base) || !arguments.is_empty() || self.prog.trait_ngen.get(&tr) != Some(&1) {
-                        continue;
+                    if self.prog.is_tuple(base) {
+                        if !arguments.is_empty() || self.prog.trait_ngen.get(&tr) != Some(&1) {
+                            continue;
+                        }
+                        Some(tr)
+                    } else {
+                        // (a struct of one impl of the trait that defines each associated type bound, `B: Body<Data =
+                        // Bytes>` given `Empty::new()` (axum-core's `Body::empty`): `Empty<D>`'s `type Data = D`)
+                        let prog = self.prog;
+                        let names = crate::ast_summary::assoc_bindings(b);
+                        let one = |an: &str| {
+                            prog.assocs.iter().filter(|a| a.name == an && a.trait_name == tr && a.ngat == 0
+                                && matches!(a.self_ty, Ty::Struct(sid) if prog.base_of(sid) == base)).count() == 1
+                        };
+                        if names.is_empty() || !names.iter().all(|(an, _)| one(an)) {
+                            continue;
+                        }
+                        None
                     }
-                    Some(tr)
                 };
                 for (an, ts) in crate::ast_summary::assoc_bindings(b) {
                     let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
