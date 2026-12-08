@@ -102,14 +102,13 @@ jobs:
             echo "base=kpi-v3-$(kpi_key "$base")" >> "$GITHUB_OUTPUT"
           fi
           echo "head=kpi-v3-$(kpi_key HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Look up the base's KPIs
+      - name: Restore the base's KPIs
         if: github.event_name == 'pull_request'
         id: base_cache
         uses: actions/cache/restore@v4
         with:
           path: ~/kpi/base.txt
           key: ${{ steps.keys.outputs.base }}
-          lookup-only: true
       # (each part on a runner of its own: gen5000; traits, crates and patterns side by side; the LSP session alone,
       # as its count moves with how often the client polls; and each of bench/realworld.py's apps measured here (its
       # cold build under valgrind comes first: about 1 minute for errors, 3.5 for derive). With two parts, the second
@@ -138,6 +137,16 @@ jobs:
             fi
           fi
           echo "parts=[$parts]" | tee -a "$GITHUB_OUTPUT"
+      # A workflow artifact keeps the restored baseline available through measurement.
+      - name: Keep the restored base for this run
+        if: steps.base_cache.outputs.cache-hit == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cached-kpi-base
+          path: ~/kpi/base.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   measure:
     needs: plan
@@ -288,13 +297,12 @@ jobs:
               exit 1
             fi
           done
-      - name: Restore the base's KPIs
+      - name: Download the planned base's KPIs
         if: github.event_name == 'pull_request' && needs.plan.outputs.base_hit == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/download-artifact@v4
         with:
-          path: ~/kpi/base.txt
-          key: ${{ needs.plan.outputs.base }}
-          fail-on-cache-miss: true
+          name: cached-kpi-base
+          path: ~/kpi
       - name: Keep the base's KPIs
         if: github.event_name == 'pull_request' && needs.plan.outputs.base_hit != 'true'
         uses: actions/cache/save@v4
