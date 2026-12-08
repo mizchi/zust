@@ -3621,9 +3621,10 @@ impl Cx<'_> {
             self.lifetime_args(&sig0, tf, false)?;
         }
         let mut sol = self.turbofish_sol(&sig0, tf)?;
-        // (a trait's default fn through a type: `S::f`)
+        // A trait's default function item takes Self from the qualified type.
         if sig0.trait_of.is_some() && sol.first() == Some(&None) {
-            if let Some(t) = owner.or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
+            let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
+            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }
