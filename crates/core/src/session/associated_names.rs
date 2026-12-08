@@ -14,22 +14,11 @@ struct TraitMembers {
     supers: Vec<String>,
 }
 
-/// Associated types and supertraits of standard traits with complete declarations here.
-const STANDARD: &[(&str, &[&str], &[&str])] = &[
-    ("Deref", &["Target"], &[]),
-    ("DerefMut", &[], &["std::Deref"]),
-    ("Index", &["Output"], &[]),
-    ("IndexMut", &[], &["std::Index"]),
-    ("Iterator", &["Item"], &[]),
-    ("DoubleEndedIterator", &[], &["std::Iterator"]),
-    ("ExactSizeIterator", &[], &["std::Iterator"]),
-    ("FusedIterator", &[], &["std::Iterator"]),
-    ("IntoIterator", &["Item", "IntoIter"], &[]),
-    ("Future", &["Output"], &[]),
-];
-
 fn standard_members(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
-    STANDARD.iter().find(|item| item.0 == name).map(|&(_, types, supers)| (types, supers))
+    crate::prelude::STANDARD_ASSOC_TRAITS
+        .iter()
+        .find(|item| item.0 == name)
+        .map(|&(_, types, supers)| (types, supers))
 }
 
 fn standard_path(segs: &[Seg]) -> bool {
@@ -542,15 +531,6 @@ pub(super) fn check(
     external: &[bool],
     marks: &[(usize, usize)],
 ) -> Option<String> {
-    // Each standard trait here has a name or a suffix starting with D, I or F.
-    if prog.user_traits.is_empty() {
-        let bytes = original.as_bytes();
-        if !memchr::memchr3_iter(b'D', b'I', b'F', bytes)
-            .any(|at| STANDARD.iter().any(|(name, ..)| bytes[at..].starts_with(name.as_bytes())))
-        {
-            return None;
-        }
-    }
     let checker = OnceCell::new();
     let check = || checker.get_or_init(|| Check::from_items(src, items, sums));
     for (ii, item) in items.iter().enumerate() {
