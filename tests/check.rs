@@ -2,6 +2,27 @@
 use zustc::{Options, Session};
 
 #[test]
+fn generic_ordering_uses_the_rhs_from_its_bound() {
+    let source = r#"use std::cmp::Ordering;
+struct Score(i32);
+impl PartialEq<i32> for Score {
+    fn eq(&self, other: &i32) -> bool { self.0 == *other }
+}
+impl PartialOrd<i32> for Score {
+    fn partial_cmp(&self, other: &i32) -> Option<Ordering> { self.0.partial_cmp(other) }
+}
+fn compare<N: PartialOrd<i32>>(value: N) -> bool { value < RHS }
+fn main() {}
+"#;
+    let check = |rhs| Session::new(Options::default()).check(&source.replace("RHS", rhs));
+    let accepted = check("0");
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let rejected = check("true");
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(rejected[0].msg.contains("found `bool`"), "{rejected:?}");
+}
+
+#[test]
 fn callable_output_constrains_impl_parameter_when_input_is_a_projection() {
     let source = r#"
 trait Source { type Error; }
