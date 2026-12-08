@@ -15198,8 +15198,23 @@ impl Program {
         // `impl S { fn f(&self) }` is Take's and `(&s).f()` the inherent one; with `impl Other for S { unsafe fn
         // f(&self) }` instead, `S(0).f()` is the inherent one. One for sid's instance first)
         let group = self.overloads.get(&key)?;
+        // (a std operator trait's method (`impl ops::Add for AsciiSet { fn add(self, Self) }`) is no candidate before an
+        // inherent one: std's prelude has none of those traits, so a method call reaches it only where the trait is
+        // imported, which a crate calling the inherent `set.add(b' ')` (url's percent-encoding sets) does not do)
+        let std_op = |c: u32| {
+            self.sigs[c as usize].impl_trait.as_deref().is_some_and(|t| {
+                let b = t.split('<').next().unwrap_or(t).trim();
+                let b = b.rsplit("::").next().unwrap_or(b);
+                !self.user_traits.contains(b)
+                    && matches!(b.strip_suffix("Assign").unwrap_or(b), "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Neg" | "Not")
+            })
+        };
+        let inherent_self = group.iter().any(|&c| self.sigs[c as usize].has_self && self.sigs[c as usize].impl_trait.is_none());
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
+            if inherent_self && std_op(c) {
+                return (4, true);
+            }
             let step = match (sig.params.first(), wrap) {
                 (Some(Ty::Ref(false, _)), Some(false)) | (Some(Ty::Ref(true, _)), Some(true)) => 0,
                 (Some(Ty::Struct(_) | Ty::Param(_)), None) => 0,
@@ -17597,6 +17612,13 @@ impl Program {
     /// The prelude wrapper for a built-in Box method named as a function value.
     pub fn box_fn_value(&self, path: &crate::parse::Path) -> Option<u32> {
         let [owner, method] = path.segs.as_slice() else { return None };
+        // (`u32::from_le_bytes` as a fn: the prelude's `__exr_u32_from_le_bytes`; a call stays the built-in one, which
+        // constant evaluation folds)
+        if owner.args.is_empty() && Ty::from_suffix(&owner.name).is_some()
+            && matches!(method.name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes")
+        {
+            return self.index.get(&format!("__exr_{}_{}", owner.name, method.name)).copied();
+        }
         if owner.name != "Box" || !owner.args.is_empty() || self.struct_index.contains_key("Box") {
             return None;
         }
@@ -17888,11 +17910,6 @@ impl Program {
                     return self.index.get(&format!("__exr_{ty}_{m}")).or_else(|| self.index.get(&format!("{ty}::{m}"))).copied();
                 }
                 // (`u32::from_le_bytes` as a fn: the prelude's `__exr_u32_from_le_bytes`, a call being built in)
-                if Ty::from_suffix(ty).is_some() && matches!(m, "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
-                    if let Some(&id) = self.index.get(&format!("__exr_{ty}_{m}")) {
-                        return Some(id);
-                    }
-                }
                 if Ty::from_suffix(ty).is_some() && matches!(m, "max" | "min") {
                     return self.index.get(&format!("__core_{m}")).copied();
                 }

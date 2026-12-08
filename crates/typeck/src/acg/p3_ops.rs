@@ -429,6 +429,27 @@ impl Cx<'_> {
                 }
                 if has_method {
                     let method = self.keep_expr(method);
+                    // (the operator's trait, not an inherent method of the name: `a + b` with `impl ops::Add for AsciiSet`
+                    // beside `impl AsciiSet { const fn add(&self, u8) }` (percent-encoding) is Add's)
+                    let tr = trait_name.map(str::to_string).unwrap_or_else(|| {
+                        let base = m.strip_suffix("_assign").unwrap_or(m);
+                        let cap = match base {
+                            "bitand" => "BitAnd".to_string(),
+                            "bitor" => "BitOr".to_string(),
+                            "bitxor" => "BitXor".to_string(),
+                            b => b[..1].to_ascii_uppercase() + &b[1..],
+                        };
+                        format!("{cap}Assign")
+                    });
+                    // (only where an inherent method of the name is a candidate too: among the trait's own impls
+                    // (`Add<usize>` / `Add<LengthHint>`) the ordinary choice by the operands stays)
+                    let key = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
+                    let inherent = self.prog.overloads.get(&key).is_some_and(|g| {
+                        g.iter().any(|&c| self.prog.sigs[c as usize].has_self && self.prog.sigs[c as usize].impl_trait.is_none())
+                    });
+                    if inherent {
+                        self.explicit_traits.insert(method as *const Expr as usize, tr);
+                    }
                     // A compound assignment reserves its mutable borrow while evaluating the right operand.
                     if assign {
                         self.bk.op_assign_call = method as *const Expr as usize;
