@@ -5,6 +5,16 @@ use crate::parse::{Block as PBlock, Expr, GArg, Pat, Stmt};
 use crate::program::PPath;
 use crate::types::{Ty, intern};
 
+/// These iterator items cannot give a crate its own impl of a standard aggregation
+/// trait for a primitive number or a standard vector.
+fn scalar_iterator_item(item: Ty) -> bool {
+    let item = match item {
+        Ty::Ref(_, inner) => *inner,
+        item => item,
+    };
+    item.is_int() || item.is_float() || matches!(item, Ty::Unit | Ty::Bool | Ty::Char | Ty::Str)
+}
+
 // --- 書き換えで式を作るための小さな helper ------------------------------------
 
 /// `(e)`
@@ -8704,6 +8714,10 @@ impl Cx<'_> {
         }
         let fits = match result {
             Ty::Box(Ty::Slice(element)) => **element == item,
+            Ty::Struct(id) if self.std_struct_name(id) == "Vec" && scalar_iterator_item(item) => {
+                let element = self.prog.structs[id as usize].args.first().copied();
+                element.is_none_or(|ty| self.prog.has_param(ty) || has_hole(self.prog, ty) || ty == item)
+            }
             Ty::Struct(id) if matches!(self.std_struct_name(id), "Rc" | "Arc") => {
                 match self.prog.structs[id as usize].args.as_slice() {
                     [Ty::Slice(element)] => **element == item,
@@ -10373,12 +10387,19 @@ impl Cx<'_> {
         let r = self.resolve_call(id, &arg_tys, sol0, expected, span);
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
         let (mut target, sig) = r?;
-        if self.user_code && matches!(sig.ret, Ty::Box(Ty::Slice(_) | Ty::Str) | Ty::Struct(_))
-            && self.prog.names[id as usize] == "Iterator::collect"
+        let name = self.prog.names[id as usize].as_str();
+        if self.user_code && matches!(name, "Iterator::collect" | "Iterator::sum" | "Iterator::product")
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item"))
         {
-            if let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item")) {
-                self.check_collect_item(sig.ret, item, if span.line == 0 { rg_sp } else { span })?;
+            let at = if span.line == 0 { rg_sp } else { span };
+            if name == "Iterator::collect" {
+                self.check_collect_item(sig.ret, item, at)?;
+            } else if (sig.ret.is_int() || sig.ret.is_float()) && scalar_iterator_item(item)
+                && item != sig.ret && !matches!(item, Ty::Ref(false, ty) if *ty == sig.ret)
+            {
+                let trait_name = if name == "Iterator::sum" { "Sum" } else { "Product" };
+                return err(at, format!("the trait bound `{}: {trait_name}<{}>` is not satisfied (E0277)", self.prog.tn(sig.ret), self.prog.tn(item)));
             }
         }
         if once {
