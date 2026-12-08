@@ -5595,7 +5595,19 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    if let Some(i) = by_ty(t, &p.segs[1].name) {
+                    let method = &p.segs[1].name;
+                    if let Some(mut i) = by_ty(t, method) {
+                        // A default trait body can call impls for distinct instances of the same type.
+                        if g == "Self" {
+                            i = self.prog.fn_for_self_ty(i, t);
+                            if !self.self_fits(i, t)
+                                && let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref()
+                                && self.prog.trait_ngen.get(trait_name) == Some(&1)
+                                && let Some(default) = self.trait_default(trait_name, method, t)
+                            {
+                                i = default;
+                            }
+                        }
                         return Some((i, &self.prog.sigs[i as usize]));
                     }
                     // (still a parameter (`T::identity(t)` in a generic body): the one trait fn of that name, as
