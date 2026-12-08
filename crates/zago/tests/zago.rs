@@ -198,9 +198,12 @@ fn zustc_proc_macro_worker_matches_cargo() {
         ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndescribe = { path = \"describe\" }\n[workspace]\n"),
         ("src/main.rs", app),
         ("describe/Cargo.toml", "[package]\nname = \"describe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("describe/src/suffix.rs", "pub fn value() -> &'static str { include_str!(\"../suffix.txt\") }\n"),
+        ("describe/suffix.txt", ""),
         ("describe/src/lib.rs", r#"
 extern crate proc_macro;
 use proc_macro::{Delimiter, Spacing, TokenStream, TokenTree};
+mod suffix;
 
 #[proc_macro_derive(Describe)]
 pub fn describe(input: TokenStream) -> TokenStream {
@@ -224,7 +227,7 @@ pub fn describe(input: TokenStream) -> TokenStream {
             }
         }
         if name != "Invalid" {
-            return format!("impl {name} {{ pub fn describe() -> &'static str {{ stringify!({name}) }} }}").parse().unwrap();
+            return format!("impl {name} {{ pub fn describe() -> &'static str {{ concat!(stringify!({name}), {:?}) }} }}", suffix::value()).parse().unwrap();
         }
     }
     "compile_error!(\"Describe requires a valid name\");".parse().unwrap()
@@ -262,9 +265,7 @@ pub fn describe(input: TokenStream) -> TokenStream {
     let (ok, _, err) = zago_no_server(&["build", "--time"], &manifest, &zust_target);
     assert!(ok && !err.contains("built by zustc") && !err.contains("expanded Describe") && !err.contains("started proc-macro worker"), "{err}");
 
-    let macro_source = sc.0.join("describe/src/lib.rs");
-    let edited = std::fs::read_to_string(&macro_source).unwrap().replace("stringify!({name})", "concat!(stringify!({name}), \\\"+\\\")");
-    std::fs::write(macro_source, edited).unwrap();
+    sc.write(&[("describe/suffix.txt", "+")]);
     let (ok, changed, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
     assert!(ok && err.contains("built by zustc") && err.matches("expanded Describe").count() == 2, "{err}");
     assert_eq!(changed, "Alpha+ Beta+\n");

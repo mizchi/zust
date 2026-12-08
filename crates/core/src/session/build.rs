@@ -1373,7 +1373,7 @@ pub struct CrateCheck {
 }
 
 /// One crate of a workspace
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct CrateSpec {
     pub name: String,
     /// The root file (lib.rs / main.rs)
@@ -1753,14 +1753,94 @@ fn file_stat(p: &std::path::Path) -> Option<(u64, u128)> {
 /// or looked for (`mod x;`'s places, absent ones too) and the variables of the process's environment `env!` read
 const WS_STAMP: &str = "zust-ws.stamp";
 
+/// Files and process environment read when preparing a workspace or generated source.
+#[derive(Default)]
+pub struct WorkspaceInputs {
+    pub files: Vec<std::path::PathBuf>,
+    pub env: Vec<(String, Option<String>)>,
+}
+
+impl WorkspaceInputs {
+    pub fn add_source_map(&mut self, map: &crate::srcmap::SrcMap) {
+        self.files.extend(map.inputs.iter().chain(&map.probes).chain(&map.included).cloned());
+    }
+
+    pub fn read_stamp(path: &std::path::Path) -> Option<(String, Self)> {
+        let stamp = std::fs::read_to_string(path).ok()?;
+        let mut lines = stamp.lines();
+        let key = lines.next()?.to_string();
+        let mut inputs = Self::default();
+        for l in lines {
+            match l.split_once(' ') {
+                Some(("f", p)) => inputs.files.push(p.into()),
+                Some(("e", k)) => inputs.env.push((k.to_string(), std::env::var(k).ok())),
+                _ => return None,
+            }
+        }
+        Some((key, inputs))
+    }
+
+    pub fn from_workspace(out_dir: &std::path::Path) -> Option<Self> {
+        Self::read_stamp(&out_dir.join(WS_STAMP)).map(|(_, inputs)| inputs)
+    }
+
+    fn hash_into(&self, h: &mut KeyHasher) {
+        for f in &self.files {
+            h.add(&f.to_string_lossy());
+            h.add(&file_stat(f));
+        }
+        for (k, v) in &self.env {
+            h.add(k);
+            h.add(v);
+        }
+    }
+
+    pub fn fingerprint(&self, configuration: &impl std::hash::Hash) -> String {
+        let mut h = KeyHasher::new();
+        h.add(configuration);
+        self.hash_into(&mut h);
+        key_hex(h.finish())
+    }
+
+    /// An input changed during loading, or within the precision of a coarse timestamp.
+    pub fn unchanged_since(&self, loaded_at: std::time::SystemTime, generated: &[&std::path::Path]) -> bool {
+        let start = loaded_at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let late = |t: u128| t >= start || (t % 1_000_000_000 == 0 && t + 2_000_000_000 > start);
+        !self.files.iter().any(|f| !generated.contains(&f.as_path()) && file_stat(f).is_some_and(|(_, t)| late(t)))
+    }
+
+    pub fn normalize(&mut self) -> bool {
+        self.files.sort();
+        self.files.dedup();
+        self.env.sort();
+        self.env.dedup();
+        // A variable read with two values changed during loading.
+        !self.files.iter().any(|f| f.to_str().is_none_or(|p| p.contains(['\r', '\n'])))
+            && !self.env.windows(2).any(|w| w[0].0 == w[1].0)
+            && !self.env.iter().any(|(k, _)| k.contains(['\r', '\n', ' ']))
+    }
+
+    pub fn write_stamp(&self, path: &std::path::Path, mut text: String) {
+        for f in &self.files {
+            text.push_str("\nf ");
+            text.push_str(f.to_str().unwrap_or_default());
+        }
+        for (k, _) in &self.env {
+            text.push_str("\ne ");
+            text.push_str(k);
+        }
+        text.push('\n');
+        let _ = std::fs::write(path, text);
+    }
+}
+
 impl Session {
     /// The key of the workspace stamp: the compiler and the settings, each crate as specified and configured, its
     /// fingerprint and object, each executable and what it was linked from, and the state of every file and variable
     /// the loading read (`env`: the values, as the loading saw them or as they are now). None if an object, a
     /// fingerprint or an executable is missing
     fn ws_stamp_key(
-        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, files: &[std::path::PathBuf],
-        env: &[(String, Option<String>)],
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, inputs: &WorkspaceInputs,
     ) -> Option<Key> {
         let mut h = KeyHasher::new();
         h.add("workspace stamp 1");
@@ -1782,33 +1862,15 @@ impl Session {
                 h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
             }
         }
-        for f in files {
-            h.add(&f.to_string_lossy());
-            h.add(&file_stat(f));
-        }
-        for (k, v) in env {
-            h.add(k);
-            h.add(v);
-        }
+        inputs.hash_into(&mut h);
         Some(h.finish())
     }
 
     /// Whether the stamp an earlier build of this workspace left still holds: then nothing it read changed and every
     /// crate is fresh, without loading a crate's text
     fn ws_stamp_fresh(&self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool) -> bool {
-        let Ok(stamp) = std::fs::read_to_string(out_dir.join(WS_STAMP).as_path()) else { return false };
-        let mut lines = stamp.lines();
-        let Some(key) = lines.next() else { return false };
-        let mut files = vec![];
-        let mut env = vec![];
-        for l in lines {
-            match l.split_once(' ') {
-                Some(("f", p)) => files.push(std::path::PathBuf::from(p)),
-                Some(("e", k)) => env.push((k.to_string(), std::env::var(k).ok())),
-                _ => return false,
-            }
-        }
-        self.ws_stamp_key(crates, order, out_dir, wasm, &files, &env).is_some_and(|k| key_hex(k) == key)
+        let Some((key, inputs)) = WorkspaceInputs::read_stamp(&out_dir.join(WS_STAMP)) else { return false };
+        self.ws_stamp_key(crates, order, out_dir, wasm, &inputs).is_some_and(|k| key_hex(k) == key)
     }
 
     /// Writes the workspace stamp for what this build loaded (`loaded_at`: when the loading started; a file changed
@@ -1818,36 +1880,15 @@ impl Session {
         &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool,
         maps: &[Option<(String, crate::srcmap::SrcMap)>], env: &[(String, Option<String>)], loaded_at: std::time::SystemTime,
     ) {
-        let mut files: Vec<std::path::PathBuf> = vec![];
+        let mut inputs = WorkspaceInputs { files: vec![], env: env.to_vec() };
         for (_, m) in maps.iter().flatten() {
-            files.extend(m.inputs.iter().chain(&m.probes).chain(&m.included).cloned());
+            inputs.add_source_map(m);
         }
-        files.sort();
-        files.dedup();
-        let start = loaded_at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let late = |t: u128| t >= start || (t % 1_000_000_000 == 0 && t + 2_000_000_000 > start);
-        if files.iter().any(|f| file_stat(f).is_some_and(|(_, t)| late(t))) || files.iter().any(|f| f.to_str().is_none_or(|p| p.contains('\n'))) {
+        if !inputs.normalize() || !inputs.unchanged_since(loaded_at, &[]) {
             return;
         }
-        let mut env: Vec<(String, Option<String>)> = env.to_vec();
-        env.sort();
-        env.dedup();
-        // (a variable read with two values in one loading: it changed during it)
-        if env.windows(2).any(|w| w[0].0 == w[1].0) || env.iter().any(|(k, _)| k.contains('\n') || k.contains(' ')) {
-            return;
-        }
-        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &files, &env) else { return };
-        let mut text = key_hex(key);
-        for f in &files {
-            text.push_str("\nf ");
-            text.push_str(f.to_str().unwrap_or_default());
-        }
-        for (k, _) in &env {
-            text.push_str("\ne ");
-            text.push_str(k);
-        }
-        text.push('\n');
-        let _ = std::fs::write(out_dir.join(WS_STAMP).as_path(), text);
+        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs) else { return };
+        inputs.write_stamp(&out_dir.join(WS_STAMP), key_hex(key));
     }
 }
 
