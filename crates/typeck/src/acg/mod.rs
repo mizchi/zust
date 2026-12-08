@@ -5972,8 +5972,16 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),
         (Ty::Struct(w), Ty::Struct(i)) if prog.base_of(w) == prog.base_of(i) => {
             let (wargs, iargs) = (&prog.structs[w as usize].args, &prog.structs[i as usize].args);
+            let base = prog.base_of(w);
+            // A slice coercion in a later use cannot make a Vec's element unsized.
+            if prog.is_prelude_ty(Ty::Struct(base))
+                && crate::prelude::unrenamed(&prog.structs[base as usize].name) == "Vec"
+                && iargs.first().is_some_and(|ty| ty.is_unsized())
+            {
+                return written;
+            }
             let args = wargs.iter().zip(iargs).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            prog.instantiate(prog.base_of(w), args).map(Ty::Struct).unwrap_or(written)
+            prog.instantiate(base, args).map(Ty::Struct).unwrap_or(written)
         }
         (Ty::Fn(w), Ty::Fn(i)) if w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();

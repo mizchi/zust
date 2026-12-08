@@ -9684,15 +9684,15 @@ impl Cx<'_> {
             }
             // ジェネリックな `&[T]` に `&[U; N]` / `&Vec<U>` を渡したら、型を解く前にスライスにする
             let mut v = v;
-            if let (Ty::Ref(pm, Ty::Slice(_) | Ty::Str), Ty::Ref(am, Ty::Struct(sid)), Some(val)) = (pt, t, v) {
-                if am || !pm {
-                    if let Some((fat, ft)) = self.deref_to_slice(val, *sid, pm) {
-                        let want_str = matches!(pt, Ty::Ref(_, Ty::Str));
-                        if want_str == matches!(ft, Ty::Ref(_, Ty::Str)) {
-                            v = Some(fat);
-                            t = ft;
-                        }
-                    }
+            if let Ty::Ref(pm, Ty::Slice(_) | Ty::Str) = pt {
+                let (slice_value, slice_source) = self.deref_refs(v, t, pt);
+                if let (Some(val), Ty::Ref(am, Ty::Struct(sid))) = (slice_value, slice_source)
+                    && (am || !pm)
+                    && let Some((fat, ft)) = self.deref_to_slice(val, *sid, pm)
+                    && matches!(pt, Ty::Ref(_, Ty::Str)) == matches!(ft, Ty::Ref(_, Ty::Str))
+                {
+                    v = Some(fat);
+                    t = ft;
                 }
             }
             if let (Ty::Ref(pm, wi @ Ty::Struct(_)), Ty::Ref(am, gi), Some(val)) = (pt, t, v) {
