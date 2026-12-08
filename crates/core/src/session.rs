@@ -701,6 +701,20 @@ struct ConstPlace {
 }
 
 impl ConstPlace {
+    fn project_lint_scope(&self, (start, end, level, names): crate::program::LintScope) -> Option<crate::program::LintScope> {
+        // Crate-wide scopes already cover the synthetic lines.
+        if end.0 == u32::MAX {
+            return None;
+        }
+        let base = (self.line as u32, self.col.saturating_sub(1) as u32);
+        let start = start.max(base);
+        let end = end.min((base.0 + self.lines as u32, 0));
+        let project = |(line, col): (u32, u32)| {
+            (self.first as u32 + line - base.0, if line == base.0 { col - base.1 } else { col })
+        };
+        (start < end).then(|| (project(start), project(end), level, names))
+    }
+
     /// `line:col: msg` of the check's at its place in the constant, or None where it is not in the initializer
     fn place(&self, e: &str) -> Option<(usize, usize)> {
         let mut it = e.splitn(3, ':');
@@ -3043,6 +3057,17 @@ impl Session {
         });
         prog.allow_implicit_autorefs = allow_implicit_autorefs;
         prog.deny_trivial_casts = deny_trivial_casts;
+        const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
+        prog.const_transmute_lints = if src.contains("transmute") && (src0.contains("warnings") || src0.contains(CONST_TRANSMUTE_LINT)) {
+            let mut scopes = lint_source_scopes(src0, CONST_TRANSMUTE_LINT, "");
+            let probes: Vec<_> = self.const_places.iter().flatten()
+                .flat_map(|place| scopes.iter().filter_map(|&scope| place.project_lint_scope(scope)))
+                .collect();
+            scopes.extend(probes);
+            scopes
+        } else {
+            vec![]
+        };
         prog.deny_late_bound_args = deny_late_bound_args;
         // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list, or a warn list
         // under `deny(warnings)`: the attribute's own parenthesis, not one that closed before the name; not in a
@@ -6727,7 +6752,7 @@ fn lint_forbid_group(name: &str) -> Option<&'static str> {
         "non_snake_case" | "non_camel_case_types" | "non_upper_case_globals" => Some("nonstandard_style"),
         "deprecated" | "while_true" | "forbidden_lint_groups" | "improper_ctypes" | "improper_ctypes_definitions"
         | "bare_trait_objects" | "overflowing_literals" | "unused_lifetimes" | "trivial_casts" | "trivial_numeric_casts"
-        | "invalid_doc_attributes" | "unused" | "nonstandard_style" | "warnings" => Some(""),
+        | "invalid_doc_attributes" | "ptr_to_integer_transmute_in_consts" | "unused" | "nonstandard_style" | "warnings" => Some(""),
         _ => None,
     }
 }
@@ -12673,6 +12698,9 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
+            if ii < pf && !a.prog.const_transmute_lints.is_empty() {
+                h.add(&a.prog.const_transmute_lints);
+            }
             if let Some(source) = &a.prog.panic_source {
                 h.add(&source.cache_key);
                 h.add(&a.items[ii].line);
@@ -13244,19 +13272,24 @@ fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
 }
 
 fn future_collision_lints(src: &str, warn_denied: bool) -> Vec<crate::lexer::UseScope> {
-    const LINT: &str = "rust_2024_prelude_collisions";
-    const GROUP: &str = "rust_2024_compatibility";
+    lint_source_scopes(src, "rust_2024_prelude_collisions", "rust_2024_compatibility")
+        .into_iter().filter_map(|(start, end, level, names)| {
+            let level = if warn_denied && names & 4 != 0 { 1 } else { level };
+            (names & 1 != 0).then_some((start, end, level))
+        }).collect()
+}
+
+fn lint_source_scopes(src: &str, name: &str, group: &str) -> Vec<crate::program::LintScope> {
     let Ok(items) = crate::lexer::split(src) else { return vec![] };
     let lines: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let position = |offset| {
         let line = lines.partition_point(|&start| start <= offset);
         (line as u32, src[lines[line - 1]..offset].chars().count() as u32)
     };
-    let adjusted = |level, names| if warn_denied && names & 4 != 0 { 1 } else { level };
     let mut scopes = vec![];
     for item in items {
         let text = &src[item.start..item.end];
-        if !text.contains(LINT) && !text.contains(GROUP) {
+        if !text.contains(name) && !text.contains("warnings") && (group.is_empty() || !text.contains(group)) {
             continue;
         }
         if item.kind == crate::lexer::ItemKind::InnerAttr {
@@ -13264,13 +13297,13 @@ fn future_collision_lints(src: &str, warn_denied: bool) -> Vec<crate::lexer::Use
                 && let Some(close) = attr_close(text.as_bytes(), open)
             {
                 let attr: String = blank_comments(&text[open + 1..close]).chars().filter(|c| !c.is_whitespace()).collect();
-                if let Some((level, names)) = lint_attr_in_group(&attr, LINT, GROUP) && names & 1 != 0 {
-                    scopes.push(((1, 0), (u32::MAX, u32::MAX), adjusted(level, names)));
+                if let Some((level, names)) = lint_attr_in_group(&attr, name, group) {
+                    scopes.push(((1, 0), (u32::MAX, u32::MAX), level, names));
                 }
             }
         } else {
-            scopes.extend(lint_attrs_in_group(text, LINT, GROUP).into_iter().filter_map(|(start, end, level, names)| {
-                (names & 1 != 0).then(|| (position(item.start + start), position(item.start + end), adjusted(level, names)))
+            scopes.extend(lint_attrs_in_group(text, name, group).into_iter().map(|(start, end, level, names)| {
+                (position(item.start + start), position(item.start + end), level, names)
             }));
         }
     }
@@ -16790,13 +16823,21 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
+        let memo_fp = if a.prog.const_transmute_lints.is_empty() {
+            a.iface_fp
+        } else {
+            let mut h = KeyHasher::new();
+            h.add(&a.iface_fp);
+            h.add(&a.prog.const_transmute_lints);
+            h.finish() as u64
+        };
         let mut old = match self.chk.take() {
-            Some(m) if m.fp == a.iface_fp && m.lint == lint_bits(&a.prog) && check_only && std::env::var_os("ZUSTC_NO_CHECK_MEMO").is_none() => Some(m),
+            Some(m) if m.fp == memo_fp && m.lint == lint_bits(&a.prog) && check_only && std::env::var_os("ZUSTC_NO_CHECK_MEMO").is_none() => Some(m),
             _ => None,
         };
         // (記録を作るのは、続けて検査する (キャッシュを使う) セッションだけ: 1 度だけの `zustc check` では作らない)
         let keep = check_only && !self.opts.no_cache;
-        let mut memo = ChkMemo { fp: a.iface_fp, lint: lint_bits(&a.prog), ents: FxMap::default() };
+        let mut memo = ChkMemo { fp: memo_fp, lint: lint_bits(&a.prog), ents: FxMap::default() };
         // (an instance the record cannot name was checked: the record is not kept)
         let mut unnamed = false;
         let mut seen: FxSet<String> = FxSet::default();
@@ -16925,6 +16966,7 @@ impl Session {
                                         .or_else(|| e.find("cannot use `for` loop in a constant"))
                                         .or_else(|| e.find("`?` is not allowed in a constant"))
                                         .or_else(|| e.find("pointers cannot be cast to integers during const eval"))
+                                        .or_else(|| e.find("pointers cannot be transmuted to integers during const eval"))
                                         .or_else(|| e.find("casting `&").filter(|&m| e[m..].ends_with("is invalid (E0606)")))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];

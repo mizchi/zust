@@ -1100,6 +1100,34 @@ fn traits_and_trait_impls_reject_explicit_const_methods() {
 }
 
 #[test]
+fn ptr_to_integer_transmute_lint_uses_const_context_and_source_scope() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let body = r#"
+        const fn convert(value: *const u8) -> usize {
+            unsafe { std::mem::transmute(value) }
+        }
+        fn main() {}
+    "#;
+    let level = "#![deny(ptr_to_integer_transmute_in_consts)]";
+    let source = format!("{level}\n{body}");
+    let diagnostics = session.check(&source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 4, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("pointers cannot be transmuted to integers"), "{diagnostics:?}");
+
+    for source in [
+        body.to_owned(),
+        format!("{level}\n{}", body.replace("const fn", "fn")),
+        format!("{level}\n#[allow(ptr_to_integer_transmute_in_consts)]{body}"),
+        format!("#![deny(warnings)]\n#![allow(dead_code)]\n#[allow(warnings)]{body}"),
+        format!("{level}\n#[allow(ptr_to_integer_transmute_in_consts)]\nconst VALUE: usize = unsafe {{ core::mem::transmute(0usize as *const u8) }};\nfn main() {{}}"),
+    ] {
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn imported_assert_unchecked_preserves_const_and_unsafe_checks() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let good = r#"
