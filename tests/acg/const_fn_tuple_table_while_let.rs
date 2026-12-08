@@ -41,6 +41,9 @@ const fn checked_table() -> [(u8, i16, u32); 6] {
         if let Some(_) = (-32768i16).checked_div(i as i16 - 1) {
             hits += 100;
         }
+        if let Some(_) = (-128i8).checked_rem(i as i8 - 1) {
+            hits += 10000;
+        }
         if let None = 1u32.checked_shl(30 + i as u32) {
             hits += 1000;
         }

@@ -2011,7 +2011,7 @@ fn const_int_tuple(prog: &Program, value: &Expr, ty: Ty) -> R<Expr> {
         return Err("unsupported tuple element in a constant array".into());
     }
     let items = items.iter().zip(fields).map(|(item, (_, field, _))| {
-        let kind = It::of_ty(*field).ok_or("unsupported tuple field in a constant array")?;
+        let kind = It::of_ty(*field).filter(|_| field.is_int()).ok_or("unsupported tuple field in a constant array")?;
         let (bits, _) = prog.eval_t(item, 0, Some(kind))?;
         Ok(crate::program::typed_lit(kind.wrap(bits), Some(kind), crate::parse::expr_pos(item)))
     }).collect::<R<Vec<_>>>()?;
@@ -2021,7 +2021,7 @@ fn const_int_tuple(prog: &Program, value: &Expr, ty: Ty) -> R<Expr> {
 /// An array of tuples of integers, as a const fn's local holds one
 fn int_tuple_array(prog: &Program, ty: Ty) -> Option<Ty> {
     let Ty::Array(element @ Ty::Struct(id), _) = ty else { return None };
-    (prog.is_tuple(*id) && prog.structs[*id as usize].fields.iter().all(|(_, field, _)| It::of_ty(*field).is_some())).then_some(*element)
+    (prog.is_tuple(*id) && prog.structs[*id as usize].fields.iter().all(|(_, field, _)| field.is_int())).then_some(*element)
 }
 
 enum ArrayFlow {
@@ -2363,7 +2363,8 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 "sub" => a.checked_sub(b),
                 "mul" => a.checked_mul(b),
                 "div" => a.checked_div(b),
-                "rem" => a.checked_rem(b),
+                // (None where the quotient overflows too, `i8::MIN.checked_rem(-1)`)
+                "rem" => a.checked_div(b).filter(|&q| t.fits(q)).and_then(|_| a.checked_rem(b)),
                 // (a shift past the width is None; the bits shifted out are not an overflow)
                 "shl" => (b >= 0 && b < i128::from(t.bits)).then(|| t.wrap(a << b)),
                 "shr" => (b >= 0 && b < i128::from(t.bits)).then(|| a >> b),
