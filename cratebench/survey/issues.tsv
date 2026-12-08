@@ -16,6 +16,7 @@ no method (named )?`[^`]*` (on type|on|found for) `	256	methods zustc does not f
 expected (an? [a-z ]+|`[^`]*`) \(found	257	parser: syntax zustc does not parse
 no rules expected|no rules of `[^`]*` matched this call	258	macro_rules: calls zustc's matcher rejects
 src/params\.rs:\d+:\d+: lifetime may not live long enough \(`'ps` must outlive `'[kv]`\)	1417	slice iter() loses its element lifetimes
+src/integer\.rs:\d+:\d+: mismatched types: expected `N`, found `i32`	1432	ordering of a type parameter uses the RHS from its bound
 mismatched types: expected `&(mut )?(\[[\w#]+\]|T|str)`, found `&(mut )?\w+__[^`]+`	301	deref coercion through a program's own `Deref` impl
 mismatched types: expected `T0`, found `regex_syntax__(ast__Ast|ast__ClassSet|hir__Hir)`|found `&\[Box<[^`]*>\]`|found `&Box<\[	302	a generic's `&Box<T>` argument not deref-coerced to the `&T` the expected type fixes
 mismatched types: expected `String`, found `Cow`|mismatched types: expected `percent_encoding__PercentEncode`|mismatched types: expected `__CowStr`|mismatched types: expected `&str`, found `(C|__impl\d+)`	303	`Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy`
