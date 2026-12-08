@@ -2706,6 +2706,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("BTreeSet") && sc.has("for") && sc.has("in") {
         need.insert("into_iter");
     }
+    // (`for (k, v) in m` with m: `&mut HashMap<K, V>`: the loop calls the map's `iter_mut`, which no word of the
+    // source names)
+    // (nor `v.into_iter()` with v: `&mut Vec<T>`, which is its `iter_mut`)
+    if (need.contains("HashMap") || need.contains("BTreeMap")) && sc.has("for") && sc.has("mut")
+        || need.contains("into_iter") && (sc.has("&mut") || sc.has("&'"))
+    {
+        need.insert("iter_mut");
+    }
     if need.contains("BTreeMap") {
         need.insert("index");
     }

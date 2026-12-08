@@ -924,6 +924,11 @@ impl Cx<'_> {
                 self.pop_scope();
                 return Ok((None, Ty::Never));
             }
+            // (`for _ in s` with s: `&mut S` and an `impl IntoIterator for &mut S` (or a `&mut` iterator):
+            // `IntoIterator::into_iter(s)` takes a type parameter, so s is moved, not reborrowed, as for a `&mut Vec`)
+            if self.bk_on() && adapters.is_empty() && is_place_expr(fexpr) && matches!(self.peek(fexpr), Some(Ty::Ref(true, _))) {
+                self.bk_acc(fexpr, crate::acg::borrowck::Acc::Move);
+            }
             self.bind("__exr_it".into(), t, v);
             self.bk_def_named("__exr_it", &srcs, src_e);
             let call: &Expr = self.keep_expr(mcall(path_expr("__exr_it"), "next", vec![]));
@@ -3038,6 +3043,16 @@ impl Cx<'_> {
                 Some(GArg::Ty(t)) if p.segs[n - 2].args.len() == 1 => Some(self.parse_ty(t)?),
                 _ => inner,
             };
+            // (`Box::new(v)` of a `&mut` place: `T` is no coercion site unless the turbofish or an annotation gave it, so
+            // the reference is moved in, not reborrowed (an unannotated `let`'s inferred type does not count))
+            let let_hint = std::mem::take(&mut self.bk.exp_hint);
+            if self.bk_on()
+                && (inner.is_none() || let_hint && p.segs[n - 2].args.is_empty())
+                && matches!(crate::acg::strip_paren(&cargs[0]), Expr::Path(..) | Expr::Field(..))
+            {
+                self.bk.move_mut_next = true;
+                self.bk.move_mut_hint = inner.is_some();
+            }
             // (a call whose value is coerced to an unsized type: what it is coerced to solves its type parameters)
             if let (None, Some(Ty::Box(u)), Expr::Call(..)) = (inner, expected, crate::acg::strip_paren(&cargs[0])) {
                 if u.is_unsized() {

@@ -8787,6 +8787,7 @@ impl Cx<'_> {
     fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
+        let open_args = std::mem::take(&mut self.bk.open_args);
         // (the receiver's region tree is this call's: the calls in the arguments must not take it)
         let rg_recv = if recv.is_some() { self.rg.recv.take() } else { None };
         let rg_sp = std::mem::take(&mut self.rg.call_sp);
@@ -9371,7 +9372,9 @@ impl Cx<'_> {
             let mut exp = Some(um).filter(|&t| !defer_dyn && !self.prog.has_param(t));
             // (an argument for a type parameter not known yet (`fn g<T>(x: T)`): no coercion site, so a `&mut` local
             // passed is moved, not reborrowed (E0382 when it is used after))
-            let to_param = exp.is_none() && matches!(pt, Ty::Param(_));
+            // (also one the trait's declaration takes at a type its path does not fix: `Tr::h(v)`, Cx::trait_open_args)
+            let open = open_args >> (i + skip).min(63) & 1 != 0;
+            let to_param = exp.is_none() && matches!(pt, Ty::Param(_)) || open;
             if exp.is_none()
                 && let Ty::Param(param) = pt
                 && is_unsuffixed_int_lit(a)
@@ -9766,6 +9769,9 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (what the argument for a type parameter not known yet is checked against is only what inference found:
+            // `g(Box::new(v))` / `g(Some(v))` move a `&mut` place in, as at the parameter itself)
+            self.bk.hint_next = to_param;
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
@@ -9817,7 +9823,7 @@ impl Cx<'_> {
             // (without the region check, a result the signature says borrows from the argument holds the reborrow:
             // `let r = pick(x, &b); *x = 1; use(r)` is E0506)
             match (pt, self.prog.partial_subst(pt, &sol)) {
-                (Ty::Ref(m, _), _) | (_, Ty::Ref(m, _)) => {
+                (Ty::Ref(m, _), _) | (_, Ty::Ref(m, _)) if !open => {
                     if let Some(ln) = self.bk_reborrow_arg(a, m, true) {
                         if !apart && !self.rg.on && self.bk_ret_from(id, i + skip) {
                             self.bk.src(borrowck::Src::Loan(ln));

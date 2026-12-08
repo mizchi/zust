@@ -233,6 +233,16 @@ pub struct Bk {
     /// Its expected type is the type inference's of the `let` (`let b = a;`, no annotation): no coercion site, a
     /// `&mut` there is moved as where nothing is expected
     pub move_mut_hint: bool,
+    /// The next expression lowered is a `let`'s initializer whose expected type is what the type inference found (no
+    /// annotation): an ADT literal there (`let p = P(v);`, `Some(v)`, `(v, 1)`) is no coercion site for a field whose
+    /// type is a type parameter
+    pub hint_next: bool,
+    /// The arguments of the next call (a bit each) that its trait's declaration takes at a type its path does not fix
+    /// (Cx::trait_open_args): no coercion sites, a `&mut` place passed is moved. Taken by the call
+    pub open_args: u64,
+    /// The expression being lowered is such an initializer (taken by adt_value; any expression lowered inside it
+    /// clears it)
+    pub exp_hint: bool,
     /// The place the pattern being bound matches (the scrutinee, then its parts)
     pub pat_path: Option<BPlace>,
     /// The method call an operator was rewritten to (its address)
