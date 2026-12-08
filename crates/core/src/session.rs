@@ -1514,8 +1514,8 @@ impl Session {
             self.sum_keep = Some(FxMap::default());
         }
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
+        let marks = crate::prep::hoist_marks(&src);
         let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
-            let marks = crate::prep::hoist_marks(&src);
             items.iter().map(|it| {
                 let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
                 source_editions.iter().find(|&&(start, end, _)| start as usize <= line && line < end as usize)
@@ -1706,7 +1706,7 @@ impl Session {
             }
         }
         // 宣言の指紋 (要約の符号のハッシュはアイテムのハッシュで覚える)
-        let item_cols = item_columns(&src, src0, &items[..user_src]);
+        let item_cols = item_columns(&src, src0, &items[..user_src], &marks);
         let written = expanded.as_deref().unwrap_or(src0);
         let mut binding_levels = if has_binding_lint { variant_binding_levels(written) } else { vec![] };
         if !binding_levels.is_empty() {
@@ -2835,7 +2835,6 @@ impl Session {
         let layout_lints = (deny_bare, allow_overflowing_literals);
         // Hoisted items belong to the crate where they were written.
         let ol = self.ctx.own_lines as usize;
-        let marks = crate::prep::hoist_marks(&src);
         let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
@@ -4717,21 +4716,20 @@ fn attr_denies(src: &str) -> bool {
 
 /// First-line offsets for diagnostics and the editor's type table. Items are in source order,
 /// so each prefix on a line with multiple items is counted only once.
-fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
-    let Some(last) = items.last() else { return Vec::new() };
+fn item_columns(src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Vec<u32> {
     // (a hoisted item's mark starts its first line, before the item: it is in the text between items, which is looked
     // at instead of the whole text, as for every program's analysis)
     let mut prev = 0;
-    let hoisted = items.iter().any(|it| {
+    let hoisted = !marks.is_empty() && items.iter().any(|it| {
         let gap = src.get(prev..it.start).unwrap_or("");
         prev = prev.max(it.end);
         crate::prep::has_hoist_mark(gap)
     });
-    let marks = if hoisted { crate::prep::hoist_marks(&src[..last.end]) } else { Vec::new() };
+    let marks = if hoisted { marks } else { &[] };
     let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };
     let mut previous = (0, 0, 0);
     items.iter().map(|it| {
-        if let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
+        if let Some(line) = crate::prep::hoisted_at(marks, it.line) {
             let text = &src[it.start..it.end];
             let first = text.split('\n').next().unwrap_or("");
             let end = first.floor_char_boundary(first.len().min(40));

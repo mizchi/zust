@@ -336,8 +336,9 @@ fn hoist_mark_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+#[inline]
 pub fn has_hoist_mark(text: &str) -> bool {
-    hoist_mark_offsets(text).next().is_some()
+    text.len() >= HOIST_MARK.len() && hoist_mark_offsets(text).next().is_some()
 }
 
 fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
