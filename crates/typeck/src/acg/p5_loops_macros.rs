@@ -2999,7 +2999,7 @@ impl Cx<'_> {
             }
         }
         // `Vec::from(x)`: std's `From` impls for Vec, by x's type
-        if name == "from" && n >= 2 && p.segs[n - 2].name == "Vec" && cargs.len() == 1 && !self.prog.index.contains_key("Vec::from") {
+        if name == "from" && n >= 2 && p.segs[n - 2].name == "Vec" && cargs.len() == 1 && self.std_vec_from(self.peek(&cargs[0])) {
             // (the type a `let` writes: inference makes `[foo]`'s elements fn pointers as well)
             let written = if self.ann_init == c as *const Expr as usize { expected } else { None };
             // (`Vec::<u8>::from(x)`: x's elements must be u8s)

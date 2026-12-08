@@ -11,3 +11,9 @@ fail-fast = false
 # (a test that hangs is stopped after 5 minutes, not at the job's timeout; the slowest are listed at the end)
 slow-timeout = { period = "60s", terminate-after = 5 }
 final-status-level = "slow"
+
+# (cranelift_backend_matches_minclif builds every example twice with both backends: 211s on main's runner, past 300s on
+# a runner where the job's other long tests were 1.3-1.8x slower too; 8 minutes still stops a hang before the job's timeout)
+[[profile.ci.overrides]]
+filter = 'test(=cranelift_backend_matches_minclif)'
+slow-timeout = { period = "60s", terminate-after = 8 }

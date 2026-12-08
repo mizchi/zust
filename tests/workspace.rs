@@ -823,6 +823,59 @@ fn zustc_and_rustc(name: &str, files: &[(&str, &str)]) -> (String, String) {
 }
 
 #[test]
+fn array_iterator_selects_collect_impl_from_dependency() {
+    let (actual, expected) = zustc_and_rustc(
+        "array_iterator_collect_impl",
+        &[
+            ("ws.txt", "lib stream stream.rs edition=2021\nbin app app.rs stream edition=2021\n"),
+            ("stream.rs", r#"
+pub struct Tree(pub String);
+pub struct Stream(pub String);
+
+impl core::str::FromStr for Stream {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, Self::Err> { Ok(Self(text.to_string())) }
+}
+
+impl FromIterator<Tree> for Stream {
+    fn from_iter<I: IntoIterator<Item = Tree>>(items: I) -> Self {
+        for tree in items {
+            return Self(tree.0);
+        }
+        Self(String::new())
+    }
+}
+
+impl FromIterator<Stream> for Stream {
+    fn from_iter<I: IntoIterator<Item = Stream>>(items: I) -> Self {
+        let mut output = String::new();
+        for stream in items {
+            output.push_str(&stream.0);
+        }
+        Self(output)
+    }
+}
+"#),
+            ("app.rs", r#"
+use stream::Stream;
+
+fn collect_streams() -> Result<Stream, ()> {
+    let first = "a".parse::<Stream>()?;
+    let second = "b".parse::<Stream>()?;
+    Ok(IntoIterator::into_iter([first, second]).collect())
+}
+
+fn main() {
+    println!("{}", collect_streams().unwrap().0);
+}
+"#),
+        ],
+    );
+    assert_eq!(expected, "ab\n");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn iterator_supertrait_vtable_is_shared_across_crates() {
     let (got, want) = zustc_and_rustc(
         "iterator_supertrait_vtable",
