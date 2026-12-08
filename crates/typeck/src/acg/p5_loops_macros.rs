@@ -926,6 +926,7 @@ impl Cx<'_> {
             }
             self.bind("__exr_it".into(), t, v);
             self.bk_def_named("__exr_it", &srcs, src_e);
+            self.bk_iter_items("__exr_it", &srcs);
             let call: &Expr = self.keep_expr(mcall(path_expr("__exr_it"), "next", vec![]));
             let pat = Pat::TupleStruct(path_of("Some"), vec![(**fpat).clone()]);
             let r = self.while_let_parts(&pat, call, fbody, "for");
