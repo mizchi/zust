@@ -2344,7 +2344,7 @@ impl Session {
             }
         }
         // (E0434: a fn written inside another fn that uses one of its locals; only with hoisted items)
-        if let Some(e) = first_env_capture(&src, src0, &items[..user_src]) {
+        if let Some(e) = first_env_capture(&src, src0, &items[..user_src], &sums[..user_src]) {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
@@ -4776,8 +4776,8 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
 /// `fn foo() { let y = 5; fn bar() -> u32 { y } }`. A name the program also has an item of is that item.
 /// E0435 the same way for a value a constant holds: a `const` / `static` item's, an enum's discriminant, an impl's
 /// associated const, written in a fn (`let n = 1; static Y: usize = n + 1;`)
-fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
-    use crate::parse::Expr;
+fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
+    use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
     // (hoisted items come last, each piece's first line starting with a mark: none when the last item's isn't)
     let last = items.last()?;
     let head = match last.kind {
@@ -4807,6 +4807,12 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
     if hoisted.is_empty() {
         return None;
     }
+    let layout_helpers: FxMap<_, _> = sums.iter().flat_map(|summary| {
+        summary.const_fns.iter().filter_map(|(name, _, _)| {
+            let name = name.strip_suffix("#const-callable-fn")?;
+            summary.fns.iter().find(|(function, _)| function == name).map(|(_, sig)| (name, sig))
+        })
+    }).collect();
     // (the program's item names)
     const KEYWORDS: &[&str] = &["fn", "const", "static", "struct", "enum", "union", "type", "mod", "trait"];
     let mut item_names: crate::fxhash::FxSet<&str> = Default::default();
@@ -4873,7 +4879,27 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
         let head = first[..first.find('{').unwrap_or(first.len())].trim_end();
         let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
         let l = *orig_lines.get(line.checked_sub(1)?)?;
-        Some(l.as_ptr() as usize - orig.as_ptr() as usize + l.find(head).filter(|_| !head.is_empty())?)
+        let column = l.find(head).filter(|_| !head.is_empty()).or_else(|| {
+            if layout_helpers.is_empty() {
+                return None;
+            }
+            // A hoisted static has a suffix that is absent in the original declaration.
+            let name = head.strip_prefix("static ")?.trim_start_matches("mut ").split(|c: char| c == ':' || c.is_whitespace()).next()?;
+            let (name, suffix) = name.rsplit_once("__h")?;
+            if suffix.is_empty() || !suffix.trim_end_matches('_').bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let tokens = crate::lexer::tokenize(l.as_bytes());
+            tokens.iter().enumerate().find_map(|(i, &(_, start, end))| {
+                if &l[start..end] != "static" {
+                    return None;
+                }
+                let &(_, a, b) = tokens.get(i + 1)?;
+                let &(_, a, b) = if &l[a..b] == "mut" { tokens.get(i + 2)? } else { &tokens[i + 1] };
+                (&l[a..b] == name).then_some(start)
+            })
+        })?;
+        Some(l.as_ptr() as usize - orig.as_ptr() as usize + column)
     };
     // (the fn written at `a` has what is written at `b` in its body: no `}` closes the body between them)
     let encloses = |a: usize, b: usize| {
@@ -4953,13 +4979,53 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
     };
     // (the values a constant item holds: a const's or static's, an enum's discriminants, or (an impl's member) an
     // associated const's)
-    let const_values = |it: &SrcItem| -> Vec<Expr> {
-        let Ok(file) = crate::parse::parse_file(text_of(it)) else { return vec![] };
-        let Some(item) = file.items.into_iter().next() else { return vec![] };
+    fn unparen(mut expr: &Expr) -> &Expr {
+        while let Expr::Paren(inner) = expr {
+            expr = inner;
+        }
+        expr
+    }
+    let layout_uses = |ty: &PTy| {
+        let mut uses = vec![];
+        let PTy::Path(None, owner) = ty else { return uses };
+        let Some(segment) = owner.segs.last() else { return uses };
+        let bare = |path: &crate::parse::Path| (!path.global && path.segs.len() == 1).then(|| (path.segs[0].name.clone(), path.pos));
+        for argument in &segment.args {
+            let GArg::Const(expression) = argument else { continue };
+            let root = match expression {
+                Expr::Block(None, false, block) if let [Stmt::Expr(root, false)] = block.stmts.as_slice() => root,
+                _ => expression,
+            };
+            let Expr::Call(callee, actuals) = unparen(root) else { continue };
+            let Expr::Path(None, path) = unparen(callee) else { continue };
+            let Some((name, pos)) = bare(path) else { continue };
+            let Some(signature) = layout_helpers.get(name.as_str()) else { continue };
+            uses.push((name, pos));
+            uses.extend(actuals.iter().flat_map(crate::ast_closure::used_vars_at));
+            for (arg, (_, bounds)) in path.segs[0].args.iter().zip(&signature.generics) {
+                if !bounds.iter().any(|bound| bound.starts_with(crate::types::CONST_GENERIC)) {
+                    continue;
+                }
+                match arg {
+                    GArg::Const(value) => uses.extend(crate::ast_closure::used_vars_at(value)),
+                    GArg::Ty(PTy::Path(None, path)) => uses.extend(bare(path)),
+                    _ => {}
+                }
+            }
+        }
+        uses
+    };
+    let const_values = |it: &SrcItem| {
+        let Ok(file) = crate::parse::parse_file(text_of(it)) else { return (vec![], vec![]) };
+        let Some(item) = file.items.into_iter().next() else { return (vec![], vec![]) };
         match item.kind {
-            crate::parse::ItemKind::Const(_, _, Some(e)) | crate::parse::ItemKind::Static(_, _, _, e) => vec![e],
-            crate::parse::ItemKind::Enum(_, _, vs) => vs.into_iter().filter_map(|(_, _, d)| d).collect(),
-            _ => vec![],
+            crate::parse::ItemKind::Const(_, _, Some(e)) => (vec![e], vec![]),
+            crate::parse::ItemKind::Static(_, _, ty, e) => {
+                let uses = if layout_helpers.is_empty() { vec![] } else { layout_uses(&ty) };
+                (vec![e], uses)
+            }
+            crate::parse::ItemKind::Enum(_, _, vs) => (vs.into_iter().filter_map(|(_, _, d)| d).collect(), vec![]),
+            _ => (vec![], vec![]),
         }
     };
     // (each item's lines once: the loop below asks them of every item for every hoisted one; its place as written and
@@ -4974,13 +5040,14 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
             Ok(Some(f)) => Some(f),
             _ => None,
         };
-        let values = if f.is_none() { const_values(it) } else { vec![] };
+        let (values, layout_uses) = if f.is_none() { const_values(it) } else { (vec![], vec![]) };
         if f.is_none() && values.is_empty() {
             continue;
         }
         // (the locals of the fns it is written in)
         let line = ranges[h].0;
         let mut outer: Vec<String> = vec![];
+        let mut scoped = Vec::new();
         for (g, gi) in items.iter().enumerate() {
             let (a, b) = ranges[g];
             if g == h || !(a <= line && line <= b) || !*has_fn[g].get_or_init(|| text_of(gi).contains("fn ")) {
@@ -4999,6 +5066,7 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
             let Ok(Some(gf)) = parse_fn(src, gi) else { continue };
             match orig_at_i(g).zip(orig_at_i(h)).filter(|(x, y)| x < y).and_then(|(x, y)| scoped_lets(x, y)) {
                 Some(lets) => {
+                    let start = outer.len();
                     if gf.sig.recv.is_some() {
                         outer.push("self".to_string());
                     }
@@ -5006,6 +5074,9 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
                         crate::ast_closure::pat_idents(p, &mut outer);
                     }
                     outer.extend(lets);
+                    if !layout_uses.is_empty() {
+                        scoped.extend_from_slice(&outer[start..]);
+                    }
                 }
                 None => locals_of(&gf.sig, &gf.block, &mut outer),
             }
@@ -5017,13 +5088,15 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
         let in_const = f.is_none();
         let found_use = match &f {
             Some(f) => capture(&f.sig, &f.block, &outer, &item_names),
-            None => values.iter().find_map(|e| {
-                let mut used = crate::ast_closure::used_vars_at(e);
-                if format!("{e:?}").contains("\"self\"") && !used.iter().any(|(n, _)| n == "self") {
-                    used.push(("self".to_string(), Default::default()));
-                }
-                used.into_iter().find(|(n, _)| !item_names.contains(n.as_str()) && outer.contains(n)).map(|(n, at)| (String::new(), n, at))
-            }),
+            None => layout_uses.into_iter().find(|(name, _)| scoped.contains(name))
+                .map(|(name, pos)| (String::new(), name, pos))
+                .or_else(|| values.iter().find_map(|e| {
+                    let mut used = crate::ast_closure::used_vars_at(e);
+                    if format!("{e:?}").contains("\"self\"") && !used.iter().any(|(n, _)| n == "self") {
+                        used.push(("self".to_string(), Default::default()));
+                    }
+                    used.into_iter().find(|(n, _)| !item_names.contains(n.as_str()) && outer.contains(n)).map(|(n, at)| (String::new(), n, at))
+                })),
         };
         let Some((fname, name, at)) = found_use else { continue };
         let text = text_of(it);
