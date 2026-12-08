@@ -6915,8 +6915,8 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     pub(crate) fn impl_args_from_caller_bound(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
-        let (Some(it), Some(st)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return };
-        let st = self.prog.partial_subst(st, sol);
+        let (Some(it), Some(template)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return };
+        let st = self.prog.partial_subst(template, sol);
         if self.prog.has_param(st) {
             return;
         }
@@ -6925,7 +6925,11 @@ impl Cx<'_> {
         // (the impl's trait arguments, of its own parameters (the method's first ones): of the one impl of the trait
         // for this self type)
         let Some(imps) = self.prog.impl_targs.get(tr) else { return };
+        let has_declared_self = imps.iter().any(|(self_ty, _, _)| *self_ty == template);
         let mut fits = imps.iter().filter_map(|(ist, args, ng)| {
+            if has_declared_self && *ist != template {
+                return None;
+            }
             let mut isol = vec![None; *ng];
             self.prog.match_ty(*ist, st, &mut isol).then_some((args, *ng))
         });
@@ -9370,6 +9374,15 @@ impl Cx<'_> {
             }
             // `F: Fn(A) -> B` の引数にクロージャを渡すなら、A / B をクロージャの型の手がかりにする
             let fbt = self.fn_bound_with_text(&sig0, pt);
+            // A caller's bound can fix a closure's input even when the
+            // selected impl's receiver does not name the type parameter.
+            if let Some((inputs, _, _)) = &fbt
+                && sig0.impl_trait.is_some()
+                && matches!(strip_paren(a), Expr::Closure(..))
+                && inputs.iter().any(|&ty| self.prog.has_param(self.prog.partial_subst(ty, &sol)))
+            {
+                self.impl_args_from_caller_bound(&sig0, &mut sol);
+            }
             let fb = fbt.as_ref().map(|x| (x.0.clone(), x.1));
             if exp.is_none() && fb.is_none() && matches!(pt, Ty::Param(_)) && let Some(result) = result_hint
                 && let Some(item) = self.fn_item(strip_paren(a)) && self.prog.sigs[item as usize].is_generic()
