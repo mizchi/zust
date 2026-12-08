@@ -1250,21 +1250,14 @@ impl Inf<'_> {
             let k = self.known_g(p, &mut pv);
             self.unify(a, k);
         }
-        // turbofish (`collect::<Vec<_>>()`): 後ろの型パラメータ (メソッド自身のもの) から
         if let Some(tf) = self.turbofish.take() {
             // SAFETY: tf は推論の間生きている関数の構文木の中を指す
             let tf = unsafe { &*tf };
-            let tys: Vec<&PTy> = tf.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
-            let ng = pv.len();
-            if tys.len() <= ng {
-                for (k, t) in tys.into_iter().enumerate() {
-                    let v = self.ty_var(t);
-                    let i = (ng + k).wrapping_sub(tf.len());
-                    if i < pv.len() {
-                        match pv[i] {
-                            Some(old) => self.unify(old, v),
-                            None => pv[i] = Some(v),
-                        }
+            if let Some(written) = self.written_call_args(id, tf, true) {
+                for (i, v) in written {
+                    match pv[i] {
+                        Some(old) => self.unify(old, v),
+                        None => pv[i] = Some(v),
                     }
                 }
             }
@@ -2131,14 +2124,14 @@ impl Inf<'_> {
 
     /// The written type arguments occupy the callee's named slots. Const arguments
     /// also occupy a slot, while lifetimes and hidden impl Trait parameters do not.
-    fn written_call_args(&mut self, id: u32, args: &[GArg]) -> Option<Vec<(usize, u32)>> {
+    fn written_call_args(&mut self, id: u32, args: &[GArg], has_receiver: bool) -> Option<Vec<(usize, u32)>> {
         if !args.iter().any(|a| matches!(a, GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none())) { return None; }
         let sig = &self.prog.sigs[id as usize];
         let named = sig.generics.iter().enumerate().filter(|(_, (n, _))| {
             !(n.starts_with("__impl") && n.len() > 6 && n.as_bytes()[6..].iter().all(u8::is_ascii_digit))
         }).map(|(i, _)| i);
         let args = args.iter().filter(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..)));
-        let skip = if sig.self_ty.is_some() || sig.impl_of.is_some() {
+        let skip = if has_receiver || sig.self_ty.is_some() || sig.impl_of.is_some() {
             named.clone().count().saturating_sub(args.clone().count())
         } else { usize::from(sig.trait_of.is_some()) };
         Some(named.skip(skip).zip(args).filter_map(|(i, a)| match a {
@@ -2159,7 +2152,7 @@ impl Inf<'_> {
             let sig = &prog.sigs[f as usize];
             let mut vars = vec![None; sig.generics.len()];
             if let Some(r) = recv { self.receiver_args(f, r, &mut vars); }
-            if let Some(written) = self.written_call_args(f, generics) {
+            if let Some(written) = self.written_call_args(f, generics, recv.is_some()) {
                 for (i, v) in written {
                     if let Some(old) = vars[i] { self.unify(old, v); } else { vars[i] = Some(v); }
                 }
@@ -4293,7 +4286,7 @@ impl Inf<'_> {
                 }
             }
         }
-        if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics)) {
+        if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics, false)) {
             self.pre_pv = pre;
         }
         // (a parameter that is a fn pointer over the callee's type parameters, `f: fn(T) -> T`, and an argument that
