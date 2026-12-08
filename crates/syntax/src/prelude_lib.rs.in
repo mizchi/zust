@@ -13485,6 +13485,12 @@ impl<T: ?Sized> Debug for Rc<T> {
     }
 }
 
+impl<T: ?Sized> Pointer for Rc<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.p, f)
+    }
+}
+
 impl<T: ?Sized> Display for Rc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_display(self.as_ref(), f);
@@ -14002,6 +14008,12 @@ impl<T: ?Sized> Debug for Arc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(self.as_ref(), f);
         Ok(())
+    }
+}
+
+impl<T: ?Sized> Pointer for Arc<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.p, f)
     }
 }
 

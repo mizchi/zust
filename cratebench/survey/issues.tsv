@@ -52,3 +52,4 @@ is forbidden as the type of a const generic parameter	665	a const generic typed 
 unsupported item	667	a macro call in item position
 src/rwlock\.rs:\d+:\d+: cannot borrow `s` as mutable because it is also borrowed as immutable	1415	a loan kept after copying a shared-reference field through Deref
 src/errors\.rs:\d+:\d+: the trait `Error` is not implemented for `Arc<IoError>`	1437	prelude: Error for Arc<T>
+src/client/legacy/connect/mod\.rs:\d+:\d+: the trait bound `Arc<AtomicBool>: Pointer` is not satisfied	1451	prelude: Pointer for Arc<T> and Rc<T>
