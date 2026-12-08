@@ -2262,7 +2262,7 @@ impl Session {
                 Some((at, extern_block_body(head.as_bytes(), at)?))
             });
             if let Some((at, body)) = foreign_at
-                && let Some(error) = extern_lints.get_or_init(|| ExternBlockLints::new(src0, &src))
+                && let Some(error) = extern_lints.get_or_init(|| ExternBlockLints::new(src0, &src[..own_end], has_attrs || item_attrs))
                     .check(it, head, at, body, item_edition(i), &marks, &self.ctx)
             {
                 return Err(error);
@@ -24524,8 +24524,8 @@ struct ExternBlockLints<'a> {
 }
 
 impl<'a> ExternBlockLints<'a> {
-    fn new(written: &'a str, configured: &'a str) -> Self {
-        let has = |lint: &str| written.contains(lint) || configured.contains(lint);
+    fn new(written: &'a str, configured: &'a str, has_attrs: bool) -> Self {
+        let has = |lint: &str| has_attrs && (written.contains(lint) || configured.contains(lint));
         Self {
             written, configured,
             missing: has("missing_unsafe_on_extern") || has("rust_2024_compatibility"),
