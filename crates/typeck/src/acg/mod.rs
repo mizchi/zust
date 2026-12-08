@@ -18,6 +18,8 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod borrowck;
+mod const_drop;
+pub use const_drop::{CONST_CHECK_LINE, type_always_drops};
 pub mod regionck;
 pub mod clif;
 pub use crate::lit;
@@ -3910,6 +3912,9 @@ impl Cx<'_> {
                 }
             }
             return;
+        }
+        if self.const_fn && self.bk_on() {
+            self.bk_ev(borrowck::Ev::ConstExit);
         }
         if self.is_main {
             // `fn main() -> Result<(), E>`: Err なら `Error: {:?}` を出して 1 で終わる

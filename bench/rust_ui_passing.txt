@@ -2160,6 +2160,7 @@ compile-fail	consts/const-eval/const-eval-overflow2.rs
 compile-fail	consts/const-eval/const-eval-overflow2b.rs
 compile-fail	consts/const-eval/const-eval-overflow2c.rs
 compile-fail	consts/const-eval/const-eval-span.rs
+compile-fail	consts/const-eval/const_let.rs
 compile-fail	consts/const-eval/const_panic-normalize-tabs-115498.rs
 compile-fail	consts/const-eval/const_panic.rs
 compile-fail	consts/const-eval/const_panic_2021.rs
@@ -2188,6 +2189,7 @@ run-pass	consts/const-eval/issue-64908.rs
 run-pass	consts/const-eval/issue-64970.rs
 check-pass	consts/const-eval/issue-70804-fn-subtyping.rs
 build-pass	consts/const-eval/issue-84957-const-str-as-bytes.rs
+compile-fail	consts/const-eval/livedrop.rs
 compile-fail	consts/const-eval/match-test-ptr-null.rs
 compile-fail	consts/const-eval/mod-static-with-const-fn.rs
 check-pass	consts/const-eval/no_lint_for_statically_known_error.rs
@@ -2343,6 +2345,7 @@ run-pass	consts/deref_in_pattern.rs
 compile-fail	consts/do-not-ice-on-field-access-of-err-type.rs
 compile-fail	consts/dont-ctfe-unsized-initializer.rs
 build-pass	consts/drop-maybe_uninit.rs
+compile-fail	consts/drop_box.rs
 build-pass	consts/empty-array-index-in-struct-init.rs
 build-pass	consts/enclosing-scope-rule.rs
 compile-fail	consts/erroneous_type_in_const_return_value.rs
@@ -8208,6 +8211,7 @@ compile-fail	sized/unsized-str-in-return-expr-arg-and-local.rs
 compile-fail	span/E0046.rs
 compile-fail	span/E0072.rs
 compile-fail	span/E0204.rs
+compile-fail	span/E0493.rs
 compile-fail	span/E0539.rs
 compile-fail	span/E0805.rs
 compile-fail	span/borrowck-borrow-overloaded-auto-deref-mut.rs
@@ -8306,6 +8310,7 @@ check-pass	static/raw-ref-static-mut.rs
 run-pass	static/refer-to-other-statics-by-value.rs
 build-pass	static/static-array-shared-slice-references.rs
 compile-fail	static/static-closures.rs
+compile-fail	static/static-drop-scope.rs
 compile-fail	static/static-items-cant-move.rs
 compile-fail	static/static-lifetime-bound.rs
 compile-fail	static/static-lifetime.rs

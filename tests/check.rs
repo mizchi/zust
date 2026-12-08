@@ -2,6 +2,35 @@
 use zustc::{Options, Session};
 
 #[test]
+fn const_drop_checks_live_values() {
+    let check = |body| {
+        let preamble = "struct Resource; impl Drop for Resource { fn drop(&mut self) {} }";
+        Session::new(Options::default()).check(&format!("{preamble}\n{body}\nfn main() {{}}"))
+    };
+    for source in [
+        "const fn consume(_: Box<u32>) {}",
+        "const VALUE: Resource = { let mut value = Resource; value = Resource; value };",
+        "const VALUE: i32 = (Resource, 2).1;",
+        "const VALUE: () = { let value = Some(Resource); let _other = value; };",
+        "const VALUE: Option<Resource> = { let mut never_returned = Some(Resource); let mut returned = None; let mut i = 0; loop { returned = never_returned; never_returned = None; i += 1; if i == 5 { break returned; } } };",
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 2, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("E0493"), "{source}\n{diagnostics:?}");
+    }
+    for source in [
+        "const fn identity(value: Resource) -> Resource { value }",
+        "const VALUE: Resource = { let value; value = Resource; value };",
+        "const VALUE: () = { let value: Option<Resource> = None; let _other = value; };",
+        "const VALUE: &i32 = &(Resource, 2).1;",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn doc_attributes_validate_aliases_and_follow_lint_levels() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for source in [
