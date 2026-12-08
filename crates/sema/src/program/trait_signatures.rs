@@ -1,4 +1,4 @@
-use super::{FnSig, HOLE, ITERATOR_ITEM, Program, R, declared_const_param, syn_has_assoc};
+use super::{FnSig, HOLE, ITERATOR_ITEM, Program, R, declared_const_param, syn_has_assoc, syn_names};
 use crate::lexer::SrcItem;
 use crate::types::{CONST_LEN_BASE, OPAQUE_FROM, OPAQUE_NESTED, OPAQUE_RET, Summary, Ty, TySyn};
 
@@ -12,13 +12,17 @@ impl Program {
             let tr = trait_name(implemented);
             let user_trait = self.user_traits.contains(tr);
             let name = method_name(&self.names[mi]);
-            if !user_trait && !matches!((tr, name), ("From", "from") | ("Iterator", "next")) {
+            let implementation = sums[ii].fns.first().map(|(_, sig)| sig);
+            let impl_opaques = implementation.map_or(0, |sig| sig.argument_opaques as usize);
+            // Hash's prelude declaration preserves the named generic parameter of the Rust method.
+            let hash_opaque = !user_trait && (tr, name) == ("Hash", "hash") && impl_opaques != 0;
+            if !user_trait && !hash_opaque && !matches!((tr, name), ("From", "from") | ("Iterator", "next")) {
                 continue;
             }
             let implementation_header = &sums[header as usize];
             let impl_params = &implementation_header.impl_generics;
             let line = items[ii].line;
-            if !user_trait {
+            if !user_trait && !hash_opaque {
                 if !method.has_body || method.generics.len() != impl_params.len() { continue; }
                 let (Some(self_ty), [parameter]) = (method.self_ty, method.params.as_slice()) else { continue };
                 let part = match (tr, name, method.has_self, implementation_header.impl_trait_args.as_slice()) {
@@ -59,10 +63,23 @@ impl Program {
             let name = method_name(&self.names[di as usize]);
             let ntrait = self.trait_params.get(tr).map_or(0, Vec::len);
             let (Some(decl_own), Some(impl_own)) = (decl.generics.get(ntrait + 1..), method.generics.get(impl_params.len()..)) else { continue };
-            if decl_own.len() != impl_own.len() || decl.generics.len().max(method.generics.len()) >= HOLE as usize {
+            if decl.generics.len().max(method.generics.len()) >= HOLE as usize {
                 continue;
             }
             let kind = if method.has_self { "method" } else { "associated function" };
+            let declaration = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, sig)| sig);
+            let decl_opaques = declaration.map_or(0, |sig| sig.argument_opaques as usize);
+            if decl_own.len() != impl_own.len() {
+                let type_parameters = |generics: &[(String, Vec<String>)]| generics.iter().filter(|(_, bounds)| declared_const_param(bounds).is_none()).count();
+                if (decl_opaques != 0 || impl_opaques != 0) && method.has_body {
+                    let (expected, actual) = (type_parameters(decl_own), type_parameters(impl_own));
+                    if expected != actual {
+                        let count = |n| if n == 1 { "type parameter" } else { "type parameters" };
+                        return Err(format!("{line}:1: \u{6}f\u{6}{kind} `{name}` has {actual} {} but its trait declaration has {expected} {} (E0049)", count(actual), count(expected)));
+                    }
+                }
+                continue;
+            }
             let mismatched_kind = decl_own.iter().zip(impl_own).any(|((_, ds), (_, ms))| {
                 match (declared_const_param(ds), declared_const_param(ms)) {
                     (None, None) => false,
@@ -76,8 +93,18 @@ impl Program {
             if decl.has_self != method.has_self || decl.params.len() != method.params.len() || !method.has_body {
                 continue;
             }
-            let declaration = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, sig)| sig);
-            let implementation = sums[ii].fns.first().map(|(_, sig)| sig);
+            if impl_opaques != decl_opaques {
+                let message = format!("{kind} `{name}` has incompatible signature for trait (E0643)");
+                let Some(first_opaque) = impl_own.len().checked_sub(impl_opaques.max(decl_opaques)) else { continue };
+                let Some((parameter, _)) = impl_own.get(first_opaque) else { continue };
+                if impl_opaques < decl_opaques {
+                    return Err(format!("{line}:1: \u{5}{parameter}\u{5}{message}"));
+                }
+                let position = implementation.and_then(|sig| sig.params.iter().position(|ty| syn_names(ty, parameter)));
+                let part = position.map_or_else(|| "f".to_string(), |i| format!("p{i}"));
+                return Err(format!("{line}:1: \u{6}{part}\u{6}{message}"));
+            }
+            if hash_opaque { continue; }
             let first = usize::from(decl.has_self);
             let nested_opaque = |sig: Option<&crate::types::SigSyn>| sig.is_some_and(|s| matches!(&s.ret, TySyn::App(tag, _) if tag == OPAQUE_NESTED));
             let same_concrete = |a, b| a == b && !self.has_param(a);
@@ -97,7 +124,7 @@ impl Program {
             if trait_args.len() < ntrait && self.fill_trait_type_defaults(tr, self_ty, &mut trait_args).is_err() {
                 continue;
             }
-            if trait_args.len() != ntrait || decl_own.iter().chain(impl_own).any(|(name, _)| name.starts_with("__impl")) {
+            if trait_args.len() != ntrait {
                 continue;
             }
             // Rebase the declaration onto the impl's parameters. Parameters introduced by
