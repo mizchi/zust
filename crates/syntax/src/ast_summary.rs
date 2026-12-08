@@ -6094,7 +6094,7 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
         && sig.quals.iter().any(|qualifier| qualifier == "const")
         && matches!(sig.params.as_slice(), [(Pat::Wild, PTy::Fn(..))])
         && fn_pointer_array_layout(body, &item.init_text).is_some()
-        && fn_quals(&text) == "p,p"
+        && fn_quals(&text).split(',').all(|qualifier| matches!(qualifier, "p" | "eRust"))
     {
         sm.const_fns.push((format!("{}#const-pointer-layout", sig.name), vec![], item.init_text.clone()));
     }

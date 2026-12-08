@@ -10144,29 +10144,57 @@ impl Program {
         Some(ConstPointerLayout { signature: signature.clone(), element, count, align })
     }
 
+    fn const_pointer_layout_call<'a>(
+        &self, path: &'a crate::parse::Path, args: &[crate::parse::Expr],
+    ) -> Option<(&'a crate::parse::Seg, &ConstPointerLayout, &SigSyn)> {
+        use crate::parse::Expr;
+        let ([function], [argument]) = (path.segs.as_slice(), args) else { return None };
+        let Expr::Path(None, item_path) = strip_parens(argument) else { return None };
+        let [item] = item_path.segs.as_slice() else { return None };
+        if path.global || item_path.global || !item.args.is_empty() || function.args.len() != 2 {
+            return None;
+        }
+        Some((function, self.const_pointer_layouts.get(&function.name)?, self.early_const_fn_items.get(&item.name)?))
+    }
+
     /// Evaluate a layout helper with an ordinary function item as its only argument.
     #[cold]
     fn eval_const_pointer_layout(
         &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32,
     ) -> Option<i128> {
-        use crate::parse::{Expr, GArg};
-        let ([function], [argument]) = (path.segs.as_slice(), args) else { return None };
-        let Expr::Path(None, item_path) = strip_parens(argument) else { return None };
-        let [item] = item_path.segs.as_slice() else { return None };
-        if path.global || item_path.global || !item.args.is_empty() || depth > 64 {
+        use crate::parse::{Block, GArg, Stmt};
+        if depth > 64 {
             return None;
         }
-        let layout = self.const_pointer_layouts.get(&function.name)?;
-        if function.args.len() != 2 {
+        let (function, layout, item) = self.const_pointer_layout_call(path, args)?;
+        let length;
+        let count = match &function.args[layout.count] {
+            GArg::Const(value) => value,
+            GArg::Ty(ty) => {
+                length = crate::parse::parse_expr(&crate::parse::ty_text(ty)).ok()?;
+                &length
+            }
+            _ => return None,
+        };
+        let body = Block { stmts: vec![Stmt::Expr(count.clone(), false)], spos: Default::default() };
+        // Check the operand's shape before the scalar evaluator can strip a reference.
+        // Give unsuffixed integer expressions their usize context only during evaluation.
+        let ((_, count_ty, _), _, _) = crate::ast_infer::infer_const(self, &TyEnv::default(), &body, None);
+        if count_ty.is_some_and(|ty| !ty.is_int()) {
             return None;
         }
+        let (count, kind) = self.eval_t(count, depth + 1, It::of_ty(Ty::Usize)).ok()?;
+        if kind.is_some_and(|kind| !kind.ptr || kind.signed) {
+            return None;
+        }
+        let count = u32::try_from(count).ok().filter(|&count| count < CONST_LEN_BASE)?;
         let names: Vec<_> = layout.signature.generics.iter().map(|(name, _)| name.as_str()).collect();
         let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;
-        let item = self.early_const_fn_items.get(&item.name)?;
         let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
         let ret = self.resolve(&item.ret).ok()?;
         let actual = Ty::Fn(intern_fn(FnTy { params, ret }));
         let mut solved = [None; 2];
+        solved[layout.count] = Some(Ty::Array(intern(Ty::Unit), count));
         if self.has_param(actual) || ret.is_unsized() || !self.match_ty_exact(expected, actual, &mut solved) {
             return None;
         }
@@ -10178,20 +10206,6 @@ impl Program {
                 return None;
             }
         }
-        let length;
-        let count = match &function.args[layout.count] {
-            GArg::Const(value) => value,
-            GArg::Ty(ty) => {
-                length = crate::parse::parse_expr(&crate::parse::ty_text(ty)).ok()?;
-                &length
-            }
-            _ => return None,
-        };
-        let (count, kind) = self.eval_t(count, depth + 1, It::of_ty(Ty::Usize)).ok()?;
-        if kind.is_some_and(|kind| !kind.ptr || kind.signed) {
-            return None;
-        }
-        let count = u32::try_from(count).ok().filter(|&count| count < CONST_LEN_BASE)?;
         let (size, align) = self.known_size_align(Ty::Array(intern(element), count), 0)?;
         Some(i128::from(if layout.align { align.max(1) } else { size }))
     }
@@ -15630,7 +15644,9 @@ impl Program {
     /// in a field, whose struct lays them out first
     fn size_of_deps(&self, text: &str, depth: u32, out: &mut Vec<TySyn>) {
         use crate::parse::{Expr, GArg};
-        if depth > 8 || !(text.contains("_of") || text.bytes().any(|c| c.is_ascii_uppercase())) {
+        if depth > 8 || !(text.contains("_of") || text.bytes().any(|c| c.is_ascii_uppercase())
+            || !self.const_pointer_layouts.is_empty() && text.contains('('))
+        {
             return;
         }
         let Ok(e) = crate::parse::parse_expr(text) else { return };
@@ -15644,6 +15660,11 @@ impl Program {
                             if let Some(GArg::Ty(t)) = seg.args.first() {
                                 out.extend(crate::ast_types::tysyn(t, None).ok());
                             }
+                        }
+                        if !self.const_pointer_layouts.is_empty()
+                            && let Some((_, _, callback)) = self.const_pointer_layout_call(p, args)
+                        {
+                            out.push(callback.ret.clone());
                         }
                     }
                     stack.push(f);
