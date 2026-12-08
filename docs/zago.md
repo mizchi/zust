@@ -198,8 +198,10 @@ anything is built:
 Linux x86-64 debug builds use zustc workers for proc-macro dependencies. If a worker fails to build, fails to start,
 exits before replying, or sends an invalid reply, automatic mode can build that dependency with rustc and run it on
 the toolchain's proc-macro server. The rest of the expansions from that worker use the same dylib for the build.
-A worker's `compile_error!` response or panic is reported at the invocation. Release builds and other hosts use the toolchain
-server. Builds using `ZUST_STORE` also use the server when it is available, so they can reuse cached host libraries
+A worker's standalone `compile_error!` uses the input location assigned to its `compile_error` token when the macro
+returns it with a span from the current invocation. Diagnostics without an input location and worker panics point to
+the invocation. Release builds and other hosts use the toolchain server. Builds using `ZUST_STORE` also use the server
+when it is available, so they can reuse cached host libraries
 across projects. Use `--proc-macro-compiler rustc` to select it explicitly or `--proc-macro-compiler zustc` to require workers
 on Linux x86-64.
 
@@ -210,7 +212,7 @@ expansion. Host features, renamed dependencies, and build-script output use the 
 The worker retains the byte ranges of input tokens and groups so macros can read their text with `Span::source_text`
 and copy that location with `set_span` and `located_at`. An attribute macro receives its arguments and item
 as separate streams. The worker renders returned input tokens or generated source from `TokenStream::from_str`.
-Output span propagation and hygiene contexts are tracked in [#1268](https://github.com/mizchi/zust/issues/1268).
+Span propagation for other output tokens and hygiene contexts are tracked in [#1268](https://github.com/mizchi/zust/issues/1268).
 Within the worker's host graph, `proc-macro2` uses its fallback parser and formatter over a text bridge. The timings cover the host build, worker startup, transfer,
 macro execution and output conversion.
 
