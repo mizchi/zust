@@ -3090,6 +3090,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    // `u32::from_le_bytes` as a function value: the prelude's `__exr_u32_from_le_bytes` (a call is built in)
+    if sc.has("::from_le_bytes") || sc.has("::from_be_bytes") || sc.has("::from_ne_bytes") {
+        for (_, name, _) in items() {
+            if let Some(n) = name.as_deref() {
+                if let Some((t, m)) = n.strip_prefix("__exr_").and_then(|r| r.split_once('_')).filter(|(_, m)| m.starts_with("from_") && m.ends_with("_bytes")) {
+                    if sc.has(&format!("{t}::{m}")) {
+                        need.insert(n);
+                    }
+                }
+            }
+        }
+    }
     // `==` on a type recursive through Box (or an Rc / Arc, which compare by their values) goes through a glue
     // function (expanding it in place never stops)
     if (need.contains("Box") || need.contains("Rc") || need.contains("Arc") || sc.has("&'")) && sc.has("PartialEq") {

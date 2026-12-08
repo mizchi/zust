@@ -17856,6 +17856,12 @@ impl Program {
                 if ty == "f64" || ty == "f32" {
                     return self.index.get(&format!("__exr_{ty}_{m}")).or_else(|| self.index.get(&format!("{ty}::{m}"))).copied();
                 }
+                // (`u32::from_le_bytes` as a fn: the prelude's `__exr_u32_from_le_bytes`, a call being built in)
+                if Ty::from_suffix(ty).is_some() && matches!(m, "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
+                    if let Some(&id) = self.index.get(&format!("__exr_{ty}_{m}")) {
+                        return Some(id);
+                    }
+                }
                 if Ty::from_suffix(ty).is_some() && matches!(m, "max" | "min") {
                     return self.index.get(&format!("__core_{m}")).copied();
                 }
