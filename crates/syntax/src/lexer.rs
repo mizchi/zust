@@ -6016,6 +6016,74 @@ fn trait_import_scopes(
     out
 }
 
+/// For the traits `names` (by their own names, at most 63), the module scopes of src where each may be in scope for a
+/// method call: (first line, last line, bits), the root 1..=u32::MAX first. Bit i when names[i] is written anywhere in
+/// the module outside its inner modules (declared, imported by name, renamed or `as _`, implemented); bit 63 when one
+/// of its `use` declarations has a glob that may bring traits (not one of a capitalized name: an enum's variants). It
+/// errs towards in scope (rustc's import resolution is not followed), so a trait whose bit is clear surely is not:
+/// `x.wrapping_sub(1)` of `x: &u64` in a module that never names a dependency's `WrappingSub` is u64's own method
+pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
+    let s = src.as_bytes();
+    let own;
+    let toks = match tokens {
+        Some(t) => t,
+        None => {
+            own = tokenize(s);
+            &own
+        }
+    };
+    let text = |k: usize| toks.get(k).map_or(&b""[..], |&(_, lo, hi)| &s[lo..hi]);
+    let is_sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && t.2 == t.1 + 1 && s[t.1] == c);
+    let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let line_of = |k: usize| (newlines.partition_point(|&at| at < toks[k].1) + 1) as u32;
+    let mut out: Vec<(u32, u32, u64)> = vec![(1, u32::MAX, 0)];
+    // (the open modules: scope, brace depth inside it)
+    let mut stack: Vec<(usize, i32)> = vec![];
+    let mut depth = 0i32;
+    let mut k = 0;
+    while k < toks.len() {
+        let scope = stack.last().map_or(0, |&(sc, _)| sc);
+        if toks[k].0 == 0 {
+            let t = text(k);
+            if t == b"mod" && toks.get(k + 1).is_some_and(|x| x.0 == 0) && is_sym(k + 2, b'{') {
+                out.push((line_of(k + 2), u32::MAX, 0));
+                depth += 1;
+                stack.push((out.len() - 1, depth));
+                k += 3;
+                continue;
+            }
+            if t == b"use" && !is_sym(k + 1, b'<') {
+                let end = (k + 1..toks.len()).find(|&e| is_sym(e, b';')).unwrap_or(toks.len());
+                for g in k + 1..end {
+                    if !is_sym(g, b'*') {
+                        continue;
+                    }
+                    // (the path segment before the glob's `::`)
+                    let seg = (k + 1..g).rev().find(|&p| toks[p].0 == 0).map(text);
+                    if !seg.is_some_and(|w| w.first().is_some_and(u8::is_ascii_uppercase)) {
+                        out[scope].2 |= 1 << 63;
+                    }
+                }
+            }
+            if let Some(i) = names.iter().take(63).position(|n| n.as_bytes() == t) {
+                out[scope].2 |= 1 << i;
+            }
+        } else if is_sym(k, b'{') {
+            depth += 1;
+        } else if is_sym(k, b'}') {
+            if let Some(&(sc, d)) = stack.last()
+                && d == depth
+            {
+                out[sc].1 = line_of(k);
+                stack.pop();
+            }
+            depth -= 1;
+        }
+        k += 1;
+    }
+    out
+}
+
 /// The qualifier and partial name at the cursor in an unfinished `use` tree.
 pub fn use_completion_path(source: &str, cursor: usize) -> Option<(Vec<String>, &str)> {
     let before = source.get(..cursor)?;

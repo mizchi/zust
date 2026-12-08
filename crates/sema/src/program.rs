@@ -1025,6 +1025,13 @@ pub struct Program {
     /// zust_syntax::lexer::trait_scopes of the program's own source: where two scopes define traits of one name, the
     /// traits in scope on each line (pick_overload chooses the impl of the one in scope at the call)
     pub trait_scopes: Vec<(u32, u32, Vec<String>)>,
+    /// zust_syntax::lexer::trait_name_scopes of the program's own source for prim_traits: where each may be in scope
+    /// (trait_out_of_scope). Empty when no trait of the program declares a method a primitive also has
+    pub prim_trait_scopes: Vec<(u32, u32, u64)>,
+    /// The traits of the program whose method a primitive also has (by their own names, the bits of prim_trait_scopes)
+    pub prim_traits: Vec<String>,
+    /// The last line of the program's own source in the lines item_lines counts (the dependency crates' come after)
+    pub own_last_line: u32,
     /// When the program implements a trait for `()`: the traits declared at the top level of its root
     /// (lexer::root_traits), whose methods a `()` receiver's method call takes; else empty
     pub unit_traits: Vec<String>,
@@ -2256,7 +2263,7 @@ impl Program {
     /// While the result lives, blanket_method goes by the traits in scope at the item of the fn `body` (a closure's is
     /// its fn's). None when no blanket method's name is given twice, where nothing depends on it
     pub fn scope_guard(&self, body: u32) -> Option<ScopeGuard> {
-        if self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()) {
+        if (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty())) && self.prim_trait_scopes.is_empty() {
             return None;
         }
         let mut b = body;
@@ -2312,6 +2319,42 @@ impl Program {
         }
         deny && self.future_imports.iter().rev().find(|&&(start, end, _)| start <= position && position < end)
             .is_none_or(|&(_, _, imports)| imports == 0)
+    }
+
+    /// Whether the program's trait tr is surely not in scope at the item being compiled (scope_guard): its own source
+    /// never names it in the module there, nor imports a glob (prim_trait_scopes). rustc's probe passes over a trait
+    /// not in scope, so a primitive's own method of the name is the call's
+    pub fn trait_out_of_scope(&self, tr: &str) -> bool {
+        if self.prim_trait_scopes.is_empty() {
+            return false;
+        }
+        let Some(line) = SCOPE_ITEM.with(|c| c.get()).and_then(|ii| self.item_lines.get(ii as usize).copied()) else { return false };
+        if line == 0 || line > self.own_last_line {
+            return false;
+        }
+        let short = tr.rsplit("::").next().unwrap_or(tr);
+        let short = short.rsplit("__").next().unwrap_or(short);
+        let Some(bit) = self.prim_traits.iter().take(63).position(|n| n == short) else { return false };
+        let Some(&(_, _, bits)) = self.prim_trait_scopes.iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
+            return false;
+        };
+        bits & (1 << bit | 1 << 63) == 0
+    }
+
+    /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own
+    /// names
+    pub fn prim_named_traits(&self) -> Vec<String> {
+        self.user_trait_methods("");
+        let mut out: Vec<String> = vec![];
+        for (tr, _) in self.user_methods.get().into_iter().flat_map(|m| m.values()).flatten() {
+            let short = tr.rsplit("::").next().unwrap_or(tr);
+            let short = short.rsplit("__").next().unwrap_or(short);
+            if !short.is_empty() && !out.iter().any(|o| o == short) {
+                out.push(short.to_string());
+            }
+        }
+        out.sort();
+        out
     }
 
     /// trait_scopes at item ii: the traits of a colliding name in scope there (the innermost scope around its source
@@ -2683,6 +2726,9 @@ impl Program {
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
             trait_scopes: vec![],
+            prim_trait_scopes: vec![],
+            prim_traits: vec![],
+            own_last_line: 0,
             unit_traits: vec![],
             item_lines: vec![],
             by_last: FxMap::default(),
@@ -7531,6 +7577,13 @@ impl Program {
             // Generic trait candidates need full lookup, but the inherent method wins if its
             // receiver already matches before any autoref or deref.
             return (named.is_none() && self.builtin_at_receiver(rt, m)).then_some(PrimPick::Own);
+        }
+        // (a call that names no trait, in a module where some of them are not in scope: rustc's probe passes over
+        // those, so the walk goes by the others, the primitive's own method first where none is; not cached, as it
+        // depends on the call's module)
+        if named.is_none() && !self.prim_trait_scopes.is_empty() && traits.iter().any(|t| self.trait_out_of_scope(&t.0)) {
+            let seen: Vec<(String, Option<bool>)> = traits.iter().filter(|t| !self.trait_out_of_scope(&t.0)).cloned().collect();
+            return self.prim_probe_walk(rt, m, named, &seen);
         }
         let key = (rt, named.map(str::to_string));
         if let Some(p) = self.prim_picks.0.lock().ok().and_then(|c| c.get(m).and_then(|c| c.get(&key)).copied()) {

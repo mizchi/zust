@@ -2926,7 +2926,18 @@ impl Session {
         // Reuse the tokens from the module scan when available.
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
-        if !prog.trait_scopes.is_empty() {
+        // (the program's traits whose method a primitive also has: the modules of its own source that may have each in
+        // scope, for a method call that would take the primitive's own method where the trait is not)
+        if has_mod_word && src0.contains("trait") {
+            let names = prog.prim_named_traits();
+            if !names.is_empty() {
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                prog.prim_trait_scopes = lexer::trait_name_scopes(own, own_tokens, &refs);
+                prog.prim_traits = names;
+                prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
+            }
+        }
+        if !prog.trait_scopes.is_empty() || !prog.prim_trait_scopes.is_empty() {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
