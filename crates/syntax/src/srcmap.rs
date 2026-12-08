@@ -787,6 +787,7 @@ fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, 
 fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, path: &mut Option<String>, macro_use: &mut bool) {
     use crate::cfg;
     let attr = cfg::trim_trivia(attr);
+    *macro_use |= is_macro_use_attr(attr);
     if let Some(inner) = attr.strip_prefix("cfg_attr").map(cfg::trim_trivia)
         .and_then(|rest| rest.strip_prefix('(')).and_then(|rest| rest.trim_end().strip_suffix(')'))
     {
@@ -809,8 +810,6 @@ fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, 
         .and_then(|rest| rest.strip_prefix('=')).and_then(|value| cfg::str_value(cfg::blank_comments(value).trim()))
     {
         *path = Some(value);
-    } else if is_macro_use_attr(attr) {
-        *macro_use = true;
     }
 }
 
@@ -1250,7 +1249,12 @@ fn main() {}
     #[test]
     fn outlined_macro_use_keeps_the_local_macro_ahead_of_dependency_names() {
         let cfg = crate::cfg::CfgSet::default();
-        for attr in ["r#macro_use /* import the local macro */", "cfg_attr(all(), macro_use, allow(unused_macros))", "cfg_attr(all(), macro_use,)"] {
+        for attr in [
+            "r#macro_use /* import the local macro */",
+            "cfg_attr(all(), macro_use, allow(unused_macros))",
+            "cfg_attr(all(), macro_use,)",
+            "cfg_attr(all(), cfg(all()), macro_use, allow(unused_macros))",
+        ] {
             let main = format!("#[{attr}] mod local;\nfn main() {{ let value = report!(); }}\n");
             let dir = tmp_crate("outlined_macro_shadow", &[
                 ("main.rs", &main),
