@@ -5428,6 +5428,9 @@ impl Program {
         match (t, tr) {
             // (`&str: ToString`, `&T: ToString` for T: Display)
             (Ty::Ref(_, i), "ToString") => Some(*i == Ty::Str || self.implements(*i, "Display") || self.implements(*i, "ToString")),
+            // alloc implements ToString for every Display, including owned user types.
+            (_, "ToString") if !self.user_traits.contains("ToString") && !self.user_traits.contains("Display")
+                && self.goal(t, "Display") == Certainty::Yes => Some(true),
             // (`&mut T` compares, formats and hashes as T does)
             (Ty::Ref(true, i), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash") => Some(self.implements(*i, tr)),
             // (`&mut I` is an iterator when I is)
