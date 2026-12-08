@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796745876020,
+  "lastUpdate": 1796745883158,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -376696,6 +376696,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ede0852567db9f1988b989f63141929f4dd1bf99"
         },
         "date": 1796744263256,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 82.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6084,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bd8ba1e495601477ce20777aa0ef3cc7b2f8a254",
+          "message": "Build Embassy task pools with self-hosted proc macros (#1551)\n\n* Evaluate callable task pools for Embassy tasks\n\n* Preserve static task arguments and require const-safe callbacks\n\n* Respect local shadowing in static layout arguments",
+          "timestamp": "2026-12-09T00:33:24+09:00",
+          "tree_id": "51940f86037cc360ad125d61ca0b848bbc356598",
+          "url": "https://github.com/mizchi/zust/commit/bd8ba1e495601477ce20777aa0ef3cc7b2f8a254"
+        },
+        "date": 1796745881940,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
