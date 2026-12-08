@@ -1923,9 +1923,9 @@ impl Cx<'_> {
             // after), as an argument for a type parameter of a fn is. Also where the expected type is an unannotated
             // `let`'s, which inference found: no coercion to it)
             let param_field = if let Some(hint) = &hint_sol {
-                matches!(gen_fields[fi].1, Ty::Param(_)) && matches!(self.prog.partial_subst(gen_fields[fi].1, hint), Ty::Param(_))
+                matches!(self.prog.partial_subst(gen_fields[fi].1, hint), Ty::Param(_))
             } else {
-                exp.is_none() && matches!(gen_fields[fi].1, Ty::Param(_)) && matches!(self.prog.partial_subst(gen_fields[fi].1, &sol), Ty::Param(_))
+                exp.is_none() && matches!(self.prog.partial_subst(gen_fields[fi].1, &sol), Ty::Param(_))
             };
             let moved = self.bk_on() && param_field && matches!(strip_paren(e), Expr::Path(..) | Expr::Field(..));
             if moved {
