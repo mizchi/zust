@@ -46,6 +46,43 @@ fn extern_items_are_parsed_before_configuration() {
 }
 
 #[test]
+fn extern_items_require_an_unsafe_block_for_safety_qualifiers() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for item in ["unsafe fn foreign();", "safe fn foreign();", "safe static FOREIGN: i32;"] {
+        let diagnostics = check(&format!("extern \"C\" {{\n    {item}\n}}\nfn main() {{}}"));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("cannot have safety qualifiers"), "{diagnostics:?}");
+    }
+    let diagnostics = check("unsafe extern \"C\" { safe fn foreign(); }\nfn main() { foreign(); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let configured = "#[cfg(any())] extern \"C\" { unsafe fn foreign(); }\nextern \"C\" { #[cfg(any())] safe fn ignored(); static PTR: unsafe extern \"C\" fn(); }\nfn main() {}";
+    let diagnostics = check(configured);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn extern_block_safety_respects_edition_and_lint_scope() {
+    let check = |edition, source| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    let compatibility = "#![deny(rust_2024_compatibility)]\n#[allow(missing_unsafe_on_extern)]\nextern \"C\" {}\nextern \"C\" {}\nfn main() {}";
+    let unsafe_code = "#![deny(unsafe_code)]\n#[allow(unsafe_code)]\nunsafe extern \"C\" {}\nunsafe extern \"C\" {}\nfn main() {}";
+    for (edition, source, line, message) in [
+        (2021, compatibility, 4, "missing_unsafe_on_extern"),
+        (2024, compatibility, 3, "extern blocks must be unsafe"),
+        (2021, unsafe_code, 4, "usage of an `unsafe extern` block"),
+    ] {
+        let diagnostics = check(edition, source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+    assert!(check(2021, "extern \"C\" {}\nfn main() {}").is_empty());
+    assert!(check(2024, "unsafe extern \"C\" {}\nfn main() {}").is_empty());
+    let allowed = "#![deny(unsafe_code)]\n#[allow(unsafe_code)] mod ffi { unsafe extern \"C\" {} }\nunsafe extern \"C\" { #![allow(unsafe_code)] fn other(); }\nfn main() {}";
+    assert!(check(2024, allowed).is_empty());
+}
+
+#[test]
 fn generic_ordering_uses_the_rhs_from_its_bound() {
     let source = r#"use std::cmp::Ordering;
 struct Score(i32);

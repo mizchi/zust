@@ -4667,6 +4667,9 @@ impl Parser<'_> {
                 self.i += 1;
             } else if self.is_ident("safe") && (self.peek_ident(1, "fn") || self.peek_ident(1, "static")) {
                 // (`unsafe extern { safe fn f(); }`)
+                if self.in_extern {
+                    quals.push("safe".to_string());
+                }
                 self.i += 1;
             } else if self.is_ident("async") && !self.peek_is(1, "{") {
                 quals.push("async".to_string());
