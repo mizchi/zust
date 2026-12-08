@@ -1519,6 +1519,14 @@ const _: () = { const N: u8 = 2; impl B { fn f() -> u8 { Writer.value() + N } } 
     }
 
     #[test]
+    fn lifted_impls_can_use_a_local_crate_alias() {
+        let src = "struct Payload; const _: () = { use support as alias; struct Projection(alias::Value); impl Payload { fn project(&self) -> Projection { Projection(alias::Value) } } };";
+        let out = hoisted_in(src, &["support"]);
+        assert!(out.contains("\nimpl Payload { fn project(&self) -> Projection__h"), "{out}");
+        assert!(out.contains("\nstruct Projection__h"), "{out}");
+    }
+
+    #[test]
     fn anon_const_items_with_observable_names_keep_their_scope() {
         let src = r##"struct A; struct B; struct C;
 const _: () = { const N: usize = 7; impl A { fn get() -> String { let _ = N; format!(r#"{:0N$}"#, 7) } } };
@@ -3375,7 +3383,7 @@ enum AnonBody<'a> {
 /// Keep compile-time items local when siblings that need to be visible outside can stand alone.
 /// An impl on an outer type may depend on the block's items, including through a helper.
 #[inline(never)]
-fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Option<AnonBody<'a>> {
+fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize, crates: &[String]) -> Option<AnonBody<'a>> {
     let tok = |k: usize| -> &'a [u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c;
     let ident = |k: usize| toks[k].0 == 0;
@@ -3400,7 +3408,17 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
             // A block-local crate binding must stay visible to paths in its impls.
             return Some(AnonBody::Keep);
         } else if d == 0 && ident(j) && tok(j) == b"use" {
-            scoped_traits = true;
+            let mut root = j + 1;
+            if root + 1 < toks.len() && is_sym(root, b':') && is_sym(root + 1, b':') {
+                root += 2;
+            }
+            // A crate alias only binds its module name. The hoister renames
+            // that binding with the other local items when moving the impl.
+            let crate_alias = root + 3 < toks.len()
+                && ident(root) && crates.iter().any(|name| name.as_bytes() == tok(root))
+                && tok(root + 1) == b"as" && ident(root + 2) && tok(root + 2) != b"_"
+                && is_sym(root + 3, b';');
+            scoped_traits |= !crate_alias;
         } else if d == 0 && ident(j) && tok(j) == b"trait" {
             // (a trait with no items, pin-project-lite's `trait MustNotImplDrop {}`, brings no method into scope)
             let mut b = j + 1;
@@ -4864,7 +4882,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                         let head = eq && anon_const_head(s, &toks, k);
                         let outer = head && wraps(k);
                         let inner = !head && k >= 6 && is_sym(k - 1, b"{") && eq_at(k - 1) && anon_const_head(s, &toks, k - 1) && wraps(k - 1);
-                        let anon = if head && !outer || inner { anon_body_types(s, &toks, k) } else { None };
+                        let anon = if head && !outer || inner { anon_body_types(s, &toks, k, crates) } else { None };
                         match anon {
                             Some(AnonBody::HoistTogether) => {
                                 fn_bodies.push((depth, k));
@@ -5994,6 +6012,86 @@ fn trait_import_scopes(
             out.push((scopes[i].0, scopes[i].1, scopes[i].2 | inherited));
         }
         scopes[i].2 |= inherited;
+    }
+    out
+}
+
+/// For the traits `names` (by their own names, at most 63), the module scopes of src where each may be in scope for a
+/// method call: (first line, last line, bits), the root 1..=u32::MAX first. Bit i when names[i] is written anywhere in
+/// the module outside its inner modules (declared, imported by name, renamed or `as _`, implemented); bit 63 when one
+/// of its `use` declarations has a glob that may bring traits (not one of a capitalized name: an enum's variants). It
+/// errs towards in scope (rustc's import resolution is not followed), so a trait whose bit is clear surely is not:
+/// `x.wrapping_sub(1)` of `x: &u64` in a module that never names a dependency's `WrappingSub` is u64's own method
+pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
+    let s = src.as_bytes();
+    let own;
+    let toks = match tokens {
+        Some(t) => t,
+        None => {
+            own = tokenize(s);
+            &own
+        }
+    };
+    let text = |k: usize| toks.get(k).map_or(&b""[..], |&(_, lo, hi)| &s[lo..hi]);
+    let is_sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && t.2 == t.1 + 1 && s[t.1] == c);
+    let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let line_of = |k: usize| (newlines.partition_point(|&at| at < toks[k].1) + 1) as u32;
+    let mut out: Vec<(u32, u32, u64)> = vec![(1, u32::MAX, 0)];
+    // (the names' first bytes and lengths: most identifiers are none of them, and are passed over by these alone)
+    let mut first = [false; 256];
+    let mut lens = 0u64;
+    for n in names.iter().take(63) {
+        if let Some(&b) = n.as_bytes().first() {
+            first[b as usize] = true;
+        }
+        lens |= 1u64.checked_shl(n.len() as u32).unwrap_or(0);
+    }
+    // (the open modules: scope, brace depth inside it)
+    let mut stack: Vec<(usize, i32)> = vec![];
+    let mut depth = 0i32;
+    let mut k = 0;
+    while k < toks.len() {
+        let scope = stack.last().map_or(0, |&(sc, _)| sc);
+        if toks[k].0 == 0 {
+            let t = text(k);
+            if t == b"mod" && toks.get(k + 1).is_some_and(|x| x.0 == 0) && is_sym(k + 2, b'{') {
+                out.push((line_of(k + 2), u32::MAX, 0));
+                depth += 1;
+                stack.push((out.len() - 1, depth));
+                k += 3;
+                continue;
+            }
+            if t == b"use" && !is_sym(k + 1, b'<') {
+                let end = (k + 1..toks.len()).find(|&e| is_sym(e, b';')).unwrap_or(toks.len());
+                for g in k + 1..end {
+                    if !is_sym(g, b'*') {
+                        continue;
+                    }
+                    // (the path segment before the glob's `::`)
+                    let seg = (k + 1..g).rev().find(|&p| toks[p].0 == 0).map(text);
+                    if !seg.is_some_and(|w| w.first().is_some_and(u8::is_ascii_uppercase)) {
+                        out[scope].2 |= 1 << 63;
+                    }
+                }
+            }
+            if first[t[0] as usize]
+                && lens & 1u64.checked_shl(t.len() as u32).unwrap_or(0) != 0
+                && let Some(i) = names.iter().take(63).position(|n| n.as_bytes() == t)
+            {
+                out[scope].2 |= 1 << i;
+            }
+        } else if is_sym(k, b'{') {
+            depth += 1;
+        } else if is_sym(k, b'}') {
+            if let Some(&(sc, d)) = stack.last()
+                && d == depth
+            {
+                out[sc].1 = line_of(k);
+                stack.pop();
+            }
+            depth -= 1;
+        }
+        k += 1;
     }
     out
 }

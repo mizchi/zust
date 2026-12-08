@@ -69,6 +69,32 @@ pub fn __core_drop<T>(_x: T) {}
 // `std::hint::black_box(x)`: 値をそのまま返す (最適化はしないので何もしなくてよい)
 // `std::hint::spin_loop()`: a hint to the processor in a busy-wait loop; nothing to do here
 pub fn __core_spin_loop() {}
+// core::arch::x86_64's (and x86's) add with carry and subtract with borrow (num-bigint's adc / sbb): a carry in that
+// is not 0 counts as 1, as the processor's flag; the result is written through `out`, the carry out returned, 0 or 1
+pub fn __core__addcarry_u64(c_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u64);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__addcarry_u32(c_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u32);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__subborrow_u64(b_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u64);
+    *out = d;
+    (b1 | b2) as u8
+}
+pub fn __core__subborrow_u32(b_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u32);
+    *out = d;
+    (b1 | b2) as u8
+}
 /// std::convert::identity
 pub fn __core_identity<T>(x: T) -> T {
     x
@@ -349,6 +375,15 @@ impl Option<String> {
     pub fn as_deref<G>(&self) -> Option<&str> {
         match self {
             Some(x) => Some(x.as_str()),
+            None => None,
+        }
+    }
+}
+
+impl<'a, T: ?Sized> Option<&'a T> {
+    pub fn as_deref<G>(&self) -> Option<&T> {
+        match self {
+            Some(reference) => Some(*reference),
             None => None,
         }
     }
@@ -1583,7 +1618,7 @@ impl<T> Vec<T> {
     }
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
-    pub fn splice<I>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
+    pub fn splice<I: IntoIterator<Item = T>>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
         if r.start > r.end {
             panic!("slice index starts at {} but ends at {}", r.start, r.end);
         }
@@ -1934,6 +1969,16 @@ impl<T> Iterator for Windows<T> {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Windows<T> {
+    fn len(&self) -> usize {
+        if self.i + self.n <= self.len { self.len - self.i - self.n + 1 } else { 0 }
+    }
 }
 
 pub struct Chunks<T> {
@@ -1954,6 +1999,16 @@ impl<T> Iterator for Chunks<T> {
         } else {
             None
         }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Chunks<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i).div_ceil(self.n)
     }
 }
 
@@ -2263,6 +2318,16 @@ impl<T> Iterator for ChunksExact<T> {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksExact<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i) / self.n
+    }
 }
 
 fn __exr_slice_chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> {
@@ -2375,6 +2440,13 @@ impl<T> ChunksMut<T> {
         let left = self.len - self.i;
         let whole = left / self.n;
         whole + usize::from(left % self.n != 0)
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksMut<T> {
+    fn len(&self) -> usize {
+        let left = self.len - self.i;
+        left / self.n + usize::from(left % self.n != 0)
     }
 }
 
@@ -2560,6 +2632,20 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
             r.push(s[i][j].clone());
             j += 1;
         }
+        i += 1;
+    }
+    r
+}
+
+// (`Vec<Cow<str>>::join`, of a receiver that is no place: `xs.iter().map(..).collect::<Vec<_>>().join(" ")` (clap_builder))
+fn __exr_join_cowstr<G>(s: &[__CowStr], sep: &str) -> String {
+    let mut r = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        if i > 0 {
+            r.push_str(sep);
+        }
+        r.push_str(&*s[i]);
         i += 1;
     }
     r
@@ -3800,9 +3886,9 @@ pub trait Iterator {
     {
         Cloned { iter: self }
     }
-    fn flat_map<U, B, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, F, U, B>
+    fn flat_map<U, B, F: FnMut(Self::Item) -> U, S>(self, f: F) -> FlatMap<Self, F, U, B, S>
     where
-        U: __Flat<__FlatItem = B>,
+        U: __Flat<__FlatItem = B, __FlatStorage = S>,
     {
         FlatMap { iter: self, f: f, cur: None, cursor: 0 }
     }
@@ -4197,7 +4283,7 @@ impl<T> __FromIter for Vec<T> {
     }
 }
 
-// `Option<Vec<T>>` / `Result<Vec<T>, E>`: 途中で None / Err があればそれ
+// `Option<Vec<T>>` stops at the first None.
 impl<T> __FromIter for Option<Vec<T>> {
     fn __from_iter<I: Iterator>(it: I) -> Option<Vec<T>> {
         let mut it = it;
@@ -4212,17 +4298,30 @@ impl<T> __FromIter for Option<Vec<T>> {
     }
 }
 
-impl<T, E> __FromIter for Result<Vec<T>, E> {
-    fn __from_iter<I: Iterator>(it: I) -> Result<Vec<T>, E> {
-        let mut it = it;
-        let mut v = Vec::new();
-        while let Some(x) = it.next() {
-            match x {
-                Ok(y) => v.push(y),
-                Err(e) => return Err(e),
+struct __ExrResultValues<'a, I, E>(I, &'a mut Option<E>);
+
+impl<I: Iterator<Item = Result<T, E>>, T, E> Iterator for __ExrResultValues<'_, I, E> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        match self.0.next()? {
+            Ok(value) => Some(value),
+            Err(failure) => {
+                *self.1 = Some(failure);
+                None
             }
         }
-        Ok(v)
+    }
+}
+
+impl<C, E> __FromIter for Result<C, E> {
+    fn __from_iter<I: Iterator>(input: I) -> Result<C, E> {
+        let mut error: Option<E> = None;
+        let value: C = __ExrResultValues(input, &mut error).collect();
+        match error {
+            Some(error) => Err(error),
+            None => Ok(value),
+        }
     }
 }
 
@@ -4621,16 +4720,17 @@ impl<I: Iterator + ?Sized> Iterator for Box<I> {
 // flat_map / flatten: 中身 (Vec / Option / Result / イテレータ) を順に回す。IntoIterator の代わりに __Flat
 pub trait __Flat {
     type __FlatItem;
+    type __FlatStorage;
 }
 
-pub struct FlatMap<I, F, U, B> {
+pub struct FlatMap<I, F, U, B, S> {
     iter: I,
     f: F,
-    cur: Option<U>,
+    cur: Option<S>,
     cursor: usize,
 }
 
-impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B> {
+impl<I: Iterator, F: FnMut(I::Item) -> U, U, B, S> Iterator for FlatMap<I, F, U, B, S> {
     type Item = B;
     fn next(&mut self) -> Option<B> {
         loop {
@@ -4654,7 +4754,7 @@ impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B>
 
 // (a Vec being gone through is reversed, its elements popped: the ones not taken are turned back before they are
 // dropped, so that they go first to last, as std's. The rest of `iter` goes first, as std's)
-impl<I, F, U, B> Drop for FlatMap<I, F, U, B> {
+impl<I, F, U, B, S> Drop for FlatMap<I, F, U, B, S> {
     fn drop(&mut self) {
         if let Some(u) = &mut self.cur {
             u.__flat_prep();
@@ -4828,6 +4928,12 @@ impl<I: Iterator, T> Peekable<I, T> {
             None => false,
         };
         if ok { self.next() } else { None }
+    }
+    pub fn next_if_eq<U: ?Sized>(&mut self, expected: &U) -> Option<T>
+    where
+        T: PartialEq<U>,
+    {
+        self.next_if(|next| next == expected)
     }
 }
 
@@ -9058,7 +9164,7 @@ pub enum Cow<T> {
 }
 
 // (`Cow<[T]>` shows as its slice, as std's: `{:?}` of `Cow::Borrowed(b"hi")` is `[104, 105]`)
-impl<T> Debug for Cow<T> {
+impl<T> Debug for Cow<[T]> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let s: &[T] = match self {
             Cow::Borrowed(s) => *s,
@@ -9084,7 +9190,7 @@ impl<T> Debug for Cow<T> {
 }
 
 // Join byte strings that can borrow their input or own the quoted bytes (shlex).
-fn __exr_join_cow<T: Clone>(parts: &[Cow<T>], separator: &[T]) -> Vec<T> {
+fn __exr_join_cow<T: Clone>(parts: &[Cow<[T]>], separator: &[T]) -> Vec<T> {
     let mut joined = Vec::new();
     let mut i = 0;
     while i < parts.len() {
@@ -9110,7 +9216,7 @@ fn __exr_join_cow_extend<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
     }
 }
 
-impl<T: Clone> Cow<T> {
+impl<T: Clone> Cow<[T]> {
     pub fn to_mut(&mut self) -> &mut Vec<T> {
         if let Cow::Borrowed(s) = self {
             *self = Cow::Owned((*s).to_vec());
@@ -9138,7 +9244,7 @@ impl<T: Clone> Cow<T> {
     }
 }
 
-impl<T> Deref for Cow<T> {
+impl<T> Deref for Cow<[T]> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         match self {
@@ -9150,26 +9256,78 @@ impl<T> Deref for Cow<T> {
 
 // (`s.into()` / `Cow::from(v)`: std's `From<&[T]>` / `From<Vec<T>>`, and `From<&str>` / `From<String>` for
 // `Cow<str>` (#256))
-impl<T> From<&[T]> for Cow<T> {
-    fn from(s: &[T]) -> Cow<T> {
+impl<T> From<&[T]> for Cow<[T]> {
+    fn from(s: &[T]) -> Cow<[T]> {
         Cow::Borrowed(s)
     }
 }
 
-impl<T> From<Vec<T>> for Cow<T> {
-    fn from(v: Vec<T>) -> Cow<T> {
+impl<T> From<Vec<T>> for Cow<[T]> {
+    fn from(v: Vec<T>) -> Cow<[T]> {
         Cow::Owned(v)
     }
 }
 
 // (`cow.clone()`: a Cow, Borrowed the same elements or Owned a copy, not the slice it derefs to. Inherent: the prelude
 // declares Clone only for a program's own impls)
-impl<T: Clone> Cow<T> {
-    pub fn clone(&self) -> Cow<T> {
+impl<T: Clone> Cow<[T]> {
+    pub fn clone(&self) -> Cow<[T]> {
         match self {
             Cow::Borrowed(s) => Cow::Borrowed(*s),
             Cow::Owned(v) => Cow::Owned(v.clone()),
         }
+    }
+}
+
+// For sized types with the standard Clone-based ToOwned, the owned value is a T.
+pub enum __CowSized<T> {
+    Borrowed(&T),
+    Owned(T),
+}
+
+impl<T> Deref for __CowSized<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+impl<T: Clone> __CowSized<T> {
+    pub fn to_mut(&mut self) -> &mut T {
+        if let Self::Borrowed(value) = self {
+            *self = Self::Owned(Clone::clone(*value));
+        }
+        match self {
+            Self::Owned(value) => value,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    pub fn into_owned(self) -> T {
+        match self {
+            Self::Borrowed(value) => Clone::clone(value),
+            Self::Owned(value) => value,
+        }
+    }
+
+    pub fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(value) => Self::Borrowed(*value),
+            Self::Owned(value) => Self::Owned(Clone::clone(value)),
+        }
+    }
+}
+
+impl<T> __CowSized<T> {
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
     }
 }
 
@@ -9886,6 +10044,12 @@ impl SocketAddr {
         match self {
             SocketAddr::V4(a) => a.port,
             SocketAddr::V6(a) => a.port,
+        }
+    }
+    pub fn set_port(&mut self, port: u16) {
+        match self {
+            SocketAddr::V4(a) => a.port = port,
+            SocketAddr::V6(a) => a.port = port,
         }
     }
     pub fn is_ipv4(&self) -> bool {
@@ -10873,12 +11037,23 @@ impl PathBuf {
     pub fn into_os_string(self) -> String {
         self.s
     }
+    // (`Box<Path>` is a `Box<str>` here)
+    pub fn into_boxed_path(self) -> Box<str> {
+        self.s.into_boxed_str()
+    }
 }
 
 // (`os_string.into_string()`: OsString is the prelude's String, UTF-8 already)
 impl String {
     pub fn into_string(self) -> Result<String, String> {
         Ok(self)
+    }
+    // (OsString's own, which a path names as a value: `iter.map(OsString::as_os_str)` (clap_builder))
+    pub fn as_os_str(&self) -> &str {
+        self.as_str()
+    }
+    pub fn into_boxed_os_str(self) -> Box<str> {
+        self.into_boxed_str()
     }
 }
 
@@ -15938,6 +16113,17 @@ impl<T> Bound<T> {
     }
 }
 
+// (std's `Bound<&T>::cloned`: `range.start_bound().cloned()`)
+impl<T: Clone> Bound<&T> {
+    pub fn cloned(self) -> Bound<T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x.clone()),
+            Bound::Excluded(x) => Bound::Excluded(x.clone()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+}
+
 // Normalize slice indexing bounds after evaluating the slice and its bound pair.
 fn __exr_slice_bound_pair(len: usize, bounds: (Bound<usize>, Bound<usize>)) -> (usize, usize) {
     let start = match bounds.0 {
@@ -16029,6 +16215,28 @@ impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
 pub trait RangeBounds<T> {
     fn start_bound(&self) -> Bound<&T>;
     fn end_bound(&self) -> Bound<&T>;
+    // (std's, by T's own order: the item past the start bound and before the end one)
+    fn contains(&self, item: &T) -> bool where T: PartialOrd {
+        (match self.start_bound() {
+            Bound::Included(s) => *s <= *item,
+            Bound::Excluded(s) => *s < *item,
+            Bound::Unbounded => true,
+        }) && (match self.end_bound() {
+            Bound::Included(e) => *item <= *e,
+            Bound::Excluded(e) => *item < *e,
+            Bound::Unbounded => true,
+        })
+    }
+}
+
+// (a pair of bounds as a range, `(Bound::Included(1), Bound::Unbounded)`)
+impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0.as_ref()
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1.as_ref()
+    }
 }
 
 impl<T> RangeBounds<T> for Range<T> {
@@ -16074,6 +16282,61 @@ impl<T> RangeBounds<T> for RangeToInclusive<T> {
     }
     fn end_bound(&self) -> Bound<&T> {
         Bound::Included(&self.end)
+    }
+}
+
+// (std's ranges of references: `.range(r.start()..=r.end())` is a `RangeBounds<i64>`)
+impl<T> RangeBounds<T> for (Bound<&T>, Bound<&T>) {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1
+    }
+}
+
+impl<T> RangeBounds<T> for Range<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Excluded(self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for RangeInclusive<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Included(self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for RangeFrom<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+}
+
+impl<T> RangeBounds<T> for RangeTo<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Excluded(self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for RangeToInclusive<&T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Included(self.end)
     }
 }
 
@@ -16381,6 +16644,16 @@ impl Div<u32> for Duration {
     type Output = Duration;
     fn div(self, rhs: u32) -> Duration {
         self.checked_div(rhs).expect("divide by zero error when dividing duration by scalar")
+    }
+}
+impl MulAssign<u32> for Duration {
+    fn mul_assign(&mut self, rhs: u32) {
+        *self = *self * rhs;
+    }
+}
+impl DivAssign<u32> for Duration {
+    fn div_assign(&mut self, rhs: u32) {
+        *self = *self / rhs;
     }
 }
 
@@ -19740,6 +20013,12 @@ fn __exr_hash<T>(x: &T) -> u64 {
     0
 }
 
+fn __exr_hash_with_trait<T: Hash>(x: &T) -> u64 {
+    let mut state = DefaultHasher::new();
+    Hash::hash(x, &mut state);
+    state.finish()
+}
+
 fn __exr_hash_bytes<G>(b: &[u8]) -> u64 {
     // FNV-1a
     let mut h: u64 = 0xcbf29ce484222325;
@@ -19913,12 +20192,17 @@ impl<K, V, S> HashMap<K, V, S> {
         let (ost, oks, ovs, ocap) = (self.st, self.__ks(), self.__vs(), self.cap);
         let nc = if ocap == 0 { 8 } else if self.len * 2 >= ocap { ocap * 2 } else { ocap };
         self.alloc(nc);
+        let mask = nc - 1;
         let mut i = 0;
         while i < ocap {
             if unsafe { *ost.add(i) } == 1 {
                 let k = unsafe { oks.add(i).read() };
                 let v = unsafe { ovs.add(i).read() };
-                let (j, _) = self.find(&k);
+                // Every occupied old slot owns an entry that needs its own new slot.
+                let mut j = (__exr_hash(&k) as usize) & mask;
+                while unsafe { *self.st.add(j) } != 0 {
+                    j = (j + 1) & mask;
+                }
                 unsafe {
                     self.st.add(j).write(1);
                     self.__ks().add(j).write(k);
@@ -20584,6 +20868,17 @@ impl<T, S> HashSet<T, S> {
     }
     pub fn insert(&mut self, x: T) -> bool {
         self.m.insert(x, ()).is_none()
+    }
+    pub fn replace(&mut self, x: T) -> Option<T> {
+        if !self.m.is_empty() {
+            let (index, found) = self.m.find(&x);
+            if found {
+                // Equal keys hash to the same probe sequence.
+                return Some(unsafe { core::mem::replace(&mut *self.m.__ks().add(index), x) });
+            }
+        }
+        self.m.insert(x, ());
+        None
     }
     pub fn contains(&self, x: &T) -> bool {
         self.m.contains_key(x)
@@ -23418,6 +23713,20 @@ pub trait FromStr {
     fn from_str(s: &str) -> Result<Self, Self::Err>;
 }
 
+impl<T: __ZeroablePrimitive + Default + PartialEq + FromStr<Err = ParseIntError>> FromStr for NonZero<T> {
+    type Err = ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = T::from_str(s)?;
+        let zero: T = Default::default();
+        if value == zero {
+            Err(ParseIntError { kind: IntErrorKind::Zero })
+        } else {
+            Ok(NonZero(value))
+        }
+    }
+}
+
 // 符号と絶対値 (u64) に読む。max は正の上限、neg_max は負の絶対値の上限
 fn __exr_parse_int<G>(s: &str, signed: bool, max: u64, neg_max: u64) -> Result<(bool, u64), ParseIntError> {
     let b = s.as_bytes();
@@ -23873,6 +24182,51 @@ impl __Radix for u128 {
         }
     }
 }
+
+// `u32::from_le_bytes` / `from_be_bytes` / `from_ne_bytes` as fns (`.map(u32::from_le_bytes)`, ring): a call is
+// built in, these are the values, kept only where a value names one (x86-64 is little-endian)
+fn __exr_u8_from_le_bytes(b: [u8; 1]) -> u8 { unsafe { __core_transmute::<[u8; 1], u8>(b) } }
+fn __exr_u8_from_be_bytes(b: [u8; 1]) -> u8 { unsafe { __core_transmute::<[u8; 1], u8>(b) }.swap_bytes() }
+fn __exr_u8_from_ne_bytes(b: [u8; 1]) -> u8 { unsafe { __core_transmute::<[u8; 1], u8>(b) } }
+fn __exr_u16_from_le_bytes(b: [u8; 2]) -> u16 { unsafe { __core_transmute::<[u8; 2], u16>(b) } }
+fn __exr_u16_from_be_bytes(b: [u8; 2]) -> u16 { unsafe { __core_transmute::<[u8; 2], u16>(b) }.swap_bytes() }
+fn __exr_u16_from_ne_bytes(b: [u8; 2]) -> u16 { unsafe { __core_transmute::<[u8; 2], u16>(b) } }
+fn __exr_u32_from_le_bytes(b: [u8; 4]) -> u32 { unsafe { __core_transmute::<[u8; 4], u32>(b) } }
+fn __exr_u32_from_be_bytes(b: [u8; 4]) -> u32 { unsafe { __core_transmute::<[u8; 4], u32>(b) }.swap_bytes() }
+fn __exr_u32_from_ne_bytes(b: [u8; 4]) -> u32 { unsafe { __core_transmute::<[u8; 4], u32>(b) } }
+fn __exr_u64_from_le_bytes(b: [u8; 8]) -> u64 { unsafe { __core_transmute::<[u8; 8], u64>(b) } }
+fn __exr_u64_from_be_bytes(b: [u8; 8]) -> u64 { unsafe { __core_transmute::<[u8; 8], u64>(b) }.swap_bytes() }
+fn __exr_u64_from_ne_bytes(b: [u8; 8]) -> u64 { unsafe { __core_transmute::<[u8; 8], u64>(b) } }
+fn __exr_u128_from_le_bytes(b: [u8; 16]) -> u128 { unsafe { __core_transmute::<[u8; 16], u128>(b) } }
+fn __exr_u128_from_be_bytes(b: [u8; 16]) -> u128 { unsafe { __core_transmute::<[u8; 16], u128>(b) }.swap_bytes() }
+fn __exr_u128_from_ne_bytes(b: [u8; 16]) -> u128 { unsafe { __core_transmute::<[u8; 16], u128>(b) } }
+fn __exr_usize_from_le_bytes(b: [u8; 8]) -> usize { unsafe { __core_transmute::<[u8; 8], usize>(b) } }
+fn __exr_usize_from_be_bytes(b: [u8; 8]) -> usize { unsafe { __core_transmute::<[u8; 8], usize>(b) }.swap_bytes() }
+fn __exr_usize_from_ne_bytes(b: [u8; 8]) -> usize { unsafe { __core_transmute::<[u8; 8], usize>(b) } }
+fn __exr_i8_from_le_bytes(b: [u8; 1]) -> i8 { unsafe { __core_transmute::<[u8; 1], i8>(b) } }
+fn __exr_i8_from_be_bytes(b: [u8; 1]) -> i8 { unsafe { __core_transmute::<[u8; 1], i8>(b) }.swap_bytes() }
+fn __exr_i8_from_ne_bytes(b: [u8; 1]) -> i8 { unsafe { __core_transmute::<[u8; 1], i8>(b) } }
+fn __exr_i16_from_le_bytes(b: [u8; 2]) -> i16 { unsafe { __core_transmute::<[u8; 2], i16>(b) } }
+fn __exr_i16_from_be_bytes(b: [u8; 2]) -> i16 { unsafe { __core_transmute::<[u8; 2], i16>(b) }.swap_bytes() }
+fn __exr_i16_from_ne_bytes(b: [u8; 2]) -> i16 { unsafe { __core_transmute::<[u8; 2], i16>(b) } }
+fn __exr_i32_from_le_bytes(b: [u8; 4]) -> i32 { unsafe { __core_transmute::<[u8; 4], i32>(b) } }
+fn __exr_i32_from_be_bytes(b: [u8; 4]) -> i32 { unsafe { __core_transmute::<[u8; 4], i32>(b) }.swap_bytes() }
+fn __exr_i32_from_ne_bytes(b: [u8; 4]) -> i32 { unsafe { __core_transmute::<[u8; 4], i32>(b) } }
+fn __exr_i64_from_le_bytes(b: [u8; 8]) -> i64 { unsafe { __core_transmute::<[u8; 8], i64>(b) } }
+fn __exr_i64_from_be_bytes(b: [u8; 8]) -> i64 { unsafe { __core_transmute::<[u8; 8], i64>(b) }.swap_bytes() }
+fn __exr_i64_from_ne_bytes(b: [u8; 8]) -> i64 { unsafe { __core_transmute::<[u8; 8], i64>(b) } }
+fn __exr_i128_from_le_bytes(b: [u8; 16]) -> i128 { unsafe { __core_transmute::<[u8; 16], i128>(b) } }
+fn __exr_i128_from_be_bytes(b: [u8; 16]) -> i128 { unsafe { __core_transmute::<[u8; 16], i128>(b) }.swap_bytes() }
+fn __exr_i128_from_ne_bytes(b: [u8; 16]) -> i128 { unsafe { __core_transmute::<[u8; 16], i128>(b) } }
+fn __exr_isize_from_le_bytes(b: [u8; 8]) -> isize { unsafe { __core_transmute::<[u8; 8], isize>(b) } }
+fn __exr_isize_from_be_bytes(b: [u8; 8]) -> isize { unsafe { __core_transmute::<[u8; 8], isize>(b) }.swap_bytes() }
+fn __exr_isize_from_ne_bytes(b: [u8; 8]) -> isize { unsafe { __core_transmute::<[u8; 8], isize>(b) } }
+fn __exr_f32_from_le_bytes(b: [u8; 4]) -> f32 { unsafe { __core_transmute::<[u8; 4], f32>(b) } }
+fn __exr_f32_from_be_bytes(b: [u8; 4]) -> f32 { f32::from_bits(unsafe { __core_transmute::<[u8; 4], u32>(b) }.swap_bytes()) }
+fn __exr_f32_from_ne_bytes(b: [u8; 4]) -> f32 { unsafe { __core_transmute::<[u8; 4], f32>(b) } }
+fn __exr_f64_from_le_bytes(b: [u8; 8]) -> f64 { unsafe { __core_transmute::<[u8; 8], f64>(b) } }
+fn __exr_f64_from_be_bytes(b: [u8; 8]) -> f64 { f64::from_bits(unsafe { __core_transmute::<[u8; 8], u64>(b) }.swap_bytes()) }
+fn __exr_f64_from_ne_bytes(b: [u8; 8]) -> f64 { unsafe { __core_transmute::<[u8; 8], f64>(b) } }
 
 fn __exr_str_parse<T: FromStr>(s: &str) -> Result<T, T::Err> {
     <T as FromStr>::from_str(s)
@@ -24385,6 +24739,47 @@ impl<'a> Display for EscapeDebug<'a> {
 
 fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
     EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 }, first: true }
+}
+
+#[derive(Clone)]
+pub struct EscapeDefault<'a> {
+    rest: &'a str,
+    escaped: CharEscape,
+}
+
+impl<'a> Iterator for EscapeDefault<'a> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(c) = self.escaped.next() {
+            return Some(c);
+        }
+        let c = self.rest.chars().next()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        self.escaped = __exr_char_escape_default::<()>(c);
+        self.escaped.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let pending = self.escaped.n - self.escaped.i;
+        (pending, if self.rest.is_empty() { Some(pending) } else { None })
+    }
+}
+
+impl<'a> FusedIterator for EscapeDefault<'a> {}
+
+impl<'a> Display for EscapeDefault<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut pending = self.clone();
+        while let Some(c) = pending.next() {
+            f.write_char(c)?;
+        }
+        Ok(())
+    }
+}
+
+fn __exr_str_escape_default<'a, G>(s: &'a str) -> EscapeDefault<'a> {
+    EscapeDefault { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
 }
 
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`

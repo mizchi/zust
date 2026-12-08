@@ -733,6 +733,7 @@ check-pass	auto-traits/auto-trait-projection-recursion.rs
 run-pass	auto-traits/auto-traits-type-parameter.rs
 compile-fail	auto-traits/hashmap-send-requires-send-contents.rs
 compile-fail	auto-traits/issue-117789.rs
+check-pass	autoref-autoderef/auto-deref-on-cow-regression-91489.rs
 run-pass	autoref-autoderef/auto-ref-bounded-ty-param.rs
 run-pass	autoref-autoderef/auto-ref-sliceable.rs
 run-pass	autoref-autoderef/auto-ref.rs
@@ -4054,6 +4055,7 @@ compile-fail	impl-trait/precise-capturing/apit.rs
 compile-fail	impl-trait/precise-capturing/bad-lifetimes.rs
 compile-fail	impl-trait/precise-capturing/bad-params.rs
 compile-fail	impl-trait/precise-capturing/bound-modifiers.rs
+compile-fail	impl-trait/precise-capturing/capture-parent-arg.rs
 check-pass	impl-trait/precise-capturing/elided.rs
 compile-fail	impl-trait/precise-capturing/forgot-to-capture-const.rs
 compile-fail	impl-trait/precise-capturing/forgot-to-capture-lifetime.rs
@@ -4064,9 +4066,16 @@ check-pass	impl-trait/precise-capturing/nested-default-type-param-assoc-ty-15540
 compile-fail	impl-trait/precise-capturing/ordering.rs
 check-pass	impl-trait/precise-capturing/outlives.rs
 check-pass	impl-trait/precise-capturing/overcaptures-2024-but-fine.rs
+compile-fail	impl-trait/precise-capturing/overcaptures-2024-machine-applicable.rs
+compile-fail	impl-trait/precise-capturing/overcaptures-2024.rs
 compile-fail	impl-trait/precise-capturing/parenthesized.rs
+compile-fail	impl-trait/precise-capturing/redundant-machine-applicable.rs
+compile-fail	impl-trait/precise-capturing/redundant.rs
+compile-fail	impl-trait/precise-capturing/rpitit-captures-more-method-lifetimes.rs
+compile-fail	impl-trait/precise-capturing/rpitit-impl-captures-too-much.rs
 check-pass	impl-trait/precise-capturing/rpitit-outlives-2.rs
 check-pass	impl-trait/precise-capturing/rpitit-outlives.rs
+compile-fail	impl-trait/precise-capturing/rpitit.rs
 check-pass	impl-trait/precise-capturing/self-capture.rs
 compile-fail	impl-trait/precise-capturing/unexpected-token.rs
 compile-fail	impl-trait/printing-binder.rs
@@ -4680,6 +4689,7 @@ compile-fail	lifetimes/missing-lifetime-specifier-13497.rs
 compile-fail	lifetimes/mut-ref-owned-suggestion.rs
 compile-fail	lifetimes/nested-binder-print.rs
 check-pass	lifetimes/nested.rs
+check-pass	lifetimes/no-lt-elision-in-variant-path-seg-as-enum-path-seg-has-gen-args.rs
 check-pass	lifetimes/no-spurious-ref-outlives-data.rs
 compile-fail	lifetimes/no_lending_iterators.rs
 compile-fail	lifetimes/noisy-follow-up-erro.rs
@@ -4708,6 +4718,7 @@ check-pass	lifetimes/struct-lifetime-inference-15735.rs
 run-pass	lifetimes/struct-with-lifetime-parameters-9259.rs
 compile-fail	lifetimes/suggest-introducing-and-adding-missing-lifetime.rs
 compile-fail	lifetimes/tail-expr-in-nested-expr.rs
+compile-fail	lifetimes/temporary-lifetime-extension-tuple-ctor.rs
 run-pass	lifetimes/temporary-lifetime-extension.rs
 compile-fail	lifetimes/trait-impl-mismatch-elided-lifetime-issue-65866.rs
 run-pass	lifetimes/trait-method-lifetime-bounds.rs
@@ -6095,6 +6106,7 @@ run-pass	object-lifetime/object-lifetime-default-from-rptr-mut.rs
 compile-fail	object-lifetime/object-lifetime-default-from-rptr-struct-error.rs
 run-pass	object-lifetime/object-lifetime-default-from-rptr-struct.rs
 run-pass	object-lifetime/object-lifetime-default-from-rptr.rs
+check-pass	object-lifetime/object-lifetime-default-enum-variant.rs
 check-pass	object-lifetime/object-lifetime-default-inferred-args.rs
 compile-fail	object-lifetime/object-lifetime-default-mybox.rs
 check-pass	object-lifetime/object-lifetime-default-resolved-gat.rs
@@ -8599,6 +8611,7 @@ compile-fail	suggestions/let-binding-init-expr-as-ty.rs
 compile-fail	suggestions/let-binding-suggest-issue-133713.rs
 compile-fail	suggestions/lifetimes/explicit-lifetime-suggestion-in-proper-span-issue-121267.rs
 compile-fail	suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs
+compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-2.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-before-const.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature.rs
 compile-fail	suggestions/lifetimes/suggest-using-tick-underscore-lifetime-in-return-trait-object.rs
@@ -9126,6 +9139,7 @@ run-pass	traits/method-on-deeply-nested-struct-perf.rs
 run-pass	traits/monad.rs
 run-pass	traits/multidispatch-conditional-impl-not-considered.rs
 compile-fail	traits/multidispatch-convert-ambig-dest.rs
+run-pass	traits/multidispatch1.rs
 run-pass	traits/multidispatch2.rs
 run-pass	traits/mut-trait-in-struct-8249.rs
 compile-fail	traits/negative-impls/feature-gate-negative_impls.rs

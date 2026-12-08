@@ -1320,6 +1320,15 @@ impl Cx<'_> {
                 h
             }
             Ty::Struct(sid) => {
+                if self.prog.index.contains_key("__exr_hash_with_trait")
+                    && self.prog.trait_fn_for("Hash", "hash", t).is_some_and(|id| {
+                        self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                            && self.prog.sigs[id as usize].has_body
+                    })
+                {
+                    let reference = Ty::Ref(false, intern(t));
+                    return Ok(self.call_named("__exr_hash_with_trait", vec![t], &[(x, reference)], span)?.0.unwrap());
+                }
                 if t.is_dst_struct() && let Some(field) = self.unsized_newtype_field(sid) {
                     return self.hash_at(x, Ty::Ref(false, intern(field)));
                 }

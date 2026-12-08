@@ -696,6 +696,14 @@ impl Cx<'_> {
                     let method = if self.bk.place_mut { "as_mut_str" } else { "as_str" };
                     let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
                     Some(Expr::Unary("*".into(), call, Default::default()))
+                } else if let Some(Ty::Struct(sid)) = self.peek(x)
+                    && self.vec_fields(sid).is_some()
+                {
+                    // (`match **xs { [] => .., [x] => .. }` with xs: `&mut Vec<u64>` (num-bigint's BigDigits): the
+                    // Vec's slice, as its Deref gives it)
+                    let method = if self.bk.place_mut { "as_mut_slice" } else { "as_slice" };
+                    let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
+                    Some(Expr::Unary("*".into(), call, Default::default()))
                 } else {
                     self.user_deref(x)
                 };
@@ -1415,21 +1423,6 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
-        // `&Vec<T>` → `&[T]`、`&String` → `&str`
-        if let (Some(want @ Ty::Ref(m2, Ty::Slice(_) | Ty::Str)), Some(v), Ty::Ref(m1, Ty::Struct(sid))) = (expected, v, t) {
-            if m1 || !m2 {
-                if let Some((fat, ft)) = self.deref_to_slice(v, *sid, m2) {
-                    let ok = match (want, ft) {
-                        (Ty::Ref(_, Ty::Str), Ty::Ref(_, Ty::Str)) => true,
-                        (Ty::Ref(_, Ty::Slice(we)), Ty::Ref(_, Ty::Slice(fe))) => fe == we,
-                        _ => false,
-                    };
-                    if ok {
-                        return Ok((Some(fat), want));
-                    }
-                }
-            }
-        }
         // `&mut T` → `&T` (`Box<T>` is a `&mut T` too, so it becomes `&T` here)
         if let (Some(want @ Ty::Ref(false, wi)), Ty::Ref(true, gi)) = (expected, t) {
             if wi == gi {
@@ -1623,6 +1616,14 @@ impl Cx<'_> {
                 return Ok((dv, want));
             }
         }
+        // Vec and String can still coerce to a slice or str after peeling references.
+        if let (Some(want @ Ty::Ref(m2, Ty::Slice(_) | Ty::Str)), Some(v), Ty::Ref(m1, Ty::Struct(sid))) = (expected, dv, dt)
+            && (m1 || !m2)
+            && let Some((fat, ft)) = self.deref_to_slice(v, *sid, m2)
+            && ft == want
+        {
+            return Ok((Some(fat), want));
+        }
         if let (Some(want @ Ty::Ref(m, target @ (Ty::Str | Ty::Slice(_)))), Some(v0), Ty::Ref(m1, Ty::Box(inner @ Ty::Struct(sid)))) = (expected, dv, dt)
             && (m1 || !m)
             && self.unsized_deref_of(**inner, m).is_some_and(|(_, _, ty)| ty == want)
@@ -1641,6 +1642,7 @@ impl Cx<'_> {
             // (and a CString's to a `&CStr`, quote's `Literal::c_string(self)` with `self: &CString`)
             let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
                 || (!m2 && self.prog.is_prelude_rc(base))
+                || (!m2 && self.std_struct_name(base) == "__CowSized")
                 || (!m2 && self.prog.structs[base as usize].name == "CString" && matches!(wi, Ty::Struct(c) if self.prog.structs[*c as usize].name == "CStr"))
                 // std::io's vectored buffer wrappers dereference to their byte slices.
                 || (matches!(wi, Ty::Slice(Ty::U8))
@@ -1772,6 +1774,12 @@ impl Cx<'_> {
         Ok(r)
     }
 
+    /// Whether e is a call of `Box::from_raw` (whose type the inference may leave unknown inside `unsafe`)
+    fn is_box_from_raw(&self, e: &Expr) -> bool {
+        matches!(strip_paren(e), Expr::Call(f, _) if matches!(&**f, Expr::Path(_, p) if p.segs.len() >= 2
+            && p.segs[p.segs.len() - 2].name == "Box" && p.segs[p.segs.len() - 1].name == "from_raw"))
+    }
+
     pub(crate) fn expr_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // Without an expected type, use the type that type inference chose from later uses
         // (the syn version re-looked up pos_key under in_fmt_args; our own syntax tree has no pos_key, so it is skipped)
@@ -1883,6 +1891,23 @@ impl Cx<'_> {
                 self.path_value(e, expected)
             }
             Expr::Path(..) | Expr::Field(..) => {
+                // (a field that needs drop moved out of a box the expression makes, `Box::from_raw(p)._object` (anyhow's
+                // object_reallocate_boxed): read from a local holding the box, whose drop then leaves the moved field
+                // out; the temporary's drop would drop it too)
+                if let Expr::Field(b, f, sp) = e
+                    && matches!(strip_paren(b), Expr::Call(..) | Expr::MethodCall(..) | Expr::Block(..))
+                    && matches!(self.peek(b), Some(Ty::Box(_)) | None)
+                    && self.peek(e).is_some_and(|t| self.needs_drop(t))
+                    && (self.peek(b).is_some() || self.is_box_from_raw(b))
+                {
+                    let tmp = "__zust_field_box";
+                    let stmts = vec![
+                        Stmt::Let(Pat::Ident(false, false, tmp.to_string(), None), None, Some((**b).clone()), None, Default::default()),
+                        Stmt::Expr(Expr::Field(Box::new(path_expr(tmp)), f.clone(), *sp), false),
+                    ];
+                    let ne: &Expr = self.keep_expr(Expr::Block(None, false, Block { stmts, spos: Default::default() }));
+                    return self.expr(ne, expected);
+                }
                 // (reading a union field needs `unsafe`, E0133; writing one does not)
                 if let Expr::Field(b, _, sp) = e {
                     if self.unsafe_ok == 0 && sp.start.line != 0 {
@@ -4027,13 +4052,9 @@ impl Cx<'_> {
         });
         if let Some((sid, vi)) = variant {
             let v = &self.prog.structs[sid as usize].variants[vi];
-            if v.kind != crate::types::VariantKind::Struct {
-                return err(SP, "this variant is not a struct-like variant");
-            }
             let mut args = vec![];
             for (fid, fe) in sfields {
-                // (a tuple's index `0: x` is not a name)
-                if fid.parse::<u32>().is_ok() {
+                if v.kind == crate::types::VariantKind::Struct && fid.parse::<u32>().is_ok() {
                     return err(SP, "expected a field name");
                 }
                 // (at the field, as rustc: its value's position, on its line)
@@ -4436,7 +4457,8 @@ impl Cx<'_> {
             // (a guard's checks of the arm's bindings (bk_ev) of a closure's captures: only a mutable borrow)
             let gc = std::mem::replace(&mut self.bk.guard_cap, true);
             let consumes_param = cd.consumed_params.contains(&(i as u64));
-            copy_caps.push(self.bk_capture(c, n, loc, t, by_move, consumes_param));
+            let static_cap = self.bk_static_capture(c, n, loc, t, by_move, consumes_param);
+            copy_caps.push(self.bk_capture(c, n, loc, t, by_move, consumes_param, static_cap));
             self.bk.guard_cap = gc;
         }
         // (a capture held by value (a `move` closure's) of a local not declared `mut`, which the body assigns or borrows
@@ -5218,6 +5240,13 @@ impl Cx<'_> {
 
     /// (an expression converted into a `Box<dyn Error>`: `From::from(x)`, `Box::<dyn Error>::from(x)`)
     pub(crate) fn expr_into_dyn_error(&mut self, arg: &Expr, want: Ty) -> R<Option<V>> {
+        // (the program's own `impl From<X> for Box<dyn Error + ..>` for the argument's type: that impl (anyhow's
+        // `From::from(e)` of an `anyhow::Error`), as the `.into()` of one)
+        if let Some(t) = self.peek(arg).filter(|&t| !self.prog.has_param(t))
+            && let Some(id) = self.user_from_for_box(want, t)
+        {
+            return self.call_fn(id, None, &[arg], None, Some(want), SP).map(Some);
+        }
         let (v, t) = self.expr(arg, None)?;
         let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
         Ok(self.into_dyn_error(v, t, want, SP)?.map(|d| (Some(d), want)))
@@ -6311,12 +6340,19 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    let written: Option<Vec<Ty>> = ps.iter().map(|(_, t)| t.as_ref().and_then(|t| self.parse_ty(t).ok())).collect();
+                    // Body inference can determine the signature without a written annotation.
+                    // Reference lifetimes are not represented in the inferred function pointer type.
+                    let inferred = |key| self.lets.get(&key).copied().filter(|&ty| !has_ref(ty, 0));
+                    let params: Option<Vec<Ty>> = ps.iter().map(|(pat, ty)| {
+                        ty.as_ref().and_then(|ty| self.parse_ty(ty).ok())
+                            .or_else(|| inferred(pat as *const Pat as usize))
+                    }).collect();
                     let ret = match ret_ann {
                         Some(t) => self.parse_ty(t).ok(),
-                        None => self.peek(e).filter(|t| !matches!(t, Ty::Struct(s) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(*s)))),
+                        None => inferred(c as *const Expr as usize)
+                            .or_else(|| self.peek(e).filter(|t| !matches!(t, Ty::Struct(s) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(*s))))),
                     };
-                    match (written, ret) {
+                    match (params, ret) {
                         (Some(params), Some(ret)) => {
                             if !agree(&mut sig, (params, ret)) {
                                 return None;
@@ -6422,6 +6458,32 @@ impl Cx<'_> {
         Some((s0.params[1..].iter().map(|&p| self.prog.subst(p, args)).collect(), self.prog.subst(s0.ret, args)))
     }
 
+    /// A wrapped Vec collects wrapped elements. Infer its element and error
+    /// types separately from the corresponding positions of the iterator item.
+    fn collect_wrapped_vec_type(&self, target: Ty, item: Ty) -> Option<Ty> {
+        let (Ty::Struct(target), Ty::Struct(item)) = (target, item) else { return None };
+        let base = self.prog.base_of(target);
+        if !matches!(self.std_struct_name(target), "Option" | "Result") || self.prog.base_of(item) != base {
+            return None;
+        }
+        let mut args = self.prog.structs[target as usize].args.clone();
+        let item_args = &self.prog.structs[item as usize].args;
+        let [Ty::Struct(vector), ..] = args.as_slice() else { return None };
+        if self.std_struct_name(*vector) != "Vec" || item_args.len() != args.len() {
+            return None;
+        }
+        let &[element] = self.prog.structs[*vector as usize].args.as_slice() else { return None };
+        if has_hole(self.prog, element) && crate::acg::hole_fits(self.prog, element, item_args[0]) {
+            args[0] = Ty::Struct(self.prog.instantiate(self.prog.base_of(*vector), vec![item_args[0]]).ok()?);
+        }
+        for (arg, &item_arg) in args.iter_mut().zip(item_args).skip(1) {
+            if has_hole(self.prog, *arg) && crate::acg::hole_fits(self.prog, *arg, item_arg) {
+                *arg = item_arg;
+            }
+        }
+        self.prog.instantiate(base, args).ok().map(Ty::Struct)
+    }
+
     /// Solves type parameters from associated type bounds (`I: Iterator<Item = T>` /
     /// `where Self: Iterator<Item = &T>`). The `_` of `collect::<Vec<_>>()` is filled with `Self::Item`
     pub(crate) fn solve_assoc_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
@@ -6433,26 +6495,27 @@ impl Cx<'_> {
                     continue;
                 }
                 for b in bounds {
-                    let Some((name, want)) = assoc_constraint(b) else { continue };
-                    let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
-                    // (`I: IntoIterator<Item = A>` with a Vec or a HashMap: the prelude's collections have an `into_iter`
-                    // method, not an IntoIterator impl; the Item is that of the iterator it returns)
-                    let actual = self.prog.assoc_of(gt, &name).or_else(|| {
-                        if name != "Item" || !b.trim_start().starts_with("IntoIterator") {
-                            return None;
+                    for (name, want) in assoc_constraints(b) {
+                        let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
+                        // (`I: IntoIterator<Item = A>` with a Vec or a HashMap: the prelude's collections have an `into_iter`
+                        // method, not an IntoIterator impl; the Item is that of the iterator it returns)
+                        let actual = self.prog.assoc_of(gt, &name).or_else(|| {
+                            if name != "Item" || !b.trim_start().starts_with("IntoIterator") {
+                                return None;
+                            }
+                            let Ty::Struct(sid) = gt else { return None };
+                            let id = self.prog.method(sid, "into_iter")?;
+                            // (the method is the generic one, `IntoIter<T0>`: the instance's arguments go in)
+                            let args = self.prog.structs[sid as usize].args.clone();
+                            let ret = self.prog.subst(self.prog.sigs[id as usize].ret, &args);
+                            if self.prog.has_param(ret) {
+                                return None;
+                            }
+                            self.prog.assoc_of(ret, "Item")
+                        });
+                        if let Some(actual) = actual {
+                            self.prog.match_ty(want, actual, sol);
                         }
-                        let Ty::Struct(sid) = gt else { return None };
-                        let id = self.prog.method(sid, "into_iter")?;
-                        // (the method is the generic one, `IntoIter<T0>`: the instance's arguments go in)
-                        let args = self.prog.structs[sid as usize].args.clone();
-                        let ret = self.prog.subst(self.prog.sigs[id as usize].ret, &args);
-                        if self.prog.has_param(ret) {
-                            return None;
-                        }
-                        self.prog.assoc_of(ret, "Item")
-                    });
-                    if let Some(actual) = actual {
-                        self.prog.match_ty(want, actual, sol);
                     }
                 }
             }
@@ -6464,6 +6527,10 @@ impl Cx<'_> {
             }
             let item = sol.first().copied().flatten().filter(|&s| !self.prog.has_param(s)).and_then(|s| self.prog.assoc_of(s, "Item"));
             if let Some(item) = item {
+                if let Some(target) = self.collect_wrapped_vec_type(t, item) {
+                    sol[g] = Some(target);
+                    continue;
+                }
                 let mut args: Vec<Ty> = (0..=crate::program::HOLE).map(Ty::Param).collect();
                 args[crate::program::HOLE as usize] = item;
                 sol[g] = Some(self.prog.subst(t, &args));
@@ -6481,9 +6548,8 @@ impl Cx<'_> {
         self.prog.index_method(t, key, "index").map(|(_, _, out)| out).filter(|&o| !self.prog.has_param(o))
     }
 
-    fn own_range_index_key(&self, rg: &Expr) -> Option<Ty> {
-        let Expr::Range(lo, hi, incl) = rg else { return None };
-        let name = match (lo.is_some(), hi.is_some(), *incl) {
+    pub(crate) fn range_base(&self, has_start: bool, has_end: bool, inclusive: bool) -> Option<u32> {
+        let name = match (has_start, has_end, inclusive) {
             (true, true, false) => "Range",
             (true, true, true) => "RangeInclusive",
             (true, false, _) => "RangeFrom",
@@ -6491,8 +6557,13 @@ impl Cx<'_> {
             (false, true, true) => "RangeToInclusive",
             (false, false, _) => "RangeFull",
         };
-        let &base = self.prog.struct_index.get(name)?;
-        if name == "RangeFull" {
+        self.prog.struct_index.get(name).copied()
+    }
+
+    pub(crate) fn own_range_index_key(&self, rg: &Expr) -> Option<Ty> {
+        let Expr::Range(lo, hi, incl) = rg else { return None };
+        let base = self.range_base(lo.is_some(), hi.is_some(), *incl)?;
+        if lo.is_none() && hi.is_none() {
             return Some(Ty::Struct(base));
         }
         let endpoint = lo.iter().chain(hi.iter()).find_map(|e| {
@@ -7219,11 +7290,11 @@ impl Cx<'_> {
         }
     }
 
-    /// The call `<Q as B>::m(..)` for `Q::m(..)` or `<Q>::m(..)` with Q a type parameter of the fn's or one of the
+    /// The path `<Q as B>::m` for `Q::m` or `<Q>::m` with Q a type parameter of the fn's or one of the
     /// trait's associated types (`Self::U` in a default method), where exactly one of Q's bounds is of a std trait that
     /// declares m (`T: Clone` for `T::clone(x)`; `type U: Clone` or `where Self::U: Clone` for `Self::U`). None
     /// otherwise: a user trait's are found as before
-    fn bound_path_call(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
+    pub(crate) fn bound_path(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
         use crate::parse::Ty as PTy;
         let Expr::Path(q, p) = strip_paren(func) else { return None };
         let sig = &self.prog.sigs[self.root as usize];
@@ -7404,16 +7475,38 @@ impl Cx<'_> {
         let text = format!("<{qty} as {b}>::{}{turbofish}", m.name);
         let Ok(Expr::Path(nq, mut np)) = crate::parse::parse_expr(&text) else { return None };
         np.pos = p.pos;
+        Some(Expr::Path(nq, np))
+    }
+
+    fn bound_path_call(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
+        let Expr::Path(nq, np) = self.bound_path(func, cargs)? else { return None };
         if let (Some(subject), [trait_path, method], [first, rest @ ..]) = (&nq, np.segs.as_slice(), cargs)
             && trait_path.name == "PartialEq" && trait_path.args.is_empty() && method.name == "eq"
             && method.args.is_empty() && rest.len() == 1 && matches!(self.peek(first), Some(Ty::Ref(..)))
         {
-            return Some(self.ufcs_block(subject, trait_path, method, p.pos, first, rest));
+            return Some(self.ufcs_block(subject, trait_path, method, np.pos, first, rest));
         }
         Some(Expr::Call(Box::new(Expr::Path(nq, np)), cargs.to_vec()))
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        // (`mem::transmute::<T, U>(x)`: T and U are independent, so its result holds no region of x's (rustc takes
+        // `transmute::<&[u8], &'a [u8]>(&local[..])` stored in a `&'a` parameter's place, bytes' Take::chunks_vectored)
+        if self.bk_on() && matches!(c, Expr::Call(f, a) if a.len() == 1
+            // (by the written name first: fn_item on every call of one argument is a cost the check KPI sees)
+            && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name.ends_with("transmute")))
+            && self.fn_item(f).is_some_and(|id| self.prog.names[id as usize] == "__core_transmute")) {
+            let mark = self.bk.frames.last().map(|f| f.len());
+            let r = self.call_bound(c, expected);
+            if let (Some(m), Some(f)) = (mark, self.bk.frames.last_mut()) {
+                f.truncate(m);
+            }
+            return r;
+        }
+        self.call_bound(c, expected)
+    }
+
+    fn call_bound(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         if !self.distinguish_bound_receivers {
             return self.call_in(c, expected);
         }
@@ -7719,13 +7812,16 @@ impl Cx<'_> {
                 if self.peek(arg) == Some(want) {
                     return self.expr(arg, Some(want));
                 }
-                if let Some(id) = self.prog.method(sid, "from") {
+                let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
+                let source = self.peek(arg);
+                if let Some(id) = self.prog.method(sid, "from").filter(|_| !is_vec || !self.std_vec_from(source)) {
+                    let id = self.from_for_source(sid, id, source);
                     let args: [&Expr; 1] = [arg];
                     return self.call_fn(id, None, &args, None, Some(want), SP);
                 }
                 // (into a Vec: std's impls by the argument's type, as `Vec::from(x)`; `From::from(cow)` as a
                 // `Vec<u8>`)
-                if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec" && !self.prog.index.contains_key("Vec::from") {
+                if is_vec && self.std_vec_from(source) {
                     if let Some(ne) = self.vec_from(p.pos, arg, Some(want))? {
                         return self.expr(ne, expected);
                     }
@@ -8063,6 +8159,22 @@ impl Cx<'_> {
                     };
                     if let Some(t) = xt.filter(|&t| prelude_named(t)) {
                         return self.expr(x, Some(t));
+                    }
+                    if !p.global && ty.name == "Cow"
+                        && self.prog.struct_index.get("Cow").is_some_and(|&sid| self.std_struct_name(sid) == "Cow")
+                        && xt.is_some_and(|t| match t {
+                            Ty::Ref(false, Ty::Str) => true,
+                            Ty::Struct(sid) | Ty::Ref(false, &Ty::Struct(sid)) => self.std_struct_name(sid) == "String",
+                            _ => false,
+                        })
+                        && self.prog.index.contains_key("__CowStr::from")
+                    {
+                        // The prelude represents the text Cow separately from the slice Cow.
+                        let mut path = p.clone();
+                        path.segs[0].name = "__CowStr".into();
+                        path.segs[0].text = "__CowStr".into();
+                        let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+                        return self.expr(call, expected);
                     }
                 }
             }

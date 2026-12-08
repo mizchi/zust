@@ -147,7 +147,8 @@ Every crate also gets cargo's variables for `env!` / `option_env!`: `CARGO_PKG_*
 
 ## Proc-macro dependencies
 
-Proc macros run (mizchi/zust#29, backend A). rustc builds a proc-macro dependency as a dylib, and its dependencies as
+Linux x86-64 debug builds use [zustc workers](#zustc-proc-macro-workers) by default. With the toolchain server,
+rustc builds a proc-macro dependency as a dylib, and its dependencies as
 rlibs. Their build scripts run first, and the builds are kept as the build scripts' host libraries are. zustc gets the
 crate as a stub library of its name with the dylib beside it (`pm=PATH` in the workspace file). The toolchain's
 proc-macro server (`libexec/rust-analyzer-proc-macro-srv` in rustc's sysroot, from the `rustc` component) loads the
@@ -179,7 +180,7 @@ dylib and expands each use:
     the use.
   - A proc macro among a build script's build-dependencies: rustc builds that script.
 
-Without the server (`ZUSTC_PROC_MACRO_SRV` set and empty, or a toolchain without it), a proc-macro dependency is a
+When the rustc path has no server (`ZUSTC_PROC_MACRO_SRV` set and empty, or a toolchain without it), a proc-macro dependency is a
 stub library of its name only, so a crate that only re-exports it builds (`pub use thiserror_impl::*;`, serde's
 `derive` feature). zustc would drop an unknown attribute silently, so using a proc macro is then an error before
 anything is built:
@@ -192,20 +193,21 @@ anything is built:
     counts when the feature is on;
 - a function-like macro (`html!(..)`) expands to a `compile_error!` naming #29.
 
-### Experimental zustc-built proc-macro worker
+### zustc proc-macro workers
 
-The toolchain server is the default. On a Linux x86-64 host,
-`zago build --experimental-proc-macro <package> --time` opts one dependency into the experiment tracked in
-[#1268](https://github.com/mizchi/zust/issues/1268). The package can export derives, attribute macros, and
-function-like macros, and use ordinary host libraries. zago builds the selected package and its dependency libraries in a
-zustc workspace and starts the worker on the first expansion. Active host features, renamed dependencies, and
-build-script output come from the same resolver and runner as the normal build. `--build-script-compiler`
-chooses how to compile the scripts. A host library that is itself a proc-macro crate is currently unsupported.
+Linux x86-64 debug builds use zustc workers for proc-macro dependencies. If a worker fails to build and the toolchain
+has a proc-macro server, zago builds that dependency with rustc. Release builds and other hosts use the toolchain
+server. Builds using `ZUST_STORE` also use the server when it is available, so they can reuse cached host libraries
+across projects. Use `--proc-macro-compiler rustc` to select it explicitly or `--proc-macro-compiler zustc` to require workers
+on Linux x86-64.
+
+zago builds each proc-macro package and its host libraries in a zustc workspace and starts its worker at the first
+expansion. Host features, renamed dependencies, and build-script output use the normal resolver and runner.
+`--build-script-compiler` chooses how to compile build scripts. Proc macros needed by host libraries also use workers.
 
 The worker accepts input token trees at call-site spans. An attribute macro receives its arguments and item
 as separate streams. The worker renders returned input tokens or generated source from `TokenStream::from_str`.
-Within the worker's host graph, `proc-macro2` uses its fallback parser and formatter over a text bridge. Other
-proc-macro packages use the toolchain server. The timings cover the host build, worker startup, transfer,
+Within the worker's host graph, `proc-macro2` uses its fallback parser and formatter over a text bridge. The timings cover the host build, worker startup, transfer,
 macro execution and output conversion.
 
 The worker test builds a derive with `proc-macro2` 1.0.107, `syn` 3.0.10, and `quote` 1.0.47.

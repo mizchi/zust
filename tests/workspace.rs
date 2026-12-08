@@ -823,6 +823,59 @@ fn zustc_and_rustc(name: &str, files: &[(&str, &str)]) -> (String, String) {
 }
 
 #[test]
+fn array_iterator_selects_collect_impl_from_dependency() {
+    let (actual, expected) = zustc_and_rustc(
+        "array_iterator_collect_impl",
+        &[
+            ("ws.txt", "lib stream stream.rs edition=2021\nbin app app.rs stream edition=2021\n"),
+            ("stream.rs", r#"
+pub struct Tree(pub String);
+pub struct Stream(pub String);
+
+impl core::str::FromStr for Stream {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, Self::Err> { Ok(Self(text.to_string())) }
+}
+
+impl FromIterator<Tree> for Stream {
+    fn from_iter<I: IntoIterator<Item = Tree>>(items: I) -> Self {
+        for tree in items {
+            return Self(tree.0);
+        }
+        Self(String::new())
+    }
+}
+
+impl FromIterator<Stream> for Stream {
+    fn from_iter<I: IntoIterator<Item = Stream>>(items: I) -> Self {
+        let mut output = String::new();
+        for stream in items {
+            output.push_str(&stream.0);
+        }
+        Self(output)
+    }
+}
+"#),
+            ("app.rs", r#"
+use stream::Stream;
+
+fn collect_streams() -> Result<Stream, ()> {
+    let first = "a".parse::<Stream>()?;
+    let second = "b".parse::<Stream>()?;
+    Ok(IntoIterator::into_iter([first, second]).collect())
+}
+
+fn main() {
+    println!("{}", collect_streams().unwrap().0);
+}
+"#),
+        ],
+    );
+    assert_eq!(expected, "ab\n");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn iterator_supertrait_vtable_is_shared_across_crates() {
     let (got, want) = zustc_and_rustc(
         "iterator_supertrait_vtable",
@@ -1573,6 +1626,41 @@ fn from_impls_of_one_type_in_two_crates_link() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn inherent_and_consumer_trait_methods_keep_distinct_symbols() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_ws_inherent_and_trait_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib fields fields.rs\nbin app app.rs fields\n").unwrap();
+    std::fs::write(dir.join("fields.rs"), r#"
+pub struct Fields(pub usize);
+impl Fields {
+    pub fn len(&self) -> usize { self.0 }
+}
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+trait Len {
+    fn len(&self) -> usize;
+}
+impl Len for fields::Fields {
+    fn len(&self) -> usize { Self::len(self) + 1 }
+}
+fn main() {
+    let fields = fields::Fields(6);
+    println!("{} {}", fields.len(), Len::len(&fields));
+}
+"#).unwrap();
+
+    let target = dir.join("target");
+    let crates = read_workspace(&workspace).unwrap();
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0), ("6 7\n".to_string(), String::new(), Some(0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A `#![no_std]` library that uses std all the same (`extern crate std;`, as proc-macro2 does): its panics in a std
 /// program print their messages, a formatted one too, as rustc's build does. The prelude left the trap runtime and
 /// the formatted panic out of every build whose text said `no_std`, so its overflow ended the program by a silent
@@ -1849,6 +1937,75 @@ fn workspace_cached_expansion_keeps_macro_spans() {
         }
         written = Some(modified);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A no-op build of a workspace is proved by the stamp the last build left (zust-ws.stamp), without loading a crate:
+// and every input the loading read takes it back. A module's file, a file `include_str!` reads, a variable
+// `option_env!` reads from the process's environment, a file at a place `mod x;` looks, the executable, and a build
+// that fails
+#[test]
+fn workspace_stamp_proves_a_no_op_and_each_input_takes_it_back() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("workspace_stamp");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    let var = format!("ZUST_WS_STAMP_TEST_{}", std::process::id());
+    // (the files written an hour back, as an editor writes them before a build: a file changed while the loading
+    // runs gives no stamp. Each change below another minute back, so its time differs)
+    let mut back = 3600;
+    let mut write = |path: &Path, text: &str| {
+        std::fs::write(path, text).unwrap();
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(back);
+        back -= 60;
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    };
+    write(&dir.join("ws.txt"), "lib lib lib/lib.rs edition=2021\nbin app app.rs lib edition=2021\n");
+    write(&dir.join("lib/lib.rs"), "mod part;\npub fn text() -> String { format!(\"{} {}\", part::PART, include_str!(\"note.txt\").trim()) }\n");
+    write(&dir.join("lib/part.rs"), "pub const PART: &str = \"one\";\n");
+    write(&dir.join("lib/note.txt"), "first\n");
+    write(&dir.join("app.rs"), &format!("fn main() {{\n    println!(\"{{}} {{}}\", lib::text(), option_env!(\"{var}\").unwrap_or(\"unset\"));\n}}\n"));
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let target = dir.join("target");
+    let build = |want: &str, from_stamp: bool, step: &str| {
+        let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+        let rep = session.build_workspace(&crates, &target).unwrap_or_else(|e| panic!("{step}: {e}"));
+        assert_eq!(rep.from_stamp, from_stamp, "{step}: {rep:?}");
+        let (out, err, code) = run(&target.join("app"), &dir, 0);
+        assert_eq!((out.as_str(), code), (format!("{want}\n").as_str(), Some(0)), "{step}: {err}");
+    };
+    build("one first unset", false, "first build");
+    build("one first unset", true, "no-op");
+    write(&dir.join("lib/part.rs"), "pub const PART: &str = \"two\";\n");
+    build("two first unset", false, "a module's file edited");
+    build("two first unset", true, "no-op after it");
+    write(&dir.join("lib/note.txt"), "second\n");
+    build("two second unset", false, "an included file edited");
+    build("two second unset", true, "no-op after it");
+    // SAFETY: the variable is this test's own (its name has the process's id); no other thread reads it
+    unsafe { std::env::set_var(&var, "set") };
+    build("two second set", false, "a variable option_env! reads set");
+    build("two second set", true, "no-op after it");
+    unsafe { std::env::remove_var(&var) };
+    build("two second unset", false, "the variable removed");
+    // (a file where `mod part;` looks besides part.rs: rustc reports both; here the build must look again)
+    std::fs::create_dir_all(dir.join("lib/part")).unwrap();
+    write(&dir.join("lib/part/mod.rs"), "pub const PART: &str = \"three\";\n");
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    let probed = session.build_workspace(&crates, &target);
+    assert!(probed.as_ref().is_err() || !probed.as_ref().unwrap().from_stamp, "a file at a probed place: {probed:?}");
+    std::fs::remove_dir_all(dir.join("lib/part")).unwrap();
+    build("two second unset", false, "the probed file removed");
+    std::fs::remove_file(target.join("app")).unwrap();
+    build("two second unset", false, "the executable removed");
+    build("two second unset", true, "no-op after it");
+    // (a build that fails leaves no stamp: fixing the file back to what it was builds again)
+    write(&dir.join("lib/part.rs"), "pub const PART: &str = 2;\n");
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    assert!(session.build_workspace(&crates, &target).is_err(), "a type error built");
+    assert!(!target.join("zust-ws.stamp").exists());
+    write(&dir.join("lib/part.rs"), "pub const PART: &str = \"two\";\n");
+    build("two second unset", false, "fixed after a failed build");
+    build("two second unset", true, "no-op after it");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

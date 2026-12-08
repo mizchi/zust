@@ -643,7 +643,13 @@ impl Cx<'_> {
                 user && cx.prog.method(sid, if m { "iter_mut" } else { "iter" }).is_some_and(|id| !cx.bk_ret_from(id, 0))
             };
             let by_iter = by_iter.filter(|&(inner, m)| !own_iter_free(self, inner, m));
-            if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0))) {
+            // (not a struct of the program's that derefs to the slice, `a.data.iter_mut()` with `impl DerefMut for
+            // BigDigits` (num-bigint): its deref_mut call borrows the place itself, after this loan would)
+            let user_deref = |cx: &Self, inner: &Expr| {
+                matches!(cx.peek(inner), Some(Ty::Struct(sid)) if cx.vec_fields(sid).is_none()
+                    && cx.prog.method(sid, "iter").is_none() && cx.prog.method(sid, "deref").is_some())
+            };
+            if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0) && !user_deref(self, x.0))) {
                 let t0 = self.bk.call_temps.len();
                 self.bk.recv_deref = true;
                 let lo = self.bk_loan_only(inner, m);
@@ -2282,6 +2288,23 @@ impl Cx<'_> {
                 let v = self.b.ins().iconst(types::I8, matches!(f.as_str(), "sse" | "sse2" | "fxsr") as i64);
                 Ok((Some(v), Ty::Bool))
             }
+            // (x86's unsigned `div` with the dividend in rdx:rax, num-bigint's div_wide: as Rust, a block that divides
+            //  the wide value and assigns the quotient and remainder places, which inference read too)
+            "asm" if let Some(src) = crate::ast_closure::asm_div(g) => {
+                if self.user_code && self.unsafe_ok == 0 && self.mstart.line != 0 {
+                    return err(self.mstart, "use of inline assembly is unsafe and requires unsafe function or block (E0133)");
+                }
+                if self.const_fn || self.const_initializer {
+                    let place = if self.const_fn { "constant functions" } else { "constant initializers" };
+                    return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
+                }
+                if self.prog.target != crate::target::Target::X86_64Linux {
+                    return err(self.mstart, "this inline assembly requires x86-64");
+                }
+                let e = crate::parse::parse_expr_at(&src, self.mbase)?;
+                let e: &Expr = self.keep_expr(e);
+                self.expr(e, None)
+            }
             "asm" => {
                 let Some((effect, operands)) = parse_asm(g, self.mbase) else {
                     return err(self.mstart, "macro `asm!` is not supported");
@@ -2521,20 +2544,34 @@ impl Cx<'_> {
     }
 
     /// Context for a generic function item passed to a call under `?`.
-    fn try_operand_hint(&self, operand: &Expr, output: Ty) -> Option<Ty> {
-        if self.prog.has_param(output) || has_hole(self.prog, output) {
-            return None;
-        }
-        let args = match strip_paren(operand) {
+    fn try_operand_hint(&self, operand: &Expr, output: Option<Ty>) -> Option<Ty> {
+        let operand = strip_paren(operand);
+        let args = match operand {
             Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args,
             _ => return None,
         };
+        let inferred = self.lets.get(&(operand as *const Expr as usize)).copied();
+        if output.is_none() && inferred.is_none() {
+            return None;
+        }
         if !args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic())) {
             return None;
         }
         let Ty::Struct(ret) = self.ret else { return None };
         let base = self.prog.base_of(ret);
-        let args = match self.std_struct_name(ret) {
+        let family = self.std_struct_name(ret);
+        // Inference can resolve the operand's error through a unique `From`
+        // impl. Keep that source type when lowering the generic callback.
+        if family == "Result"
+            && let Some(ty @ Ty::Struct(id)) = inferred
+            && self.prog.base_of(id) == base
+            && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
+            && output.is_none_or(|want| self.prog.structs[id as usize].args.first() == Some(&want))
+        {
+            return Some(ty);
+        }
+        let output = output.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))?;
+        let args = match family {
             "Result" => vec![output, Ty::Param(crate::program::HOLE)],
             "Option" => vec![output],
             _ => return None,
@@ -2567,7 +2604,7 @@ impl Cx<'_> {
             let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
             return self.expr(expression, Some(output));
         }
-        let operand_hint = expected.and_then(|output| self.try_operand_hint(texpr, output));
+        let operand_hint = self.try_operand_hint(texpr, expected);
         let Some(place) = self.scrutinee_as(texpr, operand_hint)? else {
             return Ok((None, Ty::Never));
         };
@@ -2962,7 +2999,7 @@ impl Cx<'_> {
             }
         }
         // `Vec::from(x)`: std's `From` impls for Vec, by x's type
-        if name == "from" && n >= 2 && p.segs[n - 2].name == "Vec" && cargs.len() == 1 && !self.prog.index.contains_key("Vec::from") {
+        if name == "from" && n >= 2 && p.segs[n - 2].name == "Vec" && cargs.len() == 1 && self.std_vec_from(self.peek(&cargs[0])) {
             // (the type a `let` writes: inference makes `[foo]`'s elements fn pointers as well)
             let written = if self.ann_init == c as *const Expr as usize { expected } else { None };
             // (`Vec::<u8>::from(x)`: x's elements must be u8s)
@@ -3318,12 +3355,8 @@ impl Cx<'_> {
             }
             false
         };
-        // (`Cow::Borrowed(s)` on a `Cow<str>`: prelude's `__CowStr`, whose variants are in the same order; not through an
-        // alias of another Cow, `type Bytes = Cow<'static, [u8]>;`)
-        if let (Ty::Struct(x), Some(&cow), Some(&cs)) = (t, self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr")) {
-            if x == cs && self.prog.base_of(sid) == cow {
-                return if other_alias() { None } else { Some((cs, vi)) };
-            }
+        if let Some(target) = self.prog.specialized_cow_variant(sid, Some(t)) {
+            return if other_alias() { None } else { Some((target, vi)) };
         }
         match t {
             Ty::Struct(x) if self.prog.base_of(x) == self.prog.base_of(sid) => {
@@ -3608,9 +3641,10 @@ impl Cx<'_> {
             self.lifetime_args(&sig0, tf, false)?;
         }
         let mut sol = self.turbofish_sol(&sig0, tf)?;
-        // (a trait's default fn through a type: `S::f`)
+        // A trait's default function item takes Self from the qualified type.
         if sig0.trait_of.is_some() && sol.first() == Some(&None) {
-            if let Some(t) = owner.or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
+            let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
+            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }
@@ -3762,6 +3796,38 @@ impl Cx<'_> {
         }
         if q.is_none() && let Some(ci) = self.prog.root_const(p) {
             return self.const_value(e, ci, _expected);
+        }
+        // Preserve the bound's conversion when `T::Assoc::from` is passed as a callback.
+        if q.is_none() && matches!(p.segs.as_slice(), [_, _, member] if member.name == "from")
+            && let Some(qualified) = self.bound_path(e, &[])
+        {
+            let qualified = self.keep_expr(qualified);
+            return self.path_value(qualified, _expected);
+        }
+        if let (Some(owner), [conversion, member]) = (q, p.segs.as_slice())
+            && conversion.name == "From" && member.name == "from" && member.args.is_empty()
+            && !self.prog.user_traits.contains("From")
+            && let [GArg::Ty(source)] = conversion.args.as_slice()
+            && let (Ok(source), Ok(target)) = (self.parse_ty(source), self.parse_ty(owner))
+            && !self.prog.has_param(source) && !self.prog.has_param(target)
+        {
+            let function = if source == target {
+                self.prog.index.get("__core_identity").copied()
+            } else {
+                self.trait_candidate_where(&format!("{}::from", self.ty_key(target)), "From", |id| {
+                    let signature = &self.prog.sigs[id as usize];
+                    let mut types = vec![None; signature.generics.len()];
+                    matches!(signature.params.as_slice(), [arg] if self.prog.match_ty_exact(*arg, source, &mut types))
+                        && self.prog.match_ty_exact(signature.ret, target, &mut types)
+                })
+            };
+            if let Some(id) = function {
+                let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                    params: vec![source], ret: target,
+                }));
+                self.fn_value_bound = None;
+                return self.fn_value(e, id, Some(signature));
+            }
         }
         // Treat `Self::Assoc::VALUE` and `T::Assoc::VALUE` as constants of the projected type.
         // The qualified path keeps the type arguments needed to instantiate a constant's initializer.
