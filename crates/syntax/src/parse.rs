@@ -100,11 +100,18 @@ fn invalid_escape(src: &str, slash: usize, line: u32, line_start: usize, quote: 
         _ => {
             let escaped = src[slash + 1..].chars().next().unwrap();
             let col = src[line_start..slash].chars().count() + 2;
-            return Some(format!("{line}:{col}: unknown character escape: `{}`", escaped.escape_default()));
+            let kind = if prefix == b'b' { "byte" } else { "character" };
+            return Some(format!("{line}:{col}: unknown {kind} escape: `{}`", escaped.escape_default()));
         }
     };
     let col = src[line_start..slash].chars().count() + 1;
     Some(format!("{line}:{col}: {message}"))
+}
+
+fn byte_literal_error(src: &str, start: usize, end: usize, kind: &str) -> Option<String> {
+    let at = start + src.as_bytes()[start..end].iter().position(|byte| !byte.is_ascii())?;
+    let pos = pos_at(src, at, Pos { line: 1, col: 0 });
+    Some(format!("{}:{}: non-ASCII character in {kind}", pos.line, pos.col + 1))
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
@@ -199,6 +206,9 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
             if i >= b.len() {
                 return Err(format!("{tline}:{}: unterminated string", col + 1));
             }
+            if c == b'b' && let Some(error) = byte_literal_error(src, start, i, "byte string literal") {
+                return Err(error);
+            }
             i += 1;
             i = skip_suffix(src, i);
             kind = TokKind::Lit;
@@ -226,6 +236,9 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
                 }
                 i += 1;
             }
+            if c == b'b' && let Some(error) = byte_literal_error(src, start, i, "raw byte string literal") {
+                return Err(error);
+            }
             i = skip_suffix(src, i);
             kind = TokKind::Lit;
         } else if c == b'\'' || (c == b'b' && b.get(i + 1) == Some(&b'\'')) {
@@ -235,6 +248,12 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
             let c1 = it.next();
             let c2 = it.next();
             if c == b'b' || c1 == Some('\\') || (c1.is_some() && c2 == Some('\'')) {
+                if c2 == Some('\'') && let Some(unescaped @ ('\'' | '\n' | '\r' | '\t')) = c1 {
+                    let kind = if c == b'b' { "byte" } else { "character" };
+                    let col = q - start + col as usize + 2;
+                    let shown = if unescaped == '\'' { "'".to_owned() } else { unescaped.escape_default().to_string() };
+                    return Err(format!("{tline}:{col}: {kind} constant must be escaped: `{shown}`"));
+                }
                 i = q + 1;
                 while i < b.len() && b[i] != b'\'' {
                     if b[i] == b'\\' {
@@ -246,10 +265,12 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
                 // (no closing quote before the end: `b'` or `'\` as the source's last characters)
-                // (no closing quote before the end: `b'` or `'\` as the source's last characters)
                 if i >= b.len() {
                     let what = if c == b'b' { "unterminated byte constant (E0763)" } else { "unterminated character literal (E0762)" };
                     return Err(format!("{tline}:{}: {what}", col + 1));
+                }
+                if c == b'b' && let Some(error) = byte_literal_error(src, start, i, "byte literal") {
+                    return Err(error);
                 }
                 i += 1;
                 i = skip_suffix(src, i);

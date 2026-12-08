@@ -444,6 +444,21 @@ fn main() {
 }
 
 #[test]
+fn byte_literals_reject_unescaped_non_ascii() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(r#"fn main() { let _ = b'\xE9'; let _ = b"\xE9"; let _ = br"abc"; let _ = "é"; }"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (literal, kind, line) in [
+        ("b'é'", "byte literal", 1),
+        ("b\"\né\"", "byte string literal", 2),
+        ("br#\"\né\"#", "raw byte string literal", 2),
+    ] {
+        let diagnostics = check(&format!("fn main() {{ let _ = {literal}; }}"));
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(&format!("non-ASCII character in {kind}"))), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn nested_shared_closure_requires_fn() {
     let source = r#"
 fn accept<F: Fn(&str) -> usize>(_: F) {}

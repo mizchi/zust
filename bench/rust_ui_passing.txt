@@ -6333,6 +6333,7 @@ compile-fail	parser/attribute/attr-stmt-expr-attr-bad.rs
 compile-fail	parser/attribute/attr-with-a-semicolon.rs
 compile-fail	parser/attribute/attribute-with-no-generics-in-parameter-list.rs
 compile-fail	parser/attribute/attrs-after-extern-mod.rs
+compile-fail	parser/bad-char-literals.rs
 compile-fail	parser/bad-crate-name.rs
 compile-fail	parser/bad-escape-suggest-raw-string.rs
 compile-fail	parser/bad-fn-ptr-qualifier.rs
@@ -6360,6 +6361,7 @@ check-pass	parser/bounds-obj-parens.rs
 compile-fail	parser/brace-in-let-chain.rs
 compile-fail	parser/break-in-unlabeled-block-parenthesized.rs
 compile-fail	parser/break-in-unlabeled-block.rs
+compile-fail	parser/byte-literals.rs
 compile-fail	parser/byte-string-literals.rs
 compile-fail	parser/cast-angle-bracket-precedence.rs
 compile-fail	parser/cfg-keyword-lifetime.rs
@@ -8755,6 +8757,7 @@ compile-fail	suggestions/missing-lt-for-hrtb.rs
 compile-fail	suggestions/missing-semicolon.rs
 compile-fail	suggestions/missing-trait-item.rs
 compile-fail	suggestions/move-generic-to-trait-in-method-with-params.rs
+compile-fail	suggestions/multibyte-escapes.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_continuous_arities.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_discontinuous_arities.rs
 compile-fail	suggestions/mut-ref-reassignment.rs
