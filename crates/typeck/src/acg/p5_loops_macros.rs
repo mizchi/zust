@@ -2282,6 +2282,23 @@ impl Cx<'_> {
                 let v = self.b.ins().iconst(types::I8, matches!(f.as_str(), "sse" | "sse2" | "fxsr") as i64);
                 Ok((Some(v), Ty::Bool))
             }
+            // (x86's unsigned `div` with the dividend in rdx:rax, num-bigint's div_wide: as Rust, a block that divides
+            //  the wide value and assigns the quotient and remainder places, which inference read too)
+            "asm" if let Some(src) = crate::ast_closure::asm_div(g) => {
+                if self.user_code && self.unsafe_ok == 0 && self.mstart.line != 0 {
+                    return err(self.mstart, "use of inline assembly is unsafe and requires unsafe function or block (E0133)");
+                }
+                if self.const_fn || self.const_initializer {
+                    let place = if self.const_fn { "constant functions" } else { "constant initializers" };
+                    return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
+                }
+                if self.prog.target != crate::target::Target::X86_64Linux {
+                    return err(self.mstart, "this inline assembly requires x86-64");
+                }
+                let e = crate::parse::parse_expr_at(&src, self.mbase)?;
+                let e: &Expr = self.keep_expr(e);
+                self.expr(e, None)
+            }
             "asm" => {
                 let Some((effect, operands)) = parse_asm(g, self.mbase) else {
                     return err(self.mstart, "macro `asm!` is not supported");

@@ -3340,7 +3340,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_isqrt128");
         }
     };
-    let mut wide_ops = need.contains("i128") || need.contains("u128");
+    // (and x86's `div` by inline assembly, divided as a 128-bit value: ast_closure::asm_div)
+    let mut wide_ops = need.contains("i128") || need.contains("u128") || sc.has_text("asm!") && sc.has_text("div");
     if wide_ops {
         wide(&mut need);
     }

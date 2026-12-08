@@ -69,6 +69,32 @@ pub fn __core_drop<T>(_x: T) {}
 // `std::hint::black_box(x)`: 値をそのまま返す (最適化はしないので何もしなくてよい)
 // `std::hint::spin_loop()`: a hint to the processor in a busy-wait loop; nothing to do here
 pub fn __core_spin_loop() {}
+// core::arch::x86_64's (and x86's) add with carry and subtract with borrow (num-bigint's adc / sbb): a carry in that
+// is not 0 counts as 1, as the processor's flag; the result is written through `out`, the carry out returned, 0 or 1
+pub fn __core__addcarry_u64(c_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u64);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__addcarry_u32(c_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u32);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__subborrow_u64(b_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u64);
+    *out = d;
+    (b1 | b2) as u8
+}
+pub fn __core__subborrow_u32(b_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u32);
+    *out = d;
+    (b1 | b2) as u8
+}
 /// std::convert::identity
 pub fn __core_identity<T>(x: T) -> T {
     x
