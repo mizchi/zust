@@ -611,11 +611,22 @@ fn infer_block(
     }
     // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
     let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
-    let into_bound = generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
+    // (or `x: impl Into<X>`, the unnamed parameter's bounds as written)
+    let into_bound = generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")))
+        || params.iter().any(|(_, t)| matches!(t, PTy::Impl(_)));
     for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
-        let (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) = (p, pty) else { continue };
-        let [seg] = &tp.segs[..] else { continue };
-        let Some((_, bs)) = generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+        let bs: Vec<String> = match (p, pty) {
+            (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) => {
+                let [seg] = &tp.segs[..] else { continue };
+                let Some((_, bs)) = generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+                bs.clone()
+            }
+            (Pat::Ident(_, _, _, None), PTy::Impl(ib)) => match crate::ast_summary::bound_names(ib) {
+                Ok(bs) => bs,
+                Err(_) => continue,
+            },
+            _ => continue,
+        };
         let targets: Vec<Ty> = bs
             .iter()
             .filter_map(|b| {
