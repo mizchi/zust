@@ -5716,7 +5716,10 @@ impl Cx<'_> {
                         }),
                         _ => false,
                     };
-                    if !self.prog.has_param(t) && (inherent || self.prog.multi_trait_methods.contains(m.as_str())) {
+                    let on_type = by_ty(t, m);
+                    // A blanket impl can provide the bound's function without
+                    // recording the function on this concrete type.
+                    if !self.prog.has_param(t) && (inherent || on_type.is_none() || self.prog.multi_trait_methods.contains(m.as_str())) {
                         // (the fn's own bounds: `root`, also for a body inlined into another)
                         let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|x| x.0 == *g)).map(|x| x.1.clone()).unwrap_or_default();
                         for b in &bounds {
@@ -5739,7 +5742,7 @@ impl Cx<'_> {
                         }
                     }
                     let method = &p.segs[1].name;
-                    if let Some(mut i) = by_ty(t, method) {
+                    if let Some(mut i) = on_type {
                         // A default trait body can call impls for distinct instances of the same type.
                         if g == "Self" {
                             i = self.prog.fn_for_self_ty(i, t);
