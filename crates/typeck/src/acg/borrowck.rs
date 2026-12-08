@@ -415,6 +415,10 @@ pub struct Bk {
     /// what the pin holds, in the closure's sources, by that local: what the future holds. A result that cannot hold
     /// the closure holds that, as a poll result does, not the pin's loan of the future
     pub confined_pin: HashMap<u32, Option<u32>>,
+    /// Of a `for` loop's iterator whose sources hold loans of confined closures (`args.iter().filter(|a| ..
+    /// self.use_long ..)`): a hidden local that holds the rest, what its items may hold. A `next()` result that
+    /// cannot hold a closure holds that, not the iterator (bk_iter_items)
+    pub iter_items: HashMap<u32, u32>,
     /// The use in a closure's body of the place a capture loan borrows itself (the first, not a part's: `p` of
     /// `println!("{:?}", p)` where `p.x += 5` makes the loan mutable), by the loan: where rustc reports its E0597
     pub cap_path_at: HashMap<u32, Sp>,
@@ -3155,7 +3159,10 @@ impl Cx<'_> {
         // (a scrutinee that cannot hold a closure, as a `let` of it (bk_def_named): not what the closures whose
         // results hold no reference borrow (Bk::confined): `if let Some(out) = block_on(poll_fn(|cx| ..))`)
         if self.bk_any_confined() && !super::is_place_expr(e) && scrut_t.is_some_and(|t| holds_no_closure(self.prog, t)) {
-            srcs = srcs.into_iter().filter_map(|s| self.bk_unconfined(s)).collect();
+            srcs = srcs.into_iter().filter_map(|s| match s {
+                Src::Local(l) if self.bk.iter_items.contains_key(&l) => Some(Src::Local(self.bk.iter_items[&l])),
+                s => self.bk_unconfined(s),
+            }).collect();
         }
         // (`match &s { B::Owned(v) => v, .. }` with `s: &B`: a pattern that does not bind the whole goes through both
         // references, so its bindings reborrow `*s` as when `s` is matched (rustc's `&**tmp`), not the loan of s, which
@@ -3384,6 +3391,28 @@ impl Cx<'_> {
         r
     }
 
+    /// A `for` loop's iterator, the local `name`, holds srcs: when some are loans of closures whose results hold no
+    /// reference (Bk::confined, a `filter` predicate's captures), what its items may hold is the rest, in a hidden
+    /// local (Bk::iter_items) the loop's `next()` results hold when they cannot hold a closure: `for &arg in
+    /// args.iter().filter(|a| show(self.use_long, a)) { v.push(arg) }` then `self.f(&mut ..)` (clap's write_args)
+    pub(crate) fn bk_iter_items(&mut self, name: &str, srcs: &[Src]) {
+        if !self.bk_on() || !self.bk_any_confined() {
+            return;
+        }
+        let Some(it) = self.bk_local_of(name) else { return };
+        let items: Vec<Src> = srcs.iter().copied().filter_map(|s| self.bk_unconfined(s)).collect();
+        if items.len() == srcs.len() && items.iter().zip(srcs).all(|(a, b)| a == b) {
+            return;
+        }
+        let id = self.bk.locals.len() as u32;
+        let ty = self.bk.locals[it as usize].ty;
+        self.bk.locals.push(Local { name: TEMP.to_string(), ty, copy: false, refs: true, mutable: None, decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
+        self.bk_ev(Ev::Def(id, items));
+        self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
+        self.bk.iter_items.insert(it, id);
+    }
+
     pub(crate) fn bk_local_of(&self, name: &str) -> Option<u32> {
         let (loc, _) = self.lookup(name)?;
         self.bk.by_loc.get(&loc).copied()
@@ -3458,6 +3487,15 @@ impl Cx<'_> {
                 // that must still be there, as std's guards (no `#[may_dangle]`))
                 if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "StrDrain") {
                     return true;
+                }
+                // (one of the prelude's containers that owns its elements behind a pointer (`Vec`, `Rc`, `HashMap`)
+                // has a `Drop`: its elements' drop check, as std's `#[may_dangle]`. One without (a slice's `Iter`,
+                // `Windows`, `NonNull`) only points at them: also by its own fields (`self.args.iter().position(..)`
+                // holds no loan through its drop, whatever drops `Arg` has). A marker with no field (`PhantomData<T>`)
+                // as T)
+                if prelude && !prog.impls.contains(&(base, "Drop".to_string())) && !(sd.fields.is_empty() && sd.variants.is_empty()) {
+                    return sd.args.iter().any(|&a| self.dropck(a, depth + 1))
+                        && (sd.fields.iter().any(|f| self.dropck(f.1, depth + 1)) || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.dropck(f.1, depth + 1))));
                 }
                 if prelude || prog.closure_of_struct.contains_key(&base) {
                     return sd.args.iter().any(|&a| self.dropck(a, depth + 1));

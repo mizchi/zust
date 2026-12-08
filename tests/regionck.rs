@@ -10663,3 +10663,23 @@ fn part120_mut_refs_moved_by_loops_and_trait_paths() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part120_placeholder_checks_of_fns_calling_lifetime_bounded_fns() {
+    // (the placeholder checks part 119 widened to generic fns calling a fn that bounds a type parameter by any lifetime
+    // (url's dependencies, each accepted by rustc 1.97): not a fn with a const parameter, whose body reads `N`; not a
+    // trait's default method calling the trait's own method, of which only an impl bounds a parameter by 'static; and of
+    // one with no instance, only what a type parameter must outlive, not its bound methods' results)
+    const E0310: &str = "may not live long enough (it must outlive `'static`) (E0310)";
+    let need = "pub fn need<'a, T: 'a>(t: T) -> T { t }\n";
+    let konst = format!("{need}pub struct Str<const N: usize> {{ bytes: [u8; N] }}\nimpl<const N: usize> Str<N> {{\n    pub fn len(&self) -> usize {{ need(self.bytes.len()) }}\n    pub fn cap(&self) -> usize {{ need(N) }}\n}}\npub fn sum<const N: usize>(src: &[u8; N]) -> u32 {{ let mut out = 0u32; let mut i = 0; while i < N {{ out += src[i] as u32; i += 1; }} need(out) }}\n");
+    let encode = "pub unsafe trait VarULE: 'static { fn as_bytes(&self) -> &[u8]; }\nunsafe impl VarULE for [u8] { fn as_bytes(&self) -> &[u8] { self } }\npub unsafe trait Encode<T: VarULE + ?Sized> {\n    fn as_slices<R>(&self, cb: impl FnOnce(&[&[u8]]) -> R) -> R;\n    fn len(&self) -> usize { self.as_slices(|s| s.iter().map(|x| x.len()).sum()) }\n}\nunsafe impl<T: VarULE + ?Sized> Encode<T> for T {\n    fn as_slices<R>(&self, cb: impl FnOnce(&[&[u8]]) -> R) -> R { cb(&[T::as_bytes(self)]) }\n}\nunsafe impl<T: Copy + 'static> Encode<[u8]> for Vec<T> {\n    fn as_slices<R>(&self, cb: impl FnOnce(&[&[u8]]) -> R) -> R { cb(&[&[self.len() as u8]]) }\n}\n".to_string();
+    let into = format!("{need}pub struct Cp(u32);\nimpl From<Cp> for u32 {{ fn from(c: Cp) -> u32 {{ c.0 }} }}\npub fn deconstruct<T: Into<u32> + Copy>(b: &T) -> u32 {{ need((*b).into()) }}\npub fn pick<T: Into<u32> + Copy>(v: &[T], i: usize) -> Cp {{ Cp(need(v[i].into())) }}\n");
+    // (still reported: a `move` closure that holds the parameter, given a fn that requires 'static of it)
+    let static_closure = "trait Test { fn test(&self) -> u32; }\nfn needs<F: FnOnce() + 'static>(f: F) { f() }\npub fn n<T: Into<u32> + Copy>(b: &T) -> u32 { (*b).into() }\nfn bad<T: Test>(t: T) { needs(move || { t.test(); }); }\n".to_string();
+    let concrete_mismatch = "trait Test { fn test(&self) -> u32; }\nfn needs<F: FnOnce() + 'static>(f: F) { f() }\nfn bad<T: Test>(t: T) { let _: String = 1; needs(move || { t.test(); }); }\n".to_string();
+    let cases = [(konst, None), (encode, None), (into, None), (static_closure, Some((4, E0310))),
+        (concrete_mismatch, Some((3, "mismatched types: expected `String`, found `i32`")))];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}

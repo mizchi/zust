@@ -32,6 +32,7 @@ mod ffi;
 mod lifetimes;
 mod parens;
 mod receiver;
+mod sized_bounds;
 #[cfg(feature = "build")]
 pub use build::*;
 
@@ -13135,12 +13136,29 @@ fn scope_end(b: &[u8], mut i: usize) -> usize {
 /// Where a part of a fn's signature starts in its item's text, as rustc points at it: `f` the signature (after the
 /// attributes), `p{i}` the `i`th parameter (a receiver itself, another parameter's type), `r` the result's type
 fn sig_part(text: &str, part: &str) -> Option<usize> {
-    if part == "array length" || part.starts_with("discriminant ") {
-        use crate::parse::{ItemKind, Ty};
+    if part.starts_with("array length") || part.starts_with("discriminant ") {
+        use crate::parse::{Fields, ItemKind, Ty};
+        fn field_length<'a>(fields: &'a Fields, name: &str) -> Option<&'a Expr> {
+            let ty = match fields {
+                Fields::Named(fields) => &fields.iter().find(|(field, _)| field == name)?.1,
+                Fields::Tuple(fields) => fields.get(name.parse::<usize>().ok()?)?,
+                Fields::Unit => return None,
+            };
+            let Ty::Array(_, length) = ty else { return None };
+            Some(length)
+        }
         let file = crate::parse::parse_file(text).ok()?;
         let [item] = file.items.as_slice() else { return None };
         let expression = match (&item.kind, part) {
             (ItemKind::Const(_, Some(Ty::Array(_, len)), _) | ItemKind::Static(_, _, Ty::Array(_, len), _), "array length") => len.as_ref(),
+            (ItemKind::Struct(_, _, fields) | ItemKind::Union(_, _, fields), part) => {
+                field_length(fields, part.strip_prefix("array length in field ")?)?
+            }
+            (ItemKind::Enum(_, _, variants), part) if let Some(field) = part.strip_prefix("array length in variant ") => {
+                let (variant, field) = field.split_once(' ')?;
+                let (_, fields, _) = variants.iter().find(|(name, _, _)| name == variant)?;
+                field_length(fields, field)?
+            }
             (ItemKind::Enum(_, _, variants), part) => {
                 let variant = part.strip_prefix("discriminant ")?;
                 let (_, _, discriminant) = variants.iter().find(|(name, _, _)| name == variant)?;
@@ -17503,10 +17521,13 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
     // tell (suggestions/suggest-impl-trait-lifetime.rs))
     // (or by another lifetime, `F: 'a` of a method of `impl<'a> Foo<'a>`: a closure that holds a parameter of the
     // caller's must outlive the region the call gives 'a (E0311, suggestions/lifetimes/missing-lifetimes-in-signature-2.rs))
+    // (not a trait impl's method: a call through a bound is the trait's declaration, whose own bounds are the ones
+    // required (`self.encode_var_ule_as_slices(..)` in EncodeAsVarULE's defaults is not ZeroVec's, of an impl whose
+    // `T: AsULE` is 'static, zerovec), and a call of the impl's on a concrete type is checked with its instance)
     let mut static_fns: Vec<&str> = (0..p.names.len())
         .filter(|&i| {
             let sig = &p.sigs[i];
-            (sig.regions.as_deref().is_some_and(|r| !r.ty_outlives.is_empty()) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with('\'') && b != "'_")))
+            sig.impl_trait.is_none() && (sig.regions.as_deref().is_some_and(|r| !r.ty_outlives.is_empty()) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with('\'') && b != "'_")))
                 && p.item_of[i].is_some_and(|ii| ii < p.prelude_from)
         })
         .map(|i| {
@@ -17528,6 +17549,15 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         {
             continue;
         }
+        // (a fn with a const parameter: a placeholder stands for a type, not for the value its body reads (`N` of
+        // `impl<const N: usize> TinyAsciiStr<N>`, "cannot find value `N`" in tinystr / zerovec). Checked with its
+        // instances only)
+        if sig.generics.iter().any(|(_, bs)| const_parameter_bound(bs)) {
+            if !wanted() {
+                continue;
+            }
+            skipped = true;
+        }
         // (a fn of which instances are made: checked with them. Unless every instance gives a `Copy` type for a
         // parameter its bounds do not make `Copy` (`dup(1u32)` of `fn dup<T>(x: T) -> (T, T) { (x, x) }`): those hide
         // what moving a T does, so the body is checked with placeholders too)
@@ -17545,7 +17575,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                     }))
         };
-        let (recheck, recheck_static, recheck_env) = match made.get(&(id as u32)) {
+        let (recheck, mut recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -17677,6 +17707,12 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             }
             skipped = true;
         }
+        // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
+        // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
+        // "expected PotentialCodePoint, found T" in icu_collections))
+        if calls_bound && !skipped {
+            recheck_static = true;
+        }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
         // the placeholder's too, marked `&` (only placeholder_method reads them: `v.t(..)` of `v: &V`, Self = &V))
         let ref_bounds = |n: &str| -> Vec<String> {
@@ -17711,7 +17747,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 g.recheck.insert(iid);
             }
             if recheck_static {
-                g.recheck_static.insert(iid);
+                g.recheck_static.insert(iid, made.contains_key(&(id as u32)));
             }
             if recheck_env {
                 g.recheck_env.insert(iid);
@@ -22220,6 +22256,10 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
         };
         let n = match t {
             Ty::Param(i) => gens.get(i as usize).copied().unwrap_or_default().to_owned(),
+            Ty::Slice(elem) => match *elem {
+                Ty::Param(i) if (i as usize) < gens.len() => format!("[{}]", gens[i as usize]),
+                _ => crate::traits::display_ty(prog, t),
+            },
             t => crate::traits::display_ty(prog, t),
         };
         format!("the size for values of type `{n}` cannot be known at compilation time (E0277)")
@@ -22250,21 +22290,88 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             }
         }
     }
-    // (the first declaration of each trait of the program's, by name: built at the first impl of a trait. A search of
-    // every summary for each impl was quadratic in a program of many impls)
-    let mut decl_of: Option<FxMap<&str, usize>> = None;
+    let mut trait_arguments = sized_bounds::TraitArguments::new(prog, src, items, &sums[..(prog.prelude_from as usize).min(sums.len()).min(items.len())]);
     let mut unsized_fn_params = None;
     let mut sized_trait_bounds: FxMap<&str, bool> = FxMap::default();
-    let trait_declarations = || {
-        let mut declarations = FxMap::default();
-        for (index, summary) in sums[..user.min(sums.len())].iter().enumerate() {
-            if let Some(name) = summary.trait_decl.as_deref() {
-                declarations.entry(name).or_insert(index);
-            }
-        }
-        declarations
+    let at = |item: &SrcItem, pos: Option<crate::parse::Pos>, message: String| {
+        let pos = pos.unwrap_or_default();
+        format!("{}:{}: {message}", item.line + (pos.line as usize).saturating_sub(1), pos.col + 1)
+    };
+    let self_is_sized = |bounds: &[String], decls: &FxMap<&str, usize>| {
+        implies_sized(bounds) || bounds.iter().any(|b| trait_self_implies_sized(src, items, decls, b, &implies_sized))
     };
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        if sm.trait_decl.is_some() && sm.trait_generics.iter().any(|(name, _)| matches!(name.as_str(), "#supers" | crate::types::LT_SUPERS)) {
+            use crate::parse::ItemKind as Parsed;
+            let item = &items[ii];
+            let raw = &src[item.start..item.end];
+            if let Some(parsed) = sized_bounds::parse_trait(item, raw)
+                && let Some(Parsed::Trait(_, generics, supers, _)) = parsed.items.first().map(|item| &item.kind)
+            {
+                let mut names = vec!["Self"];
+                names.extend(sm.trait_generics.iter().filter(|(n, _)| !n.starts_with('#')).map(|(n, _)| n.as_str()));
+                let self_bounds: Vec<_> = supers.iter().chain(generics.preds.iter()
+                    .filter(|(t, _)| sized_bounds::param_named(t, "Self")).flat_map(|(_, bs)| bs)).cloned().collect();
+                let bounds = crate::ast_summary::bound_names(&self_bounds).unwrap_or_default();
+                let self_may = !self_is_sized(&bounds, trait_arguments.declarations());
+                let param_may = |t: Ty| match t {
+                    Ty::Param(0) => self_may,
+                    Ty::Param(n) => sm.trait_generics.iter().find(|(param, _)| names.get(n as usize) == Some(&param.as_str()))
+                        .is_some_and(|(param, bounds)| !implies_sized(bounds) && sized_bounds::param_is_relaxed(generics, param)),
+                    _ => false,
+                };
+                let may = |t| prog.maybe_unsized_with(t, &param_may);
+                if let Some((pos, bad)) = trait_arguments.bounds(&self_bounds, Some(Ty::Param(0)), &names, &may) {
+                    return Some(at(item, Some(pos), size_msg(bad, &names)));
+                }
+            }
+        }
+        if let Some((_, sig)) = sm.fns.iter().find(|(_, sig)| {
+            use crate::types::{IMPL_RET, OPAQUE_FROM, OPAQUE_NESTED, OPAQUE_RET, TySyn};
+            sig.ret_from & (OPAQUE_FROM | 1 << 63) == OPAQUE_FROM
+                || matches!(&sig.ret, TySyn::Named(n) if matches!(n.as_str(), IMPL_RET | OPAQUE_RET))
+                || matches!(&sig.ret, TySyn::App(n, _) if n == OPAQUE_NESTED)
+        }) {
+            let item = &items[ii];
+            let raw = &src[item.start..item.end];
+            if raw.contains('<') {
+                let decl = fn_body_start(raw).map_or(std::borrow::Cow::Borrowed(raw), |b| std::borrow::Cow::Owned(format!("{};", &raw[..b])));
+                if let Ok(parsed) = crate::parse::parse_trait_member(&decl)
+                    && let Some(crate::parse::ItemKind::Fn(parsed, _)) = parsed.items.first().map(|i| &i.kind)
+                    && let Some(ret) = &parsed.ret
+                {
+                    let names: Vec<_> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
+                    let self_may = sig.trait_of.is_some() && sig.generics.first().is_some_and(|(n, bounds)| {
+                        n == "Self" && !self_is_sized(bounds, trait_arguments.declarations())
+                    });
+                    let param_may = |t| matches!(t, Ty::Param(i) if (i == 0 && self_may) || sig.generics.get(i as usize)
+                        .is_some_and(|(n, b)| sig.own_unsized.contains(n) && !implies_sized(b)));
+                    let may = |t| prog.maybe_unsized_with(t, &param_may);
+                    if let Some((pos, bad)) = trait_arguments.ty(ret, &names, &may) {
+                        return Some(at(item, pos, size_msg(bad, &names)));
+                    }
+                }
+            }
+        }
+        if let ItemKind::ImplMember(header) = items[ii].kind
+            && !sm.assocs.is_empty()
+            && let Some(tr) = sums.get(header as usize).and_then(|sm| sm.impl_trait.as_deref())
+        {
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            for assoc in &sm.assocs {
+                // The trait solver's ordinary associated-type checks do not visit GAT values.
+                if !assoc.generics.iter().any(|n| n == "#gat") || !prog.assoc_bounds.get(&(tr.to_owned(), assoc.name.clone()))
+                    .is_some_and(|bounds| bounds.iter().any(|b| b == "Sized"))
+                {
+                    continue;
+                }
+                let names: Vec<_> = assoc.generics.iter().map(String::as_str).filter(|n| !n.starts_with('#')).collect();
+                if let Ok(value) = prog.resolve_g(&assoc.value, &names) && prog.maybe_unsized(value) {
+                    return Some(at(&items[ii], None, size_msg(value, &names)));
+                }
+            }
+        }
         if let ItemKind::TraitMember(_) = items[ii].kind {
             for (_, sig) in &sm.fns {
                 if !sig.has_body {
@@ -22288,7 +22395,7 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                 if implies_sized(bounds) {
                     continue;
                 }
-                let decls = decl_of.get_or_insert_with(trait_declarations);
+                let decls = trait_arguments.declarations();
                 if bounds.iter().any(|bound| {
                     *sized_trait_bounds.entry(bound).or_insert_with(|| {
                         trait_self_implies_sized(src, items, decls, bound, &implies_sized)
@@ -22326,31 +22433,18 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                 let head = if raw.contains("?Sized") { header_text(&blank_comments(raw)).to_string() } else { String::new() };
                 let param_may = |t: Ty| matches!(t, Ty::Param(i) if sm.impl_generics.get(i as usize).is_some_and(|(n, bounds)| maybe_unsized(&head, n) && !implies_sized(bounds)));
                 let may = |t: Ty| prog.maybe_unsized_with(t, &param_may);
-                for t in std::iter::once(st).chain(sm.impl_trait_args.iter()) {
-                    let Ok(t) = prog.resolve_g(t, &gn) else { continue };
+                let self_ty = prog.resolve_g(st, &gn).ok();
+                let args: Vec<_> = sm.impl_trait_args.iter().map(|t| prog.resolve_g(t, &gn).ok()).collect();
+                for t in self_ty.iter().copied().chain(args.iter().flatten().copied()) {
                     if let Some(b) = prog.sized_wf_with(t, &may, 0) {
                         return Some(format!("{}:1: {}", items[ii].line, size_msg(b, &gn)));
                     }
                 }
-                if sm.impl_trait_args.is_empty() {
-                    continue;
-                }
-                // (a trait argument that may be unsized for a parameter of the program's trait not declared `?Sized`:
-                // `impl<T: ?Sized> Tr<T> for ()` with `trait Tr<T> {}`)
-                let tr = sm.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-                let tr = tr.map(|t| t.rsplit("::").next().unwrap_or(t));
-                let decls = decl_of.get_or_insert_with(trait_declarations);
-                if let Some((di, d)) = tr.and_then(|tr| decls.get(tr)).map(|&di| (di, &sums[di])) {
-                    let tparams: Vec<&String> = d.trait_generics.iter().map(|g| &g.0).filter(|g| !g.starts_with('#') && *g != "Self").collect();
-                    // (the arguments written fill the leading parameters: the rest have defaults, `trait Tr<T, U = ()>`)
-                    if sm.impl_trait_args.len() <= tparams.len() {
-                        let dhead = || header_text(&blank_comments(src.get(items[di].start..items[di].end).unwrap_or(""))).to_string();
-                        for (k, a) in sm.impl_trait_args.iter().enumerate() {
-                            let Ok(a) = prog.resolve_g(a, &gn) else { continue };
-                            if may(a) && !maybe_unsized(&dhead(), tparams[k]) {
-                                return Some(format!("{}:1: {}", items[ii].line, size_msg(a, &gn)));
-                            }
-                        }
+                if let Some(tr) = sm.impl_trait.as_deref() {
+                    let tr = tr.split('<').next().unwrap_or(tr).trim();
+                    let tr = tr.rsplit("::").next().unwrap_or(tr);
+                    if let Some(bad) = trait_arguments.first_unsized(tr, self_ty, args, &may) {
+                        return Some(at(&items[ii], None, size_msg(bad, &gn)));
                     }
                 }
             }

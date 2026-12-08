@@ -687,6 +687,21 @@ fn trait_object_alias_needs_indirection_in_a_return_type() {
 }
 
 #[test]
+fn named_array_lengths_require_usize() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, actual) in [
+        ("struct Buffer {\n    bytes: [u8; SIZE],\n}\nconst SIZE: u32 = 2;\nfn main() {}", 2, "u32"),
+        ("const SIZE: bool = true;\nenum Buffer {\n    Bytes([u8; SIZE]),\n}\nfn main() {}", 3, "bool"),
+        ("type Count = u8;\nconst SIZE: Count = 2;\nfn main() { let _ = [0u8; SIZE]; }", 3, "u8"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(&format!("expected `usize`, found `{actual}`"))), "{diagnostics:?}");
+    }
+    let diagnostics = check("type Count = usize;\nconst SIZE: Count = 2;\nstruct Buffer([u8; SIZE]);\nfn main() { let _ = Buffer([0; SIZE]); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn array_lengths_check_const_constructor_literals_before_wrapping() {
     let source = r#"
 struct Word<T>(T);
@@ -4139,6 +4154,14 @@ fn generic_parameter_defaults_where_rustc_rejects_them() {
     assert_eq!(first("struct Foo<const N: u8 = 3, T>(T);\nfn main() {}\n"), trail(1, 18), "a const parameter's, at its name");
     assert_eq!(first("trait Tr<T = u8, U> { fn f(&self, u: U) -> T; }\nfn main() {}\n"), trail(1, 10), "a trait's");
     assert_eq!(first("struct P<'a, T = u8, const N: usize = 2>(&'a T);\nenum E<T, U = T> { A(T, U) }\nfn main() {}\n"), None, "trailing defaults");
+    let forward = |l: usize, c: usize| Some((l, c, "generic parameter defaults cannot reference parameters before they are declared (E0128)".to_string()));
+    assert_eq!(first("struct F<const N: usize = M, const M: usize = 1>;\nfn main() {}\n"), forward(1, 27));
+    assert_eq!(first("struct F<const N: usize = { 1 + M }, const M: usize = 1>;\nfn main() {}\n"), forward(1, 33));
+    assert_eq!(first("struct F<const N: usize = N>;\nfn main() {}\n"), forward(1, 27));
+    assert_eq!(first("struct F<const N: usize = { Self; 1 }>;\nfn main() {}\n"), Some((1, 29, "generic parameters cannot use `Self` in their defaults (E0735)".to_string())));
+    assert_eq!(first("struct F<const N: usize = 1, const M: usize = N>;\nfn main() {}\n"), None);
+    assert_eq!(first("mod N { pub const VALUE: usize = 1; }\nstruct F<const N: usize = { N::VALUE }>;\nfn main() {}\n"), None);
+    assert_eq!(first("#![feature(generic_const_exprs)]\nstruct F<const N: usize = { let N = 1; N }>;\nfn main() {}\n"), None);
 }
 
 /// The trait solver's `No` of a goal with no type parameter in it (`Vec<u8>: Foo` with `impl<T: Bar> Foo for Vec<T>`
@@ -5393,6 +5416,35 @@ fn sized_review_cases() {
 }
 
 #[test]
+fn sized_requirements_of_trait_arguments() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    for (source, line, ty) in [
+        ("trait Super<T> {}\ntrait Bad:\n    Super<[u8]> {}\nfn main() {}", 3, "[u8]"),
+        ("trait Super<T = Self> {}\ntrait Bad:\n    Super {}\nfn main() {}", 3, "Self"),
+        ("trait Bad: std::ops::Add<Output = Self> {}\nfn main() {}", 1, "Self"),
+        ("trait Super<T: Sized = [Self]> {}\nimpl Super for () {}\nfn main() {}", 2, "[()]"),
+        ("trait Super<T> { type Item; }\ntrait Bad {\n    fn make() -> impl Super<(), Item = impl Super<[u8]>>;\n}\nfn main() {}", 3, "[u8]"),
+        ("trait Super<T> {}\ntrait Bad {\n    fn make() -> impl Super<Self>;\n}\nfn main() {}", 3, "Self"),
+        ("trait Super { type Item<T>; }\nimpl Super for () {\n    type Item<T> = [T];\n}\nfn main() {}", 3, "[T]"),
+    ] {
+        let diags = check(source);
+        assert!(diags.iter().any(|d| d.line == line && d.msg.contains(&format!("type `{ty}` cannot be known"))), "{source}\n{diags:?}");
+    }
+    for source in [
+        "trait Super<T = Self> {}\ntrait Base: Sized {}\ntrait Good: Super + Base {}\nfn main() {}",
+        "trait Super<T: ?core::marker::Sized = Self> {}\ntrait Good: Super {}\nfn main() {}",
+        "trait Super<T = Self> where T: ?Sized {}\ntrait Good: Super {}\nfn main() {}",
+        "trait Super<T = Self> {}\ntrait Good: Super where Self: Sized {}\nfn main() {}",
+        "trait Super<T> {}\ntrait Good<T: Clone + ?Sized>: Super<T> {}\nfn main() {}",
+        "trait Good: std::ops::Add<u8, Output = Self> {}\nfn main() {}",
+        "trait Super { type Item<T>: ?Sized; }\nimpl Super for () { type Item<T> = [T]; }\nfn main() {}",
+    ] {
+        let diags = check(source);
+        assert!(diags.is_empty(), "{source}\n{diags:?}");
+    }
+}
+
+#[test]
 fn macro_rules_with_whitespace_before_the_bang() {
     // (rustc 1.100 accepts `macro_rules ! m { .. }`, also with a line break before the `!`; the lines after it keep
     // their numbers)
@@ -6613,6 +6665,25 @@ fn unused<T>() { let _ = Record { value: 1, .. }; }
 fn main() {}";
     let errors = Session::new(Options::default()).check(source);
     assert!(errors.iter().any(|error| error.msg.contains("base expression required")), "{errors:?}");
+}
+
+#[test]
+fn constructor_values_obey_sized_requirements() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    for source in [
+        "fn main() {\n    let _ = Option::<[u8]>::None;\n}",
+        "enum E<T> { Some(T), Empty }\nfn main() { let _ = E::<[u8]>::Empty; }",
+    ] {
+        let diags = check(source);
+        assert!(diags.iter().any(|d| d.line == 2 && d.msg.contains("type `[u8]` cannot be known")), "{source}\n{diags:?}");
+    }
+    for source in [
+        "enum E<T: ?Sized> { Some(Box<T>), Empty }\nfn main() { let _ = E::<[u8]>::Empty; }",
+        "struct Wrapper<T: ?Sized>(Box<T>);\nfn main() { let _: Option<Wrapper<[u8]>> = None; }",
+    ] {
+        let diags = check(source);
+        assert!(diags.is_empty(), "{source}\n{diags:?}");
+    }
 }
 
 #[test]

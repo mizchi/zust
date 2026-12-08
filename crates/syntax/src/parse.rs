@@ -724,6 +724,34 @@ pub fn expr_pos(e: &Expr) -> Pos {
     }
 }
 
+/// Find a path in a const default outside scopes that can introduce shadowing bindings.
+fn const_default_path(expr: &Expr, matches: &impl Fn(&Path, bool) -> bool) -> Option<Pos> {
+    let walk = |expr| const_default_path(expr, matches);
+    let path_pos = |path: &Path, type_head| {
+        (!path.global && !path.segs.is_empty() && matches(path, type_head)).then_some(path.pos)
+    };
+    match expr {
+        Expr::Path(None, path) => path_pos(path, path.segs.len() > 1),
+        Expr::Struct(path, fields, rest) => path_pos(path, true)
+            .or_else(|| fields.iter().find_map(|(_, value)| walk(value)))
+            .or_else(|| rest.as_deref().and_then(walk)),
+        Expr::Call(f, args) | Expr::MethodCall(f, _, _, args, _) => walk(f).or_else(|| args.iter().find_map(walk)),
+        Expr::Ref(_, value) | Expr::RawRef(_, value) | Expr::Unary(_, value, _) | Expr::Paren(value)
+        | Expr::Cast(value, _) | Expr::Field(value, _, _) | Expr::Try(value) => walk(value),
+        Expr::Binary(_, lhs, rhs, _) | Expr::Index(lhs, rhs, _) | Expr::Repeat(lhs, rhs) => {
+            walk(lhs).or_else(|| walk(rhs))
+        }
+        Expr::Tuple(items) | Expr::Array(items) => items.iter().find_map(walk),
+        Expr::Block(_, _, block) | Expr::Const(block) if block.stmts.iter().all(|s| matches!(s, Stmt::Expr(..))) => {
+            block.stmts.iter().find_map(|stmt| match stmt {
+                Stmt::Expr(value, _) => walk(value),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// An error at e (`line:col: msg`, the line in the item's own text, which the caller places), or with no position
 /// when e has none
 /// A closure trait's segment under a binder of its own (`for<'b> Fn(&'b u8) -> &'b u8`) with the binder's lifetimes
@@ -1326,11 +1354,12 @@ pub fn parse_file(src: &str) -> R<File> {
     parse_file_recording(src, None, false, None, false).map(|(f, _)| f)
 }
 
-/// Parse a slice of a source with macro span provenance in the full source.
-pub(crate) fn parse_trait_member(src: &str) -> R<File> {
+/// Parse a trait member or a function signature without its body.
+pub fn parse_trait_member(src: &str) -> R<File> {
     parse_file_recording(src, None, false, None, true).map(|(file, _)| file)
 }
 
+/// Parse a slice of a source with macro span provenance in the full source.
 pub fn parse_file_with_macro_spans(src: &str, spans: &crate::macro_spans::MacroSpans, offset: usize) -> R<File> {
     parse_file_recording(src, None, false, Some((spans, offset)), false).map(|(f, _)| f)
 }
@@ -4107,6 +4136,9 @@ impl Parser<'_> {
         if !defaults.is_empty() {
             self.forward_default(&g, &defaults)?;
         }
+        if !self.fragment && self.gdefaults.iter().any(|entry| entry.3) {
+            self.forward_const_default(&g)?;
+        }
         Ok(g)
     }
 
@@ -4164,6 +4196,40 @@ impl Parser<'_> {
                     && g.params[pi..].iter().any(|p| matches!(p, GParam::Ty(n, ..) | GParam::Const(n, ..) if *n == t.text))
                 {
                     return Err(format!("{}:{}: generic parameter defaults cannot reference parameters before they are declared (E0128)", t.line, t.col + 1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// E0128 also applies to a const parameter's default that names itself or a later parameter.
+    #[cold]
+    fn forward_const_default(&self, g: &Generics) -> R<()> {
+        for (index, param) in g.params.iter().enumerate() {
+            let GParam::Const(_, _, Some(default)) = param else { continue };
+            let refers_forward = |path: &Path, type_head: bool| {
+                let name = &path.segs[0].name;
+                g.params.iter().position(|param| match param {
+                    GParam::Const(param, ..) => !type_head && param == name,
+                    GParam::Ty(param, ..) => type_head && param == name,
+                    _ => false,
+                }).is_some_and(|target| target >= index)
+            };
+            if let Some(p) = const_default_path(default, &refers_forward) {
+                return Err(format!("{}:{}: generic parameter defaults cannot reference parameters before they are declared (E0128)", p.line, p.col + 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `Self` of a struct, enum or union is unavailable in its const parameter defaults.
+    #[cold]
+    fn data_const_default(&self, g: &Generics) -> R<()> {
+        if !self.fragment {
+            for param in &g.params {
+                let GParam::Const(_, _, Some(default)) = param else { continue };
+                if let Some(p) = const_default_path(default, &|path, _| path.segs[0].name == "Self") {
+                    return Err(format!("{}:{}: generic parameters cannot use `Self` in their defaults (E0735)", p.line, p.col + 1));
                 }
             }
         }
@@ -4703,6 +4769,7 @@ impl Parser<'_> {
                 let n = self.decl_ident()?;
                 let mut g = self.generics()?;
                 if !self.gdefaults.is_empty() {
+                    self.data_const_default(&g)?;
                     self.misplaced_default(&g, true);
                 }
                 let w0 = self.i;
@@ -4723,6 +4790,7 @@ impl Parser<'_> {
                 let n = self.decl_ident()?;
                 let mut g = self.generics()?;
                 if !self.gdefaults.is_empty() {
+                    self.data_const_default(&g)?;
                     self.misplaced_default(&g, true);
                 }
                 self.where_clause(&mut g)?;
