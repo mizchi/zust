@@ -16919,6 +16919,7 @@ impl Session {
                                     let m = e.find("cycle detected when const-evaluating")
                                         .or_else(|| e.find("destructor of ").filter(|_| e.ends_with("(E0493)")))
                                         .or_else(|| e.find("cannot call non-const "))
+                                        .or_else(|| e.find(": ").filter(|_| e.ends_with("(E0133)")).map(|at| at + 2))
                                         .or_else(|| e.find("cannot perform non-const deref coercion"))
                                         .or_else(|| e.find("the trait bound ").filter(|&start| e[start..].contains(": const Deref")))
                                         .or_else(|| e.find("function pointer calls are not allowed in "))
