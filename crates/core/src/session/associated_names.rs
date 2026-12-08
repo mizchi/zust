@@ -82,26 +82,29 @@ impl<'s> Check<'s> {
     fn read_trait(&self, decl: &TraitDecl) -> Option<TraitMembers> {
         let item = &self.items[decl.header];
         let text = &self.src[item.start..item.end];
-        let file = parse::parse_file(&format!("{text}}}")).ok()?;
-        let ItemKind::Trait(_, generics, bounds, _) = &file.items.first()?.kind else {
-            return None;
-        };
         let mut members = TraitMembers::default();
-        for bound in bounds.iter().chain(
-            generics
-                .preds
-                .iter()
-                .filter(|(left, _)| self_path(left))
-                .flat_map(|(_, bounds)| bounds),
-        ) {
-            if let Bound::Trait(_, path) = bound {
-                // An unresolved supertrait cannot prove an item is absent.
-                let parent = match path.segs.last() {
-                    Some(seg) if standard_path(&path.segs) => format!("std::{}", seg.name),
-                    Some(seg) if unqualified(path) => seg.name.clone(),
-                    _ => String::new(),
-                };
-                members.supers.push(parent);
+        if !matches!(item.kind, SourceKind::TraitHeader) || super::after_attrs(text).0.contains(':')
+        {
+            let file = parse::parse_file(&format!("{text}}}")).ok()?;
+            let ItemKind::Trait(_, generics, bounds, _) = &file.items.first()?.kind else {
+                return None;
+            };
+            for bound in bounds.iter().chain(
+                generics
+                    .preds
+                    .iter()
+                    .filter(|(left, _)| self_path(left))
+                    .flat_map(|(_, bounds)| bounds),
+            ) {
+                if let Bound::Trait(_, path) = bound {
+                    // An unresolved supertrait cannot prove an item is absent.
+                    let parent = match path.segs.last() {
+                        Some(seg) if standard_path(&path.segs) => format!("std::{}", seg.name),
+                        Some(seg) if unqualified(path) => seg.name.clone(),
+                        _ => String::new(),
+                    };
+                    members.supers.push(parent);
+                }
             }
         }
         for &i in &decl.members_at {
@@ -139,9 +142,6 @@ impl<'s> Check<'s> {
         seen: &mut FxSet<&'a str>,
     ) -> Option<bool> {
         let member = member.trim_start_matches("r#");
-        if !seen.insert(tr) {
-            return Some(false);
-        }
         if let Some(decl) = self.traits.get(tr) {
             let decl = decl.as_ref()?;
             let entry = decl.members.get_or_init(|| self.read_trait(decl)).as_ref()?;
@@ -149,6 +149,9 @@ impl<'s> Check<'s> {
                 |names: &[String]| names.iter().any(|name| name.trim_start_matches("r#") == member);
             if contains(&entry.types) || !types_only && contains(&entry.constants) {
                 return Some(true);
+            }
+            if entry.supers.is_empty() || !seen.insert(tr) {
+                return Some(false);
             }
             return self.has_super_member(
                 entry.supers.iter().map(String::as_str),
@@ -162,7 +165,15 @@ impl<'s> Check<'s> {
         if types.contains(&member) {
             return Some(true);
         }
+        if supers.is_empty() || !seen.insert(tr) {
+            return Some(false);
+        }
         self.has_super_member(supers.iter().copied(), member, types_only, seen)
+    }
+
+    fn known(&self, tr: &str, member: &str, types_only: bool) -> bool {
+        !member.is_empty()
+            && self.has_member(tr, member, types_only, &mut FxSet::default()) == Some(true)
     }
 
     fn has_super_member<'a>(
@@ -442,28 +453,46 @@ impl Error {
     }
 }
 
-fn angle_head(text: &str, open: usize) -> &str {
-    let prefix = text[..open].trim_end();
-    let prefix = prefix.strip_suffix("::").map_or(prefix, str::trim_end);
-    prefix.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '#'))).next().unwrap_or("")
+fn identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '#')
 }
 
-fn angle_binding(text: &str, open: usize) -> bool {
+fn leading_identifier(text: &str) -> &str {
+    text.trim_start().split(|c: char| !identifier_char(c)).next().unwrap_or("")
+}
+
+fn angle_head(text: &str, open: usize) -> (&str, bool) {
+    let prefix = text[..open].trim_end();
+    let prefix = prefix.strip_suffix("::").map_or(prefix, str::trim_end);
+    let name = prefix.rsplit(|c: char| !identifier_char(c)).next().unwrap_or("");
+    let qualified = prefix[..prefix.len() - name.len()].trim_end().ends_with("::");
+    (name, qualified)
+}
+
+fn unchecked_angle_binding(text: &str, open: usize, known: impl Fn(&str) -> bool) -> bool {
     let mut depth = 1;
+    let mut argument = open + 1;
     let b = text.as_bytes();
-    for (i, symbol) in text[open + 1..].match_indices(['<', '>', '=', ':']) {
+    for (i, &symbol) in b[open + 1..].iter().enumerate() {
         let at = open + i + 1;
         match symbol {
-            "<" => depth += 1,
-            ">" if b[at - 1] != b'-' => {
+            b'<' => depth += 1,
+            b'>' if b[at - 1] != b'-' => {
                 depth -= 1;
                 if depth == 0 {
                     return false;
                 }
             }
-            "=" if depth == 1 => return true,
-            ":" if depth == 1 && b.get(at - 1) != Some(&b':') && b.get(at + 1) != Some(&b':') => {
-                return true;
+            b',' if depth == 1 => argument = at + 1,
+            b'=' | b':' if depth == 1 => {
+                if symbol == b':' && (b.get(at - 1) == Some(&b':') || b.get(at + 1) == Some(&b':'))
+                {
+                    continue;
+                }
+                let left = &text[argument..at];
+                if !known(leading_identifier(left)) {
+                    return true;
+                }
             }
             _ => {}
         }
@@ -471,18 +500,36 @@ fn angle_binding(text: &str, open: usize) -> bool {
     false
 }
 
-// Parse only items with a possible associated binding or projection.
-fn candidate(prog: &crate::program::Program, text: &str, trait_member: bool) -> bool {
-    if trait_member && (text.contains("Self::") || text.contains("Self ::")) {
+// Reparse an item only when its declarations don't already confirm the member names.
+fn candidate<'a>(
+    prog: &crate::program::Program,
+    text: &str,
+    owner: Option<&str>,
+    check: impl Fn() -> &'a Check<'a>,
+) -> bool {
+    let bytes = text.as_bytes();
+    if let Some(tr) = owner {
+        for at in memchr::memmem::find_iter(bytes, b"Self") {
+            if let Some(tail) = text[at + 4..].trim_start().strip_prefix("::")
+                && !check().known(tr, leading_identifier(tail), true)
+            {
+                return true;
+            }
+        }
+    }
+    let mut angles = memchr::memchr_iter(b'<', bytes);
+    let Some(first) = angles.next() else { return false };
+    if memchr::memmem::find(bytes, b" as ").is_some()
+        && (text.contains(">::") || text.contains("> ::"))
+    {
         return true;
     }
-    if (text.contains(">::") || text.contains("> ::")) && text.contains(" as ") {
-        return true;
-    }
-    text.match_indices('<').any(|(i, _)| {
-        let name = angle_head(text, i);
+    std::iter::once(first).chain(angles).any(|i| {
+        let (name, qualified) = angle_head(text, i);
         (prog.user_traits.contains(name) || standard_members(name).is_some())
-            && angle_binding(text, i)
+            && unchecked_angle_binding(text, i, |member| {
+                !qualified && check().known(name, member, false)
+            })
     })
 }
 #[cold]
@@ -495,19 +542,29 @@ pub(super) fn check(
     external: &[bool],
     marks: &[(usize, usize)],
 ) -> Option<String> {
-    // Each entry in STANDARD contains D, I or F.
-    if prog.user_traits.is_empty()
-        && memchr::memchr3(b'D', b'I', b'F', original.as_bytes()).is_none()
-    {
-        return None;
+    // Each standard trait here has a name or a suffix starting with D, I or F.
+    if prog.user_traits.is_empty() {
+        let bytes = original.as_bytes();
+        if !memchr::memchr3_iter(b'D', b'I', b'F', bytes)
+            .any(|at| STANDARD.iter().any(|(name, ..)| bytes[at..].starts_with(name.as_bytes())))
+        {
+            return None;
+        }
     }
-    let mut checker = None;
+    let checker = OnceCell::new();
+    let check = || checker.get_or_init(|| Check::from_items(src, items, sums));
     for (ii, item) in items.iter().enumerate() {
         if external.get(ii) == Some(&true) || matches!(item.kind, SourceKind::InnerAttr) {
             continue;
         }
         let text = &src[item.start..item.end];
-        if !candidate(prog, text, matches!(item.kind, SourceKind::TraitMember(_))) {
+        let owner = match item.kind {
+            SourceKind::TraitMember(owner) => {
+                sums.get(owner as usize).and_then(|s| s.trait_decl.as_deref())
+            }
+            _ => None,
+        };
+        if !candidate(prog, text, owner, check) {
             continue;
         }
         let file = match item.kind {
@@ -520,14 +577,7 @@ pub(super) fn check(
             _ => parse::parse_file(text),
         };
         let Ok(file) = file else { continue };
-        let owner = match item.kind {
-            SourceKind::TraitMember(owner) => {
-                sums.get(owner as usize).and_then(|s| s.trait_decl.as_deref())
-            }
-            _ => None,
-        };
-        let check = checker.get_or_insert_with(|| Check::from_items(src, items, sums));
-        if let Some(error) = file.items.iter().find_map(|item| check.item(&item.kind, owner)) {
+        if let Some(error) = file.items.iter().find_map(|item| check().item(&item.kind, owner)) {
             let (line, col) = super::item_pos(src, original, marks, item, error.offset(text));
             return Some(format!("{line}:{col}: {}", error.message));
         }
