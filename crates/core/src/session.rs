@@ -160,7 +160,7 @@ pub const PRELUDE_LINE: u32 = 49152;
 
 /// The first line of the fns that `zustc check` adds to read the program's constants (const_check_item): past every
 /// line of a program and its prelude, and under 2^20 (an error's line is kept in 20 bits)
-pub const CONST_CHECK_LINE: usize = 1_000_000;
+pub use acg::CONST_CHECK_LINE;
 
 /// `s` with its comments (`//..` to the line's end, `/* .. */`) as spaces, its newlines and length kept; strings and chars
 /// skipped
@@ -495,14 +495,19 @@ fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>,
     let marks: std::cell::OnceCell<Vec<(usize, usize)>> = std::cell::OnceCell::new();
     let written = |l: usize| crate::prep::hoisted_at(marks.get_or_init(|| crate::prep::hoist_marks(src)), l).unwrap_or(l);
     // (nor one with a `return`, which would return from the fn: E0572 in a constant)
-    let items_inside = ["fn ", "struct ", "enum ", "union ", "impl ", "trait ", "mod ", "use ", "static ", "const ", "macro_rules", "type ", "return"];
+    let items_inside = ["fn ", "struct ", "enum ", "union ", "impl ", "trait ", "mod ", "use ", "static ", "const ", "macro_rules", "type "];
     // (its comments blanked; `*const T` is a type, no item)
     // (nor one that casts to a raw pointer of an inferred type, `as *mut _`, whose inference zustc's casts may get wrong)
     let defines_items = |e: &str| {
         let b = blank_comments(e).replace("*const ", "*");
         let tight: String = b.chars().filter(|c| !c.is_whitespace()).collect();
         let infer_cast = ["as*_", "as*mut_"].iter().any(|k| tight.match_indices(k).any(|(i, _)| !tight[i + k.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')));
-        infer_cast || items_inside.iter().any(|k| b.contains(k))
+        let returns = b.match_indices("return").any(|(i, keyword)| {
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            !b[..i].chars().next_back().is_some_and(ident)
+                && !b[i + keyword.len()..].chars().next().is_some_and(ident)
+        });
+        infer_cast || returns || items_inside.iter().any(|k| b.contains(k))
     };
     for it in items {
         if !matches!(it.kind, ItemKind::Normal) {
@@ -16878,6 +16883,7 @@ impl Session {
                                     // (nor a reference to a type with a Deref, whose coercion zustc does not make)
                                     // (a cycle of constants, E0391, is the constant's too)
                                     let m = e.find("cycle detected when const-evaluating")
+                                        .or_else(|| e.find("destructor of ").filter(|_| e.ends_with("(E0493)")))
                                         .or_else(|| e.find("cannot call non-const "))
                                         .or_else(|| e.find("cannot perform non-const deref coercion"))
                                         .or_else(|| e.find("the trait bound ").filter(|&start| e[start..].contains(": const Deref")))
@@ -17069,6 +17075,12 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             errors.push(error);
             continue;
         }
+        if a.prog.has_drop && !a.prog.const_trait_impl && c.expr.contains('.') && c.expr.contains(',')
+            && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| const_tuple_drop_error(&a.prog, expr))
+        {
+            if !errors.contains(&error) { errors.push(error); }
+            continue;
+        }
         let has_op = c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
         if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
             c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
@@ -17179,15 +17191,22 @@ fn escaped_const_reference(
 /// compute that result does not keep the borrowed allocation alive.
 #[cold]
 fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
-    use crate::parse::{Pos, parse_expr, parse_expr_at, pos_at};
     if !matches!(c.ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Array(..) | Ty::Struct(_))
         || !c.expr.contains('&')
     {
         return None;
     }
     let mode = ConstValueCheck::Borrow { mutable_static: c.stat == Some(true) };
+    const_initializer_diagnostic(a, src, c, |expr| const_value_check(&a.prog, expr, c.ty, mode))
+}
+
+fn const_initializer_diagnostic(
+    a: &Analysis, src: &str, c: &crate::program::ConstDef,
+    diagnose: impl Fn(&crate::parse::Expr) -> Option<String>,
+) -> Option<String> {
+    use crate::parse::{Pos, parse_expr, parse_expr_at, pos_at};
     let expr = parse_expr(&c.expr).ok()?;
-    let diagnostic = const_value_check(&a.prog, &expr, c.ty, mode)?;
+    let diagnostic = diagnose(&expr)?;
     let (position, msg) = diagnostic.split_once(": ")?;
     let item_line = a.items[c.item as usize].line;
     if let Some(eq) = const_init_eq(src, &c.name, Some(item_line), Some(&c.expr)) {
@@ -17195,7 +17214,7 @@ fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> 
         let end = const_expression_end(src, start, b';');
         let at = pos_at(src, start, Pos { line: 1, col: 0 });
         if let Ok(expr) = parse_expr_at(&src[start..end], at)
-            && let Some(placed) = const_value_check(&a.prog, &expr, c.ty, mode)
+            && let Some(placed) = diagnose(&expr)
             && let Some((position, detail)) = placed.split_once(": ")
             && detail == msg && !position.starts_with("0:")
         {
@@ -17207,6 +17226,89 @@ fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> 
     let (line, col) = position.split_once(':')?;
     let line = item_line + line.parse::<usize>().ok()?.saturating_sub(1);
     Some(unhoist_err(a, format!("{line}:{col}: {msg}")))
+}
+
+/// Selecting a field from a tuple value leaves its other fields to be dropped.
+/// Only a tuple written here is a temporary owned by this projection.
+#[cold]
+fn const_tuple_drop_error(prog: &Program, expr: &crate::parse::Expr) -> Option<String> {
+    use crate::acg::strip_paren;
+    use crate::parse::{Expr, Stmt, expr_pos};
+    use crate::program::PPath;
+
+    fn owns_fields(prog: &Program, id: u32) -> bool {
+        let base = prog.base_of(id) as usize;
+        let name = &prog.structs[base].name;
+        !prog.unions.contains(name)
+            && !(prog.struct_item.get(base).is_some_and(|&item| item >= prog.prelude_from)
+                && matches!(crate::prelude::unrenamed(name), "ManuallyDrop" | "MaybeUninit"))
+    }
+
+    fn dropped_type(prog: &Program, value: &Expr, depth: u8) -> Option<Ty> {
+        if depth >= 12 { return None; }
+        let drop = |ty| acg::type_always_drops(prog, ty).then_some(ty);
+        let child = |x| dropped_type(prog, x, depth + 1);
+        match strip_paren(value) {
+            Expr::Path(None, path) => {
+                if let Some(def) = const_path_def(prog, path) {
+                    if def.stat.is_some() { return None; }
+                    return drop(def.ty).or_else(|| {
+                        (prog.needs_drop(def.ty)).then(|| crate::parse::parse_expr(&def.expr).ok()).flatten()
+                            .and_then(|value| dropped_type(prog, &value, depth + 1))
+                    });
+                }
+                let path = PPath::of(path);
+                if let Some(id) = prog.struct_by_p(&path, None) {
+                    let def = &prog.structs[id as usize];
+                    return (!def.is_enum && def.fields.is_empty()).then(|| drop(Ty::Struct(id))).flatten();
+                }
+                let (id, variant) = prog.variant_by_p(&path, None)?;
+                (prog.structs[id as usize].variants[variant].kind == crate::types::VariantKind::Unit)
+                    .then(|| drop(Ty::Struct(id))).flatten()
+            }
+            Expr::Struct(path, fields, _) => {
+                let path = PPath::of(path);
+                if let Some((id, _)) = prog.variant_by_p(&path, None) {
+                    return drop(Ty::Struct(id)).or_else(|| fields.iter().find_map(|(_, value)| child(value)));
+                }
+                let id = prog.struct_by_p(&path, None)?;
+                owns_fields(prog, id).then(|| drop(Ty::Struct(id)).or_else(|| fields.iter().find_map(|(_, value)| child(value)))).flatten()
+            }
+            Expr::Call(callee, args) => {
+                let Expr::Path(None, path) = strip_paren(callee) else { return None };
+                let path = PPath::of(path);
+                let id = if let Some((id, variant)) = prog.variant_by_p(&path, None) {
+                    if prog.structs[id as usize].variants[variant].kind != crate::types::VariantKind::Tuple { return None; }
+                    id
+                } else {
+                    let id = prog.struct_by_p(&path, None)?;
+                    let fields = &prog.structs[id as usize].fields;
+                    if !owns_fields(prog, id) || fields.is_empty() || fields.len() != args.len()
+                        || !fields.iter().enumerate().all(|(i, (name, _, _))| name.parse::<usize>() == Ok(i))
+                    {
+                        return None;
+                    }
+                    id
+                };
+                drop(Ty::Struct(id)).or_else(|| args.iter().find_map(|value| child(value)))
+            }
+            Expr::Tuple(fields) | Expr::Array(fields) => fields.iter().find_map(|value| child(value)),
+            _ => None,
+        }
+    }
+
+    let expr = strip_paren(expr);
+    if let Expr::Block(None, _, block) | Expr::Const(block) = expr {
+        let [Stmt::Expr(tail, false)] = block.stmts.as_slice() else { return None };
+        return const_tuple_drop_error(prog, tail);
+    }
+    let Expr::Field(base, field, _) = expr else { return None };
+    let Expr::Tuple(values) = strip_paren(base) else { return None };
+    let selected = field.parse::<usize>().ok().filter(|&index| index < values.len())?;
+    let ty = values.iter().enumerate().filter(|(index, _)| *index != selected)
+        .find_map(|(_, value)| dropped_type(prog, value, 0))?;
+    let at = expr_pos(base);
+    Some(format!("{}:{}: destructor of `{}` cannot be evaluated at compile-time (E0493)", at.line, at.col + 1, prog.tn(ty)))
 }
 
 /// Detect a direct write during static initialization when both its execution

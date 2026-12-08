@@ -18,6 +18,8 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod borrowck;
+mod const_drop;
+pub use const_drop::{CONST_CHECK_LINE, type_always_drops};
 pub mod regionck;
 pub mod clif;
 pub use crate::lit;
@@ -3911,6 +3913,9 @@ impl Cx<'_> {
             }
             return;
         }
+        if self.const_fn && self.bk_on() {
+            self.bk_ev(borrowck::Ev::ConstExit);
+        }
         if self.is_main {
             // `fn main() -> Result<(), E>`: Err なら `Error: {:?}` を出して 1 で終わる
             if let (Ty::Struct(rs), Some(v)) = (self.ret, v) {
@@ -4822,7 +4827,12 @@ impl Cx<'_> {
                     {
                         self.dyn_tuple_fields(init)
                     } else { None };
+                    let const_drop = self.const_fn && self.bk_on();
+                    let const_source = if const_drop { self.bk_const_move_source(init) } else { None };
                     self.bind(name.clone(), ty, v);
+                    if const_drop {
+                        self.bk_const_variant(&name, init, const_source);
+                    }
                     if let Some(fields) = tuple && let Some((loc, _)) = self.lookup(&name) {
                         self.rg.dyn_tuples.push((loc, fields));
                     }
