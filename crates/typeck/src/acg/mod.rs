@@ -988,6 +988,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || (recheck_static.is_some() && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
                 || concrete_mismatch
+                || e.ends_with("(E0512)")
         };
         let ok = r.is_ok();
         let mut e = match r {
@@ -1094,7 +1095,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let held = |e: &str| e.ends_with("in the current scope (E0599)") && e.contains("found for type parameter `");
     // (nor what the trait solver proved of a type with no placeholder in it: crate::traits::SOLVED_NO)
     let solved = |e: &str| e.contains(crate::traits::SOLVED_NO) || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"));
-    if placeholder && r.as_ref().is_err_and(|e| !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
