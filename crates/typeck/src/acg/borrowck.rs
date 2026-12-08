@@ -186,6 +186,12 @@ pub struct Bk {
     /// The body of a closure whose kind nothing decides (Insts::kind_free): a mutable loan of what it captures by
     /// reference, returned, escapes the `FnMut` body
     pub fnmut_ret: bool,
+    /// The last call made (call_fn_mode): its callee, and whether its result `impl Trait` captures some argument's
+    /// borrows (bk_opaque_mask)
+    pub last_call: Option<(u32, bool)>,
+    /// The method calls whose result `impl Trait` captures their arguments' borrows (method_call records them): it
+    /// holds them whatever its hidden type is (bk_opaque_call)
+    pub opaque_mcalls: Vec<usize>,
     /// The loans of implicit reborrows (`f(x)` with x: `&mut T`: bk_reborrow_arg)
     pub implicit: Vec<u32>,
     /// The loans that are two-phase borrows' reservations (shared loans of a `&mut self` receiver while the arguments
@@ -296,6 +302,14 @@ pub struct Bk {
     /// The result is an `impl Trait` that captures no lifetime (before edition 2024, its bounds name none, not generic):
     /// what it returns must not borrow through a parameter's reference (E0700)
     pub ret_no_capture: bool,
+    /// With ret_no_capture: the result is a callable `impl Fn* + 'a` (or `+ 'static`) whose hidden closure may hold
+    /// only the parameters whose regions outlive the bound (static_params); one that holds another is "lifetime may
+    /// not live long enough", in every edition
+    pub ret_outlives: bool,
+    /// With ret_no_capture: the fields of what a parameter's reference points to whose type is a `&'static`
+    /// reference (`m.a` of `m: &MyStruct<'b>` with `a: &'static Int`), by the parameter's local. A closure with no
+    /// `move` that uses the parameter only through one holds a copy of the field, not the parameter (bk_capture)
+    pub static_fields: Vec<(u32, String)>,
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
@@ -1465,6 +1479,14 @@ impl State {
 }
 
 impl Bk {
+    /// Whether a place goes through a deref of a `&'static` field of what a parameter points to
+    /// (Bk::static_fields): a borrow of it (`&(*(*m).a).0`) is constrained by 'static at that shared deref, not by
+    /// the parameter's reference
+    pub(crate) fn static_rooted(&self, p: &BPlace) -> bool {
+        matches!(p.proj.as_slice(), [Proj::Shr | Proj::Deref(false), Proj::Field(f), Proj::Shr, ..]
+            if self.static_fields.iter().any(|(x, g)| *x == p.local && g == f))
+    }
+
     pub fn fresh_zst(&mut self) -> u32 {
         self.zst += 1;
         self.zst
@@ -2394,11 +2416,16 @@ impl Bk {
                                 let non_static = |l: u32| (self.params.contains(&l) && !self.static_params.contains(&l)) || derived.contains(&l);
                                 let through_param = ls.iter().any(|&ln| {
                                     let lp = &self.loans[ln as usize].place;
-                                    non_static(lp.local) && lp.owned_len() < lp.proj.len()
+                                    non_static(lp.local) && lp.owned_len() < lp.proj.len() && !(self.static_rooted(lp) && !self.loans[ln as usize].capture)
                                 });
                                 let param_ref = srcs.iter().any(|s| matches!(s, Src::Local(l) if non_static(*l) && self.locals.get(*l as usize).is_some_and(|x| x.refs)));
                                 if through_param || param_ref {
-                                    errs.push(BkError { sp: *sp, msg: "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string() });
+                                    let msg = if self.ret_outlives {
+                                        "lifetime may not live long enough (the returned closure holds a parameter's reference that does not outlive the `impl Trait`'s bound)"
+                                    } else {
+                                        "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)"
+                                    };
+                                    errs.push(BkError { sp: *sp, msg: msg.to_string() });
                                 }
                             }
                             if let Some(&ln) = through.iter().find(|&&ln| self.drop_field_borrow(&self.loans[ln as usize], st)) {
@@ -4344,13 +4371,27 @@ impl Cx<'_> {
 
     /// Whether init calls a function whose `impl Trait` result may borrow from some argument.
     pub(crate) fn bk_opaque_call(&self, init: &Expr) -> bool {
-        let Expr::Call(f, _) = strip_paren(init) else { return false };
+        // (also the call a block ends with: `let it = { let k = 0u8; f(&k) };`)
+        let mut e = strip_paren(init);
+        for _ in 0..8 {
+            match e {
+                Expr::Block(None, false, b) => match block_tail(b) {
+                    Some(t) => e = strip_paren(t),
+                    None => return false,
+                },
+                _ => break,
+            }
+        }
+        if let Expr::MethodCall(..) = e {
+            return self.bk.opaque_mcalls.contains(&(e as *const Expr as usize));
+        }
+        let Expr::Call(f, _) = e else { return false };
         let Some((id, sig)) = self.callee(f) else { return false };
         self.bk_opaque_mask(id, sig.ret_from).is_some_and(|m| m & !(1 << 63) != 0)
     }
 
     /// Decode a result `impl Trait`'s capture mask using the defining function's edition.
-    fn bk_opaque_mask(&self, id: u32, rf: u64) -> Option<u64> {
+    pub(crate) fn bk_opaque_mask(&self, id: u32, rf: u64) -> Option<u64> {
         if rf >> 63 & 1 == 1 || rf & crate::types::OPAQUE_FROM == 0 {
             return None;
         }
@@ -4610,7 +4651,32 @@ impl Cx<'_> {
     ///
     /// Returns whether the closure holds a copy of the variable of which only the `Copy` parts it uses count: the
     /// code then empties the copy's parts that need dropping, and the variable stays where it was
-    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool) -> bool {
+    /// Edition 2021: whether a closure with no `move` that holds the parameter n by value uses it only through
+    /// `&'static` fields of what it points to (`|| drop(&m.a.0)` with `m: &MyStruct<'b>`, `a: &'static Int`,
+    /// Bk::static_fields). rustc truncates a capture by reference at its last deref of a shared reference, so its
+    /// closure holds `&*m.a`, which is 'static, and nothing of `m`
+    /// (closures/2229_closure_analysis/optimization/edge_case_run_pass.rs). Then the parameter is not counted.
+    ///
+    /// zustc's closure still holds the parameter and reads the field through it, so it must not outlive what the
+    /// parameter points to. So this is only for a result with an outlives bound (Bk::ret_outlives: `+ 'static`,
+    /// `+ 'a`), which zustc accepted before it checked the callable results. A result that captures no lifetime
+    /// (`-> impl Fn() -> u8` before 2024, `use<>`) keeps E0700, which rustc does not give there
+    pub(crate) fn bk_static_capture(&self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool) -> bool {
+        if !self.bk_on() || !by_move || consumes_param || !self.bk.ret_outlives || self.bk.static_fields.is_empty() || self.edition() < 2021 {
+            return false;
+        }
+        let Expr::Closure(false, _, _, body, _) = c else { return false };
+        if !matches!(t, Ty::Ref(false, _)) {
+            return false;
+        }
+        let Some(&l) = self.bk.by_loc.get(&loc) else { return false };
+        let mut paths: Vec<(BPlace, Option<Ty>, CapMode, Sp)> = vec![];
+        self.bk_cap_paths(body, n, &mut paths);
+        let mut own = paths.iter().filter(|x| x.0.local == l).peekable();
+        own.peek().is_some() && own.all(|x| self.bk.static_rooted(&x.0))
+    }
+
+    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool, static_rooted: bool) -> bool {
         if !self.bk_on() {
             return false;
         }
@@ -4624,7 +4690,10 @@ impl Cx<'_> {
             paths.push((BPlace { local: l, proj: vec![] }, Some(t), CapMode::Use, super::SP));
         }
         let move_kw = matches!(c, Expr::Closure(true, ..));
-        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs {
+        // (a parameter the closure uses only through `&'static` fields of what it points to (bk_static_capture): not
+        // a source of the closure's value)
+        let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
+        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs && !static_rooted {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
         }
         let let_moved = matches!(t, Ty::Ref(true, _)) && crate::ast_closure::let_moves_capture(c, &[n.to_string()]);
@@ -4826,8 +4895,14 @@ impl Cx<'_> {
             self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
             self.bk.src(Src::Loan(ln));
         }
-        if self.bk.locals[l as usize].refs {
+        if self.bk.locals[l as usize].refs && !static_rooted {
             self.bk.src(Src::Local(l));
+        }
+        if static_rooted
+            && !had_src
+            && let Some(f) = self.bk.frames.last_mut()
+        {
+            f.retain(|s| *s != Src::Local(l));
         }
         copy_cap
     }
