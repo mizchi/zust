@@ -23528,6 +23528,20 @@ pub trait FromStr {
     fn from_str(s: &str) -> Result<Self, Self::Err>;
 }
 
+impl<T: __ZeroablePrimitive + Default + PartialEq + FromStr<Err = ParseIntError>> FromStr for NonZero<T> {
+    type Err = ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = T::from_str(s)?;
+        let zero: T = Default::default();
+        if value == zero {
+            Err(ParseIntError { kind: IntErrorKind::Zero })
+        } else {
+            Ok(NonZero(value))
+        }
+    }
+}
+
 // 符号と絶対値 (u64) に読む。max は正の上限、neg_max は負の絶対値の上限
 fn __exr_parse_int<G>(s: &str, signed: bool, max: u64, neg_max: u64) -> Result<(bool, u64), ParseIntError> {
     let b = s.as_bytes();
