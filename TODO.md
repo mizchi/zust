@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-08 02:29 UTC on `9bd9e31`: 235 of 273 crates build (87.9% of their downloads); 762 errors in 38 packages.
+Survey of 2026-12-08 03:08 UTC on `ffc8d6d`: 235 of 273 crates build (87.9% of their downloads); 773 errors in 39 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -26,8 +26,8 @@ Survey of 2026-12-08 02:29 UTC on `9bd9e31`: 235 of 273 crates build (87.9% of t
 | 3 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.7% | 0 |
 | 4 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
 | 5 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.6% | 0 |
-| 6 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.6% | 0 |
-| 7 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.5% | 1 |
+| 6 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
+| 7 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.6% | 0 |
 | 8 | macro `…` is not supported | none yet | 0.5% | 0 |
 | 9 | unsupported expression in constant | none yet | 0.3% | 1 |
 | 10 | use of moved value: `…` (moved at N:N) | none yet | 0.3% | 0 |
@@ -56,7 +56,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.0% | 1 | `**x` through a Deref impl |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 
-No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (0.5%); macro `…` is not supported (0.5%); unsupported expression in constant (0.3%); use of moved value: `…` (moved at N:N) (0.3%); expected N arguments, found N (0.3%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.5%); unsupported expression in constant (0.3%); use of moved value: `…` (moved at N:N) (0.3%); expected N arguments, found N (0.3%).
 
 <!-- /crate-priorities -->
 
