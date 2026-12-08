@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796756756596,
+  "lastUpdate": 1796756762790,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -234088,6 +234088,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 243.105,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "13fa69b0f9273087c96170b0f29dde6605969f7e",
+          "message": "Preserve proc-macro scopes and recover failed native workers (#1561)\n\n* Preserve proc-macro scopes and recover failed native workers\n\n* Keep proc-macro panics on the native diagnostic path\n\n* Classify broken worker pipes and test spawn failures portably\n\n* Avoid proc-macro scope scans and fallback copies on hot paths\n\n* Scan lifted-item markers without rescanning ordinary source\n\n* Vectorize proc-macro marker searches\n\n* Reuse lifted-item markers for source positions\n\n* Keep standalone workspace lockfiles in sync",
+          "timestamp": "2026-12-09T03:53:32+09:00",
+          "tree_id": "52bc3773e8877f8f788c92d9d6f994a503f9296c",
+          "url": "https://github.com/mizchi/zust/commit/13fa69b0f9273087c96170b0f29dde6605969f7e"
+        },
+        "date": 1796756762147,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.94,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.734,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.056,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 39.027,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.427,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.861,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 20.596,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 427.176,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 259.148,
             "unit": "MiB"
           }
         ]
