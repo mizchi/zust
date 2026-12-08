@@ -171,20 +171,49 @@ fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
         put_uv(out, n);
         return;
     }
+    // (a member of an overload group, `String::from` of the prelude's `impl String` beside a crate's `impl From<OsStr>
+    // for OsString` (OsString being String here): its symbol too, which tells the members apart. Their names, `X` and
+    // `X#1`.., are numbered in the order of a build's items, so another crate's build, reading the blob from the cache,
+    // has other fns of them: clap's `__CowStr::into_owned`, compiled in anstyle's build, called `OsString::from(OsStr)`
+    // with a &str in clap_builder's)
+    let symbol_of = |base: u32| overloaded(prog, base).then(|| prog.sigs[base as usize].symbol.as_bytes());
     match insts.get(id) {
         None => {
-            out.push(0);
+            let symbol = symbol_of(id);
+            out.push(if symbol.is_some() { 10 } else { 0 });
             put_bytes(out, prog.names[id as usize].as_bytes());
+            if let Some(symbol) = symbol {
+                put_bytes(out, symbol);
+            }
         }
         Some(inst) => {
-            out.push(if inst.once { 8 } else { 2 });
+            let symbol = symbol_of(inst.base);
+            out.push(match (inst.once, symbol.is_some()) {
+                (true, false) => 8,
+                (false, false) => 2,
+                (true, true) => 12,
+                (false, true) => 11,
+            });
             put_bytes(out, prog.names[inst.base as usize].as_bytes());
+            if let Some(symbol) = symbol {
+                put_bytes(out, symbol);
+            }
             out.push(inst.args.len() as u8);
             for &t in &inst.args {
                 crate::types_enc::put_ty(out, &prog.ty_syn(t));
             }
         }
     }
+}
+
+/// The fns of id's overload group (by its name, without an overload suffix `#1`)
+fn overload_group(prog: &Program, id: u32) -> &[u32] {
+    let name = &prog.names[id as usize];
+    prog.overloads.get(name).or_else(|| prog.overloads.get(name.split('#').next().unwrap_or(name))).map_or(&[][..], Vec::as_slice)
+}
+
+fn overloaded(prog: &Program, id: u32) -> bool {
+    overload_group(prog, id).len() > 1
 }
 
 fn get_name<'a>(r: &mut Rd<'a>) -> Option<&'a str> {
@@ -203,7 +232,19 @@ fn get_func(r: &mut Rd, tag: u8, prog: &Program, insts: &Mutex<Insts>) -> Option
         return Some(crate::acg::VT_LIT | r.uv()? as u32);
     }
     let name = get_name(r)?;
-    let id = *prog.index.get(name)?;
+    let mut id = *prog.index.get(name)?;
+    // (a member of an overload group: the one of the symbol written)
+    let tag = match tag {
+        10 | 11 | 12 => {
+            let symbol = get_name(r)?;
+            id = overload_group(prog, id).iter().copied().find(|&c| prog.sigs[c as usize].symbol == symbol)?;
+            [0, 2, 8][tag as usize - 10]
+        }
+        // (a name written alone, of a fn no overload shared in the writer's build, that is one in this build's: which
+        // member it was is not known, and the fn is compiled again)
+        _ if overloaded(prog, id) => return None,
+        _ => tag,
+    };
     if tag == 0 {
         return Some(id);
     }
@@ -401,7 +442,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let addend = r.sv()?;
         let tag = r.u8()?;
         let target = match tag {
-            0 | 2 | 6 | 8 => Target::Func(get_func(&mut r, tag, prog, insts)?),
+            0 | 2 | 6 | 8 | 10 | 11 | 12 => Target::Func(get_func(&mut r, tag, prog, insts)?),
             1 => Target::SelfOffset(r.uv()? as u32),
             3 => Target::Data(r.uv()? as u32),
             4 => Target::Static(*prog.const_index.get(get_name(&mut r)?)?),

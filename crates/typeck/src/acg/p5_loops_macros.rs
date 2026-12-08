@@ -2233,7 +2233,9 @@ impl Cx<'_> {
             // (an `Arguments` that holds the text, where the prelude has it: its Debug is the text as Display gives it,
             // as std's (proc-macro2's `debug.field("lit", &format_args!("{}", self.repr))` prints no quotes))
             "format_args" => {
-                let fmt = Expr::Macro(path_of("format"), g.clone(), crate::parse::Span::default());
+                // (at the call's own place: the arguments read again are where inference read them, so a closure in
+                // them, `format_args!("{:?}", o.map(|x| x + 1))`, is the one it typed)
+                let fmt = Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase });
                 let e: &Expr = if self.prog.index.contains_key("__exr_fmt_arguments") {
                     self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path_of("__exr_fmt_arguments"))), vec![fmt]))
                 } else {

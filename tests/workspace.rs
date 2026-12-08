@@ -290,6 +290,56 @@ pub fn run() -> (u8, u16, u16) {
     assert_eq!(actual, "(1, 2, 2)\n");
 }
 
+// (clap's `impl From<OsStr> for std::ffi::OsString` beside the prelude's `String::from(&str)`, OsString being String
+// here: the overload group's numbering is a crate's, so `String::from` is the prelude's in `first` and the library's
+// impl in `names`. `__CowStr::into_owned` compiled in `first` and read from the cache by `names` and `app` called the
+// impl with a &str ("<>" for "borrowed"; clap printed `invalid value ''`) where the callee is now told by its symbol)
+#[test]
+fn cached_callee_of_an_overload_group_is_the_one_compiled() {
+    let (actual, expected) = zustc_and_rustc(
+        "cached_overload_callee",
+        &[
+            ("ws.txt", "lib first first.rs edition=2021\nlib names names.rs first edition=2021\nbin app app.rs names edition=2021\n"),
+            ("first.rs", r#"
+use std::borrow::Cow;
+pub fn owned(c: Cow<'_, str>) -> String {
+    c.into_owned()
+}
+"#),
+            ("names.rs", r#"
+use std::borrow::Cow;
+pub struct Name(&'static str);
+impl From<Name> for std::ffi::OsString {
+    fn from(name: Name) -> Self {
+        std::ffi::OsString::from(format!("<{}>", name.0))
+    }
+}
+pub fn owned(c: Cow<'_, str>) -> String {
+    let s = first::owned(c.clone());
+    let t = c.into_owned();
+    format!("{s}/{t}")
+}
+pub fn name(s: &'static str) -> std::ffi::OsString {
+    Name(s).into()
+}
+"#),
+            ("app.rs", r#"
+use std::borrow::Cow;
+fn owned(c: Cow<'_, str>) -> String {
+    c.into_owned()
+}
+fn main() {
+    let a = names::owned(Cow::Borrowed("borrowed"));
+    let c = owned(Cow::Borrowed("direct"));
+    println!("{a} {c} {:?}", names::name("n"));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "borrowed/borrowed direct \"<n>\"\n");
+}
+
 // (darling_core's `use self::Override::*;`: a library's enums are named by their module path, and another module's
 // enum has variants of the same names)
 #[test]
