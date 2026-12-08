@@ -1090,6 +1090,9 @@ pub struct Session {
     pub externs: Vec<(usize, String)>,
     /// The same crate's first `cfg` predicate rustc cannot read, found in the file as written (SrcMap::cfg_err)
     pub cfg_err: Option<String>,
+    /// Whether the caller looked for that in the whole crate as written (a crate of one file, SrcMap::cfg_err), so the
+    /// next analyze need not look again in what it is given, the same file configured (cfg_err None: none found)
+    pub cfg_checked: bool,
     /// In a `check`: its analysis adds const_check_item
     checking: bool,
     /// The lines of the constants that the check's const_check_item reads, in its order
@@ -1155,7 +1158,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1268,6 +1271,7 @@ impl Session {
         // (a `cfg` predicate rustc cannot read, in the source as written: `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!(..)`
         // are taken away before the items are read; reported where the attributes are, after a parse error)
         let mut cfg_err = self.cfg_err.take();
+        let cfg_checked = std::mem::take(&mut self.cfg_checked);
         // (ファイルから読んだもの (load_crate) は読むときに cfg を評価してある)
         let stripped;
         let src0 = if self.ctx.map.inputs.is_empty() {
@@ -1278,7 +1282,7 @@ impl Session {
             let mut ext = vec![];
             let mut cfg_syntax_error = None;
             let configured = crate::cfg::strip_configured_validating(src0, &cfg, &mut ext, &mut cfg_syntax_error);
-            if cfg_err.is_none() {
+            if cfg_err.is_none() && !cfg_checked {
                 cfg_err = crate::cfg::fn_qualifier_order(src0)
                     .or_else(|| malformed_cfg(src0, configured.as_deref(), &cfg))
                     .or(cfg_syntax_error);
@@ -2700,13 +2704,14 @@ impl Session {
                 return Err(e);
             }
         }
-        // (elided_lifetimes_in_paths, redundant_lifetimes, explicit_outlives_requirements: allowed by default, looked
-        // at only where an attribute denies or forbids something and the source names one of them or their group)
+        // (elided_lifetimes_in_paths, redundant_lifetimes, explicit_outlives_requirements, impl_trait_overcaptures,
+        // impl_trait_redundant_captures: allowed by default, looked at only where an attribute denies or forbids
+        // something and the source names one of them or their group)
         if attrs_deny && lifetimes::named(src0) {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
-            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol) {
+            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition()) {
                 return Err(e);
             }
         }
@@ -2925,7 +2930,14 @@ impl Session {
         // Reuse the tokens from the module scan when available.
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
-        if !prog.trait_scopes.is_empty() {
+        // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
+        // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
+        // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
+        if (has_mod_word || own_lines != 0) && src0.contains("trait") {
+            prog.own_src = own.to_string();
+            prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
+        }
+        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
@@ -3171,6 +3183,10 @@ impl Session {
         }
         if src[..user_end].contains("_assign") {
             prog.op_assign_imports = use_imports(&src, &items[..user], "ops", crate::program::op_assign_trait_bit);
+        }
+        // (and the other operator traits: `x.add(1)` may then be `Add::add` beside an inherent `add`)
+        if src[..user_end].contains("ops") {
+            prog.op_imports = use_imports(&src, &items[..user], "ops", crate::program::op_trait_bit);
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
@@ -17385,10 +17401,12 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
     // (and the names of the program's own fns that bound a type parameter by 'static (`fn bar(d: impl Debug +
     // 'static)`): a body that calls one may pass it a parameter of its own, which its instances' fresh regions do not
     // tell (suggestions/suggest-impl-trait-lifetime.rs))
+    // (or by another lifetime, `F: 'a` of a method of `impl<'a> Foo<'a>`: a closure that holds a parameter of the
+    // caller's must outlive the region the call gives 'a (E0311, suggestions/lifetimes/missing-lifetimes-in-signature-2.rs))
     let mut static_fns: Vec<&str> = (0..p.names.len())
         .filter(|&i| {
             let sig = &p.sigs[i];
-            (sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|x| x.1 == crate::types::R_STATIC)) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b == "'static")))
+            (sig.regions.as_deref().is_some_and(|r| !r.ty_outlives.is_empty()) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with('\'') && b != "'_")))
                 && p.item_of[i].is_some_and(|ii| ii < p.prelude_from)
         })
         .map(|i| {
@@ -17413,22 +17431,26 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (a fn of which instances are made: checked with them. Unless every instance gives a `Copy` type for a
         // parameter its bounds do not make `Copy` (`dup(1u32)` of `fn dup<T>(x: T) -> (T, T) { (x, x) }`): those hide
         // what moving a T does, so the body is checked with placeholders too)
+        // (one whose body names a struct or an enum that bounds a type parameter by 'static, while one of its type
+        // parameters is not bounded by 'static)
+        // (or whose signature requires 'static of what it returns, `-> Box<dyn Foo>` (the object's default lifetime),
+        // or whose body calls a fn of the program's that bounds a parameter by a lifetime (static_fns))
+        let statics = || {
+            let sig_static = sig.regions.as_deref().is_some_and(|r| r.slots.last().is_some_and(|ret| ret.contains(&crate::types::R_STATIC)))
+                || matches!(sig.ret, Ty::Box(Ty::Dyn(d)) if !d.contains('\''));
+            (!static_adts.is_empty() || !static_fns.is_empty() || sig_static)
+                && sig.generics.iter().any(|(_, bs)| !bs.iter().any(|b| b == "'static"))
+                && (sig_static
+                    || p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| {
+                        static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
+                    }))
+        };
         let (recheck, recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
-                // (and one whose body names a struct or an enum that bounds a type parameter by 'static, while one of
-                // its type parameters is not bounded by 'static)
-                // (or whose signature requires 'static of what it returns, `-> Box<dyn Foo>` (the object's default
-                // lifetime), or whose body calls a fn of the program's that bounds a parameter by 'static)
-                let sig_static = sig.regions.as_deref().is_some_and(|r| r.slots.last().is_some_and(|ret| ret.contains(&crate::types::R_STATIC)))
-                    || matches!(sig.ret, Ty::Box(Ty::Dyn(d)) if !d.contains('\''));
-                let statics = (!static_adts.is_empty() || !static_fns.is_empty() || sig_static)
-                    && sig.generics.iter().any(|(_, bs)| !bs.iter().any(|b| b == "'static"))
-                    && (sig_static
-                        || p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| {
-                            static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
-                        }));
+                // (and one that statics tells)
+                let statics = statics();
                 // (or one whose bounds' trait arguments name its lifetimes (`G: Get<&'a i32>`, not under a binder of their
                 // own): a callee's bound that one proves has its regions (variance-trait-matching), which only the
                 // placeholders tell, an instance's impl proving it for any)
@@ -17546,7 +17568,10 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 })
             })
         });
-        if calls_bound {
+        // (but one that statics tells (`need(move || t.test())` of `fn need<F: FnOnce() + 'static>`): the lifetime its
+        // callee requires of a type parameter only the placeholders tell, whatever the bound's methods it calls. With
+        // instances too: their recheck keeps only what a type parameter must outlive (E0310, E0311, E0309))
+        if calls_bound && (skipped || !statics()) {
             if !skipped && !wanted() {
                 continue;
             }

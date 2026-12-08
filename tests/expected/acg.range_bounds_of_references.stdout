@@ -1,0 +1,9 @@
+(Included(3), Included(7))
+(Included(1), Excluded(9))
+(Included(1), Unbounded)
+(Unbounded, Excluded(9))
+(Unbounded, Included(9))
+(Included(1), Excluded(9))
+(Included(2), Excluded(5))
+(Unbounded, Unbounded)
+2 18

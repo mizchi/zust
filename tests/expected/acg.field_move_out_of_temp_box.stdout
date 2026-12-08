@@ -1,0 +1,8 @@
+got let
+got tail
+got raw
+got named
+drop named 3
+drop raw 3
+drop tail 3
+drop let 3

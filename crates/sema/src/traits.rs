@@ -461,15 +461,15 @@ impl TraitDb {
             if self_ty.is_some_and(|t| has_assoc(p, t, 0)) || args.as_ref().is_some_and(|a| a.iter().any(|&t| has_assoc(p, t, 0))) {
                 exact = false;
             }
-            // (a head zustc represents by two types: `Cow<'_, T>` is the prelude's Cow<T> (a Cow of [T]) or __CowStr (a
-            // Cow of str). Its head stands for both, so it matches anything: weakened)
+            // A symbolic Cow head can change representation when its borrowed type
+            // is substituted. Do not reject a match using the unresolved head.
             let mut self_ty = self_ty;
             let mut args = args;
-            if self_ty.is_some_and(|t| two_reps(p, t, 0)) {
+            if self_ty.is_some_and(|t| specializes_representation(p, t, 0)) {
                 self_ty = None;
                 exact = false;
             }
-            if args.as_ref().is_some_and(|a| a.iter().any(|&t| two_reps(p, t, 0))) {
+            if args.as_ref().is_some_and(|a| a.iter().any(|&t| specializes_representation(p, t, 0))) {
                 args = None;
                 exact = false;
             }
@@ -1257,22 +1257,21 @@ impl TraitDb {
     }
 }
 
-/// t holds a prelude type that zustc represents by two types depending on its argument: `Cow<T>` of a parameter (a
-/// Cow of `[T]`, or of `str`, which is `__CowStr`)
-fn two_reps(p: &Program, t: Ty, depth: u32) -> bool {
+/// Whether substituting a type parameter can change which Cow type represents it.
+fn specializes_representation(p: &Program, t: Ty, depth: u32) -> bool {
     if depth > 32 {
         return true;
     }
     match t {
-        Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Array(x, _) | Ty::Slice(x) | Ty::Box(x) => two_reps(p, *x, depth + 1),
-        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&x| two_reps(p, x, depth + 1)),
+        Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Array(x, _) | Ty::Slice(x) | Ty::Box(x) => specializes_representation(p, *x, depth + 1),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&x| specializes_representation(p, x, depth + 1)),
         Ty::Struct(s) => {
             let sd = &p.structs[s as usize];
             let b = p.base_of(s);
-            // (the Cow whose `Cow<str>` is __CowStr: the prelude's, when it has __CowStr)
-            let cow = p.struct_index.get("Cow") == Some(&b) && p.struct_index.contains_key("__CowStr");
+            let cow = (p.struct_index.get("Cow") == Some(&b) || p.struct_index.get("__CowSized") == Some(&b))
+                && p.struct_index.contains_key("__CowStr");
             (cow && sd.args.iter().any(|a| matches!(a, Ty::Param(_))))
-                || sd.args.iter().any(|&x| two_reps(p, x, depth + 1))
+                || sd.args.iter().any(|&x| specializes_representation(p, x, depth + 1))
         }
         _ => false,
     }

@@ -18,6 +18,9 @@ pub struct SrcMap {
     pub probes: Vec<PathBuf>,
     /// Whether it depends on more than the files read (include_str!, include_bytes!): stamps cannot prove it fresh
     pub volatile: bool,
+    /// The files `include!` / `include_str!` / `include_bytes!` read while loading (a workspace's no-op stamp
+    /// covers them, with `inputs` and `probes`)
+    pub included: Vec<PathBuf>,
     /// Where renaming a module shifted columns: (line, column, shift) (lexer::rename_module_collisions_fix)
     pub colfix: Vec<(u32, u32, i32)>,
     /// Edition provenance relative to the workspace's expanded source text.
@@ -369,7 +372,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         changed = crate::macros::expand_env(&raw, cfg);
     }
     // (an included file in the overlay is read from it, as a module's file is)
+    let included = std::cell::RefCell::new(Vec::new());
     let read = |p: &Path| -> std::io::Result<Vec<u8>> {
+        included.borrow_mut().push(p.to_path_buf());
         if !map.overlay.is_empty() {
             let k = file_key(p);
             if let Some(o) = map.overlay.iter().find(|o| o.0 == k) {
@@ -381,6 +386,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let inc = if directives {
         crate::macros::expand_includes_with(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new(".")), &read)
     } else { Ok(None) };
+    map.included.extend(included.into_inner());
     match inc {
         Ok(Some(s)) => {
             map.volatile = true;
@@ -415,7 +421,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let mut text = String::new();
     let mut last = 0;
     let mut top = vec![];
-    for (name, path_attr, nested, private) in kids {
+    for ModuleFile { name, path_attr, nested, private, import_macros } in kids {
         let vis = if private { "pub(self)" } else { "pub" };
         let Some((pos, parts)) = nested else {
             top.push((name, path_attr, private));
@@ -482,7 +488,8 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
                 }
             }
         };
-        text.push_str(&format!("\n{vis} mod {name} {{\n"));
+        let attribute = if import_macros { "#[macro_use] " } else { "" };
+        text.push_str(&format!("\n{attribute}{vis} mod {name} {{\n"));
         let at = start + line_count(&text);
         let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
         text.push_str(&body);
@@ -853,7 +860,7 @@ fn module_path_meta_error(src: &str, tokens: &[(u8, usize, usize)], start: usize
 }
 
 /// The first token of a module's visibility, or `mod` if none was written.
-fn module_attr_start(src: &[u8], tokens: &[(u8, usize, usize)], module: usize) -> usize {
+pub(crate) fn module_attr_start(src: &[u8], tokens: &[(u8, usize, usize)], module: usize) -> usize {
     let token = |i: usize| &src[tokens[i].1..tokens[i].2];
     let Some(previous) = module.checked_sub(1) else { return module };
     if token(previous) == b"pub" {
@@ -868,9 +875,17 @@ fn module_attr_start(src: &[u8], tokens: &[(u8, usize, usize)], module: usize) -
     module
 }
 
-#[allow(clippy::type_complexity)]
+#[derive(Debug)]
+struct ModuleFile {
+    name: String,
+    path_attr: Option<String>,
+    nested: Nested,
+    private: bool,
+    import_macros: bool,
+}
+
 #[inline(never)]
-fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(String, Option<String>, Nested, bool)>), String> {
+fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<ModuleFile>), String> {
     if !src.contains("mod") {
         return Ok((src.to_string(), vec![]));
     }
@@ -971,8 +986,10 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
             b = b2;
             // (`#[macro_use] mod m;`: m's macros are usable right after the declaration, so its file goes in at that
             // place, not after the file's end: serde_core's `#[macro_use] mod crate_root; crate_root!();`)
-            let macro_use = src[toks[b].1..toks[k].1].contains("macro_use");
-            let nested = nested.or_else(|| macro_use.then(|| (toks[k + 2].2, vec![])));
+            let import_macros = (b..k).any(|i| {
+                tok(i) == b"#" && tok(i + 1) == b"[" && tok(i + 2) == b"macro_use" && tok(i + 3) == b"]"
+            });
+            let nested = nested.or_else(|| import_macros.then(|| (toks[k + 2].2, vec![])));
             for c in &mut out[toks[b].1..toks[k + 2].2] {
                 if *c != b'\n' {
                     *c = b' ';
@@ -988,7 +1005,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
                     return Err(error);
                 }
                 let name = String::from_utf8_lossy(tok(k + 1)).into_owned();
-                kids.push((name, path_attr, nested, private));
+                kids.push(ModuleFile { name, path_attr, nested, private, import_macros });
             }
             k += 3;
             continue;
@@ -1062,6 +1079,7 @@ mod circular_tests {
         // (the `#[macro_use]` module goes in at its declaration, above the invocation)
         // (private as it was declared: `pub(self) mod`)
         assert!(src.find("pub(self) mod macros {").is_some_and(|m| src.find("prelude!").is_none_or(|c| m < c)), "{src}");
+        assert!(src.contains("#[macro_use] pub(self) mod macros {"), "{src}");
         let e = crate::macros::expand(&src);
         assert!(e.is_ok(), "{e:?}");
         let _ = std::fs::remove_dir_all(&dir);

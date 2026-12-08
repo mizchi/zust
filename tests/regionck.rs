@@ -3543,9 +3543,10 @@ fn part17_review2() {
     // (a struct whose `deref_mut` gives itself: E0055, not a `&mut self` method through it)
     let d = check("use std::ops::{Deref, DerefMut};\nstruct S;\nimpl Deref for S { type Target = S; fn deref(&self) -> &S { self } }\nimpl DerefMut for S { fn deref_mut(&mut self) -> &mut S { self } }\nfn main() {\n    let mut s = S;\n    s.reverse();\n}\n");
     assert!(d.len() == 1 && d[0].1.contains("E0055"), "{d:?}");
-    // (two blanket impls of a generic trait: not told apart, so neither is taken)
+    // (two blanket impls of a generic trait: told apart by the trait's arguments the object type names, `A<u16>`,
+    // as rustc does (it prints 16))
     let d = check("trait A<X> { fn get(&self) -> i32; }\nimpl<T> A<u8> for T { fn get(&self) -> i32 { 8 } }\nimpl<T> A<u16> for T { fn get(&self) -> i32 { 16 } }\nfn f(x: &dyn A<u16>) -> i32 { x.get() }\nfn main() {\n    let v = 5u8;\n    let r = &v;\n    println!(\"{}\", f(&r));\n}\n");
-    assert!(d.len() == 1 && d[0].1.contains("has no implementation"), "{d:?}");
+    assert!(d.is_empty(), "{d:?}");
 }
 
 #[test]
@@ -3553,9 +3554,10 @@ fn part17_review3() {
     // (what a `PeekMut`'s `deref_mut` gives borrows the guard: dropping the guard while it is written is E0505)
     let d = check("use std::collections::BinaryHeap;\nuse std::ops::DerefMut;\nfn main() {\n    let mut heap = BinaryHeap::from(vec![1, 5, 3]);\n    let mut g = heap.peek_mut().unwrap();\n    let r = g.deref_mut();\n    drop(g);\n    *r = 0;\n    println!(\"{:?}\", heap.peek());\n}\n");
     assert!(d.len() == 1 && d[0].0 == 7, "{d:?}");
-    // (two blanket impls of a generic trait that override its default: not told apart, so not the default either)
+    // (two blanket impls of a generic trait that override its default: the one the object type's arguments name, not
+    // the default (rustc prints 16))
     let d = check("trait A<X> { fn get(&self) -> i32 { 0 } }\nimpl<T> A<u8> for T { fn get(&self) -> i32 { 8 } }\nimpl<T> A<u16> for T { fn get(&self) -> i32 { 16 } }\nfn f(x: &dyn A<u16>) -> i32 { x.get() }\nfn main() {\n    let v = 5u8;\n    let r = &v;\n    println!(\"{}\", f(&r));\n}\n");
-    assert!(d.len() == 1 && d[0].1.contains("has no implementation"), "{d:?}");
+    assert!(d.is_empty(), "{d:?}");
     // (`&g` of a guard where a `&mut T` is expected: a shared borrow, no coercion makes it mutable (E0308))
     let d = check("use std::cell::RefCell;\nfn main() {\n    let c = RefCell::new(1);\n    let mut g2 = c.borrow_mut();\n    let r2: &mut i32 = &g2;\n    *r2 = 2;\n}\n");
     assert!(d.len() == 1 && d[0].0 == 5 && d[0].1.contains("mismatched types"), "{d:?}");
@@ -10283,4 +10285,316 @@ fn part116_calls_of_impl_trait_results_that_capture_no_lifetime() {
         let d = check_ed(src, ed);
         assert!(d.is_empty(), "+ 'static, edition {ed}\n{d:?}");
     }
+}
+
+#[test]
+fn part117_precise_capturing_lists_and_impl_trait_capture_lints() {
+    // (each case as rustc 1.97, in editions 2021 and 2024 unless said)
+    let err = |src: &str, ed: u16, line: usize, msg: &str| {
+        let d = check_ed(src, ed);
+        assert!(d.len() == 1 && d[0].0 == line && d[0].1.contains(msg), "edition {ed}\n{src}\n{d:?}");
+    };
+    let ok = |src: &str, ed: u16| {
+        let d = check_ed(src, ed);
+        assert!(d.is_empty(), "edition {ed}\n{src}\n{d:?}");
+    };
+    // (a lifetime the other bounds name is captured whatever `use<..>` says, so the list must name it: through `Self`
+    // of an impl, a trait's own lifetime parameters for its method, the elided lifetime a `'_` or a `&` gives)
+    let not_listed = "captures lifetime parameter, but it is not mentioned in `use<...>` precise captures list";
+    for (src, line) in [
+        ("trait Tr { type Assoc; }\nstruct W<'a>(&'a ());\nimpl Tr for W<'_> { type Assoc = (); }\nimpl<'a> W<'a> {\n    fn good1() -> impl Into<<W<'a> as Tr>::Assoc> + use<'a> {}\n    fn bad1() -> impl Into<<Self as Tr>::Assoc> + use<> {}\n}\nfn main() {}\n", 6),
+        ("trait Foo<'a> {\n    fn hello() -> impl PartialEq + use<Self>;\n}\nfn main() {}\n", 2),
+        ("fn f(x: &u8) -> impl Sized + '_ + use<> { let _ = x; }\nfn main() {}\n", 1),
+        ("struct S;\nimpl S { fn g(&self) -> impl Sized + '_ + use<> {} }\nfn main() {}\n", 2),
+        ("fn f(x: &u8) -> impl Iterator<Item = &u8> + use<> { std::iter::once(x) }\nfn main() {}\n", 1),
+    ] {
+        for ed in [2021, 2024] {
+            err(src, ed, line, not_listed);
+        }
+    }
+    for src in [
+        "struct S;\nimpl S { fn g<'a>(&'a self) -> impl Sized + '_ + use<'a> {} }\nfn h<'a>(x: &'a u8) -> impl Sized + '_ + use<'a> { let _ = x; }\nfn k(x: &u8) -> impl Sized + '_ + use<'_> { let _ = x; }\nfn main() {}\n",
+        "fn f(_x: &u8) -> impl Fn(&u8) + use<> { |_| () }\nfn g(_x: &u8) -> impl for<'b> Fn(&'b u8) -> &'b u8 + use<> { |y| y }\nfn main() {}\n",
+        "struct W<'a>(&'a ());\nimpl<'a> W<'a> { fn g(&self) -> impl Sized + use<'_> {} }\nfn main() {}\n",
+    ] {
+        for ed in [2021, 2024] {
+            ok(src, ed);
+        }
+    }
+    // (an impl's `impl Trait` may not capture more of the method's lifetimes than its trait's: neither by its list,
+    // nor without one against a trait's `use<Self>`)
+    let more = "return type captures more lifetimes than trait definition";
+    for (src, line) in [
+        ("trait Foo {\n    fn bar<'tr: 'tr>(&'tr mut self) -> impl Sized + use<Self>;\n}\nimpl Foo for () {\n    fn bar<'im: 'im>(&'im mut self) -> impl Sized + use<'im> {}\n}\nfn main() {}\n", 5),
+        ("trait T { fn f(&self) -> impl Sized + use<Self>; }\nimpl T for () { fn f(&self) -> impl Sized {} }\nfn main() {}\n", 2),
+    ] {
+        for ed in [2021, 2024] {
+            err(src, ed, line, more);
+        }
+    }
+    let src = "trait Tr<'a> { fn h() -> impl Sized + use<'a, Self>; fn k(&self) -> impl Sized + use<'a, '_, Self>; }\nimpl<'a> Tr<'a> for () { fn h() -> impl Sized + use<'a> {} fn k(&self) -> impl Sized + use<'a, '_> {} }\ntrait U { fn m<'x>(&self, y: &'x u8) -> impl Sized + use<'x, Self>; }\nimpl U for () { fn m<'x>(&self, y: &'x u8) -> impl Sized + use<'x> { let _ = y; } }\ntrait V { fn m(&self, y: &u8) -> impl Sized; }\nimpl V for () { fn m(&self, y: &u8) -> impl Sized + use<'_> { let _ = y; } }\nfn main() {}\n";
+    for ed in [2021, 2024] {
+        ok(src, ed);
+    }
+    // (impl_trait_overcaptures, before edition 2024: an `impl Trait` without `use<..>` that edition 2024 would make
+    // capture a lifetime in scope it does not capture now; not where the one it does capture is shorter and the
+    // lifetime is only in the parameters' types)
+    let over = "will capture more lifetimes than possibly intended in edition 2024";
+    let lint = "#![deny(impl_trait_overcaptures)]\n";
+    for (body, line) in [
+        ("fn named<'a>(x: &'a i32) -> impl Sized { *x }\n", 2),
+        ("fn implicit(x: &i32) -> impl Sized { *x }\n", 2),
+        ("struct W;\nimpl W {\n    fn hello(&self, x: &i32) -> impl Sized + '_ { let _ = x; self }\n}\n", 4),
+        ("trait Higher<'a> { type Output; }\nimpl Higher<'_> for () { type Output = (); }\nfn hrtb() -> impl for<'a> Higher<'a, Output = impl Sized> {}\n", 4),
+        ("fn apit(_: &impl Sized) -> impl Sized {}\n", 2),
+        ("pub fn parens(x: &i32) -> &impl Clone { x }\n", 2),
+        ("fn f<'a, 'b>(x: &'a u8, y: &'b mut &'b u8) -> impl Sized + 'a { let _ = (x, y); }\n", 2),
+        ("fn f<'a>(x: &'a u8) -> (impl Sized, &'a u8) { ((), x) }\n", 2),
+        ("struct S<'a>(&'a u8);\nimpl<'a> S<'a> { fn f() -> impl Sized {} }\n", 3),
+        ("fn f<'a, 'b>(x: &'a &'b u8) -> impl Sized + 'b { let _ = x; }\n", 2),
+    ] {
+        let src = format!("{lint}{body}fn main() {{}}\n");
+        err(&src, 2018, line, over);
+        ok(&src, 2024);
+    }
+    for body in [
+        "struct Ctxt<'tcx>(&'tcx ());\nimpl<'tcx> Ctxt<'tcx> { fn compute(&self) -> impl Sized + '_ {} }\n",
+        "fn f<'a, 'b: 'a>(x: &'a u8, y: &'b u8) -> impl Sized + 'a { let _ = (x, y); }\n",
+        "fn f<'a, 'b>(x: &'a &'b u8) -> impl Sized + 'a { let _ = x; }\n",
+        "fn f<T>(x: T) -> impl Sized { x }\nfn g(x: &'static u8) -> impl Sized { *x }\n",
+        "fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { let _ = x; }\n",
+        "trait T { fn f(&self) -> impl Sized; }\nimpl T for () { fn f(&self) -> impl Sized {} }\n",
+    ] {
+        ok(&format!("{lint}{body}fn main() {{}}\n"), 2018);
+    }
+    // (impl_trait_redundant_captures: in edition 2024, or of a trait's method, a `use<..>` listing every parameter in
+    // scope)
+    let redundant = "all possible in-scope parameters are already captured";
+    let lint = "#![deny(impl_trait_redundant_captures)]\n";
+    for (body, line) in [
+        ("fn hello<'a>() -> impl Sized + use<'a> {}\n", 2),
+        ("struct Inherent;\nimpl Inherent {\n    fn inherent(&self) -> impl Sized + use<'_> {}\n}\n", 4),
+        ("trait Test<'a> {\n    fn in_trait() -> impl Sized + use<'a, Self>;\n}\n", 3),
+        ("fn start_position() -> impl use<> + Sized {}\n", 2),
+    ] {
+        err(&format!("{lint}{body}fn main() {{}}\n"), 2024, line, redundant);
+    }
+    for body in [
+        "fn f<'a>(x: &'a u8) -> impl Sized + use<> { let _ = x; }\n",
+        "struct S;\nimpl S { fn f(&self, x: &u8) -> impl Sized + use<'_> { let _ = x; } }\n",
+    ] {
+        ok(&format!("{lint}{body}fn main() {{}}\n"), 2024);
+    }
+    // (an `impl Trait` argument's type is in scope, and no list can name it)
+    for ed in [2021, 2024] {
+        err("fn f(_: impl Sized) -> impl Sized + use<> {}\nfn g(_: &impl Sized) -> impl Sized + use<> {}\nfn main() {}\n", ed, 1, "`impl Trait` must mention all type parameters in scope");
+    }
+    ok(&format!("{lint}fn hello<'a>() -> impl Sized + use<'a> {{}}\nfn main() {{}}\n"), 2021);
+}
+
+#[test]
+fn part117_calls_of_impl_trait_results_that_name_an_elided_lifetime() {
+    // (before edition 2024 an `impl Trait` result captures the lifetime the elision gives where its bounds write `'_`
+    // or an elided `&`; and in any edition, borrow checking keeps live only the region of an outlives bound that is
+    // the only lifetime the bounds name (rustc's FreeRegionsVisitor), whatever else the result captures. Each as rustc
+    // 1.97)
+    let class = "fn class(k: &u8) -> impl Iterator<Item = u8> + '_ {\n    let s: &'static [u8] = if *k == 0 { &[1] } else { &[2] };\n    s.iter().copied()\n}\n";
+    let meth = "struct S(Vec<u8>);\nimpl S { fn it(&self, k: &u8) -> impl Iterator<Item = u8> + '_ { let _ = k; self.0.iter().copied() } }\n";
+    let cases: &[(String, Option<(usize, &str)>)] = &[
+        (format!("{class}fn main() {{ let it = {{ let k = 0u8; class(&k) }}; for x in it {{ println!(\"{{x}}\"); }} }}\n"), Some((5, "`k` does not live long enough"))),
+        ("fn f(x: &u8) -> impl Iterator<Item = &u8> { std::iter::once(x) }\nfn main() { let it = { let k = 0u8; f(&k) }; for x in it { println!(\"{x}\"); } }\n".into(), Some((2, "`k` does not live long enough"))),
+        (format!("{meth}fn main() {{ let s = S(vec![1]); let it = {{ let k = 0u8; s.it(&k) }}; for x in it {{ println!(\"{{x}}\"); }} }}\n"), None),
+        (format!("{meth}fn main() {{ let k = 0u8; let it = {{ let s = S(vec![1]); s.it(&k) }}; for x in it {{ println!(\"{{x}}\"); }} }}\n"), Some((3, "`s` does not live long enough"))),
+        ("fn f(x: &u8) -> impl Iterator<Item = u8> + '_ { std::iter::once(*x) }\nfn g(x: &u8) -> impl Iterator<Item = u8> + '_ { f(x) }\nfn main() { let k = 0u8; for x in g(&k) { println!(\"{x}\"); } }\n".into(), None),
+    ];
+    for (src, e) in cases {
+        for ed in [2021, 2024] {
+            let d = check_ed(src, ed);
+            match e {
+                None => assert!(d.is_empty(), "edition {ed}\n{src}\n{d:?}"),
+                Some((line, msg)) => assert!(d.len() == 1 && d[0].0 == *line && d[0].1.contains(msg), "edition {ed}\n{src}\n{d:?}"),
+            }
+        }
+    }
+}
+
+/// Each case's expected error in editions 2021 and 2024 (line, part of the message), or none
+fn part118_cases(cases: &[(&str, Option<(usize, &str)>, Option<(usize, &str)>)]) {
+    for (src, e21, e24) in cases {
+        for (ed, e) in [(2021, e21), (2024, e24)] {
+            let src = format!("{src}fn main() {{}}\n");
+            let d = check_ed(&src, ed);
+            match e {
+                None => assert!(d.is_empty(), "edition {ed}\n{src}\n{d:?}"),
+                Some((line, msg)) => assert!(d.len() == 1 && d[0].0 == *line && d[0].1.contains(msg), "edition {ed}\n{src}\n{d:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn part118_closures_as_hidden_types_of_impl_fn_results() {
+    // (a free fn's `impl Fn*` result is a closure: before edition 2024, one that captures no lifetime may not hold a
+    // reference parameter (E0700); in every edition, one with an outlives bound may not hold a reference parameter
+    // whose region does not outlive the bound ("lifetime may not live long enough"). Each as rustc 1.97)
+    const E0700: &str = "captures lifetime that does not appear in bounds (E0700)";
+    const OUTLIVES: &str = "lifetime may not live long enough";
+    part118_cases(&[
+        ("fn f(x: &u8) -> impl Fn() -> u8 { move || *x }\n", Some((1, E0700)), None),
+        ("fn f<'a>(x: &'a u8) -> impl Fn() -> u8 { move || *x }\n", Some((1, E0700)), None),
+        ("fn f(x: &u8) -> impl Fn(u8) -> u8 { move |a| a + *x }\n", Some((1, E0700)), None),
+        ("fn f(x: &u8) -> impl FnOnce() -> u8 { let r = x; move || *r }\n", Some((1, E0700)), None),
+        ("fn f(x: &mut u8) -> impl FnMut() -> u8 { move || { *x += 1; *x } }\n", Some((1, E0700)), None),
+        ("fn f<'a>(a: &'a String) -> impl Fn() -> usize { let s = a; move || s.len() }\n", Some((1, E0700)), None),
+        // (what the closure holds is a copy, or 'static, or the result names the lifetime)
+        ("fn f(x: &u8) -> impl Fn() -> u8 { let y = *x; move || y }\n", None, None),
+        ("fn f(x: &str) -> impl Fn() -> usize { let n = x.len(); move || n }\n", None, None),
+        ("struct S { a: u8 }\nfn f(s: &S) -> impl Fn() -> u8 { let a = s.a; move || a }\n", None, None),
+        ("fn f(x: &'static u8) -> impl Fn() -> u8 { move || *x }\n", None, None),
+        ("fn f(x: &u8, n: u8) -> impl Fn() -> u8 { let _ = x; move || n }\n", None, None),
+        ("fn f<'a>(x: &'a u8) -> impl Fn() -> u8 + 'a { move || *x }\nfn g(x: &u8) -> impl Fn() -> u8 + '_ { move || *x }\n", None, None),
+        // (outlives bounds)
+        ("fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Fn() -> u8 + 'a { move || *a + *b }\n", Some((1, OUTLIVES)), Some((1, OUTLIVES))),
+        ("fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Fn() -> u8 + 'b { move || *a + *b }\n", Some((1, OUTLIVES)), Some((1, OUTLIVES))),
+        ("fn f(x: &u8) -> impl FnOnce() -> u8 + 'static { move || *x }\n", Some((1, OUTLIVES)), Some((1, OUTLIVES))),
+        ("fn f(a: &String) -> impl Fn() -> usize + 'static { let s = a; move || s.len() }\n", Some((1, OUTLIVES)), Some((1, OUTLIVES))),
+        ("fn f<'a>(a: &'a String) -> impl Fn() -> usize + 'static { move || a.len() }\n", Some((1, OUTLIVES)), Some((1, OUTLIVES))),
+        (
+            "fn f<'a, 'b: 'a>(a: &'a u8, b: &'b u8) -> impl Fn() -> u8 + 'a { move || *a + *b }\nfn g<'a>(a: &'a u8, b: &'static u8) -> impl Fn() -> u8 + 'a { move || *a + *b }\nfn h(b: &'static u8) -> impl Fn() -> u8 + 'static { move || *b }\nfn k<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Fn() -> u8 + 'a { let y = *b; move || *a + y }\nfn m<'a>(a: &'a u8, n: u8) -> impl FnOnce() -> u8 + 'static { let _ = a; move || n }\n",
+            None,
+            None,
+        ),
+        // (edition 2021: a closure with no `move` that uses a parameter only through a `&'static` field of what it
+        // points to holds that field's reference, which is 'static (closures/2229_closure_analysis/optimization/
+        // edge_case_run_pass.rs). Only against an outlives bound: zustc's closure holds the parameter, so a result
+        // that captures nothing (no bound before 2024, `use<>`) stays E0700, where rustc accepts it. Not a use of
+        // another field, or with `move`)
+        ("struct Int(i32);\nstruct B<'a>(&'a i32);\nstruct M<'a> { a: &'static Int, b: B<'a>, x: i32 }\nfn f<'a, 'b>(m: &'a M<'b>) -> impl FnMut() + 'static { let c = || drop(&m.a.0); c }\n", None, None),
+        ("struct Int(i32);\nstruct M { a: &'static Int, x: i32 }\nfn f(m: &M) -> impl Fn() -> i32 { let c = || m.a.0; c }\n", Some((3, E0700)), None),
+        ("struct Int(i32);\nstruct M { a: &'static Int, x: i32 }\nfn f(m: &M) -> impl Fn() -> i32 + use<> { let c = || m.a.0; c }\n", Some((3, E0700)), Some((3, E0700))),
+        ("struct Int(i32);\nstruct M { a: &'static Int, x: i32 }\nfn f(m: &M) -> impl Fn() -> i32 { let c = || m.x; c }\n", Some((3, E0700)), None),
+        ("struct Int(i32);\nstruct B<'a>(&'a i32);\nstruct M<'a> { a: &'static Int, b: B<'a>, x: i32 }\nfn f<'a, 'b>(m: &'a M<'b>) -> impl FnMut() + 'static { let c = || drop(&m.x); c }\n", Some((4, OUTLIVES)), Some((4, OUTLIVES))),
+        ("struct Int(i32);\nstruct B<'a>(&'a i32);\nstruct M<'a> { a: &'static Int, b: B<'a>, x: i32 }\nfn f<'a, 'b>(m: &'a M<'b>) -> impl FnMut() + 'static { let c = || drop(&m.b.0); c }\n", Some((4, OUTLIVES)), Some((4, OUTLIVES))),
+        ("struct Int(i32);\nstruct B<'a>(&'a i32);\nstruct M<'a> { a: &'static Int, b: B<'a>, x: i32 }\nfn f<'a, 'b>(m: &'a M<'b>) -> impl FnMut() + 'static { let c = move || drop(&m.a.0); c }\n", Some((4, OUTLIVES)), Some((4, OUTLIVES))),
+    ]);
+}
+
+#[test]
+fn part118_use_lists_in_every_edition() {
+    // (a `use<..>` list says what an `impl Trait` result captures in every edition: `use<>` none, `use<'a>` only 'a,
+    // so its hidden type may hold no other parameter's lifetime (E0700, in 2024 too). Each as rustc 1.97)
+    const E0700: &str = "captures lifetime that does not appear in bounds (E0700)";
+    part118_cases(&[
+        ("fn f(x: &u8) -> impl Sized + use<> { x }\n", Some((1, E0700)), Some((1, E0700))),
+        ("fn f(x: &u8) -> impl Fn() -> u8 + use<> { move || *x }\n", Some((1, E0700)), Some((1, E0700))),
+        ("struct S(u8);\nimpl S { fn h(&self) -> impl Sized + use<> { &self.0 } }\n", Some((2, E0700)), Some((2, E0700))),
+        ("struct S(u8);\nimpl S { fn f(&self) -> impl Fn() -> u8 + use<> { move || self.0 } }\n", Some((2, E0700)), Some((2, E0700))),
+        ("fn f<'a>(_x: &'a u8, y: &u8) -> impl Sized + use<'a> { y }\n", Some((1, E0700)), Some((1, E0700))),
+        ("fn f<'a, 'b>(x: &'a u8, y: &'b u8) -> impl Sized + use<'a> { (x, y) }\n", Some((1, E0700)), Some((1, E0700))),
+        ("struct S<'a>(&'a u8);\nimpl<'a> S<'a> { fn f(&self) -> impl Sized + use<'a> { self } }\n", Some((2, E0700)), Some((2, E0700))),
+        (
+            "fn f<'a>(x: &'a u8, _y: &u8) -> impl Sized + use<'a> { x }\nfn g<'a, 'b: 'a>(x: &'b u8) -> impl Sized + use<'a> { x }\nfn h<'a>(x: &'a u8, y: &u8) -> impl Sized + use<'a> { (x, *y) }\nfn k<'a>(x: &'a [u8], y: &[u8]) -> impl Iterator<Item = u8> + use<'a> { let n = y.len(); x.iter().copied().take(n) }\nfn m<'a>(x: &'a u8) -> impl Fn() -> u8 + use<'a> { move || *x }\n",
+            None,
+            None,
+        ),
+        ("struct S<'a>(&'a u8);\nimpl<'a> S<'a> { fn f(&self) -> impl Sized + use<'a> { self.0 } }\n", None, None),
+        ("fn f(x: &u8) -> impl Sized + use<> { *x }\nfn g(x: &str) -> impl std::fmt::Debug + use<> { x.to_string() }\nfn h(x: Box<u8>) -> impl Sized + use<> { x }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part118_calls_of_impl_trait_results_whose_hidden_type_holds_no_reference() {
+    // (a call's result `impl Trait` holds what its bounds capture whatever its hidden type is (`Once<u8>`): also the
+    // call a block ends with, and a method's. Each as rustc 1.97)
+    const E0597K: &str = "`k` does not live long enough";
+    const E0597S: &str = "`s` does not live long enough";
+    const E0505: &str = "cannot move out of `s` because it is borrowed";
+    let m = "struct S(u8);\nimpl S { fn it(&self) -> impl Iterator<Item = u8> + '_ { std::iter::once(self.0) } }\n";
+    let m21 = "struct S(u8);\nimpl S { fn it(&self) -> impl Iterator<Item = u8> { std::iter::once(self.0) } }\n";
+    let cases = [
+        ("fn f(x: &u8) -> impl Iterator<Item = u8> + '_ { std::iter::once(*x) }\nfn g() { let it = { let k = 0u8; f(&k) }; for _ in it {} }\n".to_string(), Some((2, E0597K)), Some((2, E0597K))),
+        ("fn f<'a>(x: &'a u8) -> impl Iterator<Item = u8> + 'a { std::iter::once(*x) }\nfn g() { let it = { let k = 0u8; f(&k) }; let _n = it.count(); }\n".to_string(), Some((2, E0597K)), Some((2, E0597K))),
+        ("fn f<'a>(x: &'a u8) -> impl Iterator<Item = u8> + '_ { std::iter::once(*x) }\nfn g() { let it = { let k = 0u8; f(&k) }; drop(it); }\n".to_string(), Some((2, E0597K)), Some((2, E0597K))),
+        ("fn f(x: &u8) -> impl Iterator<Item = u8> { std::iter::once(*x) }\nfn g() { let it = { let k = 0u8; f(&k) }; for _ in it {} }\n".to_string(), None, Some((2, E0597K))),
+        (format!("{m}fn g() {{ let it = {{ let s = S(1); s.it() }}; for _ in it {{}} }}\n"), Some((3, E0597S)), Some((3, E0597S))),
+        (format!("{m}fn g() {{ let s = S(1); let it = s.it(); drop(s); for _ in it {{}} }}\n"), Some((3, E0505)), Some((3, E0505))),
+        (format!("{m21}fn g() {{ let s = S(1); let it = s.it(); drop(s); for _ in it {{}} }}\n"), None, Some((3, E0505))),
+        ("fn f<'a>(x: &'a u8, _y: &u8) -> impl Iterator<Item = u8> + 'a { std::iter::once(*x) }\nfn g() { let j = 1u8; let it = { let k = 0u8; f(&j, &k) }; for _ in it {} }\n".to_string(), None, None),
+        (format!("{m}fn g() {{ let s = S(1); let n = {{ let k = 0u8; s.it().map(|x| x + k).count() }}; let _ = n; }}\n"), None, None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part119_copies_and_borrows_through_static_fields() {
+    // (what a value read through a `&'static` field of what a parameter points to holds (`let a = m.a;`, a copy of
+    // the `&'static` reference; `&m.a.0`, a borrow through its deref) is 'static, not the parameter's reference: a
+    // returned closure that holds it captures no lifetime. Not the field's own place (`&m.a`), nor another field's.
+    // Each as rustc 1.97)
+    const E0700: &str = "captures lifetime that does not appear in bounds (E0700)";
+    const OUTLIVES: &str = "lifetime may not live long enough";
+    let m = "struct M { a: &'static (u8, u8), b: (u8, u8) }\n";
+    let cases = [
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 {{ let a = m.a; move || a.0 }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = m.a; move || a.0 }}\n"), None, None),
+        (format!("{m}fn f<'x>(m: &'x M) -> impl Fn() -> u8 + 'static {{ let a = m.a; move || a.0 }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = &m.a.0; move || *a }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = m.a.1; move || a }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + 'static {{ let a: &'static u8 = &m.a.0; move || *a }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = &m.a.0; let b = m.a; move || *a + b.1 }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 {{ let a = &m.a.0; move || *a }}\n"), None, None),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = &m.a; move || a.0 }}\n"), Some((2, E0700)), Some((2, E0700))),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + use<> {{ let a = &m.b.0; move || *a }}\n"), Some((2, E0700)), Some((2, E0700))),
+        (format!("{m}fn f(m: &M) -> impl Fn() -> u8 + 'static {{ let a = &(*m.a).1; let b = &m.b; move || *a + b.0 }}\n"), Some((2, OUTLIVES)), Some((2, OUTLIVES))),
+        ("struct M<'x> { a: &'x u8 }\nfn f<'x>(m: &M<'x>) -> impl Fn() -> u8 + use<> { let a = m.a; move || *a }\n".to_string(), Some((2, E0700)), Some((2, E0700))),
+        ("struct M { a: &'static u8, b: Box<u8> }\nfn f(m: &M) -> impl Fn() -> u8 { let a = &m.b; move || **a }\n".to_string(), Some((2, E0700)), None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+    // (in edition 2024 the result without a bound captures the parameter's lifetime all the same: a call's result
+    // holds the borrow it was given (E0597), where `use<>` and `+ 'static` hold none)
+    let src = "struct M { a: &'static u8 }\nfn f(m: &M) -> impl Fn() -> u8 { let a = m.a; move || *a }\nfn g(m: &M) -> impl Fn() -> u8 + use<> { let a = m.a; move || *a }\nfn h<'x>(m: &'x M) -> impl Fn() -> u8 + 'static { let a = m.a; move || *a }\nfn main() {\n    let c = { let m = Box::new(M { a: &7 }); f(&*m) };\n    let d = { let m = Box::new(M { a: &8 }); g(&*m) };\n    let e = { let m = Box::new(M { a: &9 }); h(&*m) };\n    println!(\"{} {} {}\", c(), d(), e());\n}\n";
+    let d = check_ed(src, 2021);
+    assert!(d.is_empty(), "edition 2021\n{d:?}");
+    let d = check_ed(src, 2024);
+    assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("`m` does not live long enough"), "edition 2024\n{d:?}");
+}
+
+#[test]
+fn part119_generic_fns_whose_closures_call_bound_methods() {
+    // (a generic fn whose body calls a method of its parameter's bound is checked with placeholders when it also calls
+    // a fn of the program's that bounds a type parameter by 'static: a `move` closure that holds the parameter is not
+    // 'static (E0310), whatever the closure does with it. Each as rustc 1.97)
+    const E0310: &str = "may not live long enough (it must outlive `'static`) (E0310)";
+    let pre = "trait Test { fn test(&self); }\nfn need<F: FnOnce() + 'static>(f: F) { f() }\n";
+    let cases = [
+        ("fn a<T: Test>(t: T) { need(move || t.test()); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { need(move || { t.test(); }); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { need(move || drop(t)); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { need(move || { let x = &t; x.test() }); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { let c = move || t.test(); need(c); }\n", Some((3, E0310))),
+        ("fn a<T: Test>(t: T) { need(move || Test::test(&t)); }\n", Some((3, E0310))),
+        ("fn a<T: Test + 'static>(t: T) { need(move || t.test()); }\n", None),
+        ("fn a<T: Test>(t: T) where T: 'static { need(move || { let x = &t; x.test() }); }\n", None),
+        ("fn a<T: Test>(t: T) { let c = move || t.test(); c(); }\n", None),
+    ];
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (format!("{pre}{s}"), *e, *e)).collect();
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+    // (also a callee that bounds it by another lifetime, `F: 'a` of a method of `impl<'a> Foo<'a>`: the closure must
+    // outlive the region the receiver's type gives 'a (E0311, suggestions/lifetimes/missing-lifetimes-in-signature-2.rs))
+    const E0311: &str = "may not live long enough (it must outlive `'_`) (E0311)";
+    let pre = "struct Foo<'a> { x: &'a mut &'a i32 }\nimpl<'a> Foo<'a> {\n    fn bar<F, T>(&self, f: F) where F: FnOnce(&Foo<'a>) -> T, F: 'a {}\n}\ntrait Test { fn test(&self); }\n";
+    let cases = [
+        ("fn func<T: Test>(_dummy: &Foo, foo: &Foo, t: T) { foo.bar(move |_| { t.test(); }); }\n", Some((6, E0311))),
+        ("fn func<T: Test>(foo: &Foo, t: T) { foo.bar(move |_| t.test()); }\n", Some((6, E0311))),
+        ("fn func<'a, T: Test + 'a>(_dummy: &Foo, foo: &Foo<'a>, t: T) { foo.bar(move |_| { t.test(); }); }\n", None),
+        ("fn func<'a, T: Test>(foo: &Foo<'a>, t: T) where T: 'a { foo.bar(move |_| t.test()); }\n", None),
+        ("fn func<T: Test>(foo: &Foo, t: T) { t.test(); foo.bar(move |_| ()); }\n", None),
+        ("fn func<T: Test + 'static>(foo: &Foo, t: T) { foo.bar(move |_| t.test()); }\n", None),
+    ];
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (format!("{pre}{s}"), *e, *e)).collect();
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
 }

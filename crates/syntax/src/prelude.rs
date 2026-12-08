@@ -2128,12 +2128,35 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         chain |= c;
         cache.map.insert(it.hash, (names, c));
     }
+    // A method may parse into Self with bool named only on its impl header.
+    // Match the current header after reading the cached names of the method.
+    if need.contains("parse") && !need.contains(&BOOL_PARSE)
+        && user_items.iter().any(|it| {
+            let ItemKind::ImplMember(header) = it.kind else { return false };
+            let word = |(a, b): (u32, u32)| &user_src[a as usize..b as usize];
+            user_items[header as usize].idents.windows(2).any(|pair| word(pair[0]) == "for" && word(pair[1]) == "bool")
+                && it.idents.iter().any(|&(a, b)| word((a, b)) == "parse" && method_call_at(bytes, a as usize, b as usize))
+        })
+    {
+        need.insert(BOOL_PARSE);
+    }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
     let calls_bounds = |name| user_src.match_indices(name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
     let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
+    // Other prelude helpers can introduce Result even when user collects are infallible.
+    if need.contains("collect") && (need.contains("Result") || need.contains("Ok") || need.contains("Err")
+        || sc.has_text("?") && sc.any("result_collect_try_token", &|src| {
+            let bytes = src.as_bytes();
+            // Debug format specifiers such as "{:?}" cannot be a postfix ?.
+            src.match_indices('?').any(|(at, _)| at == 0 || bytes[at - 1] != b':')
+                && crate::lexer::tokenize(bytes).iter().any(|&(_, start, end)| &bytes[start..end] == b"?")
+        }))
+    {
+        need.insert("__result_from_iter");
+    }
     let user_kind = need.contains("kind");
     // (`io::Error::new(kind, e)` names an ErrorKind, or takes one from another error's `kind()`; `Error::other(e)` its
     // own name)
@@ -2303,8 +2326,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
             need.extend(["__range_debug", "__open_range_debug"]);
         }
-        // (`{:?}` of a raw pointer)
-        if sc.has("*const") || sc.has("*mut") {
+        // Slice and collection accessors can produce a raw pointer for Debug formatting.
+        let inferred_pointer = (need.contains("as_ptr") || need.contains("as_mut_ptr")) && sc.has("?}");
+        if inferred_pointer || sc.has("*const") || sc.has("*mut") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
@@ -2396,6 +2420,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
+    if sc.has("Bound") {
+        need.insert("__bound_pair_range");
+    }
     if sc.has("Bound") || sc.has("RangeBounds") || sc.has("SliceIndex") {
         need.extend(["Bound", "__exr_slice_bound_pair"]);
     }
@@ -2421,6 +2448,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("into_boxed_bytes") {
         need.insert("__exr_boxstr_into_boxed_bytes");
+    }
+    // A function item can refer to the standard reflexive `From<T> for T`.
+    if sc.has("From") && sc.has("from") {
+        need.insert("identity");
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && type_function_path(&sc, "Box", "from") {
@@ -2469,7 +2500,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["Vec", "with_capacity", "push", "to_vec", "__exr_slice_to_vec", "as_bytes", "into_bytes"]);
     }
     if sc.has("Cow") {
-        need.extend(["Cow", "__CowStr", "Deref", "deref", "into_owned", "to_vec", "__exr_slice_to_vec", "Vec", "String"]);
+        need.extend(["Cow", "__CowStr", "__CowSized", "Deref", "deref", "into_owned", "to_vec", "__exr_slice_to_vec", "Vec", "String"]);
     }
     // (`String::from_utf8_lossy(b)` is a `Cow<str>`, the prelude's __CowStr, with its deref to the text and its
     // conversions, #303)
@@ -2634,6 +2665,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("HashMap") {
         // (and its hasher, S, of the default `RandomState`)
         need.extend(["__exr_hash", "__exr_hash_bytes", "RandomState"]);
+        if need.contains("hash") && user_items.iter().any(|item| {
+            matches!(item.kind, ItemKind::ImplMember(_))
+                && crate::lexer::prelude_item_name(user_src, &item.idents, true, None) == Some("hash")
+        }) {
+            need.extend(["__exr_hash_with_trait", "DefaultHasher", "Hash", "Hasher", "hash", "finish"]);
+        }
         // (a `Cow<str>` key hashes by its text)
         if need.contains("__CowStr") {
             need.insert("__cow_str_hash");
@@ -2780,7 +2817,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let iter_helper = found.iter().any(|f| {
         matches!(
             *f,
-            "__exr_str_char_indices" | "__exr_str_encode_utf16" | "__exr_str_bytes" | "__exr_str_escape_debug" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
+            "__exr_str_char_indices" | "__exr_str_encode_utf16" | "__exr_str_bytes" | "__exr_str_escape_debug" | "__exr_str_escape_default"
+                | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
         )
     });
     // (codegen turns a char passed for a helper's &str argument into UTF-8)
@@ -2867,6 +2905,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("parse") {
         need.extend(["from_str", "FromStr"]);
     }
+    if (need.contains("FromStr") || need.contains("from_str")) && need.iter().any(|name| name.starts_with("NonZero")) {
+        need.extend(["__nonzero_from_str", "__exr_default"]);
+    }
     if need.contains("flat_map") || need.contains("flatten") {
         need.extend(["__flat_prep", "__flat_next", "__Flat", "reverse", "pop", "take"]);
     }
@@ -2899,7 +2940,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("join") || need.contains("concat") {
         need.extend(["__exr_join_str", "__exr_join_string"]);
         if need.contains("join") && need.contains("Cow") {
-            need.extend(["__exr_join_cow", "__exr_clone"]);
+            need.extend(["__exr_join_cow", "__exr_clone", "__exr_join_cowstr"]);
         }
         if need.contains("concat") {
             need.insert("__exr_concat_vec");
@@ -3028,7 +3069,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.insert("as_str");
     }
-    if need.contains("String") && (need.contains("escape_debug") || need.iter().any(|name| str_method_name(name) != *name)) {
+    if need.contains("String") && (need.contains("escape_debug") || need.contains("escape_default") || need.iter().any(|name| str_method_name(name) != *name)) {
         need.insert("as_str");
     }
     // Explicit dereference of an owned String can yield a str place without an `&*` expression.
@@ -3055,6 +3096,23 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if let Some(m) = n.strip_prefix("__exr_charfn_") {
                     if sc.has(&format!("char::{m}")) {
                         need.insert(n);
+                    }
+                }
+            }
+        }
+    }
+    // `u32::from_le_bytes` as a function value: the prelude's `__exr_u32_from_le_bytes` (a call is built in); by
+    // the owners the source writes before the name (`u32 :: from_le_bytes` too), all of the method's where one is
+    // not a primitive's name (`Word::from_le_bytes` with `type Word = u32;`)
+    if sc.has("from_le_bytes") || sc.has("from_be_bytes") || sc.has("from_ne_bytes") {
+        let owners = from_bytes_owners(sc.src);
+        if !owners.is_empty() {
+            for (_, name, _) in items() {
+                if let Some(n) = name.as_deref() {
+                    if let Some((t, m)) = n.strip_prefix("__exr_").and_then(|r| r.split_once('_')).filter(|(_, m)| m.starts_with("from_") && m.ends_with("_bytes")) {
+                        if owners.iter().any(|(o, om)| *om == m && (*o == t || !is_prim_num(o))) {
+                            need.insert(n);
+                        }
                     }
                 }
             }
@@ -3281,8 +3339,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__fwr");
     }
     // A fallible integer trait projection can name the error without calling the conversion.
-    if need.contains("TryFrom") || need.contains("TryInto") {
-        need.insert("TryFromIntError");
+    // (and a bound `T: TryFrom<i64>` holds of `i64` by std's reflexive impl, whose error is Infallible)
+    if need.contains("TryFrom") || need.contains("TryInto") || sc.has("TryFrom") || sc.has("TryInto") {
+        need.extend(["TryFromIntError", "Infallible"]);
     }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
@@ -3324,7 +3383,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_isqrt128");
         }
     };
-    let mut wide_ops = need.contains("i128") || need.contains("u128");
+    // (and x86's `div` by inline assembly, divided as a 128-bit value: ast_closure::asm_div)
+    let mut wide_ops = need.contains("i128") || need.contains("u128") || sc.has_text("asm!") && sc.has_text("div");
     if wide_ops {
         wide(&mut need);
     }
@@ -3486,7 +3546,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || ["Iter", "IterMut"].iter().any(|n| need.contains(n))
         // (and that one, whose `iter.into_iter()` of a `&[T]` is the slice's Iter; or `I::IntoIter: ExactSizeIterator`)
         || into_iter_bound
-        || need.contains("ExactSizeIterator");
+        || need.contains("ExactSizeIterator")
+        // (a type of the program's that derefs to a slice, `impl Deref for BigDigits { type Target = [u64]; .. }`
+        // (num-bigint): its `x.iter_mut()` is the slice's, through deref_mut)
+        || (need.contains("iter") || need.contains("iter_mut")) && sc.has_text("Target = [");
     // Ordering: `<` is no identifier, so names that suggest comparison (Ord / sort / cmp and so on) add the glue
     // (an iterator's max / min use `>=` inside too)
     const ORD_NAMES: &[&str] = &[
@@ -3893,6 +3956,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             dur_ops = true;
             op_impls.extend(["Add", "Sub", "Mul", "Div", "AddAssign", "SubAssign"]);
             need.extend(["add", "sub", "mul", "div", "add_assign", "sub_assign"]);
+            if sc.has("*=") || need.contains("MulAssign") || need.contains("mul_assign") {
+                op_impls.push("MulAssign");
+                need.insert("mul_assign");
+            }
+            if sc.has("/=") || need.contains("DivAssign") || need.contains("div_assign") {
+                op_impls.push("DivAssign");
+                need.insert("div_assign");
+            }
         }
         for &i in PRELUDE_NON_HEADER_INDICES {
             if chosen[i] {
@@ -3932,6 +4003,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // Iterator's (default) methods only when Iterator is used (the max of `a.max(b)` does not look them up)
             if let ItemKind::TraitMember(h) = it.kind {
+                // (RangeBounds' `contains` only for a program that names the trait: a range's own `contains` is
+                // inherent, and the trait's is reached through a bound or an import that names it)
+                if name.as_deref() == Some("contains") && !sc.has("RangeBounds") && {
+                    let hd = &items()[h as usize].0;
+                    hd.kind == ItemKind::TraitHeader && hd.idents.iter().any(|&(a, b)| &PRELUDE[a as usize..b as usize] == "RangeBounds")
+                } {
+                    continue;
+                }
                 // (but ExactSizeIterator's own declaration for the ranges' `len`, whose impls are taken alone)
                 if !iter_lib && is_iterator_trait(h as usize) && !(range_len && gated_trait(h as usize) == Some("ExactSizeIterator")) {
                     continue;
@@ -4096,10 +4175,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 }
             }
             // core::cmp::max and the like are usable only with a `core` / `std` identifier (in a path or a use)
-            // (`drop(x)` is usable as a prelude function)
+            // `drop` is in the Rust prelude, and reflexive `From` function items use identity.
             if *core_only
                 && !(need.contains("core") || need.contains("std"))
-                && name.as_deref() != Some("drop")
+                && !matches!(name.as_deref(), Some("drop" | "identity"))
             {
                 continue;
             }
@@ -4700,4 +4779,42 @@ mod borrow_gate_tests {
             assert_eq!(borrow_impl(&mut sc, src), want, "{src}");
         }
     }
+}
+
+/// The owners written before `from_le_bytes` / `from_be_bytes` / `from_ne_bytes` in a path (`u32::from_le_bytes`,
+/// `Word :: from_be_bytes`), with the method's name
+fn from_bytes_owners(src: &str) -> Vec<(&str, &'static str)> {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = vec![];
+    for m in ["from_le_bytes", "from_be_bytes", "from_ne_bytes"] {
+        for (i, _) in src.match_indices(m) {
+            if b.get(i + m.len()).is_some_and(|&c| ident(c)) {
+                continue;
+            }
+            let mut j = i;
+            while j > 0 && b[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            if j < 2 || &b[j - 2..j] != b"::" {
+                continue;
+            }
+            j -= 2;
+            while j > 0 && b[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            let end = j;
+            while j > 0 && ident(b[j - 1]) {
+                j -= 1;
+            }
+            if j < end {
+                out.push((&src[j..end], m));
+            }
+        }
+    }
+    out
+}
+
+fn is_prim_num(n: &str) -> bool {
+    matches!(n, "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
 }

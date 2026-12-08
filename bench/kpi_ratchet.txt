@@ -7,24 +7,24 @@
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
 no-op build	0.604	2	b7aaa62b
 edit one fn	574.418	0.5	b897c694
-check	3962.004	0.5	4e8c0fd1
+check	3981.828	0.5	2c3f1fdf
 cache	1903.2	0.5	61c00e5b
 LSP session	10.0865	1	61c00e5b
 traits check	1184.104	0.5	32f97bd8
-traits edit	302.909	0.5	ff0ebea1
-crates no-op	10.048	2	1a41e0b9
+traits edit	304.6	0.5	ef4341ab
+crates no-op	3.019	2	dcfe6354
 crates edit	322.821	0.5	828abedf
-patterns check	782.119	0.5	808cef83
+patterns check	786.097	0.5	2c3f1fdf
 patterns edit	260.428	0.5	808cef83
-rw errors no-op	34.592	2	8112109b
+rw errors no-op	10.725	2	dcfe6354
 rw errors edit-app	483.472	0.5	8112109b
 rw errors edit-type	625.192	0.5	8112109b
-rw derive no-op	238.677	2	8112109b
+rw derive no-op	13.696	2	dcfe6354
 rw derive edit-app	9578.215	0.5	8112109b
 rw derive edit-type	12213.529	0.5	8112109b
-rw async no-op	2008.641	2	40773a1c
+rw async no-op	19.996	2	ec3c2e34
 rw async edit-app	19306.676	0.5	ccb0a1b0
 rw async edit-type	19306.341	0.5	ccb0a1b0
-rw service no-op	2981.984	2	40773a1c
+rw service no-op	39.305	2	ec3c2e34
 rw service edit-app	39607.17	0.5	ccb0a1b0
 rw service edit-type	39636.254	0.5	ccb0a1b0

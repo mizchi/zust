@@ -620,12 +620,14 @@ impl<'p> Cx<'p> {
             sret: None,
             fresh: Default::default(),
             env_rigid: false,
+            concrete_generic_inst: false,
             self_where_traits: vec![],
             ret_call: None,
             dst_hint: None,
             unsize_to: None,
             adt_targs: None,
             peek_ret: None,
+            option_map_hint: None,
             peek_m: 0,
             frefs: HashMap::default(),
             lets: Default::default(),
@@ -720,10 +722,9 @@ pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: cra
     cx.vtable_entries(vt.concrete, vt.object, layout, Sp::default())
 }
 
-/// A Result yields its Ok value once. Take the whole Result out of the
-/// iterator's current slot so the next call cannot yield it again.
-fn flat_result_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
-    use crate::parse::{Expr, Stmt};
+/// Select the storage operation for the concrete inner iterator.
+fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
+    use crate::parse::Stmt;
 
     let (owner, method) = match prog.names[body_id as usize].as_str() {
         "FlatMap::next" => ("FlatMap", "next"),
@@ -736,7 +737,32 @@ fn flat_result_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Op
         return None;
     }
     let Some(Ty::Ref(true, Ty::Struct(sid))) = sig.params.first() else { return None };
-    let Some(Ty::Struct(inner)) = prog.structs[*sid as usize].args.iter().rev().nth(1) else { return None };
+    let args = &prog.structs[*sid as usize].args;
+    let inner = if owner == "FlatMap" {
+        let [_, _, source, _, storage] = args.as_slice() else { return None };
+        if source != storage {
+            if method != "next" {
+                return None;
+            }
+            let body = "loop {
+                if let Some(inner) = &mut self.cur {
+                    if let Some(item) = inner.__flat_next(&mut self.cursor) { return Some(item); }
+                }
+                match self.iter.next() {
+                    Some(item) => self.cur = Some(IntoIterator::into_iter((self.f)(item))),
+                    None => return None,
+                }
+            }";
+            let mut item = f.clone();
+            item.block.stmts = vec![Stmt::Expr(crate::parse::parse_expr(body).ok()?, false)];
+            return Some(item);
+        }
+        source
+    } else {
+        args.get(1)?
+    };
+    // Take the whole Result out so that the next call cannot yield its Ok value again.
+    let Ty::Struct(inner) = inner else { return None };
     if prog.struct_index.get("Result") != Some(&prog.base_of(*inner)) {
         return None;
     }
@@ -787,8 +813,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     } else {
         f
     };
-    let flat_result = flat_result_body(prog, body_id, &sig, f);
-    let f = flat_result.as_ref().unwrap_or(f);
+    let flat_adapter = flat_adapter_body(prog, body_id, &sig, f);
+    let f = flat_adapter.as_ref().unwrap_or(f);
     // クロージャの本体: キャプチャ (名前, 変数の型, by-ref か, オフセット)
     let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
     if let Some(cd) = prog.closures.get(&body_id) {
@@ -892,6 +918,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.concrete_generic_inst = !placeholder && prog.sigs[root as usize].is_generic();
     cx.closure_body = root != body_id;
     cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
@@ -947,13 +974,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (not an error of the borrow check's kind lowering itself returns: `m[k] = v` of a HashMap is E0594 whatever T is)
     // (a fn whose instances give `Copy` types for its parameters, again with placeholders: what moving a T does is
     // reported, nothing else (the instances checked the rest). One whose body names a struct or an enum that
-    // bounds a type parameter by 'static: what T: 'static its types need (E0310))
+    // bounds a type parameter by 'static: what T: 'static its types need (E0310). Or that calls a fn bounding a type
+    // parameter by a lifetime: what T must outlive for it (E0310, E0311, E0309))
     // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
     // (rg_env_bound_args), "lifetime may not live long enough")
     if recheck || recheck_static || recheck_env {
         let kept = |e: &String| {
             (recheck && (e.contains("moved value") || e.contains("cannot move out")))
-                || (recheck_static && e.contains("must outlive `'static`") && e.ends_with("(E0310)"))
+                || (recheck_static && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
         };
         let ok = r.is_ok();
@@ -1203,9 +1231,35 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                     out.insert(n);
                 }
             }
+            // (`x %= &b` with the program's `impl RemAssign<&BigUint> for u32`: its `rem_assign(&mut self, ..)`, as
+            // compound assignment lowers it)
+            Expr::AssignOp(op, r, ..) if !mm.is_empty() => {
+                let m = match op.as_str() {
+                    "+" => "add_assign",
+                    "-" => "sub_assign",
+                    "*" => "mul_assign",
+                    "/" => "div_assign",
+                    "%" => "rem_assign",
+                    "&" => "bitand_assign",
+                    "|" => "bitor_assign",
+                    "^" => "bitxor_assign",
+                    "<<" => "shl_assign",
+                    ">>" => "shr_assign",
+                    _ => "",
+                };
+                if mm.contains(m) && let Some(n) = root(r) {
+                    out.insert(n);
+                }
+            }
             Expr::Macro(p, g, span) => {
                 let name = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
                 if name == "asm" {
+                    if let Some(src) = crate::ast_closure::asm_div(g)
+                        && let Ok(e) = crate::parse::parse_expr_at(&src, span.at)
+                    {
+                        visit(&e, out, mm);
+                        return;
+                    }
                     if let Some((_, operands)) = p5_loops_macros::parse_asm(g, span.at) {
                         for operand in operands {
                             visit(&operand.value, out, mm);
@@ -1665,6 +1719,9 @@ pub struct Cx<'p> {
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
     /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
     pub env_rigid: bool,
+    /// A concrete instance of a generic fn (not its placeholder instance): what only the generic body decides (rustc
+    /// checks that alone) is left to the placeholder instance, zustc check's last round
+    pub concrete_generic_inst: bool,
     /// The traits a where clause of the fn bounds `Self` by (`where Self: Contains<T>`), by their last segment
     pub self_where_traits: Vec<String>,
     /// 戻り値になる呼び出しの式 (関数の末尾・return の式): その呼び出しには sret の場所に直接書かせる
@@ -1681,6 +1738,8 @@ pub struct Cx<'p> {
     /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
     /// hint for the parameters only its result names, when the call has no expected type
     pub peek_ret: Option<(u32, Ty)>,
+    /// Expected result of a particular Option::map expression used as an as_ref receiver.
+    pub(crate) option_map_hint: Option<(usize, Ty)>,
     /// The method call being lowered, where nothing expects its result (its address; 0 for none): the next call with a
     /// receiver takes it (Cx::method_peek_hint)
     pub peek_m: usize,
@@ -1962,12 +2021,16 @@ pub fn hole_fits(prog: &Program, pat: Ty, t: Ty) -> bool {
     }
 }
 
-/// `Iterator<Item = T>` の (Item, T)
-pub fn assoc_constraint(b: &str) -> Option<(String, crate::types::TySyn)> {
+/// Associated type bindings written in a trait bound, such as `Iterator<Item = T>`.
+pub fn assoc_constraints(b: &str) -> Vec<(String, crate::types::TySyn)> {
     if !b.contains('=') || crate::ast_summary::parse_fn_bound(b).is_some() {
-        return None;
+        return Vec::new();
     }
-    crate::ast_summary::assoc_bindings(b).into_iter().next()
+    crate::ast_summary::assoc_bindings(b)
+}
+
+pub fn assoc_constraint(b: &str) -> Option<(String, crate::types::TySyn)> {
+    assoc_constraints(b).into_iter().next()
 }
 
 pub fn strip_paren(e: &Expr) -> &Expr {
@@ -3272,6 +3335,8 @@ impl Cx<'_> {
         // which it captures)
         self.bk.lint_mut = self.prog.deny_unused_mut && self.user_code && self.bk_on() && self.bk.level >= 2;
         self.bk.ret_impl = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(_)));
+        // (not a closure's body, whose result type, unwritten, is inferred: it may be a closure of its own)
+        self.bk.ret_data = !self.prog.closures.contains_key(&self.rg.base) && f.sig.ret.as_ref().is_none_or(|t| ret_holds_data(t, &sig.generics, false));
         if self.user_code && self.prog.sigs[self.root as usize].is_generic()
             && let Some(ret @ crate::parse::Ty::Impl(_)) = &f.sig.ret
             && let Some(message) = self.prog.opaque_callable_error(sig.ret, ret, &self.env)
@@ -3279,24 +3344,43 @@ impl Cx<'_> {
             return Err(self.at(crate::wf::pos_of(ret).unwrap_or_default(), message));
         }
         // The return of `impl Fn` has a callable representation before opaque type inference.
-        let callable_opaque = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bounds))
+        let fn_bound = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bounds))
             if bounds.iter().any(|b| matches!(b, crate::parse::Bound::Trait(false, path)
                 if path.segs.last().is_some_and(|seg| seg.fn_args.is_some()
-                    && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce")))))
-            && !self.prog.opaque.contains(&self.rg.base);
+                    && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce")))));
+        let callable_opaque = fn_bound && !self.prog.opaque.contains(&self.rg.base);
         // (also a result written `impl Future<Output = T>` that captures none, kept as `__AsyncFut<T>`: `async move {
         // let _s = s; }` holds the parameter's reference, E0700 (impl-trait/nested-return-type4.rs))
         // (not a trait's method or its impl's, whose `impl Trait` captures every lifetime in scope)
         let opaque_future = sig.impl_trait.is_none() && sig.trait_of.is_none() && f.sig.quals.iter().any(|q| q == crate::parse::OPAQUE_FUTURE);
+        // (a `use<..>` list says what the result captures in every edition: `use<>` none (E0700 in 2024 too), `use<'a>`
+        // only 'a, which its hidden type may hold as it may 'static. The listed lifetimes' region codes, where each is
+        // the fn's own)
+        let is_use = |b: &crate::parse::Bound| matches!(b, crate::parse::Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use");
+        let use_list: Option<Vec<u8>> = match &f.sig.ret {
+            Some(crate::parse::Ty::Impl(bs)) => bs.iter().find(|b| is_use(b)).and_then(|b| {
+                let crate::parse::Bound::Trait(_, p) = b else { return None };
+                p.segs[0].args.iter().filter_map(|a| match a {
+                    crate::parse::GArg::Lifetime(l) => Some(sig.regions.as_deref().and_then(|r| r.lts.iter().position(|x| x == l)).and_then(|i| u8::try_from(i).ok())),
+                    _ => None,
+                }).collect()
+            }),
+            _ => None,
+        };
+        let listed = use_list.clone().unwrap_or_default();
         self.bk.ret_no_capture = self.bk_on()
             && self.user_code
             && (self.prog.opaque.contains(&self.rg.base) || callable_opaque || opaque_future)
-            && self.edition() < 2024
+            && (self.edition() < 2024 || use_list.is_some())
             && !sig.is_generic()
             && self.rg.inst_args.is_empty()
-            && (opaque_future || matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")) && crate::regions::captures_no_lifetime(bs)));
+            && (opaque_future || matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static"))
+                && (crate::regions::captures_no_lifetime(bs)
+                    || !listed.is_empty() && crate::regions::captures_no_lifetime(&bs.iter().filter(|b| !is_use(b)).cloned().collect::<Vec<_>>()))));
+        let mut callable_refs = false;
         if self.bk.ret_no_capture {
-            // (a parameter whose regions are all 'static: its slots write `'static`, or lifetimes bounded by it)
+            // (a parameter whose regions are all 'static: its slots write `'static`, or lifetimes bounded by it; or by a
+            // lifetime the `use<..>` list names)
             if let Some(r) = sig.regions.as_deref() {
                 // (through the outlives bounds: `'a: 'b, 'b: 'static`)
                 let st = |c: u8| {
@@ -3304,7 +3388,7 @@ impl Cx<'_> {
                     let mut k = 0;
                     while k < seen.len() && seen.len() < 64 {
                         let x = seen[k];
-                        if x == crate::types::R_STATIC {
+                        if x == crate::types::R_STATIC || listed.contains(&x) {
                             return true;
                         }
                         for &(a, b) in &r.outlives {
@@ -3341,6 +3425,10 @@ impl Cx<'_> {
                         if let Some(&local) = self.bk.params.get(j) {
                             if direct_object && (object.is_some_and(non_static) || named && slots.take(arguments).any(non_static)) {
                                 self.bk.inner_params.push(local);
+                            } else if matches!(pt, Some(Ty::Ref(..))) && codes.first().is_some_and(|&c| !st(c)) {
+                                // (a reference: a closure that captures it, by value or through it, holds its
+                                // region (`move || *x` of `x: &'a u8`))
+                                callable_refs = true;
                             } else {
                                 self.bk.static_params.push(local);
                             }
@@ -3383,10 +3471,14 @@ impl Cx<'_> {
                         }
                     }
                 }
-            } else if !callable_opaque {
-                // (a signature that names no lifetime: a parameter that holds no reference, `Box<dyn Fn() -> u8>`)
+            } else {
+                // (a signature that names no lifetime: a parameter that holds no reference, `Box<dyn Fn() -> u8>`. Of
+                // a callable result, a reference's region is one a closure capturing it holds, and anything else is
+                // left to the closure's own captures)
                 for (j, &t) in sig.params.iter().enumerate() {
-                    if owned_param(self.prog, t, 0) {
+                    if callable_opaque && matches!(t, Ty::Ref(..)) {
+                        callable_refs = true;
+                    } else if callable_opaque || owned_param(self.prog, t, 0) {
                         if let Some(&l) = self.bk.params.get(j) {
                             self.bk.static_params.push(l);
                         }
@@ -3394,8 +3486,76 @@ impl Cx<'_> {
                 }
             }
         }
-        if callable_opaque && self.bk.inner_params.is_empty() {
+        // (a free fn's callable result with one outlives bound, `impl Fn() -> u8 + 'a` or `+ 'static`, in every edition:
+        // a reference parameter whose region does not outlive the bound may not be held by the closure (rustc's
+        // "lifetime may not live long enough"). Not `'_`, the elided lifetime the parameters give. Its hidden type is
+        // the closure's, or inferred where the closure is not the body's tail (`let s = a; move || s.len()`))
+        let callable_bound = match &f.sig.ret {
+            Some(crate::parse::Ty::Impl(bs)) if fn_bound && (callable_opaque || self.prog.opaque.contains(&self.rg.base)) && !self.bk.ret_no_capture && self.bk_on() && self.user_code && self.self_sid.is_none() && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic() && self.rg.inst_args.is_empty() => {
+                let mut lts = bs.iter().filter_map(|b| match b {
+                    crate::parse::Bound::Lifetime(l) => Some(l.as_str()),
+                    _ => None,
+                });
+                let uses = bs.iter().any(|b| matches!(b, crate::parse::Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use"));
+                match (lts.next(), lts.next()) {
+                    _ if uses => None,
+                    (Some("'static"), None) => Some(crate::types::R_STATIC),
+                    (Some(l), None) if l != "'_" => sig.regions.as_deref().and_then(|r| r.lts.iter().position(|x| x == l)).and_then(|i| u8::try_from(i).ok()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(bound) = callable_bound {
+            let r = sig.regions.as_deref();
+            // (c outlives the bound: it is the bound or 'static, or reaches one through the outlives bounds)
+            let outlives = |c: u8| {
+                let mut seen = vec![c];
+                let mut k = 0;
+                while k < seen.len() && seen.len() < 64 {
+                    let x = seen[k];
+                    if x == bound || x == crate::types::R_STATIC {
+                        return true;
+                    }
+                    for &(a, b) in r.map(|r| r.outlives.as_slice()).unwrap_or(&[]) {
+                        if a == x && !seen.contains(&b) {
+                            seen.push(b);
+                        }
+                    }
+                    k += 1;
+                }
+                false
+            };
+            for (j, &t) in sig.params.iter().enumerate() {
+                let Some(&local) = self.bk.params.get(j) else { continue };
+                let region = r.and_then(|r| r.slots.get(j)).and_then(|s| s.iter().copied().find(|&c| c != crate::types::R_ELIDED_ADT));
+                if matches!(t, Ty::Ref(..)) && !region.is_some_and(outlives) {
+                    callable_refs = true;
+                } else {
+                    self.bk.static_params.push(local);
+                }
+            }
+            self.bk.ret_no_capture = callable_refs;
+            self.bk.ret_outlives = callable_refs;
+        } else if callable_opaque && self.bk.inner_params.is_empty() && !callable_refs {
             self.bk.ret_no_capture = false;
+        }
+        // (the fields of what a reference parameter points to that are `&'static` references: Bk::static_fields)
+        if self.bk.ret_no_capture {
+            for (j, &t) in sig.params.iter().enumerate() {
+                let (Some(&local), Ty::Ref(_, inner)) = (self.bk.params.get(j), t) else { continue };
+                let Ty::Struct(sid) = *inner else { continue };
+                let Some(ar) = self.prog.adt_regions.get(&self.prog.base_of(sid)) else { continue };
+                let fields = &self.prog.structs[sid as usize].fields;
+                if ar.fields.len() != fields.len() {
+                    continue;
+                }
+                for (k, (name, ft, _)) in fields.iter().enumerate() {
+                    if matches!(ft, Ty::Ref(false, _)) && ar.fields.get(k).and_then(|s| s.first()) == Some(&crate::types::R_STATIC) {
+                        self.bk.static_fields.push((local, name.clone()));
+                    }
+                }
+            }
         }
         self.rg.static_opaque = self.rg.on
             && self.rg.closure.is_none()
@@ -5028,7 +5188,26 @@ impl Cx<'_> {
     }
 
     pub fn peek_syn(&self, e: &Expr) -> Option<Ty> {
+        // The array iterator's Item can select an overload of FromIterator
+        // before the trait-path call itself is lowered.
+        if let Expr::Call(callee, args) = e
+            && let (Expr::Path(None, path), [array]) = (strip_paren(callee), args.as_slice())
+            && let [.., owner, method] = path.segs.as_slice()
+            && owner.name == "IntoIterator" && owner.args.is_empty()
+            && method.name == "into_iter" && method.args.is_empty()
+            && ((path.segs.len() == 2 && !path.global) || self.prog.std_trait_path_skip(path).is_some())
+            && !self.prog.user_traits.contains("IntoIterator")
+            && !self.prog.struct_index.contains_key("IntoIterator")
+            && self.prog.index.contains_key("__exr_array_into_iter")
+            && self.prog.fn_by_p(&PPath::of(path), self.self_sid).is_none_or(|id| self.prog.sigs[id as usize].has_self)
+            && let Some(array @ Ty::Array(..)) = self.peek(array)
+        {
+            return self.prog.std_into_iter_assoc(array, "IntoIter");
+        }
         match e {
+            // (a range written as a value, `V::from(1..=n)` / `(1..).into()`: the prelude's range of its endpoints'
+            // type, unsuffixed literals a usize, as an overload's parameter is picked by it)
+            Expr::Range(..) => self.own_range_index_key(e),
             // (`(&raw mut s).drop_in_place()`: a raw pointer to what the place is)
             Expr::RawRef(m, x) => Some(Ty::Ptr(*m, intern(self.peek(x)?))),
             // (a float's const of a trait of the program's, `f64::EXP_OFFSET` (zmij's FloatTraits, an i32): as declared,
@@ -5210,6 +5389,7 @@ impl Cx<'_> {
                 if t == Ty::Str {
                     return match name.as_str() {
                         "trim" | "as_str" => Some(Ty::Ref(false, intern(Ty::Str))),
+                        "get_unchecked" | "get_unchecked_mut" if args.len() == 1 => Some(Ty::Ref(name == "get_unchecked_mut", intern(Ty::Str))),
                         "starts_with" | "ends_with" | "contains" | "is_empty" => Some(Ty::Bool),
                         "len" => Some(Ty::Usize),
                         _ => None,
@@ -5511,8 +5691,9 @@ impl Cx<'_> {
             let i = self.overload_for_exact_self(by_ty(t, &m)?, t);
             return Some((i, &self.prog.sigs[i as usize]));
         }
-        // (`T::A::m(..)`: a fn of the associated type A of the type parameter T)
-        if p.segs.len() == 3 && self.env.params.iter().any(|(n, _)| *n == p.segs[0].name) {
+        // (`T::A::m(..)`: a fn of the associated type A of the type parameter T; or of Self's, in an impl,
+        // `Self::Value::from(value)` (clap_builder's value_parser.rs))
+        if p.segs.len() == 3 && (self.env.params.iter().any(|(n, _)| *n == p.segs[0].name) || p.segs[0].name == "Self" && self.self_sid.is_some()) {
             if let Some(i) = self.assoc_ty_callee(None, p, &by_ty) {
                 return Some((i, &self.prog.sigs[i as usize]));
             }
@@ -5535,7 +5716,10 @@ impl Cx<'_> {
                         }),
                         _ => false,
                     };
-                    if !self.prog.has_param(t) && (inherent || self.prog.multi_trait_methods.contains(m.as_str())) {
+                    let on_type = by_ty(t, m);
+                    // A blanket impl can provide the bound's function without
+                    // recording the function on this concrete type.
+                    if !self.prog.has_param(t) && (inherent || on_type.is_none() || self.prog.multi_trait_methods.contains(m.as_str())) {
                         // (the fn's own bounds: `root`, also for a body inlined into another)
                         let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|x| x.0 == *g)).map(|x| x.1.clone()).unwrap_or_default();
                         for b in &bounds {
@@ -5557,7 +5741,19 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    if let Some(i) = by_ty(t, &p.segs[1].name) {
+                    let method = &p.segs[1].name;
+                    if let Some(mut i) = on_type {
+                        // A default trait body can call impls for distinct instances of the same type.
+                        if g == "Self" {
+                            i = self.prog.fn_for_self_ty(i, t);
+                            if !self.self_fits(i, t)
+                                && let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref()
+                                && self.prog.trait_ngen.get(trait_name) == Some(&1)
+                                && let Some(default) = self.trait_default(trait_name, method, t)
+                            {
+                                i = default;
+                            }
+                        }
                         return Some((i, &self.prog.sigs[i as usize]));
                     }
                     // (still a parameter (`T::identity(t)` in a generic body): the one trait fn of that name, as
@@ -5968,8 +6164,16 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),
         (Ty::Struct(w), Ty::Struct(i)) if prog.base_of(w) == prog.base_of(i) => {
             let (wargs, iargs) = (&prog.structs[w as usize].args, &prog.structs[i as usize].args);
+            let base = prog.base_of(w);
+            // A slice coercion in a later use cannot make a Vec's element unsized.
+            if prog.is_prelude_ty(Ty::Struct(base))
+                && crate::prelude::unrenamed(&prog.structs[base as usize].name) == "Vec"
+                && iargs.first().is_some_and(|ty| ty.is_unsized())
+            {
+                return written;
+            }
             let args = wargs.iter().zip(iargs).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            prog.instantiate(prog.base_of(w), args).map(Ty::Struct).unwrap_or(written)
+            prog.instantiate(base, args).map(Ty::Struct).unwrap_or(written)
         }
         (Ty::Fn(w), Ty::Fn(i)) if w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
@@ -6385,5 +6589,26 @@ mod tests {
         assert_eq!(dyn_call_result(&prog, original, &[("'a", "'b")]), original);
         let renamed = dyn_ty("Outer<'c, for<'b> fn(&'b u8, &'c u8)>");
         assert_eq!(dyn_call_result(&prog, original, &[("'a", "'c")]), renamed);
+    }
+}
+
+/// A result type that holds by value no closure, trait object, `impl Trait`, `Self` or type parameter, and no reference
+/// behind a reference (where `&b` of a captured `b: &str` could be): behind one reference, a type of the same kind (a
+/// local closure there would be a borrow of a local of its own); a path of a type with no lifetime argument, of
+/// arguments of this kind
+fn ret_holds_data(t: &crate::parse::Ty, generics: &[(String, Vec<String>)], behind: bool) -> bool {
+    use crate::parse::{GArg, Ty as PT};
+    match t {
+        PT::Ref(_, _, e) | PT::Ptr(_, e) => !behind && ret_holds_data(e, generics, true),
+        PT::Fn(..) | PT::Never => true,
+        PT::Slice(e) | PT::Array(e, _) => ret_holds_data(e, generics, behind),
+        PT::Tuple(es) => es.iter().all(|e| ret_holds_data(e, generics, behind)),
+        PT::Path(None, p) => {
+            let Some(last) = p.segs.last() else { return false };
+            !(p.segs.len() == 1 && (last.name == "Self" || generics.iter().any(|g| g.0 == last.name)))
+                && last.fn_args.is_none()
+                && p.segs.iter().all(|s| s.args.iter().all(|a| matches!(a, GArg::Ty(t) if ret_holds_data(t, generics, behind))))
+        }
+        _ => false,
     }
 }

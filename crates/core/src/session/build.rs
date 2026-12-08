@@ -1373,7 +1373,7 @@ pub struct CrateCheck {
 }
 
 /// One crate of a workspace
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct CrateSpec {
     pub name: String,
     /// The root file (lib.rs / main.rs)
@@ -1550,6 +1550,8 @@ pub struct WsReport {
     /// The crates taken from the store shared by projects (Options::store), and those put there
     pub from_store: usize,
     pub stored: usize,
+    /// Whether the workspace stamp proved every crate fresh, so no crate's text was loaded
+    pub from_stamp: bool,
 }
 
 /// Sorts in dependency order (what is depended on comes first)
@@ -1737,6 +1739,156 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
             h.add(&m.len());
             h.add(&m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()));
         }
+    }
+}
+
+/// The size and modification time (ns) of a file, or None for none there
+fn file_stat(p: &std::path::Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((m.len(), t))
+}
+
+/// What a workspace build's no-op stamp (out_dir/zust-ws.stamp) records, besides its key: the files the loading read
+/// or looked for (`mod x;`'s places, absent ones too) and the variables of the process's environment `env!` read
+const WS_STAMP: &str = "zust-ws.stamp";
+
+/// Files and process environment read when preparing a workspace or generated source.
+#[derive(Default)]
+pub struct WorkspaceInputs {
+    pub files: Vec<std::path::PathBuf>,
+    pub env: Vec<(String, Option<String>)>,
+}
+
+impl WorkspaceInputs {
+    pub fn add_source_map(&mut self, map: &crate::srcmap::SrcMap) {
+        self.files.extend(map.inputs.iter().chain(&map.probes).chain(&map.included).cloned());
+    }
+
+    pub fn read_stamp(path: &std::path::Path) -> Option<(String, Self)> {
+        let stamp = std::fs::read_to_string(path).ok()?;
+        let mut lines = stamp.lines();
+        let key = lines.next()?.to_string();
+        let mut inputs = Self::default();
+        for l in lines {
+            match l.split_once(' ') {
+                Some(("f", p)) => inputs.files.push(p.into()),
+                Some(("e", k)) => inputs.env.push((k.to_string(), std::env::var(k).ok())),
+                _ => return None,
+            }
+        }
+        Some((key, inputs))
+    }
+
+    pub fn from_workspace(out_dir: &std::path::Path) -> Option<Self> {
+        Self::read_stamp(&out_dir.join(WS_STAMP)).map(|(_, inputs)| inputs)
+    }
+
+    fn hash_into(&self, h: &mut KeyHasher) {
+        for f in &self.files {
+            h.add(&f.to_string_lossy());
+            h.add(&file_stat(f));
+        }
+        for (k, v) in &self.env {
+            h.add(k);
+            h.add(v);
+        }
+    }
+
+    pub fn fingerprint(&self, configuration: &impl std::hash::Hash) -> String {
+        let mut h = KeyHasher::new();
+        h.add(configuration);
+        self.hash_into(&mut h);
+        key_hex(h.finish())
+    }
+
+    /// An input changed during loading, or within the precision of a coarse timestamp.
+    pub fn unchanged_since(&self, loaded_at: std::time::SystemTime, generated: &[&std::path::Path]) -> bool {
+        let start = loaded_at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let late = |t: u128| t >= start || (t % 1_000_000_000 == 0 && t + 2_000_000_000 > start);
+        !self.files.iter().any(|f| !generated.contains(&f.as_path()) && file_stat(f).is_some_and(|(_, t)| late(t)))
+    }
+
+    pub fn normalize(&mut self) -> bool {
+        self.files.sort();
+        self.files.dedup();
+        self.env.sort();
+        self.env.dedup();
+        // A variable read with two values changed during loading.
+        !self.files.iter().any(|f| f.to_str().is_none_or(|p| p.contains(['\r', '\n'])))
+            && !self.env.windows(2).any(|w| w[0].0 == w[1].0)
+            && !self.env.iter().any(|(k, _)| k.contains(['\r', '\n', ' ']))
+    }
+
+    pub fn write_stamp(&self, path: &std::path::Path, mut text: String) {
+        for f in &self.files {
+            text.push_str("\nf ");
+            text.push_str(f.to_str().unwrap_or_default());
+        }
+        for (k, _) in &self.env {
+            text.push_str("\ne ");
+            text.push_str(k);
+        }
+        text.push('\n');
+        let _ = std::fs::write(path, text);
+    }
+}
+
+impl Session {
+    /// The key of the workspace stamp: the compiler and the settings, each crate as specified and configured, its
+    /// fingerprint and object, each executable and what it was linked from, and the state of every file and variable
+    /// the loading read (`env`: the values, as the loading saw them or as they are now). None if an object, a
+    /// fingerprint or an executable is missing
+    fn ws_stamp_key(
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, inputs: &WorkspaceInputs,
+    ) -> Option<Key> {
+        let mut h = KeyHasher::new();
+        h.add("workspace stamp 1");
+        h.add(&self.cid);
+        h.add(&(self.opts.opt as u8));
+        h.add(&self.opts.backend_id());
+        h.add(&(wasm as u8));
+        for &i in order {
+            let c = &crates[i];
+            h.add(&format!("{c:?}"));
+            h.add(&format!("{:?}", workspace_cfg(&self.opts, c)));
+            add_crate_cfg(&mut h, c, &self.opts, true);
+            h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
+            h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
+            if !c.lib {
+                let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
+                let exe = if wasm { out_dir.join(format!("{exe_name}.wasm").as_str()) } else { out_dir.join(exe_name) };
+                h.add(&file_stat(exe.as_path())?);
+                h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
+            }
+        }
+        inputs.hash_into(&mut h);
+        Some(h.finish())
+    }
+
+    /// Whether the stamp an earlier build of this workspace left still holds: then nothing it read changed and every
+    /// crate is fresh, without loading a crate's text
+    fn ws_stamp_fresh(&self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool) -> bool {
+        let Some((key, inputs)) = WorkspaceInputs::read_stamp(&out_dir.join(WS_STAMP)) else { return false };
+        self.ws_stamp_key(crates, order, out_dir, wasm, &inputs).is_some_and(|k| key_hex(k) == key)
+    }
+
+    /// Writes the workspace stamp for what this build loaded (`loaded_at`: when the loading started; a file changed
+    /// since may have been read in either state, so no stamp. A time of whole seconds may be a file system's coarse
+    /// one: then also none for one within 2 s before)
+    fn write_ws_stamp(
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool,
+        maps: &[Option<(String, crate::srcmap::SrcMap)>], env: &[(String, Option<String>)], loaded_at: std::time::SystemTime,
+    ) {
+        let mut inputs = WorkspaceInputs { files: vec![], env: env.to_vec() };
+        for (_, m) in maps.iter().flatten() {
+            inputs.add_source_map(m);
+        }
+        if !inputs.normalize() || !inputs.unchanged_since(loaded_at, &[]) {
+            return;
+        }
+        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs) else { return };
+        inputs.write_stamp(&out_dir.join(WS_STAMP), key_hex(key));
     }
 }
 
@@ -2319,6 +2471,27 @@ impl Session {
         // (a check (check_workspace): a crate whose source cannot be read, or expanded, has that error, and the
         // crates that use it are not checked; the others are)
         let checking = self.ws_diags.is_some();
+        // (a no-op build: if nothing the last build read changed, every crate is fresh, and no text is loaded. Only
+        // after a build that ended well, and not for a check or an editor's unsaved texts)
+        let wasm = module_writer.is_some();
+        let stamped = !self.opts.no_cache && !checking && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        if stamped {
+            if self.ws_stamp_fresh(crates, &order, out_dir, wasm) {
+                let mut rep = WsReport { from_stamp: true, ..WsReport::default() };
+                for &i in &order {
+                    if self.opts.time {
+                        eprintln!("  {:<12} fresh", crates[i].name);
+                    }
+                    rep.crates.push((crates[i].name.clone(), BuildReport::default()));
+                }
+                if self.opts.time {
+                    eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
+                }
+                return Ok(rep);
+            }
+            // (not kept while this build runs: a build that stops leaves none)
+            let _ = std::fs::remove_file(out_dir.join(WS_STAMP).as_path());
+        }
         let mut prep_err: Vec<Option<String>> = vec![None; crates.len()];
         // (the crates check_workspace was given as failed)
         for c in self.ws_diags.as_mut().map(std::mem::take).unwrap_or_default() {
@@ -2328,6 +2501,8 @@ impl Session {
         }
         // (the sources of the crates read: name → (the text made into `pub mod name { .. }`, the file map))
         let mut loaded: Vec<Option<(String, crate::srcmap::SrcMap)>> = vec![None; crates.len()];
+        let loaded_at = std::time::SystemTime::now();
+        let (load, env_reads) = crate::cfg::recording_env_reads(|| -> R<()> {
         for &i in &order {
             let c = &crates[i];
             // Older workspace files have no edition metadata and historically skipped the loader's token checks.
@@ -2344,6 +2519,9 @@ impl Session {
             let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
             loaded[i] = Some((text, map));
         }
+        Ok(())
+        });
+        load?;
         let mut rep = WsReport::default();
         let mut changed = vec![false; crates.len()];
         // (transitive dependencies: in dependency order)
@@ -3093,6 +3271,9 @@ impl Session {
             if rep.stored > 0 {
                 st.gc(st.max);
             }
+        }
+        if stamped {
+            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
         }
         self.ctx = CrateCtx::default();
         if self.opts.time {
