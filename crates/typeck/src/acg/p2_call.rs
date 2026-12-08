@@ -6965,10 +6965,16 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     pub(crate) fn args_from_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        self.args_from_bounds_in(sig, sol, false)
+    }
+
+    /// args_from_bounds, where `rigid` also takes a parameter of the generic body (a placeholder) as the bound's
+    /// subject: rustc's selection in a generic body, where a type parameter matches only a blanket impl's head
+    pub(crate) fn args_from_bounds_in(&self, sig: &FnSig, sol: &mut [Option<Ty>], rigid: bool) {
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         for gi in 0..sig.generics.len() {
             let Some(st) = sol.get(gi).copied().flatten() else { continue };
-            if self.prog.has_param(st) || self.prog.holds_placeholder(st, 0) {
+            if self.prog.has_param(st) || (!rigid && self.prog.holds_placeholder(st, 0)) {
                 continue;
             }
             for b in &sig.generics[gi].1 {
@@ -9007,6 +9013,28 @@ impl Cx<'_> {
                     {
                         sol[param] = Some(ty);
                     }
+                }
+            }
+        }
+        // (a `&mut` passed where a type parameter goes that another parameter's bound fixes by its one impl
+        // (`fn read_event_impl<'i, B>(&mut self, buf: B) where R: XmlSource<'i, B>`, with one impl for
+        // `&'b mut Vec<u8>`): rustc selects that impl before it checks the argument, so the argument is coerced to a
+        // `&mut` and reborrowed, not moved (quick-xml's read_to_end!))
+        if self.bk_on()
+            && args.iter().zip(&sig0.params[skip..]).any(|(a, &pt)| {
+                matches!(pt, Ty::Param(g) if sol.get(g as usize).is_some_and(Option::is_none))
+                    && matches!(strip_paren(a), Expr::Path(..) | Expr::Field(..))
+            })
+        {
+            let mut inferred = sol.clone();
+            self.args_from_bounds_in(&sig0, &mut inferred, true);
+            for &pt in &sig0.params[skip..] {
+                if let Ty::Param(g) = pt
+                    && sol.get(g as usize).is_some_and(Option::is_none)
+                    && let Some(t @ Ty::Ref(true, _)) = inferred.get(g as usize).copied().flatten()
+                    && !self.prog.has_param(t) && !has_hole(self.prog, t)
+                {
+                    sol[g as usize] = Some(t);
                 }
             }
         }

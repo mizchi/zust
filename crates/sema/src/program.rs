@@ -1850,6 +1850,9 @@ impl Insts {
                         Ty::Ref(m, Ty::Struct(s)) if prog.closure_of_struct.contains_key(&prog.base_of(*s)) || prog.structs[*s as usize].placeholder.is_some() => {
                             if m { matches!(n, "FnMut" | "FnOnce") } else { matches!(n, "Fn" | "FnMut" | "FnOnce") }
                         }
+                        // (a reference to a fn item or pointer: std's `impl<F: Fn> Fn for &F` (`iter.position(&is_char)`,
+                        // quick-xml), and `&mut F` is FnMut and FnOnce, not Fn)
+                        Ty::Ref(m, inner @ Ty::Fn(_)) if matches!(n, "Fn" | "FnMut" | "FnOnce") => (!m || n != "Fn") && prog.implements(*inner, tr),
                         // Forward a closure over nested reborrows when its signature matches the bound's
                         // explicitly borrowed arguments. The ordinary closure check still handles inferred arguments.
                         Ty::Ref(_, Ty::Ref(..)) if matches!(n, "Fn" | "FnMut" | "FnOnce") => {

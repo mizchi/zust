@@ -1734,6 +1734,23 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>) {
             }
             // (not in a module's body: its lets are in its fns', which see no caller's locals)
             Pt::Group(Delimiter::Brace, _) if is_mod_body(body, i) => {}
+            // (a match arm's tuple pattern binding one name, `ReadTextResult::Markup(buf) => { $buf = buf; }`
+            // (quick-xml): its name is the body's own, not the caller's `$buf`)
+            Pt::Group(Delimiter::Parenthesis, inner)
+                if i > 0
+                    && matches!(&body[i - 1], Pt::Tok(TokenTree::Ident(_)))
+                    && matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>') =>
+            {
+                let names: Vec<&Pt> = inner.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
+                if let [Pt::Tok(TokenTree::Ident(n))] = names[..] {
+                    let n = n.to_string();
+                    if !matches!(n.as_str(), "_" | "true" | "false" | "self" | "super" | "crate") && n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && !out.contains(&n) {
+                        out.push(n);
+                    }
+                } else {
+                    body_lets(inner, out);
+                }
+            }
             Pt::Group(_, inner) | Pt::Rep(inner, _, _) => body_lets(inner, out),
             _ => {}
         }
