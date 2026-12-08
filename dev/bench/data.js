@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796757563223,
+  "lastUpdate": 1796757570566,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -380777,6 +380777,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/13fa69b0f9273087c96170b0f29dde6605969f7e"
         },
         "date": 1796756777123,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2175,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 82.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6121,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b8f306c76d97daa69d29b7c032fc878a735fddc2",
+          "message": "Restore analysis-only zust-core builds (#1564)\n\nRestore the build feature boundary on the backend module and the dependency body recorder. Analysis-only sessions continue to read body records and validate associated type names.",
+          "timestamp": "2026-12-09T04:08:16+09:00",
+          "tree_id": "f17e21cc82444018a0de04dbc2881e322bc80c6e",
+          "url": "https://github.com/mizchi/zust/commit/b8f306c76d97daa69d29b7c032fc878a735fddc2"
+        },
+        "date": 1796757569618,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
