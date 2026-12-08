@@ -5691,8 +5691,9 @@ impl Cx<'_> {
             let i = self.overload_for_exact_self(by_ty(t, &m)?, t);
             return Some((i, &self.prog.sigs[i as usize]));
         }
-        // (`T::A::m(..)`: a fn of the associated type A of the type parameter T)
-        if p.segs.len() == 3 && self.env.params.iter().any(|(n, _)| *n == p.segs[0].name) {
+        // (`T::A::m(..)`: a fn of the associated type A of the type parameter T; or of Self's, in an impl,
+        // `Self::Value::from(value)` (clap_builder's value_parser.rs))
+        if p.segs.len() == 3 && (self.env.params.iter().any(|(n, _)| *n == p.segs[0].name) || p.segs[0].name == "Self" && self.self_sid.is_some()) {
             if let Some(i) = self.assoc_ty_callee(None, p, &by_ty) {
                 return Some((i, &self.prog.sigs[i as usize]));
             }

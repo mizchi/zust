@@ -17920,6 +17920,17 @@ impl Program {
             {
                 return self.index.get(&format!("{ty}::{}", name(n - 1))).copied();
             }
+            // (`std::ffi::OsString::from(name)` (clap_builder's os_str.rs): a std type the prelude has as an alias, OsString
+            // = String, whose associated functions are the underlying type's, as `OsString::from` under a `use` is. Not an
+            // alias of an instance, `NonZeroU8 = NonZero<u8>`: the type arguments are the alias's, which the path does not
+            // write)
+            let plain = |owner: &str| self.struct_index.get(owner).is_some_and(|&sid| self.structs[sid as usize].generics.is_empty());
+            if n == 4 && !self.struct_index.contains_key(ty)
+                && let Some(owner) = self.alias_base(ty).filter(|owner| owner != ty && plain(owner))
+                && let Some(&id) = self.index.get(&format!("{owner}::{}", name(n - 1)))
+            {
+                return Some(id);
+            }
         }
         // `std::process::exit` / `process::exit` (under another name, so it does not clash with the user's `exit`)
         // `fs::read_to_string` / `fs::write` / `env::args` and the like are the prelude's `__core_*`
