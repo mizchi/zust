@@ -2066,7 +2066,8 @@ impl Inf<'_> {
             return args.iter().map(|a| self.expr(a)).collect();
         }
         let prog = self.prog;
-        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].as_str())) {
+        // (by the group's name: a candidate's own may carry an overload suffix, `Big::pow#1`, which self_method_at gives)
+        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].split('#').next().unwrap_or(""))) {
             let sig = &prog.sigs[f as usize];
             let mut vars = vec![None; sig.generics.len()];
             if let Some(r) = recv { self.receiver_args(f, r, &mut vars); }
@@ -2498,6 +2499,7 @@ impl Inf<'_> {
                         let ref_tr = self.prog.ref_impls_of.contains_key(tr.as_str());
                         let recv = match &args[0] {
                             a if ref_tr => ufcs_ref_recv(a, self.prog.trait_recv_kind(tr, ms).flatten()),
+                            a @ Expr::Ref(..) if self.prog.ufcs_keeps_ref(tr, ms) => Expr::Paren(Box::new(a.clone())),
                             Expr::Ref(_, e) => (**e).clone(),
                             a => a.clone(),
                         };
@@ -4372,7 +4374,22 @@ impl Inf<'_> {
             let s = &prog.sigs[*c as usize];
             s.has_self == s0.has_self && same_ty(s.self_ty) && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
         };
-        let Some(cands) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1 && c.iter().all(same)) else {
+        let Some(group) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1) else {
+            return id;
+        };
+        // (of a method call whose method self_method_at found among a trait's impls, also beside an inherent method of
+        // the name: that trait's impls for this Self, `self.data.pow(rhs)` of an `rhs: &u8` among num-bigint's
+        // `Pow<&BigUint> for BigUint`, `Pow<&u8> ..` beside `BigUint::pow(&self, u32)`)
+        let mine: Vec<u32>;
+        let cands: &Vec<u32> = if group.iter().all(same) {
+            group
+        } else if skip == 1 && base(id).is_some() {
+            mine = group.iter().copied().filter(same).collect();
+            if mine.len() < 2 {
+                return id;
+            }
+            &mine
+        } else {
             return id;
         };
         // (an integer literal not known yet, `r.end.saturating_sub(2)`: `{integer}`, which an integer parameter takes)
