@@ -151,7 +151,8 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         let args = if entry.kind == Kind::Attr { "attr, input" } else { "input" };
         text.push_str(&format!("        {:?} => crate::{}({args}),\n", entry.kind.worker_export(&entry.name), entry.function));
     }
-    text.push_str("        _ => panic!(\"unknown proc macro requested by the compiler\"),\n    }\n}\nfn main() { proc_macro::__zpm_run(__zpm_dispatch); }\n");
+    // Use the compiler's explicit entry point so a macro can export `main`.
+    text.push_str("        _ => panic!(\"unknown proc macro requested by the compiler\"),\n    }\n}\n#[zust_test_entry]\nfn __zust_test_entry() { proc_macro::__zpm_run(__zpm_dispatch); }\n");
     let package = &bs.g.pkgs[pm.0].m;
     let mut key = DefaultHasher::new();
     (&package.dir, &package.version).hash(&mut key);
