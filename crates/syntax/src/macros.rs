@@ -204,7 +204,7 @@ pub fn macro_def_err(src: &str) -> Option<String> {
                 return err(j - 1, "macro definition ended unexpectedly");
             }
             if !open(j) {
-                return None;
+                return err(j, "macro rhs must be delimited");
             }
             // (the body: `$[..]` is no meta-variable expression (those are `${..}`), rustc's "expected `(` or `{`,
             // found `[`" at the `[`)
