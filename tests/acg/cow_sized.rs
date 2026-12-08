@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::borrow::{Cow, ToOwned};
 
 #[derive(Clone)]
 struct Record {
@@ -13,6 +13,18 @@ fn record<'a>(value: &'a Cow<'_, Record>) -> &'a Record {
     value
 }
 
+trait BorrowingFamily<'a> {
+    type Borrowed: 'a;
+}
+
+impl<'a, T: ToOwned + ?Sized + 'a> BorrowingFamily<'a> for Cow<'static, T> {
+    type Borrowed = Cow<'a, T>;
+}
+
+fn has_family<C: for<'a> BorrowingFamily<'a>>(value: C) -> C {
+    value
+}
+
 fn main() {
     let backing = String::from("borrowed");
     let mut borrowed: Cow<'_, String> = Cow::Borrowed(&backing);
@@ -24,4 +36,8 @@ fn main() {
     let value = Record { id: 42 };
     let borrowed: Cow<'_, Record> = Cow::Borrowed(&value);
     println!("{} {}", record(&borrowed).id, borrowed.clone().into_owned().id);
+
+    let text: Cow<'static, str> = Cow::Borrowed("text");
+    let bytes: Cow<'static, [u8]> = Cow::Borrowed(&[1, 2]);
+    println!("{} {:?}", has_family(text).as_ref(), has_family(bytes).as_ref());
 }
