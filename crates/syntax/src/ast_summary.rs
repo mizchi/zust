@@ -5442,6 +5442,9 @@ fn names_word(text: &str, name: &str) -> bool {
 
 /// Store a const fn's body and parameter types for the evaluator.
 fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver: bool) {
+    if item.init_text.is_empty() {
+        return;
+    }
     // (a fn generic over types whose body names none of them is one value for every argument: parking_lot's `const fn
     // const_mutex<T>(val: T) -> Mutex<T> { Mutex::const_new(<RawMutex as lock_api::RawMutex>::INIT, val) }`, of tokio's
     // `static ORPHAN_QUEUE`, #743)
@@ -5453,7 +5456,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     // (and each is in the signature, so a call determines it: not `const fn foo<T>() -> isize`, whose `foo()` is E0282)
     let in_signature = |n: &str| fs.params.iter().any(|(_, t)| crate::regions::mentions_ty(t, n)) || fs.ret.as_ref().is_some_and(|t| crate::regions::mentions_ty(t, n));
     let body_free_of_params = type_params.as_ref().is_some_and(|ns| ns.iter().filter(|n| !n.is_empty()).all(|n| !names_word(&item.init_text, n) && in_signature(n)));
-    if item.init_text.is_empty() || !fs.generics.params.is_empty() && !name.ends_with("#const-generic") && !body_free_of_params {
+    if !fs.generics.params.is_empty() && !name.ends_with("#const-generic") && !body_free_of_params {
         return;
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
