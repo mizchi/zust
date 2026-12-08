@@ -4912,6 +4912,12 @@ impl<I: Iterator, T> Peekable<I, T> {
         };
         if ok { self.next() } else { None }
     }
+    pub fn next_if_eq<U: ?Sized>(&mut self, expected: &U) -> Option<T>
+    where
+        T: PartialEq<U>,
+    {
+        self.next_if(|next| next == expected)
+    }
 }
 
 pub struct SkipWhile<I, P> {
