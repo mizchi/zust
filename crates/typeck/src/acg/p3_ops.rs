@@ -1940,6 +1940,15 @@ impl Cx<'_> {
             },
         };
         let t = Ty::Struct(inst);
+        // Even a fieldless constructor has to obey the enum's generic parameter bounds.
+        // A struct constructor also needs storage for a sized value before any coercion.
+        if self.user_code && self.inline_depth == 0 {
+            let bad = self.prog.sized_wf(t, 0).or_else(|| self.prog.maybe_unsized(t).then_some(t));
+            if let Some(bad) = bad {
+                let name = crate::traits::display_ty(self.prog, bad);
+                return err(span, format!("the size for values of type `{name}` cannot be known at compilation time (E0277)"));
+            }
+        }
         let a = match hint {
             Some(d) if t == self.ret => d,
             _ => self.temp_fresh(t),
