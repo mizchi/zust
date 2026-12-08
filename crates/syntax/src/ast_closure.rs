@@ -1439,6 +1439,15 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
                 }
             }
         }
+        Expr::Closure(_, params, _, body, _) if by_value
+            && !params.iter().any(|(pat, _)| pat_binds_name(pat, n))
+            && !binds_name(body, n, 0)
+            && !let_ref_of(body, n, fs, 0) =>
+        {
+            // The capture remains part of the closure value. A copied result
+            // can leave a nested closure without carrying that borrow.
+            value_walk(body, n, fs, by_value, &|_, _| false, ok, seen, d + 1);
+        }
         Expr::Closure(..) => {
             let mut inner = false;
             value_walk_any(e, n, &mut inner, d + 1);

@@ -4052,13 +4052,9 @@ impl Cx<'_> {
         });
         if let Some((sid, vi)) = variant {
             let v = &self.prog.structs[sid as usize].variants[vi];
-            if v.kind != crate::types::VariantKind::Struct {
-                return err(SP, "this variant is not a struct-like variant");
-            }
             let mut args = vec![];
             for (fid, fe) in sfields {
-                // (a tuple's index `0: x` is not a name)
-                if fid.parse::<u32>().is_ok() {
+                if v.kind == crate::types::VariantKind::Struct && fid.parse::<u32>().is_ok() {
                     return err(SP, "expected a field name");
                 }
                 // (at the field, as rustc: its value's position, on its line)
@@ -6499,26 +6495,27 @@ impl Cx<'_> {
                     continue;
                 }
                 for b in bounds {
-                    let Some((name, want)) = assoc_constraint(b) else { continue };
-                    let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
-                    // (`I: IntoIterator<Item = A>` with a Vec or a HashMap: the prelude's collections have an `into_iter`
-                    // method, not an IntoIterator impl; the Item is that of the iterator it returns)
-                    let actual = self.prog.assoc_of(gt, &name).or_else(|| {
-                        if name != "Item" || !b.trim_start().starts_with("IntoIterator") {
-                            return None;
+                    for (name, want) in assoc_constraints(b) {
+                        let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
+                        // (`I: IntoIterator<Item = A>` with a Vec or a HashMap: the prelude's collections have an `into_iter`
+                        // method, not an IntoIterator impl; the Item is that of the iterator it returns)
+                        let actual = self.prog.assoc_of(gt, &name).or_else(|| {
+                            if name != "Item" || !b.trim_start().starts_with("IntoIterator") {
+                                return None;
+                            }
+                            let Ty::Struct(sid) = gt else { return None };
+                            let id = self.prog.method(sid, "into_iter")?;
+                            // (the method is the generic one, `IntoIter<T0>`: the instance's arguments go in)
+                            let args = self.prog.structs[sid as usize].args.clone();
+                            let ret = self.prog.subst(self.prog.sigs[id as usize].ret, &args);
+                            if self.prog.has_param(ret) {
+                                return None;
+                            }
+                            self.prog.assoc_of(ret, "Item")
+                        });
+                        if let Some(actual) = actual {
+                            self.prog.match_ty(want, actual, sol);
                         }
-                        let Ty::Struct(sid) = gt else { return None };
-                        let id = self.prog.method(sid, "into_iter")?;
-                        // (the method is the generic one, `IntoIter<T0>`: the instance's arguments go in)
-                        let args = self.prog.structs[sid as usize].args.clone();
-                        let ret = self.prog.subst(self.prog.sigs[id as usize].ret, &args);
-                        if self.prog.has_param(ret) {
-                            return None;
-                        }
-                        self.prog.assoc_of(ret, "Item")
-                    });
-                    if let Some(actual) = actual {
-                        self.prog.match_ty(want, actual, sol);
                     }
                 }
             }
@@ -7493,6 +7490,23 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        // (`mem::transmute::<T, U>(x)`: T and U are independent, so its result holds no region of x's (rustc takes
+        // `transmute::<&[u8], &'a [u8]>(&local[..])` stored in a `&'a` parameter's place, bytes' Take::chunks_vectored)
+        if self.bk_on() && matches!(c, Expr::Call(f, a) if a.len() == 1
+            // (by the written name first: fn_item on every call of one argument is a cost the check KPI sees)
+            && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name.ends_with("transmute")))
+            && self.fn_item(f).is_some_and(|id| self.prog.names[id as usize] == "__core_transmute")) {
+            let mark = self.bk.frames.last().map(|f| f.len());
+            let r = self.call_bound(c, expected);
+            if let (Some(m), Some(f)) = (mark, self.bk.frames.last_mut()) {
+                f.truncate(m);
+            }
+            return r;
+        }
+        self.call_bound(c, expected)
+    }
+
+    fn call_bound(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         if !self.distinguish_bound_receivers {
             return self.call_in(c, expected);
         }

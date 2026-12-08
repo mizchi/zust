@@ -1615,7 +1615,7 @@ impl<T> Vec<T> {
     }
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
-    pub fn splice<I>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
+    pub fn splice<I: IntoIterator<Item = T>>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
         if r.start > r.end {
             panic!("slice index starts at {} but ends at {}", r.start, r.end);
         }
@@ -3883,9 +3883,9 @@ pub trait Iterator {
     {
         Cloned { iter: self }
     }
-    fn flat_map<U, B, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, F, U, B>
+    fn flat_map<U, B, F: FnMut(Self::Item) -> U, S>(self, f: F) -> FlatMap<Self, F, U, B, S>
     where
-        U: __Flat<__FlatItem = B>,
+        U: __Flat<__FlatItem = B, __FlatStorage = S>,
     {
         FlatMap { iter: self, f: f, cur: None, cursor: 0 }
     }
@@ -4717,16 +4717,17 @@ impl<I: Iterator + ?Sized> Iterator for Box<I> {
 // flat_map / flatten: 中身 (Vec / Option / Result / イテレータ) を順に回す。IntoIterator の代わりに __Flat
 pub trait __Flat {
     type __FlatItem;
+    type __FlatStorage;
 }
 
-pub struct FlatMap<I, F, U, B> {
+pub struct FlatMap<I, F, U, B, S> {
     iter: I,
     f: F,
-    cur: Option<U>,
+    cur: Option<S>,
     cursor: usize,
 }
 
-impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B> {
+impl<I: Iterator, F: FnMut(I::Item) -> U, U, B, S> Iterator for FlatMap<I, F, U, B, S> {
     type Item = B;
     fn next(&mut self) -> Option<B> {
         loop {
@@ -4750,7 +4751,7 @@ impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B>
 
 // (a Vec being gone through is reversed, its elements popped: the ones not taken are turned back before they are
 // dropped, so that they go first to last, as std's. The rest of `iter` goes first, as std's)
-impl<I, F, U, B> Drop for FlatMap<I, F, U, B> {
+impl<I, F, U, B, S> Drop for FlatMap<I, F, U, B, S> {
     fn drop(&mut self) {
         if let Some(u) = &mut self.cur {
             u.__flat_prep();
@@ -4924,6 +4925,12 @@ impl<I: Iterator, T> Peekable<I, T> {
             None => false,
         };
         if ok { self.next() } else { None }
+    }
+    pub fn next_if_eq<U: ?Sized>(&mut self, expected: &U) -> Option<T>
+    where
+        T: PartialEq<U>,
+    {
+        self.next_if(|next| next == expected)
     }
 }
 

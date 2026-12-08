@@ -5428,6 +5428,9 @@ impl Program {
         match (t, tr) {
             // (`&str: ToString`, `&T: ToString` for T: Display)
             (Ty::Ref(_, i), "ToString") => Some(*i == Ty::Str || self.implements(*i, "Display") || self.implements(*i, "ToString")),
+            // alloc implements ToString for every Display, including owned user types.
+            (_, "ToString") if !self.user_traits.contains("ToString") && !self.user_traits.contains("Display")
+                && self.goal(t, "Display") == Certainty::Yes => Some(true),
             // (`&mut T` compares, formats and hashes as T does)
             (Ty::Ref(true, i), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash") => Some(self.implements(*i, tr)),
             // (`&mut I` is an iterator when I is)
@@ -6316,7 +6319,9 @@ impl Program {
                             .all(|f| self.implements(f.1, tr)))
             }
             // The prelude flattens either a collection or an iterator.
-            Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) if tr == "__Flat" => self.flat_collection_item(t).is_some() || self.implements(t, "Iterator"),
+            Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) if tr == "__Flat" => self.flat_collection_item(t).is_some()
+                || self.implements(t, "Iterator")
+                || self.flat_into_iter(t).is_some(),
             // Tuples: when every element implements it (as core's impls do)
             Ty::Struct(sid) if self.is_tuple(sid) => {
                 if matches!(
@@ -8624,7 +8629,10 @@ impl Program {
                 Ty::Ref(_, &Ty::Struct(v)) if self.structs[self.base_of(v) as usize].name == "Vec" => (named("FlattenRef")?, vec![i, *self.structs[v as usize].args.first()?]),
                 u => (id, vec![i, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
             },
-            ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
+            ("FlatMap", &[i, u, f]) => {
+                let storage = self.flat_into_iter(u).unwrap_or(u);
+                (id, vec![i, f, u, self.flat_collection_item(u).unwrap_or_else(|| item(storage)), storage])
+            }
             ("Split", &[Ty::Char]) => (id, vec![]),
             ("Split", &[Ty::Ref(_, Ty::Str)]) => (named("SplitStr")?, vec![]),
             ("Split", &[pat]) if is_split_chars_pattern(pat) => (named("SplitChars")?, vec![pat]),
@@ -13080,6 +13088,25 @@ impl Program {
         }
     }
 
+    /// The concrete iterator to store when flat_map's callback returns a user-defined IntoIterator.
+    fn flat_into_iter(&self, source: Ty) -> Option<Ty> {
+        if self.user_traits.contains("IntoIterator") || self.flat_collection_item(source).is_some() {
+            return None;
+        }
+        let id = self.trait_fn_for("IntoIterator", "into_iter", source)?;
+        if !self.item_of[id as usize].is_some_and(|item| item < self.prelude_from) {
+            return None;
+        }
+        let sig = &self.sigs[id as usize];
+        let mut args = vec![None; sig.generics.len()];
+        if !self.match_ty_exact(*sig.params.first()?, source, &mut args) {
+            return None;
+        }
+        let args = args.into_iter().collect::<Option<Vec<_>>>()?;
+        let iter = self.subst(sig.ret, &args);
+        (source != iter).then_some(iter)
+    }
+
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
     /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
@@ -13249,11 +13276,18 @@ impl Program {
             }
         }
         qualified.or_else(|| self.assoc_of0(t, name, std_impls)).or_else(|| {
-            if name != "__FlatItem" || tr.is_some_and(|tr| tr != "__Flat") {
+            if tr.is_some_and(|tr| tr != "__Flat") {
                 return None;
             }
-            self.flat_collection_item(t).or_else(|| self.assoc_of_trait(t, "Item", "Iterator"))
-                .or_else(|| self.assoc_of_with(t, "Item", std_impls))
+            match name {
+                "__FlatStorage" => Some(self.flat_into_iter(t).unwrap_or(t)),
+                "__FlatItem" => {
+                    let storage = self.flat_into_iter(t).unwrap_or(t);
+                    self.flat_collection_item(t).or_else(|| self.assoc_of_trait(storage, "Item", "Iterator"))
+                        .or_else(|| self.assoc_of_with(storage, "Item", std_impls))
+                }
+                _ => None,
+            }
         })
     }
 

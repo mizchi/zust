@@ -920,10 +920,28 @@ impl Solver<'_> {
             }
             Some(Shape::Adt(b, st, l)) => {
                 let prog = self.prog;
-                let (name, tr) = crate::ast_types::split_trait_assoc(name);
+                let qualified = name;
+                let (name, tr) = crate::ast_types::split_trait_assoc(qualified);
+                if name == "__FlatStorage" && tr.is_none_or(|tr| tr == "__Flat") {
+                    // Prelude adapters store themselves even if their closure type is still open.
+                    if prog.struct_item.get(b as usize).is_some_and(|&item| item >= prog.prelude_from) {
+                        return Some(v);
+                    }
+                    if self.known_in_full(v, 0) {
+                        let t = self.resolve(v)?;
+                        let storage = prog.assoc_of(t, qualified)?;
+                        return Some(self.known(storage));
+                    }
+                    return None;
+                }
                 let (name, tr) = if name == "__FlatItem" && tr.is_none_or(|tr| tr == "__Flat") {
                     if prog.is_flat_collection(b) {
                         return self.adt_vars_of(st, l).first().copied();
+                    }
+                    if self.known_in_full(v, 0) {
+                        let t = self.resolve(v)?;
+                        let item = prog.assoc_of(t, qualified)?;
+                        return Some(self.known(item));
                     }
                     ("Item", Some("Iterator"))
                 } else {
