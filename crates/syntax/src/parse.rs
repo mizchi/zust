@@ -1354,11 +1354,12 @@ pub fn parse_file(src: &str) -> R<File> {
     parse_file_recording(src, None, false, None, false).map(|(f, _)| f)
 }
 
-/// Parse a slice of a source with macro span provenance in the full source.
-pub(crate) fn parse_trait_member(src: &str) -> R<File> {
+/// Parse a trait member or a function signature without its body.
+pub fn parse_trait_member(src: &str) -> R<File> {
     parse_file_recording(src, None, false, None, true).map(|(file, _)| file)
 }
 
+/// Parse a slice of a source with macro span provenance in the full source.
 pub fn parse_file_with_macro_spans(src: &str, spans: &crate::macro_spans::MacroSpans, offset: usize) -> R<File> {
     parse_file_recording(src, None, false, Some((spans, offset)), false).map(|(f, _)| f)
 }
