@@ -3,14 +3,18 @@ use crate::lexer::SrcItem;
 use crate::types::{CONST_LEN_BASE, OPAQUE_FROM, OPAQUE_NESTED, OPAQUE_RET, Summary, Ty, TySyn};
 
 impl Program {
-    pub(super) fn check_trait_signature_types(&self, items: &[SrcItem], sums: &[Summary], methods: &[(usize, usize, usize)]) -> R<()> {
-        for &(mi, ii, header) in methods {
+    pub(super) fn check_trait_signature_types(&self, items: &[SrcItem], sums: &[Summary], methods: &[(usize, usize)]) -> R<()> {
+        for &(mi, ii) in methods {
+            let crate::lexer::ItemKind::ImplMember(header) = items[ii].kind else { continue };
             let method = &self.sigs[mi];
             let Some(implemented) = method.impl_trait.as_deref() else { continue };
             let tr = trait_name(implemented);
             let user_trait = self.user_traits.contains(tr);
             let name = method_name(&self.names[mi]);
-            let implementation_header = &sums[header];
+            if !user_trait && !matches!((tr, name), ("From", "from") | ("Iterator", "next")) {
+                continue;
+            }
+            let implementation_header = &sums[header as usize];
             let impl_params = &implementation_header.impl_generics;
             let line = items[ii].line;
             if !user_trait {
@@ -177,7 +181,7 @@ impl Program {
     }
 }
 
-pub(super) fn trait_name(name: &str) -> &str {
+fn trait_name(name: &str) -> &str {
     let head = name.split('<').next().unwrap_or(name).trim();
     head.rsplit("::").next().unwrap_or(head)
 }
