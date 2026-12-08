@@ -1,4 +1,4 @@
-use super::{FnSig, HOLE, ITERATOR_ITEM, Program, R, declared_const_param, impl_trait_of};
+use super::{FnSig, HOLE, ITERATOR_ITEM, Program, R, declared_const_param, impl_trait_of, syn_has_assoc};
 use crate::lexer::{ItemKind, SrcItem};
 use crate::types::{CONST_LEN_BASE, OPAQUE_FROM, OPAQUE_NESTED, OPAQUE_RET, Summary, Ty, TySyn};
 
@@ -82,14 +82,22 @@ impl Program {
                     Ty::Param(index as u8)
                 }
             })).collect();
+            let declaration = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, sig)| sig);
+            let implementation = sums[ii].fns.first().map(|(_, sig)| sig);
             let differs = |a, b| self.signature_type_differs(self.subst(a, &args), b, &method.generics, 0);
             let parameters = decl.params.iter().zip(&method.params).enumerate().skip(usize::from(decl.has_self));
             for (i, (&a, &b)) in parameters {
-                if differs(a, b) { return Err(signature_error(line, &format!("p{i}"), name, tr)); }
+                // Substitution can normalize an associated type using another impl of the
+                // trait on the same Self type. Check structural differences only where the
+                // written signature leaves no projection to select.
+                let projects = |sig: Option<&crate::types::SigSyn>| sig.and_then(|sig| sig.params.get(i)).is_some_and(syn_has_assoc);
+                if !projects(declaration) && !projects(implementation) && differs(a, b) {
+                    return Err(signature_error(line, &format!("p{i}"), name, tr));
+                }
             }
-            let decl_syn = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, s)| &s.ret);
             let async_future = |ret| matches!(ret, Ty::Struct(sid) if self.is_async_fut(sid));
-            let expected = match decl_syn {
+            let expected = match declaration.map(|sig| &sig.ret) {
+                Some(ret) if syn_has_assoc(ret) => None,
                 // The stored signature erases a nested opaque return. Recover its outer shape;
                 // the inference holes stand for the opaque types, which the impl may refine.
                 Some(TySyn::App(tag, inner)) if tag == OPAQUE_NESTED => inner.first().and_then(|t| {
@@ -100,7 +108,9 @@ impl Program {
                 _ if opaque_return(decl) || async_future(decl.ret) => None,
                 _ => Some(decl.ret),
             };
-            if !opaque_return(method) && !async_future(method.ret) && expected.is_some_and(|ret| differs(ret, method.ret)) {
+            if !opaque_return(method) && !async_future(method.ret) && !implementation.is_some_and(|sig| syn_has_assoc(&sig.ret))
+                && expected.is_some_and(|ret| differs(ret, method.ret))
+            {
                 return Err(signature_error(line, "r", name, tr));
             }
         }

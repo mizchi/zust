@@ -3329,6 +3329,7 @@ fn generic_method_signatures_match_by_parameter_position() {
         "struct S<T>(T);\ntrait Tr<T> { fn give<U>(t: T, u: U) -> (T, U); }\nimpl<X> Tr<X> for S<X> { fn give<V>(x: X, v: V) -> (X, V) { (x, v) } }\nfn main() {}",
         "trait Tr { fn size<const N: u8>(); }\ntype Byte = u8;\nimpl Tr for () { fn size<const M: Byte>() {} }\nfn main() {}",
         "trait Tr { type Value<const N: u8>; }\nimpl Tr for () { type Value<const M: u8> = u32; }\nfn main() {}",
+        "trait Tr<T> { type Value; fn get(self, t: T) -> Self::Value; }\nstruct S;\nimpl Tr<u8> for S { type Value = u8; fn get(self, t: u8) -> u8 { t } }\nimpl Tr<bool> for S { type Value = bool; fn get(self, t: bool) -> bool { t } }\nfn main() {}",
         "trait Tr { fn take(&self, _: u16); fn __ref_take(&self, _: u8); }\nstruct S;\nimpl Tr for S { fn take(&self, _: u16) {} fn __ref_take(&self, _: u8) {} }\nfn main() {}",
         "struct W<'a, T, const N: usize>(&'a [T]);\ntrait Tr<T> { fn get<const N: usize>(&self) -> W<'_, T, N>; }\nimpl<T> Tr<T> for [T] { fn get<const M: usize>(&self) -> W<'_, T, {M}> { W(self) } }\nfn main() {}",
         "struct W<T>(T);\ntrait Tr { fn get() -> W<impl Sized>; }\nimpl Tr for () { fn get() -> W<u8> { W(0u8) } }\nfn main() {}",
