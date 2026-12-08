@@ -928,6 +928,77 @@ fn main() { println!("{} {}", Unit, Example(42)); }
 }
 
 #[test]
+fn native_proc_macro_diagnostics_follow_input_spans() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("proc-macro-diagnostic-spans");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
+
+fn error(span: Span) -> TokenStream {
+    let mut bang = Punct::new('!', Spacing::Alone);
+    bang.set_span(span);
+    let mut msg = Literal::string("span probe");
+    msg.set_span(span);
+    let mut args = Group::new(Delimiter::Brace, TokenTree::from(msg).into());
+    args.set_span(span);
+    [TokenTree::from(Ident::new("compile_error", span)), bang.into(), args.into()].into_iter().collect()
+}
+
+#[proc_macro]
+pub fn reject(input: TokenStream) -> TokenStream {
+    error(input.into_iter().next().unwrap().span())
+}
+
+#[proc_macro_attribute]
+pub fn bad_arg(args: TokenStream, _: TokenStream) -> TokenStream {
+    error(args.into_iter().next().unwrap().span())
+}
+
+fn reject_item(item: TokenStream) -> TokenStream {
+    for token in item {
+        if let TokenTree::Ident(name) = token {
+            if name.to_string() == "main" || name.to_string() == "Thing" {
+                return error(name.span());
+            }
+        }
+    }
+    error(Span::call_site())
+}
+
+#[proc_macro_attribute]
+pub fn bad_body(_: TokenStream, item: TokenStream) -> TokenStream { reject_item(item) }
+
+#[proc_macro_derive(Reject)]
+pub fn derive_bad(item: TokenStream) -> TokenStream { reject_item(item) }
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let zust_target = sc.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "{err}");
+    for (source, position) in [
+        ("fn main() {\n    pm::reject!(\n        α\n    );\n}\n", "3:9"),
+        ("#[pm::bad_arg(\n    α\n)]\nfn main() {}\n", "2:5"),
+        ("#[allow(dead_code)]\n#[pm::bad_body]\nfn main() {}\n", "3:4"),
+        ("#[derive(pm::Reject)]\nstruct Thing;\nfn main() {}\n", "2:8"),
+    ] {
+        sc.write(&[("src/main.rs", source)]);
+        let (ok, _, err) = cargo(&["check", "--offline", "--color", "never"], &manifest, &cargo_target);
+        assert!(!ok && err.contains("error: span probe") && err.contains(&format!("src/main.rs:{position}")), "{err}");
+        let (ok, _, err) = zago_no_server(&["check", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
+        assert!(!ok && err.contains(&format!("src/main.rs:{position}: span probe")), "{err}");
+    }
+}
+
+#[test]
 fn auto_proc_macro_falls_back_after_worker_exits() {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || zust_core::pm::server_path().is_none() {
         return;

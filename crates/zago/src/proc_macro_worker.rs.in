@@ -388,9 +388,17 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
         let start = std::time::Instant::now();
         let output = expand(name, input, attr);
         let nanos = start.elapsed().as_nanos() as u64;
+        let mut error_span = None;
         let source = match output {
             TokenStream::Output(source) => source,
-            input @ TokenStream::Input(_) => input.to_string(),
+            TokenStream::Input(trees) => {
+                if let Some(TokenTree::Ident(ident)) = trees.first() {
+                    if ident.0 == "compile_error" && ident.1.request == request_id {
+                        error_span = Some(ident.1);
+                    }
+                }
+                TokenStream::Input(trees).to_string()
+            }
         };
         let hex = b"0123456789abcdef";
         let mut encoded = String::new();
@@ -398,7 +406,14 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
             encoded.push(hex[(byte >> 4) as usize] as char);
             encoded.push(hex[(byte & 15) as usize] as char);
         }
-        println!("ZPM3\t{nanos}\t{encoded}");
+        if let Some(span) = error_span {
+            let source = if span.attr { "a" } else { "b" };
+            let start = span.start;
+            let end = span.end;
+            println!("ZPM3\t{nanos}\t{encoded}\t{source}:{start}:{end}");
+        } else {
+            println!("ZPM3\t{nanos}\t{encoded}");
+        }
         stdout.flush().unwrap();
     }
 }

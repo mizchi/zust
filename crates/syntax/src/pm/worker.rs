@@ -1,6 +1,6 @@
 //! Transport for the zustc-built proc-macro worker. The corresponding worker source is in zago.
 
-use super::{Kind, Lib};
+use super::{ExpansionError, InputSpan, Kind, Lib};
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -137,21 +137,30 @@ impl Process {
 #[derive(Debug)]
 enum ExpandError {
     Worker(String),
-    Macro(String),
+    Macro(ExpansionError),
 }
 
 impl std::fmt::Display for ExpandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Worker(text) | Self::Macro(text) => f.write_str(text),
+            Self::Worker(text) => f.write_str(text),
+            Self::Macro(error) => f.write_str(&error.message),
         }
     }
 }
 
+struct Reply {
+    round_trip: Duration,
+    nanos: u64,
+    tokens: TokenStream,
+    decoded_at: Instant,
+    span: Option<InputSpan>,
+}
+
 impl Worker {
-    pub(super) fn expand_or_fallback(&mut self, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)], fallback: Option<&DylibFallback>) -> Result<String, String> {
+    pub(super) fn expand_or_fallback(&mut self, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)], fallback: Option<&DylibFallback>) -> Result<String, ExpansionError> {
         if let Some(path) = &self.dylib {
-            return super::expand_dylib(path, name, attr, body, env);
+            return super::expand_dylib(path, name, attr, body, env).map_err(Into::into);
         }
         match (self.expand(kind, name, attr, body, env), fallback) {
             (Err(ExpandError::Worker(error)), Some(fallback)) if super::server_path().is_some() => {
@@ -161,15 +170,17 @@ impl Worker {
                 }
                 self.dylib = Some(path);
                 super::expand_dylib(self.dylib.as_deref().unwrap(), name, attr, body, env)
-                    .map_err(|fallback| format!("{error}; rustc fallback: {fallback}"))
+                    .map_err(|fallback| format!("{error}; rustc fallback: {fallback}").into())
             }
-            (outcome, _) => outcome.map_err(|e| e.to_string()),
+            (Err(ExpandError::Macro(error)), _) => Err(error),
+            (Err(ExpandError::Worker(error)), _) => Err(error.into()),
+            (Ok(output), _) => Ok(output),
         }
     }
 
     fn expand(&mut self, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, ExpandError> {
         let start = Instant::now();
-        let parse = |source: &str| source.parse::<TokenStream>().map_err(|e| ExpandError::Macro(format!("the input of `{name}` cannot be read as tokens: {e}")));
+        let parse = |source: &str| source.parse::<TokenStream>().map_err(|e| ExpandError::Macro(format!("the input of `{name}` cannot be read as tokens: {e}").into()));
         let mut request = format!("ZPM3\t{}\t", kind.worker_export(name));
         encode_tokens(parse(body)?, &mut request);
         request.push('\t');
@@ -182,7 +193,7 @@ impl Worker {
         encode_hex(attr.unwrap_or(""), &mut request);
         request.push('\n');
         let encoded = start.elapsed();
-        let (round_trip, nanos, tokens, decoded_at) = match self.exchange(name, &request, env) {
+        let Reply { round_trip, nanos, tokens, decoded_at, span } = match self.exchange(name, &request, env) {
             Ok(reply) => reply,
             Err(error) => {
                 self.process = None;
@@ -193,7 +204,11 @@ impl Worker {
             }
         };
         if let Some(message) = standalone_compile_error(tokens.clone()) {
-            return Err(ExpandError::Macro(message));
+            let span = span.filter(|span| {
+                let source = if span.attribute { attr } else { Some(body) };
+                source.and_then(|source| source.get(span.range.clone())).is_some()
+            });
+            return Err(ExpandError::Macro(ExpansionError { message, span }));
         }
         let output = render_tokens(tokens);
         if self.time {
@@ -204,7 +219,7 @@ impl Worker {
         Ok(output)
     }
 
-    fn exchange(&mut self, name: &str, request: &str, env: &[(String, String)]) -> Result<(Duration, u64, TokenStream, Instant), ExpandError> {
+    fn exchange(&mut self, name: &str, request: &str, env: &[(String, String)]) -> Result<Reply, ExpandError> {
         let io_error = |e: std::io::Error| ExpandError::Worker(e.to_string());
         if self.process.as_ref().is_none_or(|p| p.env != env) {
             let launch = Instant::now();
@@ -221,7 +236,7 @@ impl Worker {
             result => {
                 let status = process.exit_status().map_err(io_error)?;
                 if status.and_then(|s| s.code()) == Some(101) {
-                    return Err(ExpandError::Macro(format!("the proc macro `{name}` panicked")));
+                    return Err(ExpandError::Macro(format!("the proc macro `{name}` panicked").into()));
                 }
                 let reason = result.err().map_or_else(|| "closed stdout before replying".into(), |error| error.to_string());
                 let status = status.map_or_else(String::new, |status| format!(" ({status})"));
@@ -233,13 +248,28 @@ impl Worker {
         let (nanos, source) = reply.strip_suffix('\n').and_then(|r| r.trim_end_matches('\r').strip_prefix("ZPM3\t")).and_then(|r| r.split_once('\t'))
             .ok_or_else(|| ExpandError::Worker("invalid reply header".into()))?;
         let nanos: u64 = nanos.parse().map_err(|_| ExpandError::Worker("invalid time in reply".into()))?;
+        let (source, span) = match source.split_once('\t') {
+            Some((source, span)) => (source, Some(input_span(span).ok_or_else(|| ExpandError::Worker("invalid input span in reply".into()))?)),
+            None => (source, None),
+        };
         let source = decode_hex(source).map_err(ExpandError::Worker)?;
         let tokens: TokenStream = source.parse().map_err(|e| ExpandError::Worker(format!("invalid output tokens: {e}")))?;
-        Ok((round_trip, nanos, tokens, decoded_at))
+        Ok(Reply { round_trip, nanos, tokens, decoded_at, span })
     }
 }
 
-/// Report a single `compile_error!` expansion at the invocation.
+fn input_span(field: &str) -> Option<InputSpan> {
+    let (source, range) = field.split_once(':')?;
+    let (start, end) = range.split_once(':')?;
+    let attribute = match source {
+        "a" => true,
+        "b" => false,
+        _ => return None,
+    };
+    Some(InputSpan { attribute, range: start.parse().ok()?..end.parse().ok()? })
+}
+
+/// Extract the message when the macro returns a single `compile_error!`.
 fn standalone_compile_error(tokens: TokenStream) -> Option<String> {
     let mut outer = tokens.into_iter();
     match (outer.next(), outer.next()) {
@@ -402,7 +432,7 @@ mod tests {
         assert!(err.contains("closed stdout") && err.contains("17"), "{err}");
 
         script("#!/bin/sh\nread -r request\nexit 101\n");
-        assert!(matches!(expand(), Err(ExpandError::Macro(ref message)) if message.contains("panicked")));
+        assert!(matches!(expand(), Err(ExpandError::Macro(ref error)) if error.message.contains("panicked")));
 
         script("#!/bin/sh\nread -r request\nprintf 'ZPM3\\tbad\\t00\\n'\n");
         let err = expand().unwrap_err().to_string();
