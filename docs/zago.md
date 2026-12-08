@@ -265,8 +265,9 @@ an edit to the app's `main.rs` with dependencies unchanged builds the app crate 
 ms, service 6114 → 4655 ms, async 2644 → 2085 ms; [measurements](https://github.com/mizchi/zust/issues/1287)).
 
 - A body that is needed again makes the build fail. That happens when the edit calls a fn the crate did not call
-  before, and the crate is then built again with every body. An error is always the one the build with every body
-  gives. The miss costs the failed attempt, and the next build recompiles the fns whose keys changed (derive: about
+  before, and the crate is then built again with every body. An error in the crate's own code is shown from the
+  first build, without building again: the bodies left out are not compiled, so it is the error the build with every
+  body gives. Any other error is the one of the build with every body. The miss costs the failed attempt, and the next build recompiles the fns whose keys changed (derive: about
   3 s more over the two builds).
 - Kept whatever the record says: the bodies of `const fn`s, of fns returning `impl Trait` (also inside a type), and
   of the fns of forwarding impls (`impl .. for &T`, `&mut T`, `Box<T>`), which zust reads without compiling them.

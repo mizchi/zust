@@ -2493,8 +2493,11 @@ impl<T: std::fmt::Display> Wrap<T> {
     assert!(r.bodies_dropped >= 1 && !r.bodies_retried, "{r:?}");
     assert_eq!(run(&target.join("app"), &dir, 0).0, "777 [x] original name\n");
     // (`spare` is left out still: while the dependency's text is the same, the bodies left out only become fewer)
-    // (an error of the crate's own code: the one shown is the build's with every body)
+    // (an error of the crate's own code: shown from the build that left bodies out, as a build with every body shows it)
     let e = build("fn main() { let x: u8 = helper::thrice(7u8); println!(\"{x}\"); }\n").unwrap_err();
     assert!(e.contains("app.rs:1:") && e.contains("mismatched types"), "{e}");
+    std::fs::write(&app, "fn main() { let x: u8 = helper::thrice(7u8); println!(\"{x}\"); }\n").unwrap();
+    let all = Session::new(Options { no_cache: true, ..Options::default() }).build_workspace(&crates, &target).unwrap_err();
+    assert_eq!(e, all);
     std::fs::remove_dir_all(dir).unwrap();
 }
