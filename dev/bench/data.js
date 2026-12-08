@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796689593562,
+  "lastUpdate": 1796689599467,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -352952,6 +352952,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d4763c2239527b9e4deb899c5b8a79225f7dbb81"
         },
         "date": 1796688818587,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1662,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6033,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "608462c25421c5852bfd48c8a110fac135676431",
+          "message": "Preserve the referent regions of borrowed associated types (#1429)\n\n* Preserve the referent regions of borrowed associated types\n\n* Preserve associated referent regions in parameters",
+          "timestamp": "2026-12-08T09:12:58+09:00",
+          "tree_id": "2a898430d269638be4090b4fa01b1421113ec882",
+          "url": "https://github.com/mizchi/zust/commit/608462c25421c5852bfd48c8a110fac135676431"
+        },
+        "date": 1796689598502,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
