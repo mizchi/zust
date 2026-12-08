@@ -801,7 +801,7 @@ pub struct Program {
     /// them all
     pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Option<Vec<Ty>>, Ty)>>,
     /// Impl parameters whose `Iterator::Item` determines the impl's own Item.
-    assoc_iter_item_bounds: FxMap<u32, Vec<u8>>,
+    assoc_iter_item_bounds: FxMap<u32, Vec<(u8, Ty)>>,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
@@ -12894,6 +12894,7 @@ impl Program {
                 .and_then(|a| {
                     let mut sol = vec![None; a.ngen];
                     self.match_ty_exact(a.self_ty, t, &mut sol);
+                    self.solve_iterator_item(a, &mut sol);
                     Some(self.subst(a.value, &sol.into_iter().collect::<Option<Vec<Ty>>>()?))
                 })
                 .or_else(|| self.std_into_iter_assoc(t, "Item"))
@@ -13450,13 +13451,18 @@ impl Program {
             if !self.names_param(def.self_ty, index as u8) {
                 continue;
             }
-            if bounds.iter().any(|bound| {
-                bound.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Iterator"))
-                    && crate::ast_summary::assoc_bindings(bound).iter().any(|(name, ty)| {
-                        name == "Item" && self.resolve_g(ty, names).ok() == Some(def.value)
-                    })
-            }) {
-                inputs.push(index as u8);
+            for bound in bounds {
+                if !bound.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Iterator")) {
+                    continue;
+                }
+                for (member, ty) in crate::ast_summary::assoc_bindings(bound) {
+                    if member == "Item"
+                        && let Ok(pattern) = self.resolve_g(&ty, names)
+                        && self.names_param(pattern, output)
+                    {
+                        inputs.push((index as u8, pattern));
+                    }
+                }
             }
         }
         if !inputs.is_empty() {
@@ -13464,7 +13470,7 @@ impl Program {
         }
     }
 
-    pub(crate) fn iterator_item_bounds(&self, def: &AssocDef) -> &[u8] {
+    pub(crate) fn iterator_item_bounds(&self, def: &AssocDef) -> &[(u8, Ty)] {
         if self.assoc_iter_item_bounds.is_empty() {
             return &[];
         }
@@ -13477,16 +13483,19 @@ impl Program {
         if solution.get(output as usize) != Some(&None) {
             return;
         }
-        let mut item = None;
-        for &input in self.iterator_item_bounds(def) {
-            let Some(ty) = solution[input as usize] else { return };
+        let bounds = self.iterator_item_bounds(def);
+        if bounds.is_empty() {
+            return;
+        }
+        let mut inferred = solution.to_vec();
+        for &(input, pattern) in bounds {
+            let Some(ty) = inferred[input as usize] else { return };
             let Some(found) = self.assoc_of(ty, ITERATOR_ITEM) else { return };
-            if item.is_some_and(|previous| previous != found) {
+            if !self.match_ty_exact(pattern, found, &mut inferred) {
                 return;
             }
-            item = Some(found);
         }
-        solution[output as usize] = item;
+        solution.copy_from_slice(&inferred);
     }
 
     /// assoc_of0's value of a matched impl whose self type leaves parameters open: known when the value names none

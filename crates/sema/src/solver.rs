@@ -955,23 +955,18 @@ impl Solver<'_> {
                     }
                 }
                 let value = def.value;
-                // An iterator wrapper can name Item = T with T introduced by bounds
-                // such as L: Iterator<Item = T> and R: Iterator<Item = T>.
+                // Match the input iterator's Item against its bound, which can wrap T in another type.
                 if let Ty::Param(output) = value
                     && pv.get(output as usize) == Some(&None)
                 {
-                    let mut item = None;
-                    for &input in prog.iterator_item_bounds(def) {
+                    for &(input, pattern) in prog.iterator_item_bounds(def) {
                         if let Some(&Some(input)) = pv.get(input as usize)
                             && let Some(actual) = self.assoc_var_at(input, crate::program::ITERATOR_ITEM, depth + 1)
                         {
-                            if let Some(previous) = item {
-                                self.unify(previous, actual);
-                            }
-                            item = Some(actual);
+                            let expected = self.known_g(pattern, &mut pv);
+                            self.unify(expected, actual);
                         }
                     }
-                    pv[output as usize] = item;
                 }
                 Some(self.known_g(value, &mut pv))
             }

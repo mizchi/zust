@@ -4286,22 +4286,16 @@ impl<T> __FromIter for Option<Vec<T>> {
     }
 }
 
-struct __ExrResultValues<'a, I, E> {
-    input: I,
-    error: &'a mut Option<E>,
-}
+struct __ExrResultValues<'a, I, E>(I, &'a mut Option<E>);
 
 impl<I: Iterator<Item = Result<T, E>>, T, E> Iterator for __ExrResultValues<'_, I, E> {
     type Item = T;
 
     fn next(&mut self) -> Option<T> {
-        if self.error.is_some() {
-            return None;
-        }
-        match self.input.next()? {
+        match self.0.next()? {
             Ok(value) => Some(value),
-            Err(error) => {
-                *self.error = Some(error);
+            Err(failure) => {
+                *self.1 = Some(failure);
                 None
             }
         }
@@ -4311,7 +4305,7 @@ impl<I: Iterator<Item = Result<T, E>>, T, E> Iterator for __ExrResultValues<'_, 
 impl<C, E> __FromIter for Result<C, E> {
     fn __from_iter<I: Iterator>(input: I) -> Result<C, E> {
         let mut error: Option<E> = None;
-        let value: C = __ExrResultValues { input, error: &mut error }.collect();
+        let value: C = __ExrResultValues(input, &mut error).collect();
         match error {
             Some(error) => Err(error),
             None => Ok(value),
