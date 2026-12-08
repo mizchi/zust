@@ -1,6 +1,6 @@
 # the least number of tests/ui tests of each kind zustc must pass (bench/rust_ui.py --check fails below it;
 # --write-baseline raises it, never lowers it). Accidental passes (rust_ui_accidental.txt) are not counted
 run-pass	2174
-check-pass	1662
+check-pass	1663
 build-pass	125
-compile-fail	5981
+compile-fail	5982

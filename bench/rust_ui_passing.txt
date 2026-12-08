@@ -733,6 +733,7 @@ check-pass	auto-traits/auto-trait-projection-recursion.rs
 run-pass	auto-traits/auto-traits-type-parameter.rs
 compile-fail	auto-traits/hashmap-send-requires-send-contents.rs
 compile-fail	auto-traits/issue-117789.rs
+check-pass	autoref-autoderef/auto-deref-on-cow-regression-91489.rs
 run-pass	autoref-autoderef/auto-ref-bounded-ty-param.rs
 run-pass	autoref-autoderef/auto-ref-sliceable.rs
 run-pass	autoref-autoderef/auto-ref.rs
@@ -4716,6 +4717,7 @@ check-pass	lifetimes/struct-lifetime-inference-15735.rs
 run-pass	lifetimes/struct-with-lifetime-parameters-9259.rs
 compile-fail	lifetimes/suggest-introducing-and-adding-missing-lifetime.rs
 compile-fail	lifetimes/tail-expr-in-nested-expr.rs
+compile-fail	lifetimes/temporary-lifetime-extension-tuple-ctor.rs
 run-pass	lifetimes/temporary-lifetime-extension.rs
 compile-fail	lifetimes/trait-impl-mismatch-elided-lifetime-issue-65866.rs
 run-pass	lifetimes/trait-method-lifetime-bounds.rs
