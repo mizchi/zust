@@ -2461,6 +2461,19 @@ fn attributes_at_crate_level_and_misplaced() {
 }
 
 #[test]
+fn global_allocator_inside_configured_attribute() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = "#[cfg_attr(all(), allow(dead_code), global_allocator)]\nstatic A: std::alloc::System = std::alloc::System;\nfn main() {}\n";
+    assert!(session.check(valid).is_empty());
+
+    let invalid = "#[cfg_attr(all(), allow(dead_code), global_allocator)]\nstatic A:\n    u64 = 0;\nfn main() {}\n";
+    let diagnostics = session.check(invalid);
+    let first = &diagnostics[0];
+    assert_eq!((first.line, first.col), (3, 5));
+    assert_eq!(first.msg, "the trait bound `u64: GlobalAlloc` is not satisfied (E0277)");
+}
+
+#[test]
 fn review106_attribute_scans() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {
