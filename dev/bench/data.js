@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796743191062,
+  "lastUpdate": 1796743197785,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -311474,6 +311474,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8e8381452ca5a672eeae7c7773452e832da41222"
         },
         "date": 1796741754790,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.429,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.103,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 64.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.571,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c9f0c11f943022a5da856dd2057eeb2c82d85584",
+          "message": "Check iterator item types for standard aggregates (#1550)\n\nCheck primitive iterator item types when collecting into a vector or producing a numeric sum or product.",
+          "timestamp": "2026-12-08T23:55:04+09:00",
+          "tree_id": "945822635e640e83aa18e5066b1fb764bc821879",
+          "url": "https://github.com/mizchi/zust/commit/c9f0c11f943022a5da856dd2057eeb2c82d85584"
+        },
+        "date": 1796743196771,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
