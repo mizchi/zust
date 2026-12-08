@@ -7492,6 +7492,20 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        // (`mem::transmute::<T, U>(x)`: T and U are independent, so its result holds no region of x's (rustc takes
+        // `transmute::<&[u8], &'a [u8]>(&local[..])` stored in a `&'a` parameter's place, bytes' Take::chunks_vectored)
+        if self.bk_on() && matches!(c, Expr::Call(f, a) if a.len() == 1 && self.fn_item(f).is_some_and(|id| self.prog.names[id as usize] == "__core_transmute")) {
+            let mark = self.bk.frames.last().map(|f| f.len());
+            let r = self.call_bound(c, expected);
+            if let (Some(m), Some(f)) = (mark, self.bk.frames.last_mut()) {
+                f.truncate(m);
+            }
+            return r;
+        }
+        self.call_bound(c, expected)
+    }
+
+    fn call_bound(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         if !self.distinguish_bound_receivers {
             return self.call_in(c, expected);
         }
