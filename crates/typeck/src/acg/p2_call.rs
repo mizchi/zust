@@ -11527,8 +11527,7 @@ impl Cx<'_> {
         // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
         // A bound can be implemented for the reference itself, such as `Buf for &[u8]`.
-        let bound_on_reference = matches!(t, Ty::Ref(_, Ty::Slice(_) | Ty::Array(..)))
-            || matches!(t, Ty::Ref(..)) && self.strip_refs(t) == Ty::Unit;
+        let bound_on_reference = matches!(t, Ty::Ref(..)) && matches!(self.strip_refs(t), Ty::Slice(_) | Ty::Array(..) | Ty::Unit);
         // (a reference the parameter is, `x: T` with `T = &u32`, and a name two traits declare: the bound's trait, by
         // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent
         // (quote's `ToTokens for &T` beside syn's `impl<T: ToTokens> Spanned for T`))
@@ -11609,7 +11608,9 @@ impl Cx<'_> {
                 }
                 let Some((id, tr)) = trs.iter().find_map(|tr| {
                     let id = if bound_on_reference {
-                        self.prog.trait_fn_for(tr, method, t)
+                        let forwarded = matches!(t, Ty::Ref(_, Ty::Ref(..))) && self.prog.ref_impls_of.contains_key(tr);
+                        forwarded.then(|| self.ref_blanket_fn(t, method, Some(tr))).flatten()
+                            .or_else(|| self.prog.trait_fn_for(tr, method, t))
                     } else if ref_inherent {
                         self.ref_blanket_fn(t, method, Some(tr)).or_else(|| self.trait_default(tr, method, t))
                     } else {
