@@ -2213,6 +2213,7 @@ check-pass	consts/const-eval/promote_mutable_zst_mir_borrowck.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
+compile-fail	consts/const-eval/ptr-to-int-transmute-in-consts-issue-87525.rs
 run-pass	consts/const-eval/ptr_fragments.rs
 compile-fail	consts/const-eval/raw-pointer-ub.rs
 compile-fail	consts/const-eval/ref_to_int_match.rs

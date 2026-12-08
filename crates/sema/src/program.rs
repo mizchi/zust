@@ -694,6 +694,9 @@ pub fn prim_assoc_const(t: Ty, name: &str) -> Option<i128> {
     })
 }
 
+/// A source range and its lint level and name flags, including the warnings group.
+pub type LintScope = ((u32, u32), (u32, u32), u8, u8);
+
 /// The bit of a std operator trait (`Add` .. `Shr`, `Neg`, `Not`) in Program::op_imports; 0 for any other name
 pub fn op_trait_bit(name: &str) -> u16 {
     const TRAITS: [&str; 12] = ["Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Neg", "Not"];
@@ -998,6 +1001,8 @@ pub struct Program {
     /// At least one scope denies the Rust 2024 prelude collision lint.
     pub deny_future_prelude_collision: bool,
     pub future_collision_lints: Vec<crate::lexer::UseScope>,
+    /// Source scopes for the ptr_to_integer_transmute_in_consts lint.
+    pub const_transmute_lints: Vec<LintScope>,
     pub future_imports: Vec<crate::lexer::UseScope>,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
@@ -2418,6 +2423,22 @@ impl Program {
             .is_none_or(|&(_, _, imports)| imports == 0)
     }
 
+    pub fn denies_const_transmute_at(&self, position: (u32, u32)) -> bool {
+        let mut lint = None;
+        let mut deny_warnings = false;
+        for &(start, end, level, names) in &self.const_transmute_lints {
+            if start <= position && position < end {
+                if names & 2 != 0 {
+                    deny_warnings = level != 0;
+                }
+                if names & 1 != 0 && lint != Some(2) {
+                    lint = if names & 4 != 0 { None } else { Some(level) };
+                }
+            }
+        }
+        lint.map_or(deny_warnings, |level| level != 0)
+    }
+
     /// Which of traits (as bits of their positions, the first 64) are surely not in scope at the item being compiled
     /// (scope_guard): the module there never names them, nor imports a glob (prim_trait_scopes). rustc's probe passes
     /// over a trait not in scope, so a primitive's own method of the name is the call's
@@ -2835,6 +2856,7 @@ impl Program {
             deny_deprecated_safe: false,
             deny_future_prelude_collision: false,
             future_collision_lints: vec![],
+            const_transmute_lints: vec![],
             future_imports: vec![],
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
