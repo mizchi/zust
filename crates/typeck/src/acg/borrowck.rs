@@ -1491,6 +1491,14 @@ impl Bk {
             if self.static_fields.iter().any(|(x, g)| *x == p.local && g == f))
     }
 
+    /// Whether a place is a `&'static` field of what a parameter points to, or goes through one (`(*m).a`,
+    /// `(*(*m).a).0`; Bk::static_fields): what is read from it, a copy of the `&'static` reference or of what that
+    /// points to, holds nothing of the parameter's reference
+    pub(crate) fn static_field_place(&self, p: &BPlace) -> bool {
+        matches!(p.proj.as_slice(), [Proj::Shr | Proj::Deref(false), Proj::Field(f), ..]
+            if self.static_fields.iter().any(|(x, g)| *x == p.local && g == f))
+    }
+
     pub fn fresh_zst(&mut self) -> u32 {
         self.zst += 1;
         self.zst
@@ -3604,8 +3612,11 @@ impl Cx<'_> {
         }
         let Some((p, _)) = self.bk_place(e) else { return };
         let l = p.local;
+        // (a read through a `&'static` field of what a parameter points to (`let a = m.a;`) holds nothing of the
+        // parameter: Bk::static_field_place)
+        let static_field = self.bk.static_field_place(&p);
         self.bk_ev(Ev::Acc(p, a, err_pos(e)));
-        if matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs {
+        if matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs && !static_field {
             self.bk.src(Src::Local(l));
         }
     }
@@ -3626,8 +3637,9 @@ impl Cx<'_> {
             return;
         }
         let l = p.local;
+        let static_field = self.bk.static_field_place(&p);
         self.bk_ev(Ev::Acc(p, a, sp));
-        if matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs {
+        if matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs && !static_field {
             self.bk.src(Src::Local(l));
         }
     }
@@ -3659,8 +3671,11 @@ impl Cx<'_> {
             _ => None,
         };
         // A loan of an owned field with no references need not carry the root's other field loans.
+        // (nor one through a deref of a `&'static` field of what a parameter points to (`&m.a.0`, Bk::static_rooted):
+        // the loan is constrained by 'static at that deref, not by the parameter's reference)
         let inherits = self.bk.locals[l as usize].refs
-            && (quiet || !self.bk_owned_field_without_references(&p, t));
+            && (quiet || !self.bk_owned_field_without_references(&p, t))
+            && !self.bk.static_rooted(&p);
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
         if !quiet {
             self.bk.src(Src::Loan(ln));
@@ -6134,9 +6149,11 @@ impl Cx<'_> {
             Expr::Paren(x) | Expr::MethodCall(x, ..) => self.bk_held(x, out),
             // (a reference in a parameter's field (`s.0.iter().copied()` with `s: &Foo<'a>`) holds a region of the
             // parameter's type: for an `impl Trait` that captures none (E0700), the only check that reads it)
+            // (not through a `&'static` field of what it points to (`let a = m.a;`), which holds 'static only:
+            // Bk::static_field_place)
             Expr::Field(..) if self.bk.ret_no_capture => {
                 if let Some((p, _)) = self.bk_place(e) {
-                    if self.bk.inner_params.contains(&p.local) && self.peek(e).is_some_and(|t| has_refs(self.prog, t, 0)) {
+                    if self.bk.inner_params.contains(&p.local) && !self.bk.static_field_place(&p) && self.peek(e).is_some_and(|t| has_refs(self.prog, t, 0)) {
                         out.push(Src::Local(p.local));
                     }
                 }

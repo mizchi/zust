@@ -974,13 +974,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (not an error of the borrow check's kind lowering itself returns: `m[k] = v` of a HashMap is E0594 whatever T is)
     // (a fn whose instances give `Copy` types for its parameters, again with placeholders: what moving a T does is
     // reported, nothing else (the instances checked the rest). One whose body names a struct or an enum that
-    // bounds a type parameter by 'static: what T: 'static its types need (E0310))
+    // bounds a type parameter by 'static: what T: 'static its types need (E0310). Or that calls a fn bounding a type
+    // parameter by a lifetime: what T must outlive for it (E0310, E0311, E0309))
     // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
     // (rg_env_bound_args), "lifetime may not live long enough")
     if recheck || recheck_static || recheck_env {
         let kept = |e: &String| {
             (recheck && (e.contains("moved value") || e.contains("cannot move out")))
-                || (recheck_static && e.contains("must outlive `'static`") && e.ends_with("(E0310)"))
+                || (recheck_static && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
         };
         let ok = r.is_ok();
