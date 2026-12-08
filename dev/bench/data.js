@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796748762594,
+  "lastUpdate": 1796749567818,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -162179,6 +162179,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 72.213,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5eac425610c2efbdf96d596d81ba808a1f6b24aa",
+          "message": "Check generic trait method and associated type signatures (#1546)\n\n* Check generic trait item signature types\n\n* Keep trait signature checks from selecting unrelated projections\n\n* Compare the written outer shapes of nested opaque return types\n\n* Avoid allocating common trait signature substitutions\n\n* Skip substitution for matching concrete signature types\n\n* Record trait methods as signatures are registered\n\n* Format trait implementation locations only on errors\n\n* Borrow derived trait names in implementation checks\n\n* Skip redundant substitution for matching trait signatures\n\n* Reuse the user impl method list for signature and lifetime checks\n\n* Record newly diagnosed trait signature UI fixtures\n\n* Validate trait signatures in their owning crate",
+          "timestamp": "2026-12-09T01:50:57+09:00",
+          "tree_id": "7f6b1ded1613f2326a08ae33ec949cad32f6f731",
+          "url": "https://github.com/mizchi/zust/commit/5eac425610c2efbdf96d596d81ba808a1f6b24aa"
+        },
+        "date": 1796749564901,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 192.65,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.997,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 24.11,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 61.126,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 29.961,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 323.82,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.387,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.564,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 144.867,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 804.125,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 841.498,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.925,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 85.849,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 278.6,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.473,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.18,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.012,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.564,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 626.509,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3969.377,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 67.983,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 127.752,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 67.675,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.14,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 124.781,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 182.022,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 50.042,
             "unit": "ms"
           }
         ]
