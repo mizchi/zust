@@ -235,6 +235,7 @@ impl Cx<'_> {
         } else if pm == 0 || self.peek(e).is_some() {
             self.peek_m = e as *const Expr as usize;
         }
+        self.bk.last_call = None;
         let r = if !self.distinguish_bound_receivers && (!self.env_rigid || self.gen_params.is_empty()) {
             self.method_call_in(e, expected)
         } else {
@@ -244,6 +245,14 @@ impl Cx<'_> {
             r
         };
         self.peek_m = pm;
+        // (a method whose result `impl Trait` captures the receiver's or an argument's borrows: the call made last is
+        // the method's own when it has the method's name)
+        if let (Expr::MethodCall(_, name, ..), Some((id, true))) = (e, self.bk.last_call)
+            && self.bk_on()
+            && self.prog.names[id as usize].rsplit("::").next() == Some(name.as_str())
+        {
+            self.bk.opaque_mcalls.push(e as *const Expr as usize);
+        }
         r
     }
 
@@ -8353,6 +8362,10 @@ impl Cx<'_> {
         }
         self.rg.depth -= 1;
         self.bk_call_temps_end(t0);
+        if self.bk_on() {
+            let opaque = self.bk_opaque_mask(id, self.prog.sigs[id as usize].ret_from).is_some_and(|m| m & !(1 << 63) != 0);
+            self.bk.last_call = Some((id, opaque));
+        }
         r
     }
 

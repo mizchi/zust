@@ -186,6 +186,12 @@ pub struct Bk {
     /// The body of a closure whose kind nothing decides (Insts::kind_free): a mutable loan of what it captures by
     /// reference, returned, escapes the `FnMut` body
     pub fnmut_ret: bool,
+    /// The last call made (call_fn_mode): its callee, and whether its result `impl Trait` captures some argument's
+    /// borrows (bk_opaque_mask)
+    pub last_call: Option<(u32, bool)>,
+    /// The method calls whose result `impl Trait` captures their arguments' borrows (method_call records them): it
+    /// holds them whatever its hidden type is (bk_opaque_call)
+    pub opaque_mcalls: Vec<usize>,
     /// The loans of implicit reborrows (`f(x)` with x: `&mut T`: bk_reborrow_arg)
     pub implicit: Vec<u32>,
     /// The loans that are two-phase borrows' reservations (shared loans of a `&mut self` receiver while the arguments
@@ -296,6 +302,10 @@ pub struct Bk {
     /// The result is an `impl Trait` that captures no lifetime (before edition 2024, its bounds name none, not generic):
     /// what it returns must not borrow through a parameter's reference (E0700)
     pub ret_no_capture: bool,
+    /// With ret_no_capture: the result is a callable `impl Fn* + 'a` (or `+ 'static`) whose hidden closure may hold
+    /// only the parameters whose regions outlive the bound (static_params); one that holds another is "lifetime may
+    /// not live long enough", in every edition
+    pub ret_outlives: bool,
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
@@ -2398,7 +2408,12 @@ impl Bk {
                                 });
                                 let param_ref = srcs.iter().any(|s| matches!(s, Src::Local(l) if non_static(*l) && self.locals.get(*l as usize).is_some_and(|x| x.refs)));
                                 if through_param || param_ref {
-                                    errs.push(BkError { sp: *sp, msg: "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string() });
+                                    let msg = if self.ret_outlives {
+                                        "lifetime may not live long enough (the returned closure holds a parameter's reference that does not outlive the `impl Trait`'s bound)"
+                                    } else {
+                                        "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)"
+                                    };
+                                    errs.push(BkError { sp: *sp, msg: msg.to_string() });
                                 }
                             }
                             if let Some(&ln) = through.iter().find(|&&ln| self.drop_field_borrow(&self.loans[ln as usize], st)) {
@@ -4344,13 +4359,27 @@ impl Cx<'_> {
 
     /// Whether init calls a function whose `impl Trait` result may borrow from some argument.
     pub(crate) fn bk_opaque_call(&self, init: &Expr) -> bool {
-        let Expr::Call(f, _) = strip_paren(init) else { return false };
+        // (also the call a block ends with: `let it = { let k = 0u8; f(&k) };`)
+        let mut e = strip_paren(init);
+        for _ in 0..8 {
+            match e {
+                Expr::Block(None, false, b) => match block_tail(b) {
+                    Some(t) => e = strip_paren(t),
+                    None => return false,
+                },
+                _ => break,
+            }
+        }
+        if let Expr::MethodCall(..) = e {
+            return self.bk.opaque_mcalls.contains(&(e as *const Expr as usize));
+        }
+        let Expr::Call(f, _) = e else { return false };
         let Some((id, sig)) = self.callee(f) else { return false };
         self.bk_opaque_mask(id, sig.ret_from).is_some_and(|m| m & !(1 << 63) != 0)
     }
 
     /// Decode a result `impl Trait`'s capture mask using the defining function's edition.
-    fn bk_opaque_mask(&self, id: u32, rf: u64) -> Option<u64> {
+    pub(crate) fn bk_opaque_mask(&self, id: u32, rf: u64) -> Option<u64> {
         if rf >> 63 & 1 == 1 || rf & crate::types::OPAQUE_FROM == 0 {
             return None;
         }
