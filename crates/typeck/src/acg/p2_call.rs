@@ -6851,6 +6851,7 @@ impl Cx<'_> {
     }
 
     /// `transmute::<T, U>`: E0512 for types of different sizes, and `&T` to `&mut T` (deny lint)
+    #[inline(never)]
     fn check_transmute(&self, from: Ty, to: Ty, span: Sp) -> R<()> {
         if self.prog.has_param(from) || self.prog.has_param(to) {
             return Ok(());
@@ -6859,7 +6860,7 @@ impl Cx<'_> {
             return err(span, "transmuting &T to &mut T is undefined behavior, even if the reference is unused");
         }
         // A generic body is checked with placeholders that have a provisional layout.
-        if from != to && (self.prog.names_placeholder(from, 0) || self.prog.names_placeholder(to, 0)) {
+        if self.prog.any_placeholder() && from != to && (self.prog.names_placeholder(from, 0) || self.prog.names_placeholder(to, 0)) {
             let from_dependent = self.transmute_size_depends_on_parameter(from, 0);
             let to_dependent = self.transmute_size_depends_on_parameter(to, 0);
             if from_dependent != to_dependent || self.prog.is_placeholder_ty(from) && self.prog.is_placeholder_ty(to) {
