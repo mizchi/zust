@@ -7902,6 +7902,68 @@ impl Cx<'_> {
         })
     }
 
+    /// Of impls of one trait with different arguments that a receiver fits, the one whose arguments are those of a
+    /// bound of the fn checked on the receiver's type (a parameter's, or a where clause's): None when no bound, or
+    /// none or more than one impl, tells
+    fn overload_by_param_bound(&self, cands: &[u32], at: Ty, fits: &dyn Fn(u32, Ty) -> bool) -> Option<u32> {
+        let mut bare = at;
+        while let Ty::Ref(_, inner) = bare {
+            bare = *inner;
+        }
+        let base = |c: u32| {
+            let t = self.prog.sigs[c as usize].impl_trait.as_deref()?;
+            let t = t.split('<').next().unwrap_or(t).trim();
+            Some(t.rsplit("::").next().unwrap_or(t))
+        };
+        let fit: Vec<u32> = cands.iter().copied().filter(|&c| fits(c, at)).collect();
+        let tr = base(*fit.first()?)?;
+        if fit.len() < 2 || !fit.iter().all(|&c| base(c) == Some(tr)) {
+            return None;
+        }
+        let sig = &self.prog.sigs[self.root as usize];
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
+        // (the bounds on the receiver's type: of the parameters it is, and of the where clauses whose subject it is)
+        let mut bounds: Vec<&str> = Vec::new();
+        for ((_, bs), &t) in sig.generics.iter().zip(&types) {
+            if t == bare {
+                bounds.extend(bs.iter().map(String::as_str));
+            }
+        }
+        for (subject, qualifier, bs) in self.prog.fn_preds.get(&self.root).into_iter().flatten() {
+            if self.prog.pred_subject(subject, qualifier, sig, &names, &types) == Some(bare) {
+                bounds.extend(bs.iter().map(String::as_str));
+            }
+        }
+        let wanted: Vec<Vec<Ty>> = bounds
+            .iter()
+            .filter_map(|b| crate::ast_summary::bound_args(b))
+            .filter(|(n, xs)| n == tr && !xs.is_empty())
+            .filter_map(|(_, xs)| xs.iter().map(|x| self.prog.resolve_g(x, &names).ok().map(|x| self.prog.subst(x, &types))).collect())
+            .collect();
+        let [wanted] = &wanted[..] else { return None };
+        let heads = self.prog.impl_targs.get(tr)?;
+        let by_args = |c: u32| {
+            let cs = &self.prog.sigs[c as usize];
+            let Some(st) = cs.self_ty else { return false };
+            let mut sol = vec![None; cs.generics.len()];
+            if !self.prog.match_ty(st, bare, &mut sol) {
+                return false;
+            }
+            let solved: Vec<Ty> = sol.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
+            let mut own = heads.iter().filter(|(hst, xs, _)| *hst == st && xs.len() == wanted.len());
+            match (own.next(), own.next()) {
+                (Some((_, xs, _)), None) => xs.iter().zip(wanted).all(|(&x, &w)| self.prog.subst(x, &solved) == w),
+                _ => false,
+            }
+        };
+        let mut picked = fit.iter().copied().filter(|&c| by_args(c));
+        match (picked.next(), picked.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        }
+    }
+
     pub(crate) fn pick_overload(&self, id: u32, recv: Option<Ty>, args: &[&Expr], expected: Option<Ty>) -> u32 {
         if self.keep_overload.get() == Some(id) {
             self.keep_overload.set(None);
@@ -8038,6 +8100,13 @@ impl Cx<'_> {
             Ty::Ref(_, Ty::Ref(m, i)) => Some(Ty::Ref(*m, i)),
             _ => None,
         };
+        // (impls of one trait with different arguments for one type, the receiver of a parameter's type of the fn
+        // checked: the arguments of the trait its bound names, as rustc's method lookup through the bound, whatever
+        // result is expected: `B: RangeBounds<i64>` with B = `RangeInclusive<&i64>` (clap's `.range(r.start()..=
+        // r.end())`) is the impl for `RangeInclusive<&T>`, not the one for `RangeInclusive<T>`, whose argument is `&i64`)
+        if recv.is_some() && let Some(c) = self.overload_by_param_bound(cands, at, &fits) {
+            return c;
+        }
         // (impls of one trait with different arguments for one type (`impl Conv<u64> for u8`, `impl Conv<bool> for
         // u8`): the receiver fits both, the trait's argument tells them apart, as the trait solver's matching of the
         // impls' heads does. Here the argument is what the call's result must be: the one whose result is that type)

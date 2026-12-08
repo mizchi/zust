@@ -8712,9 +8712,29 @@ impl Program {
         // types are not registered yet when the generic definitions' fields are read)
         // (Iterator's Item when another trait's impl gives the type an `Item` too: `impl Other for Counter { type Item
         // = u16; }` beside its Iterator impl. assoc_of_trait answers None when only one trait gives one)
+        // (a slice's iterators by their own: `&T` / `&mut T`, also before the impls are registered, a field's
+        // `Flatten<Iter<'a, Vec<T>>>` (clap_builder's ValuesRef) the FlattenRef `iter().flatten()` makes)
+        let std_named = |n: &str| self.struct_index.get(n).copied().filter(|&s| self.struct_item.get(s as usize).is_some_and(|&i| i >= self.std_items_from));
+        let slice_item = |i: Ty| match i {
+            Ty::Struct(s) => {
+                let b = self.base_of(s);
+                let arg = || self.structs[s as usize].args.first().copied();
+                if Some(b) == std_named("Iter") {
+                    Some(Ty::Ref(false, intern(arg()?)))
+                } else if Some(b) == std_named("IterMut") {
+                    Some(Ty::Ref(true, intern(arg()?)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let item = |i: Ty| match i {
             Ty::Param(_) | Ty::Assoc(_) => proj(i, "Item"),
-            _ => self.assoc_of_trait(i, "Item", "Iterator").or_else(|| self.assoc_of(i, "Item")).unwrap_or_else(|| proj(i, "Item")),
+            _ => slice_item(i)
+                .or_else(|| self.assoc_of_trait(i, "Item", "Iterator"))
+                .or_else(|| self.assoc_of(i, "Item"))
+                .unwrap_or_else(|| proj(i, "Item")),
         };
         // (the `&T` Copied / Cloned iterate over: T)
         let deref = |t: Ty| match t {
