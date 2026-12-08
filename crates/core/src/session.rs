@@ -17109,6 +17109,12 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             errors.push(error);
             continue;
         }
+        if ["as_ptr", "as_mut_ptr", "offset", "read"].iter().any(|word| c.expr.contains(word))
+            && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| crate::const_pointer::invalid_access(&a.prog, expr))
+        {
+            if !errors.contains(&error) { errors.push(error); }
+            continue;
+        }
         if a.prog.has_drop && !a.prog.const_trait_impl && c.expr.contains('.') && c.expr.contains(',')
             && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| const_tuple_drop_error(&a.prog, expr))
         {
@@ -17229,7 +17235,7 @@ fn escaped_const_reference(
 #[cold]
 fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
     if !matches!(c.ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Array(..) | Ty::Struct(_))
-        || !c.expr.contains('&')
+        || !(c.expr.contains('&') || c.expr.contains("addr_of"))
     {
         return None;
     }
@@ -17522,10 +17528,26 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
         if let Some(error) = crate::ast_consteval::invalid_transmute_value(prog, e, ty) {
             return Some(error);
         }
-    } else if let ConstValueCheck::Borrow { mutable_static } = mode
-        && let (Expr::Ref(mutable, value), Ty::Ref(_, pointee) | Ty::Ptr(_, pointee)) = (e, ty)
-    {
-        return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static);
+    } else if let ConstValueCheck::Borrow { mutable_static } = mode {
+        if let (Expr::Ref(mutable, value), Ty::Ref(_, pointee) | Ty::Ptr(_, pointee)) = (e, ty) {
+            return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static);
+        }
+        if matches!(ty, Ty::Ptr(..)) {
+            let macro_place;
+            let place = match e {
+                Expr::RawRef(_, value) => Some(value.as_ref()),
+                Expr::Macro(path, args, span) if matches!(path.segs.as_slice(), [root, module, name]
+                    if matches!(root.name.as_str(), "std" | "core") && module.name == "ptr" && matches!(name.name.as_str(), "addr_of" | "addr_of_mut")) => {
+                    macro_place = crate::ast_closure::macro_args_in(args, span.start);
+                    macro_place.as_deref().and_then(|args| match args { [place] => Some(place), _ => None })
+                }
+                _ => None,
+            };
+            if let Some(place) = place && matches!(const_referent(prog, place), ConstReferent::Temporary) {
+                let pos = crate::parse::expr_pos(e);
+                return Some(format!("{}:{}: cannot take address of a temporary (E0745)", pos.line, pos.col + 1));
+            }
+        }
     }
     let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
         [crate::parse::Stmt::Expr(x, false)] => child(x, ty),
