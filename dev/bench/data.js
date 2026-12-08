@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796693484692,
+  "lastUpdate": 1796693491073,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -354807,6 +354807,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/336249d47b60a99bde11214c4a59b6973fe5dd26"
         },
         "date": 1796692741531,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1662,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6033,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8b7093200845fa15c5b7c0583ccd4c33e2f5d76d",
+          "message": "Preserve Vec element inference across slice coercions (#1454)",
+          "timestamp": "2026-12-08T10:15:27+09:00",
+          "tree_id": "23075db8b8ec7c211d4bbbe33c8597f1b9a17c07",
+          "url": "https://github.com/mizchi/zust/commit/8b7093200845fa15c5b7c0583ccd4c33e2f5d76d"
+        },
+        "date": 1796693489842,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
