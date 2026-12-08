@@ -674,6 +674,12 @@ pub fn prim_assoc_const(t: Ty, name: &str) -> Option<i128> {
     })
 }
 
+/// The bit of a std operator trait (`Add` .. `Shr`, `Neg`, `Not`) in Program::op_imports; 0 for any other name
+pub fn op_trait_bit(name: &str) -> u16 {
+    const TRAITS: [&str; 12] = ["Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Neg", "Not"];
+    TRAITS.iter().position(|&trait_name| trait_name == name).map_or(0, |index| 1 << index)
+}
+
 pub fn op_assign_trait_bit(name: &str) -> u16 {
     const TRAITS: [&str; 10] = [
         "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign",
@@ -873,6 +879,10 @@ pub struct Program {
     pub fmt_scopes: Vec<crate::lexer::UseScope>,
     /// Standard compound assignment traits imported by the program.
     pub op_assign_imports: u16,
+    /// Standard operator traits (`use std::ops::Add;`, op_trait_bit) imported by the program (fn bodies'
+    /// too; of the whole program, not each scope's): where one is, `x.add(1)` may be the trait's beside an inherent
+    /// `add` (self_method_at)
+    pub op_imports: u16,
     /// the program's `use` declarations bring std's Borrow into scope (`use std::borrow::Borrow;`, a glob of
     /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
     /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
@@ -2710,6 +2720,7 @@ impl Program {
             fmt_imports: 0,
             fmt_scopes: vec![],
             op_assign_imports: 0,
+            op_imports: 0,
             borrow_imported: false,
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
@@ -13797,6 +13808,10 @@ impl Program {
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its
     /// `into_iter()`, an array `iter().copied()`, and an iterator itself (#313: fastrand's `choice(&[u8])`, `I::Item`)
     pub fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
+        // An array's item is known before its IntoIter adapter is selected.
+        if name == "Item" && let Ty::Array(element, _) = t {
+            return Some(*element);
+        }
         let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.method(sid, "next").is_some());
         // (a method's result for the receiver type `recv`: the impl's parameters solved from its self type)
         let ret_of = |sid: u32, m: &str, recv: Ty| -> Option<Ty> {
@@ -15206,8 +15221,30 @@ impl Program {
         // `impl S { fn f(&self) }` is Take's and `(&s).f()` the inherent one; with `impl Other for S { unsafe fn
         // f(&self) }` instead, `S(0).f()` is the inherent one. One for sid's instance first)
         let group = self.overloads.get(&key)?;
+        // (a std operator trait's method (`impl ops::Add for AsciiSet { fn add(self, Self) }`) is no candidate
+        // before an inherent one where the program does not import the trait: std's prelude has none of those traits,
+        // so a method call reaches it only where it is imported, which a crate calling the inherent `set.add(b' ')`
+        // (url's percent-encoding sets) does not do. An operator's own call names its trait (p3_ops))
+        let std_op = |c: u32| {
+            self.sigs[c as usize].impl_trait.as_deref().is_some_and(|t| {
+                let b = t.split('<').next().unwrap_or(t).trim();
+                let b = b.rsplit("::").next().unwrap_or(b);
+                if self.user_traits.contains(b) {
+                    return false;
+                }
+                let (bit, imports) = match op_trait_bit(b) {
+                    0 => (op_assign_trait_bit(b), self.op_assign_imports),
+                    bit => (bit, self.op_imports),
+                };
+                bit != 0 && (imports & bit) == 0
+            })
+        };
+        let inherent_self = group.iter().any(|&c| self.sigs[c as usize].has_self && self.sigs[c as usize].impl_trait.is_none());
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
+            if inherent_self && std_op(c) {
+                return (4, true);
+            }
             let step = match (sig.params.first(), wrap) {
                 (Some(Ty::Ref(false, _)), Some(false)) | (Some(Ty::Ref(true, _)), Some(true)) => 0,
                 (Some(Ty::Struct(_) | Ty::Param(_)), None) => 0,
@@ -17605,6 +17642,16 @@ impl Program {
     /// The prelude wrapper for a built-in Box method named as a function value.
     pub fn box_fn_value(&self, path: &crate::parse::Path) -> Option<u32> {
         let [owner, method] = path.segs.as_slice() else { return None };
+        // (`u32::from_le_bytes` as a fn: the prelude's `__exr_u32_from_le_bytes`; a call stays the built-in one, which
+        // constant evaluation folds)
+        // (`Word::from_le_bytes` with `type Word = u32;`: u32's)
+        if owner.args.is_empty() && matches!(method.name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
+            let num = |t: &str| Ty::from_suffix(t).is_some() || t == "f32" || t == "f64";
+            let ty = if num(&owner.name) { owner.name.clone() } else { self.prim_of_name(&owner.name) };
+            if num(&ty) {
+                return self.index.get(&format!("__exr_{ty}_{}", method.name)).copied();
+            }
+        }
         if owner.name != "Box" || !owner.args.is_empty() || self.struct_index.contains_key("Box") {
             return None;
         }
@@ -17895,6 +17942,7 @@ impl Program {
                 if ty == "f64" || ty == "f32" {
                     return self.index.get(&format!("__exr_{ty}_{m}")).or_else(|| self.index.get(&format!("{ty}::{m}"))).copied();
                 }
+                // (`u32::from_le_bytes` as a fn: the prelude's `__exr_u32_from_le_bytes`, a call being built in)
                 if Ty::from_suffix(ty).is_some() && matches!(m, "max" | "min") {
                     return self.index.get(&format!("__core_{m}")).copied();
                 }

@@ -3173,6 +3173,10 @@ impl Session {
         if src[..user_end].contains("_assign") {
             prog.op_assign_imports = use_imports(&src, &items[..user], "ops", crate::program::op_assign_trait_bit);
         }
+        // (and the other operator traits: `x.add(1)` may then be `Add::add` beside an inherent `add`)
+        if src[..user_end].contains("ops") {
+            prog.op_imports = use_imports(&src, &items[..user], "ops", crate::program::op_trait_bit);
+        }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
         if src[..user_end].contains("borrow") {
