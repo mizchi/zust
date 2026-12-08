@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796698073158,
+  "lastUpdate": 1796698079207,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -296124,6 +296124,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/46ed6a0d483de8bd678e5eaa7238144d9990d7d2"
         },
         "date": 1796697484391,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 83.871,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.588,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c1730e29f98a2dc09596190c790af4e658f64a63",
+          "message": "Resolve inherent zero-argument constructors before trait impls (#1470)\n\n* Resolve inherent zero-argument constructors before trait impls\n\n* Apply constructor lookup only to colliding groups",
+          "timestamp": "2026-12-08T11:34:51+09:00",
+          "tree_id": "ef8a47e12409b3f7c53ecf713e661c7cff2a115f",
+          "url": "https://github.com/mizchi/zust/commit/c1730e29f98a2dc09596190c790af4e658f64a63"
+        },
+        "date": 1796698078088,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
