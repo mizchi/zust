@@ -5187,6 +5187,22 @@ impl Cx<'_> {
     }
 
     pub fn peek_syn(&self, e: &Expr) -> Option<Ty> {
+        // The array iterator's Item can select an overload of FromIterator
+        // before the trait-path call itself is lowered.
+        if let Expr::Call(callee, args) = e
+            && let (Expr::Path(None, path), [array]) = (strip_paren(callee), args.as_slice())
+            && let [.., owner, method] = path.segs.as_slice()
+            && owner.name == "IntoIterator" && owner.args.is_empty()
+            && method.name == "into_iter" && method.args.is_empty()
+            && ((path.segs.len() == 2 && !path.global) || self.prog.std_trait_path_skip(path).is_some())
+            && !self.prog.user_traits.contains("IntoIterator")
+            && !self.prog.struct_index.contains_key("IntoIterator")
+            && self.prog.index.contains_key("__exr_array_into_iter")
+            && self.prog.fn_by_p(&PPath::of(path), self.self_sid).is_none_or(|id| self.prog.sigs[id as usize].has_self)
+            && let Some(array @ Ty::Array(..)) = self.peek(array)
+        {
+            return self.prog.std_into_iter_assoc(array, "IntoIter");
+        }
         match e {
             // (a range written as a value, `V::from(1..=n)` / `(1..).into()`: the prelude's range of its endpoints'
             // type, unsuffixed literals a usize, as an overload's parameter is picked by it)
