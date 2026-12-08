@@ -69,6 +69,32 @@ pub fn __core_drop<T>(_x: T) {}
 // `std::hint::black_box(x)`: 値をそのまま返す (最適化はしないので何もしなくてよい)
 // `std::hint::spin_loop()`: a hint to the processor in a busy-wait loop; nothing to do here
 pub fn __core_spin_loop() {}
+// core::arch::x86_64's (and x86's) add with carry and subtract with borrow (num-bigint's adc / sbb): a carry in that
+// is not 0 counts as 1, as the processor's flag; the result is written through `out`, the carry out returned, 0 or 1
+pub fn __core__addcarry_u64(c_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u64);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__addcarry_u32(c_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (s, c1) = a.overflowing_add(b);
+    let (s, c2) = s.overflowing_add((c_in != 0) as u32);
+    *out = s;
+    (c1 | c2) as u8
+}
+pub fn __core__subborrow_u64(b_in: u8, a: u64, b: u64, out: &mut u64) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u64);
+    *out = d;
+    (b1 | b2) as u8
+}
+pub fn __core__subborrow_u32(b_in: u8, a: u32, b: u32, out: &mut u32) -> u8 {
+    let (d, b1) = a.overflowing_sub(b);
+    let (d, b2) = d.overflowing_sub((b_in != 0) as u32);
+    *out = d;
+    (b1 | b2) as u8
+}
 /// std::convert::identity
 pub fn __core_identity<T>(x: T) -> T {
     x
@@ -1931,6 +1957,16 @@ impl<T> Iterator for Windows<T> {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Windows<T> {
+    fn len(&self) -> usize {
+        if self.i + self.n <= self.len { self.len - self.i - self.n + 1 } else { 0 }
+    }
 }
 
 pub struct Chunks<T> {
@@ -1951,6 +1987,16 @@ impl<T> Iterator for Chunks<T> {
         } else {
             None
         }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Chunks<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i).div_ceil(self.n)
     }
 }
 
@@ -2260,6 +2306,16 @@ impl<T> Iterator for ChunksExact<T> {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksExact<T> {
+    fn len(&self) -> usize {
+        (self.len - self.i) / self.n
+    }
 }
 
 fn __exr_slice_chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> {
@@ -2372,6 +2428,13 @@ impl<T> ChunksMut<T> {
         let left = self.len - self.i;
         let whole = left / self.n;
         whole + usize::from(left % self.n != 0)
+    }
+}
+
+impl<T> ExactSizeIterator for ChunksMut<T> {
+    fn len(&self) -> usize {
+        let left = self.len - self.i;
+        left / self.n + usize::from(left % self.n != 0)
     }
 }
 
@@ -9055,7 +9118,7 @@ pub enum Cow<T> {
 }
 
 // (`Cow<[T]>` shows as its slice, as std's: `{:?}` of `Cow::Borrowed(b"hi")` is `[104, 105]`)
-impl<T> Debug for Cow<T> {
+impl<T> Debug for Cow<[T]> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let s: &[T] = match self {
             Cow::Borrowed(s) => *s,
@@ -9081,7 +9144,7 @@ impl<T> Debug for Cow<T> {
 }
 
 // Join byte strings that can borrow their input or own the quoted bytes (shlex).
-fn __exr_join_cow<T: Clone>(parts: &[Cow<T>], separator: &[T]) -> Vec<T> {
+fn __exr_join_cow<T: Clone>(parts: &[Cow<[T]>], separator: &[T]) -> Vec<T> {
     let mut joined = Vec::new();
     let mut i = 0;
     while i < parts.len() {
@@ -9107,7 +9170,7 @@ fn __exr_join_cow_extend<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
     }
 }
 
-impl<T: Clone> Cow<T> {
+impl<T: Clone> Cow<[T]> {
     pub fn to_mut(&mut self) -> &mut Vec<T> {
         if let Cow::Borrowed(s) = self {
             *self = Cow::Owned((*s).to_vec());
@@ -9135,7 +9198,7 @@ impl<T: Clone> Cow<T> {
     }
 }
 
-impl<T> Deref for Cow<T> {
+impl<T> Deref for Cow<[T]> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         match self {
@@ -9147,26 +9210,78 @@ impl<T> Deref for Cow<T> {
 
 // (`s.into()` / `Cow::from(v)`: std's `From<&[T]>` / `From<Vec<T>>`, and `From<&str>` / `From<String>` for
 // `Cow<str>` (#256))
-impl<T> From<&[T]> for Cow<T> {
-    fn from(s: &[T]) -> Cow<T> {
+impl<T> From<&[T]> for Cow<[T]> {
+    fn from(s: &[T]) -> Cow<[T]> {
         Cow::Borrowed(s)
     }
 }
 
-impl<T> From<Vec<T>> for Cow<T> {
-    fn from(v: Vec<T>) -> Cow<T> {
+impl<T> From<Vec<T>> for Cow<[T]> {
+    fn from(v: Vec<T>) -> Cow<[T]> {
         Cow::Owned(v)
     }
 }
 
 // (`cow.clone()`: a Cow, Borrowed the same elements or Owned a copy, not the slice it derefs to. Inherent: the prelude
 // declares Clone only for a program's own impls)
-impl<T: Clone> Cow<T> {
-    pub fn clone(&self) -> Cow<T> {
+impl<T: Clone> Cow<[T]> {
+    pub fn clone(&self) -> Cow<[T]> {
         match self {
             Cow::Borrowed(s) => Cow::Borrowed(*s),
             Cow::Owned(v) => Cow::Owned(v.clone()),
         }
+    }
+}
+
+// For sized types with the standard Clone-based ToOwned, the owned value is a T.
+pub enum __CowSized<T> {
+    Borrowed(&T),
+    Owned(T),
+}
+
+impl<T> Deref for __CowSized<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+impl<T: Clone> __CowSized<T> {
+    pub fn to_mut(&mut self) -> &mut T {
+        if let Self::Borrowed(value) = self {
+            *self = Self::Owned(Clone::clone(*value));
+        }
+        match self {
+            Self::Owned(value) => value,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    pub fn into_owned(self) -> T {
+        match self {
+            Self::Borrowed(value) => Clone::clone(value),
+            Self::Owned(value) => value,
+        }
+    }
+
+    pub fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(value) => Self::Borrowed(*value),
+            Self::Owned(value) => Self::Owned(Clone::clone(value)),
+        }
+    }
+}
+
+impl<T> __CowSized<T> {
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
     }
 }
 
@@ -23474,6 +23589,20 @@ impl Display for ParseIntError {
 pub trait FromStr {
     type Err;
     fn from_str(s: &str) -> Result<Self, Self::Err>;
+}
+
+impl<T: __ZeroablePrimitive + Default + PartialEq + FromStr<Err = ParseIntError>> FromStr for NonZero<T> {
+    type Err = ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = T::from_str(s)?;
+        let zero: T = Default::default();
+        if value == zero {
+            Err(ParseIntError { kind: IntErrorKind::Zero })
+        } else {
+            Ok(NonZero(value))
+        }
+    }
 }
 
 // 符号と絶対値 (u64) に読む。max は正の上限、neg_max は負の絶対値の上限

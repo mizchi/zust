@@ -190,7 +190,14 @@ fn diverging_macro(p: &Path) -> bool {
 }
 
 /// 必ず発散する式 (`return` / `break` / `continue` / `panic!(..)`)
-fn diverges(e: &Expr) -> bool {
+fn diverges(mut e: &Expr) -> bool {
+    e = crate::program::strip_parens(e);
+    // An expansion can wrap a return in a parenthesized block. A labelled
+    // block can also complete through a break to its label.
+    while let Expr::Block(None, _, block) = e {
+        let Some(Stmt::Expr(tail, _)) = block.stmts.last() else { return false };
+        e = crate::program::strip_parens(tail);
+    }
     match e {
         Expr::Return(..) | Expr::Break(..) | Expr::Continue(..) => true,
         Expr::Macro(p, _, _) => diverging_macro(p),
@@ -267,6 +274,28 @@ pub fn flatten_item_name(prog: &Program, t: Ty) -> Option<String> {
     let id = prog.method(sid, "into_iter")?;
     let sig = &prog.sigs[id as usize];
     (sig.has_self && sig.params.first() == Some(&t)).then(|| prog.structs[base as usize].name.clone())
+}
+
+/// Whether an inherent method takes precedence over the Iterator adapter.
+pub fn has_inherent_flatten(prog: &Program, receiver: Ty) -> bool {
+    let (sid, wrap) = match receiver {
+        Ty::Struct(sid) => (sid, None),
+        Ty::Ref(mutable, Ty::Struct(sid)) => (*sid, Some(mutable)),
+        _ => return false,
+    };
+    let Some(id) = prog.self_method_at(sid, "flatten", wrap) else { return false };
+    let sig = &prog.sigs[prog.inherent_overload_for(id, Ty::Struct(sid)) as usize];
+    if sig.impl_trait.is_some()
+        || !sig.self_ty.is_some_and(|ty| prog.match_ty(ty, Ty::Struct(sid), &mut vec![None; sig.generics.len()]))
+    {
+        return false;
+    }
+    let exact = match (wrap, sig.params.first()) {
+        (Some(r), Some(Ty::Ref(m, _))) => r == *m,
+        (None, Some(Ty::Struct(_) | Ty::Param(_))) => true,
+        _ => false,
+    };
+    exact || prog.normalize(receiver, "Iterator", "Item").is_none()
 }
 
 fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
@@ -1722,6 +1751,8 @@ impl Inf<'_> {
             Pat::TupleStruct(p, elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
                 let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p).or_else(|| self.variant_of_value(p, v)) {
+                    let value = self.resolve(v);
+                    let sid = self.prog.specialized_cow_variant(sid, value).unwrap_or(sid);
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, Some(vi)).into_iter().map(|f| f.1).collect()
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
@@ -3120,6 +3151,17 @@ impl Inf<'_> {
             let [place] = arguments.as_slice() else { return self.var() };
             return self.expr_kept(Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone())), false);
         }
+        // (x86's `div` by inline assembly, num-bigint's div_wide: the Rust block that divides and assigns the two
+        //  places, as the code generator lowers it; recorded by position for it)
+        if p.segs.last().is_some_and(|s| s.name == "asm")
+            && let Some(src) = ast_closure::asm_div(g)
+            && let Ok(e) = crate::parse::parse_expr_at(&src, self.mbase)
+        {
+            self.pos_record += 1;
+            let v = self.expr_kept(e, false);
+            self.pos_record -= 1;
+            return v;
+        }
         // (`(column!(), line!())` beside `(0, 0)`: the literals are u32s too)
         if matches!(name, "line" | "column") {
             return self.known(Ty::U32);
@@ -4049,6 +4091,8 @@ impl Inf<'_> {
                     return self.known(if segs[0].name == "f64" { Ty::F64 } else { Ty::F32 });
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
+                    let expected_type = expected.and_then(|value| self.resolve(value));
+                    let sid = self.prog.specialized_cow_variant(sid, expected_type).unwrap_or(sid);
                     // An unannotated collect can produce String or Vec. The Cow's uses decide which field it is.
                     if let [argument] = args
                         && let Expr::MethodCall(_, method, types, values, _) = crate::program::strip_parens(argument)
@@ -4887,7 +4931,9 @@ impl Inf<'_> {
         if n == "flatten" && args.is_empty() {
             let r = self.expr(recv);
             let name = self.assoc_var(r, "Item").and_then(|v| self.resolve(v)).and_then(|t| flatten_item_name(self.prog, t));
-            if let Some(name) = name {
+            if let Some(name) = name
+                && !self.resolve(r).is_some_and(|t| has_inherent_flatten(self.prog, t))
+            {
                 return self.expr_kept(flatten_into_iter(recv, &name), true);
             }
             // (the receiver inferred once: the lookup below takes it)
@@ -5304,6 +5350,15 @@ impl Inf<'_> {
             let Some(did) = self.prog.method(s0, "deref") else { break };
             // (a guard (RefCell's Ref / RefMut, MutexGuard) has none of these itself: `g.clone()` is the value's)
             let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut");
+            // (`to_owned` of a Clone struct is the struct, std's `impl<T: Clone> ToOwned for T` at its own step: a
+            //  derived Clone too, which has no entry among the methods. The result is the receiver's type, so a closure
+            //  returning it, `|| w.to_owned()`, has its type)
+            let own_clone = n == "to_owned" && args.is_empty() && !guard
+                && (self.prog.self_method(s0, "clone").is_some()
+                    || self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|t| t == "Clone")));
+            if own_clone {
+                return rv;
+            }
             if guard || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq") {
                 let r = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(r);

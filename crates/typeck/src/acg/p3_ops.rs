@@ -1747,7 +1747,9 @@ impl Cx<'_> {
 
     /// Builds an enum value by writing the tag and each field to a temporary. args is (field index, expression)
     pub(crate) fn variant_value(&mut self, sid: u32, vi: usize, args: &[(usize, &Expr)], expected: Option<Ty>) -> R<V> {
-        let sid = self.cow_of_str(sid, args, expected).unwrap_or(sid);
+        let sid = self.prog.specialized_cow_variant(sid, expected)
+            .or_else(|| self.cow_of_str(sid, args, expected))
+            .unwrap_or(sid);
         let r = self.adt_value(sid, Some(vi), args, expected, SP);
         if let Ok((_, t)) = &r {
             self.rg_variant(*t, vi, args);

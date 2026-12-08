@@ -2282,6 +2282,23 @@ impl Cx<'_> {
                 let v = self.b.ins().iconst(types::I8, matches!(f.as_str(), "sse" | "sse2" | "fxsr") as i64);
                 Ok((Some(v), Ty::Bool))
             }
+            // (x86's unsigned `div` with the dividend in rdx:rax, num-bigint's div_wide: as Rust, a block that divides
+            //  the wide value and assigns the quotient and remainder places, which inference read too)
+            "asm" if let Some(src) = crate::ast_closure::asm_div(g) => {
+                if self.user_code && self.unsafe_ok == 0 && self.mstart.line != 0 {
+                    return err(self.mstart, "use of inline assembly is unsafe and requires unsafe function or block (E0133)");
+                }
+                if self.const_fn || self.const_initializer {
+                    let place = if self.const_fn { "constant functions" } else { "constant initializers" };
+                    return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
+                }
+                if self.prog.target != crate::target::Target::X86_64Linux {
+                    return err(self.mstart, "this inline assembly requires x86-64");
+                }
+                let e = crate::parse::parse_expr_at(&src, self.mbase)?;
+                let e: &Expr = self.keep_expr(e);
+                self.expr(e, None)
+            }
             "asm" => {
                 let Some((effect, operands)) = parse_asm(g, self.mbase) else {
                     return err(self.mstart, "macro `asm!` is not supported");
@@ -3318,12 +3335,8 @@ impl Cx<'_> {
             }
             false
         };
-        // (`Cow::Borrowed(s)` on a `Cow<str>`: prelude's `__CowStr`, whose variants are in the same order; not through an
-        // alias of another Cow, `type Bytes = Cow<'static, [u8]>;`)
-        if let (Ty::Struct(x), Some(&cow), Some(&cs)) = (t, self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr")) {
-            if x == cs && self.prog.base_of(sid) == cow {
-                return if other_alias() { None } else { Some((cs, vi)) };
-            }
+        if let Some(target) = self.prog.specialized_cow_variant(sid, Some(t)) {
+            return if other_alias() { None } else { Some((target, vi)) };
         }
         match t {
             Ty::Struct(x) if self.prog.base_of(x) == self.prog.base_of(sid) => {
@@ -3608,9 +3621,10 @@ impl Cx<'_> {
             self.lifetime_args(&sig0, tf, false)?;
         }
         let mut sol = self.turbofish_sol(&sig0, tf)?;
-        // (a trait's default fn through a type: `S::f`)
+        // A trait's default function item takes Self from the qualified type.
         if sig0.trait_of.is_some() && sol.first() == Some(&None) {
-            if let Some(t) = owner.or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
+            let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
+            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }

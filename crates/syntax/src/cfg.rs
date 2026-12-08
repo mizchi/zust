@@ -42,7 +42,15 @@ impl CfgSet {
     pub fn env_var(&self, name: &str) -> Option<String> {
         match self.env.iter().rev().find(|(k, _)| k == name) {
             Some((_, v)) => Some(v.clone()),
-            None => std::env::var(name).ok(),
+            None => {
+                let v = std::env::var(name).ok();
+                ENV_READS.with(|r| {
+                    if let Some(r) = r.borrow_mut().as_mut() {
+                        r.push((name.to_string(), v.clone()));
+                    }
+                });
+                v
+            }
         }
     }
 
@@ -2240,4 +2248,24 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
         }
     }
     None
+}
+
+thread_local! {
+    static ENV_READS: std::cell::RefCell<Option<Vec<(String, Option<String>)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// f's result, and the variables of the process's environment that `env!` / `option_env!` read during it (CfgSet::
+/// env_var, for a name the crate's own environment does not give), with the values they had
+pub fn recording_env_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, Option<String>)>) {
+    let outer = ENV_READS.with(|r| r.borrow_mut().replace(vec![]));
+    let v = f();
+    let reads = ENV_READS.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default();
+    if let Some(reads) = Some(&reads).filter(|r| !r.is_empty()) {
+        ENV_READS.with(|r| {
+            if let Some(o) = r.borrow_mut().as_mut() {
+                o.extend(reads.iter().cloned());
+            }
+        });
+    }
+    (v, reads)
 }

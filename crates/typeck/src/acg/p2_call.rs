@@ -1858,7 +1858,12 @@ impl Cx<'_> {
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.vec_fields(sid).is_none()
         {
-            let derived_clone = method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"));
+            // (and `to_owned` of a Clone struct, std's `impl<T: Clone> ToOwned for T` at the receiver's own step: the
+            // struct, not its target's owned form, `source.to_owned()` of num-bigint's `BigDigits: Deref<Target = [u64]>`)
+            let own_clone = || self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"))
+                || self.prog.self_method(sid, "clone").is_some();
+            let derived_clone = (method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone")))
+                || (method == "to_owned" && margs.is_empty() && own_clone());
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
                 // A conversion from the original receiver is available at this
                 // probe step, before any method of the dereference target.
@@ -2341,8 +2346,11 @@ impl Cx<'_> {
         // them or `&mut` to one (a Vec's / array's / slice's below: as_mut_of_vec)
         // (`it.flatten()` of the program's IntoIterator values: `it.map(S::into_iter).flatten()`, as inferred)
         if method == "flatten" && margs.is_empty() {
-            let item = self.peek(recv).and_then(|t| self.prog.assoc_of(t, "Item"));
-            if let Some(name) = item.and_then(|t| crate::ast_infer::flatten_item_name(self.prog, t)) {
+            let receiver = self.peek(recv);
+            let item = receiver.and_then(|t| self.prog.assoc_of(t, "Item"));
+            if let Some(name) = item.and_then(|t| crate::ast_infer::flatten_item_name(self.prog, t))
+                && !receiver.is_some_and(|t| crate::ast_infer::has_inherent_flatten(self.prog, t))
+            {
                 let ne = self.keep_expr(crate::ast_infer::flatten_into_iter(recv, &name));
                 return self.expr(ne, expected);
             }
@@ -2504,13 +2512,16 @@ impl Cx<'_> {
         }
         // `it.flatten()` (要素が &Vec<T> / &[T] / &[T; N]): `it.flat_map(|x| x.iter())`
         if method == "flatten" && margs.is_empty() {
-            let item = self.peek(recv).filter(|&t| !self.prog.has_param(t)).and_then(|t| self.prog.assoc_of(t, "Item"));
+            let receiver = self.peek(recv).filter(|&t| !self.prog.has_param(t));
+            let item = receiver.and_then(|t| self.prog.assoc_of(t, "Item"));
             let by_ref = match item {
                 Some(Ty::Ref(_, Ty::Slice(_) | Ty::Array(..))) => true,
                 Some(Ty::Ref(_, Ty::Struct(sid))) => self.vec_fields(*sid).is_some(),
                 _ => false,
             };
-            if let (true, Some(Ty::Ref(_, inner))) = (by_ref, item) {
+            if let (true, Some(Ty::Ref(_, inner))) = (by_ref, item)
+                && !receiver.is_some_and(|t| crate::ast_infer::has_inherent_flatten(self.prog, t))
+            {
                 let el = match inner {
                     Ty::Slice(e) | Ty::Array(e, _) => **e,
                     Ty::Struct(sid) => self.prog.structs[*sid as usize].args[0],
@@ -8558,6 +8569,41 @@ impl Cx<'_> {
         collect(self, param, sig.ret, expected, bounds, &mut inferred).then_some(inferred).flatten()
     }
 
+    /// Keep the identity of a trait's default function item until its arguments can coerce to a pointer.
+    #[cold]
+    fn check_qualified_default_items(&self, sig: &FnSig, skip: usize, args: &[&Expr], sol: &[Option<Ty>], hint: Option<Ty>) -> R<()> {
+        let default_item = |arg: &Expr| {
+            let path @ Expr::Path(Some(owner), path_segments) = strip_paren(arg) else { return None };
+            let [trait_segment, member] = path_segments.segs.as_slice() else { return None };
+            if !trait_segment.args.is_empty() || !member.args.is_empty() {
+                return None;
+            }
+            let (id, method) = self.callee(path)?;
+            if method.trait_of.is_none() || !method.has_body || method.generics.len() != 1 {
+                return None;
+            }
+            let owner = self.parse_ty(owner).ok().filter(|&owner| !self.prog.has_param(owner))?;
+            Some((id, owner))
+        };
+        let params = &sig.params[skip..];
+        for (index, (&arg, &param)) in args.iter().zip(params).enumerate().skip(1) {
+            let Ty::Param(slot) = param else { continue };
+            if sol.get(slot as usize) != Some(&None) || sig.ret == param && matches!(hint, Some(Ty::Fn(_))) {
+                continue;
+            }
+            let Some((item, owner)) = default_item(arg) else { continue };
+            let Some(first) = params.iter().position(|&other| other == param).filter(|&first| first < index) else { continue };
+            let Some((first_item, first_owner)) = default_item(args[first]) else { continue };
+            if item == first_item && owner != first_owner {
+                return Err(self.at(value_pos(arg), format!(
+                    "mismatched types: expected a function item for `{}`, found one for `{}` (E0308)",
+                    self.prog.tn(first_owner), self.prog.tn(owner),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
@@ -8712,6 +8758,11 @@ impl Cx<'_> {
                     }
                 }
             }
+        }
+        if self.user_code && args.len() > 1 && sol.contains(&None)
+            && args[1..].iter().any(|arg| matches!(strip_paren(arg), Expr::Path(Some(_), _)))
+        {
+            self.check_qualified_default_items(&sig0, skip, args, &sol, result_hint)?;
         }
         // (a parameter that is a fn pointer over the type parameters, `f: fn(T)`, and an argument of a fn type (a fn
         // item that is not generic, a fn pointer): it decides them before the arguments are lowered in order, so an
