@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796749578990,
+  "lastUpdate": 1796749587219,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -313371,6 +313371,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 93.184,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5eac425610c2efbdf96d596d81ba808a1f6b24aa",
+          "message": "Check generic trait method and associated type signatures (#1546)\n\n* Check generic trait item signature types\n\n* Keep trait signature checks from selecting unrelated projections\n\n* Compare the written outer shapes of nested opaque return types\n\n* Avoid allocating common trait signature substitutions\n\n* Skip substitution for matching concrete signature types\n\n* Record trait methods as signatures are registered\n\n* Format trait implementation locations only on errors\n\n* Borrow derived trait names in implementation checks\n\n* Skip redundant substitution for matching trait signatures\n\n* Reuse the user impl method list for signature and lifetime checks\n\n* Record newly diagnosed trait signature UI fixtures\n\n* Validate trait signatures in their owning crate",
+          "timestamp": "2026-12-09T01:50:57+09:00",
+          "tree_id": "7f6b1ded1613f2326a08ae33ec949cad32f6f731",
+          "url": "https://github.com/mizchi/zust/commit/5eac425610c2efbdf96d596d81ba808a1f6b24aa"
+        },
+        "date": 1796749586260,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75.758,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.111,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.848,
             "unit": "%"
           }
         ]
