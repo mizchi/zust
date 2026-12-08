@@ -3757,6 +3757,19 @@ pub fn assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
     memo(&ASSOC_BINDINGS, s, read_assoc_bindings)
 }
 
+/// Read a future bound with an associated output constraint (`Future<Output: Bound>`).
+pub fn future_output_requirements(source: &str) -> Option<Vec<String>> {
+    let parsed = parse_file(&format!("type __B = impl {source};")).ok()?;
+    let ItemKind::Type(_, _, _, Some(PTy::Impl(bounds))) = &parsed.items.first()?.kind else { return None };
+    let [Bound::Trait(false, path)] = bounds.as_slice() else { return None };
+    let segment = path.segs.last()?;
+    let [crate::parse::GArg::Bind(member, PTy::Impl(bounds))] = segment.args.as_slice() else { return None };
+    if segment.name != "Future" || member != "Output" || !crate::parse::bind_is_bound(segment, member) {
+        return None;
+    }
+    bound_names(bounds).ok()
+}
+
 fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
     let mut out = Vec::new();
     // (read as an `impl` type's bounds: a `dyn Future<Output = T>` is a marker type of the parser's)
@@ -5957,25 +5970,39 @@ pub fn marker_args(text: &str, in_fn: bool) -> u8 {
     m
 }
 
-/// The two array parameters and the operation of a const layout helper.
-pub fn fn_pointer_array_layout<'a>(body: &'a Block, source: &str) -> Option<(&'a str, &'a str, bool)> {
-    // The parser normalizes core/std paths. Require an absolute path in the original token text.
-    if !source.starts_with("{ :: core :: mem :: ") && !source.starts_with("{ :: std :: mem :: ") {
-        return None;
-    }
+/// The type and operation of a const layout helper using a standard intrinsic.
+pub fn const_layout_intrinsic<'a>(body: &'a Block, source: &str) -> Option<(&'a PTy, bool, bool)> {
     let [Stmt::Expr(Expr::Call(callee, args), false)] = body.stmts.as_slice() else { return None };
     let Expr::Path(None, path) = callee.as_ref() else { return None };
-    let [root, module, query] = path.segs.as_slice() else { return None };
-    if !args.is_empty() || !matches!(root.name.as_str(), "core" | "std") || module.name != "mem" {
+    let (query, bare) = match path.segs.as_slice() {
+        [query] if !path.global => (query, true),
+        // The parser normalizes core/std paths. Require the absolute path in the source.
+        [root, module, query] if matches!(root.name.as_str(), "core" | "std") && module.name == "mem"
+            && root.args.is_empty() && module.args.is_empty()
+            && (source.starts_with("{ :: core :: mem :: ") || source.starts_with("{ :: std :: mem :: ")) => (query, false),
+        _ => return None,
+    };
+    if !args.is_empty() || !matches!(query.name.as_str(), "size_of" | "align_of") {
         return None;
     }
-    if !root.args.is_empty() || !module.args.is_empty() || !matches!(query.name.as_str(), "size_of" | "align_of") {
-        return None;
-    }
-    let [crate::parse::GArg::Ty(PTy::Array(element, length))] = query.args.as_slice() else { return None };
+    let [crate::parse::GArg::Ty(ty)] = query.args.as_slice() else { return None };
+    Some((ty, query.name == "align_of", bare))
+}
+
+/// The two array parameters and the operation of a const layout helper.
+pub fn fn_pointer_array_layout<'a>(body: &'a Block, source: &str) -> Option<(&'a str, &'a str, bool)> {
+    let (PTy::Array(element, length), align, false) = const_layout_intrinsic(body, source)? else { return None };
     let (PTy::Path(None, element), Expr::Path(None, length)) = (element.as_ref(), length.as_ref()) else { return None };
     let name = |path: &Path| !path.global && matches!(path.segs.as_slice(), [segment] if segment.args.is_empty());
-    (name(element) && name(length)).then(|| (&*element.segs[0].name, &*length.segs[0].name, query.name == "align_of"))
+    (name(element) && name(length)).then(|| (&*element.segs[0].name, &*length.segs[0].name, align))
+}
+
+/// The inherent constructor called by a single-expression const forwarding function.
+pub fn const_forwarded_constructor(body: &Block) -> Option<&Path> {
+    let [Stmt::Expr(Expr::Call(callee, args), false)] = body.stmts.as_slice() else { return None };
+    let Expr::Path(None, path) = callee.as_ref() else { return None };
+    (!path.global && args.is_empty() && path.segs.len() == 2
+        && path.segs.iter().all(|segment| segment.args.is_empty())).then_some(path)
 }
 
 pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> {
@@ -6092,11 +6119,17 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
         && let ItemKind::Fn(sig, Some(body)) = &item.kind
         && !sig.generics.params.is_empty()
         && sig.quals.iter().any(|qualifier| qualifier == "const")
-        && matches!(sig.params.as_slice(), [(Pat::Wild, PTy::Fn(..))])
-        && fn_pointer_array_layout(body, &item.init_text).is_some()
-        && fn_quals(&text).split(',').all(|qualifier| matches!(qualifier, "p" | "eRust"))
+        && let [(Pat::Wild, param)] = sig.params.as_slice()
     {
-        sm.const_fns.push((format!("{}#const-pointer-layout", sig.name), vec![], item.init_text.clone()));
+        if matches!(param, PTy::Fn(..)) && fn_pointer_array_layout(body, &item.init_text).is_some()
+            && fn_quals(&text).split(',').all(|qualifier| matches!(qualifier, "p" | "eRust"))
+        {
+            sm.const_fns.push((format!("{}#const-pointer-layout", sig.name), vec![], item.init_text.clone()));
+        } else if matches!(param, PTy::Path(None, path) if !path.global && path.segs.len() == 1)
+            && (const_layout_intrinsic(body, &item.init_text).is_some() || const_forwarded_constructor(body).is_some())
+        {
+            sm.const_fns.push((format!("{}#const-callable-fn", sig.name), vec![], item.init_text.clone()));
+        }
     }
     if matches!(it.kind, LexKind::ImplHeader) && text.contains("fn") {
         sm.impl_fn_quals = fn_quals(&text);

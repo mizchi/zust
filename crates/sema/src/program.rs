@@ -759,6 +759,39 @@ struct ConstPointerLayout {
 }
 
 #[derive(Clone)]
+struct ConstCallableFn {
+    signature: SigSyn,
+    callback: usize,
+    bound: usize,
+    trait_name: String,
+    trait_args: Vec<TySyn>,
+    member: String,
+    projection: TySyn,
+    body: ConstCallableBody,
+}
+
+#[derive(Clone)]
+enum ConstCallableBody {
+    Layout { queried: TySyn, align: bool, bare: bool },
+    Constructor(crate::parse::Path),
+}
+
+#[derive(Clone)]
+pub(crate) struct CallableImplBounds {
+    pub generics: Vec<(String, Vec<String>)>,
+    pub projections: Vec<(TySyn, String, Vec<String>)>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ConstCallableObligation {
+    helper: String,
+    args: Vec<Ty>,
+    assoc: usize,
+    impl_args: Vec<Ty>,
+    static_return: Option<Ty>,
+}
+
+#[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
     pub track_caller: FxSet<u32>,
@@ -1023,6 +1056,10 @@ pub struct Program {
     const_fn_specializations: FxMap<String, ConstFnSpecializations>,
     const_constructors: FxMap<String, ConstConstructor>,
     const_pointer_layouts: FxMap<String, ConstPointerLayout>,
+    const_callable_fns: FxMap<String, ConstCallableFn>,
+    pub(crate) callable_impl_bounds: FxMap<usize, CallableImplBounds>,
+    const_callable_obligations: CloneMutex<FxSet<ConstCallableObligation>>,
+    const_callable_traits_ready: bool,
     early_const_fn_items: FxMap<String, SigSyn>,
     /// Same-named fns of separate trait impls for one type (`impl From<&str> for P`, `impl From<String> for P`):
     /// the first name → the candidates (later ones are named like `P::from#1`). The caller picks by argument types
@@ -2780,6 +2817,10 @@ impl Program {
             const_fn_specializations: Default::default(),
             const_constructors: Default::default(),
             const_pointer_layouts: Default::default(),
+            const_callable_fns: Default::default(),
+            callable_impl_bounds: Default::default(),
+            const_callable_obligations: Default::default(),
+            const_callable_traits_ready: false,
             early_const_fn_items: Default::default(),
             overloads: Default::default(),
             self_ty_groups: FxSet::default(),
@@ -2876,6 +2917,14 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if let Some(name) = n.strip_suffix("#const-callable-fn") {
+                    if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
+                        && let Some(layout) = Self::const_callable_fn(sig, b)
+                    {
+                        p.const_callable_fns.insert(name.to_owned(), layout);
+                    }
+                    continue;
+                }
                 if let Some(name) = n.strip_suffix("#const-pointer-layout") {
                     if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
                         && let Some(layout) = Self::const_pointer_layout(sig, b)
@@ -2988,14 +3037,28 @@ impl Program {
                 }
             }
         }
-        if !p.const_pointer_layouts.is_empty() {
+        if !p.const_pointer_layouts.is_empty() || !p.const_callable_fns.is_empty() {
             for (name, signature) in sums[..user.min(sums.len())].iter().flat_map(|sm| &sm.fns) {
                 if signature.impl_of.is_none() && signature.trait_of.is_none() && signature.generics.is_empty()
-                    && !signature.is_extern && !signature.foreign_abi && !signature.is_unsafe && signature.regions.is_none()
+                    && !signature.is_extern && !signature.foreign_abi && !signature.is_unsafe
+                    && (signature.regions.is_none() || !p.const_callable_fns.is_empty())
                 {
                     p.early_const_fn_items.insert(name.clone(), signature.clone());
                 }
             }
+        }
+        if p.const_callable_fns.values().any(|helper| matches!(helper.body, ConstCallableBody::Layout { bare: true, .. })) {
+            let mut defines_size = false;
+            let mut defines_align = false;
+            for (name, _) in sums[..user.min(sums.len())].iter().flat_map(|sm| &sm.fns) {
+                defines_size |= name == "size_of";
+                defines_align |= name == "align_of";
+            }
+            p.const_callable_fns.retain(|_, helper| match helper.body {
+                ConstCallableBody::Layout { bare: true, align: true, .. } => !defines_align,
+                ConstCallableBody::Layout { bare: true, align: false, .. } => !defines_size,
+                _ => true,
+            });
         }
         if !p.const_fn_specializations.is_empty() {
             for (name, sig) in sums.iter().flat_map(|sm| &sm.fns) {
@@ -3714,7 +3777,7 @@ impl Program {
                 if anon_const(n) {
                     continue;
                 }
-                p.consts[k].ty = p.resolve(t).map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?;
+                p.consts[k].ty = p.resolve_static_type(t).map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?;
                 k += 1;
             }
         }
@@ -5198,6 +5261,16 @@ impl Program {
             p.const_default_errs(items, sums, user)?;
         }
         p.tdb = crate::traits::TraitDb::build(&p, sums, user, &header);
+        for (definition, &item) in p.assocs.iter().zip(&p.assoc_items) {
+            if definition.fn_bound.is_some()
+                && let Some(owner) = header(item as usize).filter(|&owner| owner < user)
+            {
+                p.callable_impl_bounds.entry(owner).or_insert_with(|| CallableImplBounds {
+                    generics: sums[owner].impl_generics.clone(),
+                    projections: crate::ast_summary::hdr_preds_of(&sums[owner]),
+                });
+            }
+        }
         // (a static's type is well-formed: the bounds of its struct's parameters hold, `static S: W<u8>` with
         // `struct W<T: Tr>` and no `impl Tr for u8` (E0277))
         for c in p.consts.iter().filter(|c| c.stat.is_some()) {
@@ -9855,12 +9928,13 @@ impl Program {
         };
         let e = self.const_initializer(name, &self.consts[ci as usize].expr)?;
         // Evaluate a direct initializer, where both function names are item names.
-        if !self.const_pointer_layouts.is_empty() && !name.contains("::")
+        if (!self.const_pointer_layouts.is_empty() || !self.const_callable_fns.is_empty()) && !name.contains("::")
             && (self.consts[ci as usize].ty == Ty::Usize || self.consts[ci as usize].ty == Ty::Unit
                 && self.early_syn.get(&ci).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Usize))
             && let crate::parse::Expr::Call(function, args) = strip_parens(&e)
             && let crate::parse::Expr::Path(None, path) = strip_parens(function)
             && let Some(value) = self.eval_const_pointer_layout(path, args, depth + 1)
+                .or_else(|| self.eval_const_callable_layout(path, args, depth + 1))
         {
             return Ok((value, It::of_ty(Ty::Usize)));
         }
@@ -10160,6 +10234,332 @@ impl Program {
         self.eval_t_in(e, depth, want, None)
     }
 
+    fn const_callable_fn(signature: &SigSyn, source: &str) -> Option<ConstCallableFn> {
+        use crate::parse::Expr;
+        let Expr::Block(None, false, body) = crate::parse::parse_expr(source).ok()? else { return None };
+        let [TySyn::Named(parameter)] = signature.params.as_slice() else { return None };
+        if !signature.is_const || signature.is_unsafe || signature.foreign_abi
+            || !signature.preds.is_empty() || !signature.hr_outlives.is_empty()
+            || !signature.own_unsized.is_empty()
+        {
+            return None;
+        }
+        let callback = signature.generics.iter().position(|(name, _)| name == parameter)?;
+        let mut bindings = signature.generics[callback].1.iter().enumerate()
+            .filter(|(_, bound)| crate::ast_summary::assoc_bindings(bound).len() == 1);
+        let (bound, written) = bindings.next()?;
+        if bindings.next().is_some() {
+            return None;
+        }
+        let (trait_name, trait_args) = crate::ast_summary::bound_args(written)?;
+        let mut binding = crate::ast_summary::assoc_bindings(written);
+        let (member, projection) = binding.pop()?;
+        let body = if signature.ret == TySyn::Prim(Ty::Usize) {
+            let (queried, align, bare) = crate::ast_summary::const_layout_intrinsic(&body, source)?;
+            if names_word(source, parameter) {
+                return None;
+            }
+            let queried = crate::ast_types::tysyn(queried, None).ok()?;
+            ConstCallableBody::Layout { queried, align, bare }
+        } else {
+            let TySyn::App(owner, _) = &signature.ret else { return None };
+            let path = crate::ast_summary::const_forwarded_constructor(&body)?;
+            if path.segs[0].name != *owner || syn_names(&signature.ret, parameter) {
+                return None;
+            }
+            ConstCallableBody::Constructor(path.clone())
+        };
+        Some(ConstCallableFn {
+            signature: signature.clone(), callback, bound, trait_name, trait_args,
+            member, projection, body,
+        })
+    }
+
+    fn resolve_static_type(&self, ty: &TySyn) -> R<Ty> {
+        use crate::parse::{Expr, Stmt};
+        if !self.const_callable_fns.is_empty() && let TySyn::App(owner, args) = ty {
+            let mut folded = None;
+            let declarations = self.alias_const_param_tys.get(owner)
+                .or_else(|| self.struct_index.get(owner).and_then(|id| self.const_param_tys.get(id)));
+            for (i, kind) in declarations.into_iter().flatten() {
+                if self.const_decl_ty(kind) != Some(Ty::Usize) {
+                    continue;
+                }
+                let Some(TySyn::ConstExpr(text)) = args.get(*i) else { continue };
+                let Ok(expression) = crate::parse::parse_expr(text) else { continue };
+                let root = match &expression {
+                    Expr::Block(None, false, body) if let [Stmt::Expr(tail, false)] = body.stmts.as_slice() => tail,
+                    _ => &expression,
+                };
+                if let Expr::Call(function, operands) = strip_parens(root)
+                    && let Expr::Path(None, path) = strip_parens(function)
+                    && let Some(value) = self.eval_const_callable_layout(path, operands, 1)
+                {
+                    folded.get_or_insert_with(|| args.clone())[*i] = TySyn::Prim(Ty::const_argument(value as u128));
+                }
+            }
+            if let Some(folded) = folded {
+                return self.resolve(&TySyn::App(owner.clone(), folded));
+            }
+        }
+        self.resolve(ty)
+    }
+
+    /// Resolve early layout obligations after the driver has installed the impl predicates.
+    pub fn finish_const_callable_layouts(&mut self) -> R<()> {
+        if self.const_callable_fns.is_empty() {
+            return Ok(());
+        }
+        self.const_callable_traits_ready = true;
+        for obligation in std::mem::take(self.const_callable_obligations.0.get_mut().unwrap()) {
+            self.check_const_callable_obligation(&obligation)?;
+        }
+        Ok(())
+    }
+
+    /// Infer a generic const layout call from a function item's concrete signature.
+    #[cold]
+    fn eval_const_callable_layout(
+        &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32,
+    ) -> Option<i128> {
+        let function = self.const_callable_fns.get(&path.segs.first()?.name)?;
+        let ConstCallableBody::Layout { queried, align, .. } = &function.body else { return None };
+        let args = self.infer_const_callable_call(path, args, depth)?;
+        let queried = self.resolve_const_callable_type(function, queried, &args).ok()?;
+        let (size, alignment) = self.known_size_align(queried, 0)?;
+        Some(i128::from(if *align { alignment.max(1) } else { size }))
+    }
+
+    fn resolve_const_callable_type(&self, function: &ConstCallableFn, ty: &TySyn, args: &[Ty]) -> R<Ty> {
+        self.resolve_with(ty, &|name| function.signature.generics.iter()
+            .position(|(parameter, _)| parameter == name).map(|i| args[i]))
+    }
+
+    /// A const forwarding call with a function item specializes its constructor's result type.
+    pub(crate) fn const_callable_constructor(
+        &self, expr: &crate::parse::Expr, depth: u32,
+    ) -> Option<(Ty, &crate::parse::Path)> {
+        use crate::parse::Expr;
+        let Expr::Call(function, args) = strip_parens(expr) else { return None };
+        let Expr::Path(None, path) = strip_parens(function) else { return None };
+        let function = self.const_callable_fns.get(&path.segs.first()?.name)?;
+        let ConstCallableBody::Constructor(constructor) = &function.body else { return None };
+        let args = self.infer_const_callable_call(path, args, depth)?;
+        let result = self.resolve_const_callable_type(function, &function.signature.ret, &args).ok()?;
+        Some((result, constructor))
+    }
+
+    fn infer_const_callable_call(
+        &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32,
+    ) -> Option<Vec<Ty>> {
+        use crate::parse::{Expr, GArg};
+        if depth > 64 || path.global {
+            return None;
+        }
+        let ([function], [argument]) = (path.segs.as_slice(), args) else { return None };
+        let layout = self.const_callable_fns.get(&function.name)?;
+        let Expr::Path(None, item) = strip_parens(argument) else { return None };
+        let [item_name] = item.segs.as_slice() else { return None };
+        if item.global || !item_name.args.is_empty() || function.args.len() != layout.signature.generics.len() {
+            return None;
+        }
+        let item = self.early_const_fn_items.get(&item_name.name)?;
+        let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
+        let ret = self.resolve(&item.ret).ok()?;
+        let static_return = self.callable_static_return(&params, ret, item.regions.as_deref());
+        if item.regions.is_some() && static_return.is_none() {
+            return None;
+        }
+        let callback = Ty::Fn(intern_fn(FnTy { params, ret }));
+        if self.has_param(callback) || ret.is_unsized() {
+            return None;
+        }
+        let generics = &layout.signature.generics;
+        let names: Vec<_> = generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut inferred = vec![None; names.len()];
+        for (i, (written, (_, bounds))) in function.args.iter().zip(generics).enumerate() {
+            if let Some(kind) = declared_const_param(bounds) {
+                if kind != "usize" {
+                    return None;
+                }
+                let count = self.const_layout_count(written, depth)?;
+                inferred[i] = Some(Ty::Array(intern(Ty::Unit), count));
+            } else if !matches!(written, GArg::Ty(crate::parse::Ty::Infer)) {
+                let GArg::Ty(ty) = written else { return None };
+                inferred[i] = Some(self.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()?);
+            }
+        }
+        // A function item has a distinct type. Requiring an inferred callback avoids
+        // replacing an explicit generic argument with the item's pointer signature.
+        if inferred[layout.callback].is_some() {
+            return None;
+        }
+        inferred[layout.callback] = Some(callback);
+        let value = self.resolve_g(&layout.projection, &names).ok()?;
+        let arguments = layout.trait_args.iter().map(|ty| self.resolve_g(ty, &names)).collect::<R<Vec<_>>>().ok()?;
+        let mut candidates = self.callable_projections(callback, &layout.trait_name, &layout.member, &arguments, value, &inferred);
+        let (assoc, impl_args, inferred) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let args = inferred.into_iter().collect::<Option<Vec<_>>>()?;
+        let obligation = ConstCallableObligation {
+            helper: function.name.clone(), args: args.clone(), assoc, impl_args, static_return,
+        };
+        if self.const_callable_traits_ready {
+            self.check_const_callable_obligation(&obligation).ok()?;
+        } else {
+            self.const_callable_obligations.lock().unwrap().insert(obligation);
+        }
+        Some(args)
+    }
+
+    fn callable_projections<'a>(
+        &'a self, callback: Ty, trait_name: &'a str, member: &'a str,
+        arguments: &'a [Ty], value: Ty, inferred: &'a [Option<Ty>],
+    ) -> impl Iterator<Item = (usize, Vec<Ty>, Vec<Option<Ty>>)> + 'a {
+        self.assocs.iter().enumerate().filter_map(move |(index, def)| {
+            if def.trait_name != trait_name || def.name != member || def.ngat != 0 {
+                return None;
+            }
+            let Ty::Fn(actual) = callback else { return None };
+            let Ty::Param(self_param) = def.self_ty else { return None };
+            let (params, ret) = def.fn_bound.as_ref()?;
+            let head = def.trait_args.as_ref()?;
+            if arguments.len() != head.len() || params.len() != actual.params.len() {
+                return None;
+            }
+            if head.iter().chain(params).chain([ret, &def.value]).any(|&ty| self.names_param(ty, self_param)) {
+                return None;
+            }
+            let mut inputs = vec![None; def.ngen];
+            if !self.match_ty_exact(def.self_ty, callback, &mut inputs)
+                || !params.iter().zip(&actual.params).all(|(&formal, &actual)| self.match_ty_exact(formal, actual, &mut inputs))
+                || !self.match_ty_exact(*ret, actual.ret, &mut inputs)
+            {
+                return None;
+            }
+            let inputs = inputs.into_iter().collect::<Option<Vec<_>>>()?;
+            let mut answer = inferred.to_vec();
+            if !arguments.iter().zip(head).all(|(&pattern, &bound)| self.match_ty_exact(pattern, self.subst(bound, &inputs), &mut answer))
+                || !self.match_ty_exact(value, self.subst(def.value, &inputs), &mut answer)
+            {
+                return None;
+            }
+            Some((index, inputs, answer))
+        })
+    }
+
+    /// Use a callable blanket impl to determine trait parameters and the associated binding together.
+    pub(crate) fn infer_callable_assoc_bound(
+        &self, callback: Ty, bound: &str, names: &[&str], inferred: &[Option<Ty>],
+    ) -> Option<Vec<Option<Ty>>> {
+        let Ty::Fn(callback_type) = callback else { return None };
+        let (trait_name, arguments) = crate::ast_summary::bound_args(bound)?;
+        let bindings = crate::ast_summary::assoc_bindings(bound);
+        let [(member, value)] = bindings.as_slice() else { return None };
+        let value = self.resolve_g(value, names).ok()?;
+        let arguments = arguments.iter().map(|ty| self.resolve_g(ty, names)).collect::<R<Vec<_>>>().ok()?;
+        let static_return = callback_type.params.iter().all(|&ty| self.types_without_lifetimes(ty, 0))
+            .then_some(callback_type.ret);
+        let mut candidates = self.callable_projections(callback, &trait_name, member, &arguments, value, inferred);
+        let (assoc, args, answer) = candidates.next()?;
+        if candidates.next().is_some() || !self.tdb.callable_impl_holds(self, &self.assocs[assoc], &args, static_return) {
+            return None;
+        }
+        Some(answer)
+    }
+
+    /// Fill type arguments that a function item's blanket impl determines.
+    pub fn infer_callable_assoc_args(&self, generics: &[(String, Vec<String>)], args: &mut [Option<Ty>]) {
+        if self.callable_impl_bounds.is_empty() {
+            return;
+        }
+        let names: Vec<_> = generics.iter().map(|(name, _)| name.as_str()).collect();
+        for (i, (_, bounds)) in generics.iter().enumerate() {
+            let Some(callback @ Ty::Fn(_)) = args[i] else { continue };
+            for bound in bounds.iter().filter(|bound| bound.contains('=')) {
+                if let Some(answer) = self.infer_callable_assoc_bound(callback, bound, &names, args) {
+                    args.copy_from_slice(&answer);
+                }
+            }
+        }
+    }
+
+    fn check_const_callable_obligation(&self, obligation: &ConstCallableObligation) -> R<()> {
+        let error = || format!("unsatisfied callable bounds in const call `{}` (E0277)", obligation.helper);
+        let layout = &self.const_callable_fns[&obligation.helper];
+        let def = &self.assocs[obligation.assoc];
+        let generics = &layout.signature.generics;
+        let (parameter, bounds) = &generics[layout.callback];
+        // The const body discards the argument. This has to be valid for the
+        // generic declaration, regardless of the item passed by this caller.
+        if self.user_traits.contains("Copy")
+            || !bounds.iter().any(|bound| self.bound_implies(bound, &["Copy"], false, 0))
+        {
+            return Err(format!("destructor of `{parameter}` cannot be evaluated at compile-time (E0493)"));
+        }
+        let names: Vec<_> = generics.iter().map(|(name, _)| name.as_str()).collect();
+        let static_return = obligation.static_return;
+        if !self.tdb.callable_impl_holds(self, def, &obligation.impl_args, static_return) {
+            return Err(error());
+        }
+        for (i, (_, bounds)) in generics.iter().enumerate() {
+            if declared_const_param(bounds).is_some() {
+                continue;
+            }
+            for (j, bound) in bounds.iter().enumerate() {
+                if i == layout.callback && j != layout.bound && !matches!(bound.as_str(), "Copy" | "Clone" | "Sized" | "'static") {
+                    return Err(error());
+                }
+                if (i, j) != (layout.callback, layout.bound)
+                    && !self.tdb.callable_bound_holds(self, obligation.args[i], bound, &names, &obligation.args, static_return)
+                {
+                    return Err(error());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn callable_static_return(&self, params: &[Ty], ret: Ty, regions: Option<&RSigSyn>) -> Option<Ty> {
+        // A future can capture the callback's arguments. Use its written input
+        // lifetimes before erasing them to the compiler's function-pointer shape.
+        if regions.is_some_and(|regions| !regions.lts.is_empty()) {
+            return None;
+        }
+        params.iter().enumerate().all(|(i, &ty)| {
+            match regions.and_then(|regions| regions.slots.get(i)).filter(|slots| !slots.is_empty()) {
+                Some(slots) if slots.iter().all(|&slot| slot == R_STATIC) => true,
+                _ => self.types_without_lifetimes(ty, 0),
+            }
+        }).then_some(ret)
+    }
+
+    pub(crate) fn types_without_lifetimes(&self, ty: Ty, depth: u32) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let recur = |ty| self.types_without_lifetimes(ty, depth + 1);
+        match ty {
+            Ty::Unit | Ty::Never | Ty::Bool | Ty::Char => true,
+            Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) | Ty::Ptr(_, inner) => recur(*inner),
+            Ty::Struct(id) => {
+                let decl = &self.structs[id as usize];
+                self.adt_regions.get(&self.base_of(id)).is_none_or(|regions| regions.lts.is_empty())
+                    && decl.args.iter().all(|&ty| recur(ty))
+                    && decl.fields.iter().chain(decl.variants.iter().flat_map(|variant| &variant.fields))
+                        .all(|field| recur(field.1))
+            }
+            ty => ty.is_int() || ty.is_float(),
+        }
+    }
+
+    pub(crate) fn builtin_async_output(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Struct(id) = ty else { return None };
+        self.is_async_fut(id).then(|| self.structs[id as usize].args.first().copied()).flatten()
+    }
+
     fn const_pointer_layout(signature: &SigSyn, source: &str) -> Option<ConstPointerLayout> {
         let crate::parse::Expr::Block(None, false, body) = crate::parse::parse_expr(source).ok()? else { return None };
         let (element, count, align) = crate::ast_summary::fn_pointer_array_layout(&body, source)?;
@@ -10203,32 +10603,15 @@ impl Program {
     fn eval_const_pointer_layout(
         &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32,
     ) -> Option<i128> {
-        use crate::parse::{Block, GArg, Stmt};
+        use crate::parse::GArg;
         if depth > 64 {
             return None;
         }
         let (function, layout, item) = self.const_pointer_layout_call(path, args)?;
-        let length;
-        let count = match &function.args[layout.count] {
-            GArg::Const(value) => value,
-            GArg::Ty(ty) => {
-                length = crate::parse::parse_expr(&crate::parse::ty_text(ty)).ok()?;
-                &length
-            }
-            _ => return None,
-        };
-        let body = Block { stmts: vec![Stmt::Expr(count.clone(), false)], spos: Default::default() };
-        // Check the operand's shape before the scalar evaluator can strip a reference.
-        // Give unsuffixed integer expressions their usize context only during evaluation.
-        let ((_, count_ty, _), _, _) = crate::ast_infer::infer_const(self, &TyEnv::default(), &body, None);
-        if count_ty.is_some_and(|ty| !ty.is_int()) {
+        if item.regions.is_some() {
             return None;
         }
-        let (count, kind) = self.eval_t(count, depth + 1, It::of_ty(Ty::Usize)).ok()?;
-        if kind.is_some_and(|kind| !kind.ptr || kind.signed) {
-            return None;
-        }
-        let count = u32::try_from(count).ok().filter(|&count| count < CONST_LEN_BASE)?;
+        let count = self.const_layout_count(&function.args[layout.count], depth)?;
         let names: Vec<_> = layout.signature.generics.iter().map(|(name, _)| name.as_str()).collect();
         let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;
         let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
@@ -10249,6 +10632,30 @@ impl Program {
         }
         let (size, align) = self.known_size_align(Ty::Array(intern(element), count), 0)?;
         Some(i128::from(if layout.align { align.max(1) } else { size }))
+    }
+
+    fn const_layout_count(&self, argument: &crate::parse::GArg, depth: u32) -> Option<u32> {
+        use crate::parse::{Block, GArg, Stmt};
+        let length;
+        let count = match argument {
+            GArg::Const(value) => value,
+            GArg::Ty(ty) => {
+                length = crate::parse::parse_expr(&crate::parse::ty_text(ty)).ok()?;
+                &length
+            }
+            _ => return None,
+        };
+        let body = Block { stmts: vec![Stmt::Expr(count.clone(), false)], spos: Default::default() };
+        // Check the operand's shape before the scalar evaluator can strip a reference.
+        let ((_, ty, _), _, _) = crate::ast_infer::infer_const(self, &TyEnv::default(), &body, None);
+        if ty.is_some_and(|ty| !ty.is_int()) {
+            return None;
+        }
+        let (count, kind) = self.eval_t(count, depth + 1, It::of_ty(Ty::Usize)).ok()?;
+        if kind.is_some_and(|kind| !kind.ptr || kind.signed) {
+            return None;
+        }
+        u32::try_from(count).ok().filter(|&count| count < CONST_LEN_BASE)
     }
 
     fn eval_t_in(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
@@ -14240,7 +14647,7 @@ impl Program {
     }
 
     /// t names the type parameter i
-    fn names_param(&self, t: Ty, i: u8) -> bool {
+    pub(crate) fn names_param(&self, t: Ty, i: u8) -> bool {
         match t {
             Ty::Param(j) => j == i,
             Ty::Array(x, n) => n.checked_sub(CONST_LEN_BASE) == Some(i as _) || self.names_param(*x, i),
