@@ -2895,7 +2895,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["from_str", "FromStr"]);
     }
     if (need.contains("FromStr") || need.contains("from_str")) && need.iter().any(|name| name.starts_with("NonZero")) {
-        need.insert("__nonzero_from_str");
+        need.extend(["__nonzero_from_str", "__exr_default"]);
     }
     if need.contains("flat_map") || need.contains("flatten") {
         need.extend(["__flat_prep", "__flat_next", "__Flat", "reverse", "pop", "take"]);
