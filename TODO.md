@@ -17,43 +17,42 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-08 15:02 UTC on `39402e0`: 215 of 273 crates build (79.4% of their downloads); 593 errors in 40 packages.
+Survey of 2026-12-08 15:53 UTC on `bd8ba1e`: 237 of 273 crates build (88.6% of their downloads); 540 errors in 32 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.3% | 5 |
-| 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 3.1% | 5 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 3 |
-| 4 | the parameter type `…` may not live long enough (it must outlive `…`) (E0310) | none yet | 1.1% | 0 |
-| 5 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
-| 6 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.6% | 0 |
-| 7 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.5% | 1 |
-| 8 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.5% | 0 |
-| 9 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.4% | 0 |
-| 10 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.4% | 0 |
-| 11 | macro `…` is not supported | none yet | 0.4% | 0 |
-| 12 | cannot move out of a shared reference: `…` takes `…` by value and `…` is not `…`… | none yet | 0.4% | 0 |
+| 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 3 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.8% | 0 |
+| 3 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
+| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.6% | 0 |
+| 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.5% | 1 |
+| 6 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
+| 7 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.4% | 0 |
+| 8 | macro `…` is not supported | none yet | 0.4% | 0 |
+| 9 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.4% | 0 |
+| 10 | unsupported expression in constant | none yet | 0.3% | 1 |
+| 11 | use of moved value: `…` (moved at N:N) | none yet | 0.3% | 0 |
+| 12 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.3% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.3% | 1 | mismatched types (to sort by cause) |
-| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 3.1% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.8% | 1 | mismatched types (to sort by cause) |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.6% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
-| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.4% | 1 | value paths zustc cannot resolve |
+| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 1 | value paths zustc cannot resolve |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.4% | 1 | E0277: std impls the prelude lacks, found as a bound |
-| T2 | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 1 | a loan kept after copying a shared-reference field through Deref |
-| T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.4% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.3% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
+| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.1% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.1% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
-| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.1% | 1 | false E0277 from recursive impls (typenum) |
+| T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
+| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.0% | 1 | false E0277 from recursive impls (typenum) |
 
-No issue yet, the next to file: the parameter type `…` may not live long enough (it must out… (1.1%); lifetime may not live long enough (`…` must outlive `…`) (0.5%); the size for values of type `…` cannot be known at compilati… (0.5%); macro `…` is not supported (0.4%); cannot move out of a shared reference: `…` takes `…` by valu… (0.4%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (0.5%); macro `…` is not supported (0.4%); cannot return a reference to a local variable: `…` is droppe… (0.4%); unsupported expression in constant (0.3%); use of moved value: `…` (moved at N:N) (0.3%).
 
 <!-- /crate-priorities -->
 
