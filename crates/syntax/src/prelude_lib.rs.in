@@ -1615,7 +1615,7 @@ impl<T> Vec<T> {
     }
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
-    pub fn splice<I>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
+    pub fn splice<I: IntoIterator<Item = T>>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
         if r.start > r.end {
             panic!("slice index starts at {} but ends at {}", r.start, r.end);
         }
