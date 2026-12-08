@@ -12894,6 +12894,7 @@ impl Program {
                 .and_then(|a| {
                     let mut sol = vec![None; a.ngen];
                     self.match_ty_exact(a.self_ty, t, &mut sol);
+                    self.solve_iterator_item(a, &mut sol);
                     Some(self.subst(a.value, &sol.into_iter().collect::<Option<Vec<Ty>>>()?))
                 })
                 .or_else(|| self.std_into_iter_assoc(t, "Item"))
