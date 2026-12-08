@@ -6653,6 +6653,25 @@ fn main() {}";
 }
 
 #[test]
+fn constructor_values_obey_sized_requirements() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    for source in [
+        "fn main() {\n    let _ = Option::<[u8]>::None;\n}",
+        "enum E<T> { Some(T), Empty }\nfn main() { let _ = E::<[u8]>::Empty; }",
+    ] {
+        let diags = check(source);
+        assert!(diags.iter().any(|d| d.line == 2 && d.msg.contains("type `[u8]` cannot be known")), "{source}\n{diags:?}");
+    }
+    for source in [
+        "enum E<T: ?Sized> { Some(Box<T>), Empty }\nfn main() { let _ = E::<[u8]>::Empty; }",
+        "struct Wrapper<T: ?Sized>(Box<T>);\nfn main() { let _: Option<Wrapper<[u8]>> = None; }",
+    ] {
+        let diags = check(source);
+        assert!(diags.is_empty(), "{source}\n{diags:?}");
+    }
+}
+
+#[test]
 fn standalone_const_and_static_need_sized_storage() {
     let valid = "struct Wide([u8]); const BYTES: &[u8] = &[1, 2]; static TEXT: &str = \"ok\"; fn main() {}";
     let diagnostics = Session::new(Options::default()).check(valid);
