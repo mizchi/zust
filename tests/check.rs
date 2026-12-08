@@ -2723,6 +2723,25 @@ fn unresolved_imports() {
 }
 
 #[test]
+fn patterns_cannot_bind_over_constants_or_constructors() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("struct wrapped(u8);\nfn main() {\n    let wrapped = 1;\n}", 3, "let bindings cannot shadow tuple structs"),
+        ("struct wrapped(u8);\nfn main() {\n    let (wrapped, _) = (1, 2);\n}", 3, "let bindings cannot shadow tuple structs"),
+        ("const C: u8 = 2;\nfn main() {\n    match 1u8 {\n        mut C => (),\n        _ => (),\n    }\n}", 4, "match bindings cannot shadow constants"),
+        ("fn main() {\n    match Some(1) {\n        None @ _ => (),\n    }\n}", 3, "match bindings cannot shadow unit variants"),
+        ("static value: u8 = 1;\nfn f(value: u8) {}\nfn main() {}", 2, "function parameters cannot shadow statics"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{diagnostics:?}");
+    }
+    let diagnostics = check("struct record { field: u8 }\nconst C: u8 = 1;\nfn main() { let record = 1; match record { C => (), _ => () } }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check("fn main() { let mut PhantomData = 1; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn qualified_const_patterns_require_resolved_paths() {
     let src = "mod known { pub mod nested { pub const KEY: i32 = 7; } }\n\
                fn main() { let _ = match 7 { crate::missing::nested::KEY => true, _ => false }; }";
@@ -5778,6 +5797,21 @@ fn an_array_length_or_a_discriminant_zustc_cannot_evaluate_is_reported_where_it_
     assert!(e.iter().any(|(l, m)| *l == 4 && m.contains("array length")), "{e:?}");
     let e = errs("enum E {\n    A,\n    B = || {},\n}\nfn main() {}\n");
     assert!(e.iter().any(|(l, _)| *l == 3), "{e:?}");
+}
+
+#[test]
+fn standard_iterator_aggregates_check_the_item_type() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, message) in [
+        ("fn main() {\n    let values: &[f64] = &[1.0];\n    let _: Vec<f64> = values.into_iter().collect();\n}", "cannot be built from an iterator over elements of type `&f64`"),
+        ("fn main() {\n    let _: i32 = [()].iter().sum();\n}", "Sum<&()>"),
+        ("fn main() {\n    let _ = [()].iter().product::<i32>();\n}", "Product<&()>"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() { let values: &[f64] = &[1.0]; let _: Vec<&f64> = values.iter().collect(); let _: Vec<f64> = values.iter().copied().collect(); let _: i32 = [1, 2].iter().sum(); let _: i32 = [1, 2].iter().product(); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]

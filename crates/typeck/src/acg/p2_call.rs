@@ -5,6 +5,16 @@ use crate::parse::{Block as PBlock, Expr, GArg, Pat, Stmt};
 use crate::program::PPath;
 use crate::types::{Ty, intern};
 
+/// These iterator items cannot give a crate its own impl of a standard aggregation
+/// trait for a primitive number or a standard vector.
+fn scalar_iterator_item(item: Ty) -> bool {
+    let item = match item {
+        Ty::Ref(_, inner) => *inner,
+        item => item,
+    };
+    item.is_int() || item.is_float() || matches!(item, Ty::Unit | Ty::Bool | Ty::Char | Ty::Str)
+}
+
 // --- 書き換えで式を作るための小さな helper ------------------------------------
 
 /// `(e)`
@@ -7505,6 +7515,9 @@ impl Cx<'_> {
         if sol.iter().any(|s| s.is_none()) && self.prog.fn_preds.contains_key(&id) {
             self.args_from_fn_preds(id, &sig, &mut sol);
         }
+        if sol.contains(&None) && sol.iter().any(|ty| matches!(ty, Some(Ty::Fn(_)))) {
+            self.prog.infer_callable_assoc_args(&sig.generics, &mut sol);
+        }
         if sol.iter().any(|s| s.is_none_or(|ty| has_hole(self.prog, ty))) {
             self.args_from_partial_bounds(&sig, &mut sol);
             // The receiver of a method from a callable blanket impl can supply
@@ -8704,6 +8717,10 @@ impl Cx<'_> {
         }
         let fits = match result {
             Ty::Box(Ty::Slice(element)) => **element == item,
+            Ty::Struct(id) if self.std_struct_name(id) == "Vec" && scalar_iterator_item(item) => {
+                let element = self.prog.structs[id as usize].args.first().copied();
+                element.is_none_or(|ty| self.prog.has_param(ty) || has_hole(self.prog, ty) || ty == item)
+            }
             Ty::Struct(id) if matches!(self.std_struct_name(id), "Rc" | "Arc") => {
                 match self.prog.structs[id as usize].args.as_slice() {
                     [Ty::Slice(element)] => **element == item,
@@ -8792,6 +8809,7 @@ impl Cx<'_> {
     fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
+        let open_args = std::mem::take(&mut self.bk.open_args);
         // (the receiver's region tree is this call's: the calls in the arguments must not take it)
         let rg_recv = if recv.is_some() { self.rg.recv.take() } else { None };
         let rg_sp = std::mem::take(&mut self.rg.call_sp);
@@ -9376,7 +9394,9 @@ impl Cx<'_> {
             let mut exp = Some(um).filter(|&t| !defer_dyn && !self.prog.has_param(t));
             // (an argument for a type parameter not known yet (`fn g<T>(x: T)`): no coercion site, so a `&mut` local
             // passed is moved, not reborrowed (E0382 when it is used after))
-            let to_param = exp.is_none() && matches!(pt, Ty::Param(_));
+            // (also one the trait's declaration takes at a type its path does not fix: `Tr::h(v)`, Cx::trait_open_args)
+            let open = open_args != 0 && i + skip < u64::BITS as usize && open_args & (1 << (i + skip)) != 0;
+            let to_param = exp.is_none() && matches!(pt, Ty::Param(_)) || open;
             if exp.is_none()
                 && let Ty::Param(param) = pt
                 && is_unsuffixed_int_lit(a)
@@ -9771,6 +9791,9 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (what the argument for a type parameter not known yet is checked against is only what inference found:
+            // `g(Box::new(v))` / `g(Some(v))` move a `&mut` place in, as at the parameter itself)
+            self.bk.hint_next = to_param;
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
@@ -9822,7 +9845,7 @@ impl Cx<'_> {
             // (without the region check, a result the signature says borrows from the argument holds the reborrow:
             // `let r = pick(x, &b); *x = 1; use(r)` is E0506)
             match (pt, self.prog.partial_subst(pt, &sol)) {
-                (Ty::Ref(m, _), _) | (_, Ty::Ref(m, _)) => {
+                (Ty::Ref(m, _), _) | (_, Ty::Ref(m, _)) if !open => {
                     if let Some(ln) = self.bk_reborrow_arg(a, m, true) {
                         if !apart && !self.rg.on && self.bk_ret_from(id, i + skip) {
                             self.bk.src(borrowck::Src::Loan(ln));
@@ -10367,12 +10390,19 @@ impl Cx<'_> {
         let r = self.resolve_call(id, &arg_tys, sol0, expected, span);
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
         let (mut target, sig) = r?;
-        if self.user_code && matches!(sig.ret, Ty::Box(Ty::Slice(_) | Ty::Str) | Ty::Struct(_))
-            && self.prog.names[id as usize] == "Iterator::collect"
+        let name = self.prog.names[id as usize].as_str();
+        if self.user_code && matches!(name, "Iterator::collect" | "Iterator::sum" | "Iterator::product")
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item"))
         {
-            if let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item")) {
-                self.check_collect_item(sig.ret, item, if span.line == 0 { rg_sp } else { span })?;
+            let at = if span.line == 0 { rg_sp } else { span };
+            if name == "Iterator::collect" {
+                self.check_collect_item(sig.ret, item, at)?;
+            } else if (sig.ret.is_int() || sig.ret.is_float()) && scalar_iterator_item(item)
+                && item != sig.ret && !matches!(item, Ty::Ref(false, ty) if *ty == sig.ret)
+            {
+                let trait_name = if name == "Iterator::sum" { "Sum" } else { "Product" };
+                return err(at, format!("the trait bound `{}: {trait_name}<{}>` is not satisfied (E0277)", self.prog.tn(sig.ret), self.prog.tn(item)));
             }
         }
         if once {

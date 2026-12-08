@@ -3210,7 +3210,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         }
         let mut before = crate::srcmap::module_attr_start(b, &toks, open - 2);
         while let Some(attribute) = attribute_before(before) {
-            if tk(attribute + 1) == b"macro_use" {
+            if crate::srcmap::is_macro_use_attr(&text[toks[attribute].2..toks[before - 1].1]) {
                 return true;
             }
             before = attribute - 1;

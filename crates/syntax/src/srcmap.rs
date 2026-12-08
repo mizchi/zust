@@ -604,7 +604,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
                 if toks[m].0 == 0 && tk(m) == b"mod" && toks[m + 1].0 == 0 && is_sym(m + 2, b';') {
                     // (with its visibility, `pub` / `pub(crate)`, and its attributes, as blank_mod_decls takes them)
                     let start = module_attr_start(b, &toks, m);
-                    let (attr, disabled, path) = attrs_before(&text, b, &toks, start, cfg);
+                    let (attr, disabled, path, _) = attrs_before(&text, b, &toks, start, cfg);
                     decls.push((name.clone(), String::from_utf8_lossy(tk(m + 1)).into_owned(), path, toks[attr].1, toks[m + 2].2, disabled));
                     m += 3;
                     continue;
@@ -756,12 +756,12 @@ fn join_disp(dir: &str, rest: &str) -> String {
 /// directories of the modules around it, outermost first (Ok: the module's name, Err: its `#[path]`)
 type Nested = Option<(usize, Vec<Result<String, String>>)>;
 
-/// The `#[path = ".."]` among the attributes that end just before token b, the first token of those attributes, and
-/// whether one of them is `#[cfg(test)]` or another `#[cfg(..)]` that does not hold
-fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, cfg: &crate::cfg::CfgSet) -> (usize, bool, Option<String>) {
+/// The first attribute token, whether the module is disabled, its `path` override, and whether it imports macros.
+fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, cfg: &crate::cfg::CfgSet) -> (usize, bool, Option<String>, bool) {
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut cfg_test = false;
     let mut path_attr: Option<String> = None;
+    let mut import_macros = false;
     while b >= 1 && is_sym(b - 1, b']') {
         let mut j = b - 1;
         while j > 0 && !is_sym(j, b'[') {
@@ -770,20 +770,21 @@ fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, 
         if j >= 1 && is_sym(j - 1, b'#') {
             let attr = &src[toks[j].1..toks[b - 1].2];
             // (`#[path = "bool.rs"]`: the file to read, relative to this file's directory)
-            apply_module_attr(&attr[1..attr.len() - 1], cfg, &mut cfg_test, &mut path_attr);
+            apply_module_attr(&attr[1..attr.len() - 1], cfg, &mut cfg_test, &mut path_attr, &mut import_macros);
             b = j - 1;
         } else {
             break;
         }
     }
-    (b, cfg_test, path_attr)
+    (b, cfg_test, path_attr, import_macros)
 }
 
 /// Apply the attributes that decide whether a module file may be read
 /// and which path it uses, including attributes expanded by cfg_attr.
-fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, path: &mut Option<String>) {
+fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, path: &mut Option<String>, import_macros: &mut bool) {
     use crate::cfg;
     let attr = cfg::trim_trivia(attr);
+    *import_macros |= is_macro_use_attr(attr);
     if let Some(inner) = attr.strip_prefix("cfg_attr").map(cfg::trim_trivia)
         .and_then(|rest| rest.strip_prefix('(')).and_then(|rest| rest.trim_end().strip_suffix(')'))
     {
@@ -792,7 +793,7 @@ fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, 
             let predicate = cfg::blank_comments(predicate);
             if cfg::cfg_check(predicate.trim()).is_ok() && cfg::cfg_holds(predicate.trim(), cfg) {
                 for attr in attrs.iter().rev() {
-                    apply_module_attr(attr, cfg, disabled, path);
+                    apply_module_attr(attr, cfg, disabled, path, import_macros);
                 }
             }
         }
@@ -807,6 +808,16 @@ fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, 
     {
         *path = Some(value);
     }
+}
+
+pub(crate) fn is_macro_use_attr(attr: &str) -> bool {
+    let is_macro_use = |item: &str| {
+        let item = crate::cfg::trim_trivia(item);
+        item.strip_prefix("r#").unwrap_or(item).strip_prefix("macro_use")
+            .is_some_and(|trailing| crate::cfg::trim_trivia(trailing).is_empty())
+    };
+    // Configuring a module may already have replaced a cfg_attr predicate with its active entries.
+    is_macro_use(attr) || (attr.contains("macro_use") && attr.contains(',') && crate::cfg::attr_entries(attr).into_iter().any(is_macro_use))
 }
 
 /// Diagnose malformed metadata in a module's written path attributes before using any path.
@@ -956,7 +967,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
             depth -= 1;
         } else if toks[k].0 == 0 && tok(k) == b"mod" && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') {
             let start = module_attr_start(s, &toks, k);
-            let (attr, disabled, mut pa) = attrs_before(src, s, &toks, start, cfg);
+            let (attr, disabled, mut pa, _) = attrs_before(src, s, &toks, start, cfg);
             if attr < start && !disabled && !inline.iter().any(|(_, _, disabled)| *disabled)
                 && !not_taken.iter().any(|&(a, e)| a <= toks[k].1 && toks[k].1 < e)
                 && src[toks[attr].1..toks[start].1].contains("path")
@@ -982,13 +993,10 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
             //  does not bring it (libc's unix/linux_like `mod linux;` beside new's `pub(crate) mod linux;`))
             // (`pub(self)` is private too)
             let private = b == k || src[toks[b].1..toks[k].1].split_whitespace().collect::<String>() == "pub(self)";
-            let (b2, cfg_test, path_attr) = attrs_before(src, s, &toks, b, cfg);
+            let (b2, cfg_test, path_attr, import_macros) = attrs_before(src, s, &toks, b, cfg);
             b = b2;
             // (`#[macro_use] mod m;`: m's macros are usable right after the declaration, so its file goes in at that
             // place, not after the file's end: serde_core's `#[macro_use] mod crate_root; crate_root!();`)
-            let import_macros = (b..k).any(|i| {
-                tok(i) == b"#" && tok(i + 1) == b"[" && tok(i + 2) == b"macro_use" && tok(i + 3) == b"]"
-            });
             let nested = nested.or_else(|| import_macros.then(|| (toks[k + 2].2, vec![])));
             for c in &mut out[toks[b].1..toks[k + 2].2] {
                 if *c != b'\n' {
@@ -1242,6 +1250,41 @@ fn main() {}
         assert!(src.contains("pub const C: u8 = 1;"), "{src}");
         assert!(!src.contains("mod child;"), "{src}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outlined_macro_use_keeps_the_local_macro_ahead_of_dependency_names() {
+        let cfg = crate::cfg::CfgSet::default();
+        for attr in [
+            "r#macro_use /* import the local macro */",
+            "cfg_attr(all(), macro_use, allow(unused_macros))",
+            "cfg_attr(all(), macro_use,)",
+            "cfg_attr(all(), cfg(all()), macro_use, allow(unused_macros))",
+        ] {
+            let main = format!("#[{attr}] mod local;\nfn main() {{ let value = report!(); }}\n");
+            let dir = tmp_crate("outlined_macro_shadow", &[
+                ("main.rs", &main),
+                ("local.rs", "macro_rules! report { () => { 42u32 }; }"),
+            ]);
+            let (source, _) = super::load_crate(&dir.join("main.rs"), "main.rs", &cfg).unwrap();
+            let dependency = "macro_rules! report { () => { 81u32 }; }";
+            let source = format!("pub mod app {{ {source} }}{} {dependency}", crate::macros::DEP_MACROS_MARKER);
+            let expanded = crate::macros::expand_with_crate_root(&source, Some(&cfg), &[], Some("app")).unwrap().unwrap();
+            assert!(expanded.contains("42u32"), "{attr}: {expanded}");
+            assert!(!expanded.contains("81u32"), "{attr}: {expanded}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn inline_raw_macro_use_keeps_the_local_macro_in_scope() {
+        let source = format!(
+            "pub mod app {{ #[r#macro_use] mod local {{ macro_rules! report {{ () => {{ 42u32 }}; }} }}\n             fn main() {{ let value = report!(); }} }}{} macro_rules! report {{ () => {{ 81u32 }}; }}",
+            crate::macros::DEP_MACROS_MARKER,
+        );
+        let expanded = crate::macros::expand_with_crate_root(&source, None, &[], Some("app")).unwrap().unwrap();
+        assert!(expanded.contains("42u32"), "{expanded}");
+        assert!(!expanded.contains("81u32"), "{expanded}");
     }
 
     /// A line below `#[macro_use] mod m;` maps back to its own line of the file: the module's body is put in place

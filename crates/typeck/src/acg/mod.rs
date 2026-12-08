@@ -3300,6 +3300,9 @@ impl Cx<'_> {
             names.push("self".to_string());
         }
         for (k, (p, _)) in f.sig.params.iter().enumerate() {
+            if self.user_code && !self.prog.has_mods && let Some(kind) = self.shadowed_pattern_item(p) {
+                return err(SP, format!("function parameters cannot shadow {kind} (E0530)"));
+            }
             names.push(param_name(k, p)?);
         }
         // (`mut x` parameters, for the borrow checker; `self` is `mut self` / `mut self: T` (not `&mut self`, whose
@@ -4226,6 +4229,12 @@ impl Cx<'_> {
             if self.gen_pending.as_ref().is_some_and(|p| p.1 >= self.scopes.len()) {
                 self.gen_pending = None;
             }
+            if self.user_code && !self.prog.has_mods && !blk.spos.is_assignment(i)
+                && let Stmt::Let(pat, _, _, _, at) = st
+                && let Some(kind) = self.shadowed_pattern_item(pat)
+            {
+                return Err(self.at(*at, format!("let bindings cannot shadow {kind} (E0530)")));
+            }
             match st {
                 // (`let None = x;`: a unit variant or a constant, a pattern to test (E0005), not a new name)
                 Stmt::Let(pat, ann_ty, init, els, let_at) if !is_simple_let(pat) || els.is_some() || self.names_variant_or_const(pat) => {
@@ -4650,6 +4659,7 @@ impl Cx<'_> {
                     self.bk.move_mut_next = ann_ty.is_none();
                     // (`let b = a;`: what the type inference found is not an annotation; not of a macro's `let`)
                     self.bk.move_mut_hint = ann_ty.is_none() && !name.starts_with("__exr_") && matches!(strip_paren(init), Expr::Path(None, _));
+                    self.bk.hint_next = ann_ty.is_none() && !name.starts_with("__exr_");
                     let ext0 = self.bk.direct.len();
                     let ext1 = self.bk.extended.len();
                     if self.bk_on() {
@@ -4874,6 +4884,8 @@ impl Cx<'_> {
                         self.bk_frame();
                     }
                     self.bk.move_mut_next = last && !*semi;
+                    // (a statement's value has no expected type: `Box::new(v);` moves a `&mut` place in)
+                    self.bk.hint_next = exp.is_none();
                     // (a statement's temporaries borrowed by its outermost call, or by an assignment (`x = &f();`: no
                     // `let` extends them): they go away at its end)
                     let ext0 = self.bk.direct.len();
