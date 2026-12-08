@@ -138,6 +138,7 @@ crate::enc_struct!(SigSyn {
     impl_of,
     has_self,
     generics,
+    argument_opaques,
     trait_of,
     has_body,
     impl_trait,

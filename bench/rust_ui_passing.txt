@@ -2082,6 +2082,7 @@ compile-fail	const-generics/unused-type-param-suggestion.rs
 check-pass	const-generics/unused_braces.rs
 check-pass	const-generics/using-static-as-const-arg.rs
 compile-fail	const-generics/wrong-normalization.rs
+compile-fail	const-ptr/out_of_bounds_read.rs
 run-pass	const-ptr/pointer-address-stability.rs
 check-pass	const_prop/const-prop-overflowing-casts.rs
 build-pass	const_prop/ice-issue-96944.rs
@@ -2210,6 +2211,7 @@ compile-fail	consts/const-eval/promoted_const_fn_fail.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
 run-pass	consts/const-eval/ptr_fragments.rs
+compile-fail	consts/const-eval/raw-pointer-ub.rs
 compile-fail	consts/const-eval/ref_to_int_match.rs
 compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
@@ -2470,6 +2472,7 @@ compile-fail	consts/non-constant-value-in-nested-const.rs
 run-pass	consts/non-scalar-cast.rs
 check-pass	consts/non-sync-references-in-const.rs
 run-pass	consts/offset_from.rs
+compile-fail	consts/offset_ub.rs
 run-pass	consts/oncecell-const-init-57781.rs
 run-pass	consts/packed_pattern.rs
 run-pass	consts/packed_pattern2.rs
@@ -2481,6 +2484,7 @@ compile-fail	consts/promoted-type-error-issue-133968.rs
 run-pass	consts/promoted_const_call4.rs
 check-pass	consts/promotion-drop-type-static-lifetime-86672.rs
 check-pass	consts/raw-ptr-const.rs
+compile-fail	consts/raw-ptr-temp-const.rs
 check-pass	consts/raw_pointer_promoted.rs
 compile-fail	consts/recursive-const-stack-overflow.rs
 compile-fail	consts/recursive-static-write.rs
@@ -3966,6 +3970,7 @@ run-pass	impl-header-lifetime-elision/path-underscore.rs
 run-pass	impl-header-lifetime-elision/ref-underscore.rs
 compile-fail	impl-header-lifetime-elision/trait-elided.rs
 run-pass	impl-header-lifetime-elision/trait-underscore.rs
+compile-fail	impl-trait/apit/impl-generic-mismatch-ab.rs
 run-pass	impl-trait/auto-trait-leakage/auto-trait-leak-rpass.rs
 compile-fail	impl-trait/bare-trait-object-return.rs
 run-pass	impl-trait/basic-trait-impl.rs
@@ -3999,6 +4004,7 @@ compile-fail	impl-trait/extra-impl-in-trait-impl.rs
 check-pass	impl-trait/fallback.rs
 compile-fail	impl-trait/feature-self-return-type.rs
 check-pass	impl-trait/fresh-lifetime-from-bare-trait-obj-114664.rs
+compile-fail	impl-trait/impl-generic-mismatch.rs
 check-pass	impl-trait/impl-subtyper.rs
 check-pass	impl-trait/impl-subtyper2.rs
 compile-fail	impl-trait/impl-trait-in-generic-param.rs
@@ -4079,6 +4085,9 @@ compile-fail	impl-trait/issues/issue-54966.rs
 check-pass	impl-trait/issues/issue-55608-captures-empty-region.rs
 check-pass	impl-trait/issues/issue-56445.rs
 check-pass	impl-trait/issues/issue-57464-unexpected-regions.rs
+compile-fail	impl-trait/issues/issue-57979-deeply-nested-impl-trait-in-assoc-proj.rs
+compile-fail	impl-trait/issues/issue-57979-impl-trait-in-path.rs
+compile-fail	impl-trait/issues/issue-57979-nested-impl-trait-in-assoc-proj.rs
 compile-fail	impl-trait/issues/issue-58956.rs
 compile-fail	impl-trait/issues/issue-62742.rs
 check-pass	impl-trait/issues/issue-65581.rs
@@ -4171,6 +4180,7 @@ check-pass	impl-trait/trait_resolution.rs
 compile-fail	impl-trait/trait_type.rs
 check-pass	impl-trait/transmute/in-defining-scope.rs
 check-pass	impl-trait/transmute/outside-of-defining-scope.rs
+compile-fail	impl-trait/type-arg-mismatch-due-to-impl-trait.rs
 compile-fail	impl-trait/type_parameters_captured.rs
 compile-fail	impl-trait/universal-mismatched-type.rs
 run-pass	impl-trait/universal_hrtb_anon.rs
