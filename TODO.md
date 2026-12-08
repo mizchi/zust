@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-08 01:00 UTC on `e1bc74d`: 235 of 273 crates build (87.9% of their downloads); 794 errors in 39 packages.
+Survey of 2026-12-08 01:49 UTC on `8b70932`: 235 of 273 crates build (87.9% of their downloads); 786 errors in 39 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -26,9 +26,9 @@ Survey of 2026-12-08 01:00 UTC on `e1bc74d`: 235 of 273 crates build (87.9% of t
 | 3 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.7% | 0 |
 | 4 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
 | 5 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.6% | 0 |
-| 6 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
-| 7 | macro `…` is not supported | none yet | 0.5% | 0 |
-| 8 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.4% | 0 |
+| 6 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
+| 7 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
+| 8 | macro `…` is not supported | none yet | 0.5% | 0 |
 | 9 | unsupported expression in constant | none yet | 0.3% | 1 |
 | 10 | use of moved value: `…` (moved at N:N) | none yet | 0.3% | 0 |
 | 11 | expected N arguments, found N | none yet | 0.3% | 0 |
@@ -49,14 +49,14 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.2% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.1% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.1% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
+| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.1% | 2 | prelude: value `_addcarry_u64` |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.0% | 1 | `**x` through a Deref impl |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 
-No issue yet, the next to file: macro `…` is not supported (0.5%); lifetime may not live long enough (`…` must outlive `…`) (0.4%); unsupported expression in constant (0.3%); use of moved value: `…` (moved at N:N) (0.3%); expected N arguments, found N (0.3%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.5%); unsupported expression in constant (0.3%); use of moved value: `…` (moved at N:N) (0.3%); expected N arguments, found N (0.3%).
 
 <!-- /crate-priorities -->
 
