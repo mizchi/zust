@@ -326,21 +326,28 @@ impl Rmeta {
 /// comment of its own is read as a mark too (the lines after it, to the next mark, as written at its line)
 pub const HOIST_MARK: &str = "/*zust:line=";
 
+fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    // Search for one uncommon byte before checking the prefix. Most prepared
+    // sources have no marks, and the single-byte search skips their bodies.
+    text.match_indices('z').filter_map(|(z, _)| {
+        let start = z.checked_sub(2)?;
+        let bytes = text.as_bytes();
+        ((start == 0 || bytes[start - 1] == b'\n') && bytes[start..].starts_with(HOIST_MARK.as_bytes())).then_some(start)
+    })
+}
+
 /// The lifted pieces that carry their original trait scope, by byte range in the prepared source.
 pub fn hoisted_trait_scopes(text: &str) -> Vec<(usize, usize, Vec<String>)> {
-    if !text.contains(lexer::HOIST_TRAIT_SCOPE) {
-        return vec![];
+    let mut marks = hoist_mark_starts(text).peekable();
+    let mut scopes = Vec::new();
+    while let Some(start) = marks.next() {
+        let end = marks.peek().copied().unwrap_or(text.len());
+        let Some((_, piece)) = text[start..end].split_once("*/") else { continue };
+        if let Some((names, _)) = lexer::hoist_trait_scope(piece) {
+            scopes.push((start, end, names.split(',').map(str::to_owned).collect()));
+        }
     }
-    let marks: Vec<_> = text.match_indices(HOIST_MARK)
-        .filter_map(|(at, _)| {
-            (at == 0 || text.as_bytes()[at - 1] == b'\n').then_some(at)
-        }).collect();
-    marks.iter().enumerate().filter_map(|(i, &start)| {
-        let end = marks.get(i + 1).copied().unwrap_or(text.len());
-        let (_, piece) = text[start..end].split_once("*/")?;
-        let (names, _) = lexer::hoist_trait_scope(piece)?;
-        Some((start, end, names.split(',').map(str::to_owned).collect()))
-    }).collect()
+    scopes
 }
 
 fn hoist_mark(line0: usize) -> String {
@@ -403,13 +410,16 @@ fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
 
 /// The hoisted items' marks of a preprocessed text: (its line, the line it was written on), in order. Empty without
 pub fn hoist_marks(text: &str) -> Vec<(usize, usize)> {
-    if !text.contains(HOIST_MARK) {
-        return vec![];
+    let mut marks = Vec::new();
+    let (mut prev, mut line) = (0, 1);
+    for start in hoist_mark_starts(text) {
+        let marker = text[start + HOIST_MARK.len()..].split('\n').next().unwrap();
+        let Some(original) = marker.split("*/").next().and_then(|n| n.parse().ok()) else { continue };
+        line += count_nl(&text.as_bytes()[prev..start]);
+        prev = start;
+        marks.push((line, original));
     }
-    text.split('\n')
-        .enumerate()
-        .filter_map(|(i, l)| Some((i + 1, l.strip_prefix(HOIST_MARK)?.split("*/").next()?.parse().ok()?)))
-        .collect()
+    marks
 }
 
 /// With hoist_marks: the line a line of a hoisted item was written on (None before every mark)
