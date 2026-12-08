@@ -2,6 +2,34 @@
 use zustc::{Options, Session};
 
 #[test]
+fn doc_attributes_validate_aliases_and_follow_lint_levels() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "#![deny(invalid_doc_attributes)]\n#[allow(invalid_doc_attributes)]\n#[doc(unknown)]\npub fn item() {}\nfn main() {}",
+        "#![deny(invalid_doc_attributes)]\n#[allow(invalid_doc_attributes)] mod nested { #[doc(unknown)] pub fn item() {} }\nfn main() {}",
+        "#![deny(invalid_doc_attributes)]\n#[cfg(any())] #[doc(unknown)] pub fn item() {}\nfn main() {}",
+        "#![deny(unused_attributes)]\n#[allow(unused_attributes)]\n#[doc(alias = \"lookup\", alias(\"lookup\"))]\npub fn item() {}\nfn main() {}",
+        "macro_rules! compile_error { ($message:literal) => { \"generated docs\" } }\n#[doc = compile_error!(\"shadowed\")] pub fn item() {}\nfn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    for (source, line, message) in [
+        ("#![deny(invalid_doc_attributes)]\n#[doc(unknown)] mod nested {}\nfn main() {}", 2, "unknown `doc` attribute"),
+        ("#![deny(invalid_doc_attributes)]\n#[cfg_attr(all(), doc(test(unknown)))] pub fn item() {}\nfn main() {}", 2, "unknown `doc(test)` attribute"),
+        ("#![allow(invalid_doc_attributes)]\n#[doc(alias(5))] pub struct Item;\nfn main() {}", 2, "expected a string literal"),
+        ("#[doc(alias = \"Item\")] pub struct Item;\nfn main() {}", 1, "same as the item's name"),
+        ("#![deny(unused_attributes)]\n#[doc(alias = \"find me\")]\n#[doc(alias(\"find me\"))] pub struct Item;\nfn main() {}", 3, "doc alias is duplicated"),
+        ("#[doc = compile_error!(\"invalid docs\")] pub fn item() {}\nfn main() {}", 1, "invalid docs"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn extern_items_are_parsed_before_configuration() {
     let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
     for (source, line, message) in [
