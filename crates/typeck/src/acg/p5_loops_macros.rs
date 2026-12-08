@@ -4672,16 +4672,30 @@ impl Cx<'_> {
                 if let Some(b) = self.blanket_const(t, None, None, &n) {
                     return b.ok();
                 }
+                let in_scope = self.traits_in_scope();
+                let crate_of = |item: u32| self.prog.item_crate.get(item as usize).copied().filter(|&id| id != u32::MAX);
+                let caller_crate = self.prog.item_of.get(self.root as usize).copied().flatten().and_then(crate_of);
                 let mut found = None;
+                let mut ambiguous = false;
                 for &ci in self.prog.const_by_last.get(&n).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    let name = &self.prog.consts[ci as usize].name;
+                    let constant = &self.prog.consts[ci as usize];
+                    let name = &constant.name;
                     let Some(head) = name.strip_suffix(n.as_str()).and_then(|x| x.strip_suffix("::")) else { continue };
                     if self.prog.trait_decls.contains(head) {
                         if self.prog.implements(t, head) {
-                            if found.is_some() {
-                                return None;
+                            let priority = if in_scope.is_some_and(|traits| traits.iter().any(|tr| tr == head)) {
+                                2
+                            } else {
+                                u8::from(caller_crate.is_some() && caller_crate == crate_of(constant.item))
+                            };
+                            match found {
+                                Some((previous, _)) if previous == priority => ambiguous = true,
+                                Some((previous, _)) if previous > priority => {}
+                                _ => {
+                                    found = Some((priority, ci));
+                                    ambiguous = false;
+                                }
                             }
-                            found = Some(ci);
                         }
                         continue;
                     }
@@ -4691,7 +4705,7 @@ impl Cx<'_> {
                         return None;
                     }
                 }
-                return found;
+                return (!ambiguous).then_some(found).flatten().map(|(_, ci)| ci);
             }
             // (a type named as written, `u8::C` / `S::C`, of a blanket impl's const: as for a type parameter's)
             if ty.is_none() && !self.prog.blanket_consts.is_empty() {
