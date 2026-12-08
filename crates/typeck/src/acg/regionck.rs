@@ -6010,12 +6010,15 @@ impl Cx<'_> {
                 for d in ds {
                     self.rg.edge(d, r, sp);
                 }
-                // (the borrow of the receiver, by the call (the borrow check's loan of it): see Rg::holders)
+                // (the borrow of the receiver, by the call (the borrow check's loan of it): see Rg::holders. Its key is
+                // the call's address with the low bit set (RECV_KEY): `&mut c.kids()` borrows the call's temporary
+                // under the call's own address)
                 if let (None, Some(c)) = (&self.rg.closure, call) {
+                    let key = c as *const Expr as usize | RECV_KEY;
                     if holders_only {
-                        self.rg.owned_borrows.push((c as *const Expr as usize, r));
+                        self.rg.owned_borrows.push((key, r));
                     } else {
-                        self.rg.reborrows.push((c as *const Expr as usize, r));
+                        self.rg.reborrows.push((key, r));
                     }
                 }
                 let mut v = vec![r];
@@ -7626,3 +7629,7 @@ fn placeholder_static_bound(prog: &Program, s: u32) -> bool {
         sig.generics.get(k as usize).is_some_and(|(n, bs)| bs.iter().any(|b| b.trim() == "'static") || sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == n && *c == R_STATIC)))
     })
 }
+
+/// The tag in the low bit of a region-check key (an `Expr`'s address, which is aligned) that marks the borrow of a
+/// method call's receiver, apart from a borrow of the call's result under the same address
+pub(crate) const RECV_KEY: usize = 1;
