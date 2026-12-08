@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-08, 4bfceca<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-08, 3587418<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -44,7 +44,7 @@ same run.
 | consts | <!-- ui:consts -->91.6% (250 / 273) | <!-- cf:consts -->67.8% (166 / 245) | heap values, generic `const fn`; a const of a generic impl (`const C: Option<T> = None`) takes its type at each use |
 | drop | <!-- ui:drop -->84.1% (58 / 69) | <!-- cf:drop -->69.2% (9 / 13) | drops during unwinding ([drop-trait-enum](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/drop-trait-enum.rs)); a `Vec` drops its elements last to first; a plain block that is another block's tail drops its tail's temporaries at its own end (before edition 2024) |
 | traits | <!-- ui:traits -->88.4% (213 / 241) | <!-- cf:traits -->75.3% (180 / 239) | an integer literal's type taken from the bounds of an impl (`impl<T: Speak> Speak for Option<T>` with `Some(3).hi()`, [bug-7183-generics](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/bug-7183-generics.rs)); a type argument taken from the one impl a `dyn` coercion selects ([infer-struct-with-trait-object](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/infer-struct-with-trait-object.rs)); `impl<T> Tr for &T` only without functions; no coherence |
-| `macro_rules!` | <!-- ui:macros -->88.6% (124 / 140) | <!-- cf:macros -->62.3% (104 / 167) | doc comments matched as `#[doc = ..]` attributes ([macro-doc-raw-str-hashes](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/macros/macro-doc-raw-str-hashes.rs)); hygiene beyond `let`, labels and arm bindings; not every fragment kind |
+| `macro_rules!` | <!-- ui:macros -->88.6% (124 / 140) | <!-- cf:macros -->62.9% (105 / 167) | doc comments matched as `#[doc = ..]` attributes ([macro-doc-raw-str-hashes](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/macros/macro-doc-raw-str-hashes.rs)); hygiene beyond `let`, labels and arm bindings; not every fragment kind |
 | unions | <!-- ui:union -->88.5% (23 / 26) | <!-- cf:union -->76.7% (23 / 30) | `repr(packed)` |
 | const generics | <!-- ui:const-generics -->82.2% (83 / 101) | <!-- cf:const-generics -->76.7% (99 / 129) | `generic_const_exprs`; `type_name` of a const generic instance ([const-generic-type_name](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/const-generics/const-generic-type_name.rs)) |
 | generic associated types | <!-- ui:generic-associated-types -->100.0% (45 / 45) | <!-- cf:generic-associated-types -->82.0% (50 / 61) | |
@@ -71,7 +71,7 @@ alias); let chains, also in match guards; inline `const { .. }`, `&raw const` / 
 | impl methods against the trait's declaration: parameter count (E0050), kind of receiver (E0053) | — | |
 | unreachable match arms under `#![deny(unreachable_patterns)]`; array patterns of the wrong length (E0527, E0528) | — | |
 | coherence, bounds of blanket impls, dyn compatibility (E0038), the bindings of `dyn Tr<A = T>` against the associated type's bounds | — | done only when T is a primitive, `str` or a struct name |
-| lints and warnings | lint <!-- cf:lint -->61.5% (128 / 208) | most lints are not implemented |
+| lints and warnings | lint <!-- cf:lint -->62.5% (130 / 208) | most lints are not implemented |
 | editions | — | 2015-only errors |
 
 ## Runtime and std
@@ -133,19 +133,19 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 61 | [const-eval-array-len-in-impl.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval-array-len-in-impl.rs), [const-eval/const-pointer-values-in-various-types.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval/const-pointer-values-in-various-types.rs), [const-eval/const_let.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval/const_let.rs) |
 | check | array length must be a literal or a const | 4 | [const_let_assign3.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const_let_assign3.rs), [control-flow/feature-gate-const-if-match.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/control-flow/feature-gate-const-if-match.rs), [issue-66342.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/issue-66342.rs) |
-| fail, wrong line | array length must be a literal or a const | 3 | [const-mut-refs/issue-76510.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-mut-refs/issue-76510.rs), [long-constant-evaluation-cause-dead-code.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/long-constant-evaluation-cause-dead-code.rs), [promoted_running_out_of_memory_issue-130687.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/promoted_running_out_of_memory_issue-130687.rs) |
+| fail, wrong line | array length must be a literal or a const | 4 | [const-eval/issue-52475.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval/issue-52475.rs), [const-mut-refs/issue-76510.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-mut-refs/issue-76510.rs), [long-constant-evaluation-cause-dead-code.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/long-constant-evaluation-cause-dead-code.rs) |
 | check | unsupported expression in constant | 2 | [associated_const_generic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/associated_const_generic.rs), [const-eval/duration_conversion.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval/duration_conversion.rs) |
-| fail, timeout | timeout | 2 | [const-eval/issue-52475.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/const-eval/issue-52475.rs), [recursive-block.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/recursive-block.rs) |
 | run | in static `…`: unsupported statement in a const fn | 2 | [locals-in-const-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/locals-in-const-fn.rs), [promotion-mutable-ref.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/promotion-mutable-ref.rs) |
-| | 27 other reasons | 28 | |
+| run | unsupported path in constant | 2 | [assoc-const.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/assoc-const.rs), [issue-44255.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/consts/issue-44255.rs) |
+| | 27 other reasons | 27 | |
 
 </details>
 
-<details><summary><code>lint</code>: 100 failing (pass tests 224 / 244 · compile-fail 128 / 208)</summary>
+<details><summary><code>lint</code>: 98 failing (pass tests 224 / 244 · compile-fail 130 / 208)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
-| fail | accepted: no error reported | 66 | [anonymous-reexport.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/anonymous-reexport.rs), [c-void-returns.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/c-void-returns.rs), [crate_level_only_lint.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/crate_level_only_lint.rs) |
+| fail | accepted: no error reported | 64 | [anonymous-reexport.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/anonymous-reexport.rs), [c-void-returns.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/c-void-returns.rs), [crate_level_only_lint.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/crate_level_only_lint.rs) |
 | check | no method `…` on type `…` | 3 | [dead-code/trait-impl.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/dead-code/trait-impl.rs), [non-local-defs/generics.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/non-local-defs/generics.rs), [unused_import_warning_issue_45268.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/unused_import_warning_issue_45268.rs) |
 | check | mismatched types: expected `…`, found `…` | 2 | [trivial-casts-dyn-any-issue-148219.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/trivial-casts-dyn-any-issue-148219.rs), [unused/unused-allocation-box-ref-issue-151846.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/unused/unused-allocation-box-ref-issue-151846.rs) |
 | check | no method named `…` found for `…` | 2 | [for_loop_over_fallibles.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/for_loop_over_fallibles.rs), [issue-112489.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/issue-112489.rs) |
@@ -169,7 +169,7 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>macros</code>: 79 failing (pass tests 124 / 140 · compile-fail 104 / 167)</summary>
+<details><summary><code>macros</code>: 78 failing (pass tests 124 / 140 · compile-fail 105 / 167)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
@@ -179,7 +179,7 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | expected an item (found `…`) | 2 | [issue-54441.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/macros/issue-54441.rs), [reparse-expr-issue-139495.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/macros/reparse-expr-issue-139495.rs) |
 | fail, wrong line | no method `…` on type `…` | 2 | [issue-25385.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/macros/issue-25385.rs), [macro-backtrace-invalid-internals.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/macros/macro-backtrace-invalid-internals.rs) |
 | run | cannot infer type parameter `…` | 2 | [colorful-write-macros.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/macros/colorful-write-macros.rs), [try-macro.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/macros/try-macro.rs) |
-| | 33 other reasons | 34 | |
+| | 32 other reasons | 33 | |
 
 </details>
 
