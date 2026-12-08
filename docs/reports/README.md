@@ -223,3 +223,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-07 | [Real-world apps under four build tools: zago, cargo, forge (and blaze)](2026-12-07-05-realworld-tools.md) |
 | 2026-12-08 | [Region (lifetime) checking, part 117: precise capturing lists, the `impl Trait` capture lints, and calls of results that name an elided lifetime](2026-12-08-01-region-check-117.md) |
 | 2026-12-08 | [Region (lifetime) checking, part 118: closures as the hidden type of `impl Fn` results, `use<..>` lists in every edition, and calls of results whose hidden type holds no reference](2026-12-08-02-region-check-118.md) |
+| 2026-12-08 | [Region (lifetime) checking, part 119: values read through `&'static` fields of what a parameter points to, and placeholder checks of generic fns whose closures call methods of their bounds](2026-12-08-03-region-check-119.md) |
