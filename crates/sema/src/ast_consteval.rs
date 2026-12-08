@@ -594,21 +594,76 @@ fn const_variant(prog: &Program, sid: u32, path: &Path) -> Option<usize> {
     prog.structs[sid as usize].variants.iter().position(|variant| variant.name == *name)
 }
 
+/// Storage whose bytes may be uninitialized, including its alignment fields.
+fn const_byte_storage(prog: &Program, ty: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Unit | Ty::Array(_, 0) => true,
+        Ty::Array(Ty::Struct(sid), _) => {
+            prog.struct_index.get("MaybeUninit") == Some(&prog.base_of(*sid))
+                && prog.is_prelude_ty(Ty::Struct(*sid))
+                && prog.structs[*sid as usize].args == [Ty::U8]
+        }
+        Ty::Struct(sid) => {
+            let definition = &prog.structs[sid as usize];
+            let base = &prog.structs[prog.base_of(sid) as usize];
+            !definition.is_enum && !prog.unions.contains(&base.name)
+                && definition.fields.iter().all(|(_, field, _)| const_byte_storage(prog, *field, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn const_transmute_storage(prog: &Program, e: &Expr, target: Ty, depth: u32) -> Option<R<DataVal>> {
+    let Expr::Call(function, args) = e else { return None };
+    let (Expr::Path(None, path), [source]) = (strip_parens(function), args.as_slice()) else { return None };
+    if path.segs.last().is_none_or(|method| !method.args.is_empty()) {
+        return None;
+    }
+    let intrinsic = prog.fn_by_p(&crate::program::PPath::of(path), None)
+        .is_some_and(|id| prog.names[id as usize] == "__core_transmute");
+    if !intrinsic || !const_byte_storage(prog, target, 0) {
+        return None;
+    }
+    let Expr::Path(None, source_path) = strip_parens(source) else { return None };
+    let source_def = &prog.consts[*prog.const_index.get(ident(source_path)?)? as usize];
+    if source_def.stat.is_some() {
+        return None;
+    }
+    let source_ty = source_def.ty;
+    let (source_size, _) = prog.known_size_align(source_ty, 0)?;
+    let (target_size, _) = prog.known_size_align(target, 0)?;
+    if source_size != target_size {
+        return Some(Err("cannot transmute between types of different sizes (E0512)".into()));
+    }
+    Some(eval_at(prog, source, source_ty, depth + 1))
+}
+
 fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
     if depth > 64 {
         return Err("constant is too deeply nested".to_string());
     }
     let mut e = e;
+    let mut unsafe_block = false;
     // (parentheses, and a block of only its tail (`unsafe { &X }`): the expression inside)
     loop {
         match e {
             Expr::Paren(x) => e = x,
-            Expr::Block(None, _, b) if b.stmts.len() == 1 && matches!(&b.stmts[0], crate::parse::Stmt::Expr(_, false)) => {
+            Expr::Block(None, is_unsafe, b) if b.stmts.len() == 1 && matches!(&b.stmts[0], crate::parse::Stmt::Expr(_, false)) => {
+                unsafe_block |= *is_unsafe;
                 let crate::parse::Stmt::Expr(x, _) = &b.stmts[0] else { unreachable!() };
                 e = x;
             }
             _ => break,
         }
+    }
+    if unsafe_block && let Some(source) = const_transmute_storage(prog, e, ty, depth) {
+        let source = source?;
+        v.bytes[off as usize..off as usize + source.bytes.len()].copy_from_slice(&source.bytes);
+        v.relocs.extend(source.relocs.into_iter().map(|(at, target)| (off + at, target)));
+        return Ok(());
     }
     if matches!(ty, Ty::Array(..) | Ty::Struct(_))
         && let Expr::MethodCall(receiver, name, generics, args, _) = e
