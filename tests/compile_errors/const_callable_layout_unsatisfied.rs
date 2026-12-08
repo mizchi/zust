@@ -13,7 +13,7 @@ where
 
 const fn layout<F, Args, R, const N: usize>(_: F) -> usize
 where
-    F: Callable<Args, Output = R>,
+    F: Callable<Args, Output = R> + Copy,
 {
     ::core::mem::size_of::<[R; N]>()
 }

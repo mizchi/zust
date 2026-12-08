@@ -788,6 +788,7 @@ struct ConstCallableObligation {
     args: Vec<Ty>,
     assoc: usize,
     impl_args: Vec<Ty>,
+    static_return: Option<Ty>,
 }
 
 #[derive(Clone)]
@@ -3039,7 +3040,8 @@ impl Program {
         if !p.const_pointer_layouts.is_empty() || !p.const_callable_fns.is_empty() {
             for (name, signature) in sums[..user.min(sums.len())].iter().flat_map(|sm| &sm.fns) {
                 if signature.impl_of.is_none() && signature.trait_of.is_none() && signature.generics.is_empty()
-                    && !signature.is_extern && !signature.foreign_abi && !signature.is_unsafe && signature.regions.is_none()
+                    && !signature.is_extern && !signature.foreign_abi && !signature.is_unsafe
+                    && (signature.regions.is_none() || !p.const_callable_fns.is_empty())
                 {
                     p.early_const_fn_items.insert(name.clone(), signature.clone());
                 }
@@ -10364,6 +10366,10 @@ impl Program {
         let item = self.early_const_fn_items.get(&item_name.name)?;
         let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
         let ret = self.resolve(&item.ret).ok()?;
+        let static_return = self.callable_static_return(&params, ret, item.regions.as_deref());
+        if item.regions.is_some() && static_return.is_none() {
+            return None;
+        }
         let callback = Ty::Fn(intern_fn(FnTy { params, ret }));
         if self.has_param(callback) || ret.is_unsized() {
             return None;
@@ -10397,7 +10403,9 @@ impl Program {
             return None;
         }
         let args = inferred.into_iter().collect::<Option<Vec<_>>>()?;
-        let obligation = ConstCallableObligation { helper: function.name.clone(), args: args.clone(), assoc, impl_args };
+        let obligation = ConstCallableObligation {
+            helper: function.name.clone(), args: args.clone(), assoc, impl_args, static_return,
+        };
         if self.const_callable_traits_ready {
             self.check_const_callable_obligation(&obligation).ok()?;
         } else {
@@ -10483,10 +10491,16 @@ impl Program {
         let layout = &self.const_callable_fns[&obligation.helper];
         let def = &self.assocs[obligation.assoc];
         let generics = &layout.signature.generics;
+        let (parameter, bounds) = &generics[layout.callback];
+        // The const body discards the argument. This has to be valid for the
+        // generic declaration, regardless of the item passed by this caller.
+        if self.user_traits.contains("Copy")
+            || !bounds.iter().any(|bound| self.bound_implies(bound, &["Copy"], false, 0))
+        {
+            return Err(format!("destructor of `{parameter}` cannot be evaluated at compile-time (E0493)"));
+        }
         let names: Vec<_> = generics.iter().map(|(name, _)| name.as_str()).collect();
-        let Ty::Fn(callback) = obligation.args[layout.callback] else { return Err(error()) };
-        let static_return = callback.params.iter().all(|&ty| self.types_without_lifetimes(ty, 0))
-            .then_some(callback.ret);
+        let static_return = obligation.static_return;
         if !self.tdb.callable_impl_holds(self, def, &obligation.impl_args, static_return) {
             return Err(error());
         }
@@ -10506,6 +10520,20 @@ impl Program {
             }
         }
         Ok(())
+    }
+
+    fn callable_static_return(&self, params: &[Ty], ret: Ty, regions: Option<&RSigSyn>) -> Option<Ty> {
+        // A future can capture the callback's arguments. Use its written input
+        // lifetimes before erasing them to the compiler's function-pointer shape.
+        if regions.is_some_and(|regions| !regions.lts.is_empty()) {
+            return None;
+        }
+        params.iter().enumerate().all(|(i, &ty)| {
+            match regions.and_then(|regions| regions.slots.get(i)).filter(|slots| !slots.is_empty()) {
+                Some(slots) if slots.iter().all(|&slot| slot == R_STATIC) => true,
+                _ => self.types_without_lifetimes(ty, 0),
+            }
+        }).then_some(ret)
     }
 
     pub(crate) fn types_without_lifetimes(&self, ty: Ty, depth: u32) -> bool {
@@ -10580,6 +10608,9 @@ impl Program {
             return None;
         }
         let (function, layout, item) = self.const_pointer_layout_call(path, args)?;
+        if item.regions.is_some() {
+            return None;
+        }
         let count = self.const_layout_count(&function.args[layout.count], depth)?;
         let names: Vec<_> = layout.signature.generics.iter().map(|(name, _)| name.as_str()).collect();
         let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;

@@ -775,12 +775,18 @@ async fn task(value: u32) {
     println!("{value}");
 }
 
+#[embassy_executor::task]
+async fn borrowed(message: &'static str) {
+    println!("{message}");
+}
+
 fn main() {
     let first = task(1).expect("first task slot");
     let second = task(2).expect("second task slot");
     assert!(matches!(task(3), Err(embassy_executor::SpawnError::Busy)));
     core::mem::forget(first);
     core::mem::forget(second);
+    core::mem::forget(borrowed("static task").expect("static borrow task slot"));
     println!("two task slots");
 }
 "#),
