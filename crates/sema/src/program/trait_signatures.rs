@@ -99,8 +99,10 @@ impl Program {
             let declaration = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, sig)| sig);
             let implementation = sums[ii].fns.first().map(|(_, sig)| sig);
             let differs = |a, b| self.signature_type_differs(self.subst(a, args), b, &method.generics, 0);
+            let same_concrete = |a, b| a == b && !self.has_param(a);
             let parameters = decl.params.iter().zip(&method.params).enumerate().skip(usize::from(decl.has_self));
             for (i, (&a, &b)) in parameters {
+                if same_concrete(a, b) { continue; }
                 // Substitution can normalize an associated type using another impl of the
                 // trait on the same Self type. Check structural differences only where the
                 // written signature leaves no projection to select.
@@ -108,6 +110,10 @@ impl Program {
                 if !projects(declaration) && !projects(implementation) && differs(a, b) {
                     return Err(signature_error(line, &format!("p{i}"), name, tr));
                 }
+            }
+            let nested_opaque = |sig: Option<&crate::types::SigSyn>| sig.is_some_and(|s| matches!(&s.ret, TySyn::App(tag, _) if tag == OPAQUE_NESTED));
+            if same_concrete(decl.ret, method.ret) && !nested_opaque(declaration) && !nested_opaque(implementation) {
+                continue;
             }
             let return_shape = |signature: &FnSig, written: Option<&crate::types::SigSyn>| match written.map(|sig| &sig.ret) {
                 Some(ret) if syn_has_assoc(ret) => None,
