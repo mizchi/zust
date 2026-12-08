@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-08, e6875fb<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-08, e6f5c20<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -36,7 +36,7 @@ same run.
 | imports, `use` | <!-- ui:imports -->93.2% (82 / 88) | <!-- cf:imports -->67.5% (85 / 126) | |
 | statics: ints, floats, raw pointers, fn pointers, `const fn` calls | <!-- ui:statics -->100.0% (20 / 20) | <!-- cf:statics -->83.3% (15 / 18) | |
 | structs, `..base` (field by field) | <!-- ui:structs,structs-enums -->93.3% (83 / 89) | <!-- cf:structs,structs-enums -->95.4% (62 / 65) | |
-| parser | <!-- ui:parser -->94.9% (94 / 99) | <!-- cf:parser -->92.0% (694 / 754) | |
+| parser | <!-- ui:parser -->94.9% (94 / 99) | <!-- cf:parser -->92.2% (695 / 754) | |
 | closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->91.1% (175 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->87.1% (122 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
 | derives: `Debug`, `Clone`, `Copy`, `PartialEq`/`Eq`, `PartialOrd`/`Ord`, `Hash`, `Default` | <!-- ui:derives,deriving -->97.7% (43 / 44) | <!-- cf:derives,deriving -->80.0% (36 / 45) | |
 | associated types | <!-- ui:associated-types -->93.0% (133 / 143) | <!-- cf:associated-types -->75.4% (86 / 114) | |
@@ -183,11 +183,11 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>parser</code>: 65 failing (pass tests 94 / 99 · compile-fail 694 / 754)</summary>
+<details><summary><code>parser</code>: 64 failing (pass tests 94 / 99 · compile-fail 695 / 754)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
-| fail | accepted: no error reported | 22 | [assoc/assoc-const-underscore-semantic-fail.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/assoc/assoc-const-underscore-semantic-fail.rs), [attribute/attr-pat-struct-rest.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/attribute/attr-pat-struct-rest.rs), [attribute/properly-recover-from-trailing-outer-attribute-in-body-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/attribute/properly-recover-from-trailing-outer-attribute-in-body-2.rs) |
+| fail | accepted: no error reported | 21 | [assoc/assoc-const-underscore-semantic-fail.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/assoc/assoc-const-underscore-semantic-fail.rs), [attribute/attr-pat-struct-rest.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/attribute/attr-pat-struct-rest.rs), [attribute/properly-recover-from-trailing-outer-attribute-in-body-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/attribute/properly-recover-from-trailing-outer-attribute-in-body-2.rs) |
 | fail, wrong line | expected `…` (found `…`) | 7 | [bare-struct-body.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/bare-struct-body.rs), [bounds-type-where.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/bounds-type-where.rs), [issues/diagnostics-parenthesized-type-arguments-issue-120892-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-1.rs) |
 | fail, wrong line | unterminated item in impl block | 4 | [default-unmatched-assoc.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/default-unmatched-assoc.rs), [macro/trait-non-item-macros.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/macro/trait-non-item-macros.rs), [removed-syntax/removed-syntax-static-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/removed-syntax/removed-syntax-static-fn.rs) |
 | fail, wrong line | expected a literal (`…`, `…`, `…`, etc.) here, found expression | 3 | [attribute/attr-missing-comma.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/attribute/attr-missing-comma.rs), [attribute/properly-recover-from-trailing-outer-attribute-in-body-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/attribute/properly-recover-from-trailing-outer-attribute-in-body-1.rs), [issues/issue-118531-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/parser/issues/issue-118531-ice.rs) |
@@ -327,13 +327,13 @@ at no annotated line. Each reason links to some of the tests.
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
-| fail | accepted: no error reported | 11 | [generic-in-path.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/generic-in-path.rs), [manually-drop-dangling-ref.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/manually-drop-dangling-ref.rs), [non-constant-in-const-path.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/non-constant-in-const-path.rs) |
+| fail | accepted: no error reported | 10 | [generic-in-path.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/generic-in-path.rs), [manually-drop-dangling-ref.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/manually-drop-dangling-ref.rs), [non-constant-in-const-path.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/non-constant-in-const-path.rs) |
 | run | mismatched types: expected `…`, found `…` | 3 | [issue-22546.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/issue-22546.rs), [move-ref-patterns/move-ref-patterns-dynamic-semantics.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/move-ref-patterns/move-ref-patterns-dynamic-semantics.rs), [usefulness/issue-30240-rpass.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/issue-30240-rpass.rs) |
 | fail, wrong line | mismatched types: expected `…`, found `…` | 2 | [usefulness/slice-pattern-const-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/slice-pattern-const-2.rs), [usefulness/slice-pattern-const.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/slice-pattern-const.rs) |
 | fail, wrong line | unsupported type | 2 | [usefulness/issue-119493-type-error-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/issue-119493-type-error-ice.rs), [usefulness/issue-119778-type-error-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/issue-119778-type-error-ice.rs) |
 | check | cannot find value `…` (unsupported path) | 1 | [issue-88074-pat-range-type-inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/issue-88074-pat-range-type-inference.rs) |
 | check | mismatched types: expected `…`, found `…` | 1 | [slice-array-infer.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/slice-array-infer.rs) |
-| | 10 other reasons | 10 | |
+| | 11 other reasons | 11 | |
 
 </details>
 
@@ -462,20 +462,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>array-slice-vec</code>: 13 failing (pass tests 48 / 58 · compile-fail 17 / 20)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| run | mismatched types: expected `…`, found `…` | 3 | [subslice-patterns-const-eval-match.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/subslice-patterns-const-eval-match.rs), [subslice-patterns-const-eval.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/subslice-patterns-const-eval.rs), [vec-tail-matching.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/vec-tail-matching.rs) |
-| run | run: panicked: Oh no | 3 | [box-of-array-of-drop-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/box-of-array-of-drop-1.rs), [box-of-array-of-drop-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/box-of-array-of-drop-2.rs), [nested-vec-3.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/nested-vec-3.rs) |
-| fail | accepted: no error reported | 2 | [issue-69103-extra-binding-subslice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/issue-69103-extra-binding-subslice.rs), [match_arr_unknown_len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/match_arr_unknown_len.rs) |
-| build | cannot find constant `…` | 1 | [large-zst-array-compilation-time-68010.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/large-zst-array-compilation-time-68010.rs) |
-| check | no method named `…` found for `…` | 1 | [infer_array_len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/infer_array_len.rs) |
-| fail, wrong line | cannot find constant `…` | 1 | [suggest-array-length.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/suggest-array-length.rs) |
-| | 2 other reasons | 2 | |
-
-</details>
-
 <details><summary><code>associated-consts</code>: 13 failing (pass tests 27 / 31 · compile-fail 17 / 26)</summary>
 
 | kind | reason | tests | examples |
@@ -486,6 +472,20 @@ at no annotated line. Each reason links to some of the tests.
 | check | cannot find type `…` | 1 | [associated-const-trait-bound.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-consts/associated-const-trait-bound.rs) |
 | fail, wrong line | N:N: in constant `…`: N:N: cannot find value `…` (unsupported path) | 1 | [associated-const-no-item.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-consts/associated-const-no-item.rs) |
 | fail, wrong line | cycle detected when const-evaluating `…` (E0391) | 1 | [issue-24949-assoc-const-static-recursion-trait-default.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-consts/issue-24949-assoc-const-static-recursion-trait-default.rs) |
+
+</details>
+
+<details><summary><code>array-slice-vec</code>: 12 failing (pass tests 48 / 58 · compile-fail 18 / 20)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| run | mismatched types: expected `…`, found `…` | 3 | [subslice-patterns-const-eval-match.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/subslice-patterns-const-eval-match.rs), [subslice-patterns-const-eval.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/subslice-patterns-const-eval.rs), [vec-tail-matching.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/vec-tail-matching.rs) |
+| run | run: panicked: Oh no | 3 | [box-of-array-of-drop-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/box-of-array-of-drop-1.rs), [box-of-array-of-drop-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/box-of-array-of-drop-2.rs), [nested-vec-3.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/nested-vec-3.rs) |
+| build | cannot find constant `…` | 1 | [large-zst-array-compilation-time-68010.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/large-zst-array-compilation-time-68010.rs) |
+| check | no method named `…` found for `…` | 1 | [infer_array_len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/infer_array_len.rs) |
+| fail | accepted: no error reported | 1 | [match_arr_unknown_len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/match_arr_unknown_len.rs) |
+| fail, wrong line | cannot find constant `…` | 1 | [suggest-array-length.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/suggest-array-length.rs) |
+| | 2 other reasons | 2 | |
 
 </details>
 

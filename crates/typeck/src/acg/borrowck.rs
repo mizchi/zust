@@ -91,6 +91,10 @@ pub enum Ev {
     Bind(u32, bool),
     /// The local goes out of scope
     Dead(u32, Sp),
+    /// A constant initializer or const fn bound an enum whose value is known.
+    ConstValue(u32, super::const_drop::ConstValue),
+    /// A return leaves the function's outer scope, including its parameters.
+    ConstExit,
     Acc(BPlace, Acc, Sp),
     /// The local now holds exactly these loans (assignment of the whole local)
     Def(u32, Vec<Src>),
@@ -2348,7 +2352,7 @@ impl Bk {
                     }
                 }
                 // (checked in the pre-pass, in the order the events are made)
-                Ev::Guard(_) => {}
+                Ev::Guard(_) | Ev::ConstValue(..) | Ev::ConstExit => {}
                 Ev::HoldThrough(l, srcs) => {
                     let ls = self.resolve(srcs, st);
                     let targets: Vec<u32> = st.held(*l).iter().map(|&ln| &self.loans[ln as usize].place).filter(|p| p.owned_len() == p.proj.len()).map(|p| p.local).collect();
@@ -5981,6 +5985,28 @@ impl Cx<'_> {
         }
     }
 
+    pub(super) fn bk_const_move_source(&self, expr: &Expr) -> Option<u32> {
+        let Expr::Path(None, path) = strip_paren(expr) else { return None };
+        self.bk_local_of(super::ident_of(path)?)
+    }
+
+    pub(super) fn bk_const_variant(&mut self, name: &str, init: &Expr, source: Option<u32>) {
+        use super::const_drop::{ConstValue, enum_value, written_variant_drops};
+
+        let Some(local) = self.bk_local_of(name) else { return };
+        let ty = self.bk.locals[local as usize].ty;
+        if !enum_value(self.prog, ty) {
+            return;
+        }
+        if let Some(from) = source
+            && self.bk.locals[from as usize].ty == ty && !self.bk.locals[from as usize].copy
+        {
+            self.bk_ev(Ev::ConstValue(local, ConstValue::MovedFrom(from)));
+        } else if let Some(drops) = written_variant_drops(self.prog, ty, init, |name| self.lookup(name).is_some()) {
+            self.bk_ev(Ev::ConstValue(local, ConstValue::Variant(drops)));
+        }
+    }
+
     /// `left = value` (after the value is computed)
     pub(crate) fn bk_assign(&mut self, left: &Expr, srcs: &[Src]) {
         if !self.bk_on() {
@@ -6589,7 +6615,14 @@ impl Cx<'_> {
             hb.dedup_by_key(|x| x.0);
             bk.held_by = hb;
         }
-        let r = bk.check(self.b.n_blocks(), self.rg.closure.is_none());
+        let nblocks = self.b.n_blocks();
+        let r = bk.check(nblocks, self.rg.closure.is_none()).or_else(|| {
+            if self.const_fn && !self.prog.const_trait_impl {
+                let probe = self.origin.line_base as usize >= super::CONST_CHECK_LINE - 1;
+                return super::const_drop::check(self.prog, &bk, nblocks, probe);
+            }
+            None
+        });
         self.bk = bk;
         match r {
             Some(e) => Err(self.at(e.sp, e.msg)),

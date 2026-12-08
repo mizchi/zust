@@ -160,7 +160,7 @@ pub const PRELUDE_LINE: u32 = 49152;
 
 /// The first line of the fns that `zustc check` adds to read the program's constants (const_check_item): past every
 /// line of a program and its prelude, and under 2^20 (an error's line is kept in 20 bits)
-pub const CONST_CHECK_LINE: usize = 1_000_000;
+pub use acg::CONST_CHECK_LINE;
 
 /// `s` with its comments (`//..` to the line's end, `/* .. */`) as spaces, its newlines and length kept; strings and chars
 /// skipped
@@ -495,14 +495,19 @@ fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>,
     let marks: std::cell::OnceCell<Vec<(usize, usize)>> = std::cell::OnceCell::new();
     let written = |l: usize| crate::prep::hoisted_at(marks.get_or_init(|| crate::prep::hoist_marks(src)), l).unwrap_or(l);
     // (nor one with a `return`, which would return from the fn: E0572 in a constant)
-    let items_inside = ["fn ", "struct ", "enum ", "union ", "impl ", "trait ", "mod ", "use ", "static ", "const ", "macro_rules", "type ", "return"];
+    let items_inside = ["fn ", "struct ", "enum ", "union ", "impl ", "trait ", "mod ", "use ", "static ", "const ", "macro_rules", "type "];
     // (its comments blanked; `*const T` is a type, no item)
     // (nor one that casts to a raw pointer of an inferred type, `as *mut _`, whose inference zustc's casts may get wrong)
     let defines_items = |e: &str| {
         let b = blank_comments(e).replace("*const ", "*");
         let tight: String = b.chars().filter(|c| !c.is_whitespace()).collect();
         let infer_cast = ["as*_", "as*mut_"].iter().any(|k| tight.match_indices(k).any(|(i, _)| !tight[i + k.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')));
-        infer_cast || items_inside.iter().any(|k| b.contains(k))
+        let returns = b.match_indices("return").any(|(i, keyword)| {
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            !b[..i].chars().next_back().is_some_and(ident)
+                && !b[i + keyword.len()..].chars().next().is_some_and(ident)
+        });
+        infer_cast || returns || items_inside.iter().any(|k| b.contains(k))
     };
     for it in items {
         if !matches!(it.kind, ItemKind::Normal) {
@@ -2250,10 +2255,23 @@ impl Session {
         }
         // (the modules `src0` declares, read at the first attribute path that asks)
         let declared_mods = std::cell::OnceCell::new();
+        let extern_lints = std::cell::OnceCell::new();
         for (i, it) in items[..user_src].iter().enumerate() {
             let head = src.get(it.start..it.end).unwrap_or("");
             // (and an extern block's items: `extern "C" { #[unsafe(ffi_const)] fn f(); }`)
-            let ext = extern_block(head.as_bytes(), 0);
+            let ext_body = extern_block_body(head.as_bytes(), 0);
+            let ext = ext_body.is_some();
+            let attrs_end = head.starts_with('#').then(|| leading_attrs(head).len());
+            let foreign_at = ext_body.map(|body| (0, body)).or_else(|| {
+                let at = attrs_end?;
+                Some((at, extern_block_body(head.as_bytes(), at)?))
+            });
+            if let Some((at, body)) = foreign_at
+                && let Some(error) = extern_lints.get_or_init(|| ExternBlockLints::new(src0, &src[..own_end], has_attrs || item_attrs))
+                    .check(it, head, at, body, item_edition(i), &marks, &self.ctx)
+            {
+                return Err(error);
+            }
             if ext || head.starts_with('#') {
                 // (an item's outer attributes, not its body; an extern block's items are read whole)
                 let end = if ext { Some(it.end) } else { gated_attrs_len(head.as_bytes()).map(|n| it.start + n) };
@@ -2275,7 +2293,7 @@ impl Session {
             // (E0433: an outer attribute's path whose first segment is no tool and no module of the crate's
             // (`#[foo::bar]`), or a module's that has no such attribute (`#[existent::nonexistent]`))
             if head.starts_with("#[") {
-                if let Some(e) = attr_path_error(&src, src0, &declared_mods, it.start, leading_attrs(head).len(), it.line) {
+                if let Some(e) = attr_path_error(&src, src0, &declared_mods, it.start, attrs_end.unwrap_or(0), it.line) {
                     return Err(e);
                 }
             }
@@ -7263,6 +7281,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     }
     let unused_attributes_denied = parens::denied(unused_levels);
     let around = std::cell::OnceCell::new();
+    let mangling_scopes = std::cell::OnceCell::new();
     let written_lines = std::cell::OnceCell::new();
     let hoisted = std::cell::OnceCell::new();
     let mut used_origins = FxSet::default();
@@ -7537,6 +7556,69 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                 return Some(error);
             }
         }
+        if text.contains("no_mangle")
+            && let Some(attribute) = docattrs::metadata(text, &attrs).find(|entry| {
+                let (name, input) = docattrs::name_and_input(entry);
+                name == "no_mangle" || name == "unsafe"
+                    && input.strip_prefix('(').and_then(|input| input.strip_suffix(')'))
+                        .is_some_and(|entry| docattrs::name_and_input(entry).0 == "no_mangle")
+            })
+        {
+            let declaration = &text[leading_attrs(text).len()..];
+            let header = &declaration[..declaration.find(['{', ';']).unwrap_or(declaration.len())];
+            let tokens = lexer::tokenize(header.as_bytes());
+            let keyword = crate::cfg::item_head(header.as_bytes(), &tokens, 0);
+            let token = |i| tokens.get(i).map(|&(_, start, end)| (&header[start..end], text.len() - declaration.len() + start));
+            let diagnostic = |offset, message| {
+                let pos = crate::parse::pos_at(text, offset, crate::parse::Pos { line: it.line as u32, col: 0 });
+                format!("{}:{}: {message}", pos.line, pos.col + 1)
+            };
+            let attribute_at = docattrs::offset(text, attribute);
+            match token(keyword) {
+                Some(("fn", _)) if attrs.iter().any(|&(_, name, _)| name == "panic_handler") => {
+                    return Some(diagnostic(attribute_at, "`#[no_mangle]` cannot be used on internal language items"));
+                }
+                Some(("fn" | "static", at)) => {
+                    let mut name = token(keyword + 1);
+                    if matches!(name, Some(("mut", _))) {
+                        name = token(keyword + 2);
+                    }
+                    if name.is_some_and(|(name, _)| !name.is_ascii()) {
+                        return Some(diagnostic(at, "`#[no_mangle]` requires ASCII identifier (E0754)"));
+                    }
+                }
+                Some(("const", at)) => {
+                    let lint = "no_mangle_const_items";
+                    let mut levels = parens::crate_levels_in_group(head, lint, lint, (2, false));
+                    let row = it.line + text[..at].matches('\n').count();
+                    let written_row = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row).unwrap_or(row);
+                    let lines = written_lines.get_or_init(|| {
+                        std::iter::once(0).chain(lint_source.match_indices('\n').map(|(i, _)| i + 1)).collect()
+                    });
+                    if let Some(&start) = written_row.checked_sub(1).and_then(|i| lines.get(i)) {
+                        let abs = it.start + at;
+                        let lowered_col = split[..abs].rsplit('\n').next().unwrap_or_default().chars().count();
+                        let col = map.fix_col(written_row as u32, lowered_col as u32) as usize;
+                        let written_line = lint_source[start..].split('\n').next().unwrap_or_default();
+                        let offset = written_line.char_indices().nth(col).map_or(written_line.len(), |(i, _)| i);
+                        let scopes = mangling_scopes.get_or_init(|| {
+                            parens::levels_around_in_group(lint_source, 0, lint, lint, false).unwrap_or_default()
+                        });
+                        parens::apply_surrounding(&mut levels, scopes, start + offset);
+                    }
+                    for meta in docattrs::metadata(text, &attrs) {
+                        let compact: String = blank_comments(meta).chars().filter(|c| !c.is_whitespace()).collect();
+                        if let Some((level, names)) = lint_attr_in_group(&compact, lint, lint) {
+                            parens::apply(&mut levels, level, names);
+                        }
+                    }
+                    if parens::denied(levels) {
+                        return Some(diagnostic(attribute_at, "const items should never be `#[no_mangle]`"));
+                    }
+                }
+                _ => {}
+            }
+        }
         // (an attribute on an item of a kind it does not apply to: `#[inline] struct S;`)
         let after = attrs.last().map(|&(at, _, _)| {
             let r = &text[at..];
@@ -7622,15 +7704,11 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if name == "inline" && kw == "fn" && matches!(it.kind, ItemKind::TraitMember(_)) && text.trim_end().ends_with(';') && unused_attributes_denied {
                 return Some(format!("{}:1: the `inline` attribute cannot be used on required trait methods", line()));
             }
-            // (`no_mangle` on a const: the deny-by-default `no_mangle_const_items`)
-            if name == "no_mangle" && kw == "const" {
-                return Some(format!("{}:1: const items should never be `#[no_mangle]`", line()));
-            }
             // (only a warning (`unused_attributes`) elsewhere: an error where the crate denies it)
             let warned = match name {
                 "cold" => kw != "fn",
                 "macro_use" => kw != "mod",
-                "no_mangle" => !matches!(kw, "fn" | "static"),
+                "no_mangle" => !matches!(kw, "fn" | "static" | "const"),
                 _ => false,
             };
             if warned && unused_attributes_denied {
@@ -16888,6 +16966,7 @@ impl Session {
                                     // (nor a reference to a type with a Deref, whose coercion zustc does not make)
                                     // (a cycle of constants, E0391, is the constant's too)
                                     let m = e.find("cycle detected when const-evaluating")
+                                        .or_else(|| e.find("destructor of ").filter(|_| e.ends_with("(E0493)")))
                                         .or_else(|| e.find("cannot call non-const "))
                                         .or_else(|| e.find("cannot perform non-const deref coercion"))
                                         .or_else(|| e.find("the trait bound ").filter(|&start| e[start..].contains(": const Deref")))
@@ -17079,6 +17158,12 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             errors.push(error);
             continue;
         }
+        if a.prog.has_drop && !a.prog.const_trait_impl && c.expr.contains('.') && c.expr.contains(',')
+            && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| const_tuple_drop_error(&a.prog, expr))
+        {
+            if !errors.contains(&error) { errors.push(error); }
+            continue;
+        }
         let has_op = c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
         if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
             c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
@@ -17189,15 +17274,22 @@ fn escaped_const_reference(
 /// compute that result does not keep the borrowed allocation alive.
 #[cold]
 fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
-    use crate::parse::{Pos, parse_expr, parse_expr_at, pos_at};
     if !matches!(c.ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Array(..) | Ty::Struct(_))
         || !c.expr.contains('&')
     {
         return None;
     }
     let mode = ConstValueCheck::Borrow { mutable_static: c.stat == Some(true) };
+    const_initializer_diagnostic(a, src, c, |expr| const_value_check(&a.prog, expr, c.ty, mode))
+}
+
+fn const_initializer_diagnostic(
+    a: &Analysis, src: &str, c: &crate::program::ConstDef,
+    diagnose: impl Fn(&crate::parse::Expr) -> Option<String>,
+) -> Option<String> {
+    use crate::parse::{Pos, parse_expr, parse_expr_at, pos_at};
     let expr = parse_expr(&c.expr).ok()?;
-    let diagnostic = const_value_check(&a.prog, &expr, c.ty, mode)?;
+    let diagnostic = diagnose(&expr)?;
     let (position, msg) = diagnostic.split_once(": ")?;
     let item_line = a.items[c.item as usize].line;
     if let Some(eq) = const_init_eq(src, &c.name, Some(item_line), Some(&c.expr)) {
@@ -17205,7 +17297,7 @@ fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> 
         let end = const_expression_end(src, start, b';');
         let at = pos_at(src, start, Pos { line: 1, col: 0 });
         if let Ok(expr) = parse_expr_at(&src[start..end], at)
-            && let Some(placed) = const_value_check(&a.prog, &expr, c.ty, mode)
+            && let Some(placed) = diagnose(&expr)
             && let Some((position, detail)) = placed.split_once(": ")
             && detail == msg && !position.starts_with("0:")
         {
@@ -17217,6 +17309,89 @@ fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> 
     let (line, col) = position.split_once(':')?;
     let line = item_line + line.parse::<usize>().ok()?.saturating_sub(1);
     Some(unhoist_err(a, format!("{line}:{col}: {msg}")))
+}
+
+/// Selecting a field from a tuple value leaves its other fields to be dropped.
+/// Only a tuple written here is a temporary owned by this projection.
+#[cold]
+fn const_tuple_drop_error(prog: &Program, expr: &crate::parse::Expr) -> Option<String> {
+    use crate::acg::strip_paren;
+    use crate::parse::{Expr, Stmt, expr_pos};
+    use crate::program::PPath;
+
+    fn owns_fields(prog: &Program, id: u32) -> bool {
+        let base = prog.base_of(id) as usize;
+        let name = &prog.structs[base].name;
+        !prog.unions.contains(name)
+            && !(prog.struct_item.get(base).is_some_and(|&item| item >= prog.prelude_from)
+                && matches!(crate::prelude::unrenamed(name), "ManuallyDrop" | "MaybeUninit"))
+    }
+
+    fn dropped_type(prog: &Program, value: &Expr, depth: u8) -> Option<Ty> {
+        if depth >= 12 { return None; }
+        let drop = |ty| acg::type_always_drops(prog, ty).then_some(ty);
+        let child = |x| dropped_type(prog, x, depth + 1);
+        match strip_paren(value) {
+            Expr::Path(None, path) => {
+                if let Some(def) = const_path_def(prog, path) {
+                    if def.stat.is_some() { return None; }
+                    return drop(def.ty).or_else(|| {
+                        (prog.needs_drop(def.ty)).then(|| crate::parse::parse_expr(&def.expr).ok()).flatten()
+                            .and_then(|value| dropped_type(prog, &value, depth + 1))
+                    });
+                }
+                let path = PPath::of(path);
+                if let Some(id) = prog.struct_by_p(&path, None) {
+                    let def = &prog.structs[id as usize];
+                    return (!def.is_enum && def.fields.is_empty()).then(|| drop(Ty::Struct(id))).flatten();
+                }
+                let (id, variant) = prog.variant_by_p(&path, None)?;
+                (prog.structs[id as usize].variants[variant].kind == crate::types::VariantKind::Unit)
+                    .then(|| drop(Ty::Struct(id))).flatten()
+            }
+            Expr::Struct(path, fields, _) => {
+                let path = PPath::of(path);
+                if let Some((id, _)) = prog.variant_by_p(&path, None) {
+                    return drop(Ty::Struct(id)).or_else(|| fields.iter().find_map(|(_, value)| child(value)));
+                }
+                let id = prog.struct_by_p(&path, None)?;
+                owns_fields(prog, id).then(|| drop(Ty::Struct(id)).or_else(|| fields.iter().find_map(|(_, value)| child(value)))).flatten()
+            }
+            Expr::Call(callee, args) => {
+                let Expr::Path(None, path) = strip_paren(callee) else { return None };
+                let path = PPath::of(path);
+                let id = if let Some((id, variant)) = prog.variant_by_p(&path, None) {
+                    if prog.structs[id as usize].variants[variant].kind != crate::types::VariantKind::Tuple { return None; }
+                    id
+                } else {
+                    let id = prog.struct_by_p(&path, None)?;
+                    let fields = &prog.structs[id as usize].fields;
+                    if !owns_fields(prog, id) || fields.is_empty() || fields.len() != args.len()
+                        || !fields.iter().enumerate().all(|(i, (name, _, _))| name.parse::<usize>() == Ok(i))
+                    {
+                        return None;
+                    }
+                    id
+                };
+                drop(Ty::Struct(id)).or_else(|| args.iter().find_map(|value| child(value)))
+            }
+            Expr::Tuple(fields) | Expr::Array(fields) => fields.iter().find_map(|value| child(value)),
+            _ => None,
+        }
+    }
+
+    let expr = strip_paren(expr);
+    if let Expr::Block(None, _, block) | Expr::Const(block) = expr {
+        let [Stmt::Expr(tail, false)] = block.stmts.as_slice() else { return None };
+        return const_tuple_drop_error(prog, tail);
+    }
+    let Expr::Field(base, field, _) = expr else { return None };
+    let Expr::Tuple(values) = strip_paren(base) else { return None };
+    let selected = field.parse::<usize>().ok().filter(|&index| index < values.len())?;
+    let ty = values.iter().enumerate().filter(|(index, _)| *index != selected)
+        .find_map(|(_, value)| dropped_type(prog, value, 0))?;
+    let at = expr_pos(base);
+    Some(format!("{}:{}: destructor of `{}` cannot be evaluated at compile-time (E0493)", at.line, at.col + 1, prog.tn(ty)))
 }
 
 /// Detect a direct write during static initialization when both its execution
@@ -24446,16 +24621,20 @@ fn gated_attrs_len(b: &[u8]) -> Option<usize> {
 /// An extern block starts at b[i..]: `extern "C" {` / `unsafe extern {`, not an `extern "C" fn` (whose body's macro
 /// arguments are no attributes)
 fn extern_block(b: &[u8], i: usize) -> bool {
+    extern_block_body(b, i).is_some()
+}
+
+fn extern_block_body(b: &[u8], i: usize) -> Option<usize> {
     // (most items start with neither `extern` nor `unsafe`)
     if !matches!(b.get(i), Some(b'e' | b'u')) {
-        return false;
+        return None;
     }
     let mut j = i;
     if b[j..].starts_with(b"unsafe") {
         j = skip_space(b, j + 6);
     }
     if !b[j..].starts_with(b"extern") {
-        return false;
+        return None;
     }
     j = skip_space(b, j + 6);
     // (the ABI: `"C"`, or a raw string `r"C"` / `r#"C"#`)
@@ -24474,7 +24653,112 @@ fn extern_block(b: &[u8], i: usize) -> bool {
         }
         j = skip_space(b, j + 1 + hashes);
     }
-    b.get(j) == Some(&b'{')
+    (b.get(j) == Some(&b'{')).then_some(j + 1)
+}
+
+fn extern_member_safety(body: &str) -> Option<usize> {
+    if !body.contains("safe") {
+        return None;
+    }
+    let declarations = body.trim_end().strip_suffix('}')?;
+    let bytes = declarations.as_bytes();
+    for item in lexer::split(declarations).ok()? {
+        let head = &declarations[item.start..item.end];
+        let mut pos = item.start + leading_attrs(head).len();
+        if bytes[pos..].starts_with(b"pub") {
+            pos = skip_space(bytes, pos + 3);
+            if bytes.get(pos) == Some(&b'(') {
+                pos = skip_space(bytes, pos + bytes[pos..].iter().position(|&b| b == b')')? + 1);
+            }
+        }
+        let Some(safety) = ["unsafe", "safe"].into_iter().find(|word| declarations[pos..].starts_with(word)) else { continue };
+        let after = skip_space(bytes, pos + safety.len());
+        if after > pos + safety.len()
+            && ["fn", "static"].into_iter().any(|word| {
+                declarations[after..].starts_with(word)
+                    && skip_space(bytes, after + word.len()) > after + word.len()
+            })
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+struct ExternBlockLints<'a> {
+    written: &'a str,
+    configured: &'a str,
+    missing: bool,
+    unsafe_code: bool,
+    lines: std::cell::OnceCell<Vec<usize>>,
+    migration_scopes: std::cell::OnceCell<Vec<parens::ScopedLevel>>,
+    unsafe_scopes: std::cell::OnceCell<Vec<parens::ScopedLevel>>,
+}
+
+impl<'a> ExternBlockLints<'a> {
+    fn new(written: &'a str, configured: &'a str, has_attrs: bool) -> Self {
+        let has = |lint: &str| has_attrs && (written.contains(lint) || configured.contains(lint));
+        Self {
+            written, configured,
+            missing: has("missing_unsafe_on_extern") || has("rust_2024_compatibility"),
+            unsafe_code: has("unsafe_code"),
+            lines: Default::default(), migration_scopes: Default::default(), unsafe_scopes: Default::default(),
+        }
+    }
+
+    fn check(&self, item: &SrcItem, head: &str, at: usize, body: usize, edition: u16, marks: &[(usize, usize)], ctx: &CrateCtx) -> Option<String> {
+        let unsafe_block = head[at..].starts_with("unsafe");
+        let position = |at| {
+            let line = item.line + head[..at].bytes().filter(|&b| b == b'\n').count();
+            let start = self.configured[..item.start + at].rfind('\n').map_or(0, |i| i + 1);
+            (line, self.configured[start..item.start + at].chars().count())
+        };
+        if !unsafe_block && edition >= 2024 {
+            let (line, col) = position(at);
+            return Some(format!("{line}:{}: extern blocks must be unsafe", col + 1));
+        }
+        if !unsafe_block && let Some(member) = extern_member_safety(&head[body..]) {
+            let (line, col) = position(body + member);
+            return Some(format!("{line}:{}: items in `extern` blocks without an `unsafe` qualifier cannot have safety qualifiers", col + 1));
+        }
+        if !self.missing && !self.unsafe_code {
+            return None;
+        }
+        let (line, col) = position(at);
+        if ctx.own_lines != 0 && !own_line(marks, ctx.own_lines as usize, line) {
+            return None;
+        }
+        let (lint, group, scopes, msg) = match unsafe_block {
+            true if self.unsafe_code => ("unsafe_code", "unsafe_code", &self.unsafe_scopes, "usage of an `unsafe extern` block [unsafe_code]"),
+            false if self.missing => ("missing_unsafe_on_extern", "rust_2024_compatibility", &self.migration_scopes, "extern blocks should be unsafe [missing_unsafe_on_extern]"),
+            _ => return None,
+        };
+        let mut level = parens::crate_levels_in_group(self.configured, lint, group, (0, false));
+        let written = crate::prep::hoisted_at(marks, line).unwrap_or(line);
+        let lines = self.lines.get_or_init(|| std::iter::once(0).chain(self.written.match_indices('\n').map(|(i, _)| i + 1)).collect());
+        if let Some(&start) = written.checked_sub(1).and_then(|i| lines.get(i)) {
+            let written_col = ctx.map.fix_col(written as u32, col as u32) as usize;
+            let row = self.written[start..].split('\n').next().unwrap_or_default();
+            let offset = row.char_indices().nth(written_col).map_or(row.len(), |(i, _)| i);
+            let scopes = scopes.get_or_init(|| parens::levels_around_in_group(self.written, 0, lint, group, false).unwrap_or_default());
+            parens::apply_surrounding(&mut level, scopes, start + offset);
+        }
+        for (start, inner) in [(0, false), (body, true)] {
+            let bytes = head.as_bytes();
+            let mut cursor = skip_space(bytes, start);
+            while let Some((open, _)) = attribute_open(bytes, cursor).filter(|&(_, found)| found == inner) {
+                let Some(close) = attr_close(bytes, open) else { break };
+                for entry in attr_entries(&head[open + 1..close]) {
+                    let entry: String = blank_comments(entry).chars().filter(|c| !c.is_whitespace()).collect();
+                    if let Some((set, names)) = lint_attr_in_group(&entry, lint, group) {
+                        parens::apply(&mut level, set, names);
+                    }
+                }
+                cursor = skip_space(bytes, close + 1);
+            }
+        }
+        parens::denied(level).then(|| format!("{line}:{}: {msg}", col + 1))
+    }
 }
 
 /// The index of the first byte at or after i that is not whitespace or a comment (`//..`, nested `/* .. */`)

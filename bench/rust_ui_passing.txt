@@ -724,6 +724,7 @@ compile-fail	attributes/malformed-reprs.rs
 check-pass	attributes/mixed_export_name_and_no_mangle.rs
 check-pass	attributes/mixed_export_name_and_no_mangle_2024.rs
 compile-fail	attributes/multiple-invalid.rs
+compile-fail	attributes/no-mangle-on-const-error.rs
 compile-fail	attributes/obsolete-attr.rs
 check-pass	attributes/path-inline-module.rs
 check-pass	attributes/positions/link-section.rs
@@ -1718,6 +1719,7 @@ run-pass	codegen/match-enum-range-metadata-misopt.rs
 run-pass	codegen/mono-respects-abi-alignment.rs
 run-pass	codegen/nested-enum-match-optimization-15793.rs
 build-pass	codegen/no-divide-by-zero-in-llvm-type.rs
+compile-fail	codegen/no-mangle-on-panic-handler.rs
 run-pass	codegen/output-slot-init-vs-noninit.rs
 build-pass	codegen/ref-dyn-trait-in-structs-and-enums.rs
 run-pass	codegen/rvalue-mut-ref-box-drop.rs
@@ -2161,6 +2163,7 @@ compile-fail	consts/const-eval/const-eval-overflow2.rs
 compile-fail	consts/const-eval/const-eval-overflow2b.rs
 compile-fail	consts/const-eval/const-eval-overflow2c.rs
 compile-fail	consts/const-eval/const-eval-span.rs
+compile-fail	consts/const-eval/const_let.rs
 compile-fail	consts/const-eval/const_panic-normalize-tabs-115498.rs
 compile-fail	consts/const-eval/const_panic.rs
 compile-fail	consts/const-eval/const_panic_2021.rs
@@ -2189,6 +2192,7 @@ run-pass	consts/const-eval/issue-64908.rs
 run-pass	consts/const-eval/issue-64970.rs
 check-pass	consts/const-eval/issue-70804-fn-subtyping.rs
 build-pass	consts/const-eval/issue-84957-const-str-as-bytes.rs
+compile-fail	consts/const-eval/livedrop.rs
 compile-fail	consts/const-eval/match-test-ptr-null.rs
 compile-fail	consts/const-eval/mod-static-with-const-fn.rs
 check-pass	consts/const-eval/no_lint_for_statically_known_error.rs
@@ -2344,6 +2348,7 @@ run-pass	consts/deref_in_pattern.rs
 compile-fail	consts/do-not-ice-on-field-access-of-err-type.rs
 compile-fail	consts/dont-ctfe-unsized-initializer.rs
 build-pass	consts/drop-maybe_uninit.rs
+compile-fail	consts/drop_box.rs
 build-pass	consts/empty-array-index-in-struct-init.rs
 build-pass	consts/enclosing-scope-rule.rs
 compile-fail	consts/erroneous_type_in_const_return_value.rs
@@ -5058,6 +5063,7 @@ check-pass	lint/unknown-lints/allow-unknown-unstable-lint-inline.rs
 check-pass	lint/unknown-lints/suggestions.rs
 check-pass	lint/unknown-lints/warn-unknown-unstable-lint-inline.rs
 check-pass	lint/unreachable-async-fn.rs
+compile-fail	lint/unsafe_code/unsafe-extern-blocks.rs
 compile-fail	lint/unused-borrows.rs
 check-pass	lint/unused-braces-macro-arg-issue-158747.rs
 check-pass	lint/unused-braces-while-let-with-mutable-value.rs
@@ -8006,6 +8012,7 @@ run-pass	rfcs/rfc-2421-unreserve-pure-offsetof-sizeof-alignof/offsetof-alignof-s
 compile-fail	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_forbidden.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_with_path_allowed.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_inline_nonascii_allowed.rs
+compile-fail	rfcs/rfc-2457-non-ascii-idents/no_mangle_nonascii_forbidden.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/utf8_idents.rs
 run-pass	rfcs/rfc-2497-if-let-chains/ast-lowering-does-not-wrap-let-chains.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/ast-validate-guards.rs
@@ -8071,6 +8078,8 @@ compile-fail	rust-2024/unsafe-before_exec-suggestion.rs
 compile-fail	rust-2024/unsafe-env-suggestion.rs
 compile-fail	rust-2024/unsafe-extern-blocks/safe-impl-trait.rs
 compile-fail	rust-2024/unsafe-extern-blocks/safe-trait.rs
+compile-fail	rust-2024/unsafe-extern-blocks/unsafe-extern-suggestion.rs
+compile-fail	rust-2024/unsafe-extern-blocks/unsafe-on-extern-block-issue-126756.rs
 compile-fail	rustdoc/cfg-rustdoc.rs
 compile-fail	rustdoc/check-doc-alias-attr-location.rs
 compile-fail	rustdoc/check-doc-alias-attr.rs
@@ -8210,6 +8219,7 @@ compile-fail	sized/unsized-str-in-return-expr-arg-and-local.rs
 compile-fail	span/E0046.rs
 compile-fail	span/E0072.rs
 compile-fail	span/E0204.rs
+compile-fail	span/E0493.rs
 compile-fail	span/E0539.rs
 compile-fail	span/E0805.rs
 compile-fail	span/borrowck-borrow-overloaded-auto-deref-mut.rs
@@ -8308,6 +8318,7 @@ check-pass	static/raw-ref-static-mut.rs
 run-pass	static/refer-to-other-statics-by-value.rs
 build-pass	static/static-array-shared-slice-references.rs
 compile-fail	static/static-closures.rs
+compile-fail	static/static-drop-scope.rs
 compile-fail	static/static-items-cant-move.rs
 compile-fail	static/static-lifetime-bound.rs
 compile-fail	static/static-lifetime.rs
