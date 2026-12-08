@@ -6851,12 +6851,27 @@ impl Cx<'_> {
     }
 
     /// `transmute::<T, U>`: E0512 for types of different sizes, and `&T` to `&mut T` (deny lint)
+    #[inline(never)]
     fn check_transmute(&self, from: Ty, to: Ty, span: Sp) -> R<()> {
         if self.prog.has_param(from) || self.prog.has_param(to) {
             return Ok(());
         }
         if matches!((from, to), (Ty::Ref(false, _), Ty::Ref(true, _))) {
             return err(span, "transmuting &T to &mut T is undefined behavior, even if the reference is unused");
+        }
+        // A generic body is checked with placeholders that have a provisional layout.
+        if self.prog.any_placeholder() && from != to && (self.prog.names_placeholder(from, 0) || self.prog.names_placeholder(to, 0)) {
+            let from_dependent = self.transmute_size_depends_on_parameter(from, 0);
+            let to_dependent = self.transmute_size_depends_on_parameter(to, 0);
+            if from_dependent != to_dependent || self.prog.is_placeholder_ty(from) && self.prog.is_placeholder_ty(to) {
+                return err(span, format!(
+                    "cannot transmute between types of different sizes, or dependently-sized types: `{}` to `{}` (E0512)",
+                    self.prog.tn(from), self.prog.tn(to)));
+            }
+            // The concrete instantiation supplies the sizes of layouts left unresolved here.
+            if from_dependent {
+                return Ok(());
+            }
         }
         let (a, b) = (self.prog.size_align(from).0, self.prog.size_align(to).0);
         if a != b {
@@ -6875,6 +6890,27 @@ impl Cx<'_> {
             }
         }
         Ok(())
+    }
+
+    fn transmute_size_depends_on_parameter(&self, ty: Ty, depth: u32) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match ty {
+            Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner) => self.prog.maybe_unsized(*inner) && match *inner {
+                Ty::Struct(sid) if self.prog.is_placeholder(sid) => true,
+                Ty::Struct(sid) => self.prog.structs[sid as usize].fields.last()
+                    .is_some_and(|&(_, tail, _)| self.transmute_size_depends_on_parameter(tail, depth + 1)),
+                _ => false,
+            },
+            Ty::Array(element, _) => self.transmute_size_depends_on_parameter(*element, depth + 1),
+            Ty::Struct(sid) => {
+                let def = &self.prog.structs[sid as usize];
+                def.placeholder.is_some() || def.fields.iter().chain(def.variants.iter().flat_map(|v| &v.fields))
+                    .any(|&(_, field, _)| self.transmute_size_depends_on_parameter(field, depth + 1))
+            }
+            _ => false,
+        }
     }
 
     /// Fill omitted trait arguments from the receiver's declared bound or matching default-method impl.
