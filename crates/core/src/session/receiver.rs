@@ -31,6 +31,10 @@ pub(super) fn check(prog: &Program, src: &str, items: &[SrcItem], user: usize) -
         let pointers = has("arbitrary_self_types_pointers");
         let arbitrary = pointers || has("arbitrary_self_types");
         let Some(error) = receiver_error(prog, receiver, owner, arbitrary, pointers) else { continue };
+        let item = &items[item as usize];
+        // Shorthand receivers already mean Self, even when the lowered types
+        // spell a projection in the impl header and method differently.
+        let Some(offset) = sig_part(&src[item.start..item.end], "explicit self") else { continue };
         let ty = match receiver {
             Ty::Param(slot) => sig.generics.get(slot as usize).map(|(name, _)| name.clone()).unwrap_or_else(|| prog.tn(receiver)),
             _ => crate::traits::display_ty(prog, receiver),
@@ -39,9 +43,7 @@ pub(super) fn check(prog: &Program, src: &str, items: &[SrcItem], user: usize) -
             ReceiverError::Invalid => format!("invalid `self` parameter type: `{ty}` (E0307)"),
             ReceiverError::Gated(feature) => format!("`{ty}` cannot be used as the type of `self` without the `{feature}` feature (E0658)"),
         };
-        let item = &items[item as usize];
-        let at = item.start + sig_part(&src[item.start..item.end], "self").unwrap_or_default();
-        let pos = crate::parse::pos_at(src, at, crate::parse::Pos { line: 1, col: 0 });
+        let pos = crate::parse::pos_at(src, item.start + offset, crate::parse::Pos { line: 1, col: 0 });
         return Some(format!("{}:{}: {message}", pos.line, pos.col + 1));
     }
     None
@@ -63,7 +65,7 @@ fn receiver_error(prog: &Program, mut ty: Ty, owner: Ty, arbitrary: bool, pointe
     let mut pin_pointer = false;
     let mut custom = Vec::new();
     loop {
-        if ty == owner && !pin_pointer {
+        if !pin_pointer && could_be_self(prog, ty, owner, 0) {
             return gate.map(ReceiverError::Gated);
         }
         match ty {
@@ -123,6 +125,37 @@ fn receiver_error(prog: &Program, mut ty: Ty, owner: Ty, arbitrary: bool, pointe
         custom.push(ty);
         ty = target;
         pin_pointer = false;
+    }
+}
+
+/// A receiver and its impl owner can use different representations of an
+/// associated type. Compare their known structure before rejecting a receiver.
+fn could_be_self(prog: &Program, receiver: Ty, owner: Ty, depth: u32) -> bool {
+    if receiver == owner {
+        return true;
+    }
+    if depth > 32 {
+        return false;
+    }
+    let same = |left, right| could_be_self(prog, left, right, depth + 1);
+    match (receiver, owner) {
+        (Ty::Assoc(_) | Ty::Param(HOLE), _) | (_, Ty::Assoc(_) | Ty::Param(HOLE)) => true,
+        (Ty::Struct(left), Ty::Struct(right)) if prog.base_of(left) == prog.base_of(right) => {
+            let left = &prog.structs[left as usize].args;
+            let right = &prog.structs[right as usize].args;
+            left.len() == right.len() && left.iter().zip(right).all(|(&left, &right)| same(left, right))
+        }
+        (Ty::Ref(left_mut, left), Ty::Ref(right_mut, right)) | (Ty::Ptr(left_mut, left), Ty::Ptr(right_mut, right)) => {
+            left_mut == right_mut && same(*left, *right)
+        }
+        (Ty::Array(left, left_n), Ty::Array(right, right_n)) => left_n == right_n && same(*left, *right),
+        (Ty::Box(left), Ty::Box(right)) | (Ty::Slice(left), Ty::Slice(right)) => same(*left, *right),
+        (Ty::Fn(left), Ty::Fn(right)) => {
+            left.params.len() == right.params.len()
+                && left.params.iter().zip(&right.params).all(|(&left, &right)| same(left, right))
+                && same(left.ret, right.ret)
+        }
+        _ => false,
     }
 }
 

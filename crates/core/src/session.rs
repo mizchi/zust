@@ -13145,7 +13145,8 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
         return toks.get(a).map(|t| t.1);
     }
     let parameter = part.strip_prefix('m');
-    let receiver = part == "self";
+    let explicit_receiver = part == "explicit self";
+    let receiver = part == "self" || explicit_receiver;
     let index = if receiver { 0 } else { parameter.or_else(|| part.strip_prefix('p'))?.parse::<usize>().ok()? };
     let (a, b) = *params.get(index)?;
     if parameter.is_some() {
@@ -13153,6 +13154,9 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
     }
     // (the type after the pattern's `:`, not a path's `::`; a receiver without one (`&self`), itself)
     let colon = (a..b).find(|&c| tk(c) == ":" && (c + 1 >= b || tk(c + 1) != ":") && (c == a || tk(c - 1) != ":"));
+    if explicit_receiver {
+        return colon.and_then(|colon| toks.get(colon + 1)).map(|token| token.1);
+    }
     let start = if receiver && tk(a) == "mut" { a + 1 } else { a };
     Some(toks[colon.filter(|&c| c + 1 < b).map_or(start, |c| c + 1)].1)
 }

@@ -1559,6 +1559,16 @@ impl<T> Owner<T> {
     fn owned(self: Owned<Self>) {}
     fn nested(self: &&Self) {}
 }
+trait Input { type Output; }
+struct Flatten<F, O>(F, O);
+trait Status {
+    fn status(&self);
+    fn projection(self: Pin<&Self>);
+}
+impl<F: Input> Status for Flatten<F, F::Output> {
+    fn status(&self) {}
+    fn projection(self: Pin<&Self>) {}
+}
 fn main() {}
 "#;
     let errors = check(valid);
@@ -1577,11 +1587,13 @@ fn main() {}
 "#;
     let trait_wrapper = wrapper.replace("impl S { fn invalid(self: Box<Wrapper<Self>>) {} }",
         "trait Method { fn invalid(self: Box<Wrapper<Self>>); }");
+    let invalid_projection = "trait Input { type Output; }\nstruct Flatten<F, O>(F, O);\nimpl<F: Input> Flatten<F, F::Output> {\n    fn invalid(self: Box<Flatten<u8, F::Output>>) {}\n}\nfn main() {}";
     for (source, line, message) in [
         (raw, 2, "without the `arbitrary_self_types_pointers` feature"),
         (invalid, 2, "invalid `self` parameter type: `T`"),
         (wrapper, 7, "without the `arbitrary_self_types` feature"),
         (&trait_wrapper, 7, "without the `arbitrary_self_types` feature"),
+        (invalid_projection, 4, "invalid `self` parameter type"),
     ] {
         let errors = check(source);
         assert_eq!(errors.len(), 1, "{errors:?}");
