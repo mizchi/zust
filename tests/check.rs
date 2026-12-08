@@ -2723,6 +2723,25 @@ fn unresolved_imports() {
 }
 
 #[test]
+fn patterns_cannot_bind_over_constants_or_constructors() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("struct wrapped(u8);\nfn main() {\n    let wrapped = 1;\n}", 3, "let bindings cannot shadow tuple structs"),
+        ("struct wrapped(u8);\nfn main() {\n    let (wrapped, _) = (1, 2);\n}", 3, "let bindings cannot shadow tuple structs"),
+        ("const C: u8 = 2;\nfn main() {\n    match 1u8 {\n        mut C => (),\n        _ => (),\n    }\n}", 4, "match bindings cannot shadow constants"),
+        ("fn main() {\n    match Some(1) {\n        None @ _ => (),\n    }\n}", 3, "match bindings cannot shadow unit variants"),
+        ("static value: u8 = 1;\nfn f(value: u8) {}\nfn main() {}", 2, "function parameters cannot shadow statics"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{diagnostics:?}");
+    }
+    let diagnostics = check("struct record { field: u8 }\nconst C: u8 = 1;\nfn main() { let record = 1; match record { C => (), _ => () } }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check("fn main() { let mut PhantomData = 1; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn qualified_const_patterns_require_resolved_paths() {
     let src = "mod known { pub mod nested { pub const KEY: i32 = 7; } }\n\
                fn main() { let _ = match 7 { crate::missing::nested::KEY => true, _ => false }; }";
