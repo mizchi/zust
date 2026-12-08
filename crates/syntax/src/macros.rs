@@ -3082,17 +3082,21 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     // A redefinition in the same scope is selected at the invocation's site, even when another macro
     // produces the invocation by substituting a callback's name.
     let mut textual = Vec::new();
+    let dependency_start = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
     dup.retain(|name, ds| {
         if original.is_some() && builtin(name).is_none() { return false; }
         if builtin(name).is_some() {
             // Dependency macros were imported into the root and can be called before their appended definitions.
-            let dep = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
-            ds.retain(|&d| !in_body[d] && toks[d].1 < dep);
+            ds.retain(|&d| !in_body[d] && toks[d].1 < dependency_start);
             return !ds.is_empty();
         }
         let mut scopes: Vec<usize> = ds.iter().filter(|&&d| !in_body[d]).map(|&d| encl[d]).collect();
         scopes.sort_unstable();
         if scopes.windows(2).any(|w| w[0] == w[1]) {
+            // Appended dependency definitions are imports and their offsets do not define textual scope.
+            if ds.iter().any(|&d| toks[d].1 >= dependency_start) {
+                return false;
+            }
             textual.push(*name);
             ds.retain(|&d| !in_body[d]);
         }
@@ -4653,7 +4657,8 @@ impl ExpansionOrigins {
     }
 
     fn has_macro(&self, text: &str, macros: &MacroRules) -> bool {
-        self.scoped_bindings.iter().any(|(_, _, _, original, _)| text.contains(original))
+        (!self.scoped_bindings.is_empty() && self.names_builtin(text))
+            || self.scoped_bindings.iter().any(|(_, _, _, original, _)| text.contains(original))
             || macros.keys().any(|name| text.contains(name.as_str()))
     }
 
