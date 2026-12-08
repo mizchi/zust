@@ -2150,7 +2150,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("collect") && (need.contains("Result") || need.contains("Ok") || need.contains("Err")
         || sc.has_text("?") && sc.any("result_collect_try_token", &|src| {
             let bytes = src.as_bytes();
-            crate::lexer::tokenize(bytes).iter().any(|&(_, start, end)| &bytes[start..end] == b"?")
+            // Debug format specifiers such as "{:?}" cannot be a postfix ?.
+            src.match_indices('?').any(|(at, _)| at == 0 || bytes[at - 1] != b':')
+                && crate::lexer::tokenize(bytes).iter().any(|&(_, start, end)| &bytes[start..end] == b"?")
         }))
     {
         need.insert("__result_from_iter");
