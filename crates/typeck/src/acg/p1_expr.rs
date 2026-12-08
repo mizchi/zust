@@ -696,6 +696,14 @@ impl Cx<'_> {
                     let method = if self.bk.place_mut { "as_mut_str" } else { "as_str" };
                     let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
                     Some(Expr::Unary("*".into(), call, Default::default()))
+                } else if let Some(Ty::Struct(sid)) = self.peek(x)
+                    && self.vec_fields(sid).is_some()
+                {
+                    // (`match **xs { [] => .., [x] => .. }` with xs: `&mut Vec<u64>` (num-bigint's BigDigits): the
+                    // Vec's slice, as its Deref gives it)
+                    let method = if self.bk.place_mut { "as_mut_slice" } else { "as_slice" };
+                    let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
+                    Some(Expr::Unary("*".into(), call, Default::default()))
                 } else {
                     self.user_deref(x)
                 };

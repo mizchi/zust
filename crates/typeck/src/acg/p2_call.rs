@@ -1849,7 +1849,12 @@ impl Cx<'_> {
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.vec_fields(sid).is_none()
         {
-            let derived_clone = method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"));
+            // (and `to_owned` of a Clone struct, std's `impl<T: Clone> ToOwned for T` at the receiver's own step: the
+            // struct, not its target's owned form, `source.to_owned()` of num-bigint's `BigDigits: Deref<Target = [u64]>`)
+            let own_clone = || self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"))
+                || self.prog.self_method(sid, "clone").is_some();
+            let derived_clone = (method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone")))
+                || (method == "to_owned" && margs.is_empty() && own_clone());
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
                 // A conversion from the original receiver is available at this
                 // probe step, before any method of the dereference target.
