@@ -17115,7 +17115,8 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             if !errors.contains(&error) { errors.push(error); }
             continue;
         }
-        let has_op = c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
+        let union_projection = !a.prog.unions.is_empty() && c.expr.contains('.');
+        let has_op = union_projection || c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
         if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
             c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
                 c.is_alphanumeric() || matches!(c, '_' | ']' | ')' | '}' | '"')
@@ -17131,7 +17132,9 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
                     Err(error) if error.ends_with("(E0080)") => Some(error),
                     Err(_) => crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty)),
                 }
-            } else if scalar || matches!(c.ty, Ty::Char | Ty::Unit | Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
+            } else if scalar || union_projection && c.ty.is_float() || matches!(c.ty, Ty::Char | Ty::Unit | Ty::Array(..) | Ty::Struct(_))
+                || matches!(c.ty, Ty::Ref(_, pointee) if a.prog.uninhabited_const_storage(*pointee, 0)) || c.expr.contains('!')
+            {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
         });
@@ -17501,6 +17504,21 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
         }
     }
     if eval {
+        if let (Expr::Ref(..), Ty::Ref(_, pointee)) = (e, ty)
+            && prog.uninhabited_const_storage(*pointee, 0)
+        {
+            let pos = crate::parse::expr_pos(e);
+            let col = pos.col + 1;
+            return Some(format!("{}:{col}:{}:{col}: constructing invalid value of type `{}`: encountered a reference pointing to uninhabited type `{}` (E0080)", pos.line, pos.line, prog.tn(ty), prog.tn(*pointee)));
+        }
+        if (ty.is_float() || ty == Ty::Char) && !prog.unions.is_empty()
+            && let Expr::Field(base, field, span) = e
+            && let Some(message) = crate::ast_consteval::invalid_const_union_read(prog, base, field, 0)
+        {
+            let pos = span.start;
+            let col = pos.col + 1;
+            return Some(format!("{}:{col}:{}:{col}: {message}", pos.line, pos.line));
+        }
         if let Some(error) = crate::ast_consteval::invalid_transmute_value(prog, e, ty) {
             return Some(error);
         }

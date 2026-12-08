@@ -5029,6 +5029,42 @@ fn main() {}"#;
 }
 
 #[test]
+fn constant_union_reads_validate_scalar_storage() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = r#"union U { byte: u8, flag: bool, wide: u32, pointer: &'static u32, word: usize }
+const VALUE: U = U { byte: 2 };
+const BAD_BOOL: bool = unsafe { VALUE.flag };
+const BAD_INT: u32 = unsafe { VALUE.wide };
+const BAD_PTR: usize = unsafe { U { pointer: &3 }.word };
+const OK: bool = unsafe { U { byte: 1 }.flag };
+fn main() {}
+"#;
+    let diagnostics = session.check(source);
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    for (line, message) in [
+        (3, "expected a boolean"),
+        (4, "reading uninitialized memory"),
+        (5, "unable to turn pointer into integer"),
+    ] {
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn constants_validate_uninhabited_storage() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let empty = "enum Void {}\nstruct Empty(Void);\n";
+    let array = format!("{empty}const INVALID: [Empty; 1] = [unsafe {{ std::mem::transmute(()) }}];\nfn main() {{}}");
+    let diagnostics = session.check(&array);
+    assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("uninhabited type")), "{diagnostics:?}");
+
+    let references = format!("{empty}const VALID: &[Void; 0] = &[];\nconst INVALID: &[Void; 1] = unsafe {{ &*(1usize as *const [Void; 1]) }};\nfn main() {{}}");
+    let diagnostics = session.check(&references);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].line == 4 && diagnostics[0].msg.contains("pointing to uninhabited type"), "{diagnostics:?}");
+}
+
+#[test]
 fn constant_index_out_of_bounds_reports_e0080() {
     let src = r#"
 const EMPTY: [u8; 0] = [];
