@@ -16,4 +16,9 @@ fn main() {
     let owned = from_word(&None, Some(42)).unwrap();
     let missing = from_word(&None, None).map(|item| item.0);
     println!("{} {} {:?}", borrowed.0, owned.0, missing);
+
+    let array = [1u32, 2, 3];
+    let explicit = Cow::<[u32]>::Borrowed(&array);
+    let expected: Cow<'_, [u32]> = Cow::Borrowed(&array);
+    println!("{} {}", explicit.len(), expected.len());
 }

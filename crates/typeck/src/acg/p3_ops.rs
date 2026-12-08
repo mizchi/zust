@@ -1755,7 +1755,8 @@ impl Cx<'_> {
                 let argument = args.first()?.1;
                 // The argument's own type precedes an inferred slice coercion.
                 let ty = self.peek_syn(argument).or_else(|| self.peek(argument))?;
-                self.prog.cow_variant_from_arg(sid, vi, expected, ty)
+                let infer_sized = self.adt_targs.as_ref().is_none_or(|types| types.iter().all(Option::is_none));
+                self.prog.cow_variant_from_arg(sid, vi, expected, ty, infer_sized)
             })
             .unwrap_or(sid);
         let r = self.adt_value(sid, Some(vi), args, expected, SP);

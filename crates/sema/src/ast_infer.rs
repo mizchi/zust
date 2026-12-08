@@ -4102,8 +4102,9 @@ impl Inf<'_> {
                     }
                     let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);
                     let sid = if self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(sid)) {
+                        let infer_sized = self.variant_turbofish(p, sid).is_none_or(|t| self.prog.has_param(t));
                         xs.first().and_then(|&(_, arg)| self.resolve(arg))
-                            .and_then(|arg| self.prog.cow_variant_from_arg(sid, vi, expected_type, arg))
+                            .and_then(|arg| self.prog.cow_variant_from_arg(sid, vi, expected_type, arg, infer_sized))
                             .unwrap_or(sid)
                     } else {
                         sid

@@ -12040,7 +12040,7 @@ impl Program {
     }
 
     /// Select the standard Cow's representation from its constructor argument.
-    pub fn cow_variant_from_arg(&self, constructor: u32, variant: usize, expected: Option<Ty>, argument: Ty) -> Option<u32> {
+    pub fn cow_variant_from_arg(&self, constructor: u32, variant: usize, expected: Option<Ty>, argument: Ty, infer_sized: bool) -> Option<u32> {
         let base = self.base_of(constructor);
         if !self.is_prelude_cow_slice(base)
             || expected.is_some_and(|ty| matches!(ty, Ty::Struct(id) if id != base && self.base_of(id) == base && !self.has_param(ty)))
@@ -12051,7 +12051,7 @@ impl Program {
             Ty::Ref(_, Ty::Str) => self.struct_index.get("__CowStr").copied(),
             Ty::Struct(id) if self.struct_index.get("String") == Some(&id) => self.struct_index.get("__CowStr").copied(),
             Ty::Ref(_, borrowed)
-                if self.structs[base as usize].variants[variant].name == "Borrowed"
+                if infer_sized && self.structs[base as usize].variants[variant].name == "Borrowed"
                     && !self.has_param(*borrowed) && !self.maybe_unsized(*borrowed) =>
             {
                 self.instantiate(*self.struct_index.get("__CowSized")?, vec![*borrowed]).ok()
