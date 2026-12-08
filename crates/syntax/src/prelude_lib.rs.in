@@ -9350,6 +9350,27 @@ impl<T: Clone> __CowSized<T> {
     }
 }
 
+// (shown as the value it holds, as std's `Cow<B>`: clap's `write!(f, "{}", self.formatted())`, a `Cow<StyledStr>`)
+impl<T: Display> Display for __CowSized<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let value: &T = match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        };
+        Display::fmt(value, f)
+    }
+}
+
+impl<T: Debug> Debug for __CowSized<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let value: &T = match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        };
+        Debug::fmt(value, f)
+    }
+}
+
 impl<T> __CowSized<T> {
     pub fn is_borrowed(&self) -> bool {
         matches!(self, Self::Borrowed(_))

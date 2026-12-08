@@ -2,6 +2,16 @@ mod api {
     mod format {
         pub struct Compact;
         pub struct Rich;
+        impl Compact {
+            pub fn name(&self) -> &'static str {
+                "compact"
+            }
+        }
+        impl Rich {
+            pub fn name(&self) -> &'static str {
+                "rich"
+            }
+        }
     }
 
     #[cfg(not(feature = "rich"))]
@@ -28,6 +38,6 @@ type Message = api::Message<api::DefaultFormatter>;
 fn main() {
     let formatter = Formatter;
     let message: api::Message = api::Message(formatter);
-    let _: Message = message;
-    println!("selected formatter");
+    let message: Message = message;
+    println!("selected formatter: {}", message.0.name());
 }

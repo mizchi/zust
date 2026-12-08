@@ -169,3 +169,18 @@ fn cfg_flag() {
     assert_eq!(out(&e, &[]).1, "foo\nlevel 2\nnot test\n");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A name a feature's `#[cfg]` branches re-export, `DefaultFormatter` as clap_builder's error module has it, used from
+/// another module and as a default generic argument: each branch's type, under the feature and without it
+#[test]
+fn cfg_selected_reexport_both_branches() {
+    let d = dir("cfg_selected_reexport");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/acg/reexport_bare_import_alias.rs");
+    for (cfg, want) in [(&[][..], "compact"), (&["--cfg", "feature=\"rich\""][..], "rich")] {
+        let e = d.join(want);
+        let o = Command::new(ZUSTC).arg("--no-cache").args(cfg).arg(&src).arg("-o").arg(&e).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(out(&e, &[]).1, format!("selected formatter: {want}\n"));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

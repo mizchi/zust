@@ -47,12 +47,28 @@ fn items() -> &'static [(PItem, Option<&'static str>, bool)] {
 /// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`
 fn iter_chain(src: &str) -> bool {
     let b = src.as_bytes();
-    let starts = ["iter()", "iter_mut()", "into_iter()"];
+    let starts = ["iter", "iter_mut", "into_iter"];
     let mut found = vec![];
+    // (the end of `name ( )` at i: blanks allowed between the tokens, as a macro's expansion writes them,
+    // `v  .  iter  ()  .  sum  ()`)
+    let empty_call = |i: usize| {
+        let skip = |mut j: usize| {
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            j
+        };
+        let j = skip(i);
+        (j < b.len() && b[j] == b'(').then(|| skip(j + 1)).filter(|&j| j < b.len() && b[j] == b')').map(|j| j + 1)
+    };
     for s in starts {
         let mut i = 0;
         while let Some(k) = src[i..].find(s) {
-            let mut j = i + k + s.len();
+            let Some(end) = b.get(i + k + s.len()).filter(|c| !(c.is_ascii_alphanumeric() || **c == b'_')).and_then(|_| empty_call(i + k + s.len())) else {
+                i += k + s.len();
+                continue;
+            };
+            let mut j = end;
             // (one kept in a binding, `let it = v.into_iter();`: what it is used for comes later, as an iterator. Not
             // a statement of its own, `TAB[0].iter_mut();`, which the code generator checks as it is)
             while j < b.len() && b[j].is_ascii_whitespace() {
@@ -64,8 +80,8 @@ fn iter_chain(src: &str) -> bool {
                     return true;
                 }
             }
-            found.push(i + k + s.len());
-            i += k + s.len();
+            found.push(end);
+            i = end;
         }
     }
     // After the `)` of `(a..b).`
@@ -97,7 +113,10 @@ fn iter_chain(src: &str) -> bool {
             if j >= b.len() || b[j] != b'.' {
                 break;
             }
-            let st = j + 1;
+            let mut st = j + 1;
+            while st < b.len() && b[st].is_ascii_whitespace() {
+                st += 1;
+            }
             let mut e = st;
             while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
                 e += 1;
@@ -108,6 +127,9 @@ fn iter_chain(src: &str) -> bool {
             }
             // Skip the argument parentheses
             j = e;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
             if j < b.len() && b[j] == b'(' {
                 let mut d = 0;
                 while j < b.len() {
