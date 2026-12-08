@@ -35,8 +35,8 @@ pub struct BuildOpts {
     pub no_cache: bool,
     /// `--build-script-compiler`
     pub bs_compiler: Compiler,
-    /// `--experimental-proc-macro`: packages to build with zustc host workers.
-    pub experimental_proc_macros: Vec<String>,
+    /// `--proc-macro-compiler`
+    pub pm_compiler: Compiler,
     /// `zago test`: also the selected packages' test crates (their lib's and bins' unit tests, their integration
     /// tests), with the dev-dependencies
     pub test: bool,
@@ -339,18 +339,21 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             lib_names.insert(package, name);
         }
     }
-    let mut native_pms = BTreeSet::new();
-    if !o.experimental_proc_macros.is_empty() {
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err("the experimental proc-macro worker requires a Linux x86-64 host".into());
-        }
-        for name in &o.experimental_proc_macros {
-            let Some(&node) = pms.iter().find(|n| g.pkgs[n.0].m.name == *name) else {
-                return Err(format!("`{name}` is not an active proc-macro dependency"));
-            };
-            native_pms.insert(node);
-        }
+    let native_host = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    if !native_host && !pms.is_empty() && o.pm_compiler == Compiler::Zustc {
+        return Err("zustc proc-macro workers require a Linux x86-64 host".into());
     }
+    let mut server_available = None;
+    let mut can_run_dylib = || o.pm_compiler != Compiler::Zustc
+        && *server_available.get_or_insert_with(|| zust_core::pm::server_path().is_some());
+    let native_pms = match o.pm_compiler {
+        // Registry dylibs already have cross-project store keys. Keep using
+        // those keys when the user has opted into the store.
+        Compiler::Auto => native_host && !o.release
+            && !(zust_core::store::Store::from_env().is_some() && can_run_dylib()),
+        Compiler::Zustc => true,
+        Compiler::Rustc => false,
+    };
     // (build scripts, dependencies first)
     let mut bs = Runner::new(g, &r, &target, &host, out_dir(g, o), o.release, o.bs_compiler, o.jobs, o.verbose);
     bs.time = o.time;
@@ -412,14 +415,12 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         });
     }
     if !pms.is_empty() {
-        let dylibs: Vec<_> = pms.iter().copied().filter(|n| !native_pms.contains(n)).collect();
-        let run_pm = !dylibs.is_empty() && zust_core::pm::server_path().is_some();
         let stub_dir = out_dir(g, o).join("proc-macro-stubs");
         std::fs::create_dir_all(&stub_dir).map_err(|e| format!("{}: {e}", stub_dir.display()))?;
         // (all their host libraries first, as one graph, so that rustc builds those of different proc macros side by
         //  side. A failure is left for each proc macro's own build below to report)
-        if run_pm && dylibs.len() > 1 {
-            let _ = bs.prebuild_proc_macros(&dylibs);
+        if !native_pms && pms.len() > 1 && can_run_dylib() {
+            let _ = bs.prebuild_proc_macros(&pms);
         }
         let mut built_workers = BTreeMap::new();
         for &pn in &pms {
@@ -448,11 +449,20 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             let src = zust_core::cfg::strip(&src, &cfg).unwrap_or(src);
             let m = proc_macro_stub::macros_of(&src);
             let stub = stub_dir.join(format!("{}.rs", lib.name));
-            let built = if native_pms.contains(&pn) && !failed {
-                Some(build_proc_macro_worker(&mut bs, o, pn, &mut built_workers)
-                    .map_err(|e| format!("experimental proc macro `{}`: {e}", pk.name)))
+            let built = if failed {
+                None
+            } else if native_pms {
+                Some(match build_proc_macro_worker(&mut bs, o, pn, &mut built_workers) {
+                    Err(error) if can_run_dylib() => {
+                        if o.time || o.verbose {
+                            eprintln!("  proc-macro {} falling back to rustc: {error}", pk.name);
+                        }
+                        bs.proc_macro_dylib(pn).map(Artifact::Dylib)
+                    }
+                    outcome => outcome.map_err(|e| format!("proc-macro worker `{}`: {e}", pk.name)),
+                })
             } else {
-                (run_pm && !failed).then(|| bs.proc_macro_dylib(pn).map(Artifact::Dylib))
+                can_run_dylib().then(|| bs.proc_macro_dylib(pn).map(Artifact::Dylib))
             };
             let artifact = match built {
                 Some(Ok(d)) => Some(d),
