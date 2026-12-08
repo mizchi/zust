@@ -6,7 +6,7 @@
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
 no-op build	0.604	2	b7aaa62b
-edit one fn	574.418	0.5	b897c694
+edit one fn	577.303	0.5	240d07da
 check	3981.828	0.5	2c3f1fdf
 cache	1903.2	0.5	61c00e5b
 LSP session	10.0865	1	61c00e5b

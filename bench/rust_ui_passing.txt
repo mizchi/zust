@@ -2890,6 +2890,7 @@ run-pass	enum/enum-discrim-width-stuff.rs
 compile-fail	enum/enum-discriminant-missing-variant.rs
 compile-fail	enum/enum-discriminant-type-mismatch-8761.rs
 run-pass	enum/enum-disr-val-pretty.rs
+compile-fail	enum/enum-in-scope.rs
 check-pass	enum/enum-inside-enum-issue-40350.rs
 compile-fail	enum/enum-nonexisting-field.rs
 run-pass	enum/enum-nullable-simplifycfg-misopt.rs
@@ -4452,7 +4453,9 @@ run-pass	iterators/for-loop-over-mut-iterator-21655.rs
 compile-fail	iterators/integral.rs
 run-pass	iterators/into-iterator-type-inference-shift.rs
 compile-fail	iterators/into_iter-when-iter-was-intended.rs
+compile-fail	iterators/invalid-iterator-chain-fixable.rs
 compile-fail	iterators/invalid-iterator-chain-with-int-infer.rs
+compile-fail	iterators/invalid-iterator-chain.rs
 compile-fail	iterators/issue-28098.rs
 build-pass	iterators/issue-58952-filter-type-length.rs
 run-pass	iterators/iter-cloned-type-inference.rs
@@ -5612,6 +5615,7 @@ compile-fail	mismatched_types/binops.rs
 compile-fail	mismatched_types/closure-arg-count-expected-type-issue-47244.rs
 compile-fail	mismatched_types/closure-arg-type-mismatch.rs
 compile-fail	mismatched_types/closure-parameter-type-inference-mismatch.rs
+compile-fail	mismatched_types/collect-method-type-mismatch-66923.rs
 compile-fail	mismatched_types/const-fn-in-trait.rs
 compile-fail	mismatched_types/deref-fn-ptr-arg-type-mismatch.rs
 compile-fail	mismatched_types/diagnostic-method-lookup-returns-sig-with-fewer-args.rs
@@ -6148,6 +6152,7 @@ compile-fail	offset-of/offset-of-unsized-trait-object-missing-lifetime.rs
 compile-fail	on-unimplemented/slice-index.rs
 compile-fail	on-unimplemented/suggest_tuple_wrap.rs
 compile-fail	on-unimplemented/suggest_tuple_wrap_root_obligation.rs
+compile-fail	on-unimplemented/sum.rs
 compile-fail	or-patterns/already-bound-name.rs
 run-pass	or-patterns/basic-switch.rs
 run-pass	or-patterns/basic-switchint.rs
@@ -7096,6 +7101,7 @@ compile-fail	pattern/issue-88074-pat-range-type-inference-err.rs
 compile-fail	pattern/issue-94866.rs
 compile-fail	pattern/issue-95878.rs
 run-pass	pattern/match-array-against-slice.rs
+compile-fail	pattern/match-at-pattern-shadows-name.rs
 run-pass	pattern/match-constant-and-byte-literal.rs
 compile-fail	pattern/match-enum-struct-variant-field-missing.rs
 compile-fail	pattern/match-errors-derived-error-suppression.rs
@@ -7116,6 +7122,7 @@ compile-fail	pattern/no-patterns-in-args-2.rs
 compile-fail	pattern/no-patterns-in-args.rs
 compile-fail	pattern/or-pattern-binding-mismatch.rs
 compile-fail	pattern/or-pattern-mismatched-variable-and-variant.rs
+compile-fail	pattern/pat-shadow-in-nested-binding.rs
 compile-fail	pattern/pat-struct-field-expr-has-type.rs
 compile-fail	pattern/pat-tuple-overfield.rs
 compile-fail	pattern/pat-tuple-underfield.rs
@@ -8122,6 +8129,7 @@ run-pass	self/ufcs-explicit-self.rs
 run-pass	self/ufcs-self-method-in-method-body.rs
 run-pass	self/uniq-self-in-mut-slot.rs
 run-pass	self/where-for-self.rs
+compile-fail	shadowed/match-binding-shadows-const.rs
 check-pass	shadowed/primitive-type-shadowing.rs
 compile-fail	shadowed/shadow-unit-struct-in-closure.rs
 compile-fail	shadowed/shadowed-lifetime.rs
@@ -8928,6 +8936,7 @@ compile-fail	trait-bounds/maybe-bound-generics-deny.rs
 compile-fail	trait-bounds/maybe-bound-has-path-args.rs
 compile-fail	trait-bounds/negative-bound-not-supported-58857.rs
 compile-fail	trait-bounds/ownership-mismatch-on-arg.rs
+compile-fail	trait-bounds/projection-predicate-not-satisfied-69455.rs
 compile-fail	trait-bounds/sort-missing-ord-bound.rs
 compile-fail	trait-bounds/suggest-maybe-sized-bound.rs
 compile-fail	trait-bounds/super-assoc-mismatch.rs
