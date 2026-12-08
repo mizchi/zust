@@ -3763,6 +3763,38 @@ impl Cx<'_> {
         if q.is_none() && let Some(ci) = self.prog.root_const(p) {
             return self.const_value(e, ci, _expected);
         }
+        // Preserve the bound's conversion when `T::Assoc::from` is passed as a callback.
+        if q.is_none() && matches!(p.segs.as_slice(), [_, _, member] if member.name == "from")
+            && let Some(qualified) = self.bound_path(e, &[])
+        {
+            let qualified = self.keep_expr(qualified);
+            return self.path_value(qualified, _expected);
+        }
+        if let (Some(owner), [conversion, member]) = (q, p.segs.as_slice())
+            && conversion.name == "From" && member.name == "from" && member.args.is_empty()
+            && !self.prog.user_traits.contains("From")
+            && let [GArg::Ty(source)] = conversion.args.as_slice()
+            && let (Ok(source), Ok(target)) = (self.parse_ty(source), self.parse_ty(owner))
+            && !self.prog.has_param(source) && !self.prog.has_param(target)
+        {
+            let function = if source == target {
+                self.prog.index.get("__core_identity").copied()
+            } else {
+                self.trait_candidate_where(&format!("{}::from", self.ty_key(target)), "From", |id| {
+                    let signature = &self.prog.sigs[id as usize];
+                    let mut types = vec![None; signature.generics.len()];
+                    matches!(signature.params.as_slice(), [arg] if self.prog.match_ty_exact(*arg, source, &mut types))
+                        && self.prog.match_ty_exact(signature.ret, target, &mut types)
+                })
+            };
+            if let Some(id) = function {
+                let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                    params: vec![source], ret: target,
+                }));
+                self.fn_value_bound = None;
+                return self.fn_value(e, id, Some(signature));
+            }
+        }
         // Treat `Self::Assoc::VALUE` and `T::Assoc::VALUE` as constants of the projected type.
         // The qualified path keeps the type arguments needed to instantiate a constant's initializer.
         if q.is_none() && let Some((owner, assoc, member)) = self.projected_const_parts(p) {

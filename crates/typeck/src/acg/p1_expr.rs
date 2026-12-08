@@ -7253,11 +7253,11 @@ impl Cx<'_> {
         }
     }
 
-    /// The call `<Q as B>::m(..)` for `Q::m(..)` or `<Q>::m(..)` with Q a type parameter of the fn's or one of the
+    /// The path `<Q as B>::m` for `Q::m` or `<Q>::m` with Q a type parameter of the fn's or one of the
     /// trait's associated types (`Self::U` in a default method), where exactly one of Q's bounds is of a std trait that
     /// declares m (`T: Clone` for `T::clone(x)`; `type U: Clone` or `where Self::U: Clone` for `Self::U`). None
     /// otherwise: a user trait's are found as before
-    fn bound_path_call(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
+    pub(crate) fn bound_path(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
         use crate::parse::Ty as PTy;
         let Expr::Path(q, p) = strip_paren(func) else { return None };
         let sig = &self.prog.sigs[self.root as usize];
@@ -7438,11 +7438,16 @@ impl Cx<'_> {
         let text = format!("<{qty} as {b}>::{}{turbofish}", m.name);
         let Ok(Expr::Path(nq, mut np)) = crate::parse::parse_expr(&text) else { return None };
         np.pos = p.pos;
+        Some(Expr::Path(nq, np))
+    }
+
+    fn bound_path_call(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
+        let Expr::Path(nq, np) = self.bound_path(func, cargs)? else { return None };
         if let (Some(subject), [trait_path, method], [first, rest @ ..]) = (&nq, np.segs.as_slice(), cargs)
             && trait_path.name == "PartialEq" && trait_path.args.is_empty() && method.name == "eq"
             && method.args.is_empty() && rest.len() == 1 && matches!(self.peek(first), Some(Ty::Ref(..)))
         {
-            return Some(self.ufcs_block(subject, trait_path, method, p.pos, first, rest));
+            return Some(self.ufcs_block(subject, trait_path, method, np.pos, first, rest));
         }
         Some(Expr::Call(Box::new(Expr::Path(nq, np)), cargs.to_vec()))
     }

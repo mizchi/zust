@@ -2426,6 +2426,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("into_boxed_bytes") {
         need.insert("__exr_boxstr_into_boxed_bytes");
     }
+    // A function item can refer to the standard reflexive `From<T> for T`.
+    if sc.has("From") && sc.has("from") {
+        need.insert("identity");
+    }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && type_function_path(&sc, "Box", "from") {
         need.extend(["__exr_box_new", "__core_identity"]);
@@ -4116,10 +4120,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 }
             }
             // core::cmp::max and the like are usable only with a `core` / `std` identifier (in a path or a use)
-            // (`drop(x)` is usable as a prelude function)
+            // `drop` is in the Rust prelude, and reflexive `From` function items use identity.
             if *core_only
                 && !(need.contains("core") || need.contains("std"))
-                && name.as_deref() != Some("drop")
+                && !matches!(name.as_deref(), Some("drop" | "identity"))
             {
                 continue;
             }

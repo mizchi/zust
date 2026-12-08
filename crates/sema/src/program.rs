@@ -1854,6 +1854,17 @@ impl Insts {
                         Ty::Ref(m, Ty::Struct(s)) if prog.closure_of_struct.contains_key(&prog.base_of(*s)) || prog.structs[*s as usize].placeholder.is_some() => {
                             if m { matches!(n, "FnMut" | "FnOnce") } else { matches!(n, "Fn" | "FnMut" | "FnOnce") }
                         }
+                        // (a reference to a fn item or pointer: std's `impl<F: Fn> Fn for &F` (`iter.position(&is_char)`,
+                        // quick-xml), and `&mut F` is FnMut and FnOnce, not Fn)
+                        Ty::Ref(m, inner @ Ty::Fn(f)) if matches!(n, "Fn" | "FnMut" | "FnOnce") => {
+                            // (the whole signature where the bound's types are known: `&fn(u8) -> bool` is no `Fn(&u8) -> bool`)
+                            let same = |syn: &TySyn, ty: Ty| {
+                                prog.resolve_g(syn, &gn).ok().map(|p| prog.subst(p, &args)).filter(|&p| !prog.has_param(p)).is_none_or(|p| p == ty)
+                            };
+                            (!m || n != "Fn")
+                                && prog.implements(*inner, tr)
+                                && parse_fn_bound(tr).is_none_or(|(_, ps, ret)| ps.iter().zip(&f.params).all(|(p, &ty)| same(p, ty)) && same(&ret, f.ret))
+                        }
                         // Forward a closure over nested reborrows when its signature matches the bound's
                         // explicitly borrowed arguments. The ordinary closure check still handles inferred arguments.
                         Ty::Ref(_, Ty::Ref(..)) if matches!(n, "Fn" | "FnMut" | "FnOnce") => {

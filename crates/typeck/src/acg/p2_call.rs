@@ -6974,10 +6974,16 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     pub(crate) fn args_from_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        self.args_from_bounds_in(sig, sol, false)
+    }
+
+    /// args_from_bounds, where `rigid` also takes a parameter of the generic body (a placeholder) as the bound's
+    /// subject: rustc's selection in a generic body, where a type parameter matches only a blanket impl's head
+    pub(crate) fn args_from_bounds_in(&self, sig: &FnSig, sol: &mut [Option<Ty>], rigid: bool) {
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         for gi in 0..sig.generics.len() {
             let Some(st) = sol.get(gi).copied().flatten() else { continue };
-            if self.prog.has_param(st) || self.prog.holds_placeholder(st, 0) {
+            if self.prog.has_param(st) || (!rigid && self.prog.holds_placeholder(st, 0)) {
                 continue;
             }
             for b in &sig.generics[gi].1 {
@@ -6992,6 +6998,35 @@ impl Cx<'_> {
                         let mut s2 = sol.to_vec();
                         if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
                             sol.copy_from_slice(&s2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// For the type parameters still open in `inferred`: a `&mut` type that some impl of another parameter's bound
+    /// gives it, where that is the type `wanted` holds for it (the `&mut` argument passed there; args_from_bounds wants
+    /// the impl to be the only one)
+    #[cold]
+    fn mut_ref_args_from_any_bound(&self, sig: &FnSig, sol: &[Option<Ty>], wanted: &[Option<Ty>], inferred: &mut [Option<Ty>]) {
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        for gi in 0..sig.generics.len() {
+            let Some(st) = sol.get(gi).copied().flatten() else { continue };
+            if self.prog.has_param(st) {
+                continue;
+            }
+            for b in &sig.generics[gi].1 {
+                let Some((tr, xs)) = crate::ast_summary::bound_args(b) else { continue };
+                let Some(want) = xs.iter().map(|x| self.prog.resolve_g(x, &names).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+                for a in self.impl_args_for_bound(&tr, st) {
+                    let mut s2 = sol.to_vec();
+                    if a.len() != want.len() || !want.iter().zip(&a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
+                        continue;
+                    }
+                    for ((slot, got), want) in inferred.iter_mut().zip(s2).zip(wanted) {
+                        if slot.is_none() && matches!(got, Some(Ty::Ref(true, _))) && got == *want {
+                            *slot = got;
                         }
                     }
                 }
@@ -9027,6 +9062,50 @@ impl Cx<'_> {
                     {
                         sol[param] = Some(ty);
                     }
+                }
+            }
+        }
+        // (a `&mut` passed where a type parameter goes that another parameter's bound fixes by its one impl
+        // (`fn read_event_impl<'i, B>(&mut self, buf: B) where R: XmlSource<'i, B>`, with one impl for
+        // `&'b mut Vec<u8>`): rustc selects that impl before it checks the argument, so the argument is coerced to a
+        // `&mut` and reborrowed, not moved (quick-xml's read_to_end!))
+        if self.bk_on()
+            && sig0.generics.iter().any(|(_, bounds)| bounds.iter().any(|b| b.contains('<')))
+            && args.iter().zip(&sig0.params[skip..]).any(|(a, &pt)| {
+                matches!(pt, Ty::Param(g) if sol.get(g as usize).is_some_and(Option::is_none))
+                    && matches!(strip_paren(a), Expr::Path(..) | Expr::Field(..))
+                    && matches!(self.peek(a), Some(Ty::Ref(true, _)))
+            })
+        {
+            let mut inferred = sol.clone();
+            self.args_from_bounds_in(&sig0, &mut inferred, true);
+            // (in a concrete instance of a generic fn, two impls may match the concrete type where the generic body's
+            // parameter matches only one (`R = &[u8]`, which is `BufRead` too): one that gives a `&mut` is enough, and
+            // the placeholder instance decides as rustc does)
+            if self.concrete_generic_inst {
+                // (each slot's wanted type: the `&mut` argument passed there, so a candidate is taken only when it
+                // gives exactly that type)
+                let mut wanted = vec![None; sol.len()];
+                for (a, &pt) in args.iter().zip(&sig0.params[skip..]) {
+                    if let Ty::Param(g) = pt
+                        && let Some(slot) = wanted.get_mut(g as usize)
+                        && let Some(t @ Ty::Ref(true, _)) = self.peek(a)
+                    {
+                        *slot = Some(t);
+                    }
+                }
+                self.mut_ref_args_from_any_bound(&sig0, sol.as_slice(), &wanted, &mut inferred);
+            }
+            // (only where the argument is that `&mut` type: another impl's argument type is not coerced to it)
+            for (a, &pt) in args.iter().zip(&sig0.params[skip..]) {
+                if let Ty::Param(g) = pt
+                    && sol.get(g as usize).is_some_and(Option::is_none)
+                    && let Some(t @ Ty::Ref(true, _)) = inferred.get(g as usize).copied().flatten()
+                    && !self.prog.has_param(t) && !has_hole(self.prog, t)
+                    && matches!(strip_paren(a), Expr::Path(..) | Expr::Field(..))
+                    && self.peek(a) == Some(t)
+                {
+                    sol[g as usize] = Some(t);
                 }
             }
         }
