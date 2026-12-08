@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796741755666,
+  "lastUpdate": 1796741762197,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -375583,6 +375583,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/39402e00a7923fc3120e6ae7d0c6e9150be6c76f"
         },
         "date": 1796740873385,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 82.25,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6075,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8e8381452ca5a672eeae7c7773452e832da41222",
+          "message": "Narrow placeholder checks for lifetime-bounded generic calls (#1547)\n\nAvoid false positives in placeholder checks while preserving concrete type mismatches. Record the confirmed Rust UI baseline gains.",
+          "timestamp": "2026-12-08T23:45:18+09:00",
+          "tree_id": "cf5f42d15aea3e74325411f660eac99ca12b519a",
+          "url": "https://github.com/mizchi/zust/commit/8e8381452ca5a672eeae7c7773452e832da41222"
+        },
+        "date": 1796741761244,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
