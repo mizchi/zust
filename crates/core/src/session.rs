@@ -7281,6 +7281,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     }
     let unused_attributes_denied = parens::denied(unused_levels);
     let around = std::cell::OnceCell::new();
+    let mangling_scopes = std::cell::OnceCell::new();
     let written_lines = std::cell::OnceCell::new();
     let hoisted = std::cell::OnceCell::new();
     let mut used_origins = FxSet::default();
@@ -7555,6 +7556,69 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                 return Some(error);
             }
         }
+        if text.contains("no_mangle")
+            && let Some(attribute) = docattrs::metadata(text, &attrs).find(|entry| {
+                let (name, input) = docattrs::name_and_input(entry);
+                name == "no_mangle" || name == "unsafe"
+                    && input.strip_prefix('(').and_then(|input| input.strip_suffix(')'))
+                        .is_some_and(|entry| docattrs::name_and_input(entry).0 == "no_mangle")
+            })
+        {
+            let declaration = &text[leading_attrs(text).len()..];
+            let header = &declaration[..declaration.find(['{', ';']).unwrap_or(declaration.len())];
+            let tokens = lexer::tokenize(header.as_bytes());
+            let keyword = crate::cfg::item_head(header.as_bytes(), &tokens, 0);
+            let token = |i| tokens.get(i).map(|&(_, start, end)| (&header[start..end], text.len() - declaration.len() + start));
+            let diagnostic = |offset, message| {
+                let pos = crate::parse::pos_at(text, offset, crate::parse::Pos { line: it.line as u32, col: 0 });
+                format!("{}:{}: {message}", pos.line, pos.col + 1)
+            };
+            let attribute_at = docattrs::offset(text, attribute);
+            match token(keyword) {
+                Some(("fn", _)) if attrs.iter().any(|&(_, name, _)| name == "panic_handler") => {
+                    return Some(diagnostic(attribute_at, "`#[no_mangle]` cannot be used on internal language items"));
+                }
+                Some(("fn" | "static", at)) => {
+                    let mut name = token(keyword + 1);
+                    if matches!(name, Some(("mut", _))) {
+                        name = token(keyword + 2);
+                    }
+                    if name.is_some_and(|(name, _)| !name.is_ascii()) {
+                        return Some(diagnostic(at, "`#[no_mangle]` requires ASCII identifier (E0754)"));
+                    }
+                }
+                Some(("const", at)) => {
+                    let lint = "no_mangle_const_items";
+                    let mut levels = parens::crate_levels_in_group(head, lint, lint, (2, false));
+                    let row = it.line + text[..at].matches('\n').count();
+                    let written_row = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row).unwrap_or(row);
+                    let lines = written_lines.get_or_init(|| {
+                        std::iter::once(0).chain(lint_source.match_indices('\n').map(|(i, _)| i + 1)).collect()
+                    });
+                    if let Some(&start) = written_row.checked_sub(1).and_then(|i| lines.get(i)) {
+                        let abs = it.start + at;
+                        let lowered_col = split[..abs].rsplit('\n').next().unwrap_or_default().chars().count();
+                        let col = map.fix_col(written_row as u32, lowered_col as u32) as usize;
+                        let written_line = lint_source[start..].split('\n').next().unwrap_or_default();
+                        let offset = written_line.char_indices().nth(col).map_or(written_line.len(), |(i, _)| i);
+                        let scopes = mangling_scopes.get_or_init(|| {
+                            parens::levels_around_in_group(lint_source, 0, lint, lint, false).unwrap_or_default()
+                        });
+                        parens::apply_surrounding(&mut levels, scopes, start + offset);
+                    }
+                    for meta in docattrs::metadata(text, &attrs) {
+                        let compact: String = blank_comments(meta).chars().filter(|c| !c.is_whitespace()).collect();
+                        if let Some((level, names)) = lint_attr_in_group(&compact, lint, lint) {
+                            parens::apply(&mut levels, level, names);
+                        }
+                    }
+                    if parens::denied(levels) {
+                        return Some(diagnostic(attribute_at, "const items should never be `#[no_mangle]`"));
+                    }
+                }
+                _ => {}
+            }
+        }
         // (an attribute on an item of a kind it does not apply to: `#[inline] struct S;`)
         let after = attrs.last().map(|&(at, _, _)| {
             let r = &text[at..];
@@ -7640,15 +7704,11 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if name == "inline" && kw == "fn" && matches!(it.kind, ItemKind::TraitMember(_)) && text.trim_end().ends_with(';') && unused_attributes_denied {
                 return Some(format!("{}:1: the `inline` attribute cannot be used on required trait methods", line()));
             }
-            // (`no_mangle` on a const: the deny-by-default `no_mangle_const_items`)
-            if name == "no_mangle" && kw == "const" {
-                return Some(format!("{}:1: const items should never be `#[no_mangle]`", line()));
-            }
             // (only a warning (`unused_attributes`) elsewhere: an error where the crate denies it)
             let warned = match name {
                 "cold" => kw != "fn",
                 "macro_use" => kw != "mod",
-                "no_mangle" => !matches!(kw, "fn" | "static"),
+                "no_mangle" => !matches!(kw, "fn" | "static" | "const"),
                 _ => false,
             };
             if warned && unused_attributes_denied {
