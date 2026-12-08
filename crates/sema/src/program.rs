@@ -8522,6 +8522,15 @@ impl Program {
                         None => {}
                     }
                 }
+                // The prelude's Cow declaration stores slices by element type. A written
+                // Cow<B> over a sized B instead owns a B directly.
+                if n == "Cow"
+                    && matches!(args.as_slice(), [borrowed] if !matches!(borrowed, Ty::Str | Ty::Slice(_)))
+                    && self.struct_item.get(id as usize).is_some_and(|&item| item >= self.std_items_from)
+                    && let Some(&sized) = self.struct_index.get("__CowSized")
+                {
+                    id = sized;
+                }
                 Ty::Struct(self.instantiate(id, args)?)
             }
             TySyn::Tuple(es) => {
@@ -12020,16 +12029,34 @@ impl Program {
         }
     }
 
-    pub fn instantiate(&self, base: u32, mut args: Vec<Ty>) -> R<u32> {
+    /// The standard Cow variants have the same indexes in each representation.
+    pub fn specialized_cow_variant(&self, constructor: u32, expected: Option<Ty>) -> Option<u32> {
+        let Some(Ty::Struct(target)) = expected else { return None };
+        if !self.is_prelude_cow_slice(self.base_of(constructor)) {
+            return None;
+        }
+        let target_base = self.base_of(target);
+        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized").then_some(target)
+    }
+
+    fn is_prelude_cow_slice(&self, base: u32) -> bool {
+        self.struct_index.get("Cow") == Some(&base)
+            && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+    }
+
+    pub fn instantiate(&self, mut base: u32, mut args: Vec<Ty>) -> R<u32> {
         // A substituted `Cow<B>` still chooses its representation by the borrowed type.
         // String Cows use `__CowStr`; slice Cows use the prelude's `Cow<T>` over the element type.
         if let [borrowed @ (Ty::Str | Ty::Slice(_))] = args.as_slice()
-            && self.struct_index.get("Cow") == Some(&base)
+            && (self.struct_index.get("Cow") == Some(&base) || self.struct_index.get("__CowSized") == Some(&base))
             && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
         {
             match *borrowed {
                 Ty::Str => return self.struct_index.get("__CowStr").copied().ok_or_else(|| "cannot find type `Cow`".into()),
-                Ty::Slice(element) => args[0] = *element,
+                Ty::Slice(element) => {
+                    base = self.struct_index["Cow"];
+                    args[0] = *element;
+                }
                 _ => unreachable!(),
             }
         }
@@ -12105,6 +12132,11 @@ impl Program {
         let names: Vec<String> = args.iter().map(|&t| self.tn(t)).collect();
         let full = if is_tuple_name(base_name) {
             if names.len() == 1 { format!("({},)", names[0]) } else { format!("({})", names.join(", ")) }
+        } else if base_name == "Cow"
+            && let [element] = names.as_slice()
+            && self.struct_index.get(base_name).is_some_and(|&base| self.is_prelude_cow_slice(base))
+        {
+            format!("Cow<[{element}]>")
         } else {
             format!("{}<{}>", base_name, names.join(", "))
         };
@@ -13949,7 +13981,7 @@ impl Program {
                 if let [Ty::Param(param)] = sa.args.as_slice()
                     && matches!(sol.get(*param as usize), Some(Some(Ty::Str | Ty::Slice(_))))
                     && let Some(base) = sa.base
-                    && self.struct_index.get("Cow") == Some(&base)
+                    && (self.struct_index.get("Cow") == Some(&base) || self.struct_index.get("__CowSized") == Some(&base))
                     && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
                     && self.partial_subst(pt, sol) == at
                 {
@@ -14250,6 +14282,7 @@ impl Program {
                 let args = || sd.args.iter().map(|&a| r(a)).collect::<Option<Vec<String>>>();
                 let text = match sd.base {
                     Some(b) if self.is_tuple(b) => args().map(|a| if a.len() == 1 { format!("({},)", a[0]) } else { format!("({})", a.join(", ")) }),
+                    Some(b) if self.is_prelude_cow_slice(b) => Some(format!("Cow<[{}]>", r(*sd.args.first()?)?)),
                     Some(b) => named(b).and_then(|n| Some(format!("{n}<{}>", args()?.join(", ")))),
                     None => named(sid).cloned(),
                 };
@@ -14287,6 +14320,9 @@ impl Program {
                 match sd.base {
                     Some(b) if self.is_tuple(b) => {
                         TySyn::Tuple(sd.args.iter().map(|&a| self.ty_syn(a)).collect())
+                    }
+                    Some(b) if self.is_prelude_cow_slice(b) && let [element] = sd.args.as_slice() => {
+                        TySyn::App("Cow".into(), vec![TySyn::Slice(Box::new(self.ty_syn(*element)))])
                     }
                     Some(b) => TySyn::App(
                         self.structs[b as usize].name.clone(),

@@ -9055,7 +9055,7 @@ pub enum Cow<T> {
 }
 
 // (`Cow<[T]>` shows as its slice, as std's: `{:?}` of `Cow::Borrowed(b"hi")` is `[104, 105]`)
-impl<T> Debug for Cow<T> {
+impl<T> Debug for Cow<[T]> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let s: &[T] = match self {
             Cow::Borrowed(s) => *s,
@@ -9081,7 +9081,7 @@ impl<T> Debug for Cow<T> {
 }
 
 // Join byte strings that can borrow their input or own the quoted bytes (shlex).
-fn __exr_join_cow<T: Clone>(parts: &[Cow<T>], separator: &[T]) -> Vec<T> {
+fn __exr_join_cow<T: Clone>(parts: &[Cow<[T]>], separator: &[T]) -> Vec<T> {
     let mut joined = Vec::new();
     let mut i = 0;
     while i < parts.len() {
@@ -9107,7 +9107,7 @@ fn __exr_join_cow_extend<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
     }
 }
 
-impl<T: Clone> Cow<T> {
+impl<T: Clone> Cow<[T]> {
     pub fn to_mut(&mut self) -> &mut Vec<T> {
         if let Cow::Borrowed(s) = self {
             *self = Cow::Owned((*s).to_vec());
@@ -9135,7 +9135,7 @@ impl<T: Clone> Cow<T> {
     }
 }
 
-impl<T> Deref for Cow<T> {
+impl<T> Deref for Cow<[T]> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         match self {
@@ -9147,26 +9147,78 @@ impl<T> Deref for Cow<T> {
 
 // (`s.into()` / `Cow::from(v)`: std's `From<&[T]>` / `From<Vec<T>>`, and `From<&str>` / `From<String>` for
 // `Cow<str>` (#256))
-impl<T> From<&[T]> for Cow<T> {
-    fn from(s: &[T]) -> Cow<T> {
+impl<T> From<&[T]> for Cow<[T]> {
+    fn from(s: &[T]) -> Cow<[T]> {
         Cow::Borrowed(s)
     }
 }
 
-impl<T> From<Vec<T>> for Cow<T> {
-    fn from(v: Vec<T>) -> Cow<T> {
+impl<T> From<Vec<T>> for Cow<[T]> {
+    fn from(v: Vec<T>) -> Cow<[T]> {
         Cow::Owned(v)
     }
 }
 
 // (`cow.clone()`: a Cow, Borrowed the same elements or Owned a copy, not the slice it derefs to. Inherent: the prelude
 // declares Clone only for a program's own impls)
-impl<T: Clone> Cow<T> {
-    pub fn clone(&self) -> Cow<T> {
+impl<T: Clone> Cow<[T]> {
+    pub fn clone(&self) -> Cow<[T]> {
         match self {
             Cow::Borrowed(s) => Cow::Borrowed(*s),
             Cow::Owned(v) => Cow::Owned(v.clone()),
         }
+    }
+}
+
+// For sized types with the standard Clone-based ToOwned, the owned value is a T.
+pub enum __CowSized<T> {
+    Borrowed(&T),
+    Owned(T),
+}
+
+impl<T> Deref for __CowSized<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+impl<T: Clone> __CowSized<T> {
+    pub fn to_mut(&mut self) -> &mut T {
+        if let Self::Borrowed(value) = self {
+            *self = Self::Owned(Clone::clone(*value));
+        }
+        match self {
+            Self::Owned(value) => value,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    pub fn into_owned(self) -> T {
+        match self {
+            Self::Borrowed(value) => Clone::clone(value),
+            Self::Owned(value) => value,
+        }
+    }
+
+    pub fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(value) => Self::Borrowed(*value),
+            Self::Owned(value) => Self::Owned(Clone::clone(value)),
+        }
+    }
+}
+
+impl<T> __CowSized<T> {
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
     }
 }
 

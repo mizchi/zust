@@ -1722,6 +1722,8 @@ impl Inf<'_> {
             Pat::TupleStruct(p, elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
                 let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p).or_else(|| self.variant_of_value(p, v)) {
+                    let value = self.resolve(v);
+                    let sid = self.prog.specialized_cow_variant(sid, value).unwrap_or(sid);
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, Some(vi)).into_iter().map(|f| f.1).collect()
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
@@ -4049,6 +4051,8 @@ impl Inf<'_> {
                     return self.known(if segs[0].name == "f64" { Ty::F64 } else { Ty::F32 });
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
+                    let expected_type = expected.and_then(|value| self.resolve(value));
+                    let sid = self.prog.specialized_cow_variant(sid, expected_type).unwrap_or(sid);
                     // An unannotated collect can produce String or Vec. The Cow's uses decide which field it is.
                     if let [argument] = args
                         && let Expr::MethodCall(_, method, types, values, _) = crate::program::strip_parens(argument)

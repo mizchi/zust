@@ -3318,12 +3318,8 @@ impl Cx<'_> {
             }
             false
         };
-        // (`Cow::Borrowed(s)` on a `Cow<str>`: prelude's `__CowStr`, whose variants are in the same order; not through an
-        // alias of another Cow, `type Bytes = Cow<'static, [u8]>;`)
-        if let (Ty::Struct(x), Some(&cow), Some(&cs)) = (t, self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr")) {
-            if x == cs && self.prog.base_of(sid) == cow {
-                return if other_alias() { None } else { Some((cs, vi)) };
-            }
+        if let Some(target) = self.prog.specialized_cow_variant(sid, Some(t)) {
+            return if other_alias() { None } else { Some((target, vi)) };
         }
         match t {
             Ty::Struct(x) if self.prog.base_of(x) == self.prog.base_of(sid) => {
