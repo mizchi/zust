@@ -30,6 +30,23 @@ fn doc_attributes_validate_aliases_and_follow_lint_levels() {
 }
 
 #[test]
+fn no_mangle_checks_the_configuration_and_item_name() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("#[no_mangle]\npub const NUMBER: usize = 1;\nfn main() {}", 1, "const items should never be `#[no_mangle]`"),
+        ("#[no_mangle]\npub fn obrázek() {}\nfn main() {}", 2, "requires ASCII identifier"),
+        ("#![no_std]\n#![no_main]\n#[unsafe(no_mangle)]\n#[panic_handler]\nfn fail(_: &core::panic::PanicInfo) -> ! { loop {} }", 3, "cannot be used on internal language items"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+    let allowed = "#![deny(unused_attributes)]\n#[allow(no_mangle_const_items)] mod m { #[no_mangle] pub const NUMBER: usize = 1; }\n#[cfg(any())] #[no_mangle] pub fn obrázek() {}\n#[no_mangle] pub const fn valid() {}\nfn main() {}";
+    assert!(check(allowed).is_empty(), "{allowed}");
+}
+
+#[test]
 fn extern_items_are_parsed_before_configuration() {
     let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
     for (source, line, message) in [

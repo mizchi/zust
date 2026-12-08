@@ -724,6 +724,7 @@ compile-fail	attributes/malformed-reprs.rs
 check-pass	attributes/mixed_export_name_and_no_mangle.rs
 check-pass	attributes/mixed_export_name_and_no_mangle_2024.rs
 compile-fail	attributes/multiple-invalid.rs
+compile-fail	attributes/no-mangle-on-const-error.rs
 compile-fail	attributes/obsolete-attr.rs
 check-pass	attributes/path-inline-module.rs
 check-pass	attributes/positions/link-section.rs
@@ -1718,6 +1719,7 @@ run-pass	codegen/match-enum-range-metadata-misopt.rs
 run-pass	codegen/mono-respects-abi-alignment.rs
 run-pass	codegen/nested-enum-match-optimization-15793.rs
 build-pass	codegen/no-divide-by-zero-in-llvm-type.rs
+compile-fail	codegen/no-mangle-on-panic-handler.rs
 run-pass	codegen/output-slot-init-vs-noninit.rs
 build-pass	codegen/ref-dyn-trait-in-structs-and-enums.rs
 run-pass	codegen/rvalue-mut-ref-box-drop.rs
@@ -8006,6 +8008,7 @@ run-pass	rfcs/rfc-2421-unreserve-pure-offsetof-sizeof-alignof/offsetof-alignof-s
 compile-fail	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_forbidden.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_with_path_allowed.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_inline_nonascii_allowed.rs
+compile-fail	rfcs/rfc-2457-non-ascii-idents/no_mangle_nonascii_forbidden.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/utf8_idents.rs
 run-pass	rfcs/rfc-2497-if-let-chains/ast-lowering-does-not-wrap-let-chains.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/ast-validate-guards.rs
