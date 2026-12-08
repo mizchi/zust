@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796705596033,
+  "lastUpdate": 1796705601562,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -361114,6 +361114,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0a87fbebc77ca14c8129758d9b4f604417d5eb37"
         },
         "date": 1796704960753,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1662,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.79,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6041,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4dc6b94173a29270efa1f92ff87c5513c99e8f59",
+          "message": "zago: prove a no-op workspace build by a stamp, without loading any crate (#1483)\n\nA no-op build loaded and configured every crate's text to compute its\nfingerprint: in the service real-world app, 950 files and 3 G\ninstructions, 300-400 ms against cargo's 60 ms (#1353).\n\nA build that ends well now writes out_dir/zust-ws.stamp. Its key covers:\n- the compiler and settings;\n- each crate as specified and configured;\n- its .fp and .o, and each executable with its .linked stamp;\n- the size and time of every file the loading read (module files, the\n  places `mod x;` looked, absent ones too, and files `include!` /\n  `include_str!` / `include_bytes!` read);\n- the variables of the process's environment that `env!` /\n  `option_env!` read, with their values.\n\nThe next build compares that key before loading anything; if it holds,\nevery crate is fresh. Any other build removes the stamp first, so a\nbuild that fails leaves none. A file changed after the loading started\ngives no stamp. A time of whole seconds, which may come from a coarse\nfile system, also gives none within 2 s.\n\nChecks, `--no-cache` builds, and builds with an editor's unsaved texts do\nnot use it. SrcMap::included and cfg::recording_env_reads record the\nincluded files and variables.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-08T04:37:30Z",
+          "tree_id": "5d58a6abbdc9a89ea3817af14cc6339d454e4a47",
+          "url": "https://github.com/mizchi/zust/commit/4dc6b94173a29270efa1f92ff87c5513c99e8f59"
+        },
+        "date": 1796705600934,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
