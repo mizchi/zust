@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796755219316,
+  "lastUpdate": 1796755226922,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -380075,6 +380075,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 6112,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "62c3f5ffcd5630b2a24298f6a14824df002ba83e",
+          "message": "Validate associated type names in bounds and projections (#1558)\n\n* Validate associated type names in bounds and projections\n\n* Use a byte search to skip unnecessary associated item checks\n\n* Update standalone locks for the associated-type check dependency\n\n* Skip known associated items before parsing source again\n\n* Reuse prelude name collection to gate associated type checks",
+          "timestamp": "2026-12-09T03:28:45+09:00",
+          "tree_id": "c49cdb738900970daf5b7de0a955b3c7e9859afa",
+          "url": "https://github.com/mizchi/zust/commit/62c3f5ffcd5630b2a24298f6a14824df002ba83e"
+        },
+        "date": 1796755225901,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2175,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 82.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6121,
             "unit": "tests"
           }
         ]
