@@ -667,6 +667,8 @@ compile-fail	async-await/try-in-sync.rs
 compile-fail	async-await/try-on-option-in-async.rs
 compile-fail	async-await/unconstrained-lifetimes.rs
 compile-fail	async-await/unnecessary-await.rs
+compile-fail	async-await/unreachable-lint-1.rs
+compile-fail	async-await/unreachable-lint-2.rs
 check-pass	async-await/unreachable-lint.rs
 compile-fail	async-await/unresolved_type_param.rs
 compile-fail	async-await/unsized-across-await.rs
@@ -4830,6 +4832,7 @@ compile-fail	lint/dead-code/allow-trait-or-impl.rs
 check-pass	lint/dead-code/allow-unused-trait.rs
 run-pass	lint/dead-code/associated-type.rs
 compile-fail	lint/dead-code/basic.rs
+compile-fail	lint/dead-code/closure-bang.rs
 check-pass	lint/dead-code/const-and-self.rs
 check-pass	lint/dead-code/const-arg-used-in-pub-trait.rs
 check-pass	lint/dead-code/const-fn-used-in-impl-header.rs
@@ -4952,6 +4955,7 @@ build-pass	lint/linker-warning-bin.rs
 check-pass	lint/linker-warning.rs
 compile-fail	lint/lint-attr-everywhere-early.rs
 compile-fail	lint/lint-attr-everywhere-late.rs
+compile-fail	lint/lint-attr-non-item-node.rs
 check-pass	lint/lint-const-item-mutation.rs
 check-pass	lint/lint-double-negations-macro.rs
 check-pass	lint/lint-double-negations.rs
@@ -7416,6 +7420,7 @@ run-pass	reachable/diverging-expressions-unreachable-code.rs
 compile-fail	reachable/expr_add.rs
 compile-fail	reachable/expr_again.rs
 check-pass	reachable/expr_andand.rs
+compile-fail	reachable/expr_assign.rs
 compile-fail	reachable/expr_block.rs
 compile-fail	reachable/expr_call.rs
 check-pass	reachable/expr_cast.rs
@@ -7424,13 +7429,16 @@ compile-fail	reachable/expr_loop.rs
 compile-fail	reachable/expr_match.rs
 compile-fail	reachable/expr_method.rs
 check-pass	reachable/expr_oror.rs
+compile-fail	reachable/expr_return_in_macro.rs
 compile-fail	reachable/expr_unary.rs
+compile-fail	reachable/expr_while.rs
 check-pass	reachable/never-assign-dead-code.rs
 compile-fail	reachable/unreachable-bool-read-7246.rs
 check-pass	reachable/unreachable-by-call-arguments-issue-139627.rs
 run-pass	reachable/unreachable-code-diverging-expressions.rs
 compile-fail	reachable/unreachable-code-ret.rs
 compile-fail	reachable/unreachable-code.rs
+compile-fail	reachable/unreachable-in-call.rs
 check-pass	reachable/unreachable-question-mark-forbid.rs
 compile-fail	reachable/unreachable-ret-after-panic.rs
 compile-fail	reachable/unwarned-match-on-never.rs
@@ -9816,6 +9824,7 @@ compile-fail	uninhabited/privately-uninhabited-mir-call.rs
 check-pass	uninhabited/uninhabited-enum-cast.rs
 compile-fail	uninhabited/uninhabited-matches-feature-gated.rs
 run-pass	uninhabited/uninhabited-unreachable-warning-149571.rs
+compile-fail	uninhabited/void-branch.rs
 compile-fail	union/access_union_field.rs
 compile-fail	union/field_checks.rs
 check-pass	union/issue-99375.rs

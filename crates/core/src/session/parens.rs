@@ -512,7 +512,7 @@ pub(super) fn crate_levels_in_group(src0: &str, n: &str, group: &str, mut at: Le
 /// The levels of a lint in the `unused` group that cover more than the item
 /// or statement they are written on, which the items' text does not show, read from the source as written past its
 /// literals and comments: one on a `mod` (its header is gone from the flattened text), an `impl` or a `trait` (their
-/// members are items of their own), or an inner one past the crate's head. For unused_attributes also read
+/// members are items of their own), or an inner one past the crate's head. For unused_attributes and unreachable_code also read
 /// function and statement scopes, for nested items moved out of their enclosing blocks by hoisting. Each keeps
 /// the byte range of its scope and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
 /// mod x;`) and an unknown scope should suppress the lint.
@@ -605,7 +605,7 @@ pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str,
                 }
                 let container = word(j, "mod") || word(j, "impl") || word(j, "trait") || word(j, "auto");
                 if !container {
-                    if lint_name != "unused_attributes" {
+                    if !matches!(lint_name, "unused_attributes" | "unreachable_code") {
                         continue;
                     }
                     // Function qualifiers, including an optional ABI after extern.
