@@ -4174,6 +4174,7 @@ impl Cx<'_> {
                     if let Some(h) = recv_holder {
                         self.bk_drop_held(&[h], SP);
                         self.bk_ev(borrowck::Ev::Def(h, vec![]));
+                        self.bk_consume_tail_receiver(recv);
                     }
                     return r;
                 }
@@ -4541,6 +4542,7 @@ impl Cx<'_> {
         if let Some(h) = consumed_holder {
             self.bk_drop_held(&[h], SP);
             self.bk_ev(borrowck::Ev::Def(h, vec![]));
+            self.bk_consume_tail_receiver(recv);
         }
         self.bk.store_args = stores0;
         self.rg_took_call(e);

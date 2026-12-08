@@ -175,6 +175,8 @@ pub struct Bk {
     /// what each one's value holds (watched), as a `let` of it would
     pub watch: crate::fxhash::FxSet<usize>,
     pub watched: HashMap<usize, Vec<Src>>,
+    /// Watched temporaries moved into a by-value receiver before the tail finishes.
+    pub(crate) consumed_temps: crate::fxhash::FxSet<usize>,
     /// The watched receivers that are method calls, by position (a call the lowering copies, as a method of what an
     /// auto-deref reaches (`y.borrow().clone()`), is not at its address): what their values hold
     pub watch_at: Vec<(Sp, Vec<Src>)>,
@@ -4162,8 +4164,16 @@ impl Cx<'_> {
         for a in added {
             self.bk.watch.remove(a);
             self.bk.watched.remove(a);
+            self.bk.consumed_temps.remove(a);
         }
         self.bk.watch_at.truncate(*mark);
+    }
+
+    pub(crate) fn bk_consume_tail_receiver(&mut self, recv: &Expr) {
+        let site = recv as *const Expr as usize;
+        if self.bk.watch.contains(&site) {
+            self.bk.consumed_temps.insert(site);
+        }
     }
 
     pub(crate) fn bk_tail_drop_temps(&mut self, e: &Expr) {
@@ -4173,6 +4183,9 @@ impl Cx<'_> {
         let mut temps = vec![];
         tail_temps(e, &mut temps, 0);
         for (recv, r) in temps {
+            if self.bk.consumed_temps.contains(&(recv as *const Expr as usize)) {
+                continue;
+            }
             let Some(t) = self.peek(r) else { continue };
             if !self.dropck(t, 0) {
                 continue;
