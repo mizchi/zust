@@ -1209,6 +1209,12 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
             Expr::Macro(p, g, span) => {
                 let name = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
                 if name == "asm" {
+                    if let Some(src) = crate::ast_closure::asm_div(g)
+                        && let Ok(e) = crate::parse::parse_expr_at(&src, span.at)
+                    {
+                        visit(&e, out, mm);
+                        return;
+                    }
                     if let Some((_, operands)) = p5_loops_macros::parse_asm(g, span.at) {
                         for operand in operands {
                             visit(&operand.value, out, mm);
