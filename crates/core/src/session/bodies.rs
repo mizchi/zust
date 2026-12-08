@@ -193,6 +193,7 @@ impl BodyRecord {
     }
 }
 
+#[cfg(feature = "build")]
 impl Session {
     /// After a workspace crate's codegen: the record of the dependency fns with a body that no compiled fn called or
     /// referenced (its calls, its vtables' slots, the fn pointers in its data), for the next build to leave out
