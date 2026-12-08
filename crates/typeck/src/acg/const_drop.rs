@@ -130,14 +130,11 @@ pub(super) fn check(prog: &Program, bk: &Bk, nblocks: usize, probe: bool) -> Opt
                     state[local].live = *initialized && drops[local];
                     None
                 }
-                Ev::Acc(place, Acc::Move, _) if place.owned_len_pub() == place.proj.len() => {
+                Ev::Acc(place, Acc::Move, _) if place.proj.is_empty() => {
+                    // Stable const qualification retains the aggregate's drop
+                    // obligation after moves from its individual fields.
                     let local = place.local as usize;
-                    if place.proj.is_empty() {
-                        state[local].moved = std::mem::take(&mut state[local].live);
-                    } else if !bk.params.contains(&place.local) {
-                        // A partial move can take the fields that needed destruction.
-                        state[local].live = false;
-                    }
+                    state[local].moved = std::mem::take(&mut state[local].live);
                     None
                 }
                 Ev::Acc(place, Acc::Write, sp) if place.proj.is_empty() => {

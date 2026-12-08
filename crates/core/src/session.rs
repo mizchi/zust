@@ -17250,15 +17250,21 @@ fn const_tuple_drop_error(prog: &Program, expr: &crate::parse::Expr) -> Option<S
         let child = |x| dropped_type(prog, x, depth + 1);
         match strip_paren(value) {
             Expr::Path(None, path) => {
-                if let Some(def) = const_path_def(prog, path).filter(|def| def.stat.is_none()) {
+                if let Some(def) = const_path_def(prog, path) {
+                    if def.stat.is_some() { return None; }
                     return drop(def.ty).or_else(|| {
                         (prog.needs_drop(def.ty)).then(|| crate::parse::parse_expr(&def.expr).ok()).flatten()
                             .and_then(|value| dropped_type(prog, &value, depth + 1))
                     });
                 }
-                let id = prog.struct_by_p(&PPath::of(path), None)?;
-                let def = &prog.structs[id as usize];
-                (!def.is_enum && def.fields.is_empty()).then(|| drop(Ty::Struct(id))).flatten()
+                let path = PPath::of(path);
+                if let Some(id) = prog.struct_by_p(&path, None) {
+                    let def = &prog.structs[id as usize];
+                    return (!def.is_enum && def.fields.is_empty()).then(|| drop(Ty::Struct(id))).flatten();
+                }
+                let (id, variant) = prog.variant_by_p(&path, None)?;
+                (prog.structs[id as usize].variants[variant].kind == crate::types::VariantKind::Unit)
+                    .then(|| drop(Ty::Struct(id))).flatten()
             }
             Expr::Struct(path, fields, _) => {
                 let path = PPath::of(path);

@@ -4827,7 +4827,12 @@ impl Cx<'_> {
                     {
                         self.dyn_tuple_fields(init)
                     } else { None };
+                    let const_drop = self.const_fn && self.bk_on();
+                    let const_source = if const_drop { self.bk_const_move_source(init) } else { None };
                     self.bind(name.clone(), ty, v);
+                    if const_drop {
+                        self.bk_const_variant(&name, init, const_source);
+                    }
                     if let Some(fields) = tuple && let Some((loc, _)) = self.lookup(&name) {
                         self.rg.dyn_tuples.push((loc, fields));
                     }

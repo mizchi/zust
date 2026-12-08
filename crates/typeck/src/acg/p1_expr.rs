@@ -2244,7 +2244,7 @@ impl Cx<'_> {
                     && let Expr::Path(None, path) = strip_paren(left)
                     && let Some(name) = ident_of(path)
                 {
-                    self.bk_const_variant(name, right);
+                    self.bk_const_variant(name, right, self.bk_const_move_source(right));
                 }
                 self.rg_assign(left, right);
                 // (`p = ptr::null_mut()` into a `*const T`: `*mut T` coerces to `*const T`)

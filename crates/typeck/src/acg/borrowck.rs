@@ -5926,13 +5926,7 @@ impl Cx<'_> {
 
     /// The local named n (just bound from init) holds what the frame collected
     pub(crate) fn bk_def_named(&mut self, n: &str, srcs: &[Src], init: &Expr) {
-        if !self.bk_on() {
-            return;
-        }
-        if self.const_fn {
-            self.bk_const_variant(n, init);
-        }
-        if srcs.is_empty() {
+        if !self.bk_on() || srcs.is_empty() {
             return;
         }
         if let Some(l) = self.bk_local_of(n) {
@@ -5991,7 +5985,12 @@ impl Cx<'_> {
         }
     }
 
-    pub(super) fn bk_const_variant(&mut self, name: &str, init: &Expr) {
+    pub(super) fn bk_const_move_source(&self, expr: &Expr) -> Option<u32> {
+        let Expr::Path(None, path) = strip_paren(expr) else { return None };
+        self.bk_local_of(super::ident_of(path)?)
+    }
+
+    pub(super) fn bk_const_variant(&mut self, name: &str, init: &Expr, source: Option<u32>) {
         use super::const_drop::{ConstValue, enum_value, written_variant_drops};
 
         let Some(local) = self.bk_local_of(name) else { return };
@@ -5999,9 +5998,8 @@ impl Cx<'_> {
         if !enum_value(self.prog, ty) {
             return;
         }
-        if let Expr::Path(None, path) = strip_paren(init)
-            && let Some(from) = super::ident_of(path).and_then(|name| self.bk_local_of(name))
-            && local != from && self.bk.locals[from as usize].ty == ty && !self.bk.locals[from as usize].copy
+        if let Some(from) = source
+            && self.bk.locals[from as usize].ty == ty && !self.bk.locals[from as usize].copy
         {
             self.bk_ev(Ev::ConstValue(local, ConstValue::MovedFrom(from)));
         } else if let Some(drops) = written_variant_drops(self.prog, ty, init, |name| self.lookup(name).is_some()) {

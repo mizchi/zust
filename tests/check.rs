@@ -13,6 +13,10 @@ fn const_drop_checks_live_values() {
         "const VALUE: i32 = (Resource, 2).1;",
         "const VALUE: () = { let value = Some(Resource); let _other = value; };",
         "const VALUE: Option<Resource> = { let mut never_returned = Some(Resource); let mut returned = None; let mut i = 0; loop { returned = never_returned; never_returned = None; i += 1; if i == 5 { break returned; } } };",
+        "const fn shadow() { let value = Some(Resource); let value = value; }",
+        "const fn reassign() { let mut value = Some(Resource); value = value; }",
+        "const fn partial() -> Resource { let pair = (Resource, Resource); pair.0 }",
+        "const fn fields() -> (Resource, Resource) { let pair = (Resource, Resource); let first = pair.0; let second = pair.1; (first, second) }",
     ] {
         let diagnostics = check(source);
         assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
@@ -23,11 +27,16 @@ fn const_drop_checks_live_values() {
         "const fn identity(value: Resource) -> Resource { value }",
         "const VALUE: Resource = { let value; value = Resource; value };",
         "const VALUE: () = { let value: Option<Resource> = None; let _other = value; };",
+        "const fn shadow() { let value: Option<Resource> = None; let value = value; }",
+        "const fn reassign() { let mut value: Option<Resource> = None; value = value; }",
         "const VALUE: &i32 = &(Resource, 2).1;",
     ] {
         let diagnostics = check(source);
         assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
     }
+    let enum_drop = check("enum E { A } impl Drop for E { fn drop(&mut self) {} } const VALUE: u32 = (E::A, 2).1;");
+    assert_eq!(enum_drop.len(), 1, "{enum_drop:?}");
+    assert!(enum_drop[0].msg.contains("destructor of `E`"), "{enum_drop:?}");
 }
 
 #[test]
