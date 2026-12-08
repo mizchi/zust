@@ -1899,6 +1899,7 @@ compile-fail	const-generics/associated-const-bindings/unconstrained_impl_param.r
 check-pass	const-generics/associated-type-bound.rs
 check-pass	const-generics/backcompat/unevaluated-consts.rs
 compile-fail	const-generics/bad-const-generic-exprs.rs
+compile-fail	const-generics/bad-generic-in-copy-impl.rs
 compile-fail	const-generics/bad-subst-const-kind.rs
 compile-fail	const-generics/ban-self-when-feature-not-enabled.rs
 run-pass	const-generics/broken-mir-1.rs
