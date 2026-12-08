@@ -2128,6 +2128,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         chain |= c;
         cache.map.insert(it.hash, (names, c));
     }
+    // A method may parse into Self with bool named only on its impl header.
+    // Match the current header after reading the cached names of the method.
+    if need.contains("parse") && !need.contains(&BOOL_PARSE)
+        && user_items.iter().any(|it| {
+            let ItemKind::ImplMember(header) = it.kind else { return false };
+            let word = |(a, b): (u32, u32)| &user_src[a as usize..b as usize];
+            user_items[header as usize].idents.windows(2).any(|pair| word(pair[0]) == "for" && word(pair[1]) == "bool")
+                && it.idents.iter().any(|&(a, b)| word((a, b)) == "parse" && method_call_at(bytes, a as usize, b as usize))
+        })
+    {
+        need.insert(BOOL_PARSE);
+    }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
     let calls_bounds = |name| user_src.match_indices(name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
@@ -2881,6 +2893,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("parse") {
         need.extend(["from_str", "FromStr"]);
+    }
+    if (need.contains("FromStr") || need.contains("from_str")) && need.iter().any(|name| name.starts_with("NonZero")) {
+        need.extend(["__nonzero_from_str", "__exr_default"]);
     }
     if need.contains("flat_map") || need.contains("flatten") {
         need.extend(["__flat_prep", "__flat_next", "__Flat", "reverse", "pop", "take"]);
