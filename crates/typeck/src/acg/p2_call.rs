@@ -10653,8 +10653,8 @@ impl Cx<'_> {
         if self.prog.names[id as usize] == "__core_transmute" && sig.params.len() == 1 {
             let from = sig.params[0];
             self.check_transmute(from, sig.ret, span)?;
-            if self.user_code && (self.const_fn || self.const_initializer)
-                && matches!(from, Ty::Ptr(..)) && sig.ret.is_int() && !self.prog.const_transmute_lints.is_empty()
+            if !self.prog.const_transmute_lints.is_empty() && self.user_code
+                && (self.const_fn || self.const_initializer) && matches!(from, Ty::Ptr(..)) && sig.ret.is_int()
             {
                 let at = if span.line == 0 { rg_sp } else { span };
                 let (line, column) = self.origin.diagnostic_pos(at);

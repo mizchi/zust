@@ -3058,7 +3058,9 @@ impl Session {
         prog.allow_implicit_autorefs = allow_implicit_autorefs;
         prog.deny_trivial_casts = deny_trivial_casts;
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
-        prog.const_transmute_lints = if src.contains("transmute") && (src0.contains("warnings") || src0.contains(CONST_TRANSMUTE_LINT)) {
+        prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
+            && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains(CONST_TRANSMUTE_LINT))
+        {
             let mut scopes = lint_source_scopes(src0, CONST_TRANSMUTE_LINT, "");
             let probes: Vec<_> = self.const_places.iter().flatten()
                 .flat_map(|place| scopes.iter().filter_map(|&scope| place.project_lint_scope(scope)))
@@ -4752,6 +4754,10 @@ fn ambiguous_assoc_at(e: &str, it: &SrcItem, src: &str) -> Option<String> {
 /// `forbid`. The `#`s are found with memchr (`str::find` of an ASCII char), not substring searches over the whole
 /// text, which every program would pay for
 fn attr_denies(src: &str) -> bool {
+    attr_denies_matching(src, |_| true)
+}
+
+fn attr_denies_matching(src: &str, relevant: impl Fn(&str) -> bool) -> bool {
     let mut from = 0;
     while let Some(k) = src[from..].find('#') {
         let i = from + k;
@@ -4763,7 +4769,7 @@ fn attr_denies(src: &str) -> bool {
         // Lint attributes can include nested brackets, strings and arbitrarily long cfg predicates.
         let Some(end) = attr_close(src.as_bytes(), open) else { return true };
         let attr = &src[open + 1..end];
-        if attr.contains("deny") || attr.contains("forbid") {
+        if (attr.contains("deny") || attr.contains("forbid")) && relevant(attr) {
             return true;
         }
     }
