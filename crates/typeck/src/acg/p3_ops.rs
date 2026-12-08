@@ -630,17 +630,16 @@ impl Cx<'_> {
             l = tmp;
         }
         let rhint = if is_shift { self.peek(right) } else { deref_num(Some(lt)) };
-        let order_rhs = match lt {
-            Ty::Struct(id) if matches!(op, "<" | "<=" | ">" | ">=") => self.prog.structs[id as usize].placeholder
-                .as_deref().map_or_else(Vec::new, |bounds| self.placeholder_order_rhs(bounds)),
-            _ => vec![],
-        };
         // A literal on the right can use the type from PartialOrd<R> or PartialEq<R>.
         let rhint = match op {
-            "<" | "<=" | ">" | ">=" => self.rhs_hint_from_impls(&self.prog.pord.clone(), lt, right)
-                .or_else(|| match order_rhs.as_slice() { [rhs] => Some(*rhs), _ => None })
+            "<" | "<=" | ">" | ">=" => self.rhs_hint_from_impls(&self.prog.pord, lt, right)
+                .or_else(|| match lt {
+                    Ty::Struct(id) => self.prog.structs[id as usize].placeholder.as_deref()
+                        .and_then(|bounds| self.placeholder_order_rhs(bounds, None)),
+                    _ => None,
+                })
                 .or(rhint),
-            "==" | "!=" => self.rhs_hint_from_impls(&self.prog.peq.clone(), lt, right).or(rhint),
+            "==" | "!=" => self.rhs_hint_from_impls(&self.prog.peq, lt, right).or(rhint),
             _ => rhint,
         };
         // (string / byte string literals keep their own type (`v == b"crate"`: v's Vec<u8> is not the expected type))
@@ -807,7 +806,10 @@ impl Cx<'_> {
                 let e = self.ord_code_test(c, op);
                 return Ok((Some(e), Ty::Bool));
             }
-            if order_rhs.contains(&rt) {
+            if let Ty::Struct(id) = lt
+                && let Some(bounds) = self.prog.structs[id as usize].placeholder.as_deref()
+                && self.placeholder_order_rhs(bounds, Some(rt)).is_some()
+            {
                 // Generic bodies checked with placeholders are never executed.
                 return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
             }
@@ -1093,21 +1095,25 @@ impl Cx<'_> {
         }
     }
 
-    /// Right-hand operand types explicitly allowed by a placeholder's PartialOrd bounds.
+    /// An explicit PartialOrd bound matching `want`, or a unique RHS type for inference.
     #[cold]
-    fn placeholder_order_rhs(&self, bounds: &[String]) -> Vec<Ty> {
-        let mut types = vec![];
+    fn placeholder_order_rhs(&self, bounds: &[String], want: Option<Ty>) -> Option<Ty> {
+        let mut found = None;
         for bound in bounds {
             if let Some((name, args)) = crate::ast_summary::bound_args(bound)
                 && name == "PartialOrd"
                 && let [rhs] = args.as_slice()
                 && let Ok(rhs) = self.prog.resolve_env(rhs, &self.env)
-                && !types.contains(&rhs)
             {
-                types.push(rhs);
+                match want {
+                    Some(ty) if ty == rhs => return Some(rhs),
+                    Some(_) => continue,
+                    None if found.is_some_and(|ty| ty != rhs) => return None,
+                    None => found = Some(rhs),
+                }
             }
         }
-        types
+        found
     }
 
     /// The R of lt's comparison impls that fits the right side's shape (literal, tuple, array), if exactly one does
