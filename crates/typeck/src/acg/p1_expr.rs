@@ -4052,13 +4052,9 @@ impl Cx<'_> {
         });
         if let Some((sid, vi)) = variant {
             let v = &self.prog.structs[sid as usize].variants[vi];
-            if v.kind != crate::types::VariantKind::Struct {
-                return err(SP, "this variant is not a struct-like variant");
-            }
             let mut args = vec![];
             for (fid, fe) in sfields {
-                // (a tuple's index `0: x` is not a name)
-                if fid.parse::<u32>().is_ok() {
+                if v.kind == crate::types::VariantKind::Struct && fid.parse::<u32>().is_ok() {
                     return err(SP, "expected a field name");
                 }
                 // (at the field, as rustc: its value's position, on its line)
