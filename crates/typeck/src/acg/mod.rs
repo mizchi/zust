@@ -3295,6 +3295,9 @@ impl Cx<'_> {
             names.push("self".to_string());
         }
         for (k, (p, _)) in f.sig.params.iter().enumerate() {
+            if self.user_code && !self.prog.has_mods && let Some(kind) = self.shadowed_pattern_item(p) {
+                return err(SP, format!("function parameters cannot shadow {kind} (E0530)"));
+            }
             names.push(param_name(k, p)?);
         }
         // (`mut x` parameters, for the borrow checker; `self` is `mut self` / `mut self: T` (not `&mut self`, whose
@@ -4220,6 +4223,12 @@ impl Cx<'_> {
             // `let` whose initializer this block is (`let map = tri!(..);`, a macro's block): an outer scope's)
             if self.gen_pending.as_ref().is_some_and(|p| p.1 >= self.scopes.len()) {
                 self.gen_pending = None;
+            }
+            if self.user_code && !self.prog.has_mods && !blk.spos.is_assignment(i)
+                && let Stmt::Let(pat, _, _, _, at) = st
+                && let Some(kind) = self.shadowed_pattern_item(pat)
+            {
+                return Err(self.at(*at, format!("let bindings cannot shadow {kind} (E0530)")));
             }
             match st {
                 // (`let None = x;`: a unit variant or a constant, a pattern to test (E0005), not a new name)

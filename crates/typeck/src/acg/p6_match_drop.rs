@@ -208,6 +208,13 @@ impl Cx<'_> {
         let Expr::Match(scrut, arms) = m else {
             return err(SP, "internal: match_ on a non-match expression");
         };
+        if self.user_code && !self.prog.has_mods {
+            for arm in arms {
+                if let Some(kind) = self.shadowed_pattern_item(&arm.pat) {
+                    return Err(self.at(arm.pos, format!("match bindings cannot shadow {kind} (E0530)")));
+                }
+            }
+        }
         // (arms that are distinct closures with no captures and one signature, with nothing expected: rustc coerces
         // them to that fn pointer)
         // (inference may have given the match its first arm's closure type: that is no fn pointer either)
@@ -2025,6 +2032,51 @@ impl Cx<'_> {
                 let sd = &self.prog.structs[sid as usize];
                 !sd.is_enum && sd.fields.is_empty() && sd.variants.is_empty() && !self.prog.is_tuple(sid)
             })
+    }
+
+    /// Bare constants and unit constructors are patterns; binding annotations cannot
+    /// introduce a variable with the same name. Tuple constructors and statics always
+    /// conflict with a binding.
+    pub(crate) fn shadowed_pattern_item(&self, pat: &Pat) -> Option<&'static str> {
+        match pat {
+            Pat::Ident(by_ref, mutable, name, sub) => {
+                let explicit = *by_ref || *mutable || sub.is_some();
+                if self.lookup(name).is_none() {
+                    if let Some(&ci) = self.prog.const_index.get(name) {
+                        if self.prog.consts[ci as usize].stat.is_some() { return Some("statics"); }
+                        if explicit { return Some("constants"); }
+                    }
+                    if let Some(&sid) = self.prog.struct_index.get(name) {
+                        let definition = &self.prog.structs[sid as usize];
+                        if !definition.is_enum && definition.fields.first().is_some_and(|field| field.0 == "0") {
+                            return Some("tuple structs");
+                        }
+                        if explicit && self.unit_struct_pat(name, Ty::Struct(sid)) { return Some("unit structs"); }
+                    }
+                    if !self.prog.index.contains_key(name) && !self.prog.const_index.contains_key(name)
+                        && let Some((sid, vi)) = self.prog.variant_by_name(name)
+                    {
+                        let definition = &self.prog.structs[sid as usize];
+                        let in_scope = matches!((definition.name.as_str(), name.as_str()), ("Option", "Some" | "None") | ("Result", "Ok" | "Err"))
+                            || self.prog.use_leaves.iter().any(|(owner, member)| owner == &definition.name && (member == "*" || member == name));
+                        if in_scope {
+                            match definition.variants[vi].kind {
+                                crate::types::VariantKind::Unit if explicit => return Some("unit variants"),
+                                crate::types::VariantKind::Tuple => return Some("tuple variants"),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                sub.as_deref().and_then(|pat| self.shadowed_pattern_item(pat))
+            }
+            Pat::Tuple(pats) | Pat::TupleStruct(_, pats) | Pat::Slice(pats) | Pat::Or(pats, _) => {
+                pats.iter().find_map(|pat| self.shadowed_pattern_item(pat))
+            }
+            Pat::Struct(_, fields, _) => fields.iter().find_map(|(_, pat)| self.shadowed_pattern_item(pat)),
+            Pat::Ref(_, pat) => self.shadowed_pattern_item(pat),
+            _ => None,
+        }
     }
 
     /// E0408: the alternatives of each or-pattern in p bind the same names, checked as rustc's resolver does before
