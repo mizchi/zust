@@ -6202,6 +6202,10 @@ impl Inf<'_> {
                 "as_ptr" => self.known(Ty::Ptr(false, intern(Ty::U8))),
                 "trim" | "trim_start" | "trim_end" => self.known(Ty::Ref(false, intern(Ty::Str))),
                 "starts_with" | "ends_with" | "contains" => self.known(Ty::Bool),
+                "get_unchecked" | "get_unchecked_mut" if avs.len() == 1 => {
+                    self.is_range_value(avs[0]);
+                    self.known(Ty::Ref(name == "get_unchecked_mut", intern(Ty::Str)))
+                }
                 // (`s.get(a..b)`: a str's sub-slice, if it is one (acg lowers it to `__exr_str_get_sub`))
                 "get" if matches!(args.first(), Some(Expr::Range(..))) => {
                     let sub = self.known(Ty::Ref(false, intern(Ty::Str)));
