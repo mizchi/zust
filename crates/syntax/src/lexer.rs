@@ -6037,6 +6037,15 @@ pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names
     let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
     let line_of = |k: usize| (newlines.partition_point(|&at| at < toks[k].1) + 1) as u32;
     let mut out: Vec<(u32, u32, u64)> = vec![(1, u32::MAX, 0)];
+    // (the names' first bytes and lengths: most identifiers are none of them, and are passed over by these alone)
+    let mut first = [false; 256];
+    let mut lens = 0u64;
+    for n in names.iter().take(63) {
+        if let Some(&b) = n.as_bytes().first() {
+            first[b as usize] = true;
+        }
+        lens |= 1u64.checked_shl(n.len() as u32).unwrap_or(0);
+    }
     // (the open modules: scope, brace depth inside it)
     let mut stack: Vec<(usize, i32)> = vec![];
     let mut depth = 0i32;
@@ -6065,7 +6074,10 @@ pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names
                     }
                 }
             }
-            if let Some(i) = names.iter().take(63).position(|n| n.as_bytes() == t) {
+            if first[t[0] as usize]
+                && lens & 1u64.checked_shl(t.len() as u32).unwrap_or(0) != 0
+                && let Some(i) = names.iter().take(63).position(|n| n.as_bytes() == t)
+            {
                 out[scope].2 |= 1 << i;
             }
         } else if is_sym(k, b'{') {
