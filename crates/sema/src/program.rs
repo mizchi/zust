@@ -1094,6 +1094,8 @@ pub struct Program {
     /// zust_syntax::lexer::trait_scopes of the program's own source: where two scopes define traits of one name, the
     /// traits in scope on each line (pick_overload chooses the impl of the one in scope at the call)
     pub trait_scopes: Vec<(u32, u32, Vec<String>)>,
+    /// Block-local traits and the lifted items where each is visible.
+    hoisted_traits: FxMap<String, Vec<u32>>,
     /// The program's own source, when it has modules or traits whose scopes traits_out_of_scope may need (empty
     /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
     pub own_src: String,
@@ -2334,7 +2336,7 @@ impl Program {
     /// While the result lives, blanket_method goes by the traits in scope at the item of the fn `body` (a closure's is
     /// its fn's). None when no blanket method's name is given twice, where nothing depends on it
     pub fn scope_guard(&self, body: u32) -> Option<ScopeGuard> {
-        if (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty())) && self.own_src.is_empty() {
+        if self.hoisted_traits.is_empty() && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty())) && self.own_src.is_empty() {
             return None;
         }
         let mut b = body;
@@ -2343,6 +2345,30 @@ impl Program {
         }
         let ii = self.item_of.get(b as usize).copied().flatten();
         Some(ScopeGuard(SCOPE_ITEM.with(|c| c.replace(ii))))
+    }
+
+    pub fn set_hoisted_trait_scopes(&mut self, src: &str, items: &[SrcItem]) {
+        self.hoisted_traits.clear();
+        for (start, end, traits) in crate::prep::hoisted_trait_scopes(src) {
+            let first = items.partition_point(|item| item.start < start);
+            let Some(item) = items.get(first).filter(|item| item.start < end) else { continue };
+            let count = if matches!(item.kind, ItemKind::TraitHeader | ItemKind::ImplHeader) {
+                1 + items[first + 1..].iter().take_while(|item|
+                    matches!(item.kind, ItemKind::ImplMember(h) | ItemKind::TraitMember(h) if h as usize == first)
+                ).count()
+            } else {
+                1
+            };
+            for name in traits {
+                self.hoisted_traits.entry(name).or_default().extend((first..first + count).map(|i| i as u32));
+            }
+        }
+    }
+
+    fn ref_trait_in_scope(&self, name: &str) -> bool {
+        self.hoisted_traits.get(name).is_none_or(|items| {
+            SCOPE_ITEM.with(|item| item.get()).is_some_and(|item| items.binary_search(&item).is_ok())
+        })
     }
 
     /// The blanket impl's method of this name: where traits of two modules each give one, the one whose trait is in
@@ -2853,6 +2879,7 @@ impl Program {
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
             trait_scopes: vec![],
+            hoisted_traits: FxMap::default(),
             own_src: String::new(),
             own_last_line: 0,
             prim_trait_scopes: Default::default(),
@@ -7342,7 +7369,7 @@ impl Program {
                 false
             })
         };
-        let cs: Vec<&RefImplFn> = all.iter().filter(|c| !c.blanket && named.is_none_or(|t| t == c.tr)).collect();
+        let cs: Vec<&RefImplFn> = all.iter().filter(|c| !c.blanket && named.map_or_else(|| self.ref_trait_in_scope(&c.tr), |t| t == c.tr)).collect();
         let first = cs.first()?;
         if cs.iter().any(|c| c.tr != first.tr || has(&c.tr)) {
             return None;
@@ -7413,7 +7440,7 @@ impl Program {
                 supers(b.rsplit("::").next().unwrap_or(b), tr)
             })))
         };
-        let named = |tr: &str| named.is_none_or(|t| t == tr);
+        let named = |tr: &str| named.map_or_else(|| self.ref_trait_in_scope(tr), |t| t == tr);
         let cs: Vec<&RefImplFn> = all.iter().filter(|c| (c.blanket || bound(&c.tr)) && named(&c.tr)).collect();
         // (one trait's: two traits' impls for references with the method are left to the lookup)
         let first = cs.first()?;

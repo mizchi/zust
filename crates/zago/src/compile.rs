@@ -127,7 +127,7 @@ fn cached_proc_macro_worker(stamp: &Path, path: &Path, configuration: &impl Hash
         let (name, kind) = Kind::parse_worker_export(export);
         (name.to_owned(), kind)
     }).collect();
-    Some(Artifact::Worker { path: path.to_owned(), macros })
+    Some(Artifact::Worker { path: path.to_owned(), macros, fallback: None })
 }
 
 fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>) -> R<Artifact> {
@@ -258,7 +258,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
             }
         }
     }
-    let artifact = Artifact::Worker { path: worker, macros: entries.into_iter().map(|entry| (entry.name, entry.kind)).collect() };
+    let artifact = Artifact::Worker { path: worker, macros: entries.into_iter().map(|entry| (entry.name, entry.kind)).collect(), fallback: None };
     built.insert(pm, artifact.clone());
     Ok(artifact)
 }
@@ -376,9 +376,6 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             lib_names.insert(*packages.first().unwrap(), name.to_string());
             continue;
         }
-        if packages.iter().any(|&p| g.pkgs[p].m.is_proc_macro()) {
-            return Err(format!("multiple packages give the proc-macro library `{name}` (mizchi/zust#28)"));
-        }
         for package in packages {
             let version = g.pkgs[package].m.version.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
             let stem = format!("{name}_v{version}");
@@ -475,10 +472,12 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             let _ = bs.prebuild_proc_macros(&pms);
         }
         let mut built_workers = BTreeMap::new();
+        let mut fallback_workers = Vec::new();
         for &pn in &pms {
             let p = pn.0;
             let pk = &g.pkgs[p].m;
             let Some(lib) = &pk.lib else { continue };
+            let name = &lib_names[&p];
             // (a check: one whose root cannot be read, or that does not build, is its crate's error; it is not a stub
             //  then, whose uses would be errors of their own)
             let mut failed = false;
@@ -488,7 +487,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     let e = format!("{}: {e}", lib.path.display());
                     match errs.as_mut() {
                         Some(v) => {
-                            v.push((lib.name.clone(), e));
+                            v.push((name.clone(), e));
                             failed = true;
                             String::new()
                         }
@@ -496,7 +495,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     }
                 }
             };
-            let stub = stub_dir.join(format!("{}.rs", lib.name));
+            let stub = stub_dir.join(format!("{name}.rs"));
             let built = if failed {
                 None
             } else if native_pms {
@@ -516,7 +515,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 Some(Ok(d)) => Some(d),
                 Some(Err(e)) => match errs.as_mut() {
                     Some(v) => {
-                        v.push((lib.name.clone(), e));
+                        v.push((name.clone(), e));
                         failed = true;
                         None
                     }
@@ -553,8 +552,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             if !failed && let Some(macros) = stub_macros {
                 pm_macros.push((p, macros));
             }
+            if o.pm_compiler == Compiler::Auto && matches!(&artifact, Some(Artifact::Worker { .. })) {
+                fallback_workers.push((crates.len(), pn));
+            }
             crates.push(CrateSpec {
-                name: lib.name.clone(),
+                name: name.clone(),
                 root: stub.clone(),
                 display: stub.display().to_string(),
                 lib: true,
@@ -570,6 +572,14 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 shared: false,
                 test: false,
             });
+        }
+        if !fallback_workers.is_empty() {
+            let make_fallback = bs.into_proc_macro_fallbacks();
+            for (i, node) in fallback_workers {
+                if let Some(Artifact::Worker { fallback, .. }) = &mut crates[i].proc_macro {
+                    *fallback = Some(make_fallback(node));
+                }
+            }
         }
     }
     let n_stubs = crates.len();
@@ -931,7 +941,7 @@ fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
         }
         match &c.proc_macro {
             Some(Artifact::Dylib(p)) => e.push_str(&format!(" pm={}", esc(&p.display().to_string()))),
-            Some(Artifact::Worker { path, macros }) => {
+            Some(Artifact::Worker { path, macros, .. }) => {
                 let exports = macros.iter().map(|(name, kind)| kind.worker_export(name)).collect::<Vec<_>>().join(",");
                 e.push_str(&format!(" pm-worker={}={}", esc(&exports), esc(&path.display().to_string())));
             }

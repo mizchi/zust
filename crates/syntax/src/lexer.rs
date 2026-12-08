@@ -3061,6 +3061,13 @@ pub fn prelude_item_name<'a>(src: &'a str, idents: &[(u32, u32)], normal: bool, 
 
 /// What a proc macro's expansion starts with (crate::pm): a comment, so the preprocessing knows that a line holds one
 pub const PM_MARK: &str = "/*zust:pm*/";
+/// Trait names visible at the original location of a lifted item.
+pub const HOIST_TRAIT_SCOPE: &str = "/*zust:trait-scope=";
+
+pub(crate) fn hoist_trait_scope(item: &str) -> Option<(&str, usize)> {
+    let names = item.strip_prefix(HOIST_TRAIT_SCOPE)?.split_once("*/")?.0;
+    Some((names, HOIST_TRAIT_SCOPE.len() + names.len() + 2))
+}
 
 /// Whether this process expanded a proc macro (crate::pm::expand): only then can a text hold PM_MARK
 pub static PM_EXPANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4531,6 +4538,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // (the nesting of `(` / `[`: a `;` in them (`[u8; 4]`, `[(); 1]`) ends no item)
     let mut nest = 0i32;
     let mut moves: Vec<(usize, usize)> = vec![];
+    let mut anon_moves = LMap::default();
+    let mut anon_traits: LMap<usize, Vec<&str>> = LMap::default();
     // 入れ子のアイテムの名前と、それを含む関数の本体 (開き括弧のトークン位置)。閉じた本体の (開き, 閉じ)
     // (and its namespace: HOIST_NS_VALUE (fn / static / const), HOIST_NS_TYPE (a braced struct, enum, trait, ..), or HOIST_NS_BOTH (a
     // tuple or unit struct, and the rest))
@@ -4797,6 +4806,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 // E0585. Between two tokens there are only whitespace and comments)
                 let from = doc_start(s, if st > 0 { toks[st - 1].2 } else { 0 }, toks[st].1);
                 moves.push((from, toks[e].2));
+                if in_anon {
+                    let open = anons.last().unwrap().0;
+                    anon_moves.insert(from, open);
+                    if t == b"trait" && ik + 2 < e && !is_sym(e - 1, b"{") {
+                        anon_traits.entry(open).or_default().push(&src[toks[ik + 1].1..toks[ik + 1].2]);
+                    }
+                }
                 let nk = if matches!(t, b"static") && tok(ik + 1) == b"mut" { ik + 2 } else { ik + 1 };
                 if nk < toks.len() && toks[nk].0 == 0 && t != b"use" && t != b"impl" && !extern_block {
                     let ns = match t {
@@ -5422,7 +5438,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         }
         // (名前を変えるトークンが無ければ (変えても同じなら) やり直さない: 同じ入力で回り続ける)
         if owner_names.is_none() && (renamed.as_str() == src || redo >= 8) {
-            return hoist_plain(s, &moves);
+            return hoist_plain(s, &moves, |a| anon_moves.get(&a).and_then(|open| anon_traits.get(open).map(Vec::as_slice)));
         }
         if let Some(spans) = spans.as_deref_mut() {
             spans.rewrite(edits);
@@ -5436,15 +5452,22 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         };
     }
     if owner_names.is_some() { return None; }
-    hoist_plain(s, &moves)
+    hoist_plain(s, &moves, |a| anon_moves.get(&a).and_then(|open| anon_traits.get(open).map(Vec::as_slice)))
 }
 
 /// 移すものを空白にした本文と、移したもの
-fn hoist_plain(s: &[u8], moves: &[(usize, usize)]) -> Option<(String, Vec<(usize, String)>)> {
+fn hoist_plain<'a>(s: &[u8], moves: &[(usize, usize)], scope: impl Fn(usize) -> Option<&'a [&'a str]>) -> Option<(String, Vec<(usize, String)>)> {
     let mut out = s.to_vec();
     let mut parts: Vec<(usize, String)> = vec![];
     for &(a, b) in moves {
-        parts.push((a, String::from_utf8(s[a..b].to_vec()).ok()?));
+        let mut part = String::new();
+        if let Some(traits) = scope(a) {
+            part.push_str(HOIST_TRAIT_SCOPE);
+            part.push_str(&traits.join(","));
+            part.push_str("*/");
+        }
+        part.push_str(std::str::from_utf8(&s[a..b]).ok()?);
+        parts.push((a, part));
         for x in &mut out[a..b] {
             if *x != b'\n' {
                 *x = b' ';

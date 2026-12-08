@@ -195,9 +195,13 @@ anything is built:
 
 ### zustc proc-macro workers
 
-Linux x86-64 debug builds use zustc workers for proc-macro dependencies. If a worker fails to build and the toolchain
-has a proc-macro server, zago builds that dependency with rustc. Release builds and other hosts use the toolchain
-server. Builds using `ZUST_STORE` also use the server when it is available, so they can reuse cached host libraries
+Linux x86-64 debug builds use zustc workers for proc-macro dependencies. If a worker fails to build, fails to start,
+exits before replying, or sends an invalid reply, automatic mode can build that dependency with rustc and run it on
+the toolchain's proc-macro server. The rest of the expansions from that worker use the same dylib for the build.
+A worker's standalone `compile_error!` uses the input location assigned to its `compile_error` token when the macro
+returns it with a span from the current invocation. Diagnostics without an input location and worker panics point to
+the invocation. Release builds and other hosts use the toolchain server. Builds using `ZUST_STORE` also use the server
+when it is available, so they can reuse cached host libraries
 across projects. Use `--proc-macro-compiler rustc` to select it explicitly or `--proc-macro-compiler zustc` to require workers
 on Linux x86-64.
 
@@ -205,8 +209,10 @@ zago builds each proc-macro package and its host libraries in a zustc workspace 
 expansion. Host features, renamed dependencies, and build-script output use the normal resolver and runner.
 `--build-script-compiler` chooses how to compile build scripts. Proc macros needed by host libraries also use workers.
 
-The worker accepts input token trees at call-site spans. An attribute macro receives its arguments and item
+The worker retains the byte ranges of input tokens and groups so macros can read their text with `Span::source_text`
+and copy that location with `set_span` and `located_at`. An attribute macro receives its arguments and item
 as separate streams. The worker renders returned input tokens or generated source from `TokenStream::from_str`.
+Span propagation for other output tokens and hygiene contexts are tracked in [#1268](https://github.com/mizchi/zust/issues/1268).
 Within the worker's host graph, `proc-macro2` uses its fallback parser and formatter over a text bridge. The timings cover the host build, worker startup, transfer,
 macro execution and output conversion.
 
@@ -216,9 +222,13 @@ generated code through the worker. With the toolchain server disabled, the app p
 Cargo build. The test uses `--build-script-compiler zustc`, including for the `proc-macro2` build script, which
 still queries rustc for its own capability probes. [Worker tests](../crates/zago/tests/zago.rs)
 
-`displaydoc` 0.2.7 runs through the worker for a unit struct and a tuple struct that interpolates its field.
-The test runs each derive in isolation and compares the executable's output with Cargo. Combining these two derives
-in one module still fails in zago with either backend because the generated helper traits lose their separate scopes.
+`displaydoc` 0.2.7 runs for a unit struct and a tuple struct that interpolates its field, independently and
+together in one module. The test compares both macro backends with Cargo. Lowering retains the original scopes
+of the generated helper traits for reference blanket impl lookup.
+
+On Linux, `python3 bench/lsp_proc_macro.py --binary target/release/zust-analyzer` measures LSP completion
+while a proc macro waits for a file and again after an edit. It also measures completion inside the locked
+Dioxus and Leptos fixtures and reports when the analyzer falls back to checking the open document alone.
 
 `thiserror-impl` 2.0.21 expands a unit struct, and tuple and named-field patterns in both structs and enums.
 Their output matches Cargo with the toolchain server disabled. The real-world `errors` benchmark also runs in

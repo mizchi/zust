@@ -426,6 +426,7 @@ struct Example;
 
 fn main() {
     assert_eq!(worker::text!(), "quoted \"text\"\n");
+    assert_eq!(worker::source!((a  + /* untouched */ b)), "(a  + /* untouched */ b)");
     println!("{} {} {} {} {}", answer(), worker::input!(3), kept(), Example::value(), worker::constant!());
 }
 "#),
@@ -433,6 +434,15 @@ fn main() {
         ("macro/src/lib.rs", r#"
 extern crate proc_macro;
 use proc_macro::{token_stream, Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
+
+#[proc_macro]
+pub fn source(input: TokenStream) -> TokenStream {
+    let mut token = input.into_iter().next().unwrap();
+    let span = token.span();
+    token.set_span(Span::mixed_site().located_at(span));
+    let text = token.span().source_text().unwrap();
+    TokenTree::from(Literal::string(&text)).into()
+}
 
 #[proc_macro]
 pub fn input(input: TokenStream) -> TokenStream {
@@ -896,6 +906,152 @@ fn zustc_proc_macro_worker_runs_displaydoc() {
         }
         assert_eq!(actual, cargo_output);
     }
+    sc.write(&[("src/main.rs", r#"
+#[derive(displaydoc::Display)]
+/// ready
+struct Unit;
+#[derive(displaydoc::Display)]
+/// value {0}
+struct Example(u32);
+fn main() { println!("{} {}", Unit, Example(42)); }
+"#)]);
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "{err}");
+    let (ok, actual, err) = zago_no_server(&args, &manifest, &zust_target);
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+    if zust_core::pm::server_path().is_some() {
+        let (ok, actual, err) = zago(&["run", "--proc-macro-compiler", "rustc"], &manifest, &zust_target);
+        assert!(ok, "{err}");
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn native_proc_macro_diagnostics_follow_input_spans() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("proc-macro-diagnostic-spans");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
+
+fn error(span: Span) -> TokenStream {
+    let mut bang = Punct::new('!', Spacing::Alone);
+    bang.set_span(span);
+    let mut msg = Literal::string("span probe");
+    msg.set_span(span);
+    let mut args = Group::new(Delimiter::Brace, TokenTree::from(msg).into());
+    args.set_span(span);
+    [TokenTree::from(Ident::new("compile_error", span)), bang.into(), args.into()].into_iter().collect()
+}
+
+#[proc_macro]
+pub fn reject(input: TokenStream) -> TokenStream {
+    error(input.into_iter().next().unwrap().span())
+}
+
+#[proc_macro_attribute]
+pub fn bad_arg(args: TokenStream, _: TokenStream) -> TokenStream {
+    error(args.into_iter().next().unwrap().span())
+}
+
+fn reject_item(item: TokenStream) -> TokenStream {
+    for token in item {
+        if let TokenTree::Ident(name) = token {
+            if name.to_string() == "main" || name.to_string() == "Thing" {
+                return error(name.span());
+            }
+        }
+    }
+    error(Span::call_site())
+}
+
+#[proc_macro_attribute]
+pub fn bad_body(_: TokenStream, item: TokenStream) -> TokenStream { reject_item(item) }
+
+#[proc_macro_derive(Reject)]
+pub fn derive_bad(item: TokenStream) -> TokenStream { reject_item(item) }
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let zust_target = sc.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "{err}");
+    for (source, position) in [
+        ("fn main() {\n    pm::reject!(\n        α\n    );\n}\n", "3:9"),
+        ("#[pm::bad_arg(\n    α\n)]\nfn main() {}\n", "2:5"),
+        ("#[allow(dead_code)]\n#[pm::bad_body]\nfn main() {}\n", "3:4"),
+        ("#[derive(pm::Reject)]\nstruct Thing;\nfn main() {}\n", "2:8"),
+    ] {
+        sc.write(&[("src/main.rs", source)]);
+        let (ok, _, err) = cargo(&["check", "--offline", "--color", "never"], &manifest, &cargo_target);
+        assert!(!ok && err.contains("error: span probe") && err.contains(&format!("src/main.rs:{position}")), "{err}");
+        let (ok, _, err) = zago_no_server(&["check", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
+        assert!(!ok && err.contains(&format!("src/main.rs:{position}: span probe")), "{err}");
+    }
+}
+
+#[test]
+fn auto_proc_macro_falls_back_after_worker_exits() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || zust_core::pm::server_path().is_none() {
+        return;
+    }
+    let sc = Scratch::new("proc-macro-worker-runtime-fallback");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nfallback_probe = { path = \"pm\" }\n[workspace]\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"fallback_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    let generated: TokenStream = "42u32".parse().unwrap();
+    // The native shim currently renders generated source without implementing iteration over it.
+    generated.into_iter().next().unwrap().into()
+}
+
+#[proc_macro]
+pub fn reject(_: TokenStream) -> TokenStream {
+    "compile_error!(\"probe rejects this input\");".parse().unwrap()
+}
+
+#[proc_macro]
+pub fn abort(_: TokenStream) -> TokenStream {
+    panic!("probe deliberately panicked");
+}
+"#),
+        ("src/main.rs", "fn main() { println!(\"{} {}\", fallback_probe::answer!(), fallback_probe::answer!()); }\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    let run = |args: &[&str]| run(Command::new(ZAGO).args(args).arg("--manifest-path").arg(&manifest)
+        .env("CARGO_TARGET_DIR", &target).env_remove("ZUST_STORE"));
+    let (ok, _, err) = run(&["run", "--proc-macro-compiler", "zustc"]);
+    assert!(!ok && err.contains("proc-macro worker") && err.contains("for `answer`") && !err.contains("falling back"), "{err}");
+    let (ok, out, err) = run(&["run", "--time"]);
+    assert!(ok, "{err}");
+    assert_eq!(out, "42 42\n");
+    assert_eq!(err.matches("falling back to rustc").count(), 1, "{err}");
+    let (ok, _, err) = run(&["run", "--proc-macro-compiler", "zustc"]);
+    assert!(!ok && err.contains("for `answer`") && !err.contains("falling back"), "{err}");
+
+    sc.write(&[("src/main.rs", "fn main() { fallback_probe::reject!(); }\n")]);
+    let (ok, _, err) = run(&["run", "--time"]);
+    assert!(!ok && err.contains("probe rejects this input") && !err.contains("falling back"), "{err}");
+
+    sc.write(&[("src/main.rs", "fn main() { fallback_probe::abort!(); }\n")]);
+    let (ok, _, err) = run(&["run", "--time"]);
+    assert!(!ok && err.contains("the proc macro `abort` panicked") && !err.contains("falling back"), "{err}");
 }
 
 #[test]
@@ -1921,6 +2077,53 @@ pub fn label(value: Record) -> String {
     let (ok, got, err) = zago(&["run", "-v"], &manifest, &target);
     assert!(ok, "zago run: {err}");
     assert_eq!(got, want);
+}
+
+#[test]
+fn multiple_versions_of_a_proc_macro_run_like_cargo() {
+    let sc = Scratch::new("versioned-proc-macro");
+    let package = |v| format!("[package]\nname = \"probe\"\nversion = \"{v}.0.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n");
+    let source = |v| format!("extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn value(_: TokenStream) -> TokenStream {{ \"{v}\".parse().unwrap() }}\n");
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+exclude = ["old", "new", "facade"]
+
+[dependencies]
+old = { package = "probe", path = "old" }
+new = { package = "probe", path = "new" }
+facade = { path = "facade" }
+"#),
+        ("src/main.rs", "fn main() { println!(\"{} {} {}\", old::value!(), new::value!(), facade::value!()); }\n"),
+        ("old/Cargo.toml", &package(1)),
+        ("new/Cargo.toml", &package(2)),
+        ("old/src/lib.rs", &source(1)),
+        ("new/src/lib.rs", &source(2)),
+        ("facade/Cargo.toml", "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nprobe = { path = \"../new\" }\n"),
+        ("facade/src/lib.rs", "pub use probe::value;\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let zust_target = sc.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "{err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "{err}");
+    assert_eq!(expected, "1 2 2\n");
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let (ok, actual, err) = zago_no_server(&["run", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
+        assert!(ok, "{err}");
+        assert_eq!(actual, expected);
+    }
+    if zust_core::pm::server_path().is_some() {
+        let (ok, actual, err) = zago(&["run", "--proc-macro-compiler", "rustc"], &manifest, &zust_target);
+        assert!(ok, "{err}");
+        assert_eq!(actual, expected);
+    }
 }
 
 /// Proc macros a library re-exports, through that library under another name: `pub use pm::{answer, Describe};` in

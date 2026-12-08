@@ -439,6 +439,7 @@ dependencies = [
 name = "zust-core"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "zust-codegen",
  "zust-typeck",
 ]
@@ -470,6 +471,7 @@ dependencies = [
 name = "zust-syntax"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "proc-macro2",
  "unicode-ident",
  "zust-base",

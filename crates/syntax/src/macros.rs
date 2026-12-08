@@ -204,7 +204,7 @@ pub fn macro_def_err(src: &str) -> Option<String> {
                 return err(j - 1, "macro definition ended unexpectedly");
             }
             if !open(j) {
-                return None;
+                return err(j, "macro rhs must be delimited");
             }
             // (the body: `$[..]` is no meta-variable expression (those are `${..}`), rustc's "expected `(` or `{`,
             // found `[`" at the `[`)
@@ -4547,9 +4547,10 @@ fn expand_joined(
                 None => {
                     let (lib, name) = pm_bang.expect("a proc macro's call");
                     pm_done = true;
-                    Some(crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &text[toks[i + 2].2..toks[ge].1], env).map_err(|e| {
-                        let (line, col) = pos();
-                        format!("{line}:{}: {e}", col + 1)
+                    let args_start = toks[i + 2].2;
+                    Some(crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &text[args_start..toks[ge].1], env).map_err(|error| {
+                        let offset = error.span.map_or(at, |span| args_start + span.range.start);
+                        crate::pm::diagnostic_at(&text, offset, &error.message)
                     })?)
                 }
             };

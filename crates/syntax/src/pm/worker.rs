@@ -1,6 +1,6 @@
-//! Transport for the experimental zustc-built proc-macro worker. The corresponding worker source is in zago.
+//! Transport for the zustc-built proc-macro worker. The corresponding worker source is in zago.
 
-use super::{Kind, Lib};
+use super::{ExpansionError, InputSpan, Kind, Lib};
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -12,7 +12,29 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Hash)]
 pub enum Artifact {
     Dylib(PathBuf),
-    Worker { path: PathBuf, macros: Vec<(String, Kind)> },
+    Worker { path: PathBuf, macros: Vec<(String, Kind)>, fallback: Option<DylibFallback> },
+}
+
+/// Build the compatible dylib lazily, using the same workspace plan as the native worker.
+#[derive(Clone)]
+pub struct DylibFallback(Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>);
+
+impl DylibFallback {
+    pub fn new(build: impl Fn() -> Result<PathBuf, String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(build))
+    }
+}
+
+impl std::fmt::Debug for DylibFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DylibFallback")
+    }
+}
+
+impl std::hash::Hash for DylibFallback {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write(b"lazy rustc fallback");
+    }
 }
 
 impl Artifact {
@@ -26,7 +48,7 @@ impl Artifact {
 #[derive(Clone, Debug)]
 pub(super) enum Backend {
     Dylib(PathBuf),
-    Worker(Arc<Mutex<Worker>>),
+    Worker { worker: Arc<Mutex<Worker>>, fallback: Option<DylibFallback> },
 }
 
 /// A worker belongs to a single workspace build and starts only on the first expansion.
@@ -37,9 +59,12 @@ impl Workers {
     pub fn load(&mut self, name: &str, artifact: &Artifact, time: bool) -> Result<Lib, String> {
         match artifact {
             Artifact::Dylib(path) => super::load(name, path),
-            Artifact::Worker { path, macros } => {
-                let worker = self.0.entry(path.clone()).or_insert_with(|| Arc::new(Mutex::new(Worker { path: path.clone(), process: None, time })));
-                Ok(Lib { name: name.into(), backend: Backend::Worker(worker.clone()), macros: macros.clone(), via: vec![], named: true })
+            Artifact::Worker { path, macros, fallback } => {
+                let worker = self.0.entry(path.clone()).or_insert_with(|| Arc::new(Mutex::new(Worker {
+                    path: path.clone(), process: None, dylib: None, time,
+                })));
+                let backend = Backend::Worker { worker: worker.clone(), fallback: fallback.clone() };
+                Ok(Lib { name: name.into(), backend, macros: macros.clone(), via: vec![], named: true })
             }
         }
     }
@@ -49,6 +74,7 @@ impl Workers {
 pub(super) struct Worker {
     path: PathBuf,
     process: Option<Process>,
+    dylib: Option<PathBuf>,
     time: bool,
 }
 
@@ -80,50 +106,109 @@ impl Process {
         Ok(Self { child, input, output, env: env.to_vec() })
     }
 
-    fn call(&mut self, request: &str) -> std::io::Result<String> {
+    fn call(&mut self, request: &str) -> std::io::Result<Option<String>> {
         self.input.write_all(request.as_bytes())?;
         self.input.flush()?;
         let mut line = String::new();
         while self.output.read_line(&mut line)? != 0 {
-            if line.starts_with("ZPM2\t") {
-                return Ok(line);
+            if line.starts_with("ZPM3\t") {
+                return Ok(Some(line));
             }
             line.clear();
         }
-        Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "exited before replying"))
+        Ok(None)
+    }
+
+    fn exit_status(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        // The pipe can reach EOF just before the child is reaped. A worker can also close stdout
+        // and keep running, so give the exit a short grace period before dropping the process.
+        let started = Instant::now();
+        loop {
+            let status = self.child.try_wait()?;
+            if status.is_some() || started.elapsed() >= Duration::from_millis(10) {
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
+/// A valid macro response can reject its input. Only failures of the worker itself can select the other backend.
+#[derive(Debug)]
+enum ExpandError {
+    Worker(String),
+    Macro(ExpansionError),
+}
+
+impl std::fmt::Display for ExpandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Worker(text) => f.write_str(text),
+            Self::Macro(error) => f.write_str(&error.message),
+        }
+    }
+}
+
+struct Reply {
+    round_trip: Duration,
+    nanos: u64,
+    tokens: TokenStream,
+    decoded_at: Instant,
+    span: Option<InputSpan>,
+}
+
 impl Worker {
-    pub(super) fn expand(&mut self, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
+    pub(super) fn expand_or_fallback(&mut self, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)], fallback: Option<&DylibFallback>) -> Result<String, ExpansionError> {
+        if let Some(path) = &self.dylib {
+            return super::expand_dylib(path, name, attr, body, env).map_err(Into::into);
+        }
+        match (self.expand(kind, name, attr, body, env), fallback) {
+            (Err(ExpandError::Worker(error)), Some(fallback)) if super::server_path().is_some() => {
+                let path = (fallback.0)().map_err(|fallback| format!("{error}; rustc fallback failed: {fallback}"))?;
+                if self.time {
+                    eprintln!("  {error}; falling back to rustc");
+                }
+                self.dylib = Some(path);
+                super::expand_dylib(self.dylib.as_deref().unwrap(), name, attr, body, env)
+                    .map_err(|fallback| format!("{error}; rustc fallback: {fallback}").into())
+            }
+            (Err(ExpandError::Macro(error)), _) => Err(error),
+            (Err(ExpandError::Worker(error)), _) => Err(error.into()),
+            (Ok(output), _) => Ok(output),
+        }
+    }
+
+    fn expand(&mut self, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, ExpandError> {
         let start = Instant::now();
-        let parse = |source: &str| source.parse::<TokenStream>().map_err(|e| format!("the input of `{name}` cannot be read as tokens: {e}"));
-        let mut request = format!("ZPM2\t{}\t", kind.worker_export(name));
+        let parse = |source: &str| source.parse::<TokenStream>().map_err(|e| ExpandError::Macro(format!("the input of `{name}` cannot be read as tokens: {e}").into()));
+        let mut request = format!("ZPM3\t{}\t", kind.worker_export(name));
         encode_tokens(parse(body)?, &mut request);
+        request.push('\t');
         if let Some(attr) = attr {
-            request.push('\t');
             encode_tokens(parse(attr)?, &mut request);
         }
+        request.push('\t');
+        encode_hex(body, &mut request);
+        request.push('\t');
+        encode_hex(attr.unwrap_or(""), &mut request);
         request.push('\n');
         let encoded = start.elapsed();
-        if self.process.as_ref().is_none_or(|p| p.env != env) {
-            let launch = Instant::now();
-            self.process = Some(Process::start(&self.path, env).map_err(|e| format!("proc-macro worker {}: {e}", self.path.display()))?);
-            if self.time {
-                eprintln!("  started proc-macro worker for {name}: {:.2} ms", ms(launch.elapsed()));
+        let Reply { round_trip, nanos, tokens, decoded_at, span } = match self.exchange(name, &request, env) {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.process = None;
+                return Err(match error {
+                    ExpandError::Worker(error) => ExpandError::Worker(format!("proc-macro worker {} for `{name}`: {error}", self.path.display())),
+                    error => error,
+                });
             }
-        }
-        let call = Instant::now();
-        let reply = self.process.as_mut().expect("worker started").call(&request).map_err(|e| format!("proc-macro worker for `{name}`: {e}"))?;
-        let round_trip = call.elapsed();
-        let decoded_at = Instant::now();
-        let (nanos, source) = reply.trim_end_matches(['\r', '\n']).strip_prefix("ZPM2\t").and_then(|r| r.split_once('\t'))
-            .ok_or_else(|| format!("invalid answer from proc-macro worker for `{name}`"))?;
-        let nanos: u64 = nanos.parse().map_err(|_| format!("invalid time from proc-macro worker for `{name}`"))?;
-        let source = decode_hex(source).map_err(|e| format!("proc-macro worker for `{name}`: {e}"))?;
-        let tokens: TokenStream = source.parse().map_err(|e| format!("invalid output of `{name}`: {e}"))?;
+        };
         if let Some(message) = standalone_compile_error(tokens.clone()) {
-            return Err(message);
+            let span = span.filter(|span| {
+                let source = if span.attribute { attr } else { Some(body) };
+                source.and_then(|source| source.get(span.range.clone())).is_some()
+            });
+            return Err(ExpandError::Macro(ExpansionError { message, span }));
         }
         let output = render_tokens(tokens);
         if self.time {
@@ -133,9 +218,58 @@ impl Worker {
         }
         Ok(output)
     }
+
+    fn exchange(&mut self, name: &str, request: &str, env: &[(String, String)]) -> Result<Reply, ExpandError> {
+        let io_error = |e: std::io::Error| ExpandError::Worker(e.to_string());
+        if self.process.as_ref().is_none_or(|p| p.env != env) {
+            let launch = Instant::now();
+            self.process = Some(Process::start(&self.path, env).map_err(|e| ExpandError::Worker(format!("could not start: {e}")))?);
+            if self.time {
+                eprintln!("  started proc-macro worker for {name}: {:.2} ms", ms(launch.elapsed()));
+            }
+        }
+        let call = Instant::now();
+        let process = self.process.as_mut().expect("worker started");
+        let reply = match process.call(request) {
+            Ok(Some(reply)) => reply,
+            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => return Err(io_error(error)),
+            result => {
+                let status = process.exit_status().map_err(io_error)?;
+                if status.and_then(|s| s.code()) == Some(101) {
+                    return Err(ExpandError::Macro(format!("the proc macro `{name}` panicked").into()));
+                }
+                let reason = result.err().map_or_else(|| "closed stdout before replying".into(), |error| error.to_string());
+                let status = status.map_or_else(String::new, |status| format!(" ({status})"));
+                return Err(ExpandError::Worker(format!("{reason}{status}")));
+            }
+        };
+        let round_trip = call.elapsed();
+        let decoded_at = Instant::now();
+        let (nanos, source) = reply.strip_suffix('\n').and_then(|r| r.trim_end_matches('\r').strip_prefix("ZPM3\t")).and_then(|r| r.split_once('\t'))
+            .ok_or_else(|| ExpandError::Worker("invalid reply header".into()))?;
+        let nanos: u64 = nanos.parse().map_err(|_| ExpandError::Worker("invalid time in reply".into()))?;
+        let (source, span) = match source.split_once('\t') {
+            Some((source, span)) => (source, Some(input_span(span).ok_or_else(|| ExpandError::Worker("invalid input span in reply".into()))?)),
+            None => (source, None),
+        };
+        let source = decode_hex(source).map_err(ExpandError::Worker)?;
+        let tokens: TokenStream = source.parse().map_err(|e| ExpandError::Worker(format!("invalid output tokens: {e}")))?;
+        Ok(Reply { round_trip, nanos, tokens, decoded_at, span })
+    }
 }
 
-/// Report a single `compile_error!` expansion at the invocation.
+fn input_span(field: &str) -> Option<InputSpan> {
+    let (source, range) = field.split_once(':')?;
+    let (start, end) = range.split_once(':')?;
+    let attribute = match source {
+        "a" => true,
+        "b" => false,
+        _ => return None,
+    };
+    Some(InputSpan { attribute, range: start.parse().ok()?..end.parse().ok()? })
+}
+
+/// Extract the message when the macro returns a single `compile_error!`.
 fn standalone_compile_error(tokens: TokenStream) -> Option<String> {
     let mut outer = tokens.into_iter();
     match (outer.next(), outer.next()) {
@@ -220,30 +354,36 @@ fn render_tokens(tokens: TokenStream) -> String {
     out
 }
 
-// The worker uses a single call-site span. Group records enclose their children; every source token is hex encoded.
+// Group records enclose their children. Each record carries a byte range in its input stream.
 fn encode_tokens(tokens: TokenStream, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    use std::fmt::Write;
     for token in tokens {
+        let range = token.span().byte_range();
         let (tag, text) = match token {
             TokenTree::Ident(t) => ('i', t.to_string()),
             TokenTree::Literal(t) => ('l', t.to_string()),
             TokenTree::Punct(t) => (if t.spacing() == Spacing::Joint { 'j' } else { 'p' }, t.as_char().to_string()),
             TokenTree::Group(group) => {
-                out.push(match group.delimiter() {
+                let tag = match group.delimiter() {
                     Delimiter::Parenthesis => '(', Delimiter::Bracket => '[', Delimiter::Brace => '{', Delimiter::None => 'n',
-                });
-                out.push(';');
+                };
+                let _ = write!(out, "{tag}{}:{}:;", range.start, range.end);
                 encode_tokens(group.stream(), out);
                 out.push_str(".;");
                 continue;
             }
         };
-        out.push(tag);
-        for b in text.bytes() {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 15) as usize] as char);
-        }
+        let _ = write!(out, "{tag}{}:{}:", range.start, range.end);
+        encode_hex(&text, out);
         out.push(';');
+    }
+}
+
+fn encode_hex(text: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in text.bytes() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 15) as usize] as char);
     }
 }
 
@@ -266,6 +406,43 @@ fn decode_hex(text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_worker_reports_the_phase_and_can_start_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("zust-worker-recovery-{}-{now}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("worker");
+        let script = |source| {
+            std::fs::write(&path, source).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        // A NUL path fails at spawn even on hosts where an exec error is reported by the child.
+        let mut worker = Worker { path: PathBuf::from("\0"), process: None, dylib: None, time: false };
+        let err = worker.expand(Kind::Bang, "probe", None, "", &[]).unwrap_err().to_string();
+        assert!(err.contains("start"), "{err}");
+        worker.path = path.clone();
+        let mut expand = || worker.expand(Kind::Bang, "probe", None, "", &[]);
+
+        script("#!/bin/sh\nread -r request\nexit 17\n");
+        let err = expand().unwrap_err().to_string();
+        assert!(err.contains("closed stdout") && err.contains("17"), "{err}");
+
+        script("#!/bin/sh\nread -r request\nexit 101\n");
+        assert!(matches!(expand(), Err(ExpandError::Macro(ref error)) if error.message.contains("panicked")));
+
+        script("#!/bin/sh\nread -r request\nprintf 'ZPM3\\tbad\\t00\\n'\n");
+        let err = expand().unwrap_err().to_string();
+        assert!(err.contains("invalid time"), "{err}");
+
+        script("#!/bin/sh\nread -r request\nprintf 'ZPM3\\t0\\t3432\\n'\n");
+        assert_eq!(expand().unwrap(), "42");
+        drop(worker);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn worker_renders_the_same_source_as_flat_tree() {

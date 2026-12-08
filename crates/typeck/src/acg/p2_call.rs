@@ -261,7 +261,7 @@ impl Cx<'_> {
             && self.bk_on()
             && self.prog.names[id as usize].rsplit("::").next() == Some(name.as_str())
         {
-            self.bk.opaque_mcalls.push(e as *const Expr as usize);
+            self.bk.opaque_mcalls.push((e as *const Expr as usize, id));
         }
         r
     }

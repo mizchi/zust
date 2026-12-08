@@ -172,6 +172,7 @@ compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-impl.rs
 compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait.rs
 compile-fail	associated-consts/issue-58022.rs
 compile-fail	associated-consts/issue-63496.rs
+compile-fail	associated-consts/shadowed-const.rs
 check-pass	associated-consts/trait-associated-const-usage-43483.rs
 check-pass	associated-consts/trait-const-with-phantom-data-lifetime.rs
 compile-fail	associated-consts/wrong-projection-self-ty-invalid-bivariant-arg.rs
@@ -351,6 +352,7 @@ compile-fail	associated-types/hr-associated-type-bound-param-3.rs
 compile-fail	associated-types/hr-associated-type-bound-param-4.rs
 compile-fail	associated-types/hr-associated-type-bound-param-5.rs
 compile-fail	associated-types/hr-associated-type-bound-param-6.rs
+compile-fail	associated-types/ident-from-macro-expansion.rs
 check-pass	associated-types/impl-trait-member-type-resolution-57399.rs
 compile-fail	associated-types/impl-wf-cycle-1.rs
 compile-fail	associated-types/impl-wf-cycle-2.rs
@@ -364,11 +366,13 @@ run-pass	associated-types/issue-18655.rs
 check-pass	associated-types/issue-19081.rs
 check-pass	associated-types/issue-19129-1.rs
 check-pass	associated-types/issue-19129-2.rs
+compile-fail	associated-types/issue-19883.rs
 compile-fail	associated-types/issue-20005.rs
 check-pass	associated-types/issue-20763-1.rs
 check-pass	associated-types/issue-20763-2.rs
 check-pass	associated-types/issue-20825-2.rs
 check-pass	associated-types/issue-21726.rs
+compile-fail	associated-types/issue-22037.rs
 check-pass	associated-types/issue-22066.rs
 compile-fail	associated-types/issue-22560.rs
 run-pass	associated-types/issue-22828.rs
@@ -2200,6 +2204,8 @@ check-pass	consts/const-eval/stable-metric/dominators-edge-case.rs
 check-pass	consts/const-eval/static-promotion-issue-101363.rs
 run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
+compile-fail	consts/const-eval/transmute-const.rs
+compile-fail	consts/const-eval/ub-enum.rs
 compile-fail	consts/const-eval/union_promotion.rs
 compile-fail	consts/const-eval/unwind-abort.rs
 run-pass	consts/const-eval/variance-const-eval-cycle.rs
@@ -2253,6 +2259,7 @@ check-pass	consts/const-match-pattern-arm.rs
 run-pass	consts/const-meth-pattern.rs
 check-pass	consts/const-mut-refs/const_mut_address_of.rs
 check-pass	consts/const-mut-refs/const_mut_refs.rs
+compile-fail	consts/const-mut-refs/mut_ref_in_final.rs
 run-pass	consts/const-needs_drop.rs
 run-pass	consts/const-negation.rs
 run-pass	consts/const-negative.rs
@@ -2353,6 +2360,8 @@ run-pass	consts/issue-13902.rs
 run-pass	consts/issue-17074.rs
 compile-fail	consts/issue-17458.rs
 run-pass	consts/issue-17718-borrow-interior.rs
+compile-fail	consts/issue-17718-const-bad-values.rs
+compile-fail	consts/issue-17718-const-borrow.rs
 compile-fail	consts/issue-17718-constants-not-static.rs
 check-pass	consts/issue-17718-references.rs
 run-pass	consts/issue-17756.rs
@@ -2458,6 +2467,7 @@ compile-fail	consts/recursive-const-stack-overflow.rs
 compile-fail	consts/recursive-static-write.rs
 check-pass	consts/recursive-type.rs
 run-pass	consts/references.rs
+compile-fail	consts/refs-to-cell-in-final.rs
 run-pass	consts/repeat_match.rs
 run-pass	consts/return-in-const-fn.rs
 run-pass	consts/rvalue-static-promotion.rs
@@ -2487,6 +2497,7 @@ check-pass	consts/unsafe_cell_in_const.rs
 check-pass	consts/unwind-abort.rs
 compile-fail	consts/write-to-static-mut-in-static.rs
 run-pass	consts/write_to_mut_ref_dest.rs
+compile-fail	consts/write_to_static_via_mut_ref.rs
 compile-fail	contracts/internal_machinery/internal-feature-gating.rs
 compile-fail	coroutine/coroutine-in-orphaned-anon-const.rs
 check-pass	coroutine/issue-53548-1.rs
@@ -2955,6 +2966,7 @@ compile-fail	error-codes/E0004-2.rs
 compile-fail	error-codes/E0004.rs
 compile-fail	error-codes/E0005.rs
 compile-fail	error-codes/E0015.rs
+compile-fail	error-codes/E0017.rs
 compile-fail	error-codes/E0023.rs
 compile-fail	error-codes/E0025.rs
 compile-fail	error-codes/E0026.rs
@@ -3981,8 +3993,10 @@ check-pass	impl-trait/in-trait/default-method-binder-shifting.rs
 check-pass	impl-trait/in-trait/default-method-constraint.rs
 compile-fail	impl-trait/in-trait/doesnt-satisfy.rs
 compile-fail	impl-trait/in-trait/dont-consider-unconstrained-rpitits.rs
+compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-2.rs
 compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-3.rs
 compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-4.rs
+compile-fail	impl-trait/in-trait/dont-probe-missing-item-name.rs
 compile-fail	impl-trait/in-trait/dont-project-to-rpitit-with-no-value.rs
 compile-fail	impl-trait/in-trait/dyn-compatibility.rs
 check-pass	impl-trait/in-trait/early.rs
@@ -4125,6 +4139,7 @@ compile-fail	impl-trait/rpit/non-defining-use-lifetimes.rs
 check-pass	impl-trait/rpit/unit-impl-default-36379.rs
 compile-fail	impl-trait/stashed-diag-issue-121504.rs
 compile-fail	impl-trait/static-return-lifetime-infered.rs
+compile-fail	impl-trait/stranded-opaque.rs
 check-pass	impl-trait/struct-field-fragment-in-name.rs
 compile-fail	impl-trait/suggest-calling-rpit-closure.rs
 check-pass	impl-trait/trait_resolution.rs
@@ -5090,8 +5105,10 @@ check-pass	lint/unused/unused-attr-repr-packed-c-order.rs
 check-pass	lint/unused/unused-braces-attrs-issue-141549.rs
 compile-fail	lint/unused/unused-doc-comments-edge-cases.rs
 check-pass	lint/unused/unused-field-in-pat-field.rs
+compile-fail	lint/unused/unused-macro-rules-malformed-rule.rs
 compile-fail	lint/unused/unused-macro-with-bad-frag-spec.rs
 compile-fail	lint/unused/unused-macro-with-follow-violation.rs
+compile-fail	lint/unused/unused-macros-malformed-rule.rs
 compile-fail	lint/unused/unused-mut-warning-captured-var.rs
 check-pass	lint/unused/unused-never-binding-issue-158783.rs
 compile-fail	lint/unused/unused-parens-assign-expr-in-ret-issue-131989.rs
@@ -5286,6 +5303,7 @@ check-pass	macros/macro-delimiter-significance.rs
 check-pass	macros/macro-doc-comments.rs
 check-pass	macros/macro-doc-escapes.rs
 run-pass	macros/macro-doc-raw-str-hashes.rs
+compile-fail	macros/macro-error.rs
 compile-fail	macros/macro-expansion-empty-span-147255.rs
 check-pass	macros/macro-expansion-module-structure-9110.rs
 compile-fail	macros/macro-expansion-tests.rs
@@ -8242,6 +8260,7 @@ compile-fail	span/send-is-not-static-std-sync-2.rs
 compile-fail	span/slice-borrow.rs
 compile-fail	span/suggestion-non-ascii.rs
 compile-fail	span/suggestion-raw-68962.rs
+compile-fail	span/type-binding.rs
 compile-fail	span/typo-suggestion.rs
 run-pass	span/unused-warning-point-at-identifier.rs
 compile-fail	span/vec-macro-outlives-issue-15480.rs
@@ -8291,6 +8310,7 @@ check-pass	static/static-string-slice-9249.rs
 run-pass	static/static-struct-initialization-5688.rs
 check-pass	static/static-struct-with-option-8578.rs
 compile-fail	static/static-vec-repeat-not-constant.rs
+compile-fail	statics/check-immutable-mut-slices.rs
 run-pass	statics/conditional-static-declaration-16010.rs
 build-pass	statics/enum-with-static-str-variant-13214.rs
 compile-fail	statics/extern-static-in-static-ice-143174.rs
@@ -8943,6 +8963,7 @@ check-pass	trait-bounds/issue-94680.rs
 check-pass	trait-bounds/issue-94999.rs
 compile-fail	trait-bounds/maybe-bound-generics-deny.rs
 compile-fail	trait-bounds/maybe-bound-has-path-args.rs
+compile-fail	trait-bounds/maybe-bound-with-assoc.rs
 compile-fail	trait-bounds/negative-bound-not-supported-58857.rs
 compile-fail	trait-bounds/ownership-mismatch-on-arg.rs
 compile-fail	trait-bounds/sort-missing-ord-bound.rs

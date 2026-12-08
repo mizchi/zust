@@ -21,9 +21,10 @@ use crate::types::{Summary, Ty};
 
 pub type R<T> = Result<T, String>;
 
+mod associated_names;
+mod bodies;
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
 #[cfg(feature = "build")]
-mod bodies;
 mod build;
 mod dead;
 mod docattrs;
@@ -1514,8 +1515,8 @@ impl Session {
             self.sum_keep = Some(FxMap::default());
         }
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
+        let marks = crate::prep::hoist_marks(&src);
         let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
-            let marks = crate::prep::hoist_marks(&src);
             items.iter().map(|it| {
                 let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
                 source_editions.iter().find(|&&(start, end, _)| start as usize <= line && line < end as usize)
@@ -1652,7 +1653,7 @@ impl Session {
                             let line_start = src[..it.start.min(src.len())].rfind('\n').map_or(0, |p| p + 1);
                             let hoisted = src[line_start..].starts_with(crate::prep::HOIST_MARK) || src[it.start.min(src.len())..].starts_with(crate::prep::HOIST_MARK);
                             let unseen = hoisted || ["`Self` is only available in impls", "cannot find type `", "cannot find value `"].iter().any(|m| e.contains(m));
-                            if unseen && self.ctx.map.inputs.is_empty() && src.contains(crate::prep::HOIST_MARK) {
+                            if unseen && self.ctx.map.inputs.is_empty() && crate::prep::has_hoist_mark(&src) {
                                 if let Some(o) = outer_generics(src0, &crate::lexer::tokenize(src0.as_bytes())) {
                                     return o;
                                 }
@@ -1692,7 +1693,7 @@ impl Session {
         }
         // (E0401: an item in a fn body that names a generic parameter, or `Self`, of an item around it; read where an
         // item was moved out of a fn body, after the items parse)
-        if self.ctx.map.inputs.is_empty() && src.contains(crate::prep::HOIST_MARK) {
+        if self.ctx.map.inputs.is_empty() && crate::prep::has_hoist_mark(&src) {
             let own;
             let toks: &[(u8, usize, usize)] = match &src0_toks {
                 Some(t) => t,
@@ -1706,7 +1707,7 @@ impl Session {
             }
         }
         // 宣言の指紋 (要約の符号のハッシュはアイテムのハッシュで覚える)
-        let item_cols = item_columns(&src, src0, &items[..user_src]);
+        let item_cols = item_columns(&src, src0, &items[..user_src], &marks);
         let written = expanded.as_deref().unwrap_or(src0);
         let mut binding_levels = if has_binding_lint { variant_binding_levels(written) } else { vec![] };
         if !binding_levels.is_empty() {
@@ -2835,7 +2836,6 @@ impl Session {
         let layout_lints = (deny_bare, allow_overflowing_literals);
         // Hoisted items belong to the crate where they were written.
         let ol = self.ctx.own_lines as usize;
-        let marks = crate::prep::hoist_marks(&src);
         let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
@@ -2958,6 +2958,7 @@ impl Session {
         // Reuse the tokens from the module scan when available.
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
+        prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
         // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
@@ -3229,6 +3230,11 @@ impl Session {
             return Err(e);
         }
         if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
+        if (!prog.user_traits.is_empty() || self.sel.sel.associated_trait)
+            && let Some(e) = associated_names::check(&prog, &src, src0, &items[..user], &sums[..user], &ext_items, &marks)
+        {
             return Err(e);
         }
         if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user) {
@@ -4716,21 +4722,20 @@ fn attr_denies(src: &str) -> bool {
 
 /// First-line offsets for diagnostics and the editor's type table. Items are in source order,
 /// so each prefix on a line with multiple items is counted only once.
-fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
-    let Some(last) = items.last() else { return Vec::new() };
+fn item_columns(src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Vec<u32> {
     // (a hoisted item's mark starts its first line, before the item: it is in the text between items, which is looked
     // at instead of the whole text, as for every program's analysis)
     let mut prev = 0;
-    let hoisted = items.iter().any(|it| {
+    let hoisted = !marks.is_empty() && items.iter().any(|it| {
         let gap = src.get(prev..it.start).unwrap_or("");
         prev = prev.max(it.end);
-        gap.contains(crate::prep::HOIST_MARK)
+        crate::prep::has_hoist_mark(gap)
     });
-    let marks = if hoisted { crate::prep::hoist_marks(&src[..last.end]) } else { Vec::new() };
+    let marks = if hoisted { marks } else { &[] };
     let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };
     let mut previous = (0, 0, 0);
     items.iter().map(|it| {
-        if let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
+        if let Some(line) = crate::prep::hoisted_at(marks, it.line) {
             let text = &src[it.start..it.end];
             let first = text.split('\n').next().unwrap_or("");
             let end = first.floor_char_boundary(first.len().min(40));
@@ -17001,6 +17006,10 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             errors.push(error);
             continue;
         }
+        if let Some(error) = const_borrow_error(a, src, c) {
+            errors.push(error);
+            continue;
+        }
         let has_op = c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
         if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
             c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
@@ -17012,8 +17021,12 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
         let scalar = c.ty.is_int() || c.ty == Ty::Bool;
         let error = a.prog.const_error_origin(|| {
             if scalar && a.prog.const_index.contains_key(&c.name) {
-                a.prog.const_int(&c.name, 0).err()
-            } else if scalar || matches!(c.ty, Ty::Unit | Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
+                match a.prog.const_int(&c.name, 0) {
+                    Ok(_) => None,
+                    Err(error) if error.ends_with("(E0080)") => Some(error),
+                    Err(_) => crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty)),
+                }
+            } else if scalar || matches!(c.ty, Ty::Char | Ty::Unit | Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
         });
@@ -17023,6 +17036,118 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
         let diagnostic = place_const_error(a, src, root, msg);
         if !errors.contains(&diagnostic) { errors.push(diagnostic); }
     }
+}
+
+fn const_path_def<'a>(prog: &'a Program, path: &crate::parse::Path) -> Option<&'a crate::program::ConstDef> {
+    let index = match path.segs.as_slice() {
+        [seg] if !path.global && seg.args.is_empty() => prog.const_index.get(&seg.name),
+        [root, seg] if !path.global && root.name == "crate" && seg.args.is_empty() => prog.const_index.get(&seg.name),
+        _ => prog.module_const(path).and_then(|name| prog.const_index.get(&name)),
+    }?;
+    prog.consts.get(*index as usize)
+}
+
+#[derive(Clone, Copy)]
+enum ConstReferent<'a> {
+    Static(&'a crate::program::ConstDef),
+    Temporary,
+    Unknown,
+}
+
+fn const_referent<'a>(prog: &'a Program, value: &crate::parse::Expr) -> ConstReferent<'a> {
+    use crate::parse::Expr;
+    match crate::acg::strip_paren(value) {
+        Expr::Path(None, path) => {
+            match const_path_def(prog, path) {
+                Some(def) if def.stat.is_some() => ConstReferent::Static(def),
+                Some(_) => ConstReferent::Temporary,
+                None if prog.variant_by_p(&crate::program::PPath::of(path), None).is_some() => ConstReferent::Temporary,
+                None => ConstReferent::Unknown,
+            }
+        }
+        Expr::Field(base, ..) | Expr::Index(base, ..) => const_referent(prog, base),
+        Expr::Lit(..) | Expr::Array(_) | Expr::Repeat(..) | Expr::Tuple(_) | Expr::Struct(..)
+        | Expr::Call(..) | Expr::MethodCall(..) | Expr::Block(..) | Expr::Const(_)
+        | Expr::Ref(..) | Expr::RawRef(..) | Expr::Cast(..) => ConstReferent::Temporary,
+        _ => ConstReferent::Unknown,
+    }
+}
+
+/// True when every value of this type contains interior-mutable storage at this place.
+/// Variant selection and indirection are separate from the storage being borrowed.
+fn const_contains_cell(prog: &Program, ty: Ty, depth: u8) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    match ty {
+        Ty::Array(element, n) if n != 0 => const_contains_cell(prog, *element, depth + 1),
+        Ty::Struct(id) => {
+            let base = prog.base_of(id) as usize;
+            let name = &prog.structs[base].name;
+            if prog.struct_item.get(base).is_some_and(|&item| item >= prog.prelude_from)
+                && matches!(crate::prelude::unrenamed(name), "UnsafeCell" | "Cell" | "RefCell")
+            {
+                return true;
+            }
+            let def = &prog.structs[id as usize];
+            !def.is_enum && !prog.unions.contains(name)
+                && def.fields.iter().any(|&(_, field, _)| const_contains_cell(prog, field, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn escaped_const_reference(
+    prog: &Program, value: &crate::parse::Expr, pointee: Ty, mutable: bool, mutable_static: bool,
+) -> Option<String> {
+    let message = match const_referent(prog, value) {
+        ConstReferent::Static(def) if mutable && def.stat == Some(false) => {
+            format!("cannot borrow immutable static item `{}` as mutable (E0596)", def.name)
+        }
+        ConstReferent::Temporary if mutable && !mutable_static => {
+            "mutable borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0764)".to_owned()
+        }
+        ConstReferent::Temporary if !mutable && const_contains_cell(prog, pointee, 0) => {
+            "interior mutable shared borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0492)".to_owned()
+        }
+        _ => return None,
+    };
+    let pos = crate::parse::expr_pos(value);
+    Some(format!("{}:{}: {message}", pos.line, pos.col + 1))
+}
+
+/// Report a borrow that becomes part of the initializer's result. A loan used only to
+/// compute that result does not keep the borrowed allocation alive.
+#[cold]
+fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
+    use crate::parse::{Pos, parse_expr, parse_expr_at, pos_at};
+    if !matches!(c.ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Array(..) | Ty::Struct(_))
+        || !c.expr.contains('&')
+    {
+        return None;
+    }
+    let mode = ConstValueCheck::Borrow { mutable_static: c.stat == Some(true) };
+    let expr = parse_expr(&c.expr).ok()?;
+    let diagnostic = const_value_check(&a.prog, &expr, c.ty, mode)?;
+    let (position, msg) = diagnostic.split_once(": ")?;
+    let item_line = a.items[c.item as usize].line;
+    if let Some(eq) = const_init_eq(src, &c.name, Some(item_line), Some(&c.expr)) {
+        let start = eq + 1;
+        let end = const_expression_end(src, start, b';');
+        let at = pos_at(src, start, Pos { line: 1, col: 0 });
+        if let Ok(expr) = parse_expr_at(&src[start..end], at)
+            && let Some(placed) = const_value_check(&a.prog, &expr, c.ty, mode)
+            && let Some((position, detail)) = placed.split_once(": ")
+            && detail == msg && !position.starts_with("0:")
+        {
+            return Some(placed);
+        }
+        let at = pos_at(src, skip_space(src.as_bytes(), start), Pos { line: 1, col: 0 });
+        return Some(format!("{}:{}: {msg}", at.line, at.col + 1));
+    }
+    let (line, col) = position.split_once(':')?;
+    let line = item_line + line.parse::<usize>().ok()?.saturating_sub(1);
+    Some(unhoist_err(a, format!("{line}:{col}: {msg}")))
 }
 
 /// Detect a direct write during static initialization when both its execution
@@ -17038,11 +17163,7 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
         match expr {
             Expr::Paren(x) => storage(prog, x),
             Expr::Path(None, path) => {
-                let def = match path.segs.as_slice() {
-                    [seg] if !path.global && seg.args.is_empty() => prog.const_index.get(&seg.name),
-                    [root, seg] if !path.global && root.name == "crate" && seg.args.is_empty() => prog.const_index.get(&seg.name),
-                    _ => prog.module_const(path).and_then(|name| prog.const_index.get(&name)),
-                }.and_then(|&id| prog.consts.get(id as usize))?;
+                let def = const_path_def(prog, path)?;
                 def.stat.is_some().then_some((def, def.ty))
             }
             Expr::Field(base, name, _) => {
@@ -17161,16 +17282,41 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
     Some(format!("{}:{}: {text} (E0080)", pos.line, pos.col + 1))
 }
 
-/// Evaluate a scalar in its declared type, descending into explicitly constructed aggregate
-/// fields with their own types. Preserve the location carried by the parsed expression.
+#[derive(Clone, Copy)]
+enum ConstValueCheck {
+    Eval,
+    Borrow { mutable_static: bool },
+}
+
 fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<String> {
+    const_value_check(prog, e, ty, ConstValueCheck::Eval)
+}
+
+/// Inspect the value placed in its declared type, including the values in
+/// explicitly constructed aggregate fields.
+fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: ConstValueCheck) -> Option<String> {
     use crate::parse::Expr;
-    if ty.is_int() || ty == Ty::Bool {
-        return prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)"));
+    let eval = matches!(mode, ConstValueCheck::Eval);
+    let child = |x: &Expr, t| const_value_check(prog, x, t, mode);
+    if eval && (ty.is_int() || ty == Ty::Bool) {
+        match prog.eval_const_placed(e, ty) {
+            Ok(_) => return None,
+            Err(error) if error.ends_with("(E0080)") => return Some(error),
+            Err(_) => {}
+        }
+    }
+    if eval {
+        if let Some(error) = crate::ast_consteval::invalid_transmute_value(prog, e, ty) {
+            return Some(error);
+        }
+    } else if let ConstValueCheck::Borrow { mutable_static } = mode
+        && let (Expr::Ref(mutable, value), Ty::Ref(_, pointee) | Ty::Ptr(_, pointee)) = (e, ty)
+    {
+        return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static);
     }
     let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
-        [crate::parse::Stmt::Expr(x, false)] => const_value_error(prog, x, ty),
-        [crate::parse::Stmt::Expr(x @ Expr::Macro(..), true)] => prog.const_macro_failure(x, 0),
+        [crate::parse::Stmt::Expr(x, false)] => child(x, ty),
+        [crate::parse::Stmt::Expr(x @ Expr::Macro(..), true)] if eval => prog.const_macro_failure(x, 0),
         _ => None,
     };
     let fields = |p: &crate::parse::Path, sid: u32| {
@@ -17180,34 +17326,40 @@ fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<S
         (prog.base_of(base) == prog.base_of(sid)).then(|| sd.variants[v].fields.as_slice())
     };
     match (e, ty) {
-        (Expr::Macro(..), _) => prog.const_macro_failure(e, 0),
-        (Expr::Paren(x), _) => const_value_error(prog, x, ty),
-        (Expr::Call(..), Ty::Unit) => prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)")),
+        (Expr::Macro(..), _) if eval => prog.const_macro_failure(e, 0),
+        (Expr::Paren(x), _) => child(x, ty),
+        (Expr::Cast(value, written), Ty::Ptr(..))
+            if !eval && matches!(written.as_ref(), crate::parse::Ty::Ptr(..)) => {
+            let cast = prog.resolve(&crate::ast_types::tysyn(written, None).ok()?).ok()?;
+            child(value, cast)
+        }
+        (Expr::Call(..), Ty::Unit) if eval => prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)")),
         (Expr::Block(None, _, b), _) => tail(b).or_else(|| {
-            if ty == Ty::Unit {
+            if eval && ty == Ty::Unit {
                 return prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)"));
             }
             None
         }),
+        (Expr::If(_, b, Some(other)), _) if !eval => tail(b).or_else(|| child(other, ty)),
         (Expr::If(c, b, Some(other)), _) => match prog.eval_const_placed(c, Ty::Bool) {
-            Ok(0) => const_value_error(prog, other, ty),
+            Ok(0) => child(other, ty),
             Ok(_) => tail(b),
             Err(m) if m.ends_with("(E0080)") => Some(m),
             _ => None,
         },
-        (Expr::Array(xs), Ty::Array(t, _)) => xs.iter().find_map(|x| const_value_error(prog, x, *t)),
-        (Expr::Repeat(x, _), Ty::Array(t, _)) => const_value_error(prog, x, *t),
-        (Expr::Tuple(xs), Ty::Struct(s)) => xs.iter().zip(&prog.structs[s as usize].fields).find_map(|(x, f)| const_value_error(prog, x, f.1)),
+        (Expr::Array(xs), Ty::Array(t, _)) => xs.iter().find_map(|x| child(x, *t)),
+        (Expr::Repeat(x, _), Ty::Array(t, _)) => child(x, *t),
+        (Expr::Tuple(xs), Ty::Struct(s)) => xs.iter().zip(&prog.structs[s as usize].fields).find_map(|(x, f)| child(x, f.1)),
         (Expr::Call(f, xs), Ty::Struct(s)) => {
             let Expr::Path(None, p) = &**f else { return None };
             let base = prog.base_of(s);
             if !prog.structs[s as usize].is_enum && !p.segs.last().is_some_and(|n| prog.struct_index.get(&n.name) == Some(&base)) { return None; }
-            xs.iter().zip(fields(p, s)?).find_map(|(x, f)| const_value_error(prog, x, f.1))
+            xs.iter().zip(fields(p, s)?).find_map(|(x, f)| child(x, f.1))
         }
         (Expr::Struct(p, xs, base), Ty::Struct(s)) => {
             let fs = fields(p, s)?;
-            xs.iter().find_map(|(n, x)| fs.iter().find(|f| f.0 == *n).and_then(|f| const_value_error(prog, x, f.1)))
-                .or_else(|| base.as_deref().and_then(|x| const_value_error(prog, x, ty)))
+            xs.iter().find_map(|(n, x)| fs.iter().find(|f| f.0 == *n).and_then(|f| child(x, f.1)))
+                .or_else(|| base.as_deref().and_then(|x| child(x, ty)))
         }
         _ => None,
     }

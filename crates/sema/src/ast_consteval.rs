@@ -624,6 +624,106 @@ fn const_variant(prog: &Program, sid: u32, path: &Path) -> Option<usize> {
     prog.structs[sid as usize].variants.iter().position(|variant| variant.name == *name)
 }
 
+fn transmute_input<'a>(prog: &Program, expr: &'a Expr) -> Option<(&'a crate::parse::Seg, &'a Expr)> {
+    let Expr::Call(function, args) = strip_parens(expr) else { return None };
+    let (Expr::Path(None, path), [source]) = (strip_parens(function), args.as_slice()) else { return None };
+    let id = prog.fn_by_p(&crate::program::PPath::of(path), None)? as usize;
+    (prog.names[id] == "__core_transmute" && prog.item_of[id].is_some_and(|item| item >= prog.prelude_from))
+        .then_some((path.segs.last()?, source))
+}
+
+fn written_type(prog: &Program, ty: &crate::parse::Ty) -> Option<Ty> {
+    prog.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()
+}
+
+fn transmute_integer_type(prog: &Program, expr: &Expr) -> Option<Ty> {
+    use crate::lit::{Lit, lit};
+
+    match strip_parens(expr) {
+        Expr::Lit(text, _) => match lit(text)? {
+            Lit::Int(literal) => {
+                let suffix = literal.suffix();
+                if suffix.is_empty() { Some(Ty::I32) } else { Ty::prim(suffix) }
+            }
+            Lit::Byte(_) => Some(Ty::U8),
+            _ => None,
+        },
+        Expr::Unary(op, value, _) if op == "!" || op == "-" => transmute_integer_type(prog, value),
+        Expr::Cast(_, ty) => written_type(prog, ty),
+        Expr::Path(None, path) => {
+            let &index = prog.const_index.get(ident(path)?)?;
+            let c = &prog.consts[index as usize];
+            c.stat.is_none().then_some(c.ty)
+        }
+        _ => None,
+    }
+}
+
+/// Validate a constant transmute between an integer and a scalar with restricted values.
+#[cold]
+pub fn invalid_transmute_value(prog: &Program, expr: &Expr, target: Ty) -> Option<String> {
+    use crate::parse::{GArg, expr_pos};
+
+    let (callee, source) = transmute_input(prog, expr)?;
+    let explicit = match callee.args.as_slice() {
+        [] => None,
+        [GArg::Ty(from), GArg::Ty(to)] if written_type(prog, to) == Some(target) => {
+            Some(written_type(prog, from)?)
+        }
+        _ => return None,
+    };
+    let representation = match target {
+        Ty::Bool => Ty::U8,
+        Ty::Char => Ty::U32,
+        Ty::Struct(id) => {
+            let def = &prog.structs[id as usize];
+            if !def.is_enum || def.variants.iter().any(|variant| !variant.fields.is_empty()) {
+                return None;
+            }
+            *prog.reprs.get(&prog.structs[prog.base_of(id) as usize].name)?
+        }
+        integer if integer.is_int() => integer,
+        _ => return None,
+    };
+    let width = prog.known_size_align(representation, 0)?.0;
+    if !representation.is_int() || prog.known_size_align(target, 0)?.0 != width {
+        return None;
+    }
+
+    let report = |message: String| {
+        let pos = expr_pos(expr);
+        let col = pos.col + 1;
+        format!("{}:{col}:{}:{col}: {message} (E0080)", pos.line, pos.line)
+    };
+    if matches!(strip_parens(source), Expr::Ref(_, value) if transmute_integer_type(prog, value).is_some_and(Ty::is_int))
+        && explicit.is_none_or(|from| matches!(from, Ty::Ref(_, _)))
+        && prog.size_align(Ty::Usize).0 == width
+    {
+        return Some(report("unable to turn pointer into integer".to_owned()));
+    }
+
+    let from = explicit.or_else(|| transmute_integer_type(prog, source))?;
+    if !from.is_int() || prog.known_size_align(from, 0)?.0 != width {
+        return None;
+    }
+    let value = prog.eval_const_as(source, from).ok()?;
+    let mask = u128::MAX >> (128 - 8 * width);
+    let bits = value as u128 & mask;
+    let message = match target {
+        Ty::Bool if bits > 1 => {
+            format!("constructing invalid value of type bool: encountered 0x{bits:02x}, but expected a boolean")
+        }
+        Ty::Char if char::from_u32(bits as u32).is_none() => {
+            format!("constructing invalid value of type char: encountered 0x{bits:x}, but expected a valid unicode scalar")
+        }
+        Ty::Struct(id) if !prog.structs[id as usize].variants.iter().any(|variant| (variant.discr as u128 & mask) == bits) => {
+            format!("constructing invalid value of type `{}`: encountered 0x{bits:x}, but expected a valid enum tag", prog.tn(target))
+        }
+        _ => return None,
+    };
+    Some(report(message))
+}
+
 /// Storage whose bytes may be uninitialized, including its alignment fields.
 fn const_byte_storage(prog: &Program, ty: Ty, depth: u32) -> bool {
     if depth > 16 {
@@ -655,14 +755,8 @@ fn const_transmute_storage(prog: &Program, mut e: &Expr, target: Ty, depth: u32)
             _ => break,
         }
     }
-    let Expr::Call(function, args) = e else { return None };
-    let (Expr::Path(None, path), [source]) = (strip_parens(function), args.as_slice()) else { return None };
-    if path.segs.last().is_none_or(|method| !method.args.is_empty()) {
-        return None;
-    }
-    let intrinsic = prog.fn_by_p(&crate::program::PPath::of(path), None)
-        .is_some_and(|id| prog.names[id as usize] == "__core_transmute");
-    if !intrinsic || !const_byte_storage(prog, target, 0) {
+    let (callee, source) = transmute_input(prog, e)?;
+    if !callee.args.is_empty() || !const_byte_storage(prog, target, 0) {
         return None;
     }
     let constructor;
