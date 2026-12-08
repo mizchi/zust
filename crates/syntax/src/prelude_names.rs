@@ -12,6 +12,13 @@ pub const STANDARD_ASSOC_TRAITS: &[(&str, &[&str], &[&str])] = &[
     ("Future", &["Output"], &[]),
 ];
 
+/// The traits and method names of operators that take their operands by value.
+pub(crate) const VALUE_OPERATOR_METHODS: &[(&str, &str)] = &[
+    ("Neg", "neg"), ("Not", "not"),
+    ("Add", "add"), ("Sub", "sub"), ("Mul", "mul"), ("Div", "div"), ("Rem", "rem"),
+    ("BitAnd", "bitand"), ("BitOr", "bitor"), ("BitXor", "bitxor"), ("Shl", "shl"), ("Shr", "shr"),
+];
+
 /// When these names appear, the program is taken to use Iterator
 pub(crate) const ITER_NAMES: &[&str] = &[
     "Iterator", "next", "map", "filter", "filter_map", "collect", "sum", "product", "count",

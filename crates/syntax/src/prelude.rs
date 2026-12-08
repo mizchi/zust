@@ -323,6 +323,24 @@ fn op_trait_name(h: usize) -> Option<&'static str> {
     })[h]
 }
 
+/// A use of the trait in a bound, such as `T: Add`, `Clone + core::ops::Not` or `impl Neg`.
+fn names_operator_bound(src: &str, items: &[SrcItem], name: &str) -> bool {
+    let ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '#';
+    items.iter().any(|item| {
+        item.idents.iter().any(|&(start, end)| {
+            let start = start as usize;
+            if src.get(start..end as usize) != Some(name) {
+                return false;
+            }
+            let Some(mut before) = src.get(item.start..start).map(str::trim_end) else { return false };
+            while let Some(path) = before.strip_suffix("::") {
+                before = path.trim_end().trim_end_matches(ident_char).trim_end();
+            }
+            before.ends_with([':', '+']) || before.strip_suffix("impl").is_some_and(|prefix| !prefix.ends_with(ident_char))
+        })
+    })
+}
+
 /// The name required before selecting a prelude trait declaration.
 fn gated_trait(h: usize) -> Option<&'static str> {
     items()[h].0.trait_gate
@@ -3599,6 +3617,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default;
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
+    // Generic operators need their trait declarations to type-check an operation without a concrete implementation.
+    for &(tr, method) in crate::prelude_names::VALUE_OPERATOR_METHODS {
+        if need.contains(tr) && !op_impls.contains(&tr) && names_operator_bound(user_src, user_items, tr) {
+            op_impls.push(tr);
+            need.insert(method);
+        }
+    }
     // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
     // position (ITER_NAMES), so its own `fn sum` does not bring it)
     for (tr, m) in [("Sum", "sum"), ("Product", "product")] {
