@@ -313,6 +313,10 @@ pub struct Bk {
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
+    /// The result's type holds by value no closure, trait object, `impl Trait` or type parameter (`Option<&str>`,
+    /// `Vec<&Arg>`): a closure's borrow of a local that is a shared reference (`|s| s.starts_with(arg)` with
+    /// `arg: &str`) cannot be in it, only what that reference points to, which is not the function's own
+    pub ret_data: bool,
     /// The parameters whose regions are all 'static (`x: &'static u8`, `'a: 'static`): returning them captures nothing
     pub static_params: Vec<u32>,
     /// The parameters whose type has a region that may not be 'static under its own reference (`s: &Foo<'a>`): a
@@ -2443,6 +2447,9 @@ impl Bk {
                             for &ln in &ls {
                                 let lo = &self.loans[ln as usize];
                                 if lo.place.owned_len() == lo.place.proj.len() {
+                                    if lo.capture && self.ret_data && lo.place.proj.is_empty() && matches!(self.locals[lo.place.local as usize].ty, Ty::Ref(false, _)) {
+                                        continue;
+                                    }
                                     let what = if self.locals[lo.place.local as usize].name == "self" { "a value owned by the function" } else { "a local variable" };
                                     let name = path_str(&self.locals, &lo.place);
                                     // (a closure in a local returned as an `impl Trait`: rustc's E0597 at the use in its

@@ -4087,6 +4087,22 @@ impl Cx<'_> {
                     return self.expr(ne, expected);
                 }
             }
+            // A temporary can reveal its Display type only when lowering the receiver.
+            // Format that same value through a reference so it is evaluated and dropped once.
+            let t = Ty::Struct(sid);
+            if name == "to_string" && margs.is_empty() && gargs.is_empty()
+                && self.explicit_trait.is_none()
+                && self.prog.index.contains_key("__exr_display")
+                && self.fmt_ok(t, false)
+            {
+                let address = self.addr_plus(a, o);
+                self.scopes.push(vec![]);
+                let temporary = "__exr_to_string_receiver";
+                self.bind(temporary.to_string(), Ty::Ref(false, intern(t)), Some(address));
+                let result = self.to_string_value(&path_expr(temporary), SP);
+                self.scopes.pop();
+                return result;
+            }
             let sname = self.prog.structs[sid as usize].name.clone();
             // (only an associated function of the name, or a trait's default one: rustc's note)
             if self.prog.method(sid, &name).or_else(|| self.prog.default_method(sid, &name)).is_some_and(|d| !self.prog.sigs[d as usize].has_self) {

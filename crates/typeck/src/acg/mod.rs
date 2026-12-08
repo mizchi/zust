@@ -722,10 +722,9 @@ pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: cra
     cx.vtable_entries(vt.concrete, vt.object, layout, Sp::default())
 }
 
-/// A Result yields its Ok value once. Take the whole Result out of the
-/// iterator's current slot so the next call cannot yield it again.
-fn flat_result_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
-    use crate::parse::{Expr, Stmt};
+/// Select the storage operation for the concrete inner iterator.
+fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
+    use crate::parse::Stmt;
 
     let (owner, method) = match prog.names[body_id as usize].as_str() {
         "FlatMap::next" => ("FlatMap", "next"),
@@ -738,7 +737,32 @@ fn flat_result_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Op
         return None;
     }
     let Some(Ty::Ref(true, Ty::Struct(sid))) = sig.params.first() else { return None };
-    let Some(Ty::Struct(inner)) = prog.structs[*sid as usize].args.iter().rev().nth(1) else { return None };
+    let args = &prog.structs[*sid as usize].args;
+    let inner = if owner == "FlatMap" {
+        let [_, _, source, _, storage] = args.as_slice() else { return None };
+        if source != storage {
+            if method != "next" {
+                return None;
+            }
+            let body = "loop {
+                if let Some(inner) = &mut self.cur {
+                    if let Some(item) = inner.__flat_next(&mut self.cursor) { return Some(item); }
+                }
+                match self.iter.next() {
+                    Some(item) => self.cur = Some(IntoIterator::into_iter((self.f)(item))),
+                    None => return None,
+                }
+            }";
+            let mut item = f.clone();
+            item.block.stmts = vec![Stmt::Expr(crate::parse::parse_expr(body).ok()?, false)];
+            return Some(item);
+        }
+        source
+    } else {
+        args.get(1)?
+    };
+    // Take the whole Result out so that the next call cannot yield its Ok value again.
+    let Ty::Struct(inner) = inner else { return None };
     if prog.struct_index.get("Result") != Some(&prog.base_of(*inner)) {
         return None;
     }
@@ -789,8 +813,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     } else {
         f
     };
-    let flat_result = flat_result_body(prog, body_id, &sig, f);
-    let f = flat_result.as_ref().unwrap_or(f);
+    let flat_adapter = flat_adapter_body(prog, body_id, &sig, f);
+    let f = flat_adapter.as_ref().unwrap_or(f);
     // クロージャの本体: キャプチャ (名前, 変数の型, by-ref か, オフセット)
     let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
     if let Some(cd) = prog.closures.get(&body_id) {
@@ -1996,12 +2020,16 @@ pub fn hole_fits(prog: &Program, pat: Ty, t: Ty) -> bool {
     }
 }
 
-/// `Iterator<Item = T>` の (Item, T)
-pub fn assoc_constraint(b: &str) -> Option<(String, crate::types::TySyn)> {
+/// Associated type bindings written in a trait bound, such as `Iterator<Item = T>`.
+pub fn assoc_constraints(b: &str) -> Vec<(String, crate::types::TySyn)> {
     if !b.contains('=') || crate::ast_summary::parse_fn_bound(b).is_some() {
-        return None;
+        return Vec::new();
     }
-    crate::ast_summary::assoc_bindings(b).into_iter().next()
+    crate::ast_summary::assoc_bindings(b)
+}
+
+pub fn assoc_constraint(b: &str) -> Option<(String, crate::types::TySyn)> {
+    assoc_constraints(b).into_iter().next()
 }
 
 pub fn strip_paren(e: &Expr) -> &Expr {
@@ -3306,6 +3334,8 @@ impl Cx<'_> {
         // which it captures)
         self.bk.lint_mut = self.prog.deny_unused_mut && self.user_code && self.bk_on() && self.bk.level >= 2;
         self.bk.ret_impl = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(_)));
+        // (not a closure's body, whose result type, unwritten, is inferred: it may be a closure of its own)
+        self.bk.ret_data = !self.prog.closures.contains_key(&self.rg.base) && f.sig.ret.as_ref().is_none_or(|t| ret_holds_data(t, &sig.generics, false));
         if self.user_code && self.prog.sigs[self.root as usize].is_generic()
             && let Some(ret @ crate::parse::Ty::Impl(_)) = &f.sig.ret
             && let Some(message) = self.prog.opaque_callable_error(sig.ret, ret, &self.env)
@@ -6538,5 +6568,26 @@ mod tests {
         assert_eq!(dyn_call_result(&prog, original, &[("'a", "'b")]), original);
         let renamed = dyn_ty("Outer<'c, for<'b> fn(&'b u8, &'c u8)>");
         assert_eq!(dyn_call_result(&prog, original, &[("'a", "'c")]), renamed);
+    }
+}
+
+/// A result type that holds by value no closure, trait object, `impl Trait`, `Self` or type parameter, and no reference
+/// behind a reference (where `&b` of a captured `b: &str` could be): behind one reference, a type of the same kind (a
+/// local closure there would be a borrow of a local of its own); a path of a type with no lifetime argument, of
+/// arguments of this kind
+fn ret_holds_data(t: &crate::parse::Ty, generics: &[(String, Vec<String>)], behind: bool) -> bool {
+    use crate::parse::{GArg, Ty as PT};
+    match t {
+        PT::Ref(_, _, e) | PT::Ptr(_, e) => !behind && ret_holds_data(e, generics, true),
+        PT::Fn(..) | PT::Never => true,
+        PT::Slice(e) | PT::Array(e, _) => ret_holds_data(e, generics, behind),
+        PT::Tuple(es) => es.iter().all(|e| ret_holds_data(e, generics, behind)),
+        PT::Path(None, p) => {
+            let Some(last) = p.segs.last() else { return false };
+            !(p.segs.len() == 1 && (last.name == "Self" || generics.iter().any(|g| g.0 == last.name)))
+                && last.fn_args.is_none()
+                && p.segs.iter().all(|s| s.args.iter().all(|a| matches!(a, GArg::Ty(t) if ret_holds_data(t, generics, behind))))
+        }
+        _ => false,
     }
 }
