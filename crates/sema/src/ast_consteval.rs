@@ -229,6 +229,36 @@ pub(crate) fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a s
     (c.stat.is_none() && !prog.const_group.contains_key(&ci) && !init_uses_params).then_some((ci, key.as_str()))
 }
 
+/// A generic associated constant whose initializer delegates to its own const constructor.
+#[cold]
+fn assoc_const_constructor(prog: &Program, path: &Path, ty: Ty) -> Option<R<Expr>> {
+    let Ty::Struct(instance) = ty else { return None };
+    let [owner, member] = path.segs.as_slice() else { return None };
+    if path.global || !member.args.is_empty() || owner.fn_args.is_some() || member.fn_args.is_some() || prog.has_param(ty) {
+        return None;
+    }
+    let base = prog.base_of(instance);
+    if prog.struct_index.get(&owner.name) != Some(&base)
+        || !owner.args.is_empty() && prog.path_self(path, &crate::program::TyEnv::default()) != Some(ty)
+    {
+        return None;
+    }
+    let index = *prog.const_index.get(&format!("{}::{}", owner.name, member.name))?;
+    if prog.const_group.contains_key(&index) {
+        return None;
+    }
+    let decl = prog.const_generics.get(&index)?;
+    let constructor = decl.constructor?;
+    let mut arguments = vec![None; decl.params.len()];
+    if !prog.match_ty_exact(decl.self_ty, ty, &mut arguments) || !prog.impl_sized_args_fit(constructor, &arguments)
+        || !prog.impl_bounds_hold(constructor, ty)
+    {
+        return None;
+    }
+    let constant = &prog.consts[index as usize];
+    Some(prog.const_initializer(&constant.name, &constant.expr))
+}
+
 /// `<Type as Trait>::NAME` of a named type (`<RawMutex as lock_api::RawMutex>::INIT`): the trait impl's const, under
 /// its qualified name where an inherent const took the plain one, else under `Type::NAME`, as eval_const_int reads it.
 /// Its index and name
@@ -762,6 +792,9 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
             let ce = prog.const_initializer(id, &prog.consts[ci as usize].expr)?;
             return write(prog, &ce, ty, v, off, depth + 1);
+        }
+        if q.is_none() && !prog.const_generics.is_empty() && let Some(value) = assoc_const_constructor(prog, p, ty) {
+            return write(prog, &value?, ty, v, off, depth + 1);
         }
     }
     if let Expr::Index(base, idx, span) = e
