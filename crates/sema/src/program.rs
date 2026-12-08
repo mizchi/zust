@@ -5911,13 +5911,45 @@ impl Program {
                 }))
             }));
         };
-        // (some one impl's bounds all hold)
+        // (some one impl's bounds all hold; of std's, a Fn trait's does not of a type no call takes, `impl<F: Fn(&str) ->
+        // Result<T, E>, T, E> TypedValueParser for F` (clap_builder's) is not `Box<dyn AnyValueParser>`'s)
         Certainty::any(bs.iter().map(|bs| {
             Certainty::all(bs.iter().map(|b| {
                 let name = b.split('<').next().unwrap_or(b).trim();
-                if !self.user_traits.contains(name) { Certainty::Yes } else { self.goal(t, name) }
+                if self.user_traits.contains(name) {
+                    self.goal(t, name)
+                } else if b.trim_start().starts_with("Fn") && (parse_fn_bound(b).is_some() || matches!(name, "Fn" | "FnMut" | "FnOnce")) && self.never_callable(t, 0) {
+                    Certainty::No
+                } else {
+                    Certainty::Yes
+                }
             }))
         }))
+    }
+
+    /// No value of type t can be called, whatever its parameters turn out to be: not a fn pointer, closure, parameter or
+    /// placeholder, nor a reference to or Box of one, nor a trait object of a Fn trait (or of a trait with one as a
+    /// supertrait), nor std's `AssertUnwindSafe` of one
+    fn never_callable(&self, t: Ty, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match t {
+            Ty::Fn(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::Never => false,
+            Ty::Ref(_, i) | Ty::Box(i) => self.never_callable(*i, depth + 1),
+            Ty::Dyn(d) => {
+                fn fn_super(p: &Program, tr: &str, depth: u32) -> bool {
+                    tr.contains("Fn") || (depth < 8 && p.trait_supers.get(tr).is_some_and(|ss| ss.iter().any(|s| fn_super(p, s.split('<').next().unwrap_or(s).trim(), depth + 1))))
+                }
+                !(d.contains("Fn") || d.contains(PMARK) || fn_super(self, &dyn_first(d), 0))
+            }
+            Ty::Struct(sid) => {
+                self.structs[sid as usize].placeholder.is_none()
+                    && !self.closure_of_struct.contains_key(&self.base_of(sid))
+                    && self.unwind_safe_inner(t).is_none()
+            }
+            _ => true,
+        }
     }
 
     /// A nested goal `t: tr` of an impl's bounds. One already being proved (a cycle: `impl<T: Bar> Foo for T` with
