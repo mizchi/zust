@@ -4163,6 +4163,17 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
     });
 }
 
+fn opaque_deref_bound(prog: &Program, ret: Option<&crate::parse::Ty>) -> Option<String> {
+    use crate::parse::{Bound, GArg, Ty};
+    let Some(Ty::Impl(bounds)) = ret else { return None };
+    if prog.user_traits.contains("Deref") {
+        return None;
+    }
+    let bound = bounds.iter().find(|bound| matches!(bound, Bound::Trait(false, path)
+        if path.segs.last().is_some_and(|s| s.name == "Deref" && matches!(s.args.as_slice(), [GArg::Bind(name, _)] if name == "Target"))))?;
+    crate::ast_summary::bound_names(std::slice::from_ref(bound)).ok()?.pop()
+}
+
 fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
     // A trailing closure's type is already resolved by the summary. Its caller still sees the
     // declared call trait, even when the underlying closure could also be called by reference.
@@ -4207,9 +4218,23 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let Some(f) = parse_fn(src, &items[ii as usize])? else { continue };
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
             record_opaque_bounds(prog, id, &f.sig.ret);
+            let deref_bound = opaque_deref_bound(prog, f.sig.ret.as_ref());
             // (a generic fn: each instance's return type comes from its body with the instance's arguments, when
             // the instance is made (Insts::request); calls before that see a new type variable)
             if sig.is_generic() {
+                if let Some(bound) = &deref_bound {
+                    let decl = crate::program::FnSig { ret: Ty::Param(crate::program::HOLE), ..sig.clone() };
+                    let params: Vec<_> = decl.generics.iter().map(|(name, _)| name.as_str()).collect();
+                    let written = (f.sig.recv.is_some(), f.sig.params.as_slice(), f.sig.ret.as_ref());
+                    let _scope = prog.scope_guard(id);
+                    if let Some(t) = crate::ast_infer::infer_opaque_return(prog, written, &f.block, &decl, &env, None, id)
+                        .filter(|&t| !prog.has_param(t) && !prog.names_placeholder(t, 0))
+                        && let Some((projection, actual, expected)) = prog.tdb.binding_mismatch(prog, t, bound, &params, &[])
+                    {
+                        return Err(format!("{}:1: type mismatch resolving `{projection} == {}`: it is `{}` (E0271)",
+                            items[ii as usize].line, prog.tn(expected), prog.tn(actual)));
+                    }
+                }
                 // (`fn opaque<T>(t: T) -> impl Sized { opaque(Some(t)) }`: each instance's type is the next one's)
                 let me = prog.names[id as usize].rsplit("::").next().unwrap_or("").to_string();
                 if let Some(crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, _), false)) = f.block.stmts.last() {
@@ -4282,6 +4307,8 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             };
             let resolved = if f.sig.ret.as_ref().and_then(crate::ast_summary::opaque_fn_type).is_some() {
                 infer_with_bounds()
+            } else if deref_bound.is_some() {
+                infer_with_bounds().or_else(|| complete(r))
             } else {
                 complete(r).or_else(infer_with_bounds)
             };
@@ -4449,7 +4476,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
             n.to_string()
         };
         let tn = crate::traits::display_ty(prog, t);
-        if user && b.contains('=') {
+        if (user || n == "Deref") && b.contains('=') {
             if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &[], &[]) {
                 return Some(format!("{line}:1: type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
             }

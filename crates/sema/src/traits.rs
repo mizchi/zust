@@ -594,7 +594,16 @@ impl TraitDb {
         let pr = pred_of(p, t, b, gn)?;
         for (n, x) in &pr.eqs {
             let x = p.subst(*x, inst);
-            if let Some(u) = self.normalize(p, t, n, Some(&pr.tr)) {
+            let value = self.normalize(p, t, n, Some(&pr.tr)).or_else(|| {
+                if n == "Target" && pr.tr == "Deref" && !self.user.contains("Deref")
+                    && !p.names_placeholder(x, 0) && !p.mentions_assoc(x)
+                    && let Ty::Ref(_, target) | Ty::Box(target) = t
+                {
+                    return Some(*target);
+                }
+                None
+            });
+            if let Some(u) = value {
                 if u != x && !p.has_param(x) {
                     return Some((format!("<{} as {}>::{n}", p.tn(t), pr.tr), u, x));
                 }
