@@ -2940,6 +2940,7 @@ impl Session {
                     && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
                 let track_macro_spans = mixed || needs_lint_context;
                 let track_proc_locations = pms.iter().any(crate::pm::Lib::has_native_worker);
+                let prepare_stub = !track_proc_locations || crates[i].lib || need_dep[i];
                 // (with macro spans, the cache holds them too, and they follow the editions of the macros' definitions)
                 if track_macro_spans {
                     kh.add("macro spans");
@@ -2947,6 +2948,9 @@ impl Session {
                 }
                 if track_proc_locations {
                     kh.add("proc-macro locations");
+                }
+                if !prepare_stub {
+                    kh.add("own expansion only");
                 }
                 let pkey = key_hex(kh.finish());
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
@@ -2988,10 +2992,12 @@ impl Session {
                                     crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 let mut map = map;
-                                let mut stub_map = map.clone();
                                 map.macro_spans = own_spans;
-                                stub_map.macro_spans = stub_spans;
-                                dep_v[i] = Some((body[own_len..exports_start].to_string(), stub_map));
+                                dep_v[i] = prepare_stub.then(|| {
+                                    let mut stub_map = map.clone();
+                                    stub_map.macro_spans = stub_spans;
+                                    (body[own_len..exports_start].to_string(), stub_map)
+                                });
                                 own_v[i] = Some((body[..own_len].to_string(), map));
                                 crate::macros::append_dependency_macros(&mut defs[i], &body[exports_start..], &crates[i].name);
                                 continue;
@@ -3069,22 +3075,27 @@ impl Session {
                 let mut map = map;
                 map.macro_spans = spans.filter(|spans| spans.has_proc_locations() || track_macro_spans && spans.has_macro_context());
                 let exp = crate::macros::lower_std_macro_aliases_with_spans(&exp, crate_module, map.macro_spans.as_mut()).unwrap_or(exp);
-                let mut stub_map = map.clone();
-                let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
-                stub_map.macro_spans = stub_map.macro_spans.filter(|spans| spans.has_proc_locations() || track_macro_spans);
+                // A binary with no dependents only needs its own expansion and diagnostic locations.
+                let stub = prepare_stub.then(|| {
+                    let mut stub_map = map.clone();
+                    let text = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
+                    stub_map.macro_spans = stub_map.macro_spans.filter(|spans| spans.has_proc_locations() || track_macro_spans);
+                    (text, stub_map)
+                });
                 if cache_expansion {
                     let spans = if track_macro_spans || map.macro_spans.is_some() {
                         let header = if track_macro_spans { "" } else { "proc locations\n" };
                         let text = |m: &crate::srcmap::SrcMap| m.macro_spans.as_ref().map_or(String::new(), crate::macro_spans::MacroSpans::to_text);
-                        format!("{header}{}\n{}\n", text(&map), text(&stub_map))
+                        let stub_spans = stub.as_ref().map_or_else(String::new, |(_, map)| text(map));
+                        format!("{header}{}\n{stub_spans}\n", text(&map))
                     } else {
                         String::new()
                     };
-                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{spans}{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
+                    let stub_text = stub.as_ref().map_or("", |(text, _)| text.as_str());
+                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{spans}{}\n{}\n{exp}{stub_text}{generated_exports}", exp.len(), generated_exports.len()));
                 }
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
-                let _ = need_dep[i];
-                dep_v[i] = Some((stub, stub_map));
+                dep_v[i] = stub;
                 own_v[i] = Some((exp, map));
             }
             if self.opts.time {

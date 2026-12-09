@@ -120,7 +120,7 @@ impl Process {
                 match decoded.parse::<TokenStream>() {
                     Ok(tokens) => {
                         reply.push_str("OK\t");
-                        encode_tokens(tokens, &mut reply);
+                        encode_tokens(tokens, &mut reply, false);
                     }
                     Err(_) => reply.push_str("ERR"),
                 }
@@ -169,6 +169,7 @@ struct Reply {
     tokens: TokenStream,
     may_compile_error: bool,
     single_line_ascii: bool,
+    source_len: usize,
     decoded_at: Instant,
     spans: Vec<(usize, InputSpan)>,
 }
@@ -199,10 +200,10 @@ impl Worker {
         let start = Instant::now();
         let parse = |source: &str| source.parse::<TokenStream>().map_err(|e| ExpandError::Macro(format!("the input of `{name}` cannot be read as tokens: {e}").into()));
         let mut request = format!("ZPM4\t{}\t", kind.worker_export(name));
-        encode_tokens(parse(body)?, &mut request);
+        encode_tokens(parse(body)?, &mut request, true);
         request.push('\t');
         if let Some(attr) = attr {
-            encode_tokens(parse(attr)?, &mut request);
+            encode_tokens(parse(attr)?, &mut request, true);
         }
         request.push('\t');
         encode_hex(body, &mut request);
@@ -210,7 +211,7 @@ impl Worker {
         encode_hex(attr.unwrap_or(""), &mut request);
         request.push('\n');
         let encoded = start.elapsed();
-        let Reply { round_trip, nanos, tokens, may_compile_error, single_line_ascii, decoded_at, mut spans } = match self.exchange(name, &request, env) {
+        let Reply { round_trip, nanos, tokens, may_compile_error, single_line_ascii, source_len, decoded_at, mut spans } = match self.exchange(name, &request, env) {
             Ok(reply) => reply,
             Err(error) => {
                 self.process = None;
@@ -228,7 +229,7 @@ impl Worker {
             let span = spans.into_iter().find(|(at, _)| *at == offset).map(|(_, span)| span);
             return Err(ExpandError::Macro(ExpansionError { message, span }));
         }
-        let output = render_tokens(tokens, spans, single_line_ascii);
+        let output = render_tokens(tokens, spans, source_len, single_line_ascii);
         if self.time {
             let execution = Duration::from_nanos(nanos);
             eprintln!("  expanded {name}: encode {:.2} ms, transfer and worker framing {:.2} ms, macro {:.2} ms, output {:.2} ms",
@@ -269,11 +270,18 @@ impl Worker {
         let (source, spans) = payload.rsplit_once('\t').ok_or_else(|| ExpandError::Worker("missing spans in reply".into()))?;
         let spans = output_spans(spans).ok_or_else(|| ExpandError::Worker("invalid input spans in reply".into()))?;
         let source = decode_hex(source).map_err(ExpandError::Worker)?;
-        // Walking a clone can copy the entire token stream. Most output cannot be a compile_error!.
-        let may_compile_error = source.contains("compile_error");
-        let single_line_ascii = !spans.is_empty() && source.is_ascii() && !source.contains(['\r', '\n']);
+        // Walking a clone can copy the entire token stream. Only inspect replies that can begin with compile_error.
+        let first = source.trim_start();
+        let may_compile_error = match first.as_bytes().first() {
+            Some(b'c') => first.starts_with("compile_error"),
+            Some(b'r') => first.starts_with("r#compile_error"),
+            Some(&byte) if byte == b'/' || !byte.is_ascii() => first.contains("compile_error"),
+            _ => false,
+        };
+        let single_line_ascii = !spans.is_empty() && source.is_ascii()
+            && !source.as_bytes().contains(&b'\n') && !source.as_bytes().contains(&b'\r');
         let tokens: TokenStream = source.parse().map_err(|e| ExpandError::Worker(format!("invalid output tokens: {e}")))?;
-        Ok(Reply { round_trip, nanos, tokens, may_compile_error, single_line_ascii, decoded_at, spans })
+        Ok(Reply { round_trip, nanos, tokens, may_compile_error, single_line_ascii, source_len: source.len(), decoded_at, spans })
     }
 }
 
@@ -336,20 +344,26 @@ fn ms(d: Duration) -> f64 {
 }
 
 /// Use the same spacing and literal rendering as the toolchain's FlatTree decoder.
-fn render_tokens(tokens: TokenStream, spans: Vec<(usize, InputSpan)>, single_line_ascii: bool) -> Expansion {
-    let mut out = String::new();
-    let mut spans = spans.into_iter().peekable();
-    let mut rendered_spans = Vec::new();
+fn render_tokens(tokens: TokenStream, spans: Vec<(usize, InputSpan)>, source_len: usize, single_line_ascii: bool) -> Expansion {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(source_len);
+    let mut rendered_spans = Vec::with_capacity(spans.len());
+    let mut spans = spans.into_iter();
+    let mut next_span = spans.next();
     let mut stack = vec![(tokens.into_iter(), None)];
     while let Some((tokens, close)) = stack.last_mut() {
         let token = tokens.next();
-        if spans.peek().is_some() && let Some(token) = &token {
+        if next_span.is_some() && let Some(token) = &token {
             // On an ASCII line the character column is already a byte offset.
             let start = if single_line_ascii { token.span().start().column } else { token.span().byte_range().start };
             // Some punctuation and literals are coalesced by the host parser.
-            while spans.next_if(|(at, _)| *at < start).is_some() {}
-            if let Some((_, span)) = spans.next_if(|(at, _)| *at == start) {
+            while next_span.as_ref().is_some_and(|(at, _)| *at < start) {
+                next_span = spans.next();
+            }
+            if let Some((_, span)) = next_span.take_if(|(at, _)| *at == start) {
                 rendered_spans.push((out.len(), span));
+                next_span = spans.next();
             }
         }
         match token {
@@ -363,8 +377,10 @@ fn render_tokens(tokens: TokenStream, spans: Vec<(usize, InputSpan)>, single_lin
                 stack.push((group.stream().into_iter(), close));
             }
             Some(TokenTree::Ident(ident)) => {
-                out.push_str(&ident.to_string());
-                out.push(' ');
+                let _ = write!(out, "{ident} ");
+            }
+            Some(TokenTree::Literal(literal)) if single_line_ascii => {
+                let _ = write!(out, "{literal} ");
             }
             Some(TokenTree::Literal(literal)) => {
                 let text = literal.to_string();
@@ -398,10 +414,11 @@ fn render_tokens(tokens: TokenStream, spans: Vec<(usize, InputSpan)>, single_lin
 }
 
 // Group records enclose their children. Each record carries a byte range in its input stream.
-fn encode_tokens(tokens: TokenStream, out: &mut String) {
+fn encode_tokens(tokens: TokenStream, out: &mut String, invocation: bool) {
     use std::fmt::Write;
     for token in tokens {
-        let range = token.span().byte_range();
+        // TokenStream::from_str returns call-site spans, so it needs no location in the parsed fragment.
+        let range = if invocation { token.span().byte_range() } else { 0..0 };
         let (tag, text) = match token {
             TokenTree::Ident(t) => ('i', t.to_string()),
             TokenTree::Literal(t) => ('l', t.to_string()),
@@ -411,7 +428,7 @@ fn encode_tokens(tokens: TokenStream, out: &mut String) {
                     Delimiter::Parenthesis => '(', Delimiter::Bracket => '[', Delimiter::Brace => '{', Delimiter::None => 'n',
                 };
                 let _ = write!(out, "{tag}{}:{}:;", range.start, range.end);
-                encode_tokens(group.stream(), out);
+                encode_tokens(group.stream(), out, invocation);
                 out.push_str(".;");
                 continue;
             }
@@ -431,18 +448,33 @@ fn encode_hex(text: &str, out: &mut String) {
 }
 
 fn decode_hex(text: &str) -> Result<String, String> {
+    const DIGITS: [u8; 256] = {
+        let mut digits = [u8::MAX; 256];
+        let mut i = 0;
+        while i < 10 {
+            digits[b'0' as usize + i] = i as u8;
+            i += 1;
+        }
+        while i < 16 {
+            digits[b'a' as usize + i - 10] = i as u8;
+            digits[b'A' as usize + i - 10] = i as u8;
+            i += 1;
+        }
+        digits
+    };
     let (pairs, tail) = text.as_bytes().as_chunks::<2>();
     if !tail.is_empty() {
         return Err("invalid hex in output".into());
     }
-    let digit = |b| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    let bytes = pairs.iter().map(|&[hi, lo]| Some((digit(hi)? << 4) | digit(lo)?))
-        .collect::<Option<Vec<_>>>().ok_or("invalid hex in output")?;
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        let hi = DIGITS[hi as usize];
+        let lo = DIGITS[lo as usize];
+        if (hi | lo) > 15 {
+            return Err("invalid hex in output".into());
+        }
+        bytes.push((hi << 4) | lo);
+    }
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
@@ -494,7 +526,7 @@ mod tests {
         let transparent = proc_macro2::Group::new(Delimiter::None, tokens);
         let tokens: TokenStream = [TokenTree::Group(transparent)].into_iter().collect();
         let tree = super::super::parse_json(&super::super::flat(tokens.clone(), 6)).unwrap();
-        assert_eq!(render_tokens(tokens, Vec::new(), false).text, super::super::unflat(&tree, 6).unwrap());
+        assert_eq!(render_tokens(tokens, Vec::new(), source.len(), false).text, super::super::unflat(&tree, 6).unwrap());
     }
 
     #[test]
@@ -506,7 +538,7 @@ mod tests {
         ] {
             let input = InputSpan { attribute: true, range: 7..13 };
             let spans = vec![(source.find("target").unwrap(), input)];
-            let output = render_tokens(source.parse().unwrap(), spans, single_line_ascii);
+            let output = render_tokens(source.parse().unwrap(), spans, source.len(), single_line_ascii);
             let [(offset, input)] = &output.spans[..] else { panic!("{:?}", output.spans) };
             assert_eq!(Some(*offset), output.text.find("target"));
             assert!(input.attribute);
