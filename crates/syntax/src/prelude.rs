@@ -189,6 +189,48 @@ fn split_by_str_at(src: &str, i: usize) -> bool {
     after.trim_start().strip_prefix('(').is_some_and(|arg| !arg.trim_start().starts_with('\''))
 }
 
+/// Whether the `name` at i is a method call `.name(..)` whose argument is not a char or a closure: `s.matches("ab")`,
+/// `s.split_terminator(", ")` (with `chars` false, any argument: `s.matches('a')` too)
+fn str_method_call_at(src: &str, i: usize, name: &str, chars: bool) -> bool {
+    let b = src.as_bytes();
+    if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') || !src[..i].trim_end().ends_with('.') {
+        return false;
+    }
+    let after = &src[i + name.len()..];
+    if after.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+        return false;
+    }
+    skip_trivia(after).strip_prefix('(').is_some_and(|arg| !chars || !skip_trivia(arg).starts_with(['\'', '|']))
+}
+
+/// s past its leading whitespace and comments (`/* .. */`, nested, and `// ..`)
+fn skip_trivia(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("//") {
+            s = rest.find('\n').map_or("", |n| &rest[n..]);
+        } else if let Some(mut rest) = s.strip_prefix("/*") {
+            let mut depth = 1;
+            while depth > 0 {
+                let Some(close) = rest.find("*/") else { return "" };
+                match rest.find("/*") {
+                    Some(open) if open < close => {
+                        depth += 1;
+                        rest = &rest[open + 2..];
+                    }
+                    _ => {
+                        depth -= 1;
+                        rest = &rest[close + 2..];
+                    }
+                }
+            }
+            s = rest;
+        } else {
+            return s;
+        }
+    }
+}
+
 #[cfg(test)]
 fn may_split_by_str(src: &str) -> bool {
     src.match_indices("split").any(|(i, _)| split_by_str_at(src, i))
@@ -321,8 +363,9 @@ fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
             for pre in ["__exr_str_", "__exr_char_"] {
                 if let Some(suf) = n.strip_prefix(pre) {
                     if !suf.is_empty() {
-                        // (`trim_matches_fn` is the version taking a closure pattern: looked up by the method name `trim_matches`)
-                        let suf = suf.strip_suffix("_fn").unwrap_or(suf);
+                        // (`trim_matches_fn` is the version taking a closure pattern: looked up by the method name
+                        // `trim_matches`. So is `rsplit_char`, taking a char pattern by value)
+                        let suf = suf.strip_suffix("_fn").or_else(|| suf.strip_suffix("_char")).unwrap_or(suf);
                         m.entry(suf).or_default().push(n);
                     }
                 }
@@ -2840,6 +2883,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // The &str / String / char helpers (`s.replace(..)` → __exr_str_replace)
     let hs = helper_suffixes();
+    // (`matches` is the `matches!` macro's name too: `str::matches` only for a method call of it, `s.matches("ab")`,
+    // `s.matches('a')`)
+    let str_matches = sc.has("matches") && sc.src.match_indices("matches").any(|(i, n)| str_method_call_at(sc.src, i, n, false));
     // (for a method name that integers, Option or iterators share, only when the program seems to use strings:
     //  String appears, or a string literal is the receiver (`"ab".repeat(3)`))
     // (or a `&str` / `&'static str` written: `NAME.to_ascii_lowercase()` with `static NAME: &'static str`)
@@ -2860,6 +2906,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     };
     let found: Vec<&'static str> = need
         .iter()
+        .filter(|n| **n != "matches" || str_matches)
         .filter(|n| {
             !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat" | "get")
                 || str_evidence(n)
@@ -2947,13 +2994,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["String", "as_str"]);
     }
     // (a str method of a String that String has not (`s.trim()`, `s.split(',')`): acg calls it on `s.as_str()`, which
-    // nothing else may need in a program that formats nothing)
-    if need.contains("String")
-        && (found.iter().any(|f| f.starts_with("__exr_str_"))
-            || ["split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains", "find", "chars"].iter().any(|n| need.contains(*n)))
-    {
-        need.insert("as_str");
-    }
+    // nothing else may need in a program that formats nothing. In the loop below, as String can enter `need` late:
+    // `std::env::args().nth(0).unwrap().trim()` names no String)
+    let str_methods = found.iter().any(|f| f.starts_with("__exr_str_"))
+        || ["split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains", "find", "chars"].iter().any(|n| need.contains(*n));
     need.extend(found);
     if iter_helper {
         need.extend(["chars", "Iterator", "next"]);
@@ -2972,10 +3016,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("split_terminator") {
         need.extend(["SplitTerminator", "__exr_str_split_terminator_fn", "Iterator", "next"]);
+        // (a str separator: `s.split_terminator(", ")`)
+        if sc.src.match_indices("split_terminator").any(|(i, n)| str_method_call_at(sc.src, i, n, true)) {
+            need.extend(["__exr_str_split_terminator_str", "__SplitTerminatorStr", "__exr_str_split_str", "SplitStr"]);
+        }
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
         need.extend(["__exr_str_rsplit", "Iterator", "next"]);
+    }
+    if str_matches {
+        need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "Iterator", "next"]);
     }
     if need.contains("match_indices") {
         need.extend(["__exr_str_match_indices", "Iterator", "next"]);
@@ -4007,6 +4058,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["__string_from", "from"]);
             changed = true;
         }
+        if str_methods && need.contains("String") {
+            changed |= need.insert("as_str");
+        }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
         if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase") || need.contains("__exr_slice_bound_pair")) {
@@ -4769,6 +4823,43 @@ fn selects_split_terminator_only_for_its_callers() {
     }
 }
 
+#[test]
+fn selects_str_matches_and_split_terminator_str_only_for_their_callers() {
+    // (`matches!` is not `str::matches`; a char or closure separator is not a str's. Nor do their iterators' impls
+    // come with every program that iterates: build.rs gives them their type as owner)
+    for (source, matches, terminator_str) in [
+        ("fn f() -> bool { matches!(1, 1) }", false, false),
+        ("fn f() -> usize { [1u8].iter().filter(|x| matches!(x, 1)).count() }", false, false),
+        (r#"fn f() -> usize { "a.b".matches('.').count() }"#, true, false),
+        (r#"fn f() -> usize { "a::b".matches("::").count() }"#, true, false),
+        (r#"fn f() -> usize { "a.b.".split_terminator('.').count() }"#, false, false),
+        (r#"fn f() -> usize { "a.b.".split_terminator(|c| c == '.').count() }"#, false, false),
+        (r#"fn f() -> usize { "a::b::".split_terminator("::").count() }"#, false, true),
+        (r#"fn f(t: &str) -> usize { "a::b::".split_terminator(t).count() }"#, false, true),
+        // (a comment before the call's parenthesis)
+        (r#"fn f() -> usize { "aba".matches /* a */ ("a").count() }"#, true, false),
+        (r#"fn f() -> usize { "aba".matches // a
+            ("a").count() }"#, true, false),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        let prelude = select(source, &items);
+        assert_eq!(prelude.contains("fn __exr_str_matches"), matches, "{source}");
+        assert_eq!(prelude.contains("impl Iterator for Matches"), matches, "{source}");
+        // (with the version for a char pattern, which keeps it by value)
+        assert_eq!(prelude.contains("fn __exr_str_matches_char"), matches, "{source}");
+        assert_eq!(prelude.contains("fn __exr_str_split_terminator_str"), terminator_str, "{source}");
+        assert_eq!(prelude.contains("impl Iterator for __SplitTerminatorStr"), terminator_str, "{source}");
+    }
+}
+
+#[test]
+fn selects_as_str_for_str_methods_of_strings_the_source_never_names() {
+    // (an env::args item is a String the source never names: its str methods are `as_str`'s)
+    let source = "fn main() { let a = std::env::args().nth(0).unwrap(); std::process::exit(a.trim().len() as i32); }";
+    let items = crate::lexer::split(source).unwrap();
+    assert!(select(source, &items).contains("fn as_str"), "{source}");
+}
+
 /// Find array literals and declared arrays used as receivers of `into_iter`.
 fn has_array_iteration_syntax(src: &str) -> bool {
     // Avoid tokenizing a whole crate just for calls on unrelated collections.
@@ -4970,3 +5061,4 @@ fn from_bytes_owners(src: &str) -> Vec<(&str, &'static str)> {
 fn is_prim_num(n: &str) -> bool {
     matches!(n, "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
 }
+

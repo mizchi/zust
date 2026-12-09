@@ -317,8 +317,22 @@ impl Cx<'_> {
     /// A `&str` parameter also accepts a char (encoded as UTF-8) and a `&String`
     pub(crate) fn helper_method(&mut self, prefix: &str, name: &str, mc: &Expr, recv: (Value, Ty)) -> R<Option<V>> {
         let Expr::MethodCall(_, _, turbofish, margs, _) = mc else { return Ok(None) };
-        let f = format!("{prefix}{name}");
+        let mut f = format!("{prefix}{name}");
         let Some(&id) = self.prog.index.get(&f) else { return Ok(None) };
+        // (a char for a `&str` pattern of a helper with a `_char` version: that one, which keeps the char by value. Its
+        // iterator may outlive the call, `fn f(s: &str, c: char) -> impl Iterator<Item = &str> + '_ { s.rsplit(c) }`, and
+        // a loop's turns, as char_to_str's slot does not)
+        let sref = Ty::Ref(false, intern(Ty::Str));
+        let by_value = format!("{f}_char");
+        let id = match self.prog.index.get(&by_value) {
+            Some(&cid)
+                if self.prog.sigs[id as usize].params.iter().skip(1).zip(margs).any(|(&pt, a)| pt == sref && self.peek(a) == Some(Ty::Char)) =>
+            {
+                f = by_value;
+                cid
+            }
+            _ => id,
+        };
         let sig = self.prog.sigs[id as usize].clone();
         if sig.params.len() != margs.len() + 1 {
             return err(SP, format!("`{name}` takes {} arguments", sig.params.len() - 1));
@@ -329,7 +343,6 @@ impl Cx<'_> {
             let exp = self.lets.get(&(mc as *const Expr as usize)).copied();
             return self.call_fn(id, Some(recv), &args, tf_of(turbofish), exp, SP).map(Some);
         }
-        let sref = Ty::Ref(false, intern(Ty::Str));
         let mut vals = vec![recv];
         for (a, &pt) in args.iter().zip(&sig.params[1..]) {
             if pt == sref && self.peek(a) == Some(Ty::Char) {
