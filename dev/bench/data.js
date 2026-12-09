@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796816695231,
+  "lastUpdate": 1796816703180,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -396730,6 +396730,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/33ca35d7bc9a759648aafe2686fade3deacd90ec"
         },
         "date": 1796814787006,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2177,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1667,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6222,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b6782fa4313142bb27e0072f40ad93c5ad93befe",
+          "message": "Evaluate zerocopy named field IDs in const arguments (#1622)\n\n* Evaluate zerocopy named field IDs in const arguments\n\n* Keep byte conversions restricted to integers in const arguments",
+          "timestamp": "2026-12-09T20:32:11+09:00",
+          "tree_id": "749a904c28c92ef3a41179695f8d192a61021ed9",
+          "url": "https://github.com/mizchi/zust/commit/b6782fa4313142bb27e0072f40ad93c5ad93befe"
+        },
+        "date": 1796816701671,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
