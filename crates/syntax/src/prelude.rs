@@ -3635,6 +3635,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if refcell_default {
         need.extend(["__refcell_default", "Default", "default"]);
     }
+    // (Rc / Arc's `impl<T: Default> Default`: a default Rc is a new box, not a zero-filled pointer (#1338))
+    let rc_default = (need.contains("Rc") || need.contains("Arc"))
+        && ["Default", "default", "get_or_default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
+    if rc_default {
+        need.extend(["Default", "default"]);
+    }
     let random_state_default = need.contains("RandomState")
         && (need.contains("Default") || need.contains("default"));
     if random_state_default {
@@ -4086,7 +4092,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // A prelude impl can request its specific trait declaration.
                 if !cmp_impl && is_cmp_trait(h as usize)
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
-                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default))
+                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default))
                 {
                     continue;
                 }
@@ -4223,6 +4229,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                         continue;
                     }
                     if o == "RandomState" && name.as_deref() == Some("default") && !random_state_default {
+                        continue;
+                    }
+                    // (Rc / Arc's Default impl only with the trait's declaration (rc_default): a `default` other prelude
+                    // items name, HashMap's `with_hasher(__exr_default())`, does not bring the trait)
+                    if matches!(o, "Rc" | "Arc") && name.as_deref() == Some("default") && !rc_default {
                         continue;
                     }
                     // (the methods of a map entry's two kinds, of names every program has (`get`, `insert`, `remove`,
