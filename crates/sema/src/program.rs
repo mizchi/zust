@@ -14635,6 +14635,19 @@ impl Program {
                 }
                 None => {}
             }
+            // (nor one for the type of an unfinished lookup of the name under references: rayon's `impl<I>
+            // IntoParallelRefIterator for I where &I: IntoParallelIterator { type Item = <&I as
+            // IntoParallelIterator>::Item; }`, its `&mut I` twin and `impl<T: ParallelIterator> IntoParallelIterator
+            // for T { type Item = T::Item; }` ask for `&&I`'s, `&mut &I`'s, ... : a cycle whose type grows, so it
+            // never meets itself, and two wide to the depth bound, which did not end)
+            let mut inner = t;
+            while let Ty::Ref(_, x) = inner {
+                inner = *x;
+                if let Some(Slot::Open(at)) = NESTED.with(|m| m.borrow().get(&(inner, std_impls)).and_then(|by| by.get(name).copied())) {
+                    CUT.with(|c| c.set(c.get().min(at)));
+                    return None;
+                }
+            }
             NESTED.with(|m| m.borrow_mut().entry((t, std_impls)).or_default().insert(name.to_string(), Slot::Open(depth)));
         }
         let cut_outside = CUT.with(|c| c.replace(u32::MAX));
