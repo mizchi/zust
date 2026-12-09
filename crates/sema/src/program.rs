@@ -7417,42 +7417,53 @@ impl Program {
     }
 
 
-    /// ref_impl_walk of a receiver that is a type parameter P (an index of gens) under k ≥ 1 references, none of whose
-    /// bounds names the trait: P has no impl of it, so an impl for references applies where Self is a reference to P
-    /// or more, as rustc's probe finds it (`x.m()` of `x: &T` with `impl<'a, T> Tr for &'a T`: Self = &T by the
-    /// autoref), where P's bounds give the impl's on its T. rt: the receiver's type in this instance
+    /// Test whether a written bound supplies the trait used by a reference impl.
+    fn ref_bound_implies(&self, bound: &str, target: &str) -> bool {
+        fn trait_name(bound: &str) -> &str {
+            let head = bound.split('<').next().unwrap_or(bound).trim();
+            head.rsplit("::").next().unwrap_or(head)
+        }
+        let head = trait_name(bound);
+        if head == target {
+            return true;
+        }
+        if !self.trait_supers.contains_key(head) {
+            return false;
+        }
+        let mut seen = vec![head];
+        let mut index = 0;
+        while index < seen.len() && seen.len() < 32 {
+            let current = seen[index];
+            if current == target {
+                return true;
+            }
+            for bound in self.trait_supers.get(current).into_iter().flatten() {
+                let name = trait_name(bound);
+                if !seen.contains(&name) {
+                    seen.push(name);
+                }
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// Probe impls whose bounds follow from those of a type parameter under one or more references.
+    /// The reference's by-value method can apply before dereferencing to a method of the parameter's own bound.
     #[allow(clippy::too_many_arguments)]
-    pub fn ref_impl_walk_unbounded(&self, all: &[RefImplFn], rt: Ty, method: &str, param: usize, k: usize, gens: &[(String, Vec<String>)], named: Option<&str>) -> Option<(u32, usize, Option<bool>)> {
+    pub fn ref_impl_walk_with_bounds(&self, all: &[RefImplFn], rt: Ty, method: &str, param: usize, k: usize, gens: &[(String, Vec<String>)], named: Option<&str>) -> Option<(u32, usize, Option<bool>)> {
         if k == 0 {
             return None;
         }
         let pb: &[String] = gens.get(param).map(|g| g.1.as_slice()).unwrap_or(&[]);
-        // (a bound of P's that is tr or has it as a supertrait)
-        let has = |tr: &str| {
-            pb.iter().any(|b| {
-                let b = b.trim();
-                let b = b.split('<').next().unwrap_or(b).trim();
-                let mut seen: Vec<&str> = vec![b.rsplit("::").next().unwrap_or(b)];
-                let mut i = 0;
-                while i < seen.len() && seen.len() < 32 {
-                    if seen[i] == tr {
-                        return true;
-                    }
-                    for s in self.trait_supers.get(seen[i]).map(|v| v.as_slice()).unwrap_or(&[]) {
-                        let s = s.split('<').next().unwrap_or(s).trim();
-                        let s = s.rsplit("::").next().unwrap_or(s);
-                        if !seen.contains(&s) {
-                            seen.push(s);
-                        }
-                    }
-                    i += 1;
-                }
-                false
-            })
-        };
-        let cs: Vec<&RefImplFn> = all.iter().filter(|c| !c.blanket && named.map_or_else(|| self.ref_trait_in_scope(&c.tr), |t| t == c.tr)).collect();
-        let first = cs.first()?;
-        if cs.iter().any(|c| c.tr != first.tr || has(&c.tr)) {
+        let has = |tr: &str| pb.iter().any(|b| self.ref_bound_implies(b, tr));
+        let mut candidates = all.iter().filter(|c| !c.blanket && named.map_or_else(|| self.ref_trait_in_scope(&c.tr), |t| t == c.tr));
+        let first = candidates.next()?;
+        if candidates.clone().any(|c| c.tr != first.tr) {
+            return None;
+        }
+        // At the shared-reference probe step, `self` on `&T` takes precedence over `self` on `T`.
+        if !(first.recv == 0 && matches!(rt, Ty::Ref(false, _))) && has(&first.tr) {
             return None;
         }
         let meets = |c: &RefImplFn| {
@@ -7461,7 +7472,7 @@ impl Program {
                 b.starts_with('?') || b == "Sized" || has(b.split('<').next().unwrap_or(b).trim())
             })
         };
-        let cs: Vec<&RefImplFn> = cs.into_iter().filter(|c| meets(c)).collect();
+        let cs: Vec<&RefImplFn> = std::iter::once(first).chain(candidates).filter(|c| meets(c)).collect();
         let kind = cs.first()?.recv;
         // (the steps &^k P, .., &P: a `self` method takes Self = the step; a `&self` / `&mut self` one the step's
         // referent where that is a reference to P or more (by value), else the step (by the autoref))
@@ -7495,31 +7506,8 @@ impl Program {
     pub fn ref_impl_walk(&self, all: &[RefImplFn], rt: Ty, method: &str, param: Option<usize>, k: usize, gens: &[(String, Vec<String>)], named: Option<&str>, own: &dyn Fn(Ty) -> Option<u8>) -> Option<(u32, usize, Option<bool>)> {
         let mut k = k;
         // (a value of P: of the traits P's bounds name; a call that named its trait, that one's)
-        // (a bound's trait, or one of its supertraits: `<P as Name>::name` of `P: Loud` with `trait Loud: Name`)
-        let supers = |b: &str, tr: &str| {
-            let mut seen: Vec<&str> = vec![b];
-            let mut i = 0;
-            while i < seen.len() && seen.len() < 32 {
-                if seen[i] == tr {
-                    return true;
-                }
-                for s in self.trait_supers.get(seen[i]).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    let s = s.split('<').next().unwrap_or(s).trim();
-                    let s = s.rsplit("::").next().unwrap_or(s);
-                    if !seen.contains(&s) {
-                        seen.push(s);
-                    }
-                }
-                i += 1;
-            }
-            false
-        };
         let bound = |tr: &str| {
-            param.is_none_or(|i| i >= gens.len() || gens.get(i).is_some_and(|g| g.1.iter().any(|b| {
-                let b = b.trim();
-                let b = b.split('<').next().unwrap_or(b).trim();
-                supers(b.rsplit("::").next().unwrap_or(b), tr)
-            })))
+            param.is_none_or(|i| i >= gens.len() || gens.get(i).is_some_and(|g| g.1.iter().any(|b| self.ref_bound_implies(b, tr))))
         };
         let named = |tr: &str| named.map_or_else(|| self.ref_trait_in_scope(tr), |t| t == tr);
         let cs: Vec<&RefImplFn> = all.iter().filter(|c| (c.blanket || bound(&c.tr)) && named(&c.tr)).collect();

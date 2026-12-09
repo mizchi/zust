@@ -11748,9 +11748,9 @@ impl Cx<'_> {
         let gens = self.prog.sigs.get(self.root as usize).map(|s| s.generics.as_slice()).unwrap_or(&[]);
         let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, t)| t.as_str());
         let r = self.prog.ref_impl_walk(all, rt, method, param, k, gens, named, &|x| self.own_method(x, method));
-        // (a type parameter with no bound of the trait, in the program's code: the impl for references by its steps)
+        // An impl for references can follow from the type parameter's written bounds.
         match (r, param) {
-            (None, Some(p)) if self.user_code && p < gens.len() => self.prog.ref_impl_walk_unbounded(all, rt, method, p, k, gens, named),
+            (None, Some(p)) if self.user_code && p < gens.len() => self.prog.ref_impl_walk_with_bounds(all, rt, method, p, k, gens, named),
             _ => r,
         }
     }
