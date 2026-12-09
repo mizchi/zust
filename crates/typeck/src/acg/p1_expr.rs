@@ -85,7 +85,18 @@ impl Cx<'_> {
         if k == 0 {
             return Ok(());
         }
-        let n = self.prog.adt_regions.get(&self.prog.base_of(sid)).map_or(0, |r| r.lts.len());
+        let base = self.prog.base_of(sid);
+        let n = self.prog.adt_regions.get(&base).map_or(0, |r| r.lts.len());
+        // (a std type with one lifetime that the prelude writes without it: `Cow::<'static, str>::Owned(s)`
+        // (axum-core), std's `Cow<'a, B>`; `Vec::<'static, u8>` stays E0107)
+        const ONE_LIFETIME: &[&str] = &["Cow", "Formatter", "Arguments", "Chars", "CharIndices", "Iter", "IterMut", "Drain", "Location"];
+        if n == 0
+            && k == 1
+            && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.std_items_from)
+            && ONE_LIFETIME.contains(&self.prog.structs[base as usize].name.as_str())
+        {
+            return Ok(());
+        }
         if k != n {
             let (ns, ks) = (if n == 1 { "" } else { "s" }, if k == 1 { " was" } else { "s were" });
             return err(SP, format!("{what} takes {n} lifetime argument{ns} but {k} lifetime argument{ks} supplied (E0107)"));
