@@ -814,6 +814,13 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 #[repr(transparent)]
 struct Header(u16);
 
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
+#[repr(C)]
+struct NamedHeader {
+    kind: [u8; 2],
+    payload_length_bytes: u16,
+}
+
 #[repr(align(2))]
 struct Aligned([u8; 4]);
 
@@ -825,6 +832,10 @@ fn main() {
     assert!(Header::ref_from_bytes(&bytes.0[..1]).is_err());
     assert!(Header::ref_from_bytes(&bytes.0).is_err());
     let [first, second] = header.0.to_ne_bytes();
+    let named = NamedHeader::ref_from_bytes(&bytes.0).unwrap();
+    assert_eq!(named.kind, [first, second]);
+    assert_eq!(named.payload_length_bytes.to_ne_bytes(), [11, 20]);
+    assert_eq!(&named.kind[0] as *const u8, &bytes.0[0] as *const u8);
     println!("{first} {second}");
 }
 "#),
