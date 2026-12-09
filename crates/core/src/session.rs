@@ -2686,7 +2686,10 @@ impl Session {
             }
         }
         // Fields, variants and inherent members can set their own lint level.
-        if self.ctx.lib.is_none() && (deny_dead_code || attrs_deny && attr_denies_matching(own_src0, |a| a.contains("dead_code"))) {
+        if self.ctx.lib.is_none() && (deny_dead_code || attrs_deny
+            && memchr::memmem::find(own_src0.as_bytes(), b"dead_code").is_some()
+            && attr_denies_matching(own_src0, |a| a.contains("dead_code")))
+        {
             if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied) {
                 return Err(format!("{line}:1: {msg}"));
             }
