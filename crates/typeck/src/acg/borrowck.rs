@@ -1739,6 +1739,10 @@ impl Bk {
         }
         // ---- drop check: a drop of a local that is certainly moved out runs nothing (NLL's drop-liveness counts only
         // the maybe-initialized). Forward: the locals moved out on every path, joined by intersection
+        // (kept: the locals moved out on every path at each block's entry, and the locals both moved out and still
+        // dropped somewhere (drop_moved), whose drop is a use only where they may be initialized; see the liveness)
+        let mut moved_in: Vec<Option<Vec<u64>>> = vec![];
+        let mut drop_moved: Vec<u64> = vec![];
         if evs.iter().flatten().any(|e| matches!(e, Ev::Acc(_, Acc::Drop, _))) {
             let words = nl.div_ceil(64).max(1);
             let step = |m: &mut Vec<u64>, e: &Ev| match e {
@@ -1751,9 +1755,11 @@ impl Bk {
             min[0] = Some(vec![0u64; words]);
             let mut work = vec![0usize];
             let mut rounds = 0usize;
+            let mut converged = true;
             while let Some(b) = work.pop() {
                 rounds += 1;
                 if rounds > n.saturating_mul(nl + 2).saturating_add(16) {
+                    converged = false;
                     break;
                 }
                 let mut m = min[b].clone().unwrap();
@@ -1795,9 +1801,25 @@ impl Bk {
                 }
                 evs[b] = keep;
             }
+            let mut moves = vec![0u64; words];
+            let mut drops = vec![0u64; words];
+            for e in evs.iter().flatten() {
+                match e {
+                    Ev::Acc(p, Acc::Move, _) if p.proj.is_empty() => moves[p.local as usize / 64] |= 1 << (p.local % 64),
+                    Ev::Acc(p, Acc::Drop, _) => drops[p.local as usize / 64] |= 1 << (p.local % 64),
+                    _ => {}
+                }
+            }
+            if converged && moves.iter().zip(&drops).any(|(m, d)| m & d != 0) {
+                drop_moved = moves.iter().zip(&drops).map(|(m, d)| m & d).collect();
+                moved_in = min;
+            }
         }
         // ---- liveness of locals (backward): live_in[b] as a bit set
-        let words = nl.div_ceil(64).max(1);
+        // (with drop_moved locals, each row has their drop-liveness after the liveness: words0 words each)
+        let words0 = nl.div_ceil(64).max(1);
+        let words = if drop_moved.is_empty() { words0 } else { 2 * words0 };
+        let doff = (words0 * 64) as u32;
         // (one array each: block b's words are row(b))
         let mut live_in = vec![0u64; words * n];
         let mut live_out = vec![0u64; words * n];
@@ -1805,16 +1827,27 @@ impl Bk {
         let set = |v: &mut [u64], i: u32| v[i as usize / 64] |= 1 << (i % 64);
         let clr = |v: &mut [u64], i: u32| v[i as usize / 64] &= !(1 << (i % 64));
         // (a read of a local that may hold loans keeps it live; only those matter for loans)
+        // (the drop of a local in drop_moved keeps it drop-live instead (dlive, the second half of each row's words))
+        let dm = |l: u32| drop_moved.get(l as usize / 64).is_some_and(|w| w >> (l % 64) & 1 == 1);
         let transfer_back = |live: &mut Vec<u64>, e: &Ev| match e {
             Ev::Acc(p, a, _) => {
                 if *a == Acc::Write && p.proj.is_empty() {
                     clr(live, p.local);
+                    if dm(p.local) {
+                        clr(live, p.local + doff);
+                    }
+                } else if *a == Acc::Drop && dm(p.local) {
+                    set(live, p.local + doff);
                 } else {
                     set(live, p.local);
                 }
             }
-            Ev::Def(l, _) => clr(live, *l),
-            Ev::Bind(l, _) | Ev::Dead(l, _) => clr(live, *l),
+            Ev::Def(l, _) | Ev::Bind(l, _) | Ev::Dead(l, _) => {
+                clr(live, *l);
+                if dm(*l) {
+                    clr(live, *l + doff);
+                }
+            }
             _ => {}
         };
         if loans_on {
@@ -1865,7 +1898,7 @@ impl Bk {
                 return Some(BkError { sp: super::SP, msg: "internal: the borrow check did not reach a fixpoint".to_string() });
             }
             let mut st = st_in[b].clone().unwrap();
-            self.run_block(&evs[b], &mut st, None, &live_out[row(b)], loans_on, &mut vec![]);
+            self.run_block(&evs[b], &mut st, None, &live_out[row(b)], loans_on, &mut vec![], None, &drop_moved);
             let ns = succ(b).len();
             for (i, &s) in succ(b).iter().enumerate() {
                 let ch = match &mut st_in[s] {
@@ -1889,7 +1922,8 @@ impl Bk {
         let mut err_block: Vec<usize> = vec![usize::MAX; errs.len()];
         for b in 0..n {
             let Some(mut st) = st_in[b].take() else { continue };
-            self.run_block(&evs[b], &mut st, Some(&mut errs), &live_out[row(b)], loans_on, &mut live_at);
+            let moved_at_entry = moved_in.get(b).and_then(|m| m.as_deref());
+            self.run_block(&evs[b], &mut st, Some(&mut errs), &live_out[row(b)], loans_on, &mut live_at, moved_at_entry, &drop_moved);
             err_block.resize(errs.len(), b);
             // (the function ends here (return / panic): a loan stored behind a parameter must not be of a local)
             if succ(b).is_empty() {
@@ -1995,26 +2029,61 @@ impl Bk {
 
     /// Apply the events of one block (and report errors when errs is given). `live_out` is the liveness at the end of
     /// the block; the liveness at each event is recomputed backward from it
-    fn run_block(&self, evs: &[&Ev], st: &mut State, mut errs: Option<&mut Vec<BkError>>, live_out: &[u64], loans_on: bool, live_at: &mut Vec<u64>) {
+    /// moved_at_entry / drop_moved: the locals moved out on every path at the block's entry, and those both moved out
+    /// and dropped (check), whose drop keeps them live only where they may be initialized, as NLL's drop-liveness:
+    /// `drop(guard); drop(span);` in a branch, with `guard` dropped at the scope's end on the other path
+    #[allow(clippy::too_many_arguments)]
+    fn run_block(&self, evs: &[&Ev], st: &mut State, mut errs: Option<&mut Vec<BkError>>, live_out: &[u64], loans_on: bool, live_at: &mut Vec<u64>, moved_at_entry: Option<&[u64]>, drop_moved: &[u64]) {
         // (liveness after each event: only for reporting. Event i's words are live_at[i * w..][..w])
         let loans_on = loans_on && errs.is_some();
         let w = live_out.len();
         if loans_on {
             live_at.clear();
             live_at.resize(evs.len() * w, 0);
+            let dm = |l: u32| drop_moved.get(l as usize / 64).is_some_and(|x| x >> (l % 64) & 1 == 1);
+            // (with drop_moved locals: the second half of the words is their drop-liveness, and the locals moved out on
+            // every path after each event (forward from the entry) leave it)
+            let w0 = if drop_moved.is_empty() { w } else { w / 2 };
+            let mut moved_after: Vec<u64> = vec![];
+            if !drop_moved.is_empty() {
+                let mut m: Vec<u64> = moved_at_entry.map_or_else(|| vec![0u64; w0], <[u64]>::to_vec);
+                m.resize(w0, 0);
+                moved_after.reserve(evs.len() * w0);
+                for e in evs {
+                    match e {
+                        Ev::Acc(p, Acc::Move, _) if p.proj.is_empty() => m[p.local as usize / 64] |= 1 << (p.local % 64),
+                        Ev::Acc(p, Acc::Write, _) if p.proj.is_empty() => m[p.local as usize / 64] &= !(1 << (p.local % 64)),
+                        Ev::Bind(l, _) | Ev::Def(l, _) => m[*l as usize / 64] &= !(1 << (l % 64)),
+                        _ => {}
+                    }
+                    moved_after.extend_from_slice(&m);
+                }
+            }
             let mut live = live_out.to_vec();
             for (i, e) in evs.iter().enumerate().rev() {
                 live_at[i * w..(i + 1) * w].copy_from_slice(&live);
+                if !drop_moved.is_empty() {
+                    for k in 0..w0 {
+                        live_at[i * w + k] |= live[w0 + k] & !moved_after[i * w0 + k];
+                    }
+                }
+                let clear = |live: &mut Vec<u64>, l: u32| {
+                    live[l as usize / 64] &= !(1 << (l % 64));
+                    if dm(l) {
+                        live[w0 + l as usize / 64] &= !(1 << (l % 64));
+                    }
+                };
                 match e {
                     Ev::Acc(p, a, _) => {
-                        let w = &mut live[p.local as usize / 64];
                         if *a == Acc::Write && p.proj.is_empty() {
-                            *w &= !(1 << (p.local % 64));
+                            clear(&mut live, p.local);
+                        } else if *a == Acc::Drop && dm(p.local) {
+                            live[w0 + p.local as usize / 64] |= 1 << (p.local % 64);
                         } else {
-                            *w |= 1 << (p.local % 64);
+                            live[p.local as usize / 64] |= 1 << (p.local % 64);
                         }
                     }
-                    Ev::Def(l, _) | Ev::Bind(l, _) | Ev::Dead(l, _) => live[*l as usize / 64] &= !(1 << (l % 64)),
+                    Ev::Def(l, _) | Ev::Bind(l, _) | Ev::Dead(l, _) => clear(&mut live, *l),
                     _ => {}
                 }
             }
