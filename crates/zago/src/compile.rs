@@ -167,7 +167,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     let stamp = dir.join("worker.inputs");
     // Use the unmodified plan as the key, so a cache hit avoids reading and transforming the sources.
     let mut configuration = DefaultHasher::new();
-    ("worker inputs 2", opts.backend_id(), opts.opt, &crates, &spec).hash(&mut configuration);
+    ("worker inputs 3", opts.backend_id(), opts.opt, &crates, &spec).hash(&mut configuration);
     let configuration = configuration.finish();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let _lock = build_script::lock_file(&dir.join("lock"))?;

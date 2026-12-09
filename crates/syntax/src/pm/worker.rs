@@ -111,7 +111,7 @@ impl Process {
         self.input.flush()?;
         let mut line = String::new();
         while self.output.read_line(&mut line)? != 0 {
-            if line.starts_with("ZPM4\t") {
+            if line.starts_with("ZPM4\t") || line.starts_with("ZPM4_TEXT\t") {
                 return Ok(Some(line));
             }
             if let Some(source) = line.trim_end_matches(['\r', '\n']).strip_prefix("ZPM4_PARSE\t") {
@@ -264,12 +264,24 @@ impl Worker {
         };
         let round_trip = call.elapsed();
         let decoded_at = Instant::now();
-        let (nanos, payload) = reply.strip_suffix('\n').and_then(|r| r.trim_end_matches('\r').strip_prefix("ZPM4\t")).and_then(|r| r.split_once('\t'))
-            .ok_or_else(|| ExpandError::Worker("invalid reply header".into()))?;
+        let header_error = || ExpandError::Worker("invalid reply header".into());
+        let reply = reply.strip_suffix('\n').ok_or_else(header_error)?.trim_end_matches('\r');
+        let (payload, raw_text) = if let Some(payload) = reply.strip_prefix("ZPM4_TEXT\t") {
+            (payload, true)
+        } else {
+            (reply.strip_prefix("ZPM4\t").ok_or_else(header_error)?, false)
+        };
+        let (nanos, payload) = payload.split_once('\t').ok_or_else(header_error)?;
         let nanos: u64 = nanos.parse().map_err(|_| ExpandError::Worker("invalid time in reply".into()))?;
         let (source, spans) = payload.rsplit_once('\t').ok_or_else(|| ExpandError::Worker("missing spans in reply".into()))?;
         let spans = output_spans(spans).ok_or_else(|| ExpandError::Worker("invalid input spans in reply".into()))?;
-        let source = decode_hex(source).map_err(ExpandError::Worker)?;
+        let decoded;
+        let source = if raw_text {
+            source
+        } else {
+            decoded = decode_hex(source).map_err(ExpandError::Worker)?;
+            decoded.as_str()
+        };
         // Walking a clone can copy the entire token stream. Only inspect replies that can begin with compile_error.
         let first = source.trim_start();
         let may_compile_error = match first.as_bytes().first() {
@@ -548,8 +560,12 @@ mod tests {
         let err = expand().unwrap_err().to_string();
         assert!(err.contains("invalid time"), "{err}");
 
-        script("#!/bin/sh\nread -r request\nprintf 'ZPM4\\t0\\t3432\\t\\n'\n");
+        script(concat!(
+            "#!/bin/sh\nread -r request\nprintf 'ZPM4\\t0\\t3432\\t\\n'\n",
+            "read -r request\nprintf 'ZPM4_TEXT\\t0\\t\"a\\tb\"\\t\\n'\n",
+        ));
         assert_eq!(expand().unwrap().text, "42");
+        assert_eq!(expand().unwrap().text, "\"a\tb\"");
         drop(worker);
         std::fs::remove_dir_all(dir).unwrap();
     }

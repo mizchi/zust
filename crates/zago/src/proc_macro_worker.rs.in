@@ -469,8 +469,13 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
         let mut spans = String::new();
         let mut source = String::new();
         render(&output, &mut source, request_id, &mut spans);
-        let encoded = __zpm_encode(&source);
-        println!("ZPM4\t{nanos}\t{encoded}\t{spans}");
+        // The last tab separates spans, so single-line source can be sent without encoding.
+        if source.contains('\n') {
+            let encoded = __zpm_encode(&source);
+            println!("ZPM4\t{nanos}\t{encoded}\t{spans}");
+        } else {
+            println!("ZPM4_TEXT\t{nanos}\t{source}\t{spans}");
+        }
         stdout.flush().unwrap();
     }
 }
