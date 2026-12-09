@@ -1708,10 +1708,24 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>) {
                 // annotation's `:` of `let x: ::std::primitive::u8` stands alone, and x is a binding)
                 let path = matches!((body.get(j + 1), body.get(j + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == ':' && a.spacing() == Spacing::Joint && b.as_char() == ':');
                 let plain = !path && matches!(body.get(j + 1), Some(Pt::Tok(TokenTree::Punct(p))) if matches!(p.as_char(), '=' | ':' | ';'));
+                // (nor a name its own initializer calls, `let (i, sign) = sign(input)?;` (nom's `ints!`): there it is an
+                // item's, not the body's local, and the renaming, by name alone, would reach the call)
+                let calls = |n: &str| init_calls(&body[i + 1..], n);
                 if let (Some(Pt::Tok(TokenTree::Ident(n))), true) = (body.get(j), plain) {
                     let n = n.to_string();
-                    if n != "_" && !out.contains(&n) {
+                    if n != "_" && !out.contains(&n) && !calls(&n) {
                         out.push(n);
+                    }
+                }
+                // (a tuple pattern of plain names, `let (i, o) = $self.$it;` (nom's `tuple_trait_inner!`), binds each)
+                if let (Some(Pt::Group(Delimiter::Parenthesis, inner)), Some(Pt::Tok(TokenTree::Punct(p)))) = (body.get(i + 1), body.get(i + 2))
+                    && matches!(p.as_char(), '=' | ':')
+                    && let Some(names) = tuple_pattern_names(inner)
+                {
+                    for n in names {
+                        if !out.contains(&n) && !calls(&n) {
+                            out.push(n);
+                        }
                     }
                 }
             }
@@ -1762,6 +1776,48 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>) {
         }
         i += 1;
     }
+}
+
+/// Whether a `let` statement (its tokens from after `let` to its `;`) calls `name(..)`, not as a method
+fn init_calls(stmt: &[Pt], name: &str) -> bool {
+    fn calls(tokens: &[Pt], name: &str) -> bool {
+        tokens.iter().enumerate().any(|(k, t)| match t {
+            Pt::Tok(TokenTree::Ident(n)) => {
+                *n == name
+                    && matches!(tokens.get(k + 1), Some(Pt::Group(Delimiter::Parenthesis, _)))
+                    && !(k > 0 && matches!(&tokens[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.'))
+            }
+            Pt::Group(_, inner) | Pt::Rep(inner, _, _) => calls(inner, name),
+            _ => false,
+        })
+    }
+    let end = stmt.iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ';')).unwrap_or(stmt.len());
+    calls(&stmt[..end], name)
+}
+
+/// The names a tuple pattern binds, where each of its elements is a plain name (`ref`/`mut` allowed), `_` or such a
+/// tuple again: none for any other pattern (a path, a struct, a literal, a metavariable), which hygiene leaves alone
+fn tuple_pattern_names(inner: &[Pt]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for element in inner.split(|t| matches!(t, Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ',')) {
+        let element: Vec<&Pt> = element.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
+        match element[..] {
+            [] => {}
+            [Pt::Tok(TokenTree::Ident(n))] => {
+                let n = n.to_string();
+                if n == "_" {
+                    continue;
+                }
+                if matches!(n.as_str(), "true" | "false" | "self" | "super" | "crate") || !n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+                    return None;
+                }
+                names.push(n);
+            }
+            [Pt::Group(Delimiter::Parenthesis, nested)] => names.extend(tuple_pattern_names(nested)?),
+            _ => return None,
+        }
+    }
+    Some(names)
 }
 
 /// body[k] is the body of a module `mod m { .. }` (a module file put in a macro's body, serde_core's `crate_root!`):
