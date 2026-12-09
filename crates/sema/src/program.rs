@@ -16379,11 +16379,14 @@ impl Program {
 
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
+        let name = &self.names[id as usize];
+        let group = name.split('#').next().unwrap_or(name);
+        if let Some(inherent) = self.prelude_inherent_of_path(id, group, p, env) {
+            return inherent;
+        }
         if self.self_ty_groups.is_empty() {
             return id;
         }
-        let name = &self.names[id as usize];
-        let group = name.split('#').next().unwrap_or(name);
         if !self.self_ty_groups.contains(group) {
             return id;
         }
@@ -16410,6 +16413,57 @@ impl Program {
             Some(t) => self.fn_for_self_ty(id, t),
             None => id,
         }
+    }
+
+    /// `u32::from_str_radix(..)` where a trait impl of the program's for the number has a fn of the name too (num-traits'
+    /// `impl Num for u32`, whose body is `<u32>::from_str_radix(s, radix)`): the prelude's impl of its own trait that
+    /// stands for std's inherent fn (`impl __Radix for u32`), as rustc's path lookup takes an inherent fn before a
+    /// trait's. Before, the fn indexed first, the program's, called itself (#1340). None where id is not such a fn, or
+    /// the path's type is no number, bool, char or str
+    fn prelude_inherent_of_path(&self, id: u32, group: &str, p: &crate::parse::Path, env: &TyEnv) -> Option<u32> {
+        let overloads = self.overloads.get(group)?;
+        let sig = &self.sigs[id as usize];
+        if sig.impl_trait.is_none() || self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from) {
+            return None;
+        }
+        let owner = self.path_self(p, env)?;
+        if !(owner.is_int() || owner.is_float() || matches!(owner, Ty::Bool | Ty::Char | Ty::Str)) {
+            return None;
+        }
+        // (and with the parameters of id: an inherent fn rustc's lookup would take for the same call, not one of several
+        // the arguments choose between, `i64::from(x)`'s)
+        overloads.iter().copied().find(|&c| {
+            self.sigs[c as usize].self_ty == Some(owner) && self.is_inherent_standin(c) && self.sigs[c as usize].params == sig.params
+        })
+    }
+
+    /// Whether a path call's fn id is such a stand-in whose overload group holds besides it only trait impl fns of the
+    /// program's with its self type and parameters (pick_overload keeps it, #1340)
+    pub fn standin_over_program_fns(&self, id: u32) -> bool {
+        if !self.is_inherent_standin(id) {
+            return false;
+        }
+        let sig = &self.sigs[id as usize];
+        let name = &self.names[id as usize];
+        let Some(group) = self.overloads.get(name.split('#').next().unwrap_or(name)) else { return false };
+        group.iter().all(|&c| {
+            let cs = &self.sigs[c as usize];
+            c == id
+                || cs.self_ty == sig.self_ty
+                    && cs.params == sig.params
+                    && cs.impl_trait.is_some()
+                    && !self.item_of.get(c as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)
+        })
+    }
+
+    /// Whether id is a fn of the prelude's impl of a trait of its own (`__Radix`) for a number, bool, char or str: what
+    /// stands for one of std's inherent fns of the type (`u32::from_str_radix`), which a path call takes before a trait
+    /// impl's of the program's (prelude_inherent_of_path, #1340)
+    pub fn is_inherent_standin(&self, id: u32) -> bool {
+        let sig = &self.sigs[id as usize];
+        self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)
+            && sig.self_ty.is_some_and(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str))
+            && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().starts_with("__"))
     }
 
     /// Whether each impl parameter bound to a DST was declared `?Sized`.
