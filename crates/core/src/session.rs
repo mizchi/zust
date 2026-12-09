@@ -2666,10 +2666,14 @@ impl Session {
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
         let attrs_deny = has_attrs && attr_denies(own_src0);
+        let mut scoped_dead_code = false;
         if attrs_deny {
-            let ol = self.ctx.own_lines as usize;
+            let ol = own_lines;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
+            scoped_dead_code = self.ctx.lib.is_none() && !deny_dead_code
+                && memchr::memmem::find(own0.as_bytes(), b"dead_code").is_some()
+                && attr_denies_matching(own0, |a| a.contains("dead_code"));
             let offset = src0.len() - own_src0.len();
             if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
                 if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens::crate_levels(own0), &around) {
@@ -2686,10 +2690,7 @@ impl Session {
             }
         }
         // Fields, variants and inherent members can set their own lint level.
-        if self.ctx.lib.is_none() && (deny_dead_code || attrs_deny
-            && memchr::memmem::find(own_src0.as_bytes(), b"dead_code").is_some()
-            && attr_denies_matching(own_src0, |a| a.contains("dead_code")))
-        {
+        if self.ctx.lib.is_none() && (deny_dead_code || scoped_dead_code) {
             if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied) {
                 return Err(format!("{line}:1: {msg}"));
             }
