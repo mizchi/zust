@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796778227499,
+  "lastUpdate": 1796778233524,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -239332,6 +239332,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 259.551,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4d5cee7a3f62da34516c733024d2a0f0de7e0f05",
+          "message": "Infer and check opaque Deref target types (#1596)",
+          "timestamp": "2026-12-09T09:53:23+09:00",
+          "tree_id": "23a90c07f86d0da65acf02ecc7c009b09178e765",
+          "url": "https://github.com/mizchi/zust/commit/4d5cee7a3f62da34516c733024d2a0f0de7e0f05"
+        },
+        "date": 1796778232854,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.847,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.469,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.789,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 55.973,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 8.874,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.72,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.436,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 434.386,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 263.117,
             "unit": "MiB"
           }
         ]
