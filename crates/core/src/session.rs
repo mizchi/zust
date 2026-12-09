@@ -3027,6 +3027,15 @@ impl Session {
         };
         if items[..user].iter().any(|it| for_unit(&it)) {
             prog.unit_traits = lexer::root_traits(src0);
+            // (a crate's modules are flattened into one source, their traits renamed (`axum_core__..__IntoResponse`):
+            // each trait the crate declares may be the one in scope (rustc checked the crate))
+            if self.ctx.lib.is_some() {
+                for it in items[..user].iter().filter(|it| it.kind == lexer::ItemKind::TraitHeader) {
+                    if let Some(header) = src.get(it.start..it.end) {
+                        prog.unit_traits.extend(lexer::root_traits(header));
+                    }
+                }
+            }
         }
         prog.overflow_checks = !self.opts.opt;
         prog.deny_unreachable = deny_unreachable;

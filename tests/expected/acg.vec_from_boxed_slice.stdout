@@ -1,0 +1,6 @@
+[1, 2]
+["a", "bb", "ccc"]
+len 1
+drop x
+popped y
+drop y

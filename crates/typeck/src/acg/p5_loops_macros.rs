@@ -3648,6 +3648,8 @@ impl Cx<'_> {
             t if named(t, "String") => m(x, "into_bytes"),
             t if named(t, "Vec") => x,
             t if named(t, "VecDeque") => Expr::Call(Box::new(path_expr("__exr_deque_into_vec")), vec![x]),
+            // (std's `From<Box<[T]>> for Vec<T>`: the boxed slice's own items (axum-core's `Vec::from(self)`))
+            Ty::Box(Ty::Slice(_)) => m(x, "into_vec"),
             // (std's `From<Cow<'_, [T]>> for Vec<T>`: the owned items, cloned when borrowed (serde's borrow_cow_bytes))
             t if named(t, "Cow") => m(x, "into_owned"),
             _ => return Ok(None),
