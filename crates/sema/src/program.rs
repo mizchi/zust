@@ -1870,6 +1870,13 @@ impl Insts {
                 if matches!(tr.as_str(), "Send" | "Sync") && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some()) && prog.tdb.holds(prog, t, tr) == crate::traits::Ans::No {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr), crate::traits::SOLVED_NO));
                 }
+                if self.lenient && tr.contains('=') && prog.is_placeholder_ty(t)
+                    && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
+                    && let Some((projection, got, want)) = prog.tdb.placeholder_binding_mismatch(prog, t, tr, &gn, &args)
+                {
+                    return Err(format!("type mismatch resolving `{projection} == {}`: it is `{}` {}",
+                        prog.tn(want), prog.tn(got), crate::traits::SOLVED_NO.replace("E0277", "E0271")));
+                }
                 // (a binding that normalizes to another type: E0271, `<W<i32> as Tr>::Assoc` is u32, not ())
                 if own && tr.contains('=') && !prog.has_param(t) && !prog.names_placeholder(t, 0) {
                     if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, tr, &gn, &args) {

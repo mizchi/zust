@@ -8115,6 +8115,44 @@ fn rest_patterns_are_checked_in_their_enclosing_pattern() {
 }
 
 #[test]
+fn generic_return_types_treat_unbound_projections_as_rigid() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "trait Family { type Value; }\nfn f<T: Family>(v: T::Value) -> u32 { v }\nfn main() {}",
+        "trait Family { type Value; }\nfn f<T: Family>(v: Option<T>) -> Option<T::Value> { v }\nfn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with("(E0308)"), "{diagnostics:?}");
+    }
+    let good = "trait Family { type Value; }\nfn f<T: Family<Value = u32>>(v: T::Value) -> u32 { v }\nfn main() {}";
+    assert!(check(good).is_empty(), "{good}");
+}
+
+#[test]
+fn generic_calls_require_the_right_associated_type_equality() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = r#"
+trait Properties {
+    type X;
+    type Y;
+}
+fn requires_y<T: Properties<Y = i32>>(_: &T) {}
+"#;
+    for bound in ["Properties<X = u32>", "Properties<Y = u32>"] {
+        let source = format!("{prefix}fn caller<T: {bound}>(value: &T) {{ requires_y(value); }}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 7, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("type mismatch resolving") && diagnostics[0].msg.ends_with("(E0271)"), "{diagnostics:?}");
+    }
+    let source = format!("{prefix}fn caller<T: Properties<X = u32, Y = i32>>(value: &T) {{ requires_y(value); }}\nfn main() {{}}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+}
+
+#[test]
 fn const_arguments_keep_their_types_before_instantiation() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for (source, line, message) in [
