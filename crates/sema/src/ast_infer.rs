@@ -6309,7 +6309,30 @@ impl Inf<'_> {
             _ => {
                 let d = self.deref_expr(r);
                 let Some(ty) = self.resolve(d) else { return self.var() };
-                let (id, receiver) = if let Some(id) = self.prog.prim_self_method(ty, n) {
+                // (a method of an impl for the reference to the slice, `impl Tr for &[u8]`'s `data.m()` with `data:
+                // &[u8]`: Self is the reference, as the lowering's `__slice::__ref_m`)
+                let outer = self.resolve(r);
+                let ref_self = || {
+                    let mut t = outer?;
+                    while let Ty::Ref(_, inner) = t {
+                        if *inner == ty {
+                            break;
+                        }
+                        t = *inner;
+                    }
+                    if !matches!(t, Ty::Ref(_, inner) if *inner == ty) {
+                        return None;
+                    }
+                    // (or a default method of its trait: `data.m()` with `trait Tr { fn m(self) {..} }`)
+                    let id = self.prog.prim_self_method(t, n).filter(|&id| self.prog.sigs[id as usize].impl_trait.is_some() && self.prog.sigs[id as usize].params.first() == Some(&t));
+                    let visible = |d: &u32| !self.prog.sigs[*d as usize].trait_of.as_deref().is_some_and(|tr| self.prog.ref_trait_hidden(tr));
+                    id.or_else(|| self.prog.ref_self_default(t, n, None).ok().flatten().filter(visible)).map(|id| (id, t))
+                };
+                // (before the slice's own: rustc's probe takes the method by value at the reference's step, where one
+                // of `impl Read for &[u8]` would take `&mut &[u8]`)
+                let (id, receiver) = if let Some((id, t)) = ref_self() {
+                    (id, self.known(t))
+                } else if let Some(id) = self.prog.prim_self_method(ty, n) {
                     (id, d)
                 } else if let Ty::Array(element, _) = ty {
                     // The method lookup can unsize an array to the slice that implements the trait.

@@ -6059,7 +6059,23 @@ impl Cx<'_> {
             let f = format!("__slice::__ref_{method}");
             let st = self.strip_refs(t);
             let inherent_first = crate::program::Program::std_inherent(st, method) && !crate::program::Program::mut_self_inherent(st, method);
-            if let Some(&id) = self.prog.index.get(&f).filter(|_| !inherent_first) {
+            // (not one that takes the receiver by reference, `impl Read for &[u8]`'s `read(&mut self)`, when a trait's
+            // default method for `&[T]` takes it as it is: object's `ReadRef::read(self)`, an earlier probe step)
+            let own = self.prog.index.get(&f).copied().filter(|_| !inherent_first);
+            let by_value_default = own
+                .filter(|&id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..)))))
+                .filter(|_| self.explicit_trait.as_ref().is_none_or(|(m, _)| m != method))
+                .and_then(|_| self.prog.ref_self_default(t, method, None).ok().flatten())
+                .filter(|&d| self.prog.sigs[d as usize].has_self && !matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(..))))
+                .filter(|&d| !self.prog.sigs[d as usize].trait_of.as_deref().is_some_and(|tr| self.prog.ref_trait_hidden(tr)));
+            if let Some(d) = by_value_default {
+                self.check_unsafe_call(d, msp.start)?;
+                let (v, vt) = self.expr(recv, None)?;
+                let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
+                let args: Vec<&Expr> = margs.iter().collect();
+                return self.call_fn(d, Some((v, vt)), &args, tf, expected, SP).map(Some);
+            }
+            if let Some(id) = own {
                 let a0 = match self.prog.sigs[id as usize].params.first() {
                     Some(Ty::Ref(m, Ty::Ref(..))) => Expr::Ref(*m, Box::new(recv.clone())),
                     _ => recv.clone(),
