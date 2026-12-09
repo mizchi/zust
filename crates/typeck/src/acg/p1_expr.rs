@@ -6030,6 +6030,15 @@ impl Cx<'_> {
                 self.bk_call_temps_end(first_temp);
                 return result;
             }
+            // (a `&mut dyn Iterator`'s adapter takes a reborrow of the reference, the object left where it is)
+            if matches!(ty, Ty::Ref(true, _)) {
+                if self.bk_on() {
+                    self.bk_mut_use(recv);
+                }
+                let tmp = self.temp_fresh(ty);
+                self.copy(tmp, fat, ty);
+                return self.call_fn(id, Some((tmp, ty)), &args, tf, expected, SP);
+            }
             let tmp = self.consume_dyn_box(recv, fat, ty, recv_temp)?;
             return self.call_fn(id, Some((tmp, ty)), &args, tf, expected, SP);
         }
