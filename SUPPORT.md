@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-09, 6de0a63<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-09, 42f3314<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -422,20 +422,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>nll</code>: 14 failing (pass tests 71 / 76 · compile-fail 178 / 187)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 3 | [ice-106874.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/ice-106874.rs), [issue-50716.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-50716.rs), [unused-mut-issue-50343.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/unused-mut-issue-50343.rs) |
-| check | mismatched types: expected `…`, found `…` | 2 | [issue-57280-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-57280-1.rs), [issue-57280.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-57280.rs) |
-| fail, wrong line | mismatched types: expected `…`, found `…` | 2 | [closure-requirements/propagate-multiple-requirements.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/closure-requirements/propagate-multiple-requirements.rs), [issue-55511.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-55511.rs) |
-| check | cannot find struct or variant | 1 | [user-annotations/issue-54570-bootstrapping.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/user-annotations/issue-54570-bootstrapping.rs) |
-| check | cannot infer type parameter `…` | 1 | [issue-63154-normalize.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-63154-normalize.rs) |
-| check | no method named `…` found for `…` | 1 | [issue-21114-kixunil.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-21114-kixunil.rs) |
-| | 4 other reasons | 4 | |
-
-</details>
-
 <details><summary><code>span</code>: 14 failing (pass tests 5 / 5 · compile-fail 71 / 85)</summary>
 
 | kind | reason | tests | examples |
@@ -459,6 +445,20 @@ at no annotated line. Each reason links to some of the tests.
 | check | cannot find type `…` | 1 | [associated-const-trait-bound.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-consts/associated-const-trait-bound.rs) |
 | fail, wrong line | N:N: in constant `…`: N:N: cannot find value `…` (unsupported path) | 1 | [associated-const-no-item.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-consts/associated-const-no-item.rs) |
 | fail, wrong line | cycle detected when const-evaluating `…` (E0391) | 1 | [issue-24949-assoc-const-static-recursion-trait-default.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-consts/issue-24949-assoc-const-static-recursion-trait-default.rs) |
+
+</details>
+
+<details><summary><code>nll</code>: 13 failing (pass tests 72 / 76 · compile-fail 178 / 187)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail | accepted: no error reported | 3 | [ice-106874.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/ice-106874.rs), [issue-50716.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-50716.rs), [unused-mut-issue-50343.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/unused-mut-issue-50343.rs) |
+| check | mismatched types: expected `…`, found `…` | 2 | [issue-57280-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-57280-1.rs), [issue-57280.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-57280.rs) |
+| fail, wrong line | mismatched types: expected `…`, found `…` | 2 | [closure-requirements/propagate-multiple-requirements.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/closure-requirements/propagate-multiple-requirements.rs), [issue-55511.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-55511.rs) |
+| check | cannot find struct or variant | 1 | [user-annotations/issue-54570-bootstrapping.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/user-annotations/issue-54570-bootstrapping.rs) |
+| check | cannot infer type parameter `…` | 1 | [issue-63154-normalize.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/issue-63154-normalize.rs) |
+| fail, wrong line | `…` is only available in impls | 1 | [user-annotations/constant-in-expr-inherent-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/nll/user-annotations/constant-in-expr-inherent-2.rs) |
+| | 3 other reasons | 3 | |
 
 </details>
 
