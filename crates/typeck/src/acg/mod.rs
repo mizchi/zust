@@ -5470,6 +5470,9 @@ impl Cx<'_> {
                             } else if let Some(st) = sig.self_ty {
                                 self.prog.match_ty(st, Ty::Struct(sid), &mut sol);
                             }
+                            if let (Some(&pi), Some(it)) = (sig.params.get(1), self.peek(ix)) {
+                                self.prog.match_ty(pi, it, &mut sol);
+                            }
                             return match self.prog.partial_subst(sig.ret, &sol) {
                                 Ty::Ref(_, i) if !self.prog.has_param(*i) => Some(*i),
                                 _ => None,

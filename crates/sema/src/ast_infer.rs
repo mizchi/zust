@@ -4193,11 +4193,29 @@ impl Inf<'_> {
             self.unify(value, ty);
             return self.known(output);
         }
+        // (`Self::from(block_size)` in an impl for a number, and `T::from(byte)` in a generic fn whose T is a number
+        // here, are that number's `from`: cipher's `impl SeekNum for i32 { .. let bs = Self::from(block_size); .. }` and
+        // cmov's `fn word_to_slice<T: From<u8> + ..>` (`*o |= T::from(byte) << (i * 8)`), beside the prelude's
+        // `From<NonZero<i32>>`, which took the u8 as a NonZero. Only where every `from` of the number is a prelude From:
+        // not num-traits' `T::from(BITS)` with `T: PrimInt`, NumCast's)
+        let self_num = match (f, args) {
+            (Expr::Path(None, p), [_]) if p.segs.len() == 2 && p.segs[1].name == "from" && p.segs.iter().all(|s| s.args.is_empty()) => {
+                let g = p.segs[0].name.as_str();
+                let inst = if g == "Self" { self.env.self_ty } else { self.env.params.iter().rev().find(|(n, _)| n == g).map(|p| p.1) };
+                inst.filter(|t| t.is_int() || t.is_float()).map(|t| self.prog.tn(t)).filter(|n| self.prelude_only_from(n)).map(|n| {
+                    let mut q = p.clone();
+                    q.segs[0].name = n;
+                    Expr::Path(None, q)
+                })
+            }
+            _ => None,
+        };
+        let fq = self_num.as_ref().unwrap_or(f);
         // (`usize::from(byte)` beside a `From` impl of the program's or the prelude's for usize (its
         // `From<NonZero<usize>>`): a local that is a number, an integer literal's variable included, is the widening
         // cast still, so a later use fixes the literal's type (regex-automata's `for byte in 0..=255 {
         // map[usize::from(byte)]; DebugByte(byte) }`, byte a u8), as the type checker's num_arg)
-        let num_arg = match (f, args) {
+        let num_arg = match (fq, args) {
             (Expr::Path(None, p), [Expr::Path(None, x)])
                 if p.segs.len() == 2 && p.segs[1].name == "from" && x.segs.len() == 1 && x.segs[0].args.is_empty()
                     && Ty::prim(&p.segs[0].name).is_some_and(|t| t.is_int() || t.is_float()) =>
@@ -4219,12 +4237,12 @@ impl Inf<'_> {
         // indexed first's parameter made it a NonZero. The type checker chooses by that type (prim_method_call's num_arg),
         // a number's being the widening cast)
         let num_arg = num_arg
-            || matches!((f, args), (Expr::Path(None, p), [arg])
+            || matches!((fq, args), (Expr::Path(None, p), [arg])
                 if p.segs.len() == 2 && p.segs[1].name == "from" && p.segs.iter().all(|s| s.args.is_empty())
                     && !matches!(arg, Expr::Path(..))
                     && Ty::prim(&p.segs[0].name).is_some_and(|t| t.is_int() || t.is_float())
                     && self.prelude_only_from(&p.segs[0].name));
-        if let Some(x) = self.prim_method_call(f, args, num_arg) {
+        if let Some(x) = self.prim_method_call(fq, args, num_arg) {
             // (`A::get(&&s)` of a trait with an impl for references: the method call it becomes is A's, which
             // ref_impl_method keeps to (as the code generator's explicit_traits))
             if !self.prog.ref_dispatch.is_empty() {

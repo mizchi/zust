@@ -12843,21 +12843,26 @@ impl Cx<'_> {
             return None;
         }
         let ms = p.segs[1].name.as_str();
-        if self_prim && !crate::acg::p8_misc::prim_builtin(t, ms) {
+        // (`Self::from(x)` goes on to the number's own From below: a number x is the widening cast)
+        if self_prim && ms != "from" && !crate::acg::p8_misc::prim_builtin(t, ms) {
             return None;
         }
         let pp = PPath::of(p);
         // `i64::from(7u32)` / `u32::from('a')`: 数値への変換はキャスト (広げる変換だけが書ける)
         // (also beside the program's `impl From<J> for f64`, for a number: a program cannot implement From of a
-        // number for a number, E0117)
+        // number for a number, E0117; and `Self::from(block_size)` in an impl for a number, by the number's own From
+        // impls: cipher's `impl SeekNum for i32`, beside the prelude's `From<NonZero<i32>>`)
         let num_arg = || {
             cargs.len() == 1
                 && self.peek(&cargs[0]).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
-                && self.trait_candidate(&format!("{ty}::from"), "From").is_some()
+                && self.trait_candidate(&format!("{}::from", if self_prim { self.prog.tn(t) } else { ty.to_string() }), "From").is_some()
         };
-        if ms == "from" && cargs.len() == 1 && (self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg() || !self_prim && self.prog.prim_from_is_std(ty)) {
+        if ms == "from" && cargs.len() == 1 && if self_prim { num_arg() } else { self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg() || self.prog.prim_from_is_std(ty) } {
             let a0 = &cargs[0];
-            return Some(paren(Expr::Cast(Box::new(paren(a0.clone())), ty_named(ty))));
+            return Some(paren(Expr::Cast(Box::new(paren(a0.clone())), ty_named(&self.prog.tn(t)))));
+        }
+        if self_prim && ms == "from" {
+            return None;
         }
         if ms.starts_with("from") || ms.starts_with("try_from") || ms == "default" || ms == "new" {
             return None;

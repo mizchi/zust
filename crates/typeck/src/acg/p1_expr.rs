@@ -8101,6 +8101,27 @@ impl Cx<'_> {
         {
             return self.expr_with_fixed_type(x, ty);
         }
+        // (`<u16 as From<u8>>::from(x)`, what `T::from(byte)` with `T: From<u8>` becomes for T = u16 (cmov's
+        // word_to_slice): std's widening conversion, a cast, also where the program names NonZero and the prelude's
+        // `impl From<NonZero<u16>> for u16` would answer the path, the trait's argument aside. A narrowing one is E0277)
+        if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "From" && method.name == "from" && method.args.is_empty()
+            && !self.prog.tdb.user.contains("From")
+            && let [GArg::Ty(source)] = tr.args.as_slice()
+            && let Ok(target) = self.parse_ty(q)
+            && let Ok(from) = self.parse_ty(source)
+            && (target.is_int() || target.is_float())
+            && (from.is_int() || from.is_float() || matches!(from, Ty::Bool | Ty::Char))
+        {
+            if !crate::program::prim_from(from, target) {
+                return err(SP, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(from), self.prog.tn(target)));
+            }
+            // (`(x as u8) as u16`: x read once, as the source type, a literal's included)
+            let inner = Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(x.clone()))), ty_named(&self.prog.tn(from)))));
+            let cast = self.keep_expr(Expr::Cast(Box::new(inner), ty_named(&self.prog.tn(target))));
+            return self.expr(cast, Some(target));
+        }
         // The standard reflexive conversion is available even when the type has
         // no explicit From implementation.
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice())
