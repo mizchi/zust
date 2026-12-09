@@ -1,8 +1,15 @@
 // `u128::from_str_radix(..)` / `<u32>::from_str_radix(..)` with a trait impl of the program's for the number that
 // has a fn of the name too (num-traits' `impl Num for u32`, whose body is that call): std's inherent fn, as rustc's
 // path lookup takes an inherent fn before a trait's. Before, the program's fn was taken and called itself until the
-// stack overflowed (#1340). `<T as Num>::` / `T::` in a generic fn and `<u64 as Loose>::` still call the traits' fns
+// stack overflowed (#1340). `<T as Num>::` / `T::` in a generic fn and `<u64 as Loose>::` still call the traits' fns.
+// So with a trait of other parameters (`Narrow`'s radix: u8, indexed first) too; and `str::is_absolute` beside the
+// prelude's Path adapters (`impl __PathExt for str`, Path = str) is the program's trait's, str having no such fn
 use std::num::ParseIntError;
+use std::path::Path;
+pub trait Narrow: Sized { fn from_str_radix(s: &str, radix: u8) -> Option<Self>; }
+impl Narrow for u64 { fn from_str_radix(s: &str, radix: u8) -> Option<Self> { u64::from_str_radix(s, radix as u32).ok().map(|v| v + 2) } }
+pub trait TextFlag { fn is_absolute(&self) -> bool; }
+impl TextFlag for str { fn is_absolute(&self) -> bool { true } }
 pub trait Num: Sized {
     type E: std::fmt::Debug;
     fn from_str_radix(str: &str, radix: u32) -> Result<Self, Self::E>;
@@ -27,4 +34,7 @@ fn main() {
     let x: Result<u32, _> = Num::from_str_radix("zz", 36);
     println!("{:?}", x);
     println!("{:?}", "42".parse::<u8>());
+    println!("{:?}", <u64 as Narrow>::from_str_radix("12", 10));
+    let flag: fn(&str) -> bool = str::is_absolute;
+    println!("{} {} {:?}", flag("relative"), str::is_absolute("relative"), Path::new("/a/b").parent());
 }

@@ -16476,15 +16476,32 @@ impl Program {
         if !prim_standin_owner(owner) {
             return None;
         }
-        // (and with the parameters of id: an inherent fn rustc's lookup would take for the same call, not one of several
-        // the arguments choose between, `i64::from(x)`'s)
-        overloads.iter().copied().find(|&c| {
-            self.sigs[c as usize].self_ty == Some(owner) && self.is_inherent_standin(c) && self.sigs[c as usize].params == sig.params
+        // (a stand-in of the prelude's Path adapters, `impl __PathExt for str`, is Path's fn, not str's: not for a path
+        // that names str, `str::is_absolute`)
+        let names_str = p.segs.len() >= 2 && p.segs[p.segs.len() - 2].name == "str";
+        let standin = |c: u32| {
+            self.sigs[c as usize].self_ty == Some(owner)
+                && self.is_inherent_standin(c)
+                && !(names_str && self.sigs[c as usize].impl_trait.as_deref().is_some_and(|t| t.starts_with("__Path") || t.starts_with("__AsPath")))
+        };
+        // (with the parameters of id: an inherent fn rustc's lookup would take for the same call, not one of several the
+        // arguments choose between, `i64::from(x)`'s; or, with other parameters than the program's fn that was indexed
+        // first, the one fn of the prelude's of the name for the type, `__Radix`'s beside `impl Narrow for u64 { fn
+        // from_str_radix(s: &str, radix: u8) }`)
+        overloads.iter().copied().find(|&c| standin(c) && self.sigs[c as usize].params == sig.params).or_else(|| {
+            let mut prelude = overloads.iter().copied().filter(|&c| {
+                self.sigs[c as usize].self_ty == Some(owner) && self.item_of.get(c as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)
+            });
+            match (prelude.next(), prelude.next()) {
+                (Some(c), None) if standin(c) => Some(c),
+                _ => None,
+            }
         })
     }
 
     /// Whether a path call's fn id is such a stand-in whose overload group holds besides it only trait impl fns of the
-    /// program's with its self type and parameters (pick_overload keeps it, #1340)
+    /// program's with its self type, whatever their parameters (pick_overload keeps it, #1340: rustc's path lookup takes
+    /// the inherent fn before any trait's)
     pub fn standin_over_program_fns(&self, id: u32) -> bool {
         if !self.is_inherent_standin(id) {
             return false;
@@ -16496,7 +16513,6 @@ impl Program {
             let cs = &self.sigs[c as usize];
             c == id
                 || cs.self_ty == sig.self_ty
-                    && cs.params == sig.params
                     && cs.impl_trait.is_some()
                     && !self.item_of.get(c as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)
         })

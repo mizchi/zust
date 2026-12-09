@@ -6,3 +6,5 @@ Some(-42) None
 Ok(15)
 Ok(1295)
 Ok(42)
+Some(14)
+true true Some("/a")
