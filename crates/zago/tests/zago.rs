@@ -794,6 +794,57 @@ fn main() {
 }
 
 #[test]
+fn zustc_proc_macro_worker_runs_zerocopy_ref_from_bytes() {
+    let sc = Scratch::new("proc-macro-worker-zerocopy-ref-from-bytes");
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+zerocopy = { version = "=0.8.66", features = ["derive"] }
+
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
+#[repr(transparent)]
+struct Header(u16);
+
+#[repr(align(2))]
+struct Aligned([u8; 4]);
+
+fn main() {
+    let bytes = Aligned([7, 42, 11, 20]);
+    let header = Header::ref_from_bytes(&bytes.0[..2]).unwrap();
+    assert_eq!(&header.0 as *const u16 as *const u8, &bytes.0[0] as *const u8);
+    assert!(Header::ref_from_bytes(&bytes.0[1..3]).is_err());
+    assert!(Header::ref_from_bytes(&bytes.0[..1]).is_err());
+    assert!(Header::ref_from_bytes(&bytes.0).is_err());
+    let [first, second] = header.0.to_ne_bytes();
+    println!("{first} {second}");
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline", "--locked"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "7 42\n");
+
+    let args = ["run", "--offline", "--locked", "-j1", "--time"];
+    let (ok, actual, err) = zago_no_server(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("proc-macro worker zerocopy_derive built by zustc") && err.contains("expanded FromBytes"), "{err}");
+    assert!(!err.contains("retrying with proc-macro2's text bridge"), "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_embassy_tasks() {
     let sc = Scratch::new("proc-macro-worker-embassy-task");
     sc.write(&[

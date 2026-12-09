@@ -4708,7 +4708,14 @@ impl Inf<'_> {
             }
             return Some(id);
         }
-        let Some(t) = self.resolve(rv) else { return None };
+        let Some(t) = self.resolve(rv) else {
+            // A known part of the receiver can already rule out every other impl.
+            let mut candidates = inh.into_iter().filter(|&id| {
+                p.sigs[id as usize].self_ty.is_some_and(|ty| self.fits(rv, ty, 0))
+            });
+            let id = candidates.next()?;
+            return candidates.next().is_none().then_some(id);
+        };
         let fit: Vec<u32> = inh
             .iter()
             .copied()
@@ -5583,7 +5590,7 @@ impl Inf<'_> {
         }
         // (inherent methods of one name in impls for two instances of the type (`impl W<i32> { fn f(&self) }`, `impl
         // W<u8> ..`, either's `Either<&L, &R>` / `Either<&mut L, &mut R>`): the one whose self type the receiver is.
-        // While the receiver is not known that far, none: its type is not taken from a candidate's)
+        // A partially known receiver can select an impl when its shape rules out all others.)
         if let Some(id) = callee {
             callee = self.pick_inherent_overload(id, rv);
         }
@@ -6065,9 +6072,11 @@ impl Inf<'_> {
                         let mut sol = vec![None; sig.generics.len()];
                         sig.self_ty.is_some_and(|st| prog.match_ty_exact(st, t, &mut sol))
                     };
-                    match self.resolve(rv).and_then(|t| cands.iter().copied().find(|&c| fits(c, t))) {
-                        Some(c) => callee = Some(c),
-                        None => return self.var(),
+                    if let Some(t) = self.resolve(rv) {
+                        match cands.iter().copied().find(|&c| fits(c, t)) {
+                            Some(c) => callee = Some(c),
+                            None => return self.var(),
+                        }
                     }
                 }
             }

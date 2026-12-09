@@ -718,6 +718,8 @@ impl<'p> Cx<'p> {
             try_into_hint: None,
             bound_call: 0,
             distinguish_bound_receivers: false,
+            generic_body: None,
+            generic_body_types: Default::default(),
             types_rec: false,
         }
     }
@@ -938,6 +940,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     };
     cx.gen_params = gen_params;
     cx.distinguish_bound_receivers = distinguish_bound_receivers;
+    if root == body_id && !fnptr {
+        cx.generic_body = Some(f);
+    }
     cx.closure_ix = closure_ix;
     cx.env = env;
     cx.texts = texts;
@@ -1933,6 +1938,9 @@ pub struct Cx<'p> {
     bound_call: usize,
     /// Whether the current body's generic parameters share a trait with arguments.
     distinguish_bound_receivers: bool,
+    /// The current generic body and its lazily inferred types with rigid parameters.
+    generic_body: Option<&'p ItemFn>,
+    generic_body_types: std::cell::OnceCell<crate::ast_infer::LetTypes>,
 }
 
 /// 間接呼び出しの呼び先

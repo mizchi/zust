@@ -3025,7 +3025,8 @@ impl Session {
                     h.ends_with("for ()")
                 })
         };
-        if items[..user].iter().any(|it| for_unit(&it)) {
+        let has_unit_impl = items[..user].iter().any(|it| for_unit(&it));
+        if has_unit_impl {
             prog.unit_traits = lexer::root_traits(src0);
             // (a crate's modules are flattened into one source, their traits renamed (`axum_core__..__IntoResponse`):
             // each trait the crate declares may be the one in scope (rustc checked the crate))
@@ -3229,7 +3230,7 @@ impl Session {
         }
         // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
         // takes the calling item's crate's (regex-automata's and aho-corasick's `IteratorIndexExt::with_pattern_ids`))
-        if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
+        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl) {
             let dr = &self.ctx.dep_ranges;
             prog.item_crate = items
                 .iter()

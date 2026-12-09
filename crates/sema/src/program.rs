@@ -1018,8 +1018,8 @@ pub struct Program {
     /// Every blanket method of a name that more than one trait gives (`IteratorIndexExt::with_pattern_ids` of
     /// regex-automata and of aho-corasick); empty for most programs. blanket_method picks the one whose trait is in scope
     pub blanket_all: FxMap<String, Vec<u32>>,
-    /// The crate of each item (an index of the dependency crates, u32::MAX - 1 for the program's own, u32::MAX for the
-    /// prelude's), set only for a build with dependency crates where blanket_all has a name twice
+    /// The crate of each item, for resolving blanket and unit impls in dependency bodies.
+    /// Uses dependency indices, u32::MAX - 1 for the current crate and u32::MAX for the prelude.
     pub item_crate: Vec<u32>,
     /// A blanket impl's trait → the bounds of its self type's parameter, its where clauses' too
     /// (`impl<T: ?Sized> FutureExt for T where T: Future`: ?Sized, Future)
@@ -1405,29 +1405,29 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
     }
 }
 
-fn has_ambiguous_bound_projection(ty: &TySyn, ambiguous: &FxSet<String>) -> bool {
+fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     match ty {
         TySyn::Assoc(base, name) => {
-            matches!(&**base, TySyn::Named(param) if param != "Self" && ambiguous.contains(name))
-                || has_ambiguous_bound_projection(base, ambiguous)
+            matches!(&**base, TySyn::Named(param) if param != "Self" && names.contains(name))
+                || has_bound_projection(base, names)
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
-            has_ambiguous_bound_projection(inner, ambiguous)
+            has_bound_projection(inner, names)
         }
-        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => args.iter().any(|ty| has_ambiguous_bound_projection(ty, ambiguous)),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => args.iter().any(|ty| has_bound_projection(ty, names)),
         _ => false,
     }
 }
 
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
 fn qualify_bound_projections(
-    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], ambiguous: &FxSet<String>, self_ty: Option<&TySyn>,
+    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>,
 ) {
     match ty {
         TySyn::Assoc(base, name) => {
-            qualify_bound_projections(p, base, generics, ambiguous, self_ty);
+            qualify_bound_projections(p, base, generics, names, self_ty);
             if let TySyn::Named(param) = &**base
-                && param != "Self" && ambiguous.contains(name)
+                && param != "Self" && names.contains(name)
                 && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
             {
                 let mut owners = bounds.iter().filter_map(|b| {
@@ -1452,11 +1452,11 @@ fn qualify_bound_projections(
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
-            qualify_bound_projections(p, inner, generics, ambiguous, self_ty);
+            qualify_bound_projections(p, inner, generics, names, self_ty);
         }
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for ty in args {
-                qualify_bound_projections(p, ty, generics, ambiguous, self_ty);
+                qualify_bound_projections(p, ty, generics, names, self_ty);
             }
         }
         _ => {}
@@ -4003,18 +4003,20 @@ impl Program {
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
         let trait_self = TySyn::Named("Self".into());
-        let ambiguous_projections = {
+        // An implementation can also depend on the trait's arguments for an otherwise unique associated name.
+        let bound_projection_names = {
             let mut owners = FxMap::default();
-            let mut ambiguous = FxSet::default();
+            let mut names = FxSet::default();
             for a in &p.assocs {
                 if !a.name.starts_with('#')
-                    && *owners.entry(a.name.as_str()).or_insert(a.trait_name.as_str()) != a.trait_name
-                    && !ambiguous.contains(a.name.as_str())
+                    && (a.trait_args.as_ref().is_some_and(|args| !args.is_empty())
+                        || *owners.entry(a.name.as_str()).or_insert(a.trait_name.as_str()) != a.trait_name)
+                    && !names.contains(a.name.as_str())
                 {
-                    ambiguous.insert(a.name.clone());
+                    names.insert(a.name.clone());
                 }
             }
-            ambiguous
+            names
         };
         // 3. Functions
         // (each trait impl's own associated types, by its header: `Self::X` in its methods' signatures is its own X, with
@@ -4259,8 +4261,8 @@ impl Program {
                         own.push(("Output".into(), vec![], ty));
                     }
                 }
-                let bound_projections = !ambiguous_projections.is_empty() && !ss.generics.is_empty()
-                    && ss.params.iter().chain(std::iter::once(&ss.ret)).any(|ty| has_ambiguous_bound_projection(ty, &ambiguous_projections));
+                let bound_projections = !bound_projection_names.is_empty() && !ss.generics.is_empty()
+                    && ss.params.iter().chain(std::iter::once(&ss.ret)).any(|ty| has_bound_projection(ty, &bound_projection_names));
                 let ss_own;
                 let ss = if own.is_empty() && !bound_projections {
                     ss
@@ -4272,7 +4274,7 @@ impl Program {
                     }
                     if bound_projections {
                         for ty in c.params.iter_mut().chain(std::iter::once(&mut c.ret)) {
-                            qualify_bound_projections(&p, ty, &ss.generics, &ambiguous_projections, ss.self_ty.as_ref());
+                            qualify_bound_projections(&p, ty, &ss.generics, &bound_projection_names, ss.self_ty.as_ref());
                         }
                     }
                     ss_own = c;
