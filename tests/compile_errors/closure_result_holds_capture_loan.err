@@ -1,0 +1,1 @@
+7:10: cannot borrow `this.path` as mutable because it is also borrowed as immutable (at 6:30)

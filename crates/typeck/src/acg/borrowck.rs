@@ -1434,6 +1434,9 @@ struct State {
     dead: Vec<u32>,
     /// Loans stored behind a reference the function was given (`*x = &local`): they outlive the function
     escaped: Vec<u32>,
+    /// Locals that went out of scope on some path here and are not bound again yet (sorted): a binding of one is a
+    /// new variable of a loop's next iteration
+    ended: Vec<u32>,
 }
 
 fn add_sorted(v: &mut Vec<u32>, x: u32) -> bool {
@@ -1460,6 +1463,9 @@ impl State {
         }
         for &x in &o.escaped {
             ch |= add_sorted(&mut self.escaped, x);
+        }
+        for &x in &o.ended {
+            ch |= add_sorted(&mut self.ended, x);
         }
         for m in &o.moved {
             if !self.moved.iter().any(|x| x.place == m.place && x.uninit == m.uninit) {
@@ -2162,8 +2168,16 @@ impl Bk {
                         st.inited.push(*l);
                         st.inited.sort_unstable();
                     }
-                    // (what it holds through the regions of its type stays: NLL's liveness is of the variable)
-                    let kept = self.region_held(st, *l);
+                    // (what it holds through the regions of its type stays: NLL's liveness is of the variable. Not a
+                    // loan of a local already gone where the local went out of scope before, a binding again on a
+                    // loop's back edge: the new variable's region has points only where its new value is live
+                    // (schemars' `for mut segment in ..` with `let replaced: String; .. segment = &replaced;` in the
+                    // body, `segment` bound again))
+                    let mut kept = self.region_held(st, *l);
+                    if let Ok(k) = st.ended.binary_search(l) {
+                        st.ended.remove(k);
+                        kept.retain(|ln| st.dead.binary_search(ln).is_err());
+                    }
                     st.holds.retain(|h| h.0 != *l);
                     if !kept.is_empty() {
                         st.set_holds(*l, kept);
@@ -2173,6 +2187,10 @@ impl Bk {
                     st.dead.retain(|&ln| self.loans[ln as usize].place.local != *l);
                 }
                 Ev::Dead(l, sp) => {
+                    // (only a local that may hold loans through its regions: of no other does a binding again keep any)
+                    if self.held_by.iter().any(|h| h.1.contains(l)) {
+                        add_sorted(&mut st.ended, *l);
+                    }
                     for (ln, lo) in self.loans.iter().enumerate() {
                         // (a borrow through a `&mut` field of the `Drop` value going away: gone with it, for a local
                         // that takes it after (`let r = { let s = S(&mut x); &mut *s.0 };`, E0713 at the Keep))
@@ -5066,6 +5084,43 @@ impl Cx<'_> {
                 || !has_refs(self.prog, receiver, 0),
                 |regions| regions.slots.first().and_then(|codes| codes.first()) == Some(&crate::types::R_ELIDED),
             )
+    }
+
+    /// Whether no argument of the method call `recv.m(..)` can be given the borrow of its receiver: the method its
+    /// receiver's type has (the capture's place, of type place, then the fields recv names past its first `skip`
+    /// ones), whose receiver is a reference of an elided region that nothing else names (or no lifetime is written),
+    /// neither generic nor a trait's that the program may implement elsewhere. Its result may: the caller discards it
+    pub(crate) fn bk_receiver_apart(&self, call: &Expr, place: Ty, skip: usize) -> bool {
+        let Expr::MethodCall(recv, method, generics, _, _) = call else { return false };
+        if !generics.is_empty() || !self.prog.user_trait_methods(method).is_empty() {
+            return false;
+        }
+        let mut fields = vec![];
+        let mut b = strip_paren(recv);
+        while let Expr::Field(x, f, _) = b {
+            fields.push(Proj::Field(f.clone()));
+            b = strip_paren(x);
+        }
+        fields.reverse();
+        let mut t = place;
+        for f in fields.get(skip..).unwrap_or_default() {
+            while let Ty::Ref(_, i) | Ty::Box(i) = t {
+                t = *i;
+            }
+            let Some(u) = self.place_ty(t, std::slice::from_ref(f)) else { return false };
+            t = u;
+        }
+        while let Ty::Ref(_, i) | Ty::Box(i) = t {
+            t = *i;
+        }
+        let Ty::Struct(sid) = t else { return false };
+        let Some(id) = self.prog.self_method(sid, method) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(..)))
+            && !sig.is_extern && !sig.is_unsafe && sig.trait_of.is_none()
+            && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && sig.regions.as_deref().is_none_or(|r| r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED))
     }
 
     /// Whether a call's shared argument borrow is separate from what the call can retain.

@@ -4792,6 +4792,25 @@ impl Cx<'_> {
                     // body only reads as a value (`o.map(|i| &s[i..end])` with `end: usize`))
                     for ln in ls {
                         let Some(lo) = self.bk.loans.get(ln as usize) else { continue };
+                        // (one used only as the receiver of calls whose value goes nowhere, with arguments that cannot be
+                        // given a borrow: the closure's value is made of none of it, also through a reference (`this.used`
+                        // of `this: &mut G`, captured as `(*this).used`))
+                        if lo.capture {
+                            let fields = lo.place.proj.iter().skip_while(|x| matches!(x, borrowck::Proj::Deref(_)));
+                            if fields.clone().all(|x| matches!(x, borrowck::Proj::Field(_)))
+                                && let Some(l) = self.bk.locals.get(lo.place.local as usize)
+                            {
+                                let fs: Vec<String> = fields.filter_map(|x| match x {
+                                    borrowck::Proj::Field(f) => Some(f.clone()),
+                                    _ => None,
+                                }).collect();
+                                let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                if place.is_some_and(|place| crate::ast_closure::capture_discarded_calls_only(c, &name, &fs, &|call| self.bk_receiver_apart(call, place, fs.len()))) {
+                                    self.bk.confined.insert(ln, sid);
+                                    continue;
+                                }
+                            }
+                        }
                         // (or of a field of a local, edition 2021's disjoint capture: `Cursor { s: self.s, .. }` with
                         // `self: Cursor<'a>` and `s: &'a [u8]`)
                         if !lo.capture || !lo.place.proj.iter().all(|x| matches!(x, borrowck::Proj::Field(_))) {
