@@ -3000,7 +3000,8 @@ impl Session {
         // The numeric From preference assumes that std's From is imported. Preserve the existing lookup for
         // inputs that disable the implicit prelude until its visibility is tracked per item.
         let competing_traits = prog.competing_number_from_traits();
-        let has_no_implicit_prelude = if !competing_traits.is_empty() && src0.contains("no_implicit_prelude") {
+        let has_competing_numeric_from = !competing_traits.is_empty();
+        let has_no_implicit_prelude = if has_competing_numeric_from && src0.contains("no_implicit_prelude") {
             let tokens;
             let source_tokens = match src0_toks.as_deref() {
                 Some(tokens) => tokens,
@@ -3016,10 +3017,10 @@ impl Session {
         } else {
             false
         };
-        if !has_no_implicit_prelude {
+        if has_competing_numeric_from && !has_no_implicit_prelude {
             prog.numeric_from_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &competing_traits);
         }
-        prog.has_no_implicit_prelude = has_no_implicit_prelude;
+        prog.disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
         let own = if own_lines == 0 {
             src0
         } else {
@@ -4105,8 +4106,9 @@ impl Session {
                 }
             }
         }
-        let numeric_from_scope_key = (!prog.numeric_from_scopes.is_empty()).then(|| {
+        let numeric_from_scope_key = (has_no_implicit_prelude || !prog.numeric_from_scopes.is_empty()).then(|| {
             let mut hash = KeyHasher::new();
+            hash.add(&has_no_implicit_prelude);
             hash.add(&prog.numeric_from_scopes);
             hash.finish()
         });
@@ -12862,10 +12864,7 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
-            if a.prog.has_no_implicit_prelude {
-                h.add("no_implicit_prelude");
-            }
-            if ii < pf && let Some(key) = a.numeric_from_scope_key
+            if let Some(key) = a.numeric_from_scope_key && ii < pf
                 && a.src[a.items[ii].start..a.items[ii].end].contains("from")
             {
                 h.add(&key);

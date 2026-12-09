@@ -8315,7 +8315,7 @@ impl Cx<'_> {
         // program's for the number, num-traits' generic `NumCast::from<N>`, which any argument fits, and which rustc does
         // not take there)
         let std_from: Vec<u32>;
-        let cands: &Vec<u32> = if recv.is_none() && self.prog.number_from_trait(id) == Some(true) {
+        let cands: &Vec<u32> = if self.prog.disambiguate_numeric_from && recv.is_none() && self.prog.number_from_trait(id) == Some(true) {
             std_from = cands.iter().copied().filter(|&c| self.prog.number_from_trait(c) != Some(false)).collect();
             &std_from
         } else {

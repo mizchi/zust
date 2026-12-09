@@ -1112,7 +1112,8 @@ pub struct Program {
     pub own_src: String,
     pub own_last_line: u32,
     /// Keep the existing numeric trait lookup when a source disables the implicit prelude.
-    pub has_no_implicit_prelude: bool,
+    /// Numeric paths need disambiguation only if a program trait competes with the prelude's From.
+    pub disambiguate_numeric_from: bool,
     pub numeric_from_scopes: Vec<crate::lexer::TraitScope>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
@@ -2963,7 +2964,7 @@ impl Program {
             hoisted_traits: FxMap::default(),
             own_src: String::new(),
             own_last_line: 0,
-            has_no_implicit_prelude: false,
+            disambiguate_numeric_from: true,
             numeric_from_scopes: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
@@ -16417,7 +16418,7 @@ impl Program {
 
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
-        if let Some(from) = self.std_from_of_number_path(id, p, env) {
+        if self.disambiguate_numeric_from && let Some(from) = self.std_from_of_number_path(id, p, env) {
             return from;
         }
         if self.self_ty_groups.is_empty() {
@@ -16481,7 +16482,7 @@ impl Program {
         }
         let tr = sig.impl_trait.as_deref()?;
         let name = &self.names[id as usize];
-        if name.split('#').next().unwrap_or(name).rsplit("::").next() != Some("from") || self.has_no_implicit_prelude {
+        if name.split('#').next().unwrap_or(name).rsplit("::").next() != Some("from") {
             return None;
         }
         if tr.split('<').next().unwrap_or(tr).trim() == "From" {
@@ -16491,7 +16492,7 @@ impl Program {
     }
 
     pub fn competing_number_from_traits(&self) -> Vec<&str> {
-        if self.has_no_implicit_prelude || self.user_traits.is_empty() {
+        if self.user_traits.is_empty() {
             return vec![];
         }
         let mut traits = Vec::new();
