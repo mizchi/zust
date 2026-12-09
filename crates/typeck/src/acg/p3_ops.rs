@@ -1130,6 +1130,7 @@ impl Cx<'_> {
         // view, try the concrete impl before a structurally matching generic one.
         let concrete = |id: &&u32| !self.prog.sigs[**id as usize].is_generic();
         let right = views(rt);
+        let mut rejected = None;
         for (xl, addl) in views(lt) {
             for &(xr, addr) in &right {
                 for &id in cands.iter().filter(concrete).chain(cands.iter().filter(|id| !concrete(id))) {
@@ -1142,15 +1143,25 @@ impl Cx<'_> {
                         continue;
                     }
                     let Some(targs) = sol.into_iter().collect::<Option<Vec<Ty>>>() else { continue; };
+                    // Bounds can refer to type arguments solved from either operand.
+                    let instance = match self.request_call_instance(id, targs) {
+                        Ok(instance) => instance,
+                        Err(error) => {
+                            rejected.get_or_insert(error);
+                            continue;
+                        }
+                    };
                     let la = if addl { self.addr_of_value(l, lt) } else { l };
                     let ra = if addr { self.addr_of_value(r, rt) } else { r };
-                    let name = self.prog.names[id as usize].clone();
-                    let v = self.call_named(&name, targs, &[(la, Ty::Ref(false, intern(xl))), (ra, Ty::Ref(false, intern(xr)))], span)?;
+                    let v = self.call_instance(instance, &[(la, Ty::Ref(false, intern(xl))), (ra, Ty::Ref(false, intern(xr)))], span)?;
                     return Ok(Some(v));
                 }
             }
         }
-        Ok(None)
+        match rejected {
+            Some(error) => err(span, error),
+            None => Ok(None),
+        }
     }
 
     /// Decides `<` and so on from partial_cmp's result code (-1 / 0 / 1, None is 2)

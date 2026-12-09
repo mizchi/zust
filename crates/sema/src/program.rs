@@ -4591,13 +4591,13 @@ impl Program {
         p.peq = (0..p.names.len() as u32)
             .filter(|&i| {
                 let n = &p.names[i as usize];
-                n.ends_with("::eq") && n.contains("::<PartialEq<")
+                Self::method_name(n) == "eq" && n.contains("::<PartialEq<")
             })
             .collect();
         p.pord = (0..p.names.len() as u32)
             .filter(|&i| {
                 let n = &p.names[i as usize];
-                n.ends_with("::partial_cmp") && n.contains("::<PartialOrd<")
+                Self::method_name(n) == "partial_cmp" && n.contains("::<PartialOrd<")
             })
             .collect();
         // (the trait arguments of the program's impls of its generic traits, for each of their methods, when they name
