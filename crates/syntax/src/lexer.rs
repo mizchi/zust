@@ -1376,6 +1376,17 @@ mod dep {
         assert!(out.contains("{ d__b__m() * 10 + d__a__m__inner() }"), "{out}");
     }
 
+    /// A value's place of a name std's prelude gives as a value is the prelude's, not a type an import brings of that
+    /// name: nom's `use crate::internal::Err` (an enum) beside `Err(Needed::Unknown)`, which is `Result::Err`. The
+    /// enum's paths, `Err::Error(1)` and `Result<u8, Err<u8>>`, take the import
+    #[test]
+    fn a_prelude_value_is_not_an_imported_type() {
+        let src = "mod d {\n    pub mod internal {\n        pub enum Needed { Unknown }\n        pub enum Err<E> { Error(E) }\n    }\n    pub mod traits {\n        use crate::internal::{Err, Needed};\n        pub fn f() -> Result<u8, Needed> { Err(Needed::Unknown) }\n        pub fn g() -> Result<u8, Err<u8>> { Err(Err::Error(1)) }\n    }\n}\nfn main() {}\n";
+        let out = flatten_modules_in(src, &["d".to_string()]).unwrap();
+        assert!(out.contains("{ Err(d__internal__Needed::Unknown) }"), "{out}");
+        assert!(out.contains("-> Result<u8, d__internal__Err<u8>> { Err(d__internal__Err::Error(1)) }"), "{out}");
+    }
+
     /// A fn named like a primitive is a value in an expression's place (#254 review): `let f = u32;` takes the fn, the
     /// annotation and a binding among generics the type
     #[test]
@@ -9809,6 +9820,12 @@ impl<'a> Names<'a> {
         match self.item_at(m, m, n, want) {
             GlobHit::Item(nn, _) => Some(nn),
             // (a macro's name takes nothing else)
+            // (nor does a value's place take a type of a name std's prelude gives as a value: `Err(Needed::Unknown)`
+            //  beside `use crate::internal::Err`, nom's enum, is the prelude's `Result::Err`)
+            GlobHit::None if want == NS_VALUE && matches!(n, b"Ok" | b"Err" | b"Some" | b"None") => match self.item_at(m, m, n, NS_ANY) {
+                GlobHit::Item(nn, ns) if ns != NS_TYPE => Some(nn),
+                _ => None,
+            },
             GlobHit::None if want != NS_ANY && want != NS_MACRO => self.lookup_from(m, m, n, NS_ANY),
             _ => None,
         }

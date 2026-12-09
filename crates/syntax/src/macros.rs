@@ -41,8 +41,9 @@ enum FragmentOrigin {
 struct Rule {
     pat: Vec<Pt>,
     body: Vec<Pt>,
-    /// body_lets: the names its `let`s bind, and those its match arms bind (renamed only where an argument names them)
-    lets: std::cell::OnceCell<(Vec<String>, Vec<String>)>,
+    /// body_lets: the names its `let`s bind, those its match arms bind (renamed only where an argument names them), and
+    /// the let names their own initializers call (an outer item's there: those calls keep their names)
+    lets: std::cell::OnceCell<(Vec<String>, Vec<String>, Vec<String>)>,
     edition: u16,
     external: bool,
 }
@@ -1694,7 +1695,7 @@ fn attributed_block_statement(mut body: String) -> String {
 
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
-fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>) {
+fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>) {
     let mut i = 0;
     while i < body.len() {
         match &body[i] {
@@ -1708,10 +1709,29 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>) {
                 // annotation's `:` of `let x: ::std::primitive::u8` stands alone, and x is a binding)
                 let path = matches!((body.get(j + 1), body.get(j + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == ':' && a.spacing() == Spacing::Joint && b.as_char() == ':');
                 let plain = !path && matches!(body.get(j + 1), Some(Pt::Tok(TokenTree::Punct(p))) if matches!(p.as_char(), '=' | ':' | ';'));
+                // (a name its own initializer calls, `let (i, sign) = sign(input)?;` (nom's `ints!`), is an item's there,
+                // not the body's local, which is not yet in scope: that call keeps its name (kept), the binding is renamed)
+                let mut bind = |n: String| {
+                    if init_calls(&body[i + 1..], &n) && !kept.contains(&n) {
+                        kept.push(n.clone());
+                    }
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                };
                 if let (Some(Pt::Tok(TokenTree::Ident(n))), true) = (body.get(j), plain) {
                     let n = n.to_string();
-                    if n != "_" && !out.contains(&n) {
-                        out.push(n);
+                    if n != "_" {
+                        bind(n);
+                    }
+                }
+                // (a tuple pattern of plain names, `let (i, o) = $self.$it;` (nom's `tuple_trait_inner!`), binds each)
+                if let (Some(Pt::Group(Delimiter::Parenthesis, inner)), Some(Pt::Tok(TokenTree::Punct(p)))) = (body.get(i + 1), body.get(i + 2))
+                    && matches!(p.as_char(), '=' | ':')
+                    && let Some(names) = tuple_pattern_names(inner)
+                {
+                    for n in names {
+                        bind(n);
                     }
                 }
             }
@@ -1754,14 +1774,128 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>) {
                         arms.push(n);
                     }
                 } else {
-                    body_lets(inner, out, arms);
+                    body_lets(inner, out, arms, kept);
                 }
             }
-            Pt::Group(_, inner) | Pt::Rep(inner, _, _) => body_lets(inner, out, arms),
+            Pt::Group(_, inner) | Pt::Rep(inner, _, _) => body_lets(inner, out, arms, kept),
             _ => {}
         }
         i += 1;
     }
+}
+
+/// Whether a `let` statement (its tokens from after `let` to its `;`) calls `name(..)`: not as a method, `x.name()`,
+/// nor a path's segment, `module::name()`, which is another item's name and renamed by no hygiene
+fn init_calls(stmt: &[Pt], name: &str) -> bool {
+    fn calls(tokens: &[Pt], name: &str) -> bool {
+        tokens.iter().enumerate().any(|(k, t)| match t {
+            Pt::Tok(TokenTree::Ident(n)) => {
+                *n == name
+                    && matches!(tokens.get(k + 1), Some(Pt::Group(Delimiter::Parenthesis, _)))
+                    && !(k > 0 && matches!(&tokens[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.'))
+                    && !path_segment(tokens, k)
+            }
+            Pt::Group(_, inner) | Pt::Rep(inner, _, _) => calls(inner, name),
+            _ => false,
+        })
+    }
+    let end = stmt.iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ';')).unwrap_or(stmt.len());
+    calls(&stmt[..end], name)
+}
+
+/// tokens[k] follows a path's `::` (a `:` joint with the next `:`), not a field's or an annotation's `:` (`S { f: g() }`)
+fn path_segment(tokens: &[Pt], k: usize) -> bool {
+    k >= 2
+        && matches!(&tokens[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ':')
+        && matches!(&tokens[k - 2], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ':' && q.spacing() == Spacing::Joint)
+}
+
+/// The tokens (by address) of the calls of `kept` names in the initializers of the lets that bind them: they name an
+/// outer item, the let's binding not being in scope there, and keep their names where the binding is renamed. None
+/// where a fn of the name is in the let's scope (its block's or an enclosing block's, not an inner block's): the fn is
+/// renamed with the binding, and so is the call
+fn kept_calls(body: &[Pt], kept: &[String], out: &mut Vec<usize>) {
+    // (a fn of the name among the block's own items: a repetition's are the block's, an inner group's are not)
+    fn defines_fn(body: &[Pt], name: &str) -> bool {
+        body.iter().enumerate().any(|(k, t)| match t {
+            Pt::Tok(TokenTree::Ident(f)) if f == "fn" => matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Ident(n))) if *n == name),
+            Pt::Rep(inner, _, _) => defines_fn(inner, name),
+            _ => false,
+        })
+    }
+    fn binds(pattern: &[Pt], name: &str) -> bool {
+        pattern.iter().any(|t| match t {
+            Pt::Tok(TokenTree::Ident(n)) => *n == name,
+            Pt::Group(Delimiter::Parenthesis, inner) => binds(inner, name),
+            _ => false,
+        })
+    }
+    fn calls(tokens: &[Pt], name: &str, out: &mut Vec<usize>) {
+        for (k, t) in tokens.iter().enumerate() {
+            match t {
+                Pt::Tok(TokenTree::Ident(n))
+                    if *n == name
+                        && matches!(tokens.get(k + 1), Some(Pt::Group(Delimiter::Parenthesis, _)))
+                        && !(k > 0 && matches!(&tokens[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.'))
+                        && !path_segment(tokens, k) =>
+                {
+                    out.push(t as *const Pt as usize);
+                }
+                Pt::Group(_, inner) | Pt::Rep(inner, _, _) => calls(inner, name, out),
+                _ => {}
+            }
+        }
+    }
+    // (scopes: the blocks around body, outermost first, body last)
+    fn walk<'a>(body: &'a [Pt], scopes: &mut Vec<&'a [Pt]>, kept: &[String], out: &mut Vec<usize>) {
+        for (i, t) in body.iter().enumerate() {
+            match t {
+                Pt::Tok(TokenTree::Ident(k)) if k == "let" => {
+                    let stmt = &body[i + 1..];
+                    let end = stmt.iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ';')).unwrap_or(stmt.len());
+                    let Some(eq) = stmt[..end].iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '=')) else { continue };
+                    for n in kept {
+                        if binds(&stmt[..eq], n) && !scopes.iter().any(|s| defines_fn(s, n)) {
+                            calls(&stmt[eq + 1..end], n, out);
+                        }
+                    }
+                }
+                Pt::Group(_, inner) => {
+                    scopes.push(inner);
+                    walk(inner, scopes, kept, out);
+                    scopes.pop();
+                }
+                Pt::Rep(inner, _, _) => walk(inner, scopes, kept, out),
+                _ => {}
+            }
+        }
+    }
+    walk(body, &mut vec![body], kept, out);
+}
+
+/// The names a tuple pattern binds, where each of its elements is a plain name (`ref`/`mut` allowed), `_` or such a
+/// tuple again: none for any other pattern (a path, a struct, a literal, a metavariable), which hygiene leaves alone
+fn tuple_pattern_names(inner: &[Pt]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for element in inner.split(|t| matches!(t, Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ',')) {
+        let element: Vec<&Pt> = element.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
+        match element[..] {
+            [] => {}
+            [Pt::Tok(TokenTree::Ident(n))] => {
+                let n = n.to_string();
+                if n == "_" {
+                    continue;
+                }
+                if matches!(n.as_str(), "true" | "false" | "self" | "super" | "crate") || !n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+                    return None;
+                }
+                names.push(n);
+            }
+            [Pt::Group(Delimiter::Parenthesis, nested)] => names.extend(tuple_pattern_names(nested)?),
+            _ => return None,
+        }
+    }
+    Some(names)
 }
 
 /// body[k] is the body of a module `mod m { .. }` (a module file put in a macro's body, serde_core's `crate_root!`):
@@ -1909,12 +2043,17 @@ fn binding_hygiene_depth(binding: &Bind, names: &[String]) -> usize {
 }
 
 fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>, input_has_hygiene: bool) -> Result<(), String> {
-    let (lets, arms) = rule.lets.get_or_init(|| {
-        let (mut names, mut arms) = (vec![], vec![]);
-        body_lets(&rule.body, &mut names, &mut arms);
+    let (lets, arms, kept) = rule.lets.get_or_init(|| {
+        let (mut names, mut arms, mut kept) = (vec![], vec![], vec![]);
+        body_lets(&rule.body, &mut names, &mut arms, &mut kept);
         arms.retain(|n| !names.contains(n));
-        (names, arms)
+        (names, arms, kept)
     });
+    // (the calls that keep their names: found again at each expansion, by the tokens' addresses in this rule's body)
+    let mut keep = vec![];
+    if !kept.is_empty() {
+        kept_calls(&rule.body, kept, &mut keep);
+    }
     // (a match arm's binding is renamed only where an argument names it (`read!(buf)` with `Markup(buf) => $buf = buf`):
     // elsewhere renaming it changes nothing, and most macros' arms (`Ok(val) => val`) are expanded often)
     let with_arms;
@@ -1940,7 +2079,7 @@ fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, ed
         longer = "__mh".repeat(captured + 1);
         &longer
     };
-    transcribe(&rule.body, &Binds::Root(binds), out, (lets, suffix), editions, true, false)
+    transcribe(&rule.body, &Binds::Root(binds), out, (lets, suffix, &keep), editions, true, false)
 }
 
 /// The bindings a transcription reads: the match's, and over them, for each repetition being transcribed, its
@@ -2040,8 +2179,8 @@ fn hygienic_fn_params(body: &[Pt], binds: &Binds<'_>) -> Vec<HygienicParams> {
     result
 }
 
-fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String], &str), mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
-    let (lets, suffix) = hygiene;
+fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String], &str, &[usize]), mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
+    let (lets, suffix, keep) = hygiene;
     let functions = hygienic_fn_params(body, binds);
     let punct = |k: usize, c: char| matches!(body.get(k), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == c);
     for (k, p) in body.iter().enumerate() {
@@ -2071,6 +2210,8 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String],
             // literal, `WasmSlice { len: n }`, is renamed as well: the parser drops the suffix of field names)
             Pt::Tok(TokenTree::Ident(i))
                 if lets.iter().any(|l| *i == l.as_str())
+                    // (nor a call an initializer makes of its let's name: kept_calls)
+                    && !keep.contains(&(p as *const Pt as usize))
                     && !(k > 0
                         && matches!(&body[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '@')
                         && !(k > 1 && matches!(&body[k - 2], Pt::Tok(TokenTree::Ident(_)) | Pt::Var(..))))
@@ -2157,22 +2298,22 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String],
                         }
                     }
                     if parts.is_empty() {
-                        transcribe(inner, binds, out, (inner_lets, suffix), editions.as_deref_mut(), true, preserve_crate)?;
+                        transcribe(inner, binds, out, (inner_lets, suffix, keep), editions.as_deref_mut(), true, preserve_crate)?;
                     } else {
                         let mut last = 0;
                         for (j, n) in &parts {
                             fixed.clear();
                             fixed.extend_from_slice(&inner[last..*j]);
-                            transcribe(&fixed, binds, out, (inner_lets, suffix), editions.as_deref_mut(), true, preserve_crate)?;
+                            transcribe(&fixed, binds, out, (inner_lets, suffix, keep), editions.as_deref_mut(), true, preserve_crate)?;
                             out.push_str(&format!("{n}: {n}{suffix} "));
                             last = j + 1;
                         }
                         fixed.clear();
                         fixed.extend_from_slice(&inner[last..]);
-                        transcribe(&fixed, binds, out, (inner_lets, suffix), editions.as_deref_mut(), true, preserve_crate)?;
+                        transcribe(&fixed, binds, out, (inner_lets, suffix, keep), editions.as_deref_mut(), true, preserve_crate)?;
                     }
                 } else {
-                    transcribe(inner, binds, out, (inner_lets, suffix), editions.as_deref_mut(), true, preserve_crate)?;
+                    transcribe(inner, binds, out, (inner_lets, suffix, keep), editions.as_deref_mut(), true, preserve_crate)?;
                 }
                 if let Some(editions) = editions.as_deref_mut() {
                     editions.template_token(out.len());
@@ -6788,6 +6929,25 @@ const VALUE: V = include!("value.rs");
         assert!(norm.contains("ptr::read(ptr__mh)"), "{norm}");
         assert!(norm.contains("as(u32)<<1") && norm.contains("Vec<u32>") && norm.contains("->u32{"), "{norm}");
         assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+    }
+
+    /// A let whose initializer calls its own name, `let sign = sign(1);`, stays hygienic: the binding and its uses are
+    /// renamed, the call (an outer item's, the binding not being in scope there) keeps its name. Not a field's
+    /// `f: value(1)` (no path's `::`), nor where the body has its own `fn sign`: that is renamed with the call
+    #[test]
+    fn hygiene_keeps_an_initializers_call_of_its_lets_name() {
+        let src = "macro_rules! m { ($e:expr) => {{ let sign = sign(1).0; let (value,) = (S { f: value(2) }.f,); $e + sign + value }}; } macro_rules! n { () => {{ fn sign(x: i32) -> i32 { x } let sign = sign(3); sign }}; } fn main() { let _ = m!(1); let _ = n!(); }";
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("letsign__mh=sign(1).0;"), "{norm}");
+        assert!(norm.contains("let(value__mh,)=(S{f:value(2)}.f,);"), "{norm}");
+        assert!(norm.contains("+sign__mh+value__mh"), "{norm}");
+        assert!(norm.contains("fnsign__mh(x:i32)->i32{x}letsign__mh=sign__mh(3);sign__mh"), "{norm}");
+        // (a fn of the name in an inner block is not in the let's scope: the call is the outer fn's)
+        let src = "macro_rules! m { () => {{ { fn sign(x: i32) -> i32 { x } } let sign = sign(1); sign }}; } fn main() { let _ = m!(); }";
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("letsign__mh=sign(1);sign__mh"), "{norm}");
     }
 
     #[test]
