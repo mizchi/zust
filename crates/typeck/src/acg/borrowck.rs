@@ -4825,6 +4825,14 @@ impl Cx<'_> {
 
     /// A shared receiver borrow is confined to a call with no other arguments and a result without references.
     pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty) -> bool {
+        // (a scalar's method with no arguments whose result holds no reference (`offset.into()`, `n.to_be()`): it
+        // has nowhere to keep a borrow of the scalar; object's `names(..).map(|name| Sym { name, off: offset.into() })`)
+        if (receiver.is_int() || receiver.is_float() || matches!(receiver, Ty::Bool | Ty::Char))
+            && matches!(call, Expr::MethodCall(_, _, _, args, _) if args.is_empty())
+            && self.peek(call).is_some_and(|t| !has_refs(self.prog, t, 0))
+        {
+            return true;
+        }
         let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
         if !generics.is_empty() || !args.is_empty() || !self.prog.user_trait_methods(name).is_empty() {
             return false;

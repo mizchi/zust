@@ -935,6 +935,14 @@ impl Cx<'_> {
             self.bk_def_named("__exr_it", &srcs, src_e);
             self.bk_iter_items("__exr_it", &srcs);
             let call: &Expr = self.keep_expr(mcall(path_expr("__exr_it"), "next", vec![]));
+            // (the loop takes Iterator's `next`, not an inherent one of the iterator's type beside it: object's
+            // `for node in &mut self.node_iter` with `NodeIterator::next(&mut self) -> Result<Option<..>>`)
+            if let Ty::Struct(s) | Ty::Ref(true, &Ty::Struct(s)) = t
+                && self.prog.self_method(s, "next").is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none())
+                && self.prog.implements(Ty::Struct(s), "Iterator")
+            {
+                self.explicit_traits.insert(call as *const Expr as usize, "Iterator".to_string());
+            }
             let pat = Pat::TupleStruct(path_of("Some"), vec![(**fpat).clone()]);
             let r = self.while_let_parts(&pat, call, fbody, "for");
             self.pop_scope();
