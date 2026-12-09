@@ -2943,6 +2943,12 @@ impl Inf<'_> {
                         }
                         v
                     }
+                    // (a constant of the prelude's at its std path, `std::env::consts::EXE_EXTENSION`: its type, so a
+                    // method called on it is found (cc))
+                    None if let Some(ci) = self.prog.std_const(p) && !self.prog.has_param(self.prog.consts[ci as usize].ty) => {
+                        let t = self.prog.consts[ci as usize].ty;
+                        self.known(t)
+                    }
                     None => {
                         let mut segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
                         // (`core::f32::NAN` / `::core::f32::NAN` / `std::f64::consts::PI`: the primitive's constant past
