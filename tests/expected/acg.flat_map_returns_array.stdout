@@ -1,0 +1,7 @@
+a::b::c
+[0, 0, 1, 10, 2, 20]
+["x", "xx", "y", "yy"]
+drop p
+first Some("p")
+drop second
+end

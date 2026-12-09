@@ -414,7 +414,10 @@ impl Cx<'_> {
                 ) || self.prog.index.contains_key(&format!("__exr_str_{str_method}"))
                     // (a trait's method for str, the program's or the prelude's (`__PathExt`'s `to_string_lossy` of an
                     // OsString, which is a String here): through the deref, as rustc's probe reaches it (#256))
-                    || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
+                    || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self
+                        // (not a blanket impl's method whose bounds hold of the String itself, `impl<T: ?Sized +
+                        // ToTokens> Spanned for T` (quote): rustc's probe takes it at the String, Self = String)
+                        && !self.blanket_holds_of(id, Ty::Struct(sid))))
             {
                 let r = &*mc_recv;
                 if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {

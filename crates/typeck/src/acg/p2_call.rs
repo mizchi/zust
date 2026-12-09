@@ -13033,6 +13033,21 @@ pub(crate) fn hidden_param(n: &str) -> bool {
     n.starts_with("__impl") && n.len() > 6 && n.as_bytes()[6..].iter().all(|c| c.is_ascii_digit())
 }
 
+impl Cx<'_> {
+    /// Whether id is a blanket impl's method (`impl<T: Bound> Tr for T`) whose bounds hold of t
+    pub(crate) fn blanket_holds_of(&self, id: u32, t: Ty) -> bool {
+        let prog = self.prog;
+        let name = prog.names[id as usize].rsplit("::").next().unwrap_or("");
+        let blanket = prog.blanket_method(name) == Some(id) || prog.blanket_all.get(name).is_some_and(|v| v.contains(&id));
+        if !blanket {
+            return false;
+        }
+        let sig = &prog.sigs[id as usize];
+        sig.trait_of.as_deref().or(sig.impl_trait.as_deref()).and_then(|tr| prog.blanket_bounds.get(tr))
+            .is_none_or(|bs| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![]))
+    }
+}
+
 /// The bounds of some one of a trait's blanket impls (`impl<T: A> Tr<u8> for T`, `impl<T: B> Tr<u16> for T`) hold of t
 pub(crate) fn blanket_impls_hold(prog: &crate::program::Program, t: Ty, impls: &[Vec<String>], path: &mut Vec<String>, seen: &mut Vec<(String, bool)>) -> bool {
     impls.iter().any(|bs| blanket_bounds_hold(prog, t, bs, path, seen))

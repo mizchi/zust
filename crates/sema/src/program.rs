@@ -1827,6 +1827,11 @@ impl Insts {
         let gn: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
         for ((pn, bounds), &t) in b.generics.iter().zip(&args) {
             for tr in bounds {
+                // (an array is flattened by flat_map only, which stores its by-value iterator (`__FlatStorage`):
+                // `flatten()`, whose bound has no storage, keeps the array itself and cannot go through it)
+                if matches!(t, Ty::Array(..)) && tr.replace(' ', "").starts_with("__Flat<") && !tr.contains("__FlatStorage") {
+                    return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`)", prog.tn(t), crate::traits::bound_text(tr)));
+                }
                 // (a trait's default method for an impl for a reference to a primitive (`impl Third for &&u32`) is an
                 // instance whose Self is the primitive: the impl is for it there (prim_ref_only))
                 if pn == "Self" && prog.prim_ref_only.contains(&(t, tr.clone())) {
@@ -6682,6 +6687,8 @@ impl Program {
                             .all(|f| self.implements(f.1, tr)))
             }
             // The prelude flattens either a collection or an iterator.
+            // (an array: by its owning iterator, flat_into_iter)
+            Ty::Array(..) if tr == "__Flat" => self.flat_into_iter(t).is_some(),
             Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) if tr == "__Flat" => self.flat_collection_item(t).is_some()
                 || self.implements(t, "Iterator")
                 || self.flat_into_iter(t).is_some(),
@@ -14407,6 +14414,14 @@ impl Program {
     fn flat_into_iter(&self, source: Ty) -> Option<Ty> {
         if self.user_traits.contains("IntoIterator") || self.flat_collection_item(source).is_some() {
             return None;
+        }
+        // (an array (`[Cow::Borrowed(""), s.into()]`, darling's path_to_string): std's `IntoIterator for [T; N]`, its
+        // by-value IntoIter)
+        // (only that owning iterator: the slice iterator a Copy array is gone through by elsewhere would borrow the
+        // callback's temporary array)
+        if let Ty::Array(..) = source {
+            let owning = self.struct_index.get("__ArrayIntoIter").copied();
+            return self.std_into_iter_assoc(source, "IntoIter").filter(|&iter| matches!(iter, Ty::Struct(s) if Some(self.base_of(s)) == owning));
         }
         let id = self.trait_fn_for("IntoIterator", "into_iter", source)?;
         if !self.item_of[id as usize].is_some_and(|item| item < self.prelude_from) {

@@ -3839,17 +3839,18 @@ impl Cx<'_> {
             e => e,
         };
         if is_place_expr(rexpr) && !fn_item && !not_var(inner) {
-            // (`&**s` with `s: &&T`: what the reborrow holds is what bk_borrow copies out of `*s`, not all s holds,
-            // which reading s gives)
-            let shr_root = match strip_paren(rexpr) {
-                Expr::Unary(o, x, _) if o == "*" && self.bk_on() && self.bk.level >= 2 => match strip_paren(x) {
-                    Expr::Unary(o, x, _) if o == "*" => self
-                        .bk_place(x)
-                        .filter(|(p, _)| p.proj.is_empty() && matches!(self.bk.locals[p.local as usize].ty, Ty::Ref(_, Ty::Ref(false, _))))
-                        .map(|(p, _)| p.local),
-                    _ => None,
-                },
-                _ => None,
+            // (`&**s` with `s: &&T`, or a place through both derefs (`&s.f`, `&(**s).f[0]`): what the reborrow holds
+            // is what bk_borrow copies out of `*s`, not all s holds, which reading s gives)
+            let shr_root = if self.bk_on() && self.bk.level >= 2 {
+                self.bk_place(rexpr)
+                    .filter(|(p, _)| {
+                        matches!(p.proj.first(), Some(borrowck::Proj::Deref(_) | borrowck::Proj::Shr))
+                            && matches!(p.proj.get(1), Some(borrowck::Proj::Deref(_) | borrowck::Proj::Shr))
+                            && matches!(self.bk.locals[p.local as usize].ty, Ty::Ref(_, Ty::Ref(false, _)))
+                    })
+                    .map(|(p, _)| p.local)
+            } else {
+                None
             };
             // Evaluating the address of an owned field reads that place, but the reference does not carry loans
             // from other fields of its root if the target itself holds no references.
