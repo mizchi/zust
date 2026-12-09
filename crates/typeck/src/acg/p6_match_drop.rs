@@ -411,6 +411,9 @@ impl Cx<'_> {
         let merge = self.b.create_block();
         let mut result_ty: Option<Ty> = None;
         let mut param: Option<Value> = None;
+        // (the `&str` / `&[T]` the type inference gave a match whose arms are of it and of a reference to its owner,
+        // `Some(s) => s` with `s: &Arc<str>` beside `None => "none"`: what each arm is coerced to, the first one too)
+        let arm_common = if expected.is_none() { self.branch_common(m) } else { None };
         // (the places a guard must not change, made at the first guard: see below)
         let mut guard_places: Option<Vec<(borrowck::BPlace, bool)>> = None;
         // 各 arm を上から順に試す (判定 → 束縛 → ガード → 本体)
@@ -649,7 +652,7 @@ impl Cx<'_> {
             if !(holed && typed) {
                 self.bk_give_hint_to(&hint, !typed);
             }
-            let body = self.expr(&arm.body, result_ty.or(expected));
+            let body = self.expr(&arm.body, result_ty.or(expected).or(arm_common));
             let sources = self.bk_frame_end_quiet();
             let (v, t) = body?;
             typed = typed || !borrowck::gives_no_type(&arm.body, t);
@@ -753,6 +756,8 @@ impl Cx<'_> {
         let merge = self.b.create_block();
         let mut result_ty: Option<Ty> = None;
         let mut param: Option<Value> = None;
+        // (the `&str` / `&[T]` both branches are coerced to, as for a match's arms)
+        let expected = expected.or_else(|| else_branch.as_ref().and_then(|_| self.branch_common(i)));
         let kv0 = self.known_var.clone();
         self.pat_test(lpat, place, else_blk)?;
         let concrete_pattern = pat_binds_any(lpat) && self.is_concrete_pattern_input(lexpr);
