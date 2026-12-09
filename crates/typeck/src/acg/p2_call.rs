@@ -2739,7 +2739,9 @@ impl Cx<'_> {
             let to_prim = matches!(pt, Some(Ty::Ref(_, i)) if extra(*i));
             // (not a `&str` / `&mut str` the impl's bounds do not hold of when str has an impl of its own, zeroize's
             // `impl Zeroize for str` beside `impl<Z: DefaultIsZeroes> Zeroize for Z`: rustc's probe goes on to the str)
-            let str_own = |t: Ty| !holds(t) && prog.index.get(&format!("str::{method}")).is_some_and(|&i| i != bid);
+            // (nor one std's str has a method of its own of the name: `s.len()` beside object's `impl<T: Read + Seek>
+            // ReadCacheOps for T { fn len(&mut self) }`)
+            let str_own = |t: Ty| !holds(t) && (prog.index.get(&format!("str::{method}")).is_some_and(|&i| i != bid) || crate::program::Program::std_inherent(Ty::Str, method));
             // (a `&mut self` method of a number: of the place itself, `(&mut x).zeroize()`, not of a copy of its value)
             if !own && matches!(bsig.params.first(), Some(Ty::Ref(true, _))) && pt.is_some_and(|t| scalar(t) && holds(t)) {
                 let by_mut = paren(Expr::Ref(true, Box::new(Expr::clone(recv))));
@@ -4381,6 +4383,12 @@ impl Cx<'_> {
         let t0 = self.bk.call_temps.len();
         if self.bk_on() && !via_deref {
             let flows = self.bk_ret_from(id, 0);
+            // (a result of what self points to only (bk_ret_skips_self_region), of a receiver that is a local shared
+            // reference: what that referent holds, not the reference's loan nor a reborrow of it)
+            let referent_only = self.bk_ret_skips_self_region(id)
+                && matches!(strip_paren(recv), Expr::Path(None, _))
+                && self.bk_place(recv).is_some_and(|(p, t)| p.proj.is_empty() && matches!(t, Some(Ty::Ref(false, _))));
+            let flows = flows && !referent_only;
             // (a receiver a call made, borrowed by `&self` / `&mut self` for a result that borrows it, in a `let`'s
             // initializer: a temporary freed at the end of the statement (E0716 when the result is used after))
             if let (Ty::Ref(m, _), false, true) = (recv_ty, recv_is_place, flows) {
@@ -4404,6 +4412,18 @@ impl Cx<'_> {
             } else {
                 self.bk_recv_ev(recv, bk_recv_ty, flows)
             };
+            if referent_only && let Some((p, Some(Ty::Ref(false, u)))) = self.bk_place(recv)
+                && let Some(at) = recv_mark.0.checked_sub(1)
+            {
+                let c = self.bk_copy_out_of(p.local, *u);
+                if let Some(frame) = self.bk.frames.get_mut(at).filter(|f| f.len() >= recv_mark.1) {
+                    for s in &mut frame[recv_mark.1..] {
+                        if *s == borrowck::Src::Local(p.local) {
+                            *s = borrowck::Src::Local(c);
+                        }
+                    }
+                }
+            }
             // (a receiver reached through the shared reference its local points to (bk_recv_ev): its read holds what
             // that reference holds, not the outer reference's loan)
             if let (Some((l, c)), Some(at)) = (self.bk.recv_through_shared.take(), recv_mark.0.checked_sub(1)) {
@@ -6299,9 +6319,19 @@ impl Cx<'_> {
                 }
                 Some(id)
             } else {
-                self.prog.prim_self_method(t, &name).or_else(|| match t {
+                // (not a blanket impl's method whose bounds do not hold of the receiver: an array's `bytes.len()`
+                // beside object's `impl<T: Read + Seek> ReadCacheOps for T`, where rustc's probe goes on to the slice)
+                let prog = self.prog;
+                let applies = |id: u32, t: Ty| {
+                    prog.blanket_method(&name) != Some(id) || {
+                        let sig = &prog.sigs[id as usize];
+                        sig.trait_of.as_deref().or(sig.impl_trait.as_deref()).and_then(|tr| prog.blanket_bounds.get(tr))
+                            .is_none_or(|bs| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![]))
+                    }
+                };
+                self.prog.prim_self_method(t, &name).filter(|&id| applies(id, t)).or_else(|| match t {
                     Ty::Array(e, n) if !crate::program::Program::std_inherent(Ty::Slice(e), &name) => {
-                        let id = self.prog.prim_self_method(Ty::Slice(e), &name)?;
+                        let id = self.prog.prim_self_method(Ty::Slice(e), &name).filter(|&id| applies(id, Ty::Slice(e)))?;
                         unsize = Some((Ty::Slice(e), n));
                         Some(id)
                     }
@@ -12169,7 +12199,11 @@ impl Cx<'_> {
         };
         if let ([m], true) = (&p.segs[..], builtin) {
             let qt = self.parse_ty(q).ok()?;
-            if !matches!(qt, Ty::Slice(_) | Ty::Str | Ty::Array(..)) || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
+            // (a trait's method of the name does not hide std's own one of `[T]` / `str`: rustc's path probe takes the
+            // inherent method first, `<[u8]>::len(s)` beside object's `impl<T: Read + Seek> ReadCacheOps for T`)
+            let std_own = matches!(qt, Ty::Slice(_) | Ty::Str) && crate::program::Program::std_inherent(qt, &m.name);
+            let callee = self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone()));
+            if !matches!(qt, Ty::Slice(_) | Ty::Str | Ty::Array(..)) || callee.is_some_and(|(_, s)| !(std_own && (s.trait_of.is_some() || s.impl_trait.is_some()))) {
                 return None;
             }
             let none = crate::parse::Seg { name: String::new(), args: vec![], fn_args: None, text: String::new() };

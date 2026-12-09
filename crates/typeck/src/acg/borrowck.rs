@@ -2846,6 +2846,54 @@ pub(crate) fn closure_ret_params(e: &Expr, names: &[(String, usize)], out: &mut 
     }
 }
 
+/// Whether a closure body's value (what it returns) may be made of one of `names` (its captures): any of them named
+/// where the value is formed, as written, or a macro call there (its arguments are opaque here). Not in an `if`'s condition that binds nothing (`if *tail < len { f(a) }
+/// else { None }`: the result holds nothing `len`'s capture borrows); in a `let`, a `match`'s scrutinee or any other
+/// part, it may
+pub(crate) fn closure_value_uses(e: &Expr, names: &[String], depth: u32) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    let block = |b: &crate::parse::Block| {
+        b.stmts.iter().any(|st| match st {
+            crate::parse::Stmt::Expr(x, _) => closure_value_uses(x, names, depth + 1),
+            _ => true,
+        })
+    };
+    match e {
+        Expr::Paren(x) => closure_value_uses(x, names, depth + 1),
+        Expr::Block(None, false, b) => block(b),
+        Expr::If(c, t, els) => {
+            has_macro(c) || mentions_let(c) && names.iter().any(|n| mentions(c, n))
+                || block(t)
+                || els.as_deref().is_some_and(|x| closure_value_uses(x, names, depth + 1))
+        }
+        // (a macro's arguments are not walked by `mentions`: one may name a capture, `|| vec![s.as_str()]`)
+        _ => has_macro(e) || names.iter().any(|n| mentions(e, n)),
+    }
+}
+
+/// e has a macro call, whose arguments `mentions` does not look into
+fn has_macro(e: &Expr) -> bool {
+    if matches!(e, Expr::Macro(..)) {
+        return true;
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |c| found |= !found && has_macro(c));
+    found
+}
+
+/// e has a `let` (`if let` / a let chain), a `?` or a `return`: the condition binds, or gives a value out of the
+/// closure (`if cap.get()? > 0`: the error may be made of the capture)
+fn mentions_let(e: &Expr) -> bool {
+    if matches!(e, Expr::Let(..) | Expr::Try(_) | Expr::Return(..)) {
+        return true;
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |c| found |= !found && mentions_let(c));
+    found
+}
+
 /// A pattern that binds the whole value by value (`x`, `x @ ..`): it moves the scrutinee
 pub(crate) fn pat_takes_whole(q: &Pat) -> bool {
     match q {
@@ -3674,14 +3722,29 @@ impl Cx<'_> {
         if !self.bk_on() {
             return;
         }
-        let Some((p, _)) = self.bk_place(e) else { return };
+        let Some((p, t)) = self.bk_place(e) else { return };
         let l = p.local;
         // (a read through a `&'static` field of what a parameter points to (`let a = m.a;`) holds nothing of the
         // parameter: Bk::static_field_place)
         let src = matches!(a, Acc::Read | Acc::Move) && self.bk.locals[l as usize].refs && !self.bk.static_field_place(&p);
+        // (a shared reference copied out of a field of what a shared reference points to (`names = m.name` with
+        // `m: &M<'a>`, `name: &'a [u8]`): what the field holds, not the loan m is, as bk_borrow's `&**s` (object's
+        // `if let Some(member) = &next_member { file.names = member.name; next_member = .. }`))
+        let through_shared = match (self.bk.locals[l as usize].ty, t) {
+            (Ty::Ref(false, _), Some(u @ Ty::Ref(false, _)))
+                if matches!(a, Acc::Read) && self.bk.level >= 2 && p.proj.len() >= 2
+                    && matches!(p.proj[0], Proj::Shr) && p.proj[1..].iter().all(|q| matches!(q, Proj::Field(_))) => Some(u),
+            _ => None,
+        };
         self.bk_ev(Ev::Acc(p, a, err_pos(e)));
         if src {
-            self.bk.src(Src::Local(l));
+            match through_shared {
+                Some(u) => {
+                    let c = self.bk_copy_out_of(l, u);
+                    self.bk.src(Src::Local(c));
+                }
+                None => self.bk.src(Src::Local(l)),
+            }
         }
     }
 
@@ -4568,6 +4631,45 @@ impl Cx<'_> {
             return true;
         }
         (0..sig.generics.len().min(64) as u8).any(|k| holds(self.prog, pt, k, 0) && names(self.prog, sig.ret, k, 0))
+    }
+
+    /// A `&self` method whose result names none of the region of the reference self is, only lifetimes of what it
+    /// points to (`fn data(&self, d: R) -> Result<&'data [u8]>` of `Member<'data>`): the result holds what the
+    /// referent holds, not the reference's loan (object's `if let Some(member) = &next_member { file.names =
+    /// member.data(data)?; next_member = .. }`). Not where the result has an elided region (it is self's), one the
+    /// checker does not follow, a projection, or where self's region is declared to outlive another
+    pub(crate) fn bk_ret_skips_self_region(&self, id: u32) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(false, _))) {
+            return false;
+        }
+        let Some(rs) = sig.regions.as_deref() else { return false };
+        if rs.slots.len() != sig.params.len() + 1 || !rs.ret_proj.is_empty() {
+            return false;
+        }
+        let (Some(own), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return false };
+        let Some(&outer) = own.first() else { return false };
+        let named = |c: u8| c < crate::types::R_STATIC;
+        // (a path the result writes without lifetimes (`Result<&'data [u8], E>`) only of types that have none: one
+        // that has (`Iter<T>` for `Iter<'a, T>`) takes self's region by elision)
+        fn no_lifetimes(prog: &Program, t: Ty, depth: u32) -> bool {
+            depth < 8
+                && match t {
+                    Ty::Ref(_, i) | Ty::Box(i) | Ty::Slice(i) | Ty::Array(i, _) => no_lifetimes(prog, *i, depth + 1),
+                    Ty::Struct(sid) => {
+                        prog.adt_regions.get(&prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
+                            && prog.structs[sid as usize].args.iter().all(|&a| no_lifetimes(prog, a, depth + 1))
+                    }
+                    Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::Param(_) => true,
+                    t => t.is_int() || t.is_float(),
+                }
+        }
+        let adt_ok = !ret.contains(&crate::types::R_ELIDED_ADT) || no_lifetimes(self.prog, sig.ret, 0);
+        ret.iter().any(|&c| named(c))
+            && adt_ok
+            && (named(outer) || outer == crate::types::R_ELIDED)
+            && ret.iter().all(|&c| c != outer && (named(c) || c == crate::types::R_STATIC || c == crate::types::R_ELIDED_ADT))
+            && !rs.outlives.iter().any(|&(a, b)| a == outer || b == outer)
     }
 
     /// Whether the result of calling id may borrow from its argument i (self is 0).
