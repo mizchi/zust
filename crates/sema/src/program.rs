@@ -4591,15 +4591,29 @@ impl Program {
         p.peq = (0..p.names.len() as u32)
             .filter(|&i| {
                 let n = &p.names[i as usize];
-                Self::method_name(n) == "eq" && n.contains("::<PartialEq<")
+                n.ends_with("::eq") && n.contains("::<PartialEq<")
             })
             .collect();
         p.pord = (0..p.names.len() as u32)
             .filter(|&i| {
                 let n = &p.names[i as usize];
-                Self::method_name(n) == "partial_cmp" && n.contains("::<PartialOrd<")
+                n.ends_with("::partial_cmp") && n.contains("::<PartialOrd<")
             })
             .collect();
+        // The first method has the unsuffixed name. Include its numbered overloads in source order.
+        let include_overloads = |methods: &mut Vec<u32>| {
+            let before = methods.len();
+            for i in 0..before {
+                if let Some(overloads) = p.overloads.get(&p.names[methods[i] as usize]) {
+                    methods.extend(overloads.iter().skip(1).copied());
+                }
+            }
+            if methods.len() != before {
+                methods.sort_unstable();
+            }
+        };
+        include_overloads(&mut p.peq);
+        include_overloads(&mut p.pord);
         // (the trait arguments of the program's impls of its generic traits, for each of their methods, when they name
         // none of the impl's parameters: `impl Get<u64> for S`'s `get` is not `Get<u8>`'s (Cx::impl_targs_differ))
         for i in 0..p.names.len() {
