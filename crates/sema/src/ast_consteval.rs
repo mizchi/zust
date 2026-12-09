@@ -945,7 +945,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         && matches!(e, Expr::MethodCall(_, name, generics, args, _)
             if generics.is_empty() && args.is_empty() && matches!(name.as_str(), "to_le_bytes" | "to_be_bytes" | "to_ne_bytes"))
     {
-        let values = const_destructured_array(prog, e.clone())?;
+        let values = const_destructured_array(prog, e, depth + 1)?;
         if values.len() != len as usize {
             return Err(format!("expected an array with {len} elements"));
         }
@@ -2308,6 +2308,50 @@ fn run_enum_const_fn(prog: &Program, path: &Path, result: Ty, (parameters, body)
     Ok(*value)
 }
 
+pub(crate) fn eval_const_string_body(
+    prog: &Program, body: &crate::parse::Block, parameter_types: &[String], parameters: &[String],
+    args: &[Expr], result: Ty, depth: u32,
+) -> R<Expr> {
+    thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    DEPTH.with(|level| {
+        let previous = level.get();
+        if previous >= 32 {
+            return Err("constant evaluation recursed too deeply".into());
+        }
+        level.set(previous + 1);
+        let value = (|| {
+            let mut types = Vec::with_capacity(args.len());
+            let mut env = Vec::with_capacity(args.len());
+            for ((name, parameter), argument) in parameters.iter().zip(parameter_types).zip(args) {
+                let (ty, value) = if parameter == "&str" {
+                    let Some((ConstStringKind::Str, bytes)) = const_string_bytes(prog, argument, depth) else {
+                        return Err("unsupported string argument in a constant call".into());
+                    };
+                    let text = String::from_utf8(bytes).map_err(|_| "invalid UTF-8 in a string constant")?;
+                    (Ty::Ref(false, &Ty::Str), CVal::Str(Expr::Lit(format!("{text:?}"), crate::parse::expr_pos(argument))))
+                } else {
+                    let ty = Ty::prim(parameter).ok_or("unsupported constant parameter")?;
+                    let expected = It::of_ty(ty).ok_or("unsupported constant parameter")?;
+                    let (value, _) = prog.eval_t(argument, depth, Some(expected))?;
+                    (ty, CVal::Int(value, Some(expected)))
+                };
+                types.push((name.clone(), ty));
+                env.push((name.clone(), value));
+            }
+            if env.len() != args.len() {
+                return Err("unsupported constant parameter".into());
+            }
+            let locals = crate::ast_infer::const_fn_locals(prog, &crate::program::TyEnv::default(), body, &types, result);
+            let ArrayFlow::Return(value) = run_array_const_block(prog, &body.stmts, &mut env, None, Some(&locals))? else {
+                return Err("missing return value in a constant call".into());
+            };
+            Ok(*value)
+        })();
+        level.set(previous);
+        value
+    })
+}
+
 /// A float constant: a literal, `-x`, `+ - * /` of them, a cast of an integer constant, another const
 /// A `const fn`'s body (`let`s and a tail expression) as one expression of its arguments
 fn inline_const_fn(prog: &Program, ps: &[String], body: &str, args: &[Expr]) -> R<Expr> {
@@ -2345,7 +2389,7 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
             }
             Stmt::Let(Pat::Slice(patterns), _, Some(init), None, _) if i + 1 < n => {
                 let value = subst(prog, init, &env)?;
-                let fields = const_destructured_array(prog, value)?;
+                let fields = const_destructured_array(prog, &value, 0)?;
                 if fields.len() != patterns.len() {
                     return Err("array pattern length does not match the constant".into());
                 }
@@ -2365,16 +2409,13 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
     Err("unsupported const fn body in a constant".into())
 }
 
-fn const_destructured_array(prog: &Program, mut expr: Expr) -> R<Vec<Expr>> {
-    while let Expr::Paren(inner) = expr {
-        expr = *inner;
-    }
-    match expr {
-        Expr::Array(items) => Ok(items),
+pub(crate) fn const_destructured_array(prog: &Program, expr: &Expr, depth: u32) -> R<Vec<Expr>> {
+    match strip_parens(expr) {
+        Expr::Array(items) => Ok(items.clone()),
         Expr::MethodCall(receiver, method, generics, arguments, span)
             if generics.is_empty() && arguments.is_empty() && matches!(method.as_str(), "to_le_bytes" | "to_be_bytes" | "to_ne_bytes") =>
         {
-            let (value, ty) = prog.eval_t(&receiver, 0, None)?;
+            let (value, ty) = prog.eval_t(receiver, depth, None)?;
             let bytes = ty.filter(|ty| ty.bits >= 8).ok_or("expected a typed integer in a constant byte conversion")?.bits / 8;
             let mut items: Vec<_> = value.to_le_bytes()[..bytes as usize].iter()
                 .map(|&byte| crate::program::typed_lit(i128::from(byte), Some(It::U8), span.start)).collect();
@@ -3202,6 +3243,12 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         return Err("cannot determine array element type in a constant call".into());
                     }
                     env.push((name.clone(), v));
+                }
+                Stmt::Item(item) if let crate::parse::ItemKind::Const(name, Some(ty), Some(value)) = &item.kind => {
+                    let ty = prog.resolve(&crate::ast_types::tysyn(ty, None)?)?;
+                    let want = It::of_ty(ty).ok_or_else(bad)?;
+                    let (value, _) = prog.eval_t(value, 0, Some(want))?;
+                    env.push((name.clone(), CVal::Int(value, Some(want))));
                 }
                 Stmt::Expr(Expr::While(None, c, body), _) if let Expr::Let(pat, x) = &**c => loop {
                     step(steps)?;
