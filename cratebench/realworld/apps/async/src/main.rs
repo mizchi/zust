@@ -4,9 +4,8 @@
 //! and the generic code of tokio and futures.
 //!
 //! (The executor is futures' `LocalPool`, not tokio's runtime (`#[tokio::main]` and its spawn): tokio's `rt` feature
-//! does not build with zustc yet (mizchi/zust#743). Built by zustc, the program crashes at its start: LocalPool makes
-//! its queue with `Default::default()`, an `Rc`, and zustc's `Rc::default()` is broken (mizchi/zust#1338).
-//! bench/realworld.py measures its build all the same, and reports the run as failing)
+//! does not build with zustc yet (mizchi/zust#743). LocalPool makes its queue with `Default::default()`, an `Rc`, which
+//! zustc zero-filled until mizchi/zust#1338 was fixed: the program crashed at its start)
 
 use futures::channel::mpsc;
 use futures::executor::LocalPool;
