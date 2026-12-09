@@ -1823,13 +1823,23 @@ impl Cx<'_> {
                 r
             }
             Expr::Lit(l, _) => self.lit(l, expected),
-            Expr::Paren(p) => self.expr(p, expected),
+            Expr::Paren(p) => {
+                // (what the parenthesized expression is lowered as: `let o = (Some(v));`, `let b = (a);`)
+                self.bk.hint_next = std::mem::take(&mut self.bk.exp_hint);
+                self.bk.move_mut_next = self.bk.exp_none;
+                self.bk.move_mut_hint = self.bk.exp_none;
+                self.expr(p, expected)
+            }
             Expr::Block(label, uns, b) => {
                 self.unsafe_ok += *uns as u32;
+                // (an unannotated `let`'s initializer: so is the block's tail, `let o = { Some(v) };` moves v)
+                self.bk.block_hint = self.bk_take_hint();
                 let r = match label {
                     Some(l) => self.labeled_block(label_name(l), b, expected),
                     None => self.block(b, expected),
                 };
+                self.bk.block_hint = None;
+                self.bk.block_hint_np = false;
                 self.unsafe_ok -= *uns as u32;
                 self.bk_use_block_value(b, e);
                 r
@@ -2355,6 +2365,7 @@ impl Cx<'_> {
                 Ok((None, Ty::Unit))
             }
             Expr::Loop(label, lbody) => {
+                let hint = self.bk_take_hint();
                 self.pending_label = label.as_deref().map(label_name);
                 let body = self.b.create_block();
                 let exit = self.b.create_block();
@@ -2372,9 +2383,15 @@ impl Cx<'_> {
                     temps: self.temps.len(),
                     no_value: None,
                 });
+                if let Some(a) = hint {
+                    self.loop_hints.push((exit, a));
+                }
                 let bk_t0 = self.bk.stmt_temps.len();
                 let (_, bt) = self.block(lbody, Some(Ty::Unit))?;
                 let lp = self.loops.pop().unwrap();
+                if hint.is_some() {
+                    self.loop_hints.retain(|(b, _)| *b != exit);
+                }
                 if bt != Ty::Never {
                     // (a body with a value: at its tail, as rustc points)
                     self.same(block_end_pos(lbody), bt, Ty::Unit)?;
@@ -2421,6 +2438,16 @@ impl Cx<'_> {
                 let mut args = vec![];
                 if let Some(e) = value {
                     let want = self.loops[li].val;
+                    // (Cx::loop_hints: until a value gives the type)
+                    let brk = self.loops[li].brk;
+                    let h = self.loop_hints.iter().rposition(|(b, _)| *b == brk).map(|i| {
+                        let a = self.loop_hints[i].1;
+                        if !borrowck::gives_no_type(e, Ty::Unit) {
+                            self.loop_hints.remove(i);
+                        }
+                        a
+                    });
+                    self.bk_give_hint(&h);
                     let (v, t) = self.expr(e, want)?;
                     if t == Ty::Never {
                         return Ok((None, Ty::Never));
@@ -8506,8 +8533,10 @@ impl Cx<'_> {
                     let u = self.keep_expr(u);
                     return self.expr(u, expected);
                 }
+                // (a method that takes `self` by value of the reference itself: `IntoIterator::into_iter(&mut w)` is
+                // `(&mut w).into_iter()`, Self = `&mut Vec<T>`, whose items are `&mut T`)
                 let recv = match first {
-                    Expr::Ref(_, x) => (**x).clone(),
+                    Expr::Ref(_, x) if !self.trait_self_by_value(&p.segs[0].name, &p.segs[1].name) => (**x).clone(),
                     x => x.clone(),
                 };
                 let m = Expr::MethodCall(Box::new(Expr::Paren(Box::new(recv))), p.segs[1].name.clone(), p.segs[1].args.clone(), cargs[1..].to_vec(), span);

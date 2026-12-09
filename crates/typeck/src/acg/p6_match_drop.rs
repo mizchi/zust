@@ -317,10 +317,19 @@ impl Cx<'_> {
             // (the move into the local is the rewrite's, not the program's: `match cap { None => .., Some(x) => cap =
             // Some(x) }` leaves cap whole on every path. The borrow checker does not look at this match)
             let on = std::mem::replace(&mut self.bk.on, false);
+            let h = self.bk_take_hint();
+            self.bk_give_hint(&h);
             let r = self.expr(ne, expected);
             self.bk.on = on;
             return r;
         }
+        // (an unannotated `let`'s initializer: so is each arm's value (Bk::exp_hint), `let o = match c { 0 => Some(v),
+        // _ => None };` moves v)
+        let hint = self.bk_take_hint();
+        let holed = borrowck::hint_holed(&hint);
+        // (an arm before gave the type the arms' values are coerced to: one that is a `&mut` place is reborrowed to it,
+        // and an annotation's holes are filled)
+        let mut typed = false;
         // (`match [] { FOO => .. }`: an empty array scrutinee takes its type from a const pattern)
         let scrut_exp = match strip_paren(scrut) {
             Expr::Array(xs) if xs.is_empty() => pats.iter().find_map(|p| {
@@ -637,9 +646,13 @@ impl Cx<'_> {
                 self.known_var.push((f, MARK.0, MARK.1));
             }
             self.bk_frame();
+            if !(holed && typed) {
+                self.bk_give_hint_to(&hint, !typed);
+            }
             let body = self.expr(&arm.body, result_ty.or(expected));
             let sources = self.bk_frame_end_quiet();
             let (v, t) = body?;
+            typed = typed || !borrowck::gives_no_type(&arm.body, t);
             if t != Ty::Never {
                 for source in sources {
                     self.bk.src(source);
@@ -725,8 +738,12 @@ impl Cx<'_> {
                 crate::parse::Arm { pat: Pat::Wild, pos: Default::default(), guard: None, body: else_branch.as_deref().cloned().unwrap_or(Expr::Tuple(vec![])) },
             ];
             let m = self.keep_expr(Expr::Match(lexpr.clone(), arms));
+            let h = self.bk_take_hint();
+            self.bk_give_hint(&h);
             return self.expr(m, expected);
         }
+        // (an unannotated `let`'s initializer: so is each branch's value (Bk::exp_hint), as for if_)
+        let hint = self.bk_take_hint();
         let t0 = self.temps.len();
         let Some(place) = ({ let ex = self.bare_none_ty(lexpr, &[&**lpat])?; self.scrut_place(lexpr, ex, &[&**lpat])? }) else {
             return Ok((None, Ty::Never));
@@ -759,6 +776,7 @@ impl Cx<'_> {
             self.deref_move_check(lexpr)?;
         }
         let t1 = self.temps.len();
+        self.bk.block_hint = hint;
         let (tv, tt) = self.block(then_branch, expected)?;
         // (the pattern's bindings first: one may borrow from a temporary, a guard of a cell the temporary owns)
         self.pop_scope();
@@ -783,7 +801,12 @@ impl Cx<'_> {
             self.drop_for_exit(usize::MAX, t0);
         }
         let (ev, et) = match else_branch {
-            Some(e) => self.expr(e, result_ty.or(expected))?,
+            Some(e) => {
+                if !(borrowck::hint_holed(&hint) && !borrowck::block_gives_no_type(then_branch, tt)) {
+                    self.bk_give_hint(&hint);
+                }
+                self.expr(e, result_ty.or(expected))?
+            }
             None => (None, Ty::Unit),
         };
         let at = else_branch.as_deref().map_or(SP, branch_pos);

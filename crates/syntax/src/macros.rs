@@ -4957,6 +4957,13 @@ struct ExpansionOrigins {
     spans: Option<MacroSpans>,
 }
 
+/// One of a batch's disjoint edits, with offsets before and after the entire batch.
+struct ProcEdit<'a> {
+    input: std::ops::Range<usize>,
+    output: std::ops::Range<usize>,
+    marks: &'a [(usize, usize)],
+}
+
 impl ExpansionOrigins {
     fn names_builtin(&self, text: &str) -> bool {
         text.contains("stringify") || text.contains("assert") || self.track_file && text.contains("file")
@@ -5054,24 +5061,70 @@ impl ExpansionOrigins {
         *out = spans;
     }
 
-    /// Find the marked tokens still present after all replacements, then resolve their original positions.
+    /// Resolve output tokens through batches of edits applied from right to left.
     #[cold]
     fn proc_locations(&self, source: &str) -> Vec<(usize, u32, u32)> {
-        let mut points = Vec::new();
-        let mut inputs = self.proc_inputs.iter().peekable();
-        for (index, &(start, old_len, new_len)) in self.edits.iter().enumerate() {
-            let first = points.partition_point(|&at| at < start);
-            let end = points.partition_point(|&at| at < start + old_len);
-            for at in &mut points[end..] {
-                *at = *at - old_len + new_len;
+        let mut batches = Vec::new();
+        let mut first = 0;
+        for batch in self.edits.chunk_by(|right, left| left.0 < right.0 && left.0 + left.1 <= right.0) {
+            let (mut input_end, mut output_end) = (0, 0);
+            let mut ranges = Vec::with_capacity(batch.len());
+            for (index, &(start, old_len, new_len)) in batch.iter().enumerate().rev() {
+                let output = output_end + (start - input_end);
+                input_end = start + old_len;
+                output_end = output + new_len;
+                let marks = self.proc_inputs.binary_search_by_key(&(first + index), |&(index, _)| index)
+                    .map_or(&[][..], |i| self.proc_inputs[i].1.as_slice());
+                ranges.push(ProcEdit { input: start..input_end, output: output..output_end, marks });
             }
-            let marks = inputs.next_if(|(edit, _)| *edit == index).into_iter().flat_map(|(_, marks)| marks);
-            points.splice(first..end, marks.map(|&(output, _)| start + output));
+            first += batch.len();
+            batches.push(ranges);
+        }
+
+        let mut resolved = Vec::new();
+        for (index, batch) in batches.iter().enumerate() {
+            for edit in batch {
+                'token: for &(local, mut input) in edit.marks {
+                    let mut output = edit.output.start + local;
+                    for later in &batches[index + 1..] {
+                        let n = later.partition_point(|edit| edit.input.start <= output);
+                        if let Some(previous) = n.checked_sub(1).map(|i| &later[i]) {
+                            if output < previous.input.end {
+                                continue 'token;
+                            }
+                            output = previous.output.end + (output - previous.input.end);
+                        }
+                    }
+                    if edit.input.contains(&input) {
+                        // Edits to the right of this token left its input offset alone.
+                        for earlier in batches[..index].iter().rev() {
+                            let n = earlier.partition_point(|edit| edit.output.start <= input);
+                            if let Some(previous) = n.checked_sub(1).map(|i| &earlier[i]) {
+                                input = if input < previous.output.end {
+                                    let local = input - previous.output.start;
+                                    let mark = previous.marks.binary_search_by_key(&local, |&(at, _)| at)
+                                        .map_or(previous.input.start, |i| previous.marks[i].1);
+                                    if !previous.input.contains(&mark) {
+                                        let Some(original) = self.proc_input_offset(output) else { continue 'token };
+                                        input = original;
+                                        break;
+                                    }
+                                    mark
+                                } else {
+                                    previous.input.end + (input - previous.output.end)
+                                };
+                            }
+                        }
+                    } else if let Some(original) = self.proc_input_offset(output) {
+                        input = original;
+                    } else {
+                        continue;
+                    }
+                    resolved.push((input, output));
+                }
+            }
         }
         // Walk the original source in order even when a macro reordered its input tokens.
-        let mut resolved: Vec<_> = points.into_iter()
-            .filter_map(|output| Some((self.proc_input_offset(output)?, output)))
-            .collect();
         resolved.sort_unstable();
         let mut previous = 0;
         let mut pos = crate::parse::Pos { line: 1, col: 0 };
@@ -6169,6 +6222,31 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn 
 
 #[cfg(test)]
 mod env_tests {
+    #[test]
+    fn batched_proc_locations_match_nested_input_lookup() {
+        let source = "abcdefghij\nκλmnopqrstu\nvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let mut origins = super::ExpansionOrigins::default();
+        origins.record_proc_inputs(vec![(0, 23), (4, 25)]);
+        origins.record(23, 4, 6);
+        origins.record_proc_inputs(vec![(1, 11), (5, 15)]);
+        origins.record(11, 8, 7);
+        origins.record_proc_inputs(vec![(0, 2)]);
+        origins.record(2, 1, 3);
+        origins.record_proc_inputs(vec![(1, 14), (2, 18), (3, 19)]);
+        origins.record(12, 9, 4);
+        origins.record(6, 0, 3);
+        origins.record(28, 2, 0);
+
+        let expected: Vec<_> = (0..source.len() + 10).filter_map(|output| {
+            let input = origins.proc_input_offset(output)?;
+            if !source.is_char_boundary(input) { return None; }
+            let pos = crate::parse::pos_at(source, input, crate::parse::Pos { line: 1, col: 0 });
+            Some((output, pos.line, pos.col))
+        }).collect();
+        assert!(!expected.is_empty());
+        assert_eq!(origins.proc_locations(source), expected);
+    }
+
     use super::*;
 
     #[test]

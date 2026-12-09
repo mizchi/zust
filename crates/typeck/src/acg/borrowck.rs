@@ -251,6 +251,11 @@ pub struct Bk {
     /// what fills a hole is only what inference found, as with no annotation. Set with each hint_next of true (None
     /// where no annotation goes with it), and taken by what reads exp_hint when it is set
     pub hint_ann_next: Option<Ty>,
+    /// The hint (exp_hint, with its hint_ann_next) of the block being lowered: its tail is such an initializer too
+    /// (`let o = { Some(v) };`, an if's branch, a match's arm). Taken by block_stmts
+    pub block_hint: Option<Option<Ty>>,
+    /// With block_hint: not for a `&mut` place at the tail (a labeled block's `break 'a w` gave its type first)
+    pub block_hint_np: bool,
     /// The place the pattern being bound matches (the scrutinee, then its parts)
     pub pat_path: Option<BPlace>,
     /// The method call an operator was rewritten to (its address)
@@ -967,7 +972,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 /// The prelude's iterator and view types: raw pointers into what they were made from, so they hold the loan of it
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
-    "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
+    "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "DqIterMut", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
     "__LinkedListIter", "__VecDrain", "StrDrain",
 ];
 
@@ -3086,6 +3091,34 @@ fn pat_reads_ty(prog: &Program, p: &Pat, t: Option<Ty>) -> bool {
 }
 
 impl Cx<'_> {
+    /// The hint of the expression being lowered (Bk::exp_hint), taken: Some, with the annotation that goes with it,
+    /// where it is set
+    pub(crate) fn bk_take_hint(&mut self) -> Option<Option<Ty>> {
+        if std::mem::take(&mut self.bk.exp_hint) {
+            Some(self.bk.hint_ann_next.take())
+        } else {
+            None
+        }
+    }
+
+    /// A taken hint (bk_take_hint) for the next expression lowered: a branch's value is the `let`'s initializer too
+    pub(crate) fn bk_give_hint(&mut self, h: &Option<Option<Ty>>) {
+        self.bk_give_hint_to(h, true)
+    }
+
+    /// bk_give_hint; with `paths`, a `&mut` place given is moved too where the `let` has no annotation (or a bare
+    /// `_`): what it is coerced to is not known yet, `let r = if c { v } else { w };` moves v
+    pub(crate) fn bk_give_hint_to(&mut self, h: &Option<Option<Ty>>, paths: bool) {
+        if let Some(a) = h {
+            self.bk.hint_next = true;
+            self.bk.hint_ann_next = *a;
+            if paths && a.is_none_or(|t| t == Ty::Param(crate::program::HOLE)) {
+                self.bk.move_mut_next = true;
+                self.bk.move_mut_hint = true;
+            }
+        }
+    }
+
     pub(crate) fn bk_on(&self) -> bool {
         self.bk.on && self.inline_depth == 0
     }
@@ -6957,4 +6990,31 @@ impl Cx<'_> {
 /// (`__p0.0`)
 pub(crate) fn synthetic_param(name: &str) -> bool {
     name.strip_prefix("__p").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.trim_start_matches(|c: char| c.is_ascii_digit()).chars().next().is_none_or(|c| c == '.'))
+}
+
+/// A hint of an annotation with holes (`let o: Option<_> = ..`, not a bare `_`): the first branch that gives the type
+/// fills them, and the branches after it are checked against that (`if c { Some(w) } else { Some(v) }` reborrows v)
+pub(crate) fn hint_holed(h: &Option<Option<Ty>>) -> bool {
+    matches!(h, Some(Some(t)) if *t != Ty::Param(crate::program::HOLE))
+}
+
+/// A branch's value that gives no type to what the branches are coerced to (`None`, `{ None }`), or none at all
+/// (it diverges)
+pub(crate) fn gives_no_type(e: &Expr, t: Ty) -> bool {
+    let e = match strip_paren(e) {
+        Expr::Block(None, _, b) => match b.stmts.last() {
+            Some(crate::parse::Stmt::Expr(x, false)) => strip_paren(x),
+            _ => return t == Ty::Never,
+        },
+        e => e,
+    };
+    t == Ty::Never || matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "None" && p.segs[0].args.is_empty())
+}
+
+/// The value of a block that is the branch of an `if` (gives_no_type)
+pub(crate) fn block_gives_no_type(b: &crate::parse::Block, t: Ty) -> bool {
+    match b.stmts.last() {
+        Some(crate::parse::Stmt::Expr(x, false)) => gives_no_type(x, t),
+        _ => t == Ty::Never,
+    }
 }
