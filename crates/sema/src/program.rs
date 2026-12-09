@@ -16379,14 +16379,14 @@ impl Program {
 
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
-        let name = &self.names[id as usize];
-        let group = name.split('#').next().unwrap_or(name);
-        if let Some(inherent) = self.prelude_inherent_of_path(id, group, p, env) {
+        if let Some(inherent) = self.prelude_inherent_of_path(id, p, env) {
             return inherent;
         }
         if self.self_ty_groups.is_empty() {
             return id;
         }
+        let name = &self.names[id as usize];
+        let group = name.split('#').next().unwrap_or(name);
         if !self.self_ty_groups.contains(group) {
             return id;
         }
@@ -16420,14 +16420,16 @@ impl Program {
     /// stands for std's inherent fn (`impl __Radix for u32`), as rustc's path lookup takes an inherent fn before a
     /// trait's. Before, the fn indexed first, the program's, called itself (#1340). None where id is not such a fn, or
     /// the path's type is no number, bool, char or str
-    fn prelude_inherent_of_path(&self, id: u32, group: &str, p: &crate::parse::Path, env: &TyEnv) -> Option<u32> {
-        let overloads = self.overloads.get(group)?;
+    fn prelude_inherent_of_path(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> Option<u32> {
+        // (the cheap tests first: this runs for each path call)
         let sig = &self.sigs[id as usize];
-        if sig.impl_trait.is_none() || self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from) {
+        if !sig.self_ty.is_some_and(prim_standin_owner) || sig.impl_trait.is_none() || self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from) {
             return None;
         }
+        let name = &self.names[id as usize];
+        let overloads = self.overloads.get(name.split('#').next().unwrap_or(name))?;
         let owner = self.path_self(p, env)?;
-        if !(owner.is_int() || owner.is_float() || matches!(owner, Ty::Bool | Ty::Char | Ty::Str)) {
+        if !prim_standin_owner(owner) {
             return None;
         }
         // (and with the parameters of id: an inherent fn rustc's lookup would take for the same call, not one of several
@@ -16461,8 +16463,8 @@ impl Program {
     /// impl's of the program's (prelude_inherent_of_path, #1340)
     pub fn is_inherent_standin(&self, id: u32) -> bool {
         let sig = &self.sigs[id as usize];
-        self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)
-            && sig.self_ty.is_some_and(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str))
+        sig.self_ty.is_some_and(prim_standin_owner)
+            && self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)
             && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().starts_with("__"))
     }
 
@@ -18285,6 +18287,12 @@ fn visit_method_regions(
 /// trait's, where both are concrete (no type parameter, `Self` or projection) and neither the trait nor the methods
 /// have parameters of their own. The part rustc points at, for name_line: `f` the signature, `p{i}` the `i`th
 /// parameter's type, `r` the result's
+/// Whether t is a type the prelude stands in for std's inherent fns of by impls of its own `__` traits (a number, bool,
+/// char or str: prelude_inherent_of_path)
+fn prim_standin_owner(t: Ty) -> bool {
+    t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str)
+}
+
 fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: Option<&RImplSyn>, prelude_from: u32) -> Option<String> {
     if ds.has_self != ms.has_self || ds.params.len() != ms.params.len() {
         return None;
