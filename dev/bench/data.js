@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796831231667,
+  "lastUpdate": 1796831240356,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -246400,6 +246400,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 265.711,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "62c046cc681f7b8ad7694f0fbdf734fa8bfb72f8",
+          "message": "Region check part 125: reborrows through &mut locals, drains behind &mut references, str methods of Strings, write! through Deref (#1633)\n\nRegion check part 125: reborrows through &mut locals, drains behind &mut references, str methods of Strings, write! through Deref",
+          "timestamp": "2026-12-10T00:36:20+09:00",
+          "tree_id": "b28c4ee8d16fb18465e7fa09c94464ff3c8ea9f9",
+          "url": "https://github.com/mizchi/zust/commit/62c046cc681f7b8ad7694f0fbdf734fa8bfb72f8"
+        },
+        "date": 1796831239151,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.929,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.316,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.162,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 26.1,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.567,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.75,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.168,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 447.461,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 268.746,
             "unit": "MiB"
           }
         ]
