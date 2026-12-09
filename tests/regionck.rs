@@ -10982,3 +10982,67 @@ fn part123_break_values_held_until_stored() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (*s, *e, *e)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part124_values_reborrowed_through_reference_locals() {
+    // (`s.as_str()`, `s.first()` or `&s[..]` with s: `&T` reborrow `*s`, which keeps what s points to borrowed as long
+    // as the value is used: a `break`'s value or a block's tail that is used after the scope of what s borrows is gone is
+    // E0597, as one that borrows t directly. Not one that holds no reference (`s.len()`), nor of an outer local. Each as
+    // rustc 1.97)
+    const DEAD: &str = "`t` does not live long enough";
+    part118_cases(&[
+        ("fn f() { let o = loop { let t = String::new(); let s = &t; break s.as_str(); }; let _ = o.len(); }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let o = loop { let t = (1, String::new()); let (_, s) = &t; break s.as_str(); }; let _ = o.len(); }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let o = loop { let t = vec![1u8]; let s = &t; break s.first(); }; let _ = o; }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let o = 'a: { let t = vec![1u8]; let s = &t; break 'a &s[..]; }; let _ = o.len(); }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let o = { let t = String::new(); let s = &t; s.as_str() }; let _ = o.len(); }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let u = String::new(); let o = loop { let s = &u; break s.as_str(); }; let _ = o.len(); }\n", None, None),
+        ("fn f() { let o = loop { let t = vec![1u8]; let s = &t; break s.len(); }; let _ = o; }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part124_format_arguments_that_hold_references() {
+    // (format_args! holds a reference to each argument until the text is made, and so what the argument holds: a
+    // reference local (`r`, `*r`, `&&v`) or a method's result that borrows (`v.first()`, `v.last()`) keeps its referent
+    // borrowed while a later argument mutates it (E0502). Not a copy out of it (`r.len()` before), nor an iterator's
+    // items taken in turn (`it.next()` twice). Each as rustc 1.97)
+    const SHARED: &str = "cannot borrow `v` as mutable because it is also borrowed as immutable";
+    part118_cases(&[
+        ("fn f(mut v: Vec<u8>) { let r = &v; println!(\"{:?} {}\", r, { v.push(1); 1 }); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { let r = &v; println!(\"{:?} {}\", *r, { v.push(1); 1 }); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { println!(\"{:?} {}\", &&v, { v.push(1); 1 }); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { println!(\"{:?} {}\", v.first(), { v.push(1); 1 }); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { println!(\"{:?} {:?}\", v.last(), v.pop()); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { let r = &v; let n = r.len(); println!(\"{} {}\", n, { v.push(1); 1 }); }\n", None, None),
+        ("fn f(mut v: Vec<u8>) { let mut it = v.iter(); println!(\"{:?} {:?}\", it.next(), it.next()); v.push(1); }\n", None, None),
+        ("fn f(v: Vec<u8>) { println!(\"{:?} {}\", v.iter().max(), v.len()); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part124_write_destination_borrowed_for_the_arguments() {
+    // (`write!(d, ..)` is `d.write_fmt(format_args!(..))`: a two-phase `&mut` borrow of d, reserved while the arguments
+    // are evaluated (they may read d: `s.len()`) and taken once they are, while they are all still held. An argument
+    // that mutates d is E0499, one that is d E0502, as is a loan of d live there. An element of an overloaded index
+    // (`v[0]` of a Vec) is borrowed by `index_mut` before the arguments, of a slice or an array it is reserved. Each as
+    // rustc 1.97)
+    const TWICE: &str = "cannot borrow `s` as mutable more than once at a time";
+    const SHARED: &str = "cannot borrow `s` as mutable because it is also borrowed as immutable";
+    const ELEM: &str = "cannot borrow `a[..]` as mutable because it is also borrowed as immutable";
+    const USE: &str = "cannot use `v` because it was mutably borrowed";
+    let w = "use std::fmt::Write;\n";
+    let cases = [
+        (format!("{w}fn f(mut s: String, t: String) {{ let _ = write!(s, \"{{}} {{}}\", t, {{ s.push('a'); 1 }}); }}\n"), Some((2, TWICE))),
+        (format!("{w}fn f(mut s: String) {{ let _ = write!(s, \"{{}}\", s); }}\n"), Some((2, SHARED))),
+        (format!("{w}fn f(mut s: String) {{ let r = &s; let _ = write!(s, \"x\"); let _ = r.len(); }}\n"), Some((2, SHARED))),
+        (format!("{w}fn f(mut a: [String; 2]) {{ let _ = write!(a[0], \"{{}}\", a[1]); }}\n"), Some((2, ELEM))),
+        (format!("{w}fn f(v: &mut Vec<String>) {{ let _ = write!(v[0], \"{{}}\", v.len()); }}\n"), Some((2, USE))),
+        (format!("{w}fn f(mut s: String) {{ let _ = write!(s, \"{{}}\", s.len()); }}\n"), None),
+        (format!("{w}fn f(s: &mut String, t: &str) {{ let _ = write!(s, \"{{}}{{}}\", t, s.len()); }}\n"), None),
+        (format!("{w}fn f(v: &mut [String]) {{ let _ = write!(v[0], \"{{}}\", v.len()); }}\n"), None),
+        (format!("{w}fn f(f: &mut std::fmt::Formatter<'_>, x: u8) -> std::fmt::Result {{ write!(f, \"{{}} {{}}\", x, f.alternate()) }}\n"), None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}
