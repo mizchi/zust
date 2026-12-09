@@ -177,6 +177,22 @@ fn writes_boxed_slice(src: &str) -> bool {
 }
 
 /// Whether an argument to a text method could be a collection of characters.
+/// Whether some `.split(..)` may take a separator that is not a char: `s.split("ab")`, and so in a macro's expansion,
+/// whose tokens are spaced (`part0 . split ("[{" )`, tracing-subscriber's directives in a `feature! { .. }`)
+fn may_split_by_str(src: &str) -> bool {
+    let b = src.as_bytes();
+    src.match_indices("split").any(|(i, name)| {
+        if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') || !src[..i].trim_end().ends_with('.') {
+            return false;
+        }
+        let after = &src[i + name.len()..];
+        if after.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+            return false;
+        }
+        after.trim_start().strip_prefix('(').is_some_and(|arg| !arg.trim_start().starts_with('\''))
+    })
+}
+
 fn may_use_char_set(src: &str, method: &str) -> bool {
     src.match_indices(method).any(|(i, name)| {
         if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
@@ -201,6 +217,14 @@ fn may_use_char_set(src: &str, method: &str) -> bool {
         }
         true
     })
+}
+
+#[cfg(test)]
+#[test]
+fn str_separators_are_seen_in_spaced_expansions() {
+    assert!(may_split_by_str(r#"fn f(s: &str) { s.split("ab"); }"#));
+    assert!(may_split_by_str(r#"part0 . split ("[{" )"#));
+    assert!(!may_split_by_str("fn f(s: &str) { s.split(','); s  .  split  (  '='  ) ; s.split_at(1); split(x); }"));
 }
 
 #[cfg(test)]
@@ -2909,9 +2933,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["chars", "Iterator", "next"]);
     }
     // `s.split("ab")` (a separator that is not a char)
-    if need.contains("split")
-        && sc.any_pre("split_str", &[".split("], &|user_src: &str| user_src.match_indices(".split(").any(|(i, m)| user_src.as_bytes().get(i + m.len()) != Some(&b'\'')))
-    {
+    if need.contains("split") && sc.any_pre("split_str", &[".split(", "split ("], &may_split_by_str) {
         need.extend(["__exr_str_split_str", "Iterator"]);
     }
     if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &|src| may_use_char_set(src, "split")) {
