@@ -5308,13 +5308,23 @@ impl Cx<'_> {
             // (the body borrows uniquely only through the `&mut` p is (`s.put(x)`, `foo(x)` with `x: &mut u32`): the
             // capture is of `*x`, which borrowing mutably needs no `mut x`)
             if !move_kw && *mode == CapMode::Use && !by_move {
-                if let Some(q) = muts.iter().find(|q| unique(q) && q.local == p.local && q.proj.len() == p.proj.len() + 1 && q.proj.starts_with(&p.proj)) {
+                // (or a `&mut self` method called on a place through it, `tool.args.push(x)` beside `f(tool)` where a
+                // `&Tool` is expected (cc's `push_if_supported`): the unique borrow is of `*tool` too)
+                let through = |q: &&BPlace| q.local == p.local && q.proj.len() > p.proj.len() && q.proj.starts_with(&p.proj) && q.proj[p.proj.len()] == Proj::Deref(false);
+                let q = muts.iter().find(|q| unique(q) && q.local == p.local && q.proj.len() == p.proj.len() + 1 && q.proj.starts_with(&p.proj)).cloned().or_else(|| {
+                    matches!(*pt, Some(Ty::Ref(true, _))).then(|| calls.iter().find(through)).flatten().map(|_| {
+                        let mut d = p.clone();
+                        d.proj.push(Proj::Deref(false));
+                        d
+                    })
+                });
+                if let Some(q) = q {
                     if !muts.iter().chain(&calls).any(|r| r.local == p.local && r.proj.len() <= p.proj.len() && overlap(r, p)) {
                         *pt = match *pt {
                             Some(Ty::Ref(_, i)) => Some(*i),
                             _ => None,
                         };
-                        *p = q.clone();
+                        *p = q;
                     }
                 }
             }

@@ -67,7 +67,9 @@ impl Cx<'_> {
                 _ => Some(mcall(paren(arg), "iter", vec![])),
             },
             // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
-            Some(Ty::Array(..)) if move_array => Some(mcall(super::vec_from(paren(arg)), "into_iter", vec![])),
+            // (the array itself evaluated first, below: a copy of it would lose what the type inference gave its
+            // elements, `v.extend([OsString::from("-i"), path.join("x").into()])` (cc))
+            Some(Ty::Array(..)) if move_array => Some(mcall(super::vec_from(path_expr("__exr_arr")), "into_iter", vec![])),
             Some(Ty::Array(..)) if matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque") => {
                 Some(mcall(path_expr("__exr_arr"), "into_iter", vec![]))
             }
@@ -78,7 +80,7 @@ impl Cx<'_> {
         self.scopes.push(vec![]);
         // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
         match (at, strip_paren(arg)) {
-            (Some(Ty::Array(..)), _) if !move_array => {
+            (Some(Ty::Array(..)), _) => {
                 let (v, t) = self.expr(arg, None)?;
                 self.bind("__exr_arr".into(), t, v);
             }
