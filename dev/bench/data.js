@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796822035935,
+  "lastUpdate": 1796822043702,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -245032,6 +245032,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 265.445,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "db4dcc6ca2b81f13f01ab5ebd7431b9597ef905f",
+          "message": "Infer integer comparison literals from generic impls (#1625)\n\n* Infer integer comparison literals from generic impls\n\n* Try applicable overloads during comparison dispatch\n\nInclude comparison methods with an overload suffix. Use the normal instance validator to skip candidates whose bounds fail, keeping the first bound diagnostic if no candidate applies.\n\n* Collect comparison overloads from their existing groups",
+          "timestamp": "2026-12-09T21:54:14+09:00",
+          "tree_id": "1dbef062f60c008ec08eaf4412f4ac90838d9e4b",
+          "url": "https://github.com/mizchi/zust/commit/db4dcc6ca2b81f13f01ab5ebd7431b9597ef905f"
+        },
+        "date": 1796822042665,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.185,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.563,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.506,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 34.956,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.925,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.056,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.831,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 510.476,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 265.27,
             "unit": "MiB"
           }
         ]
