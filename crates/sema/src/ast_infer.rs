@@ -1237,6 +1237,13 @@ impl Inf<'_> {
     /// reconnect the selected associated type to their inference variables.
     fn opaque_assoc_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
         let root = self.find(var);
+        if tr == "Deref" && trait_args.is_empty() && name == "Target" && !self.prog.user_traits.contains(tr) {
+            match self.shape[root as usize] {
+                Some(Shape::Ref(_, target) | Shape::Bx(target)) => return Some(target),
+                Some(Shape::Known(Ty::Ref(_, target) | Ty::Box(target))) => return Some(self.known(*target)),
+                _ => {}
+            }
+        }
         let mut params = Vec::new();
         let receiver = match self.shape[root as usize]? {
             Shape::Adt(base, start, len) => {

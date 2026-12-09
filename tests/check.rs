@@ -8142,6 +8142,33 @@ fn rest_patterns_are_checked_in_their_enclosing_pattern() {
 }
 
 #[test]
+fn opaque_deref_targets_constrain_inference_and_report_mismatches() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "use std::ops::Deref;\n";
+    for item in [
+        "fn f() -> impl Deref<Target = u16> { &1u32 }",
+        "fn f() -> impl Deref<Target = u16> { Box::new(1u32) }",
+        "trait Trait { fn f(&self) -> impl Deref<Target = u16> { &1u32 } }",
+    ] {
+        let src = format!("{prefix}{item}\nfn main() {{}}");
+        let diagnostics = check(&src);
+        assert_eq!(diagnostics.len(), 1, "{src}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("Deref>::Target == u16") && diagnostics[0].msg.ends_with("(E0271)"), "{diagnostics:?}");
+    }
+    for item in [
+        "fn f() -> impl Deref<Target = u16> { &1 }",
+        "fn f() -> impl Deref<Target = u16> { Box::new(1) }",
+        "trait Trait { fn f(&self) -> impl Deref<Target = u16> { &1 } }",
+        "fn f<T>(value: T) -> impl Deref<Target = T> { Box::new(value) }",
+    ] {
+        let src = format!("{prefix}{item}\nfn main() {{}}");
+        let diagnostics = check(&src);
+        assert!(diagnostics.is_empty(), "{src}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn generic_return_types_treat_unbound_projections_as_rigid() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for source in [
