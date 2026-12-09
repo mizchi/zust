@@ -573,7 +573,11 @@ impl Cx<'_> {
                 match source {
                     borrowck::Src::Loan(index) if index as usize >= first_loan => {
                         let loan = &self.bk.loans[index as usize];
-                        if loan.mutable && (loan.place == place || aliases.contains(&loan.place.local)) {
+                        // (the vector's place, or what it points to: `v.drain(..)` with v: `&mut Vec<T>` borrows `*v`)
+                        let of_vector = loan.place.local == place.local
+                            && loan.place.proj.starts_with(&place.proj)
+                            && loan.place.proj[place.proj.len()..].iter().all(|p| matches!(p, borrowck::Proj::Deref(_)));
+                        if loan.mutable && (of_vector || aliases.contains(&loan.place.local)) {
                             continue;
                         }
                     }

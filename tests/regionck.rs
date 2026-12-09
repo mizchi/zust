@@ -11046,3 +11046,91 @@ fn part124_write_destination_borrowed_for_the_arguments() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part125_values_reborrowed_through_mut_reference_locals() {
+    // (a `break`'s value or a block's tail that reborrows through a `&mut` local (`let s = &mut t; break
+    // s.as_mut_str();`) keeps what s borrows borrowed while it is used, as through a shared one (part 124). Each as
+    // rustc 1.97)
+    const DEAD: &str = "`t` does not live long enough";
+    const USE: &str = "cannot use `t` because it was mutably borrowed";
+    part118_cases(&[
+        ("fn f() { let o = loop { let mut t = String::new(); let s = &mut t; break s.as_mut_str(); }; let _ = o.len(); }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let o = { let mut t = vec![1u8]; let s = &mut t; s.first_mut() }; let _ = o; }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let o = 'a: { let mut t = [1u8; 2]; let s = &mut t; break 'a &mut s[0]; }; *o = 1; }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let o = loop { let mut t = vec![1u8]; let s = &mut t; break s.iter_mut().next(); }; let _ = o; }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let o = loop { let mut t = (1u8, String::new()); let (_, s) = &mut t; break s.as_mut_str(); }; let _ = o.len(); }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let mut t = String::new(); let o = { let s = &mut t; s.as_mut_str() }; t.push('a'); let _ = o.len(); }\n", Some((1, USE)), Some((1, USE))),
+        ("fn f() { let mut u = String::new(); let o = loop { let s = &mut u; break s.as_mut_str(); }; let _ = o.len(); }\n", None, None),
+        ("fn f() { let o = loop { let mut t = vec![1u8]; let s = &mut t; break s.len(); }; let _ = o; }\n", None, None),
+        ("fn f(v: &mut Vec<u8>) -> &mut u8 { let o = loop { let s = &mut *v; break s.last_mut().unwrap(); }; o }\n", None, None),
+        ("fn f(v: &mut Vec<u8>) { let o = { let s = &mut *v; s.first_mut() }; let _ = o; v.push(1); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part125_drains_of_vectors_behind_mut_references() {
+    // (collecting or partitioning a drain ends its `&mut` borrow of the vector, of `*v` with v: `&mut Vec<T>` too: what
+    // the result holds is what the elements do. A drain or an iterator still used is a borrow. Each as rustc 1.97)
+    const USE: &str = "cannot use `v` because it was mutably borrowed";
+    const SHARED: &str = "cannot borrow `*v` as mutable because it is also borrowed as immutable";
+    part118_cases(&[
+        ("fn f(v: &mut Vec<&str>) -> usize { let o: Vec<_> = v.drain(..).collect(); *v = Vec::new(); o.len() }\n", None, None),
+        ("fn f(v: &mut Vec<&str>) -> usize { let (a, b): (Vec<_>, Vec<_>) = v.drain(..).partition(|s| s.len() > 1); *v = a; b.len() }\n", None, None),
+        ("fn f<'a>(v: &mut Vec<&'a str>) -> Vec<&'a str> { let o = v.drain(..).collect(); *v = Vec::new(); o }\n", None, None),
+        ("fn f(v: &mut Vec<&str>) -> usize { let o: Vec<&str> = v.drain(..).collect(); v.push(\"a\"); o.len() + v.len() }\n", None, None),
+        ("fn f(v: &mut &mut Vec<u8>) { let o: Vec<u8> = v.drain(..).collect(); v.push(1); let _ = o; }\n", None, None),
+        ("struct S<'a> { b: Vec<&'a str> }\nimpl<'a> S<'a> { fn f(&mut self) -> usize { let o: Vec<_> = self.b.drain(..).collect(); self.b = Vec::new(); o.len() } }\n", None, None),
+        ("fn f(v: &mut Vec<u8>) { let d = v.drain(..); v.push(1); drop(d); }\n", Some((1, USE)), Some((1, USE))),
+        ("fn f(v: &mut Vec<u8>) -> usize { let o: Vec<&u8> = v.iter().collect(); v.clear(); o.len() }\n", Some((1, SHARED)), Some((1, SHARED))),
+    ]);
+}
+
+#[test]
+fn part125_str_methods_of_strings_hold_their_borrow() {
+    // (`s.trim()` of a String is `s.as_str().trim()`: a result that holds references holds the loan of s, and any str
+    // method's does, as a format argument held while a later one clears s (E0502) and as a `break`'s value or a
+    // block's tail (E0597). A result that holds none (`s.trim().len()`, `.to_string()`) holds nothing. Each as rustc
+    // 1.97)
+    const SHARED: &str = "cannot borrow `s` as mutable because it is also borrowed as immutable";
+    const DEAD: &str = "`s` does not live long enough";
+    part118_cases(&[
+        ("fn f() { let mut s = String::from(\" a \"); println!(\"{} {:?}\", s.trim(), s.clear()); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f() { let mut s = String::from(\" a \"); println!(\"{} {:?}\", s.as_str().trim(), s.clear()); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f() { let mut s = String::from(\" a \"); println!(\"{:?} {:?}\", s.split(' ').next(), s.clear()); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f() { let mut s = String::from(\" a \"); println!(\"{} {:?}\", s.trim_start(), s.clear()); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f() { let mut s = String::from(\" a \"); println!(\"{:?} {:?}\", s.strip_prefix(' '), s.clear()); }\n", Some((1, SHARED)), Some((1, SHARED))),
+        ("fn f() { let o = loop { let s = String::from(\" a \"); break s.as_str().trim(); }; let _ = o; }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let ws: Vec<&str> = { let s = String::from(\"a b\"); s.split(' ').collect() }; let _ = ws; }\n", Some((1, DEAD)), Some((1, DEAD))),
+        ("fn f() { let mut s = String::from(\" a \"); println!(\"{} {}\", s.trim(), s.len()); }\n", None, None),
+        ("fn f() { let mut s = String::from(\" a \"); println!(\"{} {:?}\", s.trim().to_string(), s.clear()); }\n", None, None),
+        ("fn f() { let mut s = String::from(\" a \"); println!(\"{} {}\", s.trim().len(), { s.clear(); 0 }); }\n", None, None),
+        ("fn f() { let o = loop { let s = String::from(\" a \"); break s.trim().len(); }; let _ = o; }\n", None, None),
+        ("fn f() { let ws: Vec<String> = { let s = String::from(\"a b\"); s.split(' ').map(|w| w.to_string()).collect() }; let _ = ws; }\n", None, None),
+        ("fn f(input: &str) { let first = loop { let line = input.trim(); break line.split(',').next(); }; let _ = first; }\n", None, None),
+        // (a str method of a String in a program that formats nothing: its `as_str`)
+        ("fn f() { let s = String::new(); let _ = s.trim(); let _ = s.split(',').count(); let _ = s.contains(\"a\"); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part125_write_into_a_writer_through_deref() {
+    // (`write!(d, ..)` is `d.write_fmt(..)`, whose method call derefs d to what writes: a `RefMut<String>`, a
+    // `MutexGuard<String>`, a `Box<String>`, a type of the program's with `DerefMut<Target = String>`, through a `&mut`
+    // too. A Box that is not `mut` is E0596. Each as rustc 1.97)
+    const NOT_MUT: &str = "as `b` is not declared as mutable";
+    let w = "use std::fmt::Write;\n";
+    let g = "struct G(String);\nimpl std::ops::Deref for G { type Target = String; fn deref(&self) -> &String { &self.0 } }\nimpl std::ops::DerefMut for G { fn deref_mut(&mut self) -> &mut String { &mut self.0 } }\n";
+    let cases = [
+        (format!("{w}fn f(c: &std::cell::RefCell<String>, n: u8) {{ let _ = write!(c.borrow_mut(), \"{{}}\", n); }}\n"), None),
+        (format!("{w}fn f(c: &std::cell::RefCell<String>) {{ let _ = write!(c.borrow_mut(), \"{{}}\", c.borrow().len()); }}\n"), None),
+        (format!("{w}fn f(m: &std::sync::Mutex<String>) {{ let _ = write!(m.lock().unwrap(), \"x\"); }}\n"), None),
+        (format!("{w}fn f(mut b: Box<String>) -> String {{ let _ = write!(b, \"{{}}\", 1); *b }}\n"), None),
+        (format!("{w}fn f(b: &mut Box<String>) {{ let _ = write!(b, \"{{}}\", 1); }}\n"), None),
+        (format!("{w}fn f(c: &std::cell::RefCell<String>) {{ let mut g = c.borrow_mut(); let _ = write!(&mut g, \"x\"); let _ = write!(g, \"y\"); }}\n"), None),
+        (format!("{w}{g}fn f(mut g: G) -> String {{ let _ = writeln!(g, \"x\"); g.0 }}\n"), None),
+        (format!("{w}fn f() {{ let b = Box::new(String::new()); let _ = write!(b, \"{{}}\", 1); }}\n"), Some((2, NOT_MUT))),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}

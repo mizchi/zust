@@ -359,7 +359,8 @@ impl Cx<'_> {
             if args.is_empty() {
                 return err(span, format!("`{name}!` needs a destination"));
             }
-            Some(args.remove(0))
+            let d = args.remove(0);
+            Some(self.fmt_deref_dest(d))
         } else {
             None
         };
@@ -906,6 +907,40 @@ impl Cx<'_> {
             self.bk_call_temps_end(t0);
         }
         r
+    }
+
+    /// The destination of `write!(d, ..)` with d of a type that writes nothing itself but derefs mutably to one that
+    /// does (a `RefMut<String>`, a guard of the program's): `&mut *d`, as rustc's method call `d.write_fmt(..)` reaches
+    /// the writer through `deref_mut`. d is not evaluated twice (`write!(c.borrow_mut(), ..)`)
+    fn fmt_deref_dest<'e>(&mut self, d: &'e Expr) -> &'e Expr {
+        let (fty, sty) = (self.formatter_ty().ok(), self.string_ty().ok());
+        let writes = |cx: &Self, t: Ty| {
+            Some(t) == fty
+                || Some(t) == sty
+                || matches!(t, Ty::Struct(s) if cx.prog.method(s, "write_str").is_some())
+                || cx.prog.trait_fn_for("Write", "write_fmt", t).is_some()
+        };
+        // (through a `&mut` too: `write!(b, ..)` of a `b: &mut Box<String>` is `&mut **b`)
+        let (ty, by_ref) = match self.peek(d) {
+            Some(Ty::Ref(true, inner)) => (Some(*inner), true),
+            t => (t, false),
+        };
+        let target = match ty {
+            // (a Box's: `write!(b, ..)` of a `Box<String>`)
+            Some(Ty::Box(inner)) => Some(*inner),
+            Some(t @ Ty::Struct(sid)) if !writes(self, t) && self.prog.method(sid, "deref_mut").is_some() => self.deref_target(sid),
+            _ => None,
+        };
+        match target {
+            Some(target) if writes(self, target) => {
+                let mut place = d.clone();
+                for _ in 0..1 + by_ref as usize {
+                    place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                }
+                self.keep_expr(Expr::Ref(true, Box::new(place)))
+            }
+            _ => d,
+        }
     }
 
     /// The destination of `write!(d, ..)`, a place: the reservation of its two-phase `&mut` borrow (of d, or of `*d` with

@@ -2933,6 +2933,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if found.iter().any(|f| matches!(*f, "__exr_str_to_ascii_lowercase" | "__exr_str_to_ascii_uppercase" | "__exr_str_to_lowercase" | "__exr_str_to_uppercase")) {
         need.extend(["String", "as_str"]);
     }
+    // (a str method of a String that String has not (`s.trim()`, `s.split(',')`): acg calls it on `s.as_str()`, which
+    // nothing else may need in a program that formats nothing)
+    if need.contains("String")
+        && (found.iter().any(|f| f.starts_with("__exr_str_"))
+            || ["split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains", "find", "chars"].iter().any(|n| need.contains(*n)))
+    {
+        need.insert("as_str");
+    }
     need.extend(found);
     if iter_helper {
         need.extend(["chars", "Iterator", "next"]);
