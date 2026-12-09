@@ -1562,6 +1562,7 @@ type OriginMarks = Vec<(usize, OriginMark)>;
 struct SpanTranscription<'a> {
     template: Context,
     input: &'a dyn Fn(usize) -> TokenOrigin,
+    proc_input: Option<&'a dyn Fn(usize) -> Option<usize>>,
 }
 
 struct DefinitionEditions<'a> {
@@ -1591,6 +1592,9 @@ impl DefinitionEditions<'_> {
                 None => {}
             }
             self.marks.push((offset, OriginMark::Token(origin)));
+            if let Some(input) = spans.proc_input.and_then(|locate| locate(at)) {
+                self.marks.push((offset, OriginMark::ProcInput(input)));
+            }
         }
     }
 }
@@ -4528,10 +4532,18 @@ fn expand_joined(
                             template_context = origins.spans.as_mut().map(|spans| spans.expansion(r.edition, r.external));
                             let input_edition = |at| origin_at(&origins, args_start + at).0;
                             let input_span = |at| origins.spans.as_ref().unwrap().at(args_start + at);
+                            let proc_input = |at| {
+                                let input = args_start + at;
+                                origins.proc_input_offset(input).map(|_| input)
+                            };
                             let mut editions = (!macro_editions.is_empty() || template_context.is_some()).then(|| DefinitionEditions {
                                 template: r.edition,
                                 input: &input_edition,
-                                spans: template_context.map(|template| SpanTranscription { template, input: &input_span }),
+                                spans: template_context.map(|template| SpanTranscription {
+                                    template,
+                                    input: &input_span,
+                                    proc_input: (!origins.proc_inputs.is_empty()).then_some(&proc_input as &dyn Fn(usize) -> Option<usize>),
+                                }),
                                 marks: Vec::new(),
                             });
                             transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"))?;
@@ -4994,8 +5006,9 @@ impl ExpansionOrigins {
         }
     }
 
-    fn record_proc_inputs(&mut self, marks: Vec<(usize, usize)>) {
+    fn record_proc_inputs(&mut self, mut marks: Vec<(usize, usize)>) {
         if !marks.is_empty() {
+            marks.dedup_by_key(|(output, _)| *output);
             self.proc_inputs.push((self.edits.len(), marks));
         }
     }
@@ -5055,13 +5068,21 @@ impl ExpansionOrigins {
             let marks = inputs.next_if(|(edit, _)| *edit == index).into_iter().flat_map(|(_, marks)| marks);
             points.splice(first..end, marks.map(|&(output, _)| start + output));
         }
-        let lines: Vec<_> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
-        points.into_iter().filter_map(|output| {
-            let input = self.proc_input_offset(output)?;
-            let line = lines.partition_point(|&at| at <= input);
-            let col = source.get(lines[line - 1]..input)?.chars().count() as u32;
-            Some((output, line as u32, col))
-        }).collect()
+        // Walk the original source in order even when a macro reordered its input tokens.
+        let mut resolved: Vec<_> = points.into_iter()
+            .filter_map(|output| Some((self.proc_input_offset(output)?, output)))
+            .collect();
+        resolved.sort_unstable();
+        let mut previous = 0;
+        let mut pos = crate::parse::Pos { line: 1, col: 0 };
+        let mut locations: Vec<_> = resolved.into_iter().filter_map(|(input, output)| {
+            let between = source.get(previous..input)?;
+            pos = crate::parse::pos_at(between, between.len(), pos);
+            previous = input;
+            Some((output, pos.line, pos.col))
+        }).collect();
+        locations.sort_unstable_by_key(|&(output, _, _)| output);
+        locations
     }
 
     fn strip_cfg(&mut self, text: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {

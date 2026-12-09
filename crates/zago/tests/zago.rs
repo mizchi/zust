@@ -1033,6 +1033,7 @@ pub fn forward_derive(item: TokenStream) -> TokenStream {
     for (source, file, position, message) in [
         ("fn main() {\n    let _value = pm::forward!{\n        missing\n    };\n}\n", "src/main.rs", "3:9", unresolved),
         ("#[pm::forward_attr]\nfn main() {\n    let _value = pm::forward!{\n        missing\n    };\n}\n", "src/main.rs", "4:9", unresolved),
+        ("macro_rules! id { ($x:ident) => { $x }; }\n#[pm::forward_attr]\nfn main() {\n    let _value = id!(\n        missing\n    );\n}\n", "src/main.rs", "5:9", unresolved),
         ("mod reported;\nfn main() {}\n", "src/reported.rs", "3:9", unresolved),
         ("#[pm::forward_attr]\nfn main() {\n    let _value: bool = 42;\n}\n", "src/main.rs", "3:24", "mismatched types"),
     ] {
