@@ -4337,6 +4337,26 @@ impl Cx<'_> {
         self.bk.discard_temps.push(id);
     }
 
+    /// What e's value holds directly (bk_direct), and what the shared reference locals it reborrows through hold: the
+    /// loan of `*s` that `s.as_str()`, `s.first()` or `&s[..]` makes with s: `&String` is rooted at s, not at what s
+    /// points to, which a reborrow keeps borrowed as long as it is used (`let o = loop { let t = ..; let s = &t; break
+    /// s.as_str(); };` is E0597). (Not through a `&mut` local: the prelude's adapters take a result to hold what their
+    /// receiver holds, which a `&mut` receiver's `drain(..).collect()` does not)
+    pub(crate) fn bk_direct_through(&self, e: &Expr, out: &mut Vec<Src>) {
+        let n0 = out.len();
+        self.bk_direct(e, out);
+        for k in n0..out.len() {
+            let Src::Loan(l) = out[k] else { continue };
+            let p = &self.bk.loans[l as usize].place;
+            if p.proj.iter().any(|x| matches!(x, Proj::Shr)) && self.bk.locals[p.local as usize].refs {
+                let s = Src::Local(p.local);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+
     /// The tail e of the block blk, whose value (of type t) may hold references: what it holds directly through the
     /// block's locals is kept in a hidden local, which lives with the enclosing block's locals and stands for the
     /// block's value after it (bk_direct): `let r = { let x = 1; let y = &x; y };` used after is E0597
@@ -4345,7 +4365,7 @@ impl Cx<'_> {
             return;
         }
         let mut d = vec![];
-        self.bk_direct(e, &mut d);
+        self.bk_direct_through(e, &mut d);
         if d.is_empty() {
             return;
         }
@@ -4365,7 +4385,7 @@ impl Cx<'_> {
             return;
         }
         let mut d = vec![];
-        self.bk_direct(e, &mut d);
+        self.bk_direct_through(e, &mut d);
         if d.is_empty() {
             return;
         }
