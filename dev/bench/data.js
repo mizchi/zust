@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796792873965,
+  "lastUpdate": 1796794439291,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -168698,6 +168698,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.818,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3eb35ab082fd1921b3642150fa07ce0c7e0cb21d",
+          "message": "Rc / Arc Default: a new box, not a zero-filled pointer (#1338) (#1609)\n\n* Rc / Arc Default: a new box, not a zero-filled pointer (#1338)\n\nDefault::default() of an Rc<T> or Arc<T> fell to the default glue, which\nzero-fills a type with no Default impl of its own: a clone or a read then\nwent through a null pointer (futures' LocalPool::new crashed at start).\nThe prelude now has std's impl<T: Default> Default for Rc<T> / Arc<T>,\nselected with the Default trait's declaration when Rc or Arc meets a\ndefault call.\n\nThe collections whose default is their empty, all-zero value (VecDeque,\nHashSet, BTreeMap, BTreeSet) now count as Default, and Cell<T> does when\nT does, so RefCell<VecDeque<_>> and Rc<RefCell<..>> meet the impls'\nT: Default bound.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* realworld async app: the crash at start is fixed (#1338)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* prelude: Rc / Arc's Default impl only with the trait's declaration\n\nA default another prelude item names (HashMap's with_hasher) brought the\nimpl without the Default trait: 'cannot find trait Default'.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T05:23:16Z",
+          "tree_id": "9d0d39866a86f0cc43682d578d73a4c9c6c80ca3",
+          "url": "https://github.com/mizchi/zust/commit/3eb35ab082fd1921b3642150fa07ce0c7e0cb21d"
+        },
+        "date": 1796794435569,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 153.966,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.744,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 21.352,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 46.274,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 30.254,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 323.82,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.387,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.101,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 808.865,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 680.135,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.814,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 81.619,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 227.542,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.223,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.18,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.012,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 627.709,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3995.016,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 51.661,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 105.512,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 39.136,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.687,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.858,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 187.988,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 41.144,
             "unit": "ms"
           }
         ]
