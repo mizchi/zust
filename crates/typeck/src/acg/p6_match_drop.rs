@@ -2590,9 +2590,11 @@ impl Cx<'_> {
                     let saved = self.bk_pat_field(deref, None, &fname);
                     let rs = self.rg_pat_field(p.ty(), None, fi);
                     let fp = self.field_place(p, fty, off)?;
-                    let saved_sources = if fi == 0 && !deref && matches!(sub, Pat::Ident(false, _, _, None))
-                        && let (Some(loan), Some(sources)) = (first_receiver, &mut self.bk.bind_srcs)
+                    let saved_sources = if !deref && matches!(sub, Pat::Ident(false, _, _, None))
+                        && let (Some((loan, free)), Some(sources)) = (&first_receiver, &mut self.bk.bind_srcs)
+                        && free.contains(&fi)
                     {
+                        let loan = *loan;
                         let saved = sources.clone();
                         sources.retain(|source| *source != borrowck::Src::Loan(loan));
                         Some(saved)

@@ -8120,6 +8120,22 @@ impl Cx<'_> {
                 return self.expr(e, expected);
             }
         }
+        // `Into::<U>::into(x)` / `<S as Into<U>>::into(x)` (ruzstd's `<NonZeroUsize as Into<usize>>::into(x)`): `x.into()`
+        // to U, the target the trait's argument names
+        if let (Expr::Path(q, p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, m] = p.segs.as_slice()
+            && tr.name == "Into" && m.name == "into" && m.args.is_empty()
+            && let [crate::parse::GArg::Ty(u)] = tr.args.as_slice()
+            && self.lookup("Into").is_none() && !self.prog.tdb.user.contains("Into")
+            && let Ok(ut) = self.parse_ty(u)
+            && !self.prog.has_param(ut)
+            && q.as_deref().is_none_or(|q| self.parse_ty(q).is_ok_and(|qt| self.peek(x).is_none_or(|xt| xt == qt)))
+        {
+            let e = self.keep_expr(mcall(x.clone(), "into", vec![]));
+            self.explicit_traits.insert(e as *const Expr as usize, "Into".to_string());
+            self.lets.insert(e as *const Expr as usize, ut);
+            return self.expr(e, Some(ut));
+        }
         // `From::from(x)` to an expected type T: `T::from(x)`; `Into::into(x)`: `x.into()`
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
             let n = p.segs.len();
