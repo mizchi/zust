@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796794453554,
+  "lastUpdate": 1796794460994,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -393401,6 +393401,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui run-pass passing",
             "value": 2176,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1666,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6222,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3eb35ab082fd1921b3642150fa07ce0c7e0cb21d",
+          "message": "Rc / Arc Default: a new box, not a zero-filled pointer (#1338) (#1609)\n\n* Rc / Arc Default: a new box, not a zero-filled pointer (#1338)\n\nDefault::default() of an Rc<T> or Arc<T> fell to the default glue, which\nzero-fills a type with no Default impl of its own: a clone or a read then\nwent through a null pointer (futures' LocalPool::new crashed at start).\nThe prelude now has std's impl<T: Default> Default for Rc<T> / Arc<T>,\nselected with the Default trait's declaration when Rc or Arc meets a\ndefault call.\n\nThe collections whose default is their empty, all-zero value (VecDeque,\nHashSet, BTreeMap, BTreeSet) now count as Default, and Cell<T> does when\nT does, so RefCell<VecDeque<_>> and Rc<RefCell<..>> meet the impls'\nT: Default bound.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* realworld async app: the crash at start is fixed (#1338)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* prelude: Rc / Arc's Default impl only with the trait's declaration\n\nA default another prelude item names (HashMap's with_hasher) brought the\nimpl without the Default trait: 'cannot find trait Default'.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T05:23:16Z",
+          "tree_id": "9d0d39866a86f0cc43682d578d73a4c9c6c80ca3",
+          "url": "https://github.com/mizchi/zust/commit/3eb35ab082fd1921b3642150fa07ce0c7e0cb21d"
+        },
+        "date": 1796794460069,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2177,
             "unit": "tests"
           },
           {
