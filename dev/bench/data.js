@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796841853271,
+  "lastUpdate": 1796841862293,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -247540,6 +247540,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 266.281,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "561e98c873f3b575aeb6a2598c042c89ecc2aa08",
+          "message": "A number's path `from` takes std's From over another trait of the program's (chrono) (#1631)\n\n* A number's path `from` takes std's From over another trait of the program's\n\n`i64::from(x)` with num-traits in the graph (`impl NumCast for i64 { fn\nfrom<N: ToPrimitive>(n: N) -> Option<i64> }`, indexed before the prelude) and\nthe prelude's `impl From<NonZero<i64>> for i64` (selected as chrono names\nNonZero) was NumCast's `from` wherever the argument was no plain local, so\nchrono failed to compile (\"parse.rs:113:22: mismatched types: expected `i32`,\nfound `i64`\", `1 + i64::from(try_consume!(scan::short_month0(s)))`), and with\nit the realworld service app. rustc takes From there: the other trait is not\nin scope (in scope, the path is E0034).\n\n- fn_of_path_self: a non-From trait impl's `from` for a number gives way to\n  the group's From impl for it (std_from_of_number_path)\n- pick_overload: from a From impl's `from` for a number, the other traits'\n  `from`s for numbers are no candidates (NumCast's generic N fits any argument)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Preserve numeric conversions without the implicit prelude\n\n* Diagnose ambiguous numeric From paths in scope\n\n* Keep numeric From ambiguity checks off the common paths\n\n* Skip numeric From resolution when no trait competes\n\n* Allow the measured crates edit cost of numeric From scope checking\n\nAgainst 910f958, crates edit measured 321.379M instructions, up from 321.335M (+0.014%). After narrowing the scope check to relevant paths, raise this one ceiling by 0.050M to allow rejecting ambiguous calls while retaining the chrono fix.\n\n* KPI: raise the patterns edit ceiling to what this branch measures\n\nmain (f961785) was already 0.42% above the ceiling (264.7 against 263.602),\nand the numeric From scope checking adds 0.10% on the KPI runners (264.935).\nLocally, callgrind counts the head's scope resolution (resolve_trait_scopes)\nat about the cost of trait_scopes_for_crate it replaces; the rest moves with\nthe binary's layout, as for crates edit in the commit before.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Honor numeric From scope and signatures at reviewed call sites\n\nPreserve the written scope for hoisted functions and distinguish real no_implicit_prelude attributes from expressions. Resolve glob-imported modules, anonymous re-exports, and type bindings that shadow trait globs. Use the expected signature for numeric From function values and check reflexive calls before lowering, while preserving explicit conversions under cast lints.\n\n* Ignore no_implicit_prelude inside unexpanded macro token trees\n\nThe scan that turns numeric From disambiguation off for a program with\n`#[no_implicit_prelude]` also matched the attribute inside a\n`macro_rules!` body or a macro invocation, whose tokens mark no module\nuntil the macro is used. A program that only defined such a macro fell\nback to the legacy lookup and failed again with \"expected `i32`, found\n`i64`\". The scan now skips those token trees. The regression test adds\nthe macro case and the array case (`[no_implicit_prelude]`) from review.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T03:33:01+09:00",
+          "tree_id": "546fb310756f09bcf5c235d9713c554084ed3955",
+          "url": "https://github.com/mizchi/zust/commit/561e98c873f3b575aeb6a2598c042c89ecc2aa08"
+        },
+        "date": 1796841861499,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.712,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.478,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.011,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 19.932,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.082,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.596,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.201,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 449.81,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 262.219,
             "unit": "MiB"
           }
         ]
