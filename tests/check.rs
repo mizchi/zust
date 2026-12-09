@@ -5558,6 +5558,31 @@ fn byte_literals_participate_in_integer_pattern_checks() {
 }
 
 #[test]
+fn range_patterns_need_ordered_constant_endpoints() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (items, value, pattern, code) in [
+        ("", "0i32", "-1..=-12", "E0030"),
+        ("", "0i32", "-2..-2", "E0579"),
+        ("", "0u64", "0xFFFF_FFFF_FFFF_FFFF..=1", "E0030"),
+        ("", "0u128", "u128::MAX..=1", "E0030"),
+        ("", "'x'", "'z'..='a'", "E0030"),
+        ("const LOW: u8 = 4 + 2;", "0u8", "LOW..=5", "E0030"),
+        ("static TOP: u8 = 5;", "0u8", "0..=TOP", "E0158"),
+        ("mod m { pub static TOP: u8 = 5; }", "0u8", "0..=m::TOP", "E0158"),
+        ("", "0i32", "0..=local", "E0080"),
+    ] {
+        let source = format!("{items}\nfn main() {{\n    let local = 5;\n    match {value} {{\n        {pattern} => {{}}, _ => {{}}\n    }}\n}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(code), "{diagnostics:?}");
+    }
+    let good = "const LOW: i32 = -7; fn main() { match -5 { LOW..-1 => {}, -1..=-1 => {}, _ => {} } }";
+    let diagnostics = check(good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn unreachable_slice_patterns() {
     // (rustc 1.100 under deny(unreachable_patterns): a slice pattern of `[T]` covered by the arms before it, by length
     // and elements; `[x, ..]` covers every length from 1 on)
