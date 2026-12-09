@@ -880,7 +880,33 @@ impl Cx<'_> {
         width_args: &[usize],
         vals: &mut Vec<(Value, Ty, Sp)>,
     ) -> R<()> {
+        // (format_args! takes a reference to each argument in turn, all held until the text is made: a later
+        // argument that changes, moves or mutably borrows an earlier one's place is E0506 / E0505 / E0502,
+        // `println!("{:?} {}", v, { v.push(1); 1 })`. Only where a later one may do so: not a place, `&place` or literal)
+        let hold = self.bk_on() && all.iter().skip(1).any(|a| !fmt_arg_inert(a));
+        let t0 = self.bk.call_temps.len();
+        let r = self.fmt_eval_args_held(all, width_args, vals, hold);
+        if hold {
+            self.bk_call_temps_end(t0);
+        }
+        r
+    }
+
+    fn fmt_eval_args_held(&mut self, all: &[&Expr], width_args: &[usize], vals: &mut Vec<(Value, Ty, Sp)>, hold: bool) -> R<()> {
         for (ai, a) in all.iter().enumerate() {
+            if hold && ai + 1 < all.len() {
+                let pe = match strip_paren(a) {
+                    Expr::Ref(false, x) => Some(strip_paren(x)),
+                    x => Some(x),
+                };
+                if let Some((p, _)) = pe.filter(|x| is_place_expr(x)).and_then(|x| self.bk_place(x)) {
+                    let sp = err_pos(a);
+                    let ln = self.bk.loans.len() as u32;
+                    self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: false, sp, at: sp, quiet: true, capture: false });
+                    self.bk_ev(borrowck::Ev::Acc(p, borrowck::Acc::Borrow(ln), sp));
+                    self.bk_call_temp_all(&[borrowck::Src::Loan(ln)]);
+                }
+            }
             let (v, t) = if is_place_expr(a) {
                 match self.place(a)? {
                     Place::Mem(p, o, t) => (self.addr_plus(p, o), t),
@@ -1868,4 +1894,13 @@ pub(crate) fn lit_char_pos(t: &str, start: Sp, k: usize) -> Option<Sp> {
         n += 1;
     }
     None
+}
+
+/// A format argument that changes nothing it is given: a place, `&place` or a literal (fmt_eval_args)
+fn fmt_arg_inert(a: &Expr) -> bool {
+    match strip_paren(a) {
+        Expr::Lit(..) => true,
+        Expr::Ref(false, x) => is_place_expr(strip_paren(x)),
+        x => is_place_expr(x),
+    }
 }

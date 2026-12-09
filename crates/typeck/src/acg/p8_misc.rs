@@ -147,14 +147,10 @@ impl Cx<'_> {
     pub(crate) fn labeled_block(&mut self, label: String, blk: &PBlock, expected: Option<Ty>) -> R<V> {
         let exit = self.b.create_block();
         // (an unannotated `let`'s initializer: its `break 'a v`s get the hint (Cx::loop_hints), and its tail, unless a
-        // `break 'a w` before it gave the type it is coerced to)
+        // `break 'a w` before it gave the type it is coerced to (Bk::block_hint_lbl))
         let hint = self.bk.block_hint;
-        if hint.is_some() && breaks_to(blk, &label) {
-            if super::borrowck::hint_holed(&hint) {
-                self.bk.block_hint = None;
-            } else {
-                self.bk.block_hint_np = true;
-            }
+        if hint.is_some() {
+            self.bk.block_hint_lbl = Some(exit);
         }
         self.loops.push(Loop {
             cont: exit,
@@ -189,6 +185,7 @@ impl Cx<'_> {
             self.b.ins().jump(exit, &args);
         }
         self.b.switch_to_block(exit);
+        self.bk_use_breaks(exit, blk as *const PBlock as usize, blk.spos.get(0).unwrap_or_default());
         match lp.val {
             Some(t) => Ok((self.b.block_params(exit).first().copied(), t)),
             None => Ok((None, Ty::Unit)),
@@ -1575,26 +1572,4 @@ pub(crate) fn prim_builtin(t: Ty, m: &str) -> bool {
         t.is_int() && (m != "cast_unsigned" || t.signed())
             && (!matches!(m, "checked_next_power_of_two" | "cast_signed") || !t.signed()) && crate::acg::p4_methods::INT_BUILTINS.contains(&m)
     }
-}
-
-/// `break 'label v` in the block, not in a closure (labeled_block)
-fn breaks_to(blk: &PBlock, label: &str) -> bool {
-    fn ex(e: &Expr, label: &str, depth: u32) -> bool {
-        if depth > 64 || matches!(e, Expr::Closure(..)) {
-            return false;
-        }
-        if let Expr::Break(Some(l), Some(_), _) = e {
-            if label_name(l) == label {
-                return true;
-            }
-        }
-        let mut found = false;
-        crate::ast_closure::each_child_pub(e, &mut |c| found = found || ex(c, label, depth + 1));
-        found
-    }
-    blk.stmts.iter().any(|st| match st {
-        crate::parse::Stmt::Expr(e, _) => ex(e, label, 0),
-        crate::parse::Stmt::Let(_, _, init, els, _) => init.as_ref().is_some_and(|e| ex(e, label, 0)) || els.as_ref().is_some_and(|b| b.stmts.iter().any(|st| matches!(st, crate::parse::Stmt::Expr(e, _) if ex(e, label, 0)))),
-        _ => false,
-    })
 }

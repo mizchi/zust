@@ -2798,11 +2798,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("into_iter");
     }
     // (`for (k, v) in m` with m: `&mut HashMap<K, V>`, or `for (k, v) in &mut m`: the loop calls the map's
-    // `iter_mut`, which no word of the source names; so does `for x in &mut d` of a VecDeque)
+    // `iter_mut`, which no word of the source names; so does `for x in &mut d` of a VecDeque, and `in &mut(d)`)
     // (nor `v.into_iter()` with v: `&mut Vec<T>` or `&mut [T]`, which is its `iter_mut`)
     if (need.contains("HashMap") || need.contains("BTreeMap") || need.contains("VecDeque"))
         && sc.has("for")
-        && (sc.has("in &mut ") || sc.has("mut HashMap") || sc.has("mut BTreeMap") || sc.has("mut VecDeque"))
+        && (sc.has("in &mut ") || sc.has("in &mut(") || sc.has("mut HashMap") || sc.has("mut BTreeMap") || sc.has("mut VecDeque"))
         || sc.has("into_iter") && (sc.has("mut Vec") || sc.has("mut ["))
     {
         need.insert("iter_mut");
