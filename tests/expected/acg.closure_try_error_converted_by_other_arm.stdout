@@ -1,0 +1,3 @@
+[Error("expression"), Error("syn")]
+["a"]
+[Ok(3), Err(Other), Ok(6)]

@@ -370,6 +370,10 @@ struct Inf<'p> {
     extend_map_items: Vec<(u32, u32)>,
     /// A Result's operand error and the surrounding function's error.
     try_errs: Vec<(u32, u32)>,
+    /// A closure's result error and the operand error of a `?` met while that result's error was not known yet
+    /// (`Ok(x?)`): the result's error is the operand's only if nothing else in the body gives it (`Err(Error::new())`
+    /// in another arm converts the operand's error by From instead, darling's `Ok(inner.require_path_only()?)`)
+    try_ret_defaults: Vec<(u32, u32)>,
     /// A `char` conversion's success and error variables. The destination selects the error type.
     char_try_into: Vec<(u32, u32)>,
     /// `x as *const _` / `x as *mut _`: the pointee's variable and the operand's, for the end of the fn (rustc checks
@@ -585,6 +589,7 @@ fn infer_block(
         adt_into_conversions: vec![],
         extend_map_items: vec![],
         try_errs: vec![],
+        try_ret_defaults: vec![],
         char_try_into: vec![],
         ptr_casts: vec![],
         gen_root,
@@ -685,6 +690,14 @@ fn infer_block(
     let tail = s.block_expected(body, expected);
     let ret = s.ret;
     s.unify(tail, ret);
+    for (result_error, error) in std::mem::take(&mut s.try_ret_defaults) {
+        let root = s.find(result_error) as usize;
+        if s.shape[root].is_none() && !s.int_lit[root] && !s.float_lit[root] {
+            s.unify(result_error, error);
+        } else {
+            s.try_errs.push((error, result_error));
+        }
+    }
     if let Some(written) = opaque {
         s.constrain_opaque_return(ret, written);
     }
@@ -2782,7 +2795,7 @@ impl Inf<'_> {
                         if unknown {
                             let ret = self.ret;
                             let rv = self.adt_view(ret, b);
-                            self.unify(rv[1], vars[1]);
+                            self.try_ret_defaults.push((rv[1], vars[1]));
                         } else {
                             let ret_err = match self.shape[r as usize] {
                                 Some(Shape::Adt(rb, st, len)) if rb == b => Some(self.adt_vars_of(st, len)[1]),
