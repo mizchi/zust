@@ -201,6 +201,10 @@ pub struct Bk {
     /// The loans that are two-phase borrows' reservations (shared loans of a `&mut self` receiver while the arguments
     /// are evaluated)
     pub reserved: Vec<u32>,
+    /// The loans that are two-phase borrows' activations (the `&mut` loan taken once the arguments are evaluated):
+    /// not a use of a moved place, which the reservation already is (a move before it), or which conflicts with the
+    /// reservation (a move among the arguments, `b.extend_from_slice({ drop(b); &[1] })`, E0505 at the move)
+    pub activations: Vec<u32>,
     /// Record events (user code only, not while inlining)
     pub on: bool,
     /// What to check (ZUSTC_BORROWCK: 0 = nothing, 1 = moves only, 2 (default) = moves and loans)
@@ -2278,7 +2282,10 @@ impl Bk {
                                 self.mut_flow.borrow_mut().1.push(p.local);
                             }
                         }
-                        self.check_moved(st, p, *a, *sp, errs);
+                        // (an activation's moved place is the reservation's, which the loans check reports)
+                        if !(loans_on && matches!(a, Acc::Borrow(l) if self.activations.contains(l))) {
+                            self.check_moved(st, p, *a, *sp, errs);
+                        }
                         if loans_on {
                             let mut ll = live_loans(st, &live_at[i * w..(i + 1) * w]);
                             // (a loan of the local that the regions of its own type hold (`f(&mut d)` with `fn f<'a>(x:
@@ -4021,6 +4028,7 @@ impl Cx<'_> {
             let tid = *self.bk.call_temps.last()?;
             let real = self.bk.loans.len() as u32;
             self.bk.loans.push(Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+            self.bk.activations.push(real);
             self.bk.arg_acts.push((Ev::Acc(p, Acc::Borrow(real), sp), tid));
             if self.rg.on {
                 self.bk.loan_of.insert(a as *const Expr as usize, real);

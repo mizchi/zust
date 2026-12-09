@@ -514,6 +514,11 @@ impl Cx<'_> {
                     if matches!(i, Ty::Dyn(_)) {
                         break;
                     }
+                    // (a `&mut Box<dyn Write>`: the Box's pair, which the reference points to, is the object's)
+                    if matches!(i, Ty::Box(Ty::Dyn(_))) {
+                        t = *i;
+                        break;
+                    }
                     if matches!(i, Ty::Struct(_)) {
                         t = *i;
                         break;
@@ -534,7 +539,7 @@ impl Cx<'_> {
                     }
                 } else if t == sty {
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(v, sref)], span)?.0.unwrap()
-                } else if let Ty::Ref(_, Ty::Dyn(object)) = t
+                } else if let Ty::Ref(_, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object)) = t
                     && let Some(trait_name) = ["__FWr", "Write"].into_iter().find(|name| self.prog.implements(Ty::Dyn(object), name))
                 {
                     dyn_writer = Some((*d, v, t, object, trait_name));
@@ -837,6 +842,16 @@ impl Cx<'_> {
             let (args, args_ty) = self.call_named("__exr_fmt_arguments", vec![Ty::Unit], &[(owned_string.unwrap(), sty)], span)?;
             self.scopes.push(vec![]);
             self.bind("__exr_write_args".into(), args_ty, args);
+            // (a `Box<dyn Write>`: its pair, as a `&mut dyn Write` of a local of the call's own, which the vtable call
+            // borrows. The Box is borrowed for the arguments already (bk_fmt_dest), and is not moved or dropped here)
+            let (dest, ty) = match ty {
+                Ty::Box(inner) => {
+                    let by_ref = Ty::Ref(true, inner);
+                    self.bind("__exr_write_dest".into(), by_ref, Some(value));
+                    (&*self.keep_expr(path_expr("__exr_write_dest")), by_ref)
+                }
+                _ => (dest, ty),
+            };
             let call = self.keep_expr(mcall(dest.clone(), "write_fmt", vec![path_expr("__exr_write_args")]));
             self.explicit_traits.insert(call as *const Expr as usize, trait_name.into());
             let result = self.dyn_method_call_on(value, object, call, Some(ty), None, None);
@@ -901,6 +916,7 @@ impl Cx<'_> {
             }
             let ln = self.bk.loans.len() as u32;
             self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+            self.bk.activations.push(ln);
             self.bk_ev(borrowck::Ev::Acc(p, borrowck::Acc::Borrow(ln), sp));
         }
         if hold || dest_held {
@@ -928,7 +944,9 @@ impl Cx<'_> {
             t => (t, false),
         };
         let target = match ty {
-            // (a Box's: `write!(b, ..)` of a `Box<String>`)
+            // (a Box's: `write!(b, ..)` of a `Box<String>`. Not a `Box<dyn Write>`'s, which the destination's object
+            // path writes through as it is, the Box's pair being the object's (`*b` is unsized))
+            Some(Ty::Box(Ty::Dyn(_))) => None,
             Some(Ty::Box(inner)) => Some(*inner),
             Some(t @ Ty::Struct(sid)) if !writes(self, t) && self.prog.method(sid, "deref_mut").is_some() => self.deref_target(sid),
             _ => None,

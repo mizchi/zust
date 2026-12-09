@@ -23843,6 +23843,23 @@ fn __exr_str_match_indices<G>(s: &str, t: &str) -> MatchIndices {
     MatchIndices { p: s.as_ptr(), len: s.len(), i: 0, sep: t.as_ptr(), slen: t.len() }
 }
 
+// `s.matches("ab")`: the parts of the non-overlapping matches (a char pattern comes as its UTF-8)
+pub struct Matches(MatchIndices);
+
+impl Iterator for Matches {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        match self.0.next() {
+            Some((_, m)) => Some(m),
+            None => None,
+        }
+    }
+}
+
+fn __exr_str_matches<G>(s: &str, t: &str) -> Matches {
+    Matches(__exr_str_match_indices::<()>(s, t))
+}
+
 // `s.rsplit("::")`: 後ろから区切る
 pub struct RSplitStr {
     p: *const u8,
@@ -25498,6 +25515,30 @@ impl<F: FnMut(char) -> bool> Iterator for __SplitTerminatorFn<F> {
 
 fn __exr_str_split_terminator_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> __SplitTerminatorFn<F> {
     __SplitTerminatorFn(__exr_str_split_fn::<(), F>(s, f))
+}
+
+// `s.split_terminator(", ")`: split, without the empty piece after a trailing separator (none of an empty s)
+pub struct __SplitTerminatorStr {
+    it: SplitStr,
+    done: bool,
+}
+
+impl Iterator for __SplitTerminatorStr {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        if self.done {
+            return None;
+        }
+        self.it.next()
+    }
+}
+
+fn __exr_str_split_terminator_str<G>(s: &str, t: &str) -> __SplitTerminatorStr {
+    let mut len = s.len();
+    if t.len() > 0 && __exr_str_ends_with::<()>(s, t) {
+        len -= t.len();
+    }
+    __SplitTerminatorStr { it: __exr_str_split_str::<()>(__exr_sub::<()>(s.as_ptr(), len), t), done: s.len() == 0 }
 }
 
 pub struct SplitTerminator {
