@@ -2847,7 +2847,7 @@ pub(crate) fn closure_ret_params(e: &Expr, names: &[(String, usize)], out: &mut 
 }
 
 /// Whether a closure body's value (what it returns) may be made of one of `names` (its captures): any of them named
-/// where the value is formed, as written. Not in an `if`'s condition that binds nothing (`if *tail < len { f(a) }
+/// where the value is formed, as written, or a macro call there (its arguments are opaque here). Not in an `if`'s condition that binds nothing (`if *tail < len { f(a) }
 /// else { None }`: the result holds nothing `len`'s capture borrows); in a `let`, a `match`'s scrutinee or any other
 /// part, it may
 pub(crate) fn closure_value_uses(e: &Expr, names: &[String], depth: u32) -> bool {
@@ -2864,12 +2864,23 @@ pub(crate) fn closure_value_uses(e: &Expr, names: &[String], depth: u32) -> bool
         Expr::Paren(x) => closure_value_uses(x, names, depth + 1),
         Expr::Block(None, false, b) => block(b),
         Expr::If(c, t, els) => {
-            mentions_let(c) && names.iter().any(|n| mentions(c, n))
+            has_macro(c) || mentions_let(c) && names.iter().any(|n| mentions(c, n))
                 || block(t)
                 || els.as_deref().is_some_and(|x| closure_value_uses(x, names, depth + 1))
         }
-        _ => names.iter().any(|n| mentions(e, n)),
+        // (a macro's arguments are not walked by `mentions`: one may name a capture, `|| vec![s.as_str()]`)
+        _ => has_macro(e) || names.iter().any(|n| mentions(e, n)),
     }
+}
+
+/// e has a macro call, whose arguments `mentions` does not look into
+fn has_macro(e: &Expr) -> bool {
+    if matches!(e, Expr::Macro(..)) {
+        return true;
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |c| found |= !found && has_macro(c));
+    found
 }
 
 /// e has a `let` (`if let` / a let chain), a `?` or a `return`: the condition binds, or gives a value out of the
