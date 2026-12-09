@@ -4147,6 +4147,10 @@ pub trait Iterator {
             }
         }
     }
+    // (`a.to_lowercase().ne(b.to_lowercase())` (nom): the negation of eq)
+    fn ne<I: Iterator>(self, other: I) -> bool {
+        !self.eq(other)
+    }
     // 終わったら最初から (元のイテレータを複製しておく)
     fn cycle(self) -> Cycle<Self> {
         Cycle { orig: __exr_clone(&self), cur: self }
