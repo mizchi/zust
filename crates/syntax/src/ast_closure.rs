@@ -1313,6 +1313,140 @@ pub fn deref_uses_only_by(c: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&st
     ok && seen
 }
 
+/// Whether closure c's body uses its capture n (the place n.fs) only as the root of the receiver of method calls
+/// whose value goes nowhere, a statement's (`this.names.insert(k, v);`) or an `if` / `while` condition's (a `bool`),
+/// and whose receiver's borrow no argument can be given (apart: the method's signature, which the caller judges: an
+/// elided region of the receiver's that nothing else names), with n in none of the arguments. The closure's value
+/// cannot then hold the capture's loan, whatever its type (schemars' `..cloned().unwrap_or_else(|| { if
+/// this.used.contains(..) {..} this.used.insert(name.clone()); name })`, a `Cow<'static, str>`, then `this` used)
+pub fn capture_discarded_calls_only(c: &Expr, n: &str, fs: &[String], apart: &dyn Fn(&Expr) -> bool) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) || let_ref_of(body, n, fs, 0) {
+        return false;
+    }
+    let (mut ok, mut seen) = (true, false);
+    discarded_walk(body, n, fs, false, apart, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
+/// discarded: e's value goes nowhere but a statement's end or a condition (a `bool`)
+#[allow(clippy::too_many_arguments)]
+fn discarded_walk(e: &Expr, n: &str, fs: &[String], discarded: bool, apart: &dyn Fn(&Expr) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    let d1 = d + 1;
+    let cond = |c: &Expr, ok: &mut bool, seen: &mut bool| discarded_walk(c, n, fs, !matches!(unparen(c), Expr::Let(..)), apart, ok, seen, d1);
+    match e {
+        Expr::Paren(x) => discarded_walk(x, n, fs, discarded, apart, ok, seen, d1),
+        Expr::MethodCall(recv, _, _, args, _) if rooted_at(recv, n, fs) => {
+            *ok = discarded && field_place(recv, n, fs) && apart(e);
+            *seen = true;
+            for a in args {
+                discarded_walk(a, n, fs, false, apart, ok, seen, d1);
+            }
+        }
+        // (another field of n's, a capture of its own (edition 2021): not this one)
+        Expr::Field(..) if disjoint_field(e, n, fs) => {}
+        Expr::Block(_, _, b) | Expr::Const(b) => discarded_block(b, n, fs, discarded, apart, ok, seen, d1),
+        Expr::Loop(_, b) => discarded_block(b, n, fs, true, apart, ok, seen, d1),
+        Expr::If(c, t, els) => {
+            cond(c, ok, seen);
+            discarded_block(t, n, fs, discarded, apart, ok, seen, d1);
+            if let Some(x) = els {
+                discarded_walk(x, n, fs, discarded, apart, ok, seen, d1);
+            }
+        }
+        Expr::While(_, c, b) => {
+            cond(c, ok, seen);
+            discarded_block(b, n, fs, true, apart, ok, seen, d1);
+        }
+        Expr::For(_, _, it, b) => {
+            discarded_walk(it, n, fs, false, apart, ok, seen, d1);
+            discarded_block(b, n, fs, true, apart, ok, seen, d1);
+        }
+        Expr::Match(x, arms) => {
+            discarded_walk(x, n, fs, false, apart, ok, seen, d1);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    cond(g, ok, seen);
+                }
+                discarded_walk(&a.body, n, fs, discarded, apart, ok, seen, d1);
+            }
+        }
+        // (a `bool`'s operators, in a condition: `!this.used.contains(..) && ..`)
+        Expr::Unary(op, x, _) if discarded && op == "!" => discarded_walk(x, n, fs, true, apart, ok, seen, d1),
+        Expr::Binary(op, l, r, _) if discarded && matches!(op.as_str(), "&&" | "||") => {
+            discarded_walk(l, n, fs, true, apart, ok, seen, d1);
+            discarded_walk(r, n, fs, true, apart, ok, seen, d1);
+        }
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        Expr::Closure(..) => {
+            let mut inner = false;
+            value_walk_any(e, n, &mut inner, d1);
+            if inner {
+                *ok = false;
+            }
+        }
+        x if is_name(x, n) => *ok = false,
+        _ => each_child(e, &mut |c| discarded_walk(c, n, fs, false, apart, ok, seen, d1)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discarded_block(b: &Block, n: &str, fs: &[String], discarded: bool, apart: &dyn Fn(&Expr) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
+    let last = b.stmts.len().saturating_sub(1);
+    for (i, s) in b.stmts.iter().enumerate() {
+        match s {
+            Stmt::Let(_, _, init, els, ..) => {
+                if let Some(x) = init {
+                    discarded_walk(x, n, fs, false, apart, ok, seen, d);
+                }
+                if let Some(b) = els {
+                    discarded_block(b, n, fs, true, apart, ok, seen, d);
+                }
+            }
+            Stmt::Expr(x, semi) => discarded_walk(x, n, fs, *semi || i != last || discarded, apart, ok, seen, d),
+            Stmt::Item(_) => {}
+        }
+    }
+}
+
+/// e is a field of n that is not n.fs nor a part of it: `this.names` beside the capture `this.used`
+fn disjoint_field(e: &Expr, n: &str, fs: &[String]) -> bool {
+    let mut path: Vec<&str> = vec![];
+    let mut b = e;
+    loop {
+        match b {
+            Expr::Paren(x) => b = x,
+            Expr::Field(x, f, _) => {
+                path.push(f.as_str());
+                b = x;
+            }
+            _ => break,
+        }
+    }
+    path.reverse();
+    is_name(b, n) && path.iter().zip(fs).any(|(a, f)| *a != f.as_str())
+}
+
+/// e is the place n.fs or a field of it (`this.used` of `this`), with no index nor deref written
+fn field_place(e: &Expr, n: &str, fs: &[String]) -> bool {
+    is_path(e, n, fs)
+        || match e {
+            Expr::Paren(x) | Expr::Field(x, _, _) => field_place(x, n, fs),
+            _ => false,
+        }
+}
+
 /// Whether closure c's body reads its capture n by value. Formatting consumed by
 /// a print macro also creates no borrow that the closure's result can hold.
 /// The capture is the place n.fs (edition 2021's disjoint fields, `self.s`).
