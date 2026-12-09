@@ -4674,8 +4674,8 @@ fn expand_joined(
             i = ge + 1;
         }
         if reps.is_empty() && !pm_done {
-            if let (Some(out), Some(spans)) = (out_spans, origins.spans.take()) {
-                *out = spans;
+            if let Some(out) = out_spans {
+                origins.finish_spans(out, src);
             }
             return Ok((Some(text), may_have_std_aliases));
         }
@@ -4769,8 +4769,8 @@ fn expand_joined(
             }
         }
         if !again {
-            if let (Some(out), Some(spans)) = (out_spans, origins.spans.take()) {
-                *out = spans;
+            if let Some(out) = out_spans {
+                origins.finish_spans(out, src);
             }
             return Ok((Some(text), may_have_std_aliases));
         }
@@ -5031,6 +5031,37 @@ impl ExpansionOrigins {
             }
         }
         has_origin.then_some(at)
+    }
+
+    fn finish_spans(&mut self, out: &mut MacroSpans, source: &str) {
+        let Some(mut spans) = self.spans.take() else { return };
+        if !self.proc_inputs.is_empty() {
+            spans.set_proc_locations(self.proc_locations(source));
+        }
+        *out = spans;
+    }
+
+    /// Find the marked tokens still present after all replacements, then resolve their original positions.
+    #[cold]
+    fn proc_locations(&self, source: &str) -> Vec<(usize, u32, u32)> {
+        let mut points = Vec::new();
+        let mut inputs = self.proc_inputs.iter().peekable();
+        for (index, &(start, old_len, new_len)) in self.edits.iter().enumerate() {
+            let first = points.partition_point(|&at| at < start);
+            let end = points.partition_point(|&at| at < start + old_len);
+            for at in &mut points[end..] {
+                *at = *at - old_len + new_len;
+            }
+            let marks = inputs.next_if(|(edit, _)| *edit == index).into_iter().flat_map(|(_, marks)| marks);
+            points.splice(first..end, marks.map(|&(output, _)| start + output));
+        }
+        let lines: Vec<_> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
+        points.into_iter().filter_map(|output| {
+            let input = self.proc_input_offset(output)?;
+            let line = lines.partition_point(|&at| at <= input);
+            let col = source.get(lines[line - 1]..input)?.chars().count() as u32;
+            Some((output, line as u32, col))
+        }).collect()
     }
 
     fn strip_cfg(&mut self, text: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {

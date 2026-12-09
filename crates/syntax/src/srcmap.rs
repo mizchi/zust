@@ -117,7 +117,32 @@ impl SrcMap {
 
     /// relocate_err, and a second place `(at L:C)` in the message: `(at L:C)` in the same file, else `(at file:L:C)`
     pub fn relocate_err(&self, e: &str) -> String {
-        let head = self.relocate_head(e);
+        self.relocate_diagnostic(e, None)
+    }
+
+    /// Relocate a compiler diagnostic from the workspace's expanded source text.
+    pub fn relocate_expanded_err(&self, e: &str, source: &str) -> String {
+        self.relocate_diagnostic(e, Some(source))
+    }
+
+    fn diagnostic_position(&self, line: u32, col: u32, source: Option<&str>) -> (&str, u32, u32) {
+        let col = self.fix_col(line, col);
+        if let Some(spans) = self.macro_spans.as_ref().filter(|spans| spans.has_proc_locations())
+            && let Some(source) = source
+            && let (Some(row), Some(column)) = (line.checked_sub(1), col.checked_sub(1))
+            && let Some(text) = source.split('\n').nth(row as usize)
+            && let Some((byte, _)) = text.char_indices().nth(column as usize)
+            && let Some((original_line, original_col)) = spans.proc_location(text.as_ptr() as usize - source.as_ptr() as usize + byte)
+        {
+            let (file, line) = self.locate(original_line);
+            return (file, line, original_col + 1);
+        }
+        let (file, line) = self.locate(line);
+        (file, line, col)
+    }
+
+    fn relocate_diagnostic(&self, e: &str, source: Option<&str>) -> String {
+        let head = self.relocate_head(e, source);
         let Some(k) = head.find("(at ") else { return head };
         let rest = &head[k + 4..];
         let b = rest.as_bytes();
@@ -134,15 +159,14 @@ impl SrcMap {
         }
         let line: u32 = rest[..i].parse().unwrap_or(0);
         let col: u32 = rest[i + 1..j].parse().unwrap_or(0);
-        let (f, l) = self.locate(line);
-        let c = self.fix_col(line, col);
+        let (f, l, c) = self.diagnostic_position(line, col, source);
         let main_file = head.split(':').next().unwrap_or("");
         let place = if f == main_file { format!("{l}:{c}") } else { format!("{f}:{l}:{c}") };
         format!("{}(at {place}){}", &head[..k], &rest[j + 1..])
     }
 
     /// Turns the leading `line:col:` (or `line:`) of an error into `file:line:col:`
-    fn relocate_head(&self, e: &str) -> String {
+    fn relocate_head(&self, e: &str, source: Option<&str>) -> String {
         let b = e.as_bytes();
         let mut i = 0;
         while i < b.len() && b[i].is_ascii_digit() {
@@ -152,7 +176,6 @@ impl SrcMap {
             return e.to_string();
         }
         let line: u32 = e[..i].parse().unwrap_or(0);
-        let (f, l) = self.locate(line);
         // (column)
         let mut j = i + 1;
         while j < b.len() && b[j].is_ascii_digit() {
@@ -160,8 +183,10 @@ impl SrcMap {
         }
         if j > i + 1 && j < b.len() && b[j] == b':' {
             let col: u32 = e[i + 1..j].parse().unwrap_or(0);
-            return format!("{f}:{l}:{}{}", self.fix_col(line, col), &e[j..]);
+            let (f, l, c) = self.diagnostic_position(line, col, source);
+            return format!("{f}:{l}:{c}{}", &e[j..]);
         }
+        let (f, l) = self.locate(line);
         format!("{f}:{l}{}", &e[i..])
     }
 }
