@@ -120,7 +120,7 @@ impl Process {
                 match decoded.parse::<TokenStream>() {
                     Ok(tokens) => {
                         reply.push_str("OK\t");
-                        encode_tokens(tokens, &mut reply, false);
+                        encode_tokens(tokens, &mut reply, TokenLocations::CallSite);
                     }
                     Err(_) => reply.push_str("ERR"),
                 }
@@ -200,10 +200,10 @@ impl Worker {
         let start = Instant::now();
         let parse = |source: &str| source.parse::<TokenStream>().map_err(|e| ExpandError::Macro(format!("the input of `{name}` cannot be read as tokens: {e}").into()));
         let mut request = format!("ZPM4\t{}\t", kind.worker_export(name));
-        encode_tokens(parse(body)?, &mut request, true);
+        encode_invocation(parse(body)?, body, &mut request);
         request.push('\t');
         if let Some(attr) = attr {
-            encode_tokens(parse(attr)?, &mut request, true);
+            encode_invocation(parse(attr)?, attr, &mut request);
         }
         request.push('\t');
         encode_hex(body, &mut request);
@@ -413,22 +413,57 @@ fn render_tokens(tokens: TokenStream, spans: Vec<(usize, InputSpan)>, source_len
     Expansion { text: out, spans: rendered_spans }
 }
 
+#[derive(Clone, Copy)]
+enum TokenLocations<'a> {
+    CallSite,
+    AsciiLines(&'a [usize]),
+    ByteRanges,
+}
+
+fn encode_invocation(tokens: TokenStream, source: &str, out: &mut String) {
+    if source.is_ascii() {
+        let lines = std::iter::once(0).chain(source.match_indices('\n').map(|(index, _)| index + 1)).collect::<Vec<_>>();
+        encode_tokens(tokens, out, TokenLocations::AsciiLines(&lines));
+    } else {
+        encode_tokens(tokens, out, TokenLocations::ByteRanges);
+    }
+}
+
 // Group records enclose their children. Each record carries a byte range in its input stream.
-fn encode_tokens(tokens: TokenStream, out: &mut String, invocation: bool) {
+fn encode_tokens(tokens: TokenStream, out: &mut String, locations: TokenLocations<'_>) {
     use std::fmt::Write;
+    let mut text = String::new();
     for token in tokens {
         // TokenStream::from_str returns call-site spans, so it needs no location in the parsed fragment.
-        let range = if invocation { token.span().byte_range() } else { 0..0 };
-        let (tag, text) = match token {
-            TokenTree::Ident(t) => ('i', t.to_string()),
-            TokenTree::Literal(t) => ('l', t.to_string()),
-            TokenTree::Punct(t) => (if t.spacing() == Spacing::Joint { 'j' } else { 'p' }, t.as_char().to_string()),
+        let range = match locations {
+            TokenLocations::CallSite => 0..0,
+            TokenLocations::AsciiLines(lines) => {
+                let span = token.span();
+                let offset = |at: proc_macro2::LineColumn| lines[at.line.saturating_sub(1)] + at.column;
+                offset(span.start())..offset(span.end())
+            }
+            TokenLocations::ByteRanges => token.span().byte_range(),
+        };
+        text.clear();
+        let tag = match token {
+            TokenTree::Ident(t) => {
+                let _ = write!(text, "{t}");
+                'i'
+            }
+            TokenTree::Literal(t) => {
+                let _ = write!(text, "{t}");
+                'l'
+            }
+            TokenTree::Punct(t) => {
+                text.push(t.as_char());
+                if t.spacing() == Spacing::Joint { 'j' } else { 'p' }
+            }
             TokenTree::Group(group) => {
                 let tag = match group.delimiter() {
                     Delimiter::Parenthesis => '(', Delimiter::Bracket => '[', Delimiter::Brace => '{', Delimiter::None => 'n',
                 };
                 let _ = write!(out, "{tag}{}:{}:;", range.start, range.end);
-                encode_tokens(group.stream(), out, invocation);
+                encode_tokens(group.stream(), out, locations);
                 out.push_str(".;");
                 continue;
             }
@@ -466,14 +501,14 @@ fn decode_hex(text: &str) -> Result<String, String> {
     if !tail.is_empty() {
         return Err("invalid hex in output".into());
     }
-    let mut bytes = Vec::with_capacity(pairs.len());
-    for &[hi, lo] in pairs {
+    let mut bytes = vec![0; pairs.len()];
+    for (byte, &[hi, lo]) in bytes.iter_mut().zip(pairs) {
         let hi = DIGITS[hi as usize];
         let lo = DIGITS[lo as usize];
         if (hi | lo) > 15 {
             return Err("invalid hex in output".into());
         }
-        bytes.push((hi << 4) | lo);
+        *byte = (hi << 4) | lo;
     }
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
@@ -543,6 +578,17 @@ mod tests {
             assert_eq!(Some(*offset), output.text.find("target"));
             assert!(input.attribute);
             assert_eq!(input.range, 7..13);
+        }
+    }
+
+    #[test]
+    fn invocation_records_keep_original_byte_ranges() {
+        for source in ["/// docs\r\nf!(one,\n two)", "f!(é,\n β)"] {
+            let mut recorded = String::new();
+            encode_invocation(source.parse().unwrap(), source, &mut recorded);
+            let mut expected = String::new();
+            encode_tokens(source.parse().unwrap(), &mut expected, TokenLocations::ByteRanges);
+            assert_eq!(recorded, expected);
         }
     }
 }
