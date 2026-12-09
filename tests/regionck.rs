@@ -11108,6 +11108,9 @@ fn part125_str_methods_of_strings_hold_their_borrow() {
         ("fn f() { let o = loop { let s = String::from(\" a \"); break s.trim().len(); }; let _ = o; }\n", None, None),
         ("fn f() { let ws: Vec<String> = { let s = String::from(\"a b\"); s.split(' ').map(|w| w.to_string()).collect() }; let _ = ws; }\n", None, None),
         ("fn f(input: &str) { let first = loop { let line = input.trim(); break line.split(',').next(); }; let _ = first; }\n", None, None),
+        // (`parse`'s value is made from the str, not a borrow of it)
+        ("struct P<T>(T);\nimpl std::str::FromStr for P<&'static str> { type Err = (); fn from_str(_: &str) -> Result<Self, Self::Err> { Ok(P(\"ok\")) } }\nfn f() -> Result<P<&'static str>, ()> { let s = String::from(\"input\"); s.parse::<P<&'static str>>() }\n", None, None),
+        ("struct P<T>(T);\nimpl std::str::FromStr for P<&'static str> { type Err = (); fn from_str(_: &str) -> Result<Self, Self::Err> { Ok(P(\"ok\")) } }\nfn f() -> Result<P<&'static str>, ()> { let s = String::from(\"input\"); s.as_str().parse::<P<&'static str>>() }\n", None, None),
         // (a str method of a String in a program that formats nothing: its `as_str`)
         ("fn f() { let s = String::new(); let _ = s.trim(); let _ = s.split(',').count(); let _ = s.contains(\"a\"); }\n", None, None),
     ]);
@@ -11130,6 +11133,16 @@ fn part125_write_into_a_writer_through_deref() {
         (format!("{w}fn f(c: &std::cell::RefCell<String>) {{ let mut g = c.borrow_mut(); let _ = write!(&mut g, \"x\"); let _ = write!(g, \"y\"); }}\n"), None),
         (format!("{w}{g}fn f(mut g: G) -> String {{ let _ = writeln!(g, \"x\"); g.0 }}\n"), None),
         (format!("{w}fn f() {{ let b = Box::new(String::new()); let _ = write!(b, \"{{}}\", 1); }}\n"), Some((2, NOT_MUT))),
+        // (the deref is borrowed while the arguments are evaluated: a Box's two-phase (reads are accepted), an
+        // overloaded `deref_mut`'s before them (E0505 / E0506 / E0499 / E0502 in rustc, at the same line))
+        (format!("{w}fn f(mut b: Box<String>) {{ let _ = write!(b, \"{{}}\", {{ drop(b); 1 }}); }}\n"), Some((2, "borrow of moved value: `*b`"))),
+        (format!("{w}fn f(b: &mut Box<String>) {{ let _ = write!(b, \"{{}}\", {{ *b = Box::new(String::new()); 1 }}); }}\n"), Some((2, "cannot assign to `*b` because it is borrowed"))),
+        (format!("{w}fn f(mut b: Box<String>) {{ let _ = write!(b, \"{{}}\", {{ b.push('a'); 1 }}); }}\n"), Some((2, "cannot borrow `*b` as mutable more than once at a time"))),
+        (format!("{w}fn f(mut b: Box<String>) {{ let _ = write!(b, \"{{}} {{}}\", b, 1); }}\n"), Some((2, "cannot borrow `*b` as mutable because it is also borrowed as immutable"))),
+        (format!("{w}fn f(mut b: Box<String>) {{ let _ = write!(b, \"{{}}\", b.len()); }}\n"), None),
+        (format!("{w}fn f(b: &mut Box<String>) {{ let _ = write!(b, \"{{}}\", b.len()); }}\n"), None),
+        (format!("{w}{g}fn f(mut g: G) {{ let _ = write!(g, \"{{}}\", g.0.len()); }}\n"), Some((5, "cannot use `g.0` because it was mutably borrowed"))),
+        (format!("{w}{g}fn f(mut g: G) {{ let _ = write!(g, \"{{}}\", {{ drop(g); 1 }}); }}\n"), Some((5, "cannot use `g` because it was mutably borrowed"))),
     ];
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);

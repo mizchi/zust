@@ -910,8 +910,10 @@ impl Cx<'_> {
     }
 
     /// The destination of `write!(d, ..)` with d of a type that writes nothing itself but derefs mutably to one that
-    /// does (a `RefMut<String>`, a guard of the program's): `&mut *d`, as rustc's method call `d.write_fmt(..)` reaches
-    /// the writer through `deref_mut`. d is not evaluated twice (`write!(c.borrow_mut(), ..)`)
+    /// does (a `Box<String>`, a `RefMut<String>`, a guard of the program's): the place `*d`, as rustc's method call
+    /// `d.write_fmt(..)` reaches the writer through the deref, which bk_fmt_dest borrows for the arguments (a Box's
+    /// two-phase, an overloaded `deref_mut`'s before them: `write!(b, "{}", { drop(b); 1 })` is E0505). d is not
+    /// evaluated twice (`write!(c.borrow_mut(), ..)`)
     fn fmt_deref_dest<'e>(&mut self, d: &'e Expr) -> &'e Expr {
         let (fty, sty) = (self.formatter_ty().ok(), self.string_ty().ok());
         let writes = |cx: &Self, t: Ty| {
@@ -920,7 +922,7 @@ impl Cx<'_> {
                 || matches!(t, Ty::Struct(s) if cx.prog.method(s, "write_str").is_some())
                 || cx.prog.trait_fn_for("Write", "write_fmt", t).is_some()
         };
-        // (through a `&mut` too: `write!(b, ..)` of a `b: &mut Box<String>` is `&mut **b`)
+        // (through a `&mut` too: `write!(b, ..)` of a `b: &mut Box<String>` is `**b`)
         let (ty, by_ref) = match self.peek(d) {
             Some(Ty::Ref(true, inner)) => (Some(*inner), true),
             t => (t, false),
@@ -937,7 +939,7 @@ impl Cx<'_> {
                 for _ in 0..1 + by_ref as usize {
                     place = Expr::Unary("*".into(), Box::new(place), Default::default());
                 }
-                self.keep_expr(Expr::Ref(true, Box::new(place)))
+                self.keep_expr(place)
             }
             _ => d,
         }
@@ -946,19 +948,30 @@ impl Cx<'_> {
     /// The destination of `write!(d, ..)`, a place: the reservation of its two-phase `&mut` borrow (of d, or of `*d` with
     /// d: `&mut W`), a shared loan held by a call temporary until the arguments are evaluated (fmt_eval_args; true: to
     /// be taken then). An element of an overloaded index (`v[0]` of a Vec) is `*v.index_mut(0)`, whose `&mut` borrow of v
-    /// is made before the arguments: `write!(v[0], "{}", v.len())` is E0502
+    /// is made before the arguments: `write!(v[0], "{}", v.len())` is E0502. So is `*g` through an overloaded
+    /// `DerefMut` (`*g.deref_mut()`, fmt_deref_dest): `write!(g, "{}", g.0.len())` is E0502
     fn bk_fmt_dest(&mut self, d: &Expr) -> Option<(borrowck::BPlace, u32, Sp, bool)> {
         let d = strip_paren(d);
         if !self.bk_on() || self.bk.level < 2 || !is_place_expr(d) {
             return None;
         }
-        let (mut p, t) = self.bk_place(d)?;
+        let deref_mut = match d {
+            Expr::Unary(op, x, _) if op == "*" => self
+                .bk_place(x)
+                .filter(|(_, t)| matches!(t, Some(Ty::Struct(sid)) if self.prog.method(*sid, "deref_mut").is_some())),
+            _ => None,
+        };
+        let is_deref_mut = deref_mut.is_some();
+        let (mut p, t) = match deref_mut {
+            Some(pt) => pt,
+            None => self.bk_place(d)?,
+        };
         match t? {
             Ty::Ref(true, _) => p.proj.push(borrowck::ref_deref(true)),
             Ty::Ref(..) | Ty::Ptr(..) => return None,
             _ => {}
         }
-        let overloaded = matches!(d, Expr::Index(b, _, _) if matches!(self.peek(b).map(|t| self.strip_refs(t)), Some(Ty::Struct(_))));
+        let overloaded = is_deref_mut || matches!(d, Expr::Index(b, _, _) if matches!(self.peek(b).map(|t| self.strip_refs(t)), Some(Ty::Struct(_))));
         let sp = err_pos(d);
         let ln = self.bk.loans.len() as u32;
         self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: overloaded, sp, at: sp, quiet: false, capture: false });

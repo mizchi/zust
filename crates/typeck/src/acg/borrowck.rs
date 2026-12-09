@@ -6892,8 +6892,9 @@ impl Cx<'_> {
                     } else if matches!(rt, Some(Ty::Str | Ty::Slice(_))) && self.peek(e).is_some_and(|t| {
                         matches!(t, Ty::Struct(s) if is_view(self.prog, s))
                             // (any str method's result that holds references holds the str: `s.trim()`,
-                            // `s.strip_prefix('a')`, `s.split_once(',')`)
-                            || matches!(rt, Some(Ty::Str))
+                            // `s.strip_prefix('a')`, `s.split_once(',')`. Not `parse`'s, a `FromStr` value made from
+                            // it, which a `&'static str` it holds does not borrow)
+                            || matches!(rt, Some(Ty::Str)) && name != "parse"
                     }) {
                         // (a view of a str / slice (`s.chars()`, `s.split(',')`): it holds what the receiver does)
                         self.bk_direct(recv, out);

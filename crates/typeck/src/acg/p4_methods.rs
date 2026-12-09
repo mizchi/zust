@@ -474,8 +474,10 @@ impl Cx<'_> {
                 }
                 // (a result that holds references (`s.trim()`, `s.split(' ')`, `s.strip_prefix('a')`) holds the loan of
                 // `s.as_str()`: the call's own, for what its value holds directly (bk_direct: a format argument held
-                // while a later one clears s, a `break s.trim()`))
+                // while a later one clears s, a `break s.trim()`). Not `parse`'s, a `FromStr` value that need not
+                // borrow it)
                 if self.bk_on()
+                    && name != "parse"
                     && let Ok(Some((_, t))) = &r
                     && super::borrowck::has_refs(self.prog, *t, 0)
                     && let Expr::MethodCall(nm_recv, _, _, _, _) = &e
