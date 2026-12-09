@@ -4645,25 +4645,32 @@ fn expand_joined(
             // (`crate::m!(..);` / `::m!(..);` / `pm::bind!();`: where its path starts (not at a keyword before a
             // leading `::`, `return ::pm::m!()`))
             let mut ps = i;
-            while ps >= 3 && toks[ps - 3].0 == 0 && path_seg(tk(ps - 3)) && sym(ps - 2, b':') && sym(ps - 1, b':') {
+            while colons(ps) {
+                let colon = ps - 2;
+                if colon == 0 || toks[colon - 1].0 != 0 || !path_seg(tk(colon - 1))
+                    || origins.separates_tokens(toks[colon - 1].1, toks[colon].1)
+                {
+                    if toks[colon].2 == toks[colon + 1].1 {
+                        ps = colon;
+                    }
+                    break;
+                }
                 ps -= 3;
-            }
-            if ps >= 2 && sym(ps - 2, b':') && sym(ps - 1, b':') && !(ps >= 3 && toks[ps - 3].0 == 0 && path_seg(tk(ps - 3))) {
-                ps -= 2;
             }
             // (`const N: i32 = pm::sum!() * 3;`: after `=` from the path's start)
             let top = (depth[i] == 0 || item_scope(b, &toks, &close, &depth, i)) && !(ps > 0 && sym(ps - 1, b'='));
             // (a call in statement position: the items it expands to are items of the enclosing block, not
             // of the `({ .. })` around the rest: `fn main() { m!(); S }` with `struct S;` from m)
             let stmt_pos = ps == 0 || sym(ps - 1, b';') || sym(ps - 1, b'{') || sym(ps - 1, b'}');
-            // (a braced call right after an expression's last token, a name, a literal or `)` / `]`, is a statement of
-            // its own (an expression cannot go on with `m! { .. }`): `cfg_if!`'s `g! { 1 + 2 } rest! {}` with rest
-            // giving nothing leaves nothing, not `1 + 2 ({ })`, a call of the `1 + 2`)
+            // A braced call emitted separately after a tail expression may expand to disabled cfg arms
+            // before it expands to nothing. Splice the continuation so cfg can remove it without
+            // leaving a call of the tail expression, such as `value ({ })`.
             let after_expr = !top
                 && !stmt_pos
                 && sym(ge, b'}')
-                && body.trim().is_empty()
                 && ps > 0
+                && (body.trim().is_empty() || body.trim_start().starts_with('#')
+                    && only_cfg_attrs(&body) && origins.separates_tokens(toks[ps - 1].1, toks[ps].1))
                 && (toks[ps - 1].0 == 0 && !matches!(tk(ps - 1), b"return" | b"break" | b"in" | b"match" | b"if" | b"while" | b"else" | b"move" | b"mut") || toks[ps - 1].0 == 2 || tk(ps - 1).first().is_some_and(|c| c.is_ascii_digit()) || sym(ps - 1, b')') || (sym(ps - 1, b']') && !{
                     // (not an attribute's `]`, `#[allow(unused)] m! {}`: a statement's attribute, the call its statement)
                     let mut d = 0i32;
@@ -4720,17 +4727,7 @@ fn expand_joined(
             } else {
                 wrap_expanded_expression(&body, &mut definition_editions)
             };
-            // (`crate::m!(..)` / `self::m!(..)`: 前のパスも消す)
-            let mut a = toks[i].1;
-            let mut k = i;
-            while k >= 3 && toks[k - 3].0 == 0 && path_seg(tk(k - 3)) && sym(k - 2, b':') && sym(k - 1, b':') {
-                a = toks[k - 3].1;
-                k -= 3;
-            }
-            // (`::m!(..)`)
-            if k >= 2 && sym(k - 2, b':') && sym(k - 1, b':') && toks[k - 1].1 == toks[k - 2].1 + 1 && !(k >= 3 && toks[k - 3].0 == 0 && path_seg(tk(k - 3))) {
-                a = toks[k - 2].1;
-            }
+            let a = toks[ps].1;
             // (トップレベルの `name!(..);` の `;` も取る)
             let mut e = toks[ge].2;
             if ((top && item_start) || drop_semi) && sym(ge + 1, b';') {
@@ -5235,6 +5232,27 @@ impl ExpansionOrigins {
             }
         }
         at
+    }
+
+    /// Adjacent tokens from separate replacements do not form one path. A macro
+    /// can emit a tail expression before the expansion of a later `::dep::m! {}`.
+    fn separates_tokens(&self, mut left: usize, mut right: usize) -> bool {
+        for &(start, old_len, new_len) in self.edits.iter().rev() {
+            if right < start {
+                continue;
+            }
+            let end = start + new_len;
+            if right < end {
+                return left < start;
+            }
+            if left >= end {
+                left = left - new_len + old_len;
+            } else if left >= start {
+                return true;
+            }
+            right = right - new_len + old_len;
+        }
+        false
     }
 }
 

@@ -17,7 +17,23 @@ cfg_if::cfg_if! {
     }
 }
 
+fn selected_words(words: [u64; 2]) -> [u64; 2] {
+    cfg_if::cfg_if! {
+        if #[cfg(all())] {
+            let mut copy = [0; 2];
+            copy[0] = words[1];
+            copy[1] = words[0];
+            copy
+        } else if #[cfg(any())] {
+            [0, 0]
+        } else {
+            words
+        }
+    }
+}
+
 fn main() {
+    assert_eq!(selected_words([1, 2]), [2, 1]);
     println!("{}", os());
     let mut s = 0u64;
     for i in 0..50_000_000u64 {
