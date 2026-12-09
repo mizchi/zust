@@ -10035,7 +10035,7 @@ impl Cx<'_> {
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
                 && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip)
                     && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
-                        || self.elided_argument_apart(&sig0, i + skip, pt))));
+                        || self.elided_argument_apart(id, &sig0, i + skip, pt))));
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
@@ -13164,7 +13164,38 @@ impl Cx<'_> {
 
     /// A borrow passed inside a concrete aggregate can end at the call when
     /// every region it holds is elided and the result's regions are explicit.
-    fn elided_argument_apart(&self, sig: &FnSig, index: usize, param: Ty) -> bool {
+    fn elided_argument_apart(&self, id: u32, sig: &FnSig, index: usize, param: Ty) -> bool {
+        // (a reference of an elided lifetime to what holds no reference, where elision gives the result's elided
+        // regions to another argument (`fn get(&mut self, key: &str) -> &mut V`): its region is a fresh one that
+        // nothing outlives, which the result cannot name, whatever the argument is made of (schemars' `let next =
+        // match object.entry(segment) {..}` with `segment = &replaced` in the loop, `object` returned))
+        if let Ty::Ref(_, pointee) = param {
+            const KNOWN: u64 = 1 << 63;
+            let from = sig.ret_from & !(KNOWN | crate::types::OPAQUE_FROM);
+            let elided_input = match sig.regions.as_deref() {
+                None => true,
+                Some(r) => r.slots.len() == sig.params.len() + 1 && r.slots.get(index).is_some_and(|s| *s == [crate::types::R_ELIDED]),
+            };
+            if !(index == 0 && sig.has_self) && index < 62 && sig.ret_from & (KNOWN | crate::types::OPAQUE_FROM) == KNOWN
+                && from != 0 && from >> index & 1 == 0 && elided_input
+                && !self.prog.has_param(param) && !borrowck::has_refs(self.prog, *pointee, 0)
+            {
+                return true;
+            }
+        }
+        // (and a value of the fn's own type parameter that the result does not name, bound by what names no lifetime
+        // and no `Self` (`fn entry<S: Into<String>>(&mut self, key: S) -> Entry<'_>`): the result cannot hold it, as
+        // it outlives no lifetime of the result's (ret_names_param: nor through another parameter the result names))
+        if let Ty::Param(k) = param
+            && !(index == 0 && sig.has_self)
+            && sig.ret_from >> 63 == 1 && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && let Some((name, bounds)) = sig.generics.get(k as usize)
+            && !bounds.iter().any(|b| b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w == "Self" || (w.starts_with('\'') && w != "'static")))
+            && !sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(n, _)| n == name))
+            && !self.prog.ret_names_param(id, k)
+        {
+            return true;
+        }
         let Some(regions) = &sig.regions else { return false };
         let Some((output, inputs)) = regions.slots.split_last() else { return false };
         let Some(input) = inputs.get(index) else { return false };
