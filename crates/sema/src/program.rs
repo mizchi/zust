@@ -7417,12 +7417,10 @@ impl Program {
     }
 
 
-    /// ref_impl_walk of a receiver that is a type parameter P (an index of gens) under k ≥ 1 references, none of whose
-    /// bounds names the trait: P has no impl of it, so an impl for references applies where Self is a reference to P
-    /// or more, as rustc's probe finds it (`x.m()` of `x: &T` with `impl<'a, T> Tr for &'a T`: Self = &T by the
-    /// autoref), where P's bounds give the impl's on its T. rt: the receiver's type in this instance
+    /// Probe impls whose bounds follow from those of a type parameter under one or more references.
+    /// The reference's by-value method can apply before dereferencing to a method of the parameter's own bound.
     #[allow(clippy::too_many_arguments)]
-    pub fn ref_impl_walk_unbounded(&self, all: &[RefImplFn], rt: Ty, method: &str, param: usize, k: usize, gens: &[(String, Vec<String>)], named: Option<&str>) -> Option<(u32, usize, Option<bool>)> {
+    pub fn ref_impl_walk_with_bounds(&self, all: &[RefImplFn], rt: Ty, method: &str, param: usize, k: usize, gens: &[(String, Vec<String>)], named: Option<&str>) -> Option<(u32, usize, Option<bool>)> {
         if k == 0 {
             return None;
         }
@@ -7452,7 +7450,11 @@ impl Program {
         };
         let cs: Vec<&RefImplFn> = all.iter().filter(|c| !c.blanket && named.map_or_else(|| self.ref_trait_in_scope(&c.tr), |t| t == c.tr)).collect();
         let first = cs.first()?;
-        if cs.iter().any(|c| c.tr != first.tr || has(&c.tr)) {
+        if cs.iter().any(|c| c.tr != first.tr) {
+            return None;
+        }
+        // At the shared-reference probe step, `self` on `&T` takes precedence over `self` on `T`.
+        if has(&first.tr) && !(first.recv == 0 && matches!(rt, Ty::Ref(false, _))) {
             return None;
         }
         let meets = |c: &RefImplFn| {
