@@ -114,6 +114,20 @@ impl Process {
             if line.starts_with("ZPM4\t") {
                 return Ok(Some(line));
             }
+            if let Some(source) = line.trim_end_matches(['\r', '\n']).strip_prefix("ZPM4_PARSE\t") {
+                let mut reply = String::new();
+                let decoded = decode_hex(source).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                match decoded.parse::<TokenStream>() {
+                    Ok(tokens) => {
+                        reply.push_str("OK\t");
+                        encode_tokens(tokens, &mut reply);
+                    }
+                    Err(_) => reply.push_str("ERR"),
+                }
+                reply.push('\n');
+                self.input.write_all(reply.as_bytes())?;
+                self.input.flush()?;
+            }
             line.clear();
         }
         Ok(None)

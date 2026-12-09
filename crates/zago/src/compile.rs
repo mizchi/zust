@@ -137,8 +137,12 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     let mut inputs = bs.proc_macro_worker_specs(pm)?;
     let (_, mut spec) = inputs.pop().expect("the host graph contains the proc macro");
     let mut crates = Vec::with_capacity(inputs.len() + 2);
+    let mut wrapped = Vec::new();
     for (node, mut input) in inputs {
         let package = &bs.g.pkgs[node.0].m;
+        if package.name == "proc-macro2" && input.cfgs.iter().any(|(name, _)| name == "wrap_proc_macro") {
+            wrapped.push(crates.len());
+        }
         if package.is_proc_macro() {
             let artifact = build_proc_macro_worker(bs, o, node, built)
                 .map_err(|e| format!("host proc macro `{}`: {e}", package.name))?;
@@ -235,7 +239,19 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     spec.exe = Some("worker".into());
     spec.deps.push("proc_macro".into());
     crates.push(spec);
-    let report = Session::new(opts).build_workspace(&crates, &dir)?;
+    let report = match Session::new(opts.clone()).build_workspace(&crates, &dir) {
+        Err(wrapper_error) if !wrapped.is_empty() => {
+            if o.time {
+                eprintln!("  proc-macro worker {name}: retrying with proc-macro2's text bridge: {wrapper_error}");
+            }
+            for index in wrapped {
+                crates[index].cfgs.retain(|(name, _)| name != "wrap_proc_macro");
+            }
+            Session::new(opts).build_workspace(&crates, &dir)
+                .map_err(|error| format!("{wrapper_error}; proc-macro2 text bridge: {error}"))?
+        }
+        report => report?,
+    };
     if o.time {
         let action = if report.linked != 0 { "built by zustc" } else { "reused" };
         eprintln!("  proc-macro worker {name} {action}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);

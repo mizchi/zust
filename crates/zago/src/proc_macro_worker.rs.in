@@ -1,79 +1,48 @@
 // The proc_macro library linked into the zustc-built host worker.
-#[derive(Clone)]
-pub enum TokenStream {
-    Input(Vec<TokenTree>),
-    Output(String),
-}
+use std::io::Write;
+
+pub fn is_available() -> bool { true }
+
+#[derive(Clone, Debug)]
+pub struct TokenStream(Vec<TokenTree>);
 
 impl TokenStream {
-    pub fn new() -> Self { Self::Input(Vec::new()) }
-
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Self::Input(trees) => trees.is_empty(),
-            Self::Output(source) => source_is_empty(source),
-        }
-    }
+    pub fn new() -> Self { Self(Vec::new()) }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
 }
 
-/// Generated source can contain whitespace and ordinary comments without any tokens.
-fn source_is_empty(mut source: &str) -> bool {
-    loop {
-        // Rust tokenization uses Unicode Pattern_White_Space.
-        source = source.trim_start_matches(|c: char| matches!(c,
-            '\t' | '\n' | '\u{000b}' | '\u{000c}' | '\r' | ' ' |
-            '\u{0085}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
-        ));
-        if source.is_empty() {
-            return true;
-        }
-        // Doc comments become attribute tokens.
-        if source.starts_with("//!") || source.starts_with("///") && !source.starts_with("////")
-            || source.starts_with("/*!") || source.starts_with("/**") && !source.starts_with("/***") && !source.starts_with("/**/")
-        {
-            return false;
-        }
-        if source.starts_with("//") {
-            source = source.split_once('\n').map_or("", |(_, rest)| rest);
-            continue;
-        }
-        let Some(comment) = source.strip_prefix("/*") else { return false };
-        let Some(end) = block_comment_end(comment) else { return false };
-        source = &comment[end..];
-    }
-}
-
-fn block_comment_end(comment: &str) -> Option<usize> {
-    let bytes = comment.as_bytes();
-    let mut depth = 1;
-    let mut index = 0;
-    while index + 1 < bytes.len() {
-        match (bytes[index], bytes[index + 1]) {
-            (b'/', b'*') => {
-                depth += 1;
-                index += 2;
-            }
-            (b'*', b'/') => {
-                depth -= 1;
-                index += 2;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    None
+impl Default for TokenStream {
+    fn default() -> Self { Self::new() }
 }
 
 #[derive(Debug)]
 pub struct LexError;
 
+impl std::fmt::Display for LexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot parse string into token stream")
+    }
+}
+
+impl std::error::Error for LexError {}
+
+static PARSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl std::str::FromStr for TokenStream {
     type Err = LexError;
 
     fn from_str(source: &str) -> Result<TokenStream, LexError> {
-        Ok(TokenStream::Output(source.to_string()))
+        if source.is_empty() { return Ok(Self::new()); }
+        let _lock = PARSE.lock().unwrap();
+        let encoded = __zpm_encode(source);
+        println!("ZPM4_PARSE\t{encoded}");
+        std::io::stdout().flush().unwrap();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        let line = line.strip_suffix("\n").unwrap_or(line.as_str());
+        let line = line.strip_suffix("\r").unwrap_or(line);
+        let Some(tokens) = line.strip_prefix("OK\t") else { return Err(LexError) };
+        Ok(__zpm_request_tokens(tokens, 0, false))
     }
 }
 
@@ -86,12 +55,8 @@ impl std::fmt::Display for TokenStream {
 }
 
 fn render(stream: &TokenStream, text: &mut String, request: u64, spans: &mut String) {
-    let TokenStream::Input(trees) = stream else {
-        if let TokenStream::Output(source) = stream { text.push_str(source); }
-        return;
-    };
     let mut space = false;
-    for tree in trees {
+    for tree in &stream.0 {
         if space { text.push(' '); }
         space = true;
         if request != 0 {
@@ -137,13 +102,7 @@ impl IntoIterator for TokenStream {
     type IntoIter = token_stream::IntoIter;
 
     fn into_iter(self) -> token_stream::IntoIter {
-        match self {
-            TokenStream::Input(trees) => trees.into_iter(),
-            TokenStream::Output(_) => {
-                eprintln!("the native proc-macro worker cannot iterate generated tokens");
-                std::process::exit(78);
-            }
-        }
+        self.0.into_iter()
     }
 }
 
@@ -153,39 +112,44 @@ impl std::iter::FromIterator<TokenTree> for TokenStream {
         for tree in trees {
             tokens.push(tree);
         }
-        Self::Input(tokens)
+        Self(tokens)
     }
 }
 
 impl Extend<TokenTree> for TokenStream {
     fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
-        match self {
-            Self::Input(existing) => {
-                for tree in trees {
-                    existing.push(tree);
-                }
-            }
-            Self::Output(source) => {
-                let added = Self::from_iter(trees);
-                if !added.is_empty() {
-                    source.push('\n');
-                    render(&added, source, 0, &mut String::new());
-                }
-            }
+        for tree in trees {
+            self.0.push(tree);
         }
+    }
+}
+
+impl Extend<TokenStream> for TokenStream {
+    fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
+        for stream in streams {
+            self.extend(stream);
+        }
+    }
+}
+
+impl std::iter::FromIterator<TokenStream> for TokenStream {
+    fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> Self {
+        let mut stream = Self::new();
+        stream.extend(streams);
+        stream
     }
 }
 
 impl From<TokenTree> for TokenStream {
     fn from(tree: TokenTree) -> Self {
-        Self::Input(vec![tree])
+        Self(vec![tree])
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delimiter { Parenthesis, Brace, Bracket, None }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spacing { Alone, Joint }
 
 #[derive(Clone, Copy, Debug)]
@@ -224,7 +188,7 @@ impl Span {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum TokenTree { Group(Group), Ident(Ident), Punct(Punct), Literal(Literal) }
 
 impl TokenTree {
@@ -262,11 +226,12 @@ impl From<Literal> for TokenTree {
     fn from(literal: Literal) -> Self { Self::Literal(literal) }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Ident(pub(crate) String, Span);
 
 impl Ident {
     pub fn new(text: &str, span: Span) -> Self { Self(text.to_string(), span) }
+    pub fn new_raw(text: &str, span: Span) -> Self { Self(format!("r#{text}"), span) }
     pub fn to_string(&self) -> String { self.0.clone() }
     pub fn span(&self) -> Span { self.1 }
     pub fn set_span(&mut self, span: Span) { self.1 = span; }
@@ -278,14 +243,74 @@ impl std::fmt::Display for Ident {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Literal(pub(crate) String, Span);
 
+macro_rules! integer {
+    ($ty:ty, $plain:ident, $suffixed:ident) => {
+        pub fn $plain(value: $ty) -> Self {
+            Self(value.to_string(), Span::call_site())
+        }
+
+        pub fn $suffixed(value: $ty) -> Self {
+            Self(format!("{value}{}", stringify!($ty)), Span::call_site())
+        }
+    };
+}
+
 impl Literal {
+    integer!(u8, u8_unsuffixed, u8_suffixed);
+    integer!(u16, u16_unsuffixed, u16_suffixed);
+    integer!(u32, u32_unsuffixed, u32_suffixed);
+    integer!(u64, u64_unsuffixed, u64_suffixed);
+    integer!(u128, u128_unsuffixed, u128_suffixed);
+    integer!(usize, usize_unsuffixed, usize_suffixed);
+    integer!(i8, i8_unsuffixed, i8_suffixed);
+    integer!(i16, i16_unsuffixed, i16_suffixed);
+    integer!(i32, i32_unsuffixed, i32_suffixed);
+    integer!(i64, i64_unsuffixed, i64_suffixed);
+    integer!(i128, i128_unsuffixed, i128_suffixed);
+    integer!(isize, isize_unsuffixed, isize_suffixed);
+
+    pub fn f32_unsuffixed(value: f32) -> Self { Self(format!("{value:?}"), Span::call_site()) }
+    pub fn f64_unsuffixed(value: f64) -> Self { Self(format!("{value:?}"), Span::call_site()) }
+    pub fn f32_suffixed(value: f32) -> Self { Self(format!("{value:?}f32"), Span::call_site()) }
+    pub fn f64_suffixed(value: f64) -> Self { Self(format!("{value:?}f64"), Span::call_site()) }
+
     pub fn string(value: &str) -> Self { Self(format!("{value:?}"), Span::call_site()) }
+    pub fn character(value: char) -> Self { Self(format!("{value:?}"), Span::call_site()) }
+    pub fn byte_character(value: u8) -> Self { Self(byte_literal("b", b'\'', &[value]), Span::call_site()) }
+    pub fn byte_string(value: &[u8]) -> Self { Self(byte_literal("b", b'"', value), Span::call_site()) }
+    pub fn c_string(value: &std::ffi::CStr) -> Self { Self(byte_literal("c", b'"', value.to_bytes()), Span::call_site()) }
     pub fn to_string(&self) -> String { self.0.clone() }
     pub fn span(&self) -> Span { self.1 }
     pub fn set_span(&mut self, span: Span) { self.1 = span; }
+}
+
+fn byte_literal(prefix: &str, quote: u8, value: &[u8]) -> String {
+    let mut out = prefix.to_string();
+    out.push(quote as char);
+    for &byte in value {
+        match byte {
+            b'\0' => out.push_str("\\0"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            b'\n' => out.push_str("\\n"),
+            b'\\' => out.push_str("\\\\"),
+            byte if byte == quote => {
+                out.push('\\');
+                out.push(byte as char);
+            }
+            b' '..=b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    out.push(quote as char);
+    out
+}
+
+impl std::fmt::Display for Literal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
 }
 
 impl std::str::FromStr for Literal {
@@ -296,7 +321,7 @@ impl std::str::FromStr for Literal {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Punct(pub(crate) char, pub(crate) Spacing, Span);
 
 impl Punct {
@@ -310,15 +335,34 @@ impl Punct {
     pub fn set_span(&mut self, span: Span) { self.2 = span; }
 }
 
-#[derive(Clone)]
-pub struct Group(pub(crate) Delimiter, pub(crate) TokenStream, Span);
+#[derive(Clone, Debug)]
+pub struct Group(pub(crate) Delimiter, pub(crate) TokenStream, Span, bool);
 
 impl Group {
-    pub fn new(delimiter: Delimiter, stream: TokenStream) -> Self { Self(delimiter, stream, Span::call_site()) }
+    pub fn new(delimiter: Delimiter, stream: TokenStream) -> Self { Self(delimiter, stream, Span::call_site(), false) }
     pub fn delimiter(&self) -> Delimiter { self.0 }
     pub fn stream(&self) -> TokenStream { self.1.clone() }
     pub fn span(&self) -> Span { self.2 }
-    pub fn set_span(&mut self, span: Span) { self.2 = span; }
+    pub fn span_open(&self) -> Span {
+        let mut span = self.2;
+        if self.3 { span.end = (span.start + 1).min(span.end); }
+        span
+    }
+    pub fn span_close(&self) -> Span {
+        let mut span = self.2;
+        if self.3 { span.start = span.end.saturating_sub(1).max(span.start); }
+        span
+    }
+    pub fn set_span(&mut self, span: Span) {
+        self.2 = span;
+        self.3 = false;
+    }
+}
+
+impl std::fmt::Display for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        TokenStream::from(TokenTree::Group(self.clone())).fmt(f)
+    }
 }
 
 fn __zpm_decode(text: &str) -> String {
@@ -351,7 +395,7 @@ fn __zpm_tokens(parts: &[&str], at: &mut usize, request: u64, attr: bool) -> Tok
             _ => None,
         };
         if let Some(delimiter) = delimiter {
-            trees.push(TokenTree::Group(Group(delimiter, __zpm_tokens(parts, at, request, attr), span)));
+            trees.push(TokenTree::Group(Group(delimiter, __zpm_tokens(parts, at, request, attr), span, delimiter != Delimiter::None)));
         } else {
             let text = __zpm_decode(text);
             match tag {
@@ -363,13 +407,23 @@ fn __zpm_tokens(parts: &[&str], at: &mut usize, request: u64, attr: bool) -> Tok
             }
         }
     }
-    TokenStream::Input(trees)
+    TokenStream(trees)
 }
 
 fn __zpm_request_tokens(encoded: &str, request: u64, attr: bool) -> TokenStream {
     let parts: Vec<&str> = encoded.split(';').collect();
     let mut at = 0;
     __zpm_tokens(&parts, &mut at, request, attr)
+}
+
+fn __zpm_encode(source: &str) -> String {
+    let hex = b"0123456789abcdef";
+    let mut encoded = String::new();
+    for byte in source.bytes() {
+        encoded.push(hex[(byte >> 4) as usize] as char);
+        encoded.push(hex[(byte & 15) as usize] as char);
+    }
+    encoded
 }
 
 pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
@@ -399,20 +453,9 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
         let output = expand(name, input, attr);
         let nanos = start.elapsed().as_nanos() as u64;
         let mut spans = String::new();
-        let source = match output {
-            TokenStream::Output(source) => source,
-            input @ TokenStream::Input(_) => {
-                let mut source = String::new();
-                render(&input, &mut source, request_id, &mut spans);
-                source
-            }
-        };
-        let hex = b"0123456789abcdef";
-        let mut encoded = String::new();
-        for byte in source.bytes() {
-            encoded.push(hex[(byte >> 4) as usize] as char);
-            encoded.push(hex[(byte & 15) as usize] as char);
-        }
+        let mut source = String::new();
+        render(&output, &mut source, request_id, &mut spans);
+        let encoded = __zpm_encode(&source);
         println!("ZPM4\t{nanos}\t{encoded}\t{spans}");
         stdout.flush().unwrap();
     }
