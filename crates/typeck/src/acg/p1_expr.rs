@@ -4863,6 +4863,9 @@ impl Cx<'_> {
                 let mut from = vec![];
                 borrowck::closure_ret_params(body, &names, &mut from, 0);
                 self.clo_ret_from.push((cd.sid, from));
+                if !cd.captures.is_empty() && !borrowck::closure_value_uses(body, &cd.captures, 0) {
+                    self.clo_ret_no_caps.push(cd.sid);
+                }
             }
         }
         // (made where nothing was expected: a parameter with no type written that is a reference has one region,
@@ -6970,6 +6973,7 @@ impl Cx<'_> {
     fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         // Hold a temporary callee while its arguments are evaluated.
+        let outer_len = self.bk.frames.last().map(|f| f.len());
         self.bk_frame();
         let mut temporary = None;
         let (v, mut t) = if is_place_expr(func) && !matches!(&**func, Expr::Path(..) if self.fn_item(func).is_some()) {
@@ -7123,6 +7127,14 @@ impl Cx<'_> {
                     self.own_temp(if raw_callee.1.is_agg() { v } else { raw_callee.0 }, raw_callee.1);
                     self.temps.last().copied()
                 };
+                // (a closure whose result is made of none of its captures: the result holds nothing the closure does)
+                // (the frame the callee's sources went to, under the call's own)
+                if self.bk_on() && self.clo_ret_no_caps.contains(&base) && let Some(n) = outer_len {
+                    let k = self.bk.frames.len();
+                    if let Some(f) = k.checked_sub(2).and_then(|k| self.bk.frames.get_mut(k)) {
+                        f.truncate(n);
+                    }
+                }
                 let recv = (v, Ty::Ptr(true, intern(t)));
                 // (a closure that gives a capture away, called through a reference to it (`let r = &c; r()`): the call
                 // cannot take the closure, rustc's E0507 (#823). No entry serves it: the one that borrows the
@@ -8359,7 +8371,9 @@ impl Cx<'_> {
             if let [ty, m] = &p.segs[..] {
                 if ty.name == "str" && ty.args.is_empty() && !p.global && !m.name.starts_with("from_") {
                     let receiver = self.peek(first);
-                    if matches!(receiver, Some(Ty::Ref(..))) && self.callee(func).is_none() {
+                    // (or a trait's method of the name beside std's own one of str's, as in builtin_ufcs)
+                    let trait_callee = |s: &FnSig| (s.trait_of.is_some() || s.impl_trait.is_some()) && crate::program::Program::std_inherent(Ty::Str, &m.name);
+                    if matches!(receiver, Some(Ty::Ref(..))) && self.callee(func).is_none_or(|(_, s)| trait_callee(s)) {
                         let q = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
                         let mp = Path { call_origin: None, global: false, segs: vec![m.clone()], pos: p.pos };
                         if let Some(e) = self.builtin_ufcs(&q, &mp, first, &cargs[1..]) {
