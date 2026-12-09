@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796859368293,
+  "lastUpdate": 1796859377170,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -404541,6 +404541,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1667,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6224,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "42f331424adc3e295dce774ef0bafc7f713ff790",
+          "message": "Region check part 126: write! into boxed trait objects, moves among a two-phase borrow's arguments, str methods the prelude left out (#1641)\n\nRegion check part 126: write! into boxed trait objects, moves among a two-phase borrow's arguments, str methods the prelude left out",
+          "timestamp": "2026-12-10T08:16:31+09:00",
+          "tree_id": "3f23fa61b8368a62a0f6c55006d67179e205d9a5",
+          "url": "https://github.com/mizchi/zust/commit/42f331424adc3e295dce774ef0bafc7f713ff790"
+        },
+        "date": 1796859375092,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1668,
             "unit": "tests"
           },
           {
