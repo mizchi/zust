@@ -2129,6 +2129,15 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        // (`(*k).borrow()` of a Box<str> (or a reference to one): std's Borrow impls by the bound, below, before the
+        //  str's methods through the deref, which would take the Box's own `Borrow<Box<str>>` for the str's)
+        if method == "borrow" && margs.is_empty()
+            && local_ty.or_else(|| self.peek(recv)).is_some_and(|t| self.strip_refs(t) == Ty::Box(intern(Ty::Str)))
+            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false)
+        {
+            let ne = self.keep_expr(ne);
+            return self.lower_borrow(ne, e, expected);
+        }
         // (`b.m()` with b: `&Box<str>` (chrono's `Item::OwnedLiteral(ref prefix)`, `prefix.len()`): the Box's, below, of
         //  `(*b).m()`; not the methods the Box's own impls answer through the reference)
         if let Some(Ty::Ref(_, inner)) = local_ty.or_else(|| self.peek(recv)).filter(|t| matches!(t, Ty::Ref(..)) && self.strip_refs(*t) == Ty::Box(intern(Ty::Str))) {
@@ -5288,7 +5297,19 @@ impl Cx<'_> {
         if self.user_code && !named && !self.prog.borrow_imported && borrow_bound.is_none() && !any_bound() {
             return None;
         }
-        let t = name.and_then(|n| self.lookup(n)).map(|x| x.1).or_else(|| self.peek(recv))?;
+        // (and of a local dereferenced, `(*k).borrow()` with `k: &K`: the local's type as it is bound, one reference
+        // off, which peek of a body's instance may not give)
+        let deref_local = match strip_paren(recv) {
+            Expr::Unary(op, x, _) if op == "*" => match strip_paren(x) {
+                Expr::Path(None, xp) => ident_of(xp).and_then(|n| self.lookup(n)).and_then(|l| match l.1 {
+                    Ty::Ref(_, i) => Some(*i),
+                    _ => None,
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        let t = name.and_then(|n| self.lookup(n)).map(|x| x.1).or(deref_local).or_else(|| self.peek(recv))?;
         let base = self.strip_refs(t);
         if let Ty::Struct(sid) = base {
             if self.prog.method(sid, "borrow").is_some() {
@@ -5359,7 +5380,17 @@ impl Cx<'_> {
                 })
             })
         });
+        // (and else std's reflexive `impl<T: ?Sized> Borrow<T> for T`, which every type has: `(*k).borrow() == key` of
+        // a `K: Borrow<Q>` in the instance K = Q = &str, where neither the bound nor the type expected names a target
+        // (cc's VecMap::get_mut through its `insert`). Only in a fn with a Borrow bound, and of a receiver that is no
+        // struct: a struct's own `borrow` through Deref (an `Rc<RefCell<T>>`'s) is the ordinary call's)
+        // (with that bound, the type expected only where it is its target or the receiver's own type, as above)
+        let wanted = match (declared, bound) {
+            (None, Some(bq)) => wanted.filter(|&w| w == bq || w == t),
+            _ => wanted,
+        };
         wanted.into_iter().chain(bound).find_map(|q| self.borrow_as(recv, t, base, q))
+            .or_else(|| (!matches!(base, Ty::Struct(_)) && any_bound()).then(|| self.borrow_as(recv, t, base, t)).flatten())
     }
 
     /// The `from_iter` of a FromIterator impl of the program's for the type a `collect()` call makes (its turbofish's,
