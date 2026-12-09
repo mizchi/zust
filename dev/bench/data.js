@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796812736093,
+  "lastUpdate": 1796812743011,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -395617,6 +395617,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/018f58ca305e722812a3510a05b04293d70e63b3"
         },
         "date": 1796811972234,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2177,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1666,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6222,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c52932e30e2330baed5c1e06e7707838aa6f6dfd",
+          "message": "Keep zerocopy derives on the proc-macro2 compiler wrapper (#1619)\n\n* Resolve by-value methods on shared generic references\n\n* Avoid temporary allocations in reference trait probes",
+          "timestamp": "2026-12-09T19:18:19+09:00",
+          "tree_id": "b88de344cf7eb161e4d941153c2c1ed88cdbbe18",
+          "url": "https://github.com/mizchi/zust/commit/c52932e30e2330baed5c1e06e7707838aa6f6dfd"
+        },
+        "date": 1796812741940,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
