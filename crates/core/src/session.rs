@@ -1362,7 +1362,9 @@ impl Session {
         crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
         crate::macros::UNBOUND.with(|c| c.borrow_mut().take());
         crate::macros::DUP_EXPORT.with(|c| c.borrow_mut().take());
-        let mut macro_spans = self.ctx.map.macro_spans.clone();
+        let mut macro_spans = self.ctx.map.macro_spans.as_ref()
+            .filter(|spans| !spans.has_proc_locations() || spans.has_macro_context())
+            .map(crate::macro_spans::MacroSpans::contexts_only);
         let (mut src, mut items, mut user, prelude_line0) =
             with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut())?;
         let macro_spans_key = macro_spans.as_ref().map_or(0, |spans| {

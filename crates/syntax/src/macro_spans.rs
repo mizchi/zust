@@ -1,4 +1,6 @@
-//! Edition provenance of tokens emitted by declarative macros.
+//! Edition provenance and diagnostic locations of expanded macro tokens.
+
+use std::hash::Hash;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Context {
@@ -100,11 +102,21 @@ impl TokenOrigin {
 
 /// A sidecar indexed by byte offsets in the expanded source. Offsets and
 /// contexts are kept out of the source text passed to the lexer.
-#[derive(Clone, Debug, Hash)]
+#[derive(Clone, Debug)]
 pub struct MacroSpans {
     root: TokenOrigin,
     changes: Vec<(usize, TokenOrigin)>,
     next_expansion: u32,
+    // Token-start byte offset, original line, and original zero-based character column.
+    proc_locations: Vec<(usize, u32, u32)>,
+}
+
+impl Hash for MacroSpans {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.root.hash(h);
+        self.changes.hash(h);
+        self.next_expansion.hash(h);
+    }
 }
 
 impl MacroSpans {
@@ -113,6 +125,7 @@ impl MacroSpans {
             root: Context { edition, expansion: 0, external: false }.into(),
             changes: Vec::new(),
             next_expansion: 1,
+            proc_locations: Vec::new(),
         }
     }
 
@@ -135,6 +148,9 @@ impl MacroSpans {
         for &(at, o) in &self.changes {
             let _ = write!(out, " {at}:");
             origin(&mut out, o);
+        }
+        for &(at, line, col) in &self.proc_locations {
+            let _ = write!(out, " {at}:@{line}.{col}");
         }
         out
     }
@@ -161,11 +177,22 @@ impl MacroSpans {
         let next_expansion = words.next()?.parse().ok().filter(|&n: &u32| n > 0)?;
         let root = origin(words.next()?)?;
         let mut changes = vec![];
+        let mut proc_locations = vec![];
         for w in words {
             let (at, o) = w.split_once(':')?;
-            changes.push((at.parse().ok()?, origin(o)?));
+            let at = at.parse().ok()?;
+            if let Some(pos) = o.strip_prefix('@') {
+                let (line, col) = pos.split_once('.')?;
+                let line = line.parse().ok().filter(|&line| line > 0)?;
+                if proc_locations.last().is_some_and(|&(previous, _, _)| previous >= at) {
+                    return None;
+                }
+                proc_locations.push((at, line, col.parse().ok()?));
+            } else {
+                changes.push((at, origin(o)?));
+            }
         }
-        Some(Self { root, changes, next_expansion })
+        Some(Self { root, changes, next_expansion, proc_locations })
     }
 
     pub(crate) fn at(&self, offset: usize) -> TokenOrigin {
@@ -174,6 +201,7 @@ impl MacroSpans {
     }
 
     pub fn truncate(&mut self, end: usize) {
+        self.proc_locations.truncate(self.proc_locations.partition_point(|&(at, _, _)| at < end));
         self.changes.truncate(self.changes.partition_point(|&(at, _)| at < end));
         if self.changes.last().is_some_and(|&(_, origin)| origin != self.root) {
             self.changes.push((end, self.root));
@@ -185,6 +213,30 @@ impl MacroSpans {
         self.changes.iter().any(|&(_, origin)| {
             changes_semantics(origin.context) || origin.metavariable.is_some_and(changes_semantics)
         })
+    }
+
+    pub fn has_proc_locations(&self) -> bool {
+        !self.proc_locations.is_empty()
+    }
+
+    pub fn contexts_only(&self) -> Self {
+        Self { root: self.root, changes: self.changes.clone(), next_expansion: self.next_expansion, proc_locations: Vec::new() }
+    }
+
+    pub(crate) fn set_proc_locations(&mut self, locations: Vec<(usize, u32, u32)>) {
+        self.proc_locations = locations;
+    }
+
+    pub(crate) fn proc_location(&self, offset: usize) -> Option<(u32, u32)> {
+        let i = self.proc_locations.binary_search_by_key(&offset, |&(at, _, _)| at).ok()?;
+        let (_, line, col) = self.proc_locations[i];
+        Some((line, col))
+    }
+
+    /// Add a dependency's locations to the joined workspace source.
+    pub fn append_proc_locations(&mut self, start: usize, len: usize, lines_before: u32, source: &Self) {
+        self.proc_locations.extend(source.proc_locations.iter().take_while(|&&(at, _, _)| at < len)
+            .map(|&(at, line, col)| (start + at, line + lines_before, col)));
     }
 
     /// Append an interface and give its expansions IDs distinct from the ones already present.
@@ -229,7 +281,7 @@ impl MacroSpans {
     }
 
     pub(crate) fn reconstructed(&self, len: usize, tokens: Vec<(usize, TokenOrigin)>) -> Self {
-        let mut result = Self { root: self.root, changes: Vec::new(), next_expansion: self.next_expansion };
+        let mut result = Self { root: self.root, changes: Vec::new(), next_expansion: self.next_expansion, proc_locations: Vec::new() };
         result.replace(0, 0, len, tokens);
         result
     }
@@ -248,6 +300,8 @@ impl MacroSpans {
         let mut old = 0;
         let mut new = 0;
         let mut previous = self.root;
+        let mut proc_locations = Vec::new();
+        let mut proc_index = 0;
         let mut push = |at, origin| {
             if previous != origin {
                 changes.push((at, origin));
@@ -256,6 +310,11 @@ impl MacroSpans {
         };
         for (start, end, len) in edits {
             debug_assert!(old <= start && start <= end);
+            if !self.proc_locations.is_empty() {
+                let stop = proc_index + self.proc_locations[proc_index..].partition_point(|&(at, _, _)| at < start);
+                proc_locations.extend(self.proc_locations[proc_index..stop].iter().map(|&(at, line, col)| (new + at - old, line, col)));
+                proc_index = stop + self.proc_locations[stop..].partition_point(|&(at, _, _)| at < end);
+            }
             while let Some(&(at, origin)) = self.changes.get(index).filter(|&&(at, _)| at < start) {
                 push(new + at - old, origin);
                 index += 1;
@@ -273,6 +332,8 @@ impl MacroSpans {
             push(new + at - old, origin);
         }
         self.changes = changes;
+        proc_locations.extend(self.proc_locations[proc_index..].iter().map(|&(at, line, col)| (new + at - old, line, col)));
+        self.proc_locations = proc_locations;
     }
 
     /// Carry provenance through a replacement, retaining the context of all
@@ -285,6 +346,14 @@ impl MacroSpans {
         replacement: impl IntoIterator<Item = (usize, TokenOrigin)>,
     ) {
         let end = start + old_len;
+        if !self.proc_locations.is_empty() {
+            let before = self.proc_locations.partition_point(|&(at, _, _)| at < start);
+            let after = self.proc_locations.partition_point(|&(at, _, _)| at < end);
+            self.proc_locations.drain(before..after);
+            for (at, _, _) in &mut self.proc_locations[before..] {
+                *at = *at - old_len + new_len;
+            }
+        }
         let restore = self.at(end);
         let mut previous = start.checked_sub(1).map(|at| self.at(at));
         let before = self.changes.partition_point(|&(at, _)| at < start);

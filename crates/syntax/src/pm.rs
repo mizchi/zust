@@ -76,6 +76,10 @@ pub struct Lib {
 }
 
 impl Lib {
+    pub fn has_native_worker(&self) -> bool {
+        matches!(self.backend, worker::Backend::Worker { .. })
+    }
+
     fn has(&self, name: &str, kind: Kind) -> bool {
         self.macros.iter().any(|(n, k)| n == name && *k == kind)
     }

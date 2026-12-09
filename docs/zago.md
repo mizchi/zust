@@ -213,9 +213,11 @@ The worker retains the byte ranges of input tokens and groups so macros can read
 and copy that location with `set_span` and `located_at`. An attribute macro receives its arguments and item
 as separate streams. The worker returns source plus the input locations retained by the returned token trees.
 A later proc-macro expansion diagnostic can follow those locations back across nested expansions.
+Workspace checks and builds also use the retained positions when a compiler diagnostic points at a returned token.
+The workspace's prepared expansion cache stores these positions for subsequent runs.
 Source generated with `TokenStream::from_str` has no input locations. Within the worker's host graph, `proc-macro2`
-uses its fallback parser and formatter over a text bridge. Span propagation into later compiler diagnostics,
-locations across the text bridge, and hygiene contexts are tracked in [#1268](https://github.com/mizchi/zust/issues/1268).
+uses its fallback parser and formatter over a text bridge. Locations across the text bridge and hygiene contexts
+are tracked in [#1268](https://github.com/mizchi/zust/issues/1268).
 The timings cover the host build, worker startup, transfer, macro execution and output conversion.
 
 The worker test builds a derive with `proc-macro2` 1.0.107, `syn` 3.0.10, and `quote` 1.0.47.
