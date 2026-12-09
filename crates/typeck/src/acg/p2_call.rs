@@ -573,7 +573,11 @@ impl Cx<'_> {
                 match source {
                     borrowck::Src::Loan(index) if index as usize >= first_loan => {
                         let loan = &self.bk.loans[index as usize];
-                        if loan.mutable && (loan.place == place || aliases.contains(&loan.place.local)) {
+                        // (the vector's place, or what it points to: `v.drain(..)` with v: `&mut Vec<T>` borrows `*v`)
+                        let of_vector = loan.place.local == place.local
+                            && loan.place.proj.starts_with(&place.proj)
+                            && loan.place.proj[place.proj.len()..].iter().all(|p| matches!(p, borrowck::Proj::Deref(_)));
+                        if loan.mutable && (of_vector || aliases.contains(&loan.place.local)) {
                             continue;
                         }
                     }
@@ -1960,6 +1964,12 @@ impl Cx<'_> {
                     && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
                     && let Some(target @ Ty::Struct(_)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
                 {
+                    // (into its own type, std's `From<T> for T`: the value itself, not the target's `From<&str>` of
+                    // its Deref (a `Cow<str>` into a `Cow<str>`, quick-xml's `raw.into()` of `impl Into<Cow<'a, str>>`
+                    // given a Cow, which would borrow it))
+                    if receiver_ty == target {
+                        return self.expr(recv, Some(target));
+                    }
                     let name = format!("{}::from", self.ty_key(target));
                     if let Some(id) = self.trait_candidate_where(&name, "From", |id| {
                         let sig = &self.prog.sigs[id as usize];

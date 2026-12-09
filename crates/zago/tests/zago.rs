@@ -1331,6 +1331,104 @@ fn registry_crates_come_from_the_store_in_another_project() {
     assert!(out.contains(": 6 entries"), "{out}");
 }
 
+#[test]
+fn native_proc_macro_worker_is_shared_between_targets() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("proc-macro-store");
+    copy_dir(&fixture("thiserror"), &sc.0);
+    let manifest = sc.0.join("Cargo.toml");
+    let store = sc.0.join("store");
+    let cargo_target = tdir("thiserror");
+    let (ok, _, err) = cargo(&["fetch", "--locked"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline", "--locked"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    let build = |target: &str, options: &[&str]| {
+        let mut command = Command::new(ZAGO);
+        command.args(["run", "--time", "--offline", "--locked", "--proc-macro-compiler", "zustc", "--manifest-path"])
+            .arg(&manifest).args(options)
+            .env("CARGO_TARGET_DIR", sc.0.join(target))
+            .env("ZUSTC_PROC_MACRO_SRV", "")
+            .env("ZUST_STORE", &store);
+        let (ok, actual, err) = run(&mut command);
+        assert!(ok, "{target}: {err}");
+        assert_eq!(actual, expected);
+        err
+    };
+    let cold = build("cold", &[]);
+    assert!(cold.contains("proc-macro worker thiserror_impl built by zustc"), "{cold}");
+    let restored = build("restored", &[]);
+    assert!(restored.contains("proc-macro worker thiserror_impl from the store"), "{restored}");
+    assert!(!restored.contains("proc-macro worker thiserror_impl built by zustc"), "{restored}");
+    let unchanged = build("restored", &[]);
+    assert!(unchanged.contains("proc-macro worker thiserror_impl reused"), "{unchanged}");
+    let uncached = build("uncached", &["--no-cache"]);
+    assert!(uncached.contains("proc-macro worker thiserror_impl built by zustc"), "{uncached}");
+}
+
+#[test]
+fn native_proc_macro_store_checks_inputs_and_keeps_out_dir_local() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("proc-macro-store-inputs");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() { println!(\"{}\", pm::answer!()); }\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("pm/build.rs", "fn main() {}\n"),
+        ("message.txt", "old"),
+        ("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    format!("{:?}", include_str!("../../message.txt")).parse().unwrap()
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &tdir("proc-macro-store-inputs"));
+    assert!(ok, "{err}");
+    let build = |target: &str, from_store: bool| {
+        let (ok, out, err) = run(Command::new(ZAGO).args(["run", "--time", "--offline", "--locked", "--proc-macro-compiler", "zustc", "--manifest-path"])
+            .arg(&manifest).env("CARGO_TARGET_DIR", sc.0.join(target)).env("ZUST_STORE", sc.0.join("store"))
+            .env("ZUSTC_PROC_MACRO_SRV", ""));
+        assert!(ok, "{target}: {err}");
+        assert_eq!(err.contains("proc-macro worker pm from the store"), from_store, "{target}: {err}");
+        if !from_store {
+            assert!(err.contains("proc-macro worker pm built by zustc"), "{target}: {err}");
+        }
+        out
+    };
+
+    assert_eq!(build("a", false), "old\n");
+    assert_eq!(build("b", true), "old\n");
+    let message = sc.0.join("message.txt");
+    let original_time = std::fs::metadata(&message).unwrap().modified().unwrap();
+    std::fs::write(&message, "new").unwrap();
+    std::fs::File::options().write(true).open(&message).unwrap().set_modified(original_time).unwrap();
+    assert_eq!(build("c", false), "new\n");
+    assert_eq!(build("d", true), "new\n");
+
+    sc.write(&[("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+macro_rules! build_out { ($name:literal) => { env!($name) }; }
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    format!("{:?}", build_out!("OUT_DIR")).parse().unwrap()
+}
+"#)]);
+    for target in ["path-a", "path-b"] {
+        let out = build(target, false);
+        let prefix = sc.0.join(target).join("zust/debug/build");
+        assert!(out.starts_with(prefix.to_str().unwrap()) && out.ends_with("/out\n"), "{out}");
+    }
+}
+
 /// proc_macro outside a procedural macro: a crate that is no proc-macro crate and writes `extern crate proc_macro;`
 /// (proc-macro2 does) gets zago's `proc_macro`, whose `is_available()` is false as rustc's is there, and whose types it
 /// can name

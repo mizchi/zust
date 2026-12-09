@@ -17,6 +17,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use zust_core::pm::{Artifact, Kind};
 use zust_core::session::{CrateCheck, CrateSpec, Options, Session, WorkspaceInputs, parse_edition};
+use zust_core::store::{self, Store};
 
 type R<T> = Result<T, String>;
 
@@ -117,17 +118,118 @@ fn uses_proc_macro(root: &Path) -> bool {
     (0..toks.len()).any(|k| t(k) == "extern" && t(k + 1) == "crate" && t(k + 2) == "proc_macro")
 }
 
-fn cached_proc_macro_worker(stamp: &Path, path: &Path, configuration: &impl Hash) -> Option<Artifact> {
+fn worker_stamp(stamp: &Path, configuration: &impl Hash) -> Option<(String, WorkspaceInputs)> {
     let (header, inputs) = WorkspaceInputs::read_stamp(stamp)?;
     let (key, exports) = header.split_once('\t')?;
-    if key != inputs.fingerprint(configuration) {
-        return None;
-    }
+    (key == inputs.fingerprint(configuration)).then(|| (exports.to_owned(), inputs))
+}
+
+fn worker_artifact(path: &Path, exports: &str) -> Artifact {
     let macros = exports.split_ascii_whitespace().map(|export| {
         let (name, kind) = Kind::parse_worker_export(export);
         (name.to_owned(), kind)
     }).collect();
-    Some(Artifact::Worker { path: path.to_owned(), macros, fallback: None })
+    Artifact::Worker { path: path.to_owned(), macros, fallback: None }
+}
+
+/// Unlike the target-local stamp, the shared stamp needs to detect files copied with unchanged timestamps.
+fn shared_worker_fingerprint(inputs: &WorkspaceInputs, configuration: &str) -> Option<String> {
+    let mut hasher = DefaultHasher::new();
+    configuration.hash(&mut hasher);
+    for file in &inputs.files {
+        file.hash(&mut hasher);
+        match std::fs::read(file) {
+            Ok(bytes) => Some(bytes).hash(&mut hasher),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None::<Vec<u8>>.hash(&mut hasher),
+            Err(_) => return None,
+        }
+    }
+    inputs.env.hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+struct SharedWorker<'a> {
+    store: &'a Store,
+    key: String,
+    /// A store entry has the executable and a stamp containing only stable inputs.
+    stamp: PathBuf,
+    executable: PathBuf,
+}
+
+impl<'a> SharedWorker<'a> {
+    fn new(store: &'a Store, opts: &Options, crates: &[CrateSpec], spec: &CrateSpec, dir: &Path) -> Self {
+        let plan: Vec<_> = crates.iter().chain([spec]).cloned().map(|mut c| {
+            // A worker that actually reads OUT_DIR is kept local when it is built.
+            for (name, value) in &mut c.env {
+                if name == "OUT_DIR" {
+                    value.clear();
+                }
+            }
+            c
+        }).collect();
+        let compiler = WorkspaceInputs { files: vec![PathBuf::from("/proc/self/exe")], env: vec![] };
+        let configuration = compiler.fingerprint(&(opts.backend_id(), opts.opt, plan));
+        Self {
+            store,
+            key: store::key_of(&["zago-worker-1", &configuration]),
+            stamp: dir.join("worker.shared.inputs"),
+            executable: dir.join("worker.shared"),
+        }
+    }
+
+    fn restore(&self, worker: &Path, stamp: &Path, stub: &Path, configuration: u64) -> Option<Artifact> {
+        let result = self.restore_inner(worker, stamp, stub, configuration);
+        let _ = std::fs::remove_file(&self.executable);
+        let _ = std::fs::remove_file(&self.stamp);
+        result
+    }
+
+    fn restore_inner(&self, worker: &Path, stamp: &Path, stub: &Path, configuration: u64) -> Option<Artifact> {
+        let started = std::time::SystemTime::now();
+        if !self.store.restore_files(&self.key, &[("worker", &self.executable, true), ("inputs", &self.stamp, true)]) {
+            return None;
+        }
+        let (header, mut inputs) = WorkspaceInputs::read_stamp(&self.stamp)?;
+        let (key, exports) = header.split_once('\t')?;
+        if shared_worker_fingerprint(&inputs, &self.key).as_deref() != Some(key) {
+            self.store.discard(&self.key);
+            return None;
+        }
+        if !inputs.unchanged_since(started, &[]) {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.executable, std::fs::Permissions::from_mode(0o755)).ok()?;
+        }
+        if !stub.is_file() {
+            std::fs::write(stub, "").ok()?;
+        }
+        std::fs::rename(&self.executable, worker).ok()?;
+        inputs.files.extend([PathBuf::from("/proc/self/exe"), worker.to_owned(), stub.to_owned()]);
+        if !inputs.normalize() {
+            return None;
+        }
+        let local_key = inputs.fingerprint(&configuration);
+        if !inputs.unchanged_since(started, &[worker, stub]) {
+            return None;
+        }
+        inputs.write_stamp(stamp, format!("{local_key}\t{exports}"));
+        Some(worker_artifact(worker, exports))
+    }
+
+    fn put(&self, worker: &Path, inputs: WorkspaceInputs, exports: &str, loaded_at: std::time::SystemTime) {
+        let Some(key) = shared_worker_fingerprint(&inputs, &self.key) else { return };
+        if !inputs.unchanged_since(loaded_at, &[]) {
+            return;
+        }
+        inputs.write_stamp(&self.stamp, format!("{key}\t{exports}"));
+        if self.store.put_files(&self.key, &[("worker", worker, true), ("inputs", &self.stamp, true)]) {
+            self.store.gc(self.store.max);
+        }
+        let _ = std::fs::remove_file(&self.stamp);
+    }
 }
 
 fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>) -> R<Artifact> {
@@ -165,14 +267,16 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     let dir = bs.out.join("proc-macro-workers").join(format!("{name}-{:016x}", key.finish()));
     let worker = dir.join("worker");
     let stamp = dir.join("worker.inputs");
+    let stub = dir.join("stub.rs");
     // Use the unmodified plan as the key, so a cache hit avoids reading and transforming the sources.
     let mut configuration = DefaultHasher::new();
-    ("worker inputs 3", opts.backend_id(), opts.opt, &crates, &spec).hash(&mut configuration);
+    ("worker inputs 4", opts.backend_id(), opts.opt, &crates, &spec).hash(&mut configuration);
     let configuration = configuration.finish();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let _lock = build_script::lock_file(&dir.join("lock"))?;
     let started = std::time::Instant::now();
-    if !o.no_cache && let Some(artifact) = cached_proc_macro_worker(&stamp, &worker, &configuration) {
+    if !o.no_cache && let Some((exports, _)) = worker_stamp(&stamp, &configuration) {
+        let artifact = worker_artifact(&worker, &exports);
         if o.time {
             eprintln!("  proc-macro worker {name} reused: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
         }
@@ -180,15 +284,29 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         return Ok(artifact);
     }
     let _ = std::fs::remove_file(&stamp);
+    // A nested proc macro can read inputs through its own process while compiling this worker.
+    let shared = bs.store.as_ref().filter(|_| !o.no_cache && crates.iter().all(|c| c.proc_macro.is_none()))
+        .map(|store| SharedWorker::new(store, &opts, &crates, &spec, &dir));
+    // A partially built workspace can reuse prepared sources without re-reading their OUT_DIR.
+    let fresh = shared.is_some() && std::fs::read_dir(&dir).is_ok_and(|entries| {
+        entries.into_iter().all(|entry| entry.is_ok_and(|entry| entry.file_name() == "lock"))
+    });
+    if let Some(cache) = &shared && let Some(artifact) = cache.restore(&worker, &stamp, &stub, configuration) {
+        if o.time {
+            eprintln!("  proc-macro worker {name} from the store: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+        }
+        built.insert(pm, artifact.clone());
+        return Ok(artifact);
+    }
     let loaded_at = std::time::SystemTime::now();
     let mut cfg = opts.cfg_of(&spec.features, &spec.cfgs, &spec.env);
     cfg.edition = spec.edition.unwrap_or(opts.edition);
     cfg.crate_name = Some(spec.name.clone());
-    let (source, env) = zust_core::cfg::recording_env_reads(|| {
+    let ((source, env), source_out_dir) = zust_core::cfg::recording_out_dir_read(fresh, || zust_core::cfg::recording_env_reads(|| {
         let (src, map) = zust_core::srcmap::load_crate_keeping_externs(&spec.root, &spec.display, &cfg)?;
         let (text, entries) = proc_macro_stub::worker_input(&src, &cfg)?;
         Ok::<_, String>((text, entries, map))
-    });
+    }));
     let (mut text, entries, map) = source?;
     text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream, attr: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
     for entry in &entries {
@@ -201,7 +319,6 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     if std::fs::read_to_string(&root).ok().as_deref() != Some(&text) {
         std::fs::write(&root, text).map_err(|e| format!("{}: {e}", root.display()))?;
     }
-    let stub = dir.join("stub.rs");
     if !stub.is_file() {
         std::fs::write(&stub, "").map_err(|e| format!("{}: {e}", stub.display()))?;
     }
@@ -218,7 +335,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     let nested_workers: Vec<_> = crates.iter().filter_map(|spec| spec.proc_macro.as_ref().map(|p| p.path().to_owned())).collect();
     crates.push(CrateSpec {
         name: "proc_macro".into(),
-        display: shim_root.display().to_string(),
+        display: "proc_macro.rs".to_owned(),
         root: shim_root.clone(),
         lib: true,
         edition: Some(2024),
@@ -233,13 +350,13 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         shared: false,
         test: false,
     });
-    spec.display = root.display().to_string();
+    // The generated wrapper carries the input crate's identity across target directories.
     spec.root = root.clone();
     spec.lib = false;
     spec.exe = Some("worker".into());
     spec.deps.push("proc_macro".into());
     crates.push(spec);
-    let report = match Session::new(opts.clone()).build_workspace(&crates, &dir) {
+    let compile = || match Session::new(opts.clone()).build_workspace(&crates, &dir) {
         Err(wrapper_error) if !wrapped.is_empty() => {
             if o.time {
                 eprintln!("  proc-macro worker {name}: retrying with proc-macro2's text bridge: {wrapper_error}");
@@ -248,10 +365,18 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
                 crates[index].cfgs.retain(|(name, _)| name != "wrap_proc_macro");
             }
             Session::new(opts).build_workspace(&crates, &dir)
-                .map_err(|error| format!("{wrapper_error}; proc-macro2 text bridge: {error}"))?
+                .map_err(|error| format!("{wrapper_error}; proc-macro2 text bridge: {error}"))
         }
-        report => report?,
+        report => report,
     };
+    let ((report, compile_env), compile_out_dir) = zust_core::cfg::recording_out_dir_read(fresh, || {
+        if fresh {
+            zust_core::cfg::recording_env_reads(compile)
+        } else {
+            (compile(), vec![])
+        }
+    });
+    let report = report?;
     if o.time {
         let action = if report.linked != 0 { "built by zustc" } else { "reused" };
         eprintln!("  proc-macro worker {name} {action}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
@@ -262,15 +387,21 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         inputs.add_source_map(&map);
         inputs.files.extend(nested_workers);
         inputs.files.extend([compiler.to_owned(), worker.clone(), stub.clone()]);
-        inputs.env.extend(env);
+        inputs.env.extend(env.into_iter().chain(compile_env));
         if inputs.normalize() {
             let key = inputs.fingerprint(&configuration);
             // The generated files can be newer than the source inputs.
             if inputs.unchanged_since(loaded_at, &[&root, &shim_root, &worker, &stub, compiler])
                 && worker.is_file() && map.inputs.iter().all(|p| p.is_file())
             {
-                let exports: Vec<_> = entries.iter().map(|entry| entry.kind.worker_export(&entry.name)).collect();
-                inputs.write_stamp(&stamp, format!("{key}\t{}", exports.join(" ")));
+                let exports = entries.iter().map(|entry| entry.kind.worker_export(&entry.name)).collect::<Vec<_>>().join(" ");
+                inputs.write_stamp(&stamp, format!("{key}\t{exports}"));
+                if fresh && !source_out_dir && !compile_out_dir && let Some(cache) = shared {
+                    inputs.files.retain(|file| ![root.as_path(), shim_root.as_path(), worker.as_path(), stub.as_path(), compiler].contains(&file.as_path()));
+                    if inputs.files.iter().all(|p| !p.starts_with(&bs.out)) {
+                        cache.put(&worker, inputs, &exports, loaded_at);
+                    }
+                }
             }
         }
     }

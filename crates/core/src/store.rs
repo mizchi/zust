@@ -114,6 +114,13 @@ impl Store {
         self.entry(key).join("sums").is_file()
     }
 
+    /// Discard an entry whose inputs no longer match. Concurrent readers can treat it as a cache miss.
+    pub fn discard(&self, key: &str) {
+        if key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()) {
+            let _ = std::fs::remove_dir_all(self.entry(key));
+        }
+    }
+
     /// Writes the entry's files as `out_dir/<name>.<ext>` (`o`, and `prep` if it has one). False when there is
     /// none, or a file of it does not match its hash (the entry is then removed); nothing is written then
     pub fn restore(&self, key: &str, out_dir: &Path, name: &str) -> bool {

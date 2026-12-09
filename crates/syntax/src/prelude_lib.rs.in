@@ -4147,6 +4147,10 @@ pub trait Iterator {
             }
         }
     }
+    // (`a.to_lowercase().ne(b.to_lowercase())` (nom): the negation of eq)
+    fn ne<I: Iterator>(self, other: I) -> bool {
+        !self.eq(other)
+    }
     // 終わったら最初から (元のイテレータを複製しておく)
     fn cycle(self) -> Cycle<Self> {
         Cycle { orig: __exr_clone(&self), cur: self }
@@ -8517,6 +8521,10 @@ struct __IoCustom {
     dbg: String,
     // (`io::Error::from(kind)`'s: std's `Kind(..)`, whose message is the kind's description)
     simple: bool,
+    // (`io::Error::new`'s payload itself, boxed (never freed, as the rest), and its type: `downcast` moves it out, once,
+    // the copies of the error sharing it; 0 for the others, and once taken)
+    val: usize,
+    tid: Option<TypeId>,
 }
 
 unsafe extern "C" {
@@ -8700,7 +8708,8 @@ impl IoError {
     pub fn new<E: Display + Debug>(kind: ErrorKind, error: E) -> IoError {
         let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
         unsafe {
-            p.write(__IoCustom { kind: format!("{:?}", kind), msg: format!("{}", error), dbg: format!("{:?}", error), simple: false });
+            let (msg, dbg) = (format!("{}", error), format!("{:?}", error));
+            p.write(__IoCustom { kind: format!("{:?}", kind), msg: msg, dbg: dbg, simple: false, val: Box::into_raw(Box::new(error)) as usize, tid: Some(TypeId::of::<E>()) });
         }
         // (code 4 marks a custom Interrupted, which a read loop retries as std's does by kind: the rest of a custom
         // error is its payload's)
@@ -8708,6 +8717,20 @@ impl IoError {
     }
     pub fn other<E: Display + Debug>(error: E) -> IoError {
         IoError::new(ErrorKind::Other, error)
+    }
+    // (`io::Error::new(kind, e)`'s e, where it is an E: quick-xml's `error.downcast::<EncodingError>()`)
+    pub fn downcast<E: Error + Send + Sync + 'static>(self) -> Result<E, IoError> {
+        if self.cx != 0 {
+            let c = self.cx as *mut __IoCustom;
+            unsafe {
+                if (*c).val != 0 && (*c).tid == Some(TypeId::of::<E>()) {
+                    let v = (*c).val as *mut E;
+                    (*c).val = 0;
+                    return Ok(v.read());
+                }
+            }
+        }
+        Err(self)
     }
     fn __custom(&self) -> &__IoCustom {
         unsafe { &*(self.cx as *const __IoCustom) }
@@ -8844,7 +8867,7 @@ impl From<ErrorKind> for IoError {
         let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
         let msg = __exr_io_kind_desc::<()>(name.as_str()).to_string();
         unsafe {
-            p.write(__IoCustom { kind: name, msg: msg, dbg: String::new(), simple: true });
+            p.write(__IoCustom { kind: name, msg: msg, dbg: String::new(), simple: true, val: 0, tid: None });
             if i < 64 {
                 __EXR_IO_KINDS[i] = p as usize;
             }
@@ -26785,7 +26808,7 @@ fn __exr_resolve<G>(host: &str, port: u16) -> Result<Vec<SocketAddr>, IoError> {
         dbg.push_str("\"");
         let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
         unsafe {
-            p.write(__IoCustom { kind: String::from("Uncategorized"), msg: msg, dbg: dbg, simple: false });
+            p.write(__IoCustom { kind: String::from("Uncategorized"), msg: msg, dbg: dbg, simple: false, val: 0, tid: None });
         }
         return Err(IoError { code: 0, os: false, cx: p as usize });
     }
