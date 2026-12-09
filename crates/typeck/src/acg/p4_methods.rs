@@ -178,6 +178,7 @@ impl Cx<'_> {
             "split_last_mut" => Some(("__exr_slice_split_last_mut", true)),
             "split" if self.slice_recv(mc_recv) => Some(("__exr_slice_split", false)),
             "rsplit" if self.slice_recv(mc_recv) => Some(("__exr_slice_rsplit", false)),
+            "split_inclusive" if self.slice_recv(mc_recv) => Some(("__exr_slice_split_inclusive", false)),
             "split_mut" if self.slice_recv(mc_recv) => Some(("__exr_slice_split_mut", true)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
             // the type of the range's receiver is not known here)
@@ -510,7 +511,7 @@ impl Cx<'_> {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
                 // A split iterator also keeps the borrow of a Vec's storage across the slice coercion.
-                if vec_slice && matches!(f, "__exr_slice_split" | "__exr_slice_rsplit") {
+                if vec_slice && matches!(f, "__exr_slice_split" | "__exr_slice_rsplit" | "__exr_slice_split_inclusive") {
                     self.bk_builtin_recv(mc, mc_recv, false, true);
                     if self.bk_on() {
                         self.bk_builtin_temp_borrow(mc, mc_recv, rt);

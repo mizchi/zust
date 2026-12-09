@@ -3490,11 +3490,13 @@ impl Cx<'_> {
         if sg.impl_trait.is_some() || tr != named || tr.contains('<') || self.prog.trait_ngen.get(tr).is_some_and(|&n| n > 1) {
             return None;
         }
-        if sg.generics.first().is_none_or(|g| g.0 != "Self") || sg.params.len() != ft.params.len() || self.prog.has_param(ft.ret) {
+        if sg.generics.first().is_none_or(|g| g.0 != "Self") || sg.params.len() != ft.params.len() {
             return None;
         }
         let mut sol: Vec<Option<Ty>> = vec![None; sg.generics.len()];
-        if !self.prog.match_ty(sg.ret, ft.ret, &mut sol) {
+        // (a result not known yet, `cmd.args(flags.iter().map(core::ops::Deref::deref))` (cc) into an unbounded
+        // `I`: Self is what the parameters make it, as rustc reads `&Arc<str>` as `<Arc<str> as Deref>`)
+        if !self.prog.has_param(ft.ret) && !self.prog.match_ty(sg.ret, ft.ret, &mut sol) {
             return None;
         }
         for (&d, &x) in sg.params.iter().zip(&ft.params) {
