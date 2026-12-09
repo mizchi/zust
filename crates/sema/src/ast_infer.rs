@@ -5420,8 +5420,10 @@ impl Inf<'_> {
         let r = self.expr(recv);
         let mut rv = self.deref_expr(r);
         let mut root = self.find(rv);
+        // (a `&mut dyn Iterator` receiver is the reference itself, not the object auto_deref reaches: `objs.peekable()`'s
+        // Self, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I` (cc))
         let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))
-            .then(|| self.auto_deref(r, None).0);
+            .then(|| if matches!(self.resolve(r), Some(Ty::Ref(true, Ty::Dyn(_)))) { r } else { self.auto_deref(r, None).0 });
         if let Some(boxed) = boxed
             && let Some(t @ (Ty::Box(Ty::Dyn(_)) | Ty::Ref(true, Ty::Dyn(_)))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
@@ -5787,8 +5789,11 @@ impl Inf<'_> {
             // trait's by its name, its arguments written after it: `dyn FnLike<isize, isize>`)
             let obj = crate::types::dyn_autos(tr).0;
             // (an object that writes no type argument (`dyn Iterator<Item = u32>`) as before: by the whole text)
+            // (and one that writes only bindings, `dyn Iterator<Item = &'a Path>`, by its trait's name where the whole
+            // text names none: `next` of it the trait's, its Item the binding (cc's `objs.next()`))
             let (trn, written) = match obj.split_once('<').map(|(t, rest)| (t, rest.trim_end().strip_suffix('>').unwrap_or(rest))) {
                 Some((t, w)) if !t.trim().contains(' ') && !t.trim().is_empty() && !crate::program::written_type_args(w).is_empty() => (t.trim(), Some(w)),
+                Some((t, _)) if !t.trim().contains(' ') && !t.trim().is_empty() && !self.prog.traits.contains_key(obj) && self.prog.traits.contains_key(t.trim()) => (t.trim(), None),
                 _ => (obj, None),
             };
             let own = self.prog.traits.get(trn).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)));
