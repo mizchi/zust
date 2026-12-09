@@ -2677,6 +2677,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("from_bytes") && sc.has("OsStr") {
         need.insert("__exr_os_str_of_bytes");
     }
+    if sc.has("OsStrExt::as_bytes") {
+        need.insert("__exr_os_str_as_bytes");
+    }
     if sc.has("create_dir_all") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
@@ -2702,6 +2705,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         if need.contains("ancestors") || need.contains("Ancestors") {
             need.extend(["ancestors", "Ancestors", "parent", "FusedIterator"]);
+        }
+        if need.contains("get_args") || need.contains("CommandArgs") {
+            need.extend(["CommandArgs", "ExactSizeIterator", "len"]);
         }
         if sc.has("to_owned") {
             need.insert("to_path_buf");
@@ -3111,6 +3117,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_at_mut", "__exr_slice_split_at_mut"),
         ("split", "__exr_slice_split"),
         ("rsplit", "__exr_slice_rsplit"),
+        ("split_inclusive", "__exr_slice_split_inclusive"),
         ("split_mut", "__exr_slice_split_mut"),
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),

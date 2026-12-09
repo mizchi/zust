@@ -2164,6 +2164,69 @@ fn __exr_slice_split<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __Slic
     __SliceSplit { rest: s, pred, done: false }
 }
 
+// `s.split_inclusive(pred)`: each piece keeps the element that ends it (std's SplitInclusive)
+pub struct __SliceSplitInclusive<'a, T, F> {
+    rest: &'a [T],
+    pred: F,
+    done: bool,
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> Iterator for __SliceSplitInclusive<'a, T, F> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        if self.done {
+            return None;
+        }
+        let rest = self.rest;
+        let mut index = 0;
+        while index < rest.len() {
+            if (self.pred)(&rest[index]) {
+                break;
+            }
+            index += 1;
+        }
+        let end = if index < rest.len() { index + 1 } else { rest.len() };
+        if end == rest.len() {
+            self.done = true;
+        }
+        self.rest = &rest[end..];
+        Some(&rest[..end])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done { (0, Some(0)) } else { (1, Some(core::cmp::max(1, self.rest.len()))) }
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> DoubleEndedIterator for __SliceSplitInclusive<'a, T, F> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        if self.done {
+            return None;
+        }
+        let rest = self.rest;
+        // (the last element ends the last piece whatever it is: look for an earlier end)
+        let mut start = if rest.is_empty() { 0 } else { rest.len() - 1 };
+        while start != 0 {
+            if (self.pred)(&rest[start - 1]) {
+                break;
+            }
+            start -= 1;
+        }
+        if start == 0 {
+            self.done = true;
+        }
+        self.rest = &rest[..start];
+        Some(&rest[start..])
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> FusedIterator for __SliceSplitInclusive<'a, T, F> {}
+
+fn __exr_slice_split_inclusive<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __SliceSplitInclusive<'a, T, F> {
+    __SliceSplitInclusive { rest: s, pred, done: s.is_empty() }
+}
+
 pub struct __SliceRSplit<'a, T, F> {
     split: __SliceSplit<'a, T, F>,
 }
@@ -11219,6 +11282,22 @@ impl __AsBytes for PathBuf {
         self.s.as_bytes()
     }
 }
+// (std's `AsRef<OsStr>` / `AsRef<Path>` of a shared or boxed str: cc's `Arc<OsStr>` env values)
+impl __AsPathStr for Arc<str> {
+    fn __as_path_str(&self) -> &str {
+        &**self
+    }
+}
+impl __AsPathStr for Rc<str> {
+    fn __as_path_str(&self) -> &str {
+        &**self
+    }
+}
+impl __AsPathStr for Box<str> {
+    fn __as_path_str(&self) -> &str {
+        &**self
+    }
+}
 
 // `Path::new(s)`: 同じ文字列
 pub fn __exr_path_new<P: __AsPathStr>(p: &P) -> &str {
@@ -11233,6 +11312,11 @@ pub unsafe fn __exr_os_from_bytes(b: &[u8]) -> &str {
 // `OsStr::from_bytes(b)` (std::os::unix::ffi::OsStrExt's): the same, safe as std's is
 pub fn __exr_os_str_of_bytes(b: &[u8]) -> &str {
     unsafe { core::str::from_utf8_unchecked(b) }
+}
+
+// `OsStrExt::as_bytes(s)` (std::os::unix::ffi's, by the trait's path): the text's bytes
+pub fn __exr_os_str_as_bytes(s: &str) -> &[u8] {
+    s.as_bytes()
 }
 
 unsafe extern "C" {
@@ -11993,6 +12077,38 @@ impl Debug for __Child {
     }
 }
 
+pub struct CommandArgs<'a> {
+    args: &'a [String],
+    i: usize,
+}
+
+impl<'a> Iterator for CommandArgs<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        if self.i < self.args.len() {
+            self.i += 1;
+            Some(self.args[self.i - 1].as_str())
+        } else {
+            None
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.args.len() - self.i, Some(self.args.len() - self.i))
+    }
+}
+
+impl<'a> ExactSizeIterator for CommandArgs<'a> {
+    fn len(&self) -> usize {
+        self.args.len() - self.i
+    }
+}
+
+impl<'a> CommandArgs<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.i == self.args.len()
+    }
+}
+
 impl Drop for Command {
     fn drop(&mut self) {
         for k in 0..3 {
@@ -12093,6 +12209,10 @@ impl Command {
     }
     pub fn get_program(&self) -> &str {
         self.prog.as_str()
+    }
+    // (std's `CommandArgs`: the arguments given, without the program)
+    pub fn get_args(&self) -> CommandArgs<'_> {
+        CommandArgs { args: self.args.as_slice(), i: 0 }
     }
     pub fn get_current_dir(&self) -> Option<&str> {
         match &self.__cwd {
