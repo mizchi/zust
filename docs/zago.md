@@ -209,6 +209,11 @@ zago builds each proc-macro package and its host libraries in a zustc workspace 
 expansion. Host features, renamed dependencies, and build-script output use the normal resolver and runner.
 `--build-script-compiler` chooses how to compile build scripts. Proc macros needed by host libraries also use workers.
 
+With `ZUST_STORE` enabled, a native worker and its input stamp can be restored in a fresh target directory.
+Use `--proc-macro-compiler zustc` to select this path when a toolchain server is installed. `--time` reports
+`proc-macro worker NAME from the store` when the executable is restored. A worker that reads `OUT_DIR`
+or runs another proc macro during its own compilation keeps its executable in its target directory.
+
 The worker retains the byte ranges of input tokens and groups so macros can read their text with `Span::source_text`
 and copy that location with `set_span` and `located_at`. An attribute macro receives its arguments and item
 as separate streams. The worker returns source plus the input locations retained by the returned token trees.
