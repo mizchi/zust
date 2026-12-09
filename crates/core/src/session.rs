@@ -1417,7 +1417,8 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         let modules = src0.contains("mod ") || self.edition() < 2018 && src0.contains("use ") || src0.contains("::*");
-        let src0_toks = (self.ctx.map.inputs.is_empty() && modules && src0.contains("::")).then(|| crate::lexer::tokenize(src0.as_bytes()));
+        let src0_toks = (self.ctx.map.inputs.is_empty() && (modules && src0.contains("::") || has_restricted_visibility(src0)))
+            .then(|| crate::lexer::tokenize(src0.as_bytes()));
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)
         let mut dyn_err: Option<String> = None;
@@ -8227,6 +8228,18 @@ fn use_leaves(
 
 const AMBIGUOUS_MAIN: &str = "1:1: `main` is ambiguous (E0659)";
 
+fn has_restricted_visibility(src: &str) -> bool {
+    let b = src.as_bytes();
+    src.match_indices("pub").any(|(start, _)| {
+        let open = skip_space(b, start + 3);
+        if b.get(open) != Some(&b'(') {
+            return false;
+        }
+        let start = skip_space(b, open + 1);
+        b[start..].starts_with(b"in") && b.get(start + 2).is_some_and(|c| c.is_ascii_whitespace() || *c == b'/')
+    })
+}
+
 /// Resolve the implicit reference to `main` in the root's value namespace.
 #[cold]
 fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], edition: u16) -> bool {
@@ -8303,6 +8316,7 @@ fn private_path(
     let mut imps: Vec<Vec<PImport>> = vec![];
     let mut opaque: Vec<bool> = vec![];
     let mut imp_at: FxMap<usize, usize> = FxMap::default();
+    let mut restrictions = Vec::new();
     // (a module of another file, `mod m;`, or a macro exported to the crate root: E0432 is not reported)
     let unknown_mods = (0..n.saturating_sub(2)).any(|k| t(k) == b"mod" && is_id(k + 1) && t(k + 2) == b";" && !matches!(t(k.wrapping_sub(1)), b"." | b"$"))
         || src.contains("macro_export");
@@ -8340,7 +8354,12 @@ fn private_path(
                     vis = match t(k + 1) {
                         b"self" => PVis::Priv,
                         b"super" => PVis::Super,
-                        b"in" => PVis::In((k + 2..e).filter(|&j| is_id(j)).map(t).collect()),
+                        b"in" => {
+                            if entry.is_none() {
+                                restrictions.push((m, k + 2, e));
+                            }
+                            PVis::In((k + 2..e).filter(|&j| is_id(j)).map(t).collect())
+                        }
                         b"crate" => PVis::Crate,
                         _ => PVis::Pub,
                     };
@@ -8846,7 +8865,71 @@ fn private_path(
         None
     };
     // (each module's own tokens, past its child modules and its item-level macros, for the paths in them)
-    let mut found: Option<(usize, String)> = None;
+    let mut found = restrictions.into_iter().filter_map(|(m, start, end)| {
+        let absolute = t(start) == b":" && t(start + 1) == b":";
+        let mut k = start + if absolute { 2 } else { 0 };
+        let mut segs = Vec::new();
+        while k < end && is_id(k) {
+            let name = raw(k);
+            segs.push(name);
+            k = name + 1;
+            if k == end || t(k) != b":" || t(k + 1) != b":" {
+                break;
+            }
+            k += 2;
+        }
+        if segs.is_empty() || k != end {
+            return None;
+        }
+        let ancestor = || (start, "visibilities can only be restricted to ancestor modules (E0742)".to_string());
+        let first = t(segs[0]);
+        if absolute && !injected {
+            return (matches!(first, b"std" | b"core" | b"alloc") || extern_names(externs).any(|name| name.as_bytes() == first))
+                .then(ancestor);
+        }
+        if !injected && !matches!(first, b"crate" | b"self" | b"super") {
+            return Some((start, "relative paths are not supported in visibilities in 2018 edition or later".to_string()));
+        }
+        if let Some(error) = super_depth(m, &segs) {
+            return Some(error);
+        }
+        let (mut cur, mut i) = match first {
+            b"crate" => (0, 1),
+            b"self" => (m, 1),
+            b"super" => (m, 0),
+            _ => (0, 0),
+        };
+        while segs.get(i).is_some_and(|&at| t(at) == b"super") {
+            if cur == 0 {
+                return Some((segs[i], "too many leading `super` keywords within `crate` (E0433)".to_string()));
+            }
+            cur = parent(cur);
+            i += 1;
+        }
+        for &at in &segs[i..] {
+            let name = t(at);
+            if let Some(item) = items[cur].iter().find(|item| item.name == name && item.child != usize::MAX) {
+                cur = item.child;
+                continue;
+            }
+            if cur == 0 && matches!(name, b"std" | b"core" | b"alloc") {
+                return Some(ancestor());
+            }
+            if open_ended[cur] || unknown_mods || binds[cur].contains(name) {
+                return None;
+            }
+            let name = String::from_utf8_lossy(name);
+            if let Some(item) = items[cur].iter().find(|item| item.name == t(at) && matches!(item.kind, "enum" | "trait" | "type alias" | "struct" | "tuple struct" | "unit struct" | "union")) {
+                let prefix = mod_path(cur);
+                let path = prefix.strip_prefix("crate").unwrap_or(&prefix);
+                let kind = match item.kind { "tuple struct" | "unit struct" => "struct", kind => kind };
+                return Some((at, format!("expected module, found {kind} `{path}::{name}` (E0577)")));
+            }
+            let location = if cur == 0 { "the crate root".to_string() } else { format!("`{}`", mod_path(cur)) };
+            return Some((at, format!("cannot find module or crate `{name}` in {location} (E0433)")));
+        }
+        (!within(m, cur)).then(ancestor)
+    }).min_by_key(|error| error.0);
     let mut lint_uses = Vec::new();
     let mut found_late: Option<(usize, String)> = None;
     let mut keep_late = |at: usize, msg: String| {

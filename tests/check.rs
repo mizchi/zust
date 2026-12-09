@@ -2870,6 +2870,33 @@ fn private_paths() {
 }
 
 #[test]
+fn restricted_visibility_requires_an_ancestor_module() {
+    let check = |edition: u16, source: &str| {
+        Session::new(Options { jobs: 1, edition, ..Options::default() }).check(source)
+    };
+    for (edition, source, line, message) in [
+        (2021, "mod sibling {}\nmod m { pub(in crate::sibling) struct S; }\nfn main() {}", 2, "ancestor modules (E0742)"),
+        (2021, "mod m { pub(in m) struct S; }\nfn main() {}", 1, "relative paths are not supported in visibilities"),
+        (2021, "mod m { pub(in ::core) struct S; }\nfn main() {}", 1, "ancestor modules (E0742)"),
+        (2015, "enum E {}\npub(in E) struct S;\nfn main() {}", 2, "expected module, found enum `::E` (E0577)"),
+        (2015, "pub /* comment */ ( in /* another */ missing ) mod m {}\nfn main() {}", 1, "cannot find module or crate `missing`"),
+    ] {
+        let diagnostics = check(edition, source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+    for (edition, source) in [
+        (2015, "mod m { mod n { pub(in m) struct S; } }\nfn main() {}"),
+        (2021, "mod m { mod n { pub(in crate::m) struct S; pub(in super) struct T; } }\nfn main() {}"),
+        (2021, "#[cfg(any())] pub(in unknown) struct S;\nfn main() {}"),
+    ] {
+        let diagnostics = check(edition, source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn review106_third_round() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {
