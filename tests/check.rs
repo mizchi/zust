@@ -8117,3 +8117,35 @@ fn const_arguments_keep_their_types_before_instantiation() {
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
 }
+
+#[test]
+fn type_parameter_method_skips_blanket_impl_whose_bounds_it_lacks() {
+    // (object's `impl<T: Read + Seek> ReadCacheOps for T` with a `read(&mut self, &mut [u8])` beside its
+    // `R: ReadRef` bodies: `data.read::<u8>(&mut offset)` is ReadRef's, and fixes the literal as u64)
+    let source = r#"
+use std::io::{Read, Seek, SeekFrom};
+pub trait ReadCacheOps {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
+    fn len(&mut self) -> Result<u64, ()>;
+}
+impl<T: Read + Seek> ReadCacheOps for T {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> { Read::read(self, buf).map_err(|_| ()) }
+    fn len(&mut self) -> Result<u64, ()> { self.seek(SeekFrom::End(0)).map_err(|_| ()) }
+}
+pub trait ReadRef<'a>: Copy {
+    fn bytes(self, offset: &mut u64, n: u64) -> Result<&'a [u8], ()>;
+    fn read<T: Copy>(self, offset: &mut u64) -> Result<&'a T, ()> {
+        let b = self.bytes(offset, 1)?;
+        Ok(unsafe { &*(b.as_ptr() as *const T) })
+    }
+}
+pub fn header<'d, R: ReadRef<'d>>(data: R) -> u64 {
+    let mut offset = 0;
+    let _ = data.read::<u8>(&mut offset);
+    offset
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

@@ -1112,6 +1112,9 @@ pub struct Program {
     /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
     /// (method_named_traits), for self_method_at
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
+    /// methods take the reference by value (ref_trait_hidden)
+    pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// When the program implements a trait for `()`: the traits declared at the top level of its root
     /// (lexer::root_traits), whose methods a `()` receiver's method call takes; else empty
     pub unit_traits: Vec<String>,
@@ -2481,6 +2484,21 @@ impl Program {
         out
     }
 
+    /// Whether the program's trait tr, implemented for a reference type, is surely not in scope at the item being
+    /// compiled: rustc's probe passes over its method there (`r.read(&mut buf)` in a module that imports `io::Read` but
+    /// not the crate's `ReadRef`, object's)
+    pub fn ref_trait_hidden(&self, tr: &str) -> bool {
+        let names = || {
+            let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+            let mut out: Vec<String> = self.ref_impls.iter().map(|(_, tr)| tr.as_str()).chain(self.ref_impl_pats.iter().map(|p| p.1.as_str()))
+                .map(trait_short_name).filter(|tr| declared.contains(tr)).map(str::to_string).collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        self.hidden_traits(&self.ref_trait_scopes, names, std::iter::once(tr)) != 0
+    }
+
     /// The traits of the program (not the prelude's, which every module has in scope: `impl IntoIterator for S` beside
     /// `S::into_iter(&self)`), by their own names, whose impl gives a type a method taking `self` beside an inherent
     /// method of the name taking `self` (`impl Pow<u8> for BigUint`'s `pow` beside `BigUint::pow(&self, u32)`)
@@ -2906,6 +2924,7 @@ impl Program {
             own_last_line: 0,
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
+            ref_trait_scopes: Default::default(),
             unit_traits: vec![],
             item_lines: vec![],
             by_last: FxMap::default(),
@@ -8493,16 +8512,14 @@ impl Program {
     pub fn self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
         self.default_method_inner(sid, name, true).or_else(|| {
             let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
-            let Some(group) = self.blanket_all.get(name) else { return Some(preferred) };
             let receiver = Ty::Struct(sid);
-            let applies = |id: u32| {
-                let sig = &self.sigs[id as usize];
-                let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
-                let tr = tr.split('<').next().unwrap_or(tr).trim();
-                sig.has_self && self.implements(receiver, tr)
-                    && self.trait_supers.get(tr).is_none_or(|bounds| bounds.iter().all(|bound| self.implements(receiver, bound)))
-                    && self.impl_bounds_hold(id, receiver)
+            // (a type parameter's placeholder: only a blanket impl whose bounds its own bounds give, as rustc's probe
+            // of a `R: ReadRef` passes over object's `impl<T: Read + Seek> ReadCacheOps for T`)
+            let placeholder = self.is_placeholder(sid);
+            let Some(group) = self.blanket_all.get(name) else {
+                return (!placeholder || self.blanket_applies(preferred, receiver)).then_some(preferred);
             };
+            let applies = |id: u32| self.blanket_applies(id, receiver);
             if applies(preferred) {
                 return Some(preferred);
             }
@@ -8512,6 +8529,17 @@ impl Program {
                 _ => Some(preferred),
             }
         })
+    }
+
+    /// Whether the blanket impl's method id applies to the receiver type: its trait implemented, with the trait's
+    /// supertraits and the impl's bounds
+    fn blanket_applies(&self, id: u32, receiver: Ty) -> bool {
+        let sig = &self.sigs[id as usize];
+        let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        sig.has_self && self.implements(receiver, tr)
+            && self.trait_supers.get(tr).is_none_or(|bounds| bounds.iter().all(|bound| self.implements(receiver, bound)))
+            && self.impl_bounds_hold(id, receiver)
     }
 
     /// self_default_method without the blanket impls' methods: a default method of a trait sid has an impl of
