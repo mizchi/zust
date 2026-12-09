@@ -2921,15 +2921,20 @@ impl Cx<'_> {
     }
 
     fn call_id(&mut self, id: u32, targs: Vec<Ty>, args: &[(Value, Ty)], span: Sp) -> R<V> {
-        let iid = if targs.is_empty() {
-            id
-        } else {
-            let mut g = self.insts.lock().unwrap();
-            let i = g.request(self.prog, id, targs).or_else(|e| err(span, e))?;
-            drop(g);
-            self.requested.push(i);
-            i
-        };
+        let iid = self.request_call_instance(id, targs).or_else(|error| err(span, error))?;
+        self.call_instance(iid, args, span)
+    }
+
+    pub(super) fn request_call_instance(&mut self, id: u32, targs: Vec<Ty>) -> R<u32> {
+        if targs.is_empty() {
+            return Ok(id);
+        }
+        let iid = self.insts.lock().unwrap().request(self.prog, id, targs)?;
+        self.requested.push(iid);
+        Ok(iid)
+    }
+
+    pub(super) fn call_instance(&mut self, iid: u32, args: &[(Value, Ty)], span: Sp) -> R<V> {
         let sig = self.insts.lock().unwrap().sig(self.prog, iid).clone();
         let mut cv = vec![];
         let sret = if is_sret(&sig) {

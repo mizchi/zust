@@ -808,7 +808,7 @@ zerocopy = { version = "=0.8.66", features = ["derive"] }
 [workspace]
 "#),
         ("src/main.rs", r#"
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, byteorder::{BE, U16}};
 
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
 #[repr(transparent)]
@@ -825,6 +825,10 @@ struct NamedHeader {
 struct Aligned([u8; 4]);
 
 fn main() {
+    let word = U16::<BE>::new(258);
+    assert!(word == 258);
+    assert!(word != 257);
+
     let bytes = Aligned([7, 42, 11, 20]);
     let header = Header::ref_from_bytes(&bytes.0[..2]).unwrap();
     assert_eq!(&header.0 as *const u16 as *const u8, &bytes.0[0] as *const u8);
