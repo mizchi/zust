@@ -2706,6 +2706,20 @@ impl Inf<'_> {
 
     /// `i32::pow(2, 10)` / `Trait::m(&x, a)` / `Ord::cmp(&a, &b)` / `HashMap::from([..])` などをメソッド呼び出しなどに
     /// 書き換えたもの (front.rs の prim_method_call と同じ規則)
+    /// Whether the `from`s of the number type ty are all the prelude's `From` impls (`impl From<NonZero<usize>> for
+    /// usize`), some of them: none is the program's (a From impl, or another trait's `from`, num-traits' NumCast)
+    fn prelude_only_from(&self, ty: &str) -> bool {
+        let key = format!("{ty}::from");
+        let prelude = |i: u32| {
+            self.prog.item_of.get(i as usize).copied().flatten().is_some_and(|it| it >= self.prog.prelude_from)
+                && self.prog.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == "From")
+        };
+        match self.prog.overloads.get(key.as_str()) {
+            Some(cs) => cs.iter().all(|&c| prelude(c)),
+            None => self.prog.index.get(key.as_str()).is_some_and(|&i| prelude(i)),
+        }
+    }
+
     fn prim_method_call(&self, f: &Expr, args: &[Expr], num_arg: bool) -> Option<Expr> {
         let Expr::Path(None, p) = f else { return None };
         if args.is_empty() {
@@ -4199,6 +4213,17 @@ impl Inf<'_> {
             }
             _ => false,
         };
+        // (and an argument of another form, `usize::from(buffer[0])` (block-buffer), where every `from` of the number is
+        // one of the prelude's `From` impls (its `From<NonZero<usize>>`, which the program names): the call is the number
+        // whichever impl the argument's type chooses, so the argument is left to its own type, as a cast's. The impl
+        // indexed first's parameter made it a NonZero. The type checker chooses by that type (prim_method_call's num_arg),
+        // a number's being the widening cast)
+        let num_arg = num_arg
+            || matches!((f, args), (Expr::Path(None, p), [arg])
+                if p.segs.len() == 2 && p.segs[1].name == "from" && p.segs.iter().all(|s| s.args.is_empty())
+                    && !matches!(arg, Expr::Path(..))
+                    && Ty::prim(&p.segs[0].name).is_some_and(|t| t.is_int() || t.is_float())
+                    && self.prelude_only_from(&p.segs[0].name));
         if let Some(x) = self.prim_method_call(f, args, num_arg) {
             // (`A::get(&&s)` of a trait with an impl for references: the method call it becomes is A's, which
             // ref_impl_method keeps to (as the code generator's explicit_traits))

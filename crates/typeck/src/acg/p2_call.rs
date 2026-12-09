@@ -5861,11 +5861,16 @@ impl Cx<'_> {
             self.prog.item_crate.get(item as usize).copied().filter(|&id| id < u32::MAX - 1)
         };
         let caller_dependency = dependency(self.root);
-        let several = self.prog.overloads.contains_key(&format!("#tuple0::{method}"));
+        let group = self.prog.overloads.get(&format!("#tuple0::{method}"));
+        let several = group.is_some();
+        // (several impls of one trait for `()`, `impl PrivateDiv<N, D, Q, U0, I> for ()` beside `impl<..>
+        // PrivateDiv<N, D, Q, UInt<Ur, Br>, I> for ()` (typenum): the method's name does not choose among them; the
+        // method call does, by the caller's bound (`(): PrivateDiv<N, D, Q, R, Sub1<I>>`))
+        let one_impl = |tr: &str| !group.is_some_and(|g| g.iter().filter(|&&c| trait_name(c) == Some(tr)).nth(1).is_some());
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
             || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
             || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)
-                && !(several && self.prog.unit_trait_hidden(tr))));
+                && !(several && (self.prog.unit_trait_hidden(tr) || !one_impl(tr)))));
         let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
         let scoped = enclosing_trait.and_then(|_| {
             let key = format!("#tuple0::{method}");
