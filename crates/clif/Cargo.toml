@@ -10,3 +10,4 @@ minclif = { path = "../minclif" }
 cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "host-arch", "arm64"] }
 cranelift-frontend = "0.137"
 cranelift-native = "0.137"
+regalloc2 = { version = "0.15", default-features = false }

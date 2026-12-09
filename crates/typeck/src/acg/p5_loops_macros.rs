@@ -3668,6 +3668,9 @@ impl Cx<'_> {
         let Expr::Path(q, p) = e else { unreachable!() };
         // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
         let bound_params = self.fn_value_bound.take();
+        if let Some(r) = self.reflexive_from_fn(e, bound_params.as_deref(), expected) {
+            return r;
+        }
         let id = match &bound_params {
             Some(bp) => self.overload_fitting(id, bp),
             None => id,
@@ -3747,6 +3750,55 @@ impl Cx<'_> {
         let v = self.b.ins().func_addr(PTR, f);
         let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: sig.params.clone(), ret: sig.ret }));
         Ok((Some(v), t))
+    }
+
+    /// `T::from` passed where a closure-trait bound (`bound`, its parameters) or a fn pointer type gives a `T`
+    /// argument, `.map(String::from)` of Strings: std's reflexive `impl<T> From<T> for T`, which the prelude has no
+    /// impl item of, as `convert::identity::<T>`
+    fn reflexive_from_fn(&mut self, e: &Expr, bound: Option<&[Ty]>, expected: Option<Ty>) -> Option<R<V>> {
+        let source = match (bound, expected) {
+            (Some([t]), _) => *t,
+            (None, Some(Ty::Fn(f))) => match f.params.as_slice() { [t] => *t, _ => return None },
+            _ => return None,
+        };
+        if !self.reflexive_from_value(e, source) {
+            return None;
+        }
+        let &identity = self.prog.index.get("__core_identity")?;
+        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: vec![source], ret: source }));
+        let expression = self.keep_expr(path_expr("__core_identity"));
+        Some(self.fn_value_with_owner(expression, identity, Some(signature), None))
+    }
+
+    /// `T::from` as a fn value given a `T` (`.map(String::from)` of Strings), with no `From` impl of the type's own
+    /// that takes it: std's reflexive `impl<T> From<T> for T`
+    pub(crate) fn reflexive_from_value(&self, e: &Expr, source: Ty) -> bool {
+        let Expr::Path(None, p) = e else { return false };
+        let [owner @ .., member] = p.segs.as_slice() else { return false };
+        if owner.last().is_none_or(|last| last.fn_args.is_some()) || member.name != "from" || !member.args.is_empty()
+            || self.prog.user_traits.contains("From") || self.prog.has_param(source)
+        {
+            return false;
+        }
+        let owner_ty = crate::parse::Ty::Path(None, Path { segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos });
+        if self.parse_ty(&owner_ty).ok() != Some(source) {
+            return false;
+        }
+        // (not past a fn of the type's own named `from`, which a path finds first; the prelude's String has its
+        // conversions as one such)
+        self.callee(e).is_none_or(|(id, sig)| {
+            let own = match sig.impl_trait.as_deref() {
+                Some(name) => name.split('<').next() != Some("From"),
+                None => self.prog.item_of[id as usize].is_none_or(|item| item < self.prog.prelude_from)
+                    || !matches!(sig.ret, Ty::Struct(s) if self.prog.structs[s as usize].name == "String"),
+            };
+            if own {
+                return false;
+            }
+            let id = self.overload_fitting(id, &[source]);
+            let sig = &self.prog.sigs[id as usize];
+            !matches!(sig.params.as_slice(), [arg] if self.prog.match_ty_exact(*arg, source, &mut vec![None; sig.generics.len()]))
+        })
     }
 
     /// `Cow::m` as a fn value whose first parameter is given as a `Cow<str>` or a `Cow<T>` of a sized T, which the
@@ -3855,6 +3907,12 @@ impl Cx<'_> {
         {
             self.check_numeric_from_path(p)?;
         }
+        // (`Foo::from` of a type with no fn of the name, given a Foo: std's reflexive From)
+        let bound = self.fn_value_bound.take();
+        if let Some(r) = self.reflexive_from_fn(e, bound.as_deref(), _expected) {
+            return r;
+        }
+        self.fn_value_bound = bound;
         // (`g(f1)` after `let f1 = f;`: the fn f, its instance from the expected type)
         if q.is_none() && let Some(&(_, target)) = ident_of(p).and_then(|n| self.fn_aliases.iter().rev().find(|a| a.0 == n)) {
             return self.expr(target, _expected);

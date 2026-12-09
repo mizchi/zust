@@ -404,6 +404,14 @@ impl Solver<'_> {
         if matches!(self.shape[source as usize], Some(Shape::Clo(..))) {
             self.unify(source, target);
         }
+        self.object_bindings(source, bound);
+        Some(target)
+    }
+
+    /// A value coerced to a trait object that writes associated type bindings (`dyn Iterator<Item = &Path>`): the
+    /// value's own associated types are those, so a closure whose output they are is typed by them
+    /// (`&mut v.iter().map(AsRef::as_ref)` for a `&mut dyn Iterator<Item = &Path>`)
+    fn object_bindings(&mut self, source: u32, bound: &str) {
         let bound = crate::types::dyn_autos(bound).0;
         if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
             let tr = tr.trim();
@@ -420,7 +428,6 @@ impl Solver<'_> {
                 }
             }
         }
-        Some(target)
     }
 
     pub fn unify(&mut self, a: u32, b: u32) {
@@ -454,18 +461,29 @@ impl Solver<'_> {
                     let r = s.find(v);
                     matches!(s.shape[r as usize], Some(Shape::Clo(..)))
                 };
+                let bound_of = |s: &mut Self, v: u32| {
+                    let r = s.find(v);
+                    match s.shape[r as usize] {
+                        Some(Shape::Known(Ty::Dyn(bound))) => Some(bound),
+                        _ => None,
+                    }
+                };
                 match (is_dyn(self, x), is_dyn(self, y)) {
                     (true, false) => {
                         self.link(b, a);
                         // `&|x| ..` を `&dyn Fn(A) -> B` に: クロージャの引数・戻り値は決まる
                         if is_clo(self, y) {
                             self.unify(x, y);
+                        } else if let Some(bound) = bound_of(self, x) {
+                            self.object_bindings(y, bound);
                         }
                     }
                     (false, true) => {
                         self.link(a, b);
                         if is_clo(self, x) {
                             self.unify(x, y);
+                        } else if let Some(bound) = bound_of(self, y) {
+                            self.object_bindings(x, bound);
                         }
                     }
                     _ => {
@@ -897,8 +915,19 @@ impl Solver<'_> {
             if self.shape[r as usize].is_some() || intrinsic.contains(&r) {
                 continue;
             }
-            let Some(params) = ps.iter().map(|&p| self.resolve(p)).collect::<Option<Vec<Ty>>>() else { continue };
+            let Some(mut params) = ps.iter().map(|&p| self.resolve(p)).collect::<Option<Vec<Ty>>>() else { continue };
             let Some(ret) = self.resolve(rv) else { continue };
+            // (a From fn's value, `T::from` (Infer::fn_path_value): the impl whose parameter the argument is, or the
+            // reflexive one; else the fn the path names, which takes it by a coercion (`&String` as `&str`))
+            let id = self.gen_fns[k].1;
+            let sig = &self.prog.sigs[id as usize];
+            if !sig.is_generic() && params.len() == 1 && params[0] != ret {
+                let name = &self.prog.names[id as usize];
+                let group = self.prog.overloads.get(name).or_else(|| self.prog.overloads.get(name.split('#').next().unwrap_or(name)));
+                if !group.map_or(&[id][..], Vec::as_slice).iter().any(|&c| self.prog.sigs[c as usize].params == params) {
+                    params = sig.params.clone();
+                }
+            }
             let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret })));
             self.unify(v, f);
         }

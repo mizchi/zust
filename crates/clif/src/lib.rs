@@ -19,6 +19,7 @@ use cranelift_frontend::{FunctionBuilder as CBuilder, FunctionBuilderContext, Va
 
 use minclif::{FloatCC, FunctionBuilder, IntCC, Op, Reloc, StackSlot, Type, VBits};
 
+mod known_branches;
 mod simd;
 use simd::{PART, nparts};
 
@@ -64,6 +65,8 @@ pub fn make_isa_for(arch: Arch, opt: bool, fast_ra: bool) -> OwnedTargetIsa {
 thread_local! {
     static CTXS: std::cell::RefCell<Option<(Context, FunctionBuilderContext)>> = const { std::cell::RefCell::new(None) };
     static ISA: std::cell::RefCell<Option<(Arch, bool, bool, OwnedTargetIsa)>> = const { std::cell::RefCell::new(None) };
+    /// the register allocator's buffers, reused from one fn to the next (-O lowers through the ISA, not ctx.compile)
+    static REGALLOC: std::cell::RefCell<regalloc2::Ctx> = std::cell::RefCell::new(regalloc2::Ctx::default());
 }
 
 fn ty(t: Type) -> ir::Type {
@@ -1164,11 +1167,27 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
     }
     let stat_n = if std::env::var_os("ZUSTC_CLIF_TIME").is_some() { Some((func.dfg.num_insts(), func.layout.blocks().count(), std::time::Instant::now())) } else { None };
     ctx.func = func;
-    ctx.compile(isa, &mut ControlPlane::default()).map_err(|e| format!("cranelift: {:?}", e.inner))?;
+    // (-O: the mid-end, then the branches its values decide folded (known_branches), and the blocks that leaves
+    // unreachable removed before lowering. Not ctx.compile, which would run the mid-end a second time)
+    let folded;
+    let code = if isa.flags().opt_level() != settings::OptLevel::None && std::env::var_os("ZUSTC_NO_KNOWN_BRANCHES").is_none() {
+        let mut cp = ControlPlane::default();
+        ctx.optimize(isa, &mut cp).map_err(|e| format!("cranelift: {e:?}"))?;
+        if known_branches::fold(&mut ctx) > 0 {
+            ctx.flowgraph();
+            ctx.eliminate_unreachable_code(isa).map_err(|e| format!("cranelift: {e:?}"))?;
+            ctx.flowgraph();
+        }
+        let stencil = REGALLOC.with(|ra| isa.compile_function(&ctx.func, &ctx.domtree, &mut ra.borrow_mut(), false, &mut cp)).map_err(|e| format!("cranelift: {e:?}"))?;
+        folded = stencil.apply_params(&ctx.func.params);
+        &folded
+    } else {
+        ctx.compile(isa, &mut ControlPlane::default()).map_err(|e| format!("cranelift: {:?}", e.inner))?;
+        ctx.compiled_code().unwrap()
+    };
     if let Some((n, bl, t)) = stat_n {
         eprintln!("CLIFTIME {n} {bl} {}", t.elapsed().as_micros());
     }
-    let code = ctx.compiled_code().unwrap();
     let mut relocs = vec![];
     let mut data = code.buffer.data().to_vec();
     // Local machine-code helpers and variadic trampolines, appended after the function.
