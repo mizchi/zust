@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-09, 910f958<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-09, 561e98c<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -870,17 +870,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>never_type</code>: 6 failing (pass tests 17 / 19 · compile-fail 17 / 21)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 3 | [fallback_change/defaulted-never-note.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/fallback_change/defaulted-never-note.rs), [fallback_change/fallback-closure-wrap.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/fallback_change/fallback-closure-wrap.rs), [regress/divergent-block-with-tail.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/regress/divergent-block-with-tail.rs) |
-| fail, wrong line | cannot calculate the remainder of `…` divided by `…` (E0277) | 1 | [regress/span-bug-issue-121445.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/regress/span-bug-issue-121445.rs) |
-| run | mismatched types: expected `…`, found `…` | 1 | [basic/never_coercions.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/basic/never_coercions.rs) |
-| run | no method `…` on type `…` | 1 | [regress/never-type-fallback-option.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/regress/never-type-fallback-option.rs) |
-
-</details>
-
 <details><summary><code>object-lifetime</code>: 6 failing (pass tests 12 / 13 · compile-fail 7 / 12)</summary>
 
 | kind | reason | tests | examples |
@@ -951,6 +940,16 @@ at no annotated line. Each reason links to some of the tests.
 | fail | accepted: no error reported | 3 | [impl-implied-bounds-compatibility.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/implied-bounds/impl-implied-bounds-compatibility.rs), [issue-100690.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/implied-bounds/issue-100690.rs), [sod_service_chain.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/implied-bounds/sod_service_chain.rs) |
 | check | parameter `…` is never used | 1 | [dyn-erasure-no-tait.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/implied-bounds/dyn-erasure-no-tait.rs) |
 | fail, wrong line | lifetime may not live long enough (`…` must outlive `…`) | 1 | [impl-implied-bounds-compatibility-unnormalized.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/implied-bounds/impl-implied-bounds-compatibility-unnormalized.rs) |
+
+</details>
+
+<details><summary><code>never_type</code>: 5 failing (pass tests 18 / 19 · compile-fail 17 / 21)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail | accepted: no error reported | 3 | [fallback_change/defaulted-never-note.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/fallback_change/defaulted-never-note.rs), [fallback_change/fallback-closure-wrap.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/fallback_change/fallback-closure-wrap.rs), [regress/divergent-block-with-tail.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/regress/divergent-block-with-tail.rs) |
+| fail, wrong line | cannot calculate the remainder of `…` divided by `…` (E0277) | 1 | [regress/span-bug-issue-121445.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/regress/span-bug-issue-121445.rs) |
+| run | no method `…` on type `…` | 1 | [regress/never-type-fallback-option.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/never_type/regress/never-type-fallback-option.rs) |
 
 </details>
 

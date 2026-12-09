@@ -1812,6 +1812,8 @@ impl Cx<'_> {
 
         let mut result_ty: Option<Ty> = None;
         let mut param: Option<Value> = None;
+        // (the `&str` / `&[T]` both branches are coerced to, as for a match's arms)
+        let expected = expected.or_else(|| else_branch.as_ref().and_then(|_| self.branch_common(e)));
 
         self.b.switch_to_block(then_blk);
         let kv0 = self.known_var.clone();
@@ -1850,6 +1852,14 @@ impl Cx<'_> {
             None => Ok((None, Ty::Never)),
             Some(t) => Ok((param, t)),
         }
+    }
+
+    /// The `&str` / `&[T]` the type inference gave a match or an `if` whose branches are of it and of a shared
+    /// reference to its std owner (`Some(s) => s` with `s: &Arc<str>` beside `None => "none"`, rustc's CoerceMany):
+    /// what each branch is coerced to, the first one too
+    pub(crate) fn branch_common(&self, e: &Expr) -> Option<Ty> {
+        // (the inference's own record of the expression, not peek's: it is asked of every if and match)
+        self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str | Ty::Slice(_))))
     }
 
     pub(crate) fn finish_arm(

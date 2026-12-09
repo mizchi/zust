@@ -1111,6 +1111,11 @@ pub struct Program {
     /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
     pub own_src: String,
     pub own_last_line: u32,
+    /// Keep the existing numeric trait lookup when a source disables the implicit prelude.
+    /// Numeric paths need disambiguation only if a program trait competes with the prelude's From.
+    pub disambiguate_numeric_from: bool,
+    pub numeric_from_scopes: Vec<crate::lexer::TraitScope>,
+    pub numeric_from_hoists: Vec<(usize, usize)>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
@@ -2960,6 +2965,9 @@ impl Program {
             hoisted_traits: FxMap::default(),
             own_src: String::new(),
             own_last_line: 0,
+            disambiguate_numeric_from: true,
+            numeric_from_scopes: vec![],
+            numeric_from_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
@@ -16412,6 +16420,9 @@ impl Program {
 
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
+        if self.disambiguate_numeric_from && let Some(from) = self.std_from_of_number_path(id, p, env) {
+            return from;
+        }
         if self.self_ty_groups.is_empty() {
             return id;
         }
@@ -16443,6 +16454,104 @@ impl Program {
             Some(t) => self.fn_for_self_ty(id, t),
             None => id,
         }
+    }
+
+    /// `i64::from(x)` where a trait of the program's other than From has a `from` for the number too (num-traits'
+    /// `impl NumCast for i64 { fn from<N: ToPrimitive>(n: N) -> Option<i64> }`, indexed before the prelude's): std's
+    /// From impl of the group (`impl From<NonZero<i64>> for i64`), which the call's arguments choose among further.
+    /// rustc takes From there, as the other trait is not in scope (in scope, the path is E0034). Before, chrono's
+    /// `1 + i64::from(scan::short_month0(..)?)` was NumCast's, an Option ("expected `i32`, found `i64`"). None where
+    /// id is not such a fn, or the group has no From impl for the number
+    fn std_from_of_number_path(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> Option<u32> {
+        if self.number_from_trait(id) != Some(false) {
+            return None;
+        }
+        let owner = self.path_self(p, env).filter(|t| t.is_int() || t.is_float())?;
+        let name = &self.names[id as usize];
+        self.overloads.get(name.split('#').next().unwrap_or(name))?.iter().copied().find(|&c| {
+            self.sigs[c as usize].self_ty == Some(owner) && self.number_from_trait(c) == Some(true)
+        })
+    }
+
+    /// Of a `from` of a trait impl for a number: Some(true) for a From impl's, Some(false) for one of a trait of the
+    /// program's other than From (num-traits' `impl NumCast for i64`), which a path call `i64::from(x)` does not take
+    /// beside std's From (std_from_of_number_path; pick_overload leaves it out of the candidates). None for any other fn
+    pub fn number_from_trait(&self, id: u32) -> Option<bool> {
+        // (the cheap tests first: this runs for each path call)
+        let sig = &self.sigs[id as usize];
+        if !sig.self_ty.is_some_and(|t| t.is_int() || t.is_float()) || sig.has_self {
+            return None;
+        }
+        let tr = sig.impl_trait.as_deref()?;
+        let name = &self.names[id as usize];
+        if name.split('#').next().unwrap_or(name).rsplit("::").next() != Some("from") {
+            return None;
+        }
+        if tr.split('<').next().unwrap_or(tr).trim() == "From" {
+            return Some(true);
+        }
+        (!self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)).then_some(false)
+    }
+
+    pub fn competing_number_from_traits(&self) -> Vec<&str> {
+        if self.user_traits.is_empty() {
+            return vec![];
+        }
+        let mut traits = Vec::new();
+        for group in [
+            "i8::from", "i16::from", "i32::from", "i64::from", "i128::from", "isize::from",
+            "u8::from", "u16::from", "u32::from", "u64::from", "u128::from", "usize::from", "f32::from", "f64::from",
+        ] {
+            for &id in self.number_from_candidates(group) {
+                if self.number_from_trait(id) == Some(false) {
+                    let tr = self.sigs[id as usize].impl_trait.as_deref().unwrap();
+                    traits.push(tr.split('<').next().unwrap_or(tr).trim());
+                }
+            }
+        }
+        traits.sort_unstable();
+        traits.dedup();
+        traits
+    }
+
+    fn number_from_candidates(&self, name: &str) -> &[u32] {
+        self.overloads.get(name).map(Vec::as_slice)
+            .or_else(|| self.index.get(name).map(std::slice::from_ref)).unwrap_or_default()
+    }
+
+    /// Pick the standard conversion that matches a numeric From path used as a function value.
+    pub fn number_from_fn_value(&self, id: u32, expected: &FnTy) -> u32 {
+        if self.number_from_trait(id) != Some(true) {
+            return id;
+        }
+        let name = &self.names[id as usize];
+        self.number_from_candidates(name.split('#').next().unwrap_or(name)).iter().copied().find(|&candidate| {
+            let sig = &self.sigs[candidate as usize];
+            sig.ret == expected.ret && sig.params == expected.params && self.number_from_trait(candidate) == Some(true)
+        }).unwrap_or(id)
+    }
+
+    /// From is in the prelude and every numeric type has the reflexive From<T> for T.
+    /// Rust resolves the associated item before testing the argument and result types.
+    pub fn ambiguous_number_from(&self, p: &crate::parse::Path, env: &TyEnv, position: (u32, u32)) -> bool {
+        if self.numeric_from_scopes.is_empty() || p.segs.last().is_none_or(|item| item.name != "from") {
+            return false;
+        }
+        let Some((_, _, visible)) = self.numeric_from_scopes.iter().rev()
+            .find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .filter(|(_, _, visible)| !visible.is_empty())
+        else { return false };
+        let Some(written_owner) = p.segs.iter().rev().nth(1) else { return false };
+        // T::from uses the declared bounds even when this instance substitutes a numeric type for T.
+        if written_owner.name == "Self" || env.params.iter().any(|(name, _)| *name == written_owner.name) {
+            return false;
+        }
+        let Some(owner) = self.path_self(p, env).filter(|t| t.is_int() || t.is_float()) else { return false };
+        self.number_from_candidates(&format!("{}::from", self.tn(owner))).iter().copied().any(|id| {
+            let sig = &self.sigs[id as usize];
+            sig.self_ty == Some(owner) && self.number_from_trait(id) == Some(false) && sig.impl_trait.as_deref()
+                .is_some_and(|tr| visible.iter().any(|key| key == tr.split('<').next().unwrap_or(tr).trim()))
+        })
     }
 
     /// Whether each impl parameter bound to a DST was declared `?Sized`.
