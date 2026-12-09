@@ -26,14 +26,24 @@ impl std::fmt::Display for LexError {
 
 impl std::error::Error for LexError {}
 
-static PARSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// A quote! template often parses the same short fragment in many invocations.
+// Parsed tokens have call-site spans and can be reused across requests.
+static PARSE: std::sync::Mutex<Vec<(String, TokenStream)>> = std::sync::Mutex::new(Vec::new());
 
 impl std::str::FromStr for TokenStream {
     type Err = LexError;
 
     fn from_str(source: &str) -> Result<TokenStream, LexError> {
         if source.is_empty() { return Ok(Self::new()); }
-        let _lock = PARSE.lock().unwrap();
+        let mut cache = PARSE.lock().unwrap();
+        let cacheable = source.len() <= 128;
+        if cacheable {
+            for (text, tokens) in cache.iter() {
+                if text.as_str() == source {
+                    return Ok(tokens.clone());
+                }
+            }
+        }
         let encoded = __zpm_encode(source);
         println!("ZPM4_PARSE\t{encoded}");
         std::io::stdout().flush().unwrap();
@@ -42,7 +52,11 @@ impl std::str::FromStr for TokenStream {
         let line = line.strip_suffix("\n").unwrap_or(line.as_str());
         let line = line.strip_suffix("\r").unwrap_or(line);
         let Some(tokens) = line.strip_prefix("OK\t") else { return Err(LexError) };
-        Ok(__zpm_request_tokens(tokens, 0, false))
+        let tokens = __zpm_request_tokens(tokens, 0, false);
+        if cacheable && cache.len() < 128 {
+            cache.push((source.to_string(), tokens.clone()));
+        }
+        Ok(tokens)
     }
 }
 
