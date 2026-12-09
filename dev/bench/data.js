@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796792861896,
+  "lastUpdate": 1796792868053,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -325651,6 +325651,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 86.764,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2c2db534f893061ac5dcf4615b945d2ab55f19fc",
+          "message": "Relocate workspace diagnostics from native proc-macro output to input (#1611)\n\n* Relocate workspace diagnostics from native proc-macro output to input\n\n* Only extend the preparation cache when it carries locations\n\n* Retain locations through declarative substitutions and scan columns once",
+          "timestamp": "2026-12-09T13:56:25+09:00",
+          "tree_id": "5288bf49d33631b9c85ebe5f35d28a859977cd25",
+          "url": "https://github.com/mizchi/zust/commit/2c2db534f893061ac5dcf4615b945d2ab55f19fc"
+        },
+        "date": 1796792867379,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 73.529,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 76.19,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.469,
             "unit": "%"
           }
         ]
