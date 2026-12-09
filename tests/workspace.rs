@@ -2580,3 +2580,34 @@ pub fn run(c: u16) -> String { Code(c).into_resp() }
     assert_eq!(actual, expected);
     assert_eq!(actual, "204 unit\n");
 }
+
+// (of two library traits implemented for `()` with a method of one name, the one the calling module imports: `use
+// b::B;` beside `mod a`'s `A`, in either order; a module importing `a::A` gets A's)
+#[test]
+fn unit_receiver_method_of_the_trait_in_scope() {
+    let (actual, expected) = zustc_and_rustc(
+        "unit_receiver_trait_in_scope",
+        &[
+            ("ws.txt", "lib picks picks.rs edition=2021\nbin app app.rs picks edition=2021\n"),
+            ("picks.rs", r#"
+mod a {
+    pub trait A { fn pick(self) -> u32; }
+    impl A for () { fn pick(self) -> u32 { 1 } }
+}
+mod b {
+    pub trait B { fn pick(self) -> u32; }
+    impl B for () { fn pick(self) -> u32 { 2 } }
+}
+mod c {
+    use crate::a::A;
+    pub fn run() -> u32 { ().pick() }
+}
+use b::B;
+pub fn run() -> u32 { ().pick() * 10 + c::run() }
+"#),
+            ("app.rs", "fn main() { println!(\"{}\", picks::run()); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "21\n");
+}

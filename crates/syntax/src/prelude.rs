@@ -165,6 +165,17 @@ fn entry_key_use(src: &str) -> bool {
     })
 }
 
+/// A `Box<[` in the source, with any spacing (`Box< [u8]>`, a macro expansion's `Box < [u8] >`)
+fn writes_boxed_slice(src: &str) -> bool {
+    let b = src.as_bytes();
+    src.match_indices("Box").any(|(i, name)| {
+        if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+            return false;
+        }
+        src[i + name.len()..].trim_start().strip_prefix('<').is_some_and(|rest| rest.trim_start().starts_with('['))
+    })
+}
+
 /// Whether an argument to a text method could be a collection of characters.
 fn may_use_char_set(src: &str, method: &str) -> bool {
     src.match_indices(method).any(|(i, name)| {
@@ -2490,12 +2501,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["write_fmt", "__exr_fmt_arguments"]);
         }
     }
-    // (`Vec::from(b)` / `b.into()` of a `Box<[T]>`: its into_vec. Only where a boxed slice is written or made: a
-    // program with boxes, vectors and `into` (bench/gen_traits.py) has no use for it)
-    if need.contains("Box")
-        && (sc.has("Box<[") || sc.has("Box < [") || need.contains("into_boxed_slice"))
-        && (need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into"))
-    {
+    // (`Vec::from(b)` / `From::from(b)` / `b.into()` of a `Box<[T]>`: its into_vec. Only where a boxed slice is written
+    // (`Box<[u8]>`, `Box < [u8] >`) or made (`v.into_boxed_slice()`): a program with boxes, vectors and `into`
+    // (bench/gen_traits.py) has no use for it)
+    let boxed_slice = need.contains("into_boxed_slice") || need.contains("Box") && sc.any_pre("boxed_slice", &["Box"], &writes_boxed_slice);
+    if boxed_slice && (need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From"))) {
         need.insert("into_vec");
     }
     if need.contains("into_vec") {

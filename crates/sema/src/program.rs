@@ -1115,6 +1115,8 @@ pub struct Program {
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the traits a `()` receiver's method call may use (unit_traits), for unit_trait_hidden
+    pub unit_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// When the program implements a trait for `()`: the traits declared at the top level of its root
     /// (lexer::root_traits), whose methods a `()` receiver's method call takes; else empty
     pub unit_traits: Vec<String>,
@@ -2467,6 +2469,18 @@ impl Program {
         self.hidden_traits(&self.prim_trait_scopes, || self.prim_named_traits(), traits.iter().map(|(tr, _)| tr.as_str()))
     }
 
+    /// Whether the program's trait tr, one a `()` receiver's method call may use (unit_traits), is surely not in scope at
+    /// the item being compiled: a trait of another module that the item's module does not import
+    pub fn unit_trait_hidden(&self, tr: &str) -> bool {
+        let names = || {
+            let mut out: Vec<String> = self.unit_traits.iter().map(|tr| trait_short_name(tr).to_string()).collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        self.hidden_traits(&self.unit_trait_scopes, names, std::iter::once(tr)) != 0
+    }
+
     /// Which of traits (bits of their positions, the first 64) the module of the item being compiled surely does not
     /// have in scope, by the scopes of table (made from names() the first time)
     fn hidden_traits<'a>(
@@ -2943,6 +2957,7 @@ impl Program {
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
+            unit_trait_scopes: Default::default(),
             unit_traits: vec![],
             item_lines: vec![],
             by_last: FxMap::default(),
