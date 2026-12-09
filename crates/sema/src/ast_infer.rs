@@ -35,6 +35,32 @@ fn shared_ref_coerces(mut from: Ty, to: Ty) -> bool {
     false
 }
 
+/// Whether a shared reference to a std owner of an unsized value (`&String`, `&Vec<T>`, `&Box<str>`, `&Arc<str>`,
+/// `&Rc<[T]>`) coerces to a `&str` / `&[T]` by deref
+fn deref_unsized_coerces(prog: &Program, from: Ty, to: Ty) -> bool {
+    let (Ty::Ref(_, inner), Ty::Ref(false, target)) = (from, to) else { return false };
+    if !matches!(*target, Ty::Str | Ty::Slice(_)) {
+        return false;
+    }
+    match *inner {
+        Ty::Box(b) => *b == *target,
+        Ty::Struct(sid) => {
+            let base = prog.base_of(sid);
+            if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from) {
+                return false;
+            }
+            let first = prog.structs[sid as usize].args.first().copied();
+            match prog.structs[base as usize].name.as_str() {
+                "String" => *target == Ty::Str,
+                "Vec" => matches!(*target, Ty::Slice(e) if first == Some(*e)),
+                "Arc" | "Rc" => first == Some(*target),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The unsigned integer type of an integer type's width (itself when unsigned): `unsigned_abs`'s
 pub fn unsigned_of(t: Ty) -> Ty {
     match t {
@@ -816,6 +842,17 @@ fn item_like_name(n: &str) -> bool {
 }
 
 impl Inf<'_> {
+    /// Where an if's two branches meet when one is a reference to a std owner of an unsized value and the other one
+    /// to that value (`&String` / `&Arc<str>` / `&Box<str>` beside `&str`, `&Vec<T>` beside `&[T]`), in either
+    /// order: the unsized one, by deref coercion (rustc's CoerceMany)
+    fn deref_unsized_meet(&mut self, a: u32, b: u32) -> Option<u32> {
+        let (ta, tb) = (self.resolve(a)?, self.resolve(b)?);
+        if deref_unsized_coerces(self.prog, ta, tb) {
+            return Some(b);
+        }
+        deref_unsized_coerces(self.prog, tb, ta).then_some(a)
+    }
+
     fn finish_cow_collects(&mut self) {
         for (result, collection, variant) in std::mem::take(&mut self.cow_collects) {
             let cow = self.prog.struct_index["Cow"];
@@ -3006,6 +3043,17 @@ impl Inf<'_> {
                                 coerced = true;
                                 Some(ty)
                             }
+                            // (a `&String` / `&Arc<str>` / `&Box<str>` / `&Vec<T>` arm beside a `&str` / `&[T]` one, in
+                            // either order: the unsized target, by deref coercion (rustc's CoerceMany), `match &opt {
+                            // Some(s) => s, None => "none" }` with `opt: Option<Arc<str>>` (cc))
+                            (prev, ty) if deref_unsized_coerces(self.prog, prev, ty) => {
+                                coerced = true;
+                                Some(ty)
+                            }
+                            (prev, ty) if deref_unsized_coerces(self.prog, ty, prev) => {
+                                coerced = true;
+                                Some(prev)
+                            }
                             _ => None,
                         });
                     }
@@ -3143,6 +3191,11 @@ impl Inf<'_> {
                 match els {
                     Some(x) => {
                         let x = self.expr_expected_var(x, expected);
+                        // (a branch of a reference to a std owner beside one of its `&str` / `&[T]`, in either order:
+                        // the unsized target, as for a match's arms)
+                        if let Some(meet) = self.deref_unsized_meet(t, x) {
+                            return meet;
+                        }
                         self.unify(t, x);
                         t
                     }
