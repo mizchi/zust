@@ -8306,6 +8306,12 @@ impl Cx<'_> {
             self.keep_overload.set(None);
             return id;
         }
+        // (the prelude's stand-in for one of std's inherent fns, `impl __Radix for u32`'s from_str_radix, which the path
+        // lookup took before a trait impl's of the program's, num-traits' `impl Num for u32` (#1340): an inherent fn,
+        // whatever the others' parameters)
+        if recv.is_none() && self.prog.standin_over_program_fns(id) {
+            return id;
+        }
         // (by the group's name: a candidate's own may carry an overload suffix, `S::from#1`)
         let gname = &self.prog.names[id as usize];
         let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
