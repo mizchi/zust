@@ -9050,6 +9050,7 @@ check-pass	trait-bounds/issue-94999.rs
 compile-fail	trait-bounds/maybe-bound-generics-deny.rs
 compile-fail	trait-bounds/maybe-bound-has-path-args.rs
 compile-fail	trait-bounds/maybe-bound-with-assoc.rs
+compile-fail	trait-bounds/mismatch-fn-trait.rs
 compile-fail	trait-bounds/negative-bound-not-supported-58857.rs
 compile-fail	trait-bounds/ownership-mismatch-on-arg.rs
 compile-fail	trait-bounds/projection-predicate-not-satisfied-69455.rs
@@ -9296,6 +9297,7 @@ check-pass	traits/make-sure-to-filter-projections-by-def-id.rs
 compile-fail	traits/map-types.rs
 compile-fail	traits/method-argument-mismatch-variance-ice-119867.rs
 run-pass	traits/method-on-deeply-nested-struct-perf.rs
+compile-fail	traits/missing-trait-bounds/missing-trait-bound-for-op.rs
 run-pass	traits/monad.rs
 run-pass	traits/multidispatch-conditional-impl-not-considered.rs
 compile-fail	traits/multidispatch-convert-ambig-dest.rs

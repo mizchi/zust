@@ -8185,6 +8185,37 @@ fn generic_return_types_treat_unbound_projections_as_rigid() {
 }
 
 #[test]
+fn generic_calls_check_their_callable_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "fn take(_: impl FnMut(i32) -> bool) {}\n";
+    for bound in ["FnMut(u32) -> bool", "FnMut(i32, i32) -> bool", "FnMut(i32) -> u8", "FnOnce(i32) -> bool"] {
+        let source = format!("{prefix}fn forward(f: impl {bound}) {{\n    take(f);\n}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 3, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with("(E0277)"), "{diagnostics:?}");
+    }
+    for bound in ["FnMut(i32) -> bool", "Fn(i32) -> bool + Send"] {
+        let source = format!("{prefix}fn forward(f: impl {bound}) {{ take(f); }}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn generic_slice_comparisons_need_an_element_bound() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "fn compare<T>(a: &[T], b: &[T]) -> bool {\n    a == b\n}\nfn main() {}";
+    let diagnostics = check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.ends_with("(E0369)"), "{diagnostics:?}");
+    let good = source.replace("<T>", "<T: PartialEq>");
+    let diagnostics = check(&good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn generic_calls_require_the_right_associated_type_equality() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let prefix = r#"
