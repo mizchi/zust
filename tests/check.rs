@@ -8224,3 +8224,22 @@ fn const_arguments_keep_their_types_before_instantiation() {
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
 }
+
+#[test]
+fn const_parameters_cannot_appear_in_patterns() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (body, message) in [
+        ("let (x, N) = (1, 2);", "constant parameters cannot be referenced in patterns (E0158)"),
+        ("let N @ _ = 1;", "let bindings cannot shadow const parameters (E0530)"),
+        ("match 1 { N @ _ => () }", "match bindings cannot shadow const parameters (E0530)"),
+        ("match 1 { 0..=N => (), _ => () }", "constant parameters cannot be referenced in patterns (E0158)"),
+    ] {
+        let source = format!("mod m {{\nfn f<T, const N: i32>(_: T) {{\n{body}\n}}\n}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 3, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with(message), "{diagnostics:?}");
+    }
+    assert!(check("fn f<const N: i32>() { let n = N; match n { 0..=2 => (), _ => () } }\nfn main() { f::<1>(); }").is_empty());
+    assert!(check("mod m { pub const N: i32 = 1; }\nfn f<const N: i32>() { use crate::m::N; let N = 1 else { return }; }\nfn main() { f::<2>(); }").is_empty());
+}

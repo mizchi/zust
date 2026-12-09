@@ -784,6 +784,7 @@ run-pass	binding/borrowed-ptr-pattern-3.rs
 run-pass	binding/borrowed-ptr-pattern-infallible.rs
 run-pass	binding/borrowed-ptr-pattern-option.rs
 run-pass	binding/borrowed-ptr-pattern.rs
+compile-fail	binding/const-param.rs
 run-pass	binding/exhaustive-bool-match-sanity.rs
 run-pass	binding/expr-match-generic-unique1.rs
 run-pass	binding/expr-match-generic-unique2.rs
@@ -1992,6 +1993,7 @@ check-pass	const-generics/generic_const_exprs/associated-const.rs
 compile-fail	const-generics/generic_const_exprs/bad-multiply.rs
 compile-fail	const-generics/generic_const_exprs/const-generics-closure.rs
 compile-fail	const-generics/generic_const_exprs/feature-gate-generic_const_exprs.rs
+compile-fail	const-generics/generic_const_parameter_types/bad-param-in-pat.rs
 compile-fail	const-generics/ice-118285-fn-ptr-value.rs
 compile-fail	const-generics/ice-const-generic-function-return-ty.rs
 compile-fail	const-generics/ice-unexpected-inference-var-122549.rs
@@ -7886,6 +7888,7 @@ compile-fail	resolve/resolve-speculative-adjustment.rs
 compile-fail	resolve/resolve-type-param-in-item-in-trait.rs
 compile-fail	resolve/resolve-unknown-trait.rs
 compile-fail	resolve/resolve-variant-assoc-item.rs
+compile-fail	resolve/shadow-const-param.rs
 check-pass	resolve/slice-as-slice.rs
 run-pass	resolve/struct-function-same-name-2445.rs
 build-pass	resolve/struct-function-same-name-2487.rs

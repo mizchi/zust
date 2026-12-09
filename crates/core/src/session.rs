@@ -23933,10 +23933,11 @@ fn gated_declarations(
         let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
         return Some(format!("{line}:{col}: {message} (E0658)"));
     }
-    if const_items.is_empty() || enabled().iter().any(|f| matches!(f.as_str(), "generic_const_exprs" | "generic_const_args" | "min_generic_const_args")) {
+    if const_items.is_empty() {
         return None;
     }
-    gated_const_arguments(original, src, items, sums, &const_items, marks)
+    let gate_arguments = !enabled().iter().any(|f| matches!(f.as_str(), "generic_const_exprs" | "generic_const_args" | "min_generic_const_args"));
+    check_const_arguments_and_patterns(original, src, items, sums, &const_items, marks, gate_arguments)
 }
 
 /// A type-dependent const path in an array length or a braced const argument is
@@ -23986,17 +23987,21 @@ fn const_generic_parameters<'a>(i: usize, item: &SrcItem, sums: &'a [Summary]) -
 struct ConstArgumentParameters<'a> {
     values: &'a [&'a str],
     types: &'a [&'a str],
+    pattern_values: &'a [&'a str],
+    gate_arguments: bool,
+    source: &'a str,
 }
 
 const GENERIC_CONST_OPERATION: &str = "generic parameters may not be used in const operations";
 const GENERIC_REPEAT_LENGTH: &str = "constant expression depends on a generic parameter";
 
-/// A stable const argument can use a const parameter on its own, including inside one pair of braces.
-fn gated_const_arguments(
+/// Check restricted const arguments and references to const parameters in patterns.
+fn check_const_arguments_and_patterns(
     original: &str, src: &str, items: &[SrcItem], sums: &[Summary], const_items: &[usize],
-    marks: &[(usize, usize)],
+    marks: &[(usize, usize)], gate_arguments: bool,
 ) -> Option<String> {
     use crate::parse::ItemKind as Parsed;
+    let imports = std::cell::OnceCell::new();
     for &i in const_items {
         let item = &items[i];
         let (mut values, mut types) = (Vec::new(), Vec::new());
@@ -24011,7 +24016,9 @@ fn gated_const_arguments(
         values.dedup();
         types.sort_unstable();
         types.dedup();
-        let names = ConstArgumentParameters { values: &values, types: &types };
+        if !gate_arguments && (values.is_empty() || sums[i].fns.is_empty()) {
+            continue;
+        }
         let text = &src[item.start..item.end];
         let header;
         let text = if matches!(item.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
@@ -24020,9 +24027,31 @@ fn gated_const_arguments(
         } else {
             text
         };
+        // A block import can shadow a const parameter. Preprocessing hoists
+        // such imports, so the parsed body no longer carries their scope.
+        let shadows = !values.is_empty() && !sums[i].fns.is_empty() && !marks.is_empty() && {
+            let imports = imports.get_or_init(|| {
+                let mut imports = Vec::new();
+                for &(hoisted, written) in marks {
+                    let at = items.partition_point(|item| item.line < hoisted);
+                    if let Some(item) = items.get(at).filter(|item| item.line == hoisted)
+                        && after_word(after_attrs(&src[item.start..item.end]).0, "use").is_some()
+                    {
+                        imports.push(written);
+                    }
+                }
+                imports.sort_unstable();
+                imports
+            });
+            let first = crate::prep::hoisted_at(marks, item.line).unwrap_or(item.line);
+            let at = imports.partition_point(|&line| line < first);
+            imports.get(at).is_some_and(|&line| line < first + text.lines().count())
+        };
+        let pattern_values = if shadows { &[][..] } else { &values };
+        let names = ConstArgumentParameters { values: &values, types: &types, pattern_values, gate_arguments, source: text };
         let Ok(file) = crate::parse::parse_file(text) else { continue };
         let Some(parsed) = file.items.first() else { continue };
-        let at = match &parsed.kind {
+        let at = gate_arguments.then(|| match &parsed.kind {
             Parsed::Fn(sig, _) => sig.recv_ty.as_ref().and_then(|t| const_argument_in_type(t, names))
                 .or_else(|| sig.params.iter().find_map(|(_, t)| const_argument_in_type(t, names)))
                 .or_else(|| sig.ret.as_ref().and_then(|t| const_argument_in_type(t, names)))
@@ -24038,9 +24067,12 @@ fn gated_const_arguments(
             Parsed::Type(_, g, _, Some(ty)) => const_argument_in_generics(g, names).or_else(|| const_argument_in_type(ty, names)),
             Parsed::Const(_, Some(ty), _) => const_argument_in_type(ty, names),
             _ => None,
-        };
+        }).flatten();
         let issue = at.map(|at| (at, GENERIC_CONST_OPERATION)).or_else(|| match &parsed.kind {
-            Parsed::Fn(_, Some(body)) => const_argument_in_block(body, names),
+            Parsed::Fn(sig, body) => {
+                sig.params.iter().find_map(|(pat, _)| const_parameter_in_pattern(pat, names.pattern_values, Default::default(), "function parameters cannot shadow const parameters (E0530)"))
+                    .or_else(|| body.as_ref().and_then(|body| const_argument_in_block(body, names)))
+            }
             _ => None,
         });
         let Some((at, message)) = issue else { continue };
@@ -24056,7 +24088,7 @@ fn gated_const_arguments(
         }) {
             continue;
         }
-        return Some(relocate(format!("{}:{}: {message}", at.line, at.col + 1), item, src));
+        return Some(relocate(format!("{}:{}: {message}", at.line.max(1), at.col + 1), item, src));
     }
     None
 }
@@ -24142,10 +24174,48 @@ fn const_argument_in_type(t: &crate::parse::Ty, names: ConstArgumentParameters<'
     }
 }
 
-fn const_argument_in_block(block: &Block, names: ConstArgumentParameters<'_>) -> Option<(crate::parse::Pos, &'static str)> {
-    block.stmts.iter().find_map(|st| match st {
-        Stmt::Let(_, ty, val, els, _) => ty.as_ref().and_then(|t| const_argument_in_type(t, names))
-            .map(|at| (at, GENERIC_CONST_OPERATION))
+type ConstArgumentError = (crate::parse::Pos, &'static str);
+
+fn const_parameter_in_pattern(pat: &crate::parse::Pat, names: &[&str], at: crate::parse::Pos, shadow: &'static str) -> Option<ConstArgumentError> {
+    use crate::parse::Pat;
+    if names.is_empty() {
+        return None;
+    }
+    const REFERENCE: &str = "constant parameters cannot be referenced in patterns (E0158)";
+    let nested = |pat| const_parameter_in_pattern(pat, names, at, shadow);
+    match pat {
+        Pat::Ident(by_ref, mutable, name, sub) => {
+            if names.contains(&name.as_str()) {
+                return Some((at, if *by_ref || *mutable || sub.is_some() { shadow } else { REFERENCE }));
+            }
+            sub.as_deref().and_then(nested)
+        }
+        Pat::Tuple(pats) | Pat::TupleStruct(_, pats) | Pat::Slice(pats) | Pat::Or(pats, _) => pats.iter().find_map(nested),
+        Pat::Struct(_, fields, _) => fields.iter().find_map(|(_, pat)| nested(pat)),
+        Pat::Ref(_, pat) => nested(pat),
+        Pat::Range(lo, hi, _) => lo.iter().chain(hi).find_map(|bound| match &**bound {
+            Expr::Path(None, path) if !path.global && path.segs.len() == 1 && path.segs[0].args.is_empty()
+                && names.contains(&path.segs[0].name.as_str()) => Some((if path.pos.line > 0 { path.pos } else { at }, REFERENCE)),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+const LET_CONST_SHADOW: &str = "let bindings cannot shadow const parameters (E0530)";
+
+fn const_argument_in_block(block: &Block, names: ConstArgumentParameters<'_>) -> Option<ConstArgumentError> {
+    block.stmts.iter().enumerate().find_map(|(i, st)| match st {
+        Stmt::Let(pat, ty, val, els, at) => (!names.pattern_values.is_empty() && !block.spos.is_assignment(i) && at.line > 0)
+            .then(|| const_parameter_in_pattern(pat, names.pattern_values, *at, LET_CONST_SHADOW)).flatten()
+            .filter(|_| {
+                // The parser also represents some local item declarations as let statements.
+                names.source.lines().nth(at.line as usize - 1).and_then(|line| {
+                    line.char_indices().nth(at.col as usize).and_then(|(offset, _)| after_word(&line[offset..], "let"))
+                }).is_some()
+            })
+            .or_else(|| ty.as_ref().filter(|_| names.gate_arguments).and_then(|t| const_argument_in_type(t, names))
+                .map(|at| (at, GENERIC_CONST_OPERATION)))
             .or_else(|| val.as_ref().and_then(|e| const_argument_in_expr(e, names)))
             .or_else(|| els.as_ref().and_then(|b| const_argument_in_block(b, names))),
         Stmt::Expr(e, _) => const_argument_in_expr(e, names),
@@ -24153,8 +24223,42 @@ fn const_argument_in_block(block: &Block, names: ConstArgumentParameters<'_>) ->
     })
 }
 
-fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Option<(crate::parse::Pos, &'static str)> {
-    let found = match e {
+fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Option<ConstArgumentError> {
+    use crate::parse::expr_pos;
+    let in_expr = |expr| const_argument_in_expr(expr, names);
+    let in_block = |block| const_argument_in_block(block, names);
+    if !names.pattern_values.is_empty() {
+        match e {
+            Expr::If(cond, body, els) => return in_expr(cond).or_else(|| in_block(body)).or_else(|| els.as_deref().and_then(in_expr)),
+            Expr::While(_, cond, body) => return in_expr(cond).or_else(|| in_block(body)),
+            Expr::For(_, pat, iter, body) => {
+                return const_parameter_in_pattern(pat, names.pattern_values, expr_pos(iter), "for bindings cannot shadow const parameters (E0530)")
+                    .or_else(|| in_expr(iter)).or_else(|| in_block(body));
+            }
+            Expr::Match(_, arms) => {
+                if let Some(error) = arms.iter().find_map(|arm| const_parameter_in_pattern(&arm.pat, names.pattern_values, arm.pos, "match bindings cannot shadow const parameters (E0530)")) {
+                    return Some(error);
+                }
+            }
+            Expr::Let(pat, value) => {
+                if let Some(error) = const_parameter_in_pattern(pat, names.pattern_values, expr_pos(value), LET_CONST_SHADOW) {
+                    return Some(error);
+                }
+            }
+            Expr::Closure(_, params, _, _, at) => {
+                if let Some(error) = params.iter().find_map(|(pat, _)| const_parameter_in_pattern(pat, names.pattern_values, *at, "function parameters cannot shadow const parameters (E0530)")) {
+                    return Some(error);
+                }
+            }
+            _ => {}
+        }
+    } else if !names.gate_arguments {
+        return None;
+    }
+    if let Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) = e {
+        return in_block(b);
+    }
+    let found = if names.gate_arguments { match e {
         Expr::Path(q, path) => q.as_deref().and_then(|t| const_argument_in_type(t, names))
             .or_else(|| const_argument_in_path(path, names)),
         Expr::Struct(path, ..) => const_argument_in_path(path, names),
@@ -24166,9 +24270,8 @@ fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Optio
             }
             const_argument_expression(len, names)
         }
-        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return const_argument_in_block(b, names),
         _ => None,
-    };
+    } } else { None };
     let mut at = found.map(|at| (at, GENERIC_CONST_OPERATION));
     crate::ast_closure::each_child_pub(e, &mut |x| {
         if at.is_none() {
