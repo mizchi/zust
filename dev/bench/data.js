@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796831248862,
+  "lastUpdate": 1796831257566,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -400440,6 +400440,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/79b8b13c7f50728e8b87837d5962ec2414f391d7"
         },
         "date": 1796829883733,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2177,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1667,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.25,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6223,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "62c046cc681f7b8ad7694f0fbdf734fa8bfb72f8",
+          "message": "Region check part 125: reborrows through &mut locals, drains behind &mut references, str methods of Strings, write! through Deref (#1633)\n\nRegion check part 125: reborrows through &mut locals, drains behind &mut references, str methods of Strings, write! through Deref",
+          "timestamp": "2026-12-10T00:36:20+09:00",
+          "tree_id": "b28c4ee8d16fb18465e7fa09c94464ff3c8ea9f9",
+          "url": "https://github.com/mizchi/zust/commit/62c046cc681f7b8ad7694f0fbdf734fa8bfb72f8"
+        },
+        "date": 1796831256348,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
