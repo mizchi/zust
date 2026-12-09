@@ -1778,14 +1778,15 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>) {
     }
 }
 
-/// Whether a `let` statement (its tokens from after `let` to its `;`) calls `name(..)`, not as a method
+/// Whether a `let` statement (its tokens from after `let` to its `;`) calls `name(..)`: not as a method, `x.name()`,
+/// nor a path's segment, `module::name()`, which is another item's name and renamed by no hygiene
 fn init_calls(stmt: &[Pt], name: &str) -> bool {
     fn calls(tokens: &[Pt], name: &str) -> bool {
         tokens.iter().enumerate().any(|(k, t)| match t {
             Pt::Tok(TokenTree::Ident(n)) => {
                 *n == name
                     && matches!(tokens.get(k + 1), Some(Pt::Group(Delimiter::Parenthesis, _)))
-                    && !(k > 0 && matches!(&tokens[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.'))
+                    && !(k > 0 && matches!(&tokens[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.' || q.as_char() == ':'))
             }
             Pt::Group(_, inner) | Pt::Rep(inner, _, _) => calls(inner, name),
             _ => false,
