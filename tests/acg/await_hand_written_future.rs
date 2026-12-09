@@ -1,7 +1,7 @@
 // `.await` of a program's own Future type: its value is the impl's `Output` (`CountDown`'s u64, `Fallible`'s
 // Result, which `?` takes apart), also through `&mut F`, `Pin<&mut F>` and `Box::pin`. The async fns are built
 // and dropped here (zustc runs them as it builds them; they print nothing); a plain `block_on` polls the futures
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 struct CountDown { left: u32, value: u64 }
@@ -23,6 +23,19 @@ impl Future for Fallible {
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         Poll::Ready(if self.0 { Ok(7) } else { Err("no".to_string()) })
     }
+}
+struct Delayed(u64);
+impl IntoFuture for Delayed {
+    type Output = u64;
+    type IntoFuture = CountDown;
+
+    fn into_future(self) -> CountDown {
+        CountDown { left: 1, value: self.0 + 1 }
+    }
+}
+async fn converted() -> u64 {
+    let output = Delayed(41).await;
+    output
 }
 async fn add(a: u64) -> u64 {
     let b: u64 = CountDown { left: 2, value: 40 }.await;
@@ -57,4 +70,5 @@ fn main() {
     let mut c = CountDown { left: 2, value: 4 };
     println!("{}", block_on(&mut c));
     println!("{} {:?}", block_on(CountDown { left: 1, value: 3 }), block_on(Fallible(false)));
+    println!("{}", block_on(converted()));
 }

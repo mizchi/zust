@@ -4979,7 +4979,9 @@ impl Inf<'_> {
             Some(Shape::Ref(true, i)) if depth < 4 => self.await_output(i, depth + 1),
             Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t)),
             // (a future the program implements or gets, polled where it stands: its Output)
-            Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
+            Some(Shape::Known(t)) => self.prog.future_output(t)
+                .or_else(|| self.prog.assoc_of_trait(t, "Output", "IntoFuture"))
+                .map_or(v, |o| self.known(o)),
             // (a program's future whose arguments are still open (`Timeout<F::IntoFuture>` of a generic body, solved
             // later): its Output is no type known here, not the future itself)
             // (one whose arguments are variables, `JoinHandle<?T>` of `spawn(..)`: the impl's Output over them,
