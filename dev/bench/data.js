@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796822051822,
+  "lastUpdate": 1796822059124,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -398214,6 +398214,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/459e85190416b17433bf0746946c23e32ab325ab"
         },
         "date": 1796821171700,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2177,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1667,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6222,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "db4dcc6ca2b81f13f01ab5ebd7431b9597ef905f",
+          "message": "Infer integer comparison literals from generic impls (#1625)\n\n* Infer integer comparison literals from generic impls\n\n* Try applicable overloads during comparison dispatch\n\nInclude comparison methods with an overload suffix. Use the normal instance validator to skip candidates whose bounds fail, keeping the first bound diagnostic if no candidate applies.\n\n* Collect comparison overloads from their existing groups",
+          "timestamp": "2026-12-09T21:54:14+09:00",
+          "tree_id": "1dbef062f60c008ec08eaf4412f4ac90838d9e4b",
+          "url": "https://github.com/mizchi/zust/commit/db4dcc6ca2b81f13f01ab5ebd7431b9597ef905f"
+        },
+        "date": 1796822058188,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
