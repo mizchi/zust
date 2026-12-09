@@ -17,29 +17,29 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-09 12:04 UTC on `fddc1ed`: 226 of 273 crates build (84.1% of their downloads); 413 errors in 37 packages.
+Survey of 2026-12-09 12:41 UTC on `2d8c16d`: 226 of 273 crates build (84.1% of their downloads); 411 errors in 36 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.9% | 2 |
 | 2 | cannot subtract `…` from `…` (E0369) | none yet | 2.4% | 0 |
 | 3 | the trait `…` is not implemented for `…` (E0277) | none yet | 1.2% | 3 |
-| 4 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.8% | 0 |
+| 4 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.2% | 1 |
 | 5 | macro `…` is not supported | none yet | 0.6% | 0 |
 | 6 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.5% | 1 |
-| 7 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.5% | 0 |
-| 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
-| 9 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
-| 10 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
-| 11 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
-| 12 | unsupported expression in constant | none yet | 0.3% | 1 |
+| 7 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
+| 8 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
+| 9 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
+| 10 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
+| 11 | unsupported expression in constant | none yet | 0.3% | 1 |
+| 12 | not an integer constant | none yet | 0.3% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.9% | 1 | mismatched types (to sort by cause) |
-| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.8% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T1 | [#256](https://github.com/mizchi/zust/issues/256) | 1.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 1 | value paths zustc cannot resolve |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
@@ -50,7 +50,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.0% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
-No issue yet, the next to file: cannot subtract `…` from `…` (E0369) (2.4%); the trait `…` is not implemented for `…` (E0277) (1.2%); macro `…` is not supported (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.5%); cannot return a reference to a local variable: `…` is droppe… (0.5%).
+No issue yet, the next to file: cannot subtract `…` from `…` (E0369) (2.4%); the trait `…` is not implemented for `…` (E0277) (1.2%); macro `…` is not supported (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.5%); use of moved value: `…` (moved at N:N) (0.4%).
 
 <!-- /crate-priorities -->
 
