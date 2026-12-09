@@ -970,7 +970,24 @@ impl Cx<'_> {
     /// `DerefMut` (`*g.deref_mut()`, fmt_deref_dest): `write!(g, "{}", g.0.len())` is E0502
     fn bk_fmt_dest(&mut self, d: &Expr) -> Option<(borrowck::BPlace, u32, Sp, bool)> {
         let d = strip_paren(d);
-        if !self.bk_on() || self.bk.level < 2 || !is_place_expr(d) {
+        if !self.bk_on() || self.bk.level < 2 {
+            return None;
+        }
+        // (`write!(&mut s, ..)`: the `&mut` borrow of s, made before the arguments and held until they are evaluated, as
+        // rustc's `(&mut s).write_fmt(..)` holds it: `write!(&mut s, "{}", { drop(s); 1 })` is E0505 at the move)
+        if let Expr::Ref(true, x) = d
+            && is_place_expr(strip_paren(x))
+            && let Some((p, _)) = self.bk_place(strip_paren(x))
+        {
+            let sp = err_pos(d);
+            let ln = self.bk.loans.len() as u32;
+            self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+            self.bk_ev(borrowck::Ev::Acc(p.clone(), borrowck::Acc::Borrow(ln), sp));
+            self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
+            let tid = *self.bk.call_temps.last()?;
+            return Some((p, tid, sp, false));
+        }
+        if !is_place_expr(d) {
             return None;
         }
         let deref_mut = match d {
@@ -984,6 +1001,27 @@ impl Cx<'_> {
             Some(pt) => pt,
             None => self.bk_place(d)?,
         };
+        // (a `Box<dyn Write>` through a `&`, `r: &Box<dyn Write>` / `&&mut Box<dyn Write>`: the Box, which the
+        // destination's object path writes through as it is, borrowed mutably through each reference. E0596 at the
+        // destination, as rustc's `&mut *r` of the call)
+        let mut inner = t?;
+        let mut shared = false;
+        while let Ty::Ref(m, i) = inner {
+            shared |= !m;
+            inner = *i;
+        }
+        if shared && matches!(inner, Ty::Box(Ty::Dyn(_))) {
+            let mut inner = t?;
+            while let Ty::Ref(m, i) = inner {
+                p.proj.push(borrowck::ref_deref(m));
+                inner = *i;
+            }
+            let sp = err_pos(d);
+            let ln = self.bk.loans.len() as u32;
+            self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+            self.bk_ev(borrowck::Ev::Acc(p, borrowck::Acc::Borrow(ln), sp));
+            return None;
+        }
         match t? {
             Ty::Ref(true, _) => p.proj.push(borrowck::ref_deref(true)),
             Ty::Ref(..) | Ty::Ptr(..) => return None,

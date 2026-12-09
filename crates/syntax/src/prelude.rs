@@ -200,7 +200,35 @@ fn str_method_call_at(src: &str, i: usize, name: &str, chars: bool) -> bool {
     if after.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
         return false;
     }
-    after.trim_start().strip_prefix('(').is_some_and(|arg| !chars || !arg.trim_start().starts_with(['\'', '|']))
+    skip_trivia(after).strip_prefix('(').is_some_and(|arg| !chars || !skip_trivia(arg).starts_with(['\'', '|']))
+}
+
+/// s past its leading whitespace and comments (`/* .. */`, nested, and `// ..`)
+fn skip_trivia(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("//") {
+            s = rest.find('\n').map_or("", |n| &rest[n..]);
+        } else if let Some(mut rest) = s.strip_prefix("/*") {
+            let mut depth = 1;
+            while depth > 0 {
+                let Some(close) = rest.find("*/") else { return "" };
+                match rest.find("/*") {
+                    Some(open) if open < close => {
+                        depth += 1;
+                        rest = &rest[open + 2..];
+                    }
+                    _ => {
+                        depth -= 1;
+                        rest = &rest[close + 2..];
+                    }
+                }
+            }
+            s = rest;
+        } else {
+            return s;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,8 +363,9 @@ fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
             for pre in ["__exr_str_", "__exr_char_"] {
                 if let Some(suf) = n.strip_prefix(pre) {
                     if !suf.is_empty() {
-                        // (`trim_matches_fn` is the version taking a closure pattern: looked up by the method name `trim_matches`)
-                        let suf = suf.strip_suffix("_fn").unwrap_or(suf);
+                        // (`trim_matches_fn` is the version taking a closure pattern: looked up by the method name
+                        // `trim_matches`. So is `rsplit_char`, taking a char pattern by value)
+                        let suf = suf.strip_suffix("_fn").or_else(|| suf.strip_suffix("_char")).unwrap_or(suf);
                         m.entry(suf).or_default().push(n);
                     }
                 }
@@ -2982,7 +3011,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["SplitTerminator", "__exr_str_split_terminator_fn", "Iterator", "next"]);
         // (a str separator: `s.split_terminator(", ")`)
         if sc.src.match_indices("split_terminator").any(|(i, n)| str_method_call_at(sc.src, i, n, true)) {
-            need.extend(["__exr_str_split_terminator_str", "__SplitTerminatorStr", "__exr_str_split_str", "SplitStr", "__exr_str_ends_with"]);
+            need.extend(["__exr_str_split_terminator_str", "__SplitTerminatorStr", "__exr_str_split_str", "SplitStr"]);
         }
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
@@ -4800,11 +4829,17 @@ fn selects_str_matches_and_split_terminator_str_only_for_their_callers() {
         (r#"fn f() -> usize { "a.b.".split_terminator(|c| c == '.').count() }"#, false, false),
         (r#"fn f() -> usize { "a::b::".split_terminator("::").count() }"#, false, true),
         (r#"fn f(t: &str) -> usize { "a::b::".split_terminator(t).count() }"#, false, true),
+        // (a comment before the call's parenthesis)
+        (r#"fn f() -> usize { "aba".matches /* a */ ("a").count() }"#, true, false),
+        (r#"fn f() -> usize { "aba".matches // a
+            ("a").count() }"#, true, false),
     ] {
         let items = crate::lexer::split(source).unwrap();
         let prelude = select(source, &items);
         assert_eq!(prelude.contains("fn __exr_str_matches"), matches, "{source}");
         assert_eq!(prelude.contains("impl Iterator for Matches"), matches, "{source}");
+        // (with the version for a char pattern, which keeps it by value)
+        assert_eq!(prelude.contains("fn __exr_str_matches_char"), matches, "{source}");
         assert_eq!(prelude.contains("fn __exr_str_split_terminator_str"), terminator_str, "{source}");
         assert_eq!(prelude.contains("impl Iterator for __SplitTerminatorStr"), terminator_str, "{source}");
     }

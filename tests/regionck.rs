@@ -11170,6 +11170,14 @@ fn part126_write_into_boxed_trait_objects() {
         (format!("{io}fn f(mut b: Box<dyn Write>) {{\n    let c = &b;\n    let _ = write!(b, \"x\");\n    let _ = c;\n}}\n"), Some((4, "cannot borrow `b` as mutable because it is also borrowed as immutable"))),
         (format!("{io}fn f(mut b: Box<dyn Write>) {{\n    let _ = write!(b, \"{{}}\",\n        {{ drop(b); 1 }});\n}}\n"), Some((4, "cannot move out of `b` because it is borrowed"))),
         (format!("{io}fn f(mut b: Box<dyn Write>) {{\n    let _ = write!(b, \"{{}}\",\n        {{ b = Box::new(std::io::sink()); 1 }});\n}}\n"), Some((4, "cannot assign to `b` because it is borrowed"))),
+        // (through a `&`: E0596 at the destination, as rustc's `&mut *r` of the call)
+        (format!("{io}fn f(b: &Box<dyn Write>) {{\n    let _ = write!(b, \"x\");\n}}\n"), Some((3, "cannot borrow `*b` as mutable"))),
+        (format!("{io}fn f(mut b: Box<dyn Write>) {{\n    let r = &mut b;\n    let rr = &r;\n    let _ = write!(rr, \"x\");\n}}\n"), Some((5, "cannot borrow `**rr` as mutable"))),
+        (format!("{io}fn f(mut b: Box<dyn Write>) {{ let mut r = &mut b; let rr = &mut r; let _ = write!(rr, \"x\"); }}\n"), None),
+        // (`write!(&mut b, ..)`: the `&mut` borrow, held for the arguments: a move among them is an error at the move
+        // (E0505 in rustc))
+        (format!("{io}fn f(mut b: Box<dyn Write>) {{ let _ = write!(&mut b, \"{{}}\", 1); let _ = write!(&mut b, \"x\"); }}\n"), None),
+        (format!("{io}fn f(mut b: Box<dyn Write>) {{\n    let _ = write!(&mut b, \"{{}}\",\n        {{ drop(b); 1 }});\n}}\n"), Some((4, "`b` because it"))),
     ];
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);
@@ -11194,4 +11202,25 @@ fn part126_moves_among_the_arguments_of_two_phase_borrows() {
         ("fn f(mut b: Vec<u8>) {\n    loop {\n        b.push(1);\n        drop(b);\n    }\n}\n", Some((3, MOVED)), Some((3, MOVED))),
         ("fn f(mut b: Vec<u8>) {\n    b.push(\n        { let n = b.len(); n as u8 });\n}\n", None, None),
     ]);
+}
+
+#[test]
+fn part126_mut_ref_destinations_held_for_the_arguments() {
+    // (`write!(&mut s, ..)` is `(&mut s).write_fmt(..)`: the `&mut` borrow of s is made before the arguments and held
+    // while they are evaluated, as an overloaded `deref_mut`'s. A move, a use or a write of s among them is an error
+    // at its line (E0505 / E0502 / E0506 in rustc 1.97). On main they were accepted, the write then going through
+    // a String that was dropped)
+    const HELD: &str = "`s` because it";
+    let fw = "use std::fmt::Write;\n";
+    let io = "use std::io::Write;\n";
+    let cases = [
+        (format!("{fw}fn f(mut s: String) -> String {{\n    let _ = write!(&mut s, \"{{}}\",\n        {{ drop(s); 1 }});\n    String::new()\n}}\n"), Some((4, HELD))),
+        (format!("{fw}fn f(mut s: String) {{\n    let _ = write!(&mut s, \"{{}}\",\n        s.len());\n}}\n"), Some((4, HELD))),
+        (format!("{fw}fn f(mut s: String) {{\n    let _ = write!(&mut s, \"{{}}\",\n        {{ s = String::new(); 1 }});\n}}\n"), Some((4, HELD))),
+        (format!("{io}fn f(mut v: Vec<u8>) {{\n    let _ = write!(&mut v, \"{{}}\",\n        {{ drop(v); 1 }});\n}}\n"), Some((4, "`v` because it"))),
+        (format!("{fw}fn f(mut s: String, t: &str) -> String {{ let n = s.len(); let _ = write!(&mut s, \"{{}}{{}}\", n, t.len()); s }}\n"), None),
+        (format!("{fw}fn f(mut s: String) -> String {{ for i in 0..3 {{ let _ = write!(&mut s, \"{{}}\", i); }} s }}\n"), None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
 }
