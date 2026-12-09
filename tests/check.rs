@@ -1547,6 +1547,8 @@ fn dead_code_fields_variants_members_aliases() {
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.msg.clone()));
     let field = "#![allow(unused_variables)]\n#![deny(dead_code)]\n#[derive(Debug, Clone)]\nstruct A {\n    x: u8,\n    f: u8,\n}\nfn main() {\n    let a = A { x: 1, f: 2 };\n    let _ = a.x;\n}\n";
     assert_eq!(first(field), Some((6, "field `f` is never read".to_string())));
+    let scoped = "struct A {\n    warning: u8,\n    #[deny(dead_code)]\n    error: u8,\n}\nfn main() { let _ = A { warning: 1, error: 2 }; }\n";
+    assert_eq!(first(scoped), Some((4, "field `error` is never read".to_string())));
     let tuple = "#![deny(dead_code)]\nstruct T(u8, u8);\nstruct U(u8, u8);\nfn main() {\n    let t = T(1, 2);\n    let u = U(1, 2);\n    let _ = (t.0, u.0, u.1);\n}\n";
     assert_eq!(first(tuple), Some((2, "field `1` is never read".to_string())));
     let variant = "#![deny(dead_code)]\nenum E {\n    A,\n    B,\n}\nfn main() {\n    match E::A {\n        E::A => {}\n        E::B => {}\n    }\n}\n";
@@ -1633,6 +1635,27 @@ fn unused_variables_in_arms_closures_and_loops() {
     assert_eq!(first(closure), Some((3, "unused variable: `x`".to_string())));
     let ok = "#![deny(unused_variables)]\nfn main() {\n    let v = [1u8, 2];\n    for x in v.iter() {\n        let _ = x;\n    }\n    let n = match 3u8 {\n        k if k > 2 => 1,\n        _ => 0,\n    };\n    let g = |y: u8| y + n;\n    let _ = g(1);\n}\n";
     assert_eq!(first(ok), None);
+}
+
+#[test]
+fn dead_code_follows_trait_impls_when_their_receiver_is_used() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let prefix = "#![deny(dead_code)]\npub trait Action { fn act(&self); }\nstruct Receiver;\nimpl Action for Receiver { fn act(&self) { let _ = Receiver; helper(); } }\nfn helper() {}\n";
+    let diagnostics = check(&format!("{prefix}fn main() {{}}"));
+    assert_eq!(diagnostics[0].line, 3, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].msg, "struct `Receiver` is never constructed");
+    let diagnostics = check(&format!("{prefix}fn main() {{ Receiver.act(); }}"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let allowed = prefix.replace("struct Receiver;", "#[allow(dead_code)] struct Receiver;");
+    let diagnostics = check(&format!("{allowed}fn main() {{}}"));
+    assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].msg, "function `helper` is never used");
+
+    let unused_trait = "#![deny(dead_code)]\ntrait Tr { const VALUE: Self; }\nstruct Value;\nimpl Tr for Value { const VALUE: Self = Value; }\nfn main() {}";
+    let diagnostics = check(unused_trait);
+    assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].msg, "trait `Tr` is never used");
 }
 
 /// Review of #72: a variant in a `match` arm's body (`true => E::A, false => E::B`) is constructed; a value a fn

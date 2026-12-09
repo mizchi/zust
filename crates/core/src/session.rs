@@ -2680,12 +2680,14 @@ impl Session {
         // (dead_code, in a binary: the first fn / struct / enum / const / static / trait of the program's whose name
         // appears nowhere but in its own definition and in `impl` headers)
         let check_public = deny_dead_pub && !lib_attr;
-        if (deny_dead_code || check_public) && self.ctx.lib.is_none() {
-            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], deny_dead_code, check_public, warn_denied) {
+        if self.ctx.lib.is_none() && (deny_dead_code || check_public) {
+            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], &sums[..user_src], deny_dead_code, check_public, warn_denied) {
                 return Err(format!("{line}:1: {msg}"));
             }
-            // (a field nothing reads, a variant nothing constructs, an inherent impl's const or fn nothing names)
-            if deny_dead_code && let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], warn_denied) {
+        }
+        // Fields, variants and inherent members can set their own lint level.
+        if self.ctx.lib.is_none() && (deny_dead_code || attrs_deny && attr_denies_matching(own_src0, |a| a.contains("dead_code"))) {
+            if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
@@ -11803,7 +11805,7 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
 }
 
 /// `#![deny(dead_code)]`: the first top-level item of the program that nothing uses (see the caller)
-fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub: bool, warn_denied: bool) -> Option<(usize, String)> {
+fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private: bool, check_pub: bool, warn_denied: bool) -> Option<(usize, String)> {
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let region = &src[first.start..last.end];
     let b = region.as_bytes();
@@ -11814,30 +11816,105 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub:
     let mut uses: crate::fxhash::FxMap<&str, usize> = Default::default();
     let mut impl_uses: crate::fxhash::FxMap<&str, usize> = Default::default();
     let mut public_refs = Vec::new();
-    let mut in_impl_header = false;
+    let mut local_adts: crate::fxhash::FxSet<&str> = Default::default();
+    let mut public_adts: crate::fxhash::FxSet<&str> = Default::default();
+    let mut unchecked_traits: crate::fxhash::FxSet<&str> = Default::default();
+    let allowed = |text: &str| matches!(item_lint_level(text, "dead_code").or_else(|| item_lint_level(text, "unused")), Some("allow" | "expect"));
+    for (it, sum) in items.iter().zip(sums) {
+        let text = &src[it.start..it.end];
+        let public = after_word(after_attrs(text).0, "pub").is_some();
+        for name in sum.structs.iter().map(|s| s.0.as_str()).chain(sum.enums.iter().map(|e| e.0.as_str())) {
+            local_adts.insert(name);
+            if public {
+                public_adts.insert(name);
+            }
+        }
+        if let Some(name) = sum.trait_decl.as_deref().filter(|_| allowed(text)) {
+            unchecked_traits.insert(name);
+        }
+    }
+    // A trait impl's references do not make its own receiver type reachable.
+    // Follow them once another reachable item refers to that type. Keep
+    // blanket and foreign impls as roots because their receivers can escape
+    // the set of local declarations examined here.
+    let impl_roots: Vec<_> = items.iter().zip(sums).map(|(it, sum)| {
+        let trait_name = sum.impl_trait.as_deref()?;
+        let crate::types::TySyn::Named(receiver) = sum.impl_self_ty.as_ref()? else { return None };
+        if sum.impl_self_path || !sum.impl_trait_args.is_empty() || !sum.impl_generics.is_empty()
+            || !local_adts.contains(receiver.as_str()) || public_adts.contains(receiver.as_str())
+            || unchecked_traits.contains(trait_name) || allowed(&src[it.start..it.end])
+        {
+            return None;
+        }
+        Some(receiver.as_str())
+    }).collect();
+    let mut deferred: crate::fxhash::FxMap<&str, Vec<&str>> = Default::default();
+    let mut next_item = 0;
+    let mut member_root = None;
+    let mut impl_header = false;
     for k in 0..toks.len() {
+        let at = first.start + toks[k].1;
+        while next_item < items.len() && items[next_item].start <= at {
+            let item = &items[next_item];
+            member_root = match item.kind {
+                ItemKind::ImplMember(header) if !allowed(&src[item.start..item.end]) => impl_roots[header as usize],
+                _ => None,
+            };
+            impl_header = matches!(item.kind, ItemKind::ImplHeader);
+            next_item += 1;
+        }
         let w = word(k);
-        if w == "impl" {
-            in_impl_header = true;
-        }
-        if in_impl_header && sym(k, b'{') {
-            in_impl_header = false;
-        }
         if toks[k].0 != 0 {
             continue;
         }
         // (not a raw pointer's `*const T`)
         let defn = k > 0 && matches!(word(k - 1), "fn" | "struct" | "enum" | "const" | "static" | "trait" | "union" | "type") && !(k > 1 && sym(k - 2, b'*'));
-        let impl_self = in_impl_header && k > 0 && (word(k - 1) == "impl" || word(k - 1) == "for" || sym(k - 1, b'>'));
+        let impl_self = impl_header && k > 0 && (word(k - 1) == "impl" || word(k - 1) == "for" || sym(k - 1, b'>'));
         if !defn && !impl_self {
-            *uses.entry(w).or_default() += 1;
-            if check_pub {
-                public_refs.push((toks[k].1, w));
+            if let Some(owner) = member_root {
+                if owner != w {
+                    deferred.entry(owner).or_default().push(w);
+                }
+            } else {
+                *uses.entry(w).or_default() += 1;
+                if check_pub {
+                    public_refs.push((toks[k].1, w));
+                }
             }
         }
         // (a type alias an impl header names is used: `impl Tr for Alias`)
         if impl_self {
             *impl_uses.entry(w).or_default() += 1;
+        }
+    }
+    let mut live: Vec<_> = deferred.keys().copied().filter(|name| uses.contains_key(name)).collect();
+    while let Some(owner) = live.pop() {
+        if let Some(names) = deferred.remove(owner) {
+            for name in names {
+                let count = uses.entry(name).or_default();
+                if *count == 0 && deferred.contains_key(name) {
+                    live.push(name);
+                }
+                *count += 1;
+            }
+        }
+    }
+    let mut used_traits: crate::fxhash::FxSet<&str> = sums.iter().zip(impl_roots).filter_map(|(sum, owner)| {
+        // Calls through an alias or an operator need not name the trait or
+        // its member. Keep traits whose impls may be reachable that way.
+        sum.impl_trait.as_deref().filter(|_| owner.is_none_or(|name| uses.contains_key(name)))
+    }).collect();
+    for (it, sum) in items.iter().zip(sums) {
+        let ItemKind::TraitMember(header) = it.kind else { continue };
+        let Some(trait_name) = sums[header as usize].trait_decl.as_deref() else { continue };
+        let member_names = sum.fns.iter().map(|f| f.0.as_str())
+            .chain(sum.assoc_const_decl.iter().map(|c| c.0.as_str()))
+            .chain(sum.self_consts.iter().map(String::as_str));
+        // Method and associated constant syntax can use a trait without
+        // naming the trait in a path. The member's name may belong to more
+        // than one trait, so keep each possible declaration.
+        if member_names.filter_map(|name| name.rsplit("::").next()).any(|name| uses.contains_key(name)) {
+            used_traits.insert(trait_name);
         }
     }
     // Public dead code in a binary is checked from its entry points. References in an uncalled
@@ -11867,8 +11944,8 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub:
         }
     }
     for it in items {
-        // (top-level items only: impl and trait members are a type's, not free items)
-        if !matches!(it.kind, crate::lexer::ItemKind::Normal) {
+        // Impl and trait members are checked separately from their owners.
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::TraitHeader) {
             continue;
         }
         let text = &src[it.start..it.end];
@@ -11916,6 +11993,9 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub:
             continue;
         }
         let (kw, name) = (tw(k), tw(k + 1));
+        if kw == "trait" && used_traits.contains(name) {
+            continue;
+        }
         let is_public = (0..k).any(|j| tw(j) == "pub");
         if is_public {
             if !check_pub || match item_lint_level(text, "dead_code_pub_in_binary") {
