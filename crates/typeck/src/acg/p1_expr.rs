@@ -8131,6 +8131,15 @@ impl Cx<'_> {
             && !self.prog.has_param(ut)
             && q.as_deref().is_none_or(|q| self.parse_ty(q).is_ok_and(|qt| self.peek(x).is_none_or(|xt| xt == qt)))
         {
+            // (a number to a number: std's lossless `From` only; `<u16 as Into<u8>>::into(300u16)` is E0277 as in rustc,
+            // not the narrowing cast the method call would make)
+            let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
+            let source = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.peek(x));
+            if let Some(a) = source.filter(|&a| prim(a) && prim(ut))
+                && !crate::program::prim_from(a, ut)
+            {
+                return err(SP, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(a), self.prog.tn(ut)));
+            }
             let e = self.keep_expr(mcall(x.clone(), "into", vec![]));
             self.explicit_traits.insert(e as *const Expr as usize, "Into".to_string());
             self.lets.insert(e as *const Expr as usize, ut);

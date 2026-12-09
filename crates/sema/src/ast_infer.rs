@@ -3906,13 +3906,18 @@ impl Inf<'_> {
         }
         // (`Into::<U>::into(x)` / `<S as Into<U>>::into(x)`: U, the target the trait's argument names (ruzstd's
         // `<NonZeroUsize as Into<usize>>::into(x) - 1`))
-        if let (Expr::Path(_, p), [x]) = (f, args)
+        if let (Expr::Path(q, p), [x]) = (f, args)
             && let [tr, m] = p.segs.as_slice()
             && tr.name == "Into" && m.name == "into" && m.args.is_empty()
             && let [crate::parse::GArg::Ty(u)] = tr.args.as_slice()
             && !self.prog.user_traits.contains("Into")
         {
-            self.expr(x);
+            // (the qualified source is the argument's type: `<u8 as Into<usize>>::into(7)`'s literal is a u8)
+            let a = self.expr(x);
+            if let Some(q) = q.as_deref() {
+                let s = self.ty_var(q);
+                self.unify(a, s);
+            }
             return self.ty_var(u);
         }
         // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`

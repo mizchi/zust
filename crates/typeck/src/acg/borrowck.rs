@@ -4633,14 +4633,14 @@ impl Cx<'_> {
         (0..sig.generics.len().min(64) as u8).any(|k| holds(self.prog, pt, k, 0) && names(self.prog, sig.ret, k, 0))
     }
 
-    /// A `&self` method whose result names none of the region of the reference self is, only lifetimes of what it
-    /// points to (`fn data(&self, d: R) -> Result<&'data [u8]>` of `Member<'data>`): the result holds what the
-    /// referent holds, not the reference's loan (object's `if let Some(member) = &next_member { file.names =
-    /// member.data(data)?; next_member = .. }`). Not where the result has an elided region (it is self's), one the
+    /// A `&self` / `&mut self` method whose result names none of the region of the reference self is, only lifetimes
+    /// of what it points to (`fn data(&self, d: R) -> Result<&'data [u8]>` of `Member<'data>`, `fn next(&mut self) ->
+    /// Result<Option<(u8, BindOperation<'data>)>>`): the result holds what the referent holds, not the reference's
+    /// loan (object's `if let Some(member) = &next_member { file.names = member.data(data)?; next_member = .. }`). Not where the result has an elided region (it is self's), one the
     /// checker does not follow, a projection, or where self's region is declared to outlive another
     pub(crate) fn bk_ret_skips_self_region(&self, id: u32) -> bool {
         let sig = &self.prog.sigs[id as usize];
-        if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(false, _))) {
+        if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) {
             return false;
         }
         let Some(rs) = sig.regions.as_deref() else { return false };
@@ -4664,7 +4664,11 @@ impl Cx<'_> {
                     t => t.is_int() || t.is_float(),
                 }
         }
-        let adt_ok = !ret.contains(&crate::types::R_ELIDED_ADT) || no_lifetimes(self.prog, sig.ret, 0);
+        // (or every region of the result is one it names: the paths written without lifetimes are of types that have
+        // none, `Result<ImportThunkList<'data>>` of object's alias `Result<T>`)
+        let adt_ok = !ret.contains(&crate::types::R_ELIDED_ADT)
+            || no_lifetimes(self.prog, sig.ret, 0)
+            || super::regionck::count(self.prog, sig.ret, 0) == Some(ret.iter().filter(|&&c| named(c) || c == crate::types::R_STATIC).count());
         ret.iter().any(|&c| named(c))
             && adt_ok
             && (named(outer) || outer == crate::types::R_ELIDED)
@@ -4754,8 +4758,14 @@ impl Cx<'_> {
         if regions.slots.len() != sig.params.len() + 1 || !regions.outlives.is_empty() {
             return vec![];
         }
+        // (a type alias with lifetimes may be the written result (`type Pair<'a, 'b> = (&'b u8, &'a u8)`) or in it
+        // (`&'a Byte<'d>` with `type Byte<'d> = u8`): its written regions are not the fields' in order)
+        if !self.prog.alias_lts.is_empty() || !self.prog.alias_rcodes.is_empty() {
+            return vec![];
+        }
         let fields = &self.prog.structs[tuple as usize].args;
-        // (a reference to what holds no regions as written: a scalar, `str`, or a slice / array of scalars)
+        // (a reference to what holds no regions as written: a scalar, `str`, or a slice / array of scalars; with no
+        // alias, its one region is the first / last the result writes)
         let plain = |t: Ty| {
             let scalar = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str);
             match t {
@@ -4825,6 +4835,14 @@ impl Cx<'_> {
 
     /// A shared receiver borrow is confined to a call with no other arguments and a result without references.
     pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty) -> bool {
+        // (a scalar's method with no arguments whose result holds no reference (`offset.into()`, `n.to_be()`): it
+        // has nowhere to keep a borrow of the scalar; object's `names(..).map(|name| Sym { name, off: offset.into() })`)
+        if (receiver.is_int() || receiver.is_float() || matches!(receiver, Ty::Bool | Ty::Char))
+            && matches!(call, Expr::MethodCall(_, _, _, args, _) if args.is_empty())
+            && self.peek(call).is_some_and(|t| !has_refs(self.prog, t, 0))
+        {
+            return true;
+        }
         let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
         if !generics.is_empty() || !args.is_empty() || !self.prog.user_trait_methods(name).is_empty() {
             return false;
@@ -6365,6 +6383,34 @@ impl Cx<'_> {
         matches!((ps.as_slice(), strip_paren(b)), ([(Pat::Ident(false, _, n, None), _)], Expr::Unary(op, x, _)) if op == "*" && matches!(strip_paren(x), Expr::Path(None, xp) if ident_of(xp).is_some_and(|xn| xn == n)))
     }
 
+    /// A closure `|x| x.m(..)` whose method takes x by reference and returns what x points to holds only
+    /// (bk_ret_skips_self_region): its result holds the referent's contents, not the reference (object's
+    /// `table.as_ref().map(|table| table.descriptors())`)
+    pub(crate) fn bk_clo_referent_call(&self, c: &Expr) -> bool {
+        let Expr::Closure(_, ps, _, body, _) = strip_paren(c) else { return false };
+        let [(Pat::Ident(false, _, n, None), _)] = ps.as_slice() else { return false };
+        let mut b: &Expr = body;
+        while let Expr::Block(None, _, blk) = b {
+            match blk.stmts.as_slice() {
+                [crate::parse::Stmt::Expr(x, false)] => b = x,
+                _ => return false,
+            }
+        }
+        let Expr::MethodCall(recv, m, _, args, _) = strip_paren(b) else { return false };
+        if !matches!(strip_paren(recv), Expr::Path(None, p) if ident_of(p).is_some_and(|x| x == n)) || args.iter().any(|a| mentions(a, n)) {
+            return false;
+        }
+        let Some(Ty::Ref(_, Ty::Struct(sid))) = self.peek(recv) else { return false };
+        if !self.prog.user_trait_methods(m).is_empty() {
+            return false;
+        }
+        self.prog.self_method(*sid, m).is_some_and(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.impl_trait.is_none() && sig.trait_of.is_none() && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+                && self.bk_ret_skips_self_region(id)
+        })
+    }
+
     fn bk_copies_items(&self, e: &Expr) -> bool {
         let mut e = e;
         for _ in 0..16 {
@@ -6557,7 +6603,8 @@ impl Cx<'_> {
                         // (or a closure taking the items' referents by value makes the result: `.find_map(|&e| Some(e))`,
                         // `.map(|&e| (e, 1))`)
                         let copies = matches!(name.as_str(), "copied" | "cloned")
-                            || (matches!(name.as_str(), "map" | "filter_map" | "find_map" | "map_while") && args.first().is_some_and(Self::clo_copies_out))
+                            || (matches!(name.as_str(), "map" | "filter_map" | "find_map" | "map_while")
+                                && args.first().is_some_and(|a| Self::clo_copies_out(a) || self.bk_clo_referent_call(a)))
                             || name != "as_str" && self.bk_copies_items(recv);
                         if adapter || !copies {
                             self.bk_direct(recv, out);
