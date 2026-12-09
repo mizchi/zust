@@ -2551,3 +2551,32 @@ impl<T: std::fmt::Display> Wrap<T> {
     assert_eq!(e, all);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// (axum-core's `impl IntoResponse for ()` called as `().into_response()` in the crate's other impls: the unit
+// receiver's method is looked up among the traits the library declares, whose names the crate's flattening mangles
+// (`resp__IntoResp`); "no method `into_resp` on type `()`")
+#[test]
+fn unit_receiver_methods_of_library_traits() {
+    let (actual, expected) = zustc_and_rustc(
+        "unit_receiver_library_trait",
+        &[
+            ("ws.txt", "lib resp resp.rs edition=2021\nbin app app.rs resp edition=2021\n"),
+            ("resp.rs", r#"
+mod into_response {
+    pub trait IntoResp { fn into_resp(self) -> String; }
+    impl IntoResp for () { fn into_resp(self) -> String { "unit".into() } }
+}
+pub use into_response::IntoResp;
+
+pub struct Code(pub u16);
+impl IntoResp for Code {
+    fn into_resp(self) -> String { let r = ().into_resp(); format!("{} {}", self.0, r) }
+}
+pub fn run(c: u16) -> String { Code(c).into_resp() }
+"#),
+            ("app.rs", "fn main() { println!(\"{}\", resp::run(204)); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "204 unit\n");
+}

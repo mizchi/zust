@@ -2490,6 +2490,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["write_fmt", "__exr_fmt_arguments"]);
         }
     }
+    // (`Vec::from(b)` / `b.into()` of a `Box<[T]>`: its into_vec)
+    if need.contains("Box") && (need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into")) {
+        need.insert("into_vec");
+    }
     if need.contains("into_vec") {
         need.extend(["__exr_box_slice_into_vec", "Vec"]);
     }
