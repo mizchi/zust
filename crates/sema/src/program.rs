@@ -7039,11 +7039,24 @@ impl Program {
     /// supertrait's; with tr, only when tr is the object's trait or one of its supertraits (an impl of another trait
     /// for the object, `impl Other for dyn Obj<A = u8> { type A = u16; }`, gives that trait's A)
     fn dyn_binding(&self, t: Ty, tr: Option<&str>, name: &str) -> Option<Ty> {
+        // (and a `&mut dyn Iterator<Item = X>`'s Item, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I`: the
+        // adapters its by-value methods make of the reference, `objs.chain(..)` (cc))
+        // (by the bare name or the one qualified by the trait, `#tr:Iterator:Item`, that an adapter's bound asks)
+        let (bare, qualified) = crate::ast_types::split_trait_assoc(name);
+        let (t, by_mut_ref) = match t {
+            Ty::Ref(true, d @ Ty::Dyn(_)) if bare == "Item" && qualified.is_none_or(|q| q == "Iterator") && !self.user_traits.contains("Iterator")
+                && tr.is_none_or(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("Iterator")) => (*d, true),
+            t => (t, false),
+        };
+        let name = if by_mut_ref { bare } else { name };
         let Ty::Dyn(s) = t else { return None };
         if !s.contains('=') {
             return None;
         }
         let (dtr, parts) = self.dyn_parts(s)?;
+        if by_mut_ref && !self.trait_or_super(&dtr, "Iterator") {
+            return None;
+        }
         if let Some(tr) = tr {
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             if !self.trait_or_super(&dtr, tr.rsplit("::").next().unwrap_or(tr)) {
@@ -7860,11 +7873,17 @@ impl Program {
     }
 
     pub fn boxed_dyn_iterator_method(&self, ty: Ty, method: &str) -> Option<u32> {
-        if !matches!(ty, Ty::Box(Ty::Dyn(_))) {
+        // (and of a `&mut dyn Iterator`, std's `impl<I: Iterator + ?Sized> Iterator for &mut I`: its by-value
+        // adapters take the reference itself, `objs.chain(..)` with `objs: &mut dyn Iterator<Item = &Path>` (cc))
+        let by_ref = matches!(ty, Ty::Ref(true, Ty::Dyn(_)));
+        if !matches!(ty, Ty::Box(Ty::Dyn(_))) && !by_ref {
             return None;
         }
         let id = self.trait_fn_for("Iterator", method, ty)?;
         let sig = &self.sigs[id as usize];
+        if by_ref && sig.params.first() != Some(&Ty::Param(0)) {
+            return None;
+        }
         // These adapters run the default body with the sized box as `Self`.
         (sig.trait_of.as_deref() == Some("Iterator")
             && sig.has_self
@@ -19327,9 +19346,9 @@ impl Program {
                 // OsStrExt::from_bytes(b))` (socket2): the trait has that one fn without a receiver, for OsStr. Not a
                 // program's own trait of the name)
                 ("OsStr", "from_bytes") if std_path_alias() => Some("__exr_os_str_of_bytes"),
-                ("OsStrExt", "from_bytes") if !self.traits.contains_key("OsStrExt") => Some("__exr_os_str_of_bytes"),
+                ("OsStrExt", "from_bytes") if !self.traits.contains_key("OsStrExt") && !self.index.contains_key("OsStrExt::from_bytes") => Some("__exr_os_str_of_bytes"),
                 // (and its `as_bytes` by the trait's path, `OsStrExt::as_bytes(obj.as_os_str())` (cc): the text's bytes)
-                ("OsStrExt", "as_bytes") if !self.traits.contains_key("OsStrExt") => Some("__exr_os_str_as_bytes"),
+                ("OsStrExt", "as_bytes") if !self.traits.contains_key("OsStrExt") && !self.index.contains_key("OsStrExt::as_bytes") => Some("__exr_os_str_as_bytes"),
                 ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
                 // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),

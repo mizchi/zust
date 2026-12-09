@@ -5356,7 +5356,7 @@ impl Inf<'_> {
         let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))
             .then(|| self.auto_deref(r, None).0);
         if let Some(boxed) = boxed
-            && let Some(t @ Ty::Box(Ty::Dyn(_))) = self.resolve(boxed)
+            && let Some(t @ (Ty::Box(Ty::Dyn(_)) | Ty::Ref(true, Ty::Dyn(_)))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
             && (boxed == r || matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
         {
