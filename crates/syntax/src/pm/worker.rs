@@ -168,6 +168,7 @@ struct Reply {
     nanos: u64,
     tokens: TokenStream,
     may_compile_error: bool,
+    single_line_ascii: bool,
     decoded_at: Instant,
     spans: Vec<(usize, InputSpan)>,
 }
@@ -209,7 +210,7 @@ impl Worker {
         encode_hex(attr.unwrap_or(""), &mut request);
         request.push('\n');
         let encoded = start.elapsed();
-        let Reply { round_trip, nanos, tokens, may_compile_error, decoded_at, mut spans } = match self.exchange(name, &request, env) {
+        let Reply { round_trip, nanos, tokens, may_compile_error, single_line_ascii, decoded_at, mut spans } = match self.exchange(name, &request, env) {
             Ok(reply) => reply,
             Err(error) => {
                 self.process = None;
@@ -227,7 +228,7 @@ impl Worker {
             let span = spans.into_iter().find(|(at, _)| *at == offset).map(|(_, span)| span);
             return Err(ExpandError::Macro(ExpansionError { message, span }));
         }
-        let output = render_tokens(tokens, spans);
+        let output = render_tokens(tokens, spans, single_line_ascii);
         if self.time {
             let execution = Duration::from_nanos(nanos);
             eprintln!("  expanded {name}: encode {:.2} ms, transfer and worker framing {:.2} ms, macro {:.2} ms, output {:.2} ms",
@@ -270,8 +271,9 @@ impl Worker {
         let source = decode_hex(source).map_err(ExpandError::Worker)?;
         // Walking a clone can copy the entire token stream. Most output cannot be a compile_error!.
         let may_compile_error = source.contains("compile_error");
+        let single_line_ascii = !spans.is_empty() && source.is_ascii() && !source.contains(['\r', '\n']);
         let tokens: TokenStream = source.parse().map_err(|e| ExpandError::Worker(format!("invalid output tokens: {e}")))?;
-        Ok(Reply { round_trip, nanos, tokens, may_compile_error, decoded_at, spans })
+        Ok(Reply { round_trip, nanos, tokens, may_compile_error, single_line_ascii, decoded_at, spans })
     }
 }
 
@@ -334,7 +336,7 @@ fn ms(d: Duration) -> f64 {
 }
 
 /// Use the same spacing and literal rendering as the toolchain's FlatTree decoder.
-fn render_tokens(tokens: TokenStream, spans: Vec<(usize, InputSpan)>) -> Expansion {
+fn render_tokens(tokens: TokenStream, spans: Vec<(usize, InputSpan)>, single_line_ascii: bool) -> Expansion {
     let mut out = String::new();
     let mut spans = spans.into_iter().peekable();
     let mut rendered_spans = Vec::new();
@@ -342,7 +344,8 @@ fn render_tokens(tokens: TokenStream, spans: Vec<(usize, InputSpan)>) -> Expansi
     while let Some((tokens, close)) = stack.last_mut() {
         let token = tokens.next();
         if spans.peek().is_some() && let Some(token) = &token {
-            let start = token.span().byte_range().start;
+            // On an ASCII line the character column is already a byte offset.
+            let start = if single_line_ascii { token.span().start().column } else { token.span().byte_range().start };
             // Some punctuation and literals are coalesced by the host parser.
             while spans.next_if(|(at, _)| *at < start).is_some() {}
             if let Some((_, span)) = spans.next_if(|(at, _)| *at == start) {
@@ -491,6 +494,23 @@ mod tests {
         let transparent = proc_macro2::Group::new(Delimiter::None, tokens);
         let tokens: TokenStream = [TokenTree::Group(transparent)].into_iter().collect();
         let tree = super::super::parse_json(&super::super::flat(tokens.clone(), 6)).unwrap();
-        assert_eq!(render_tokens(tokens, Vec::new()).text, super::super::unflat(&tree, 6).unwrap());
+        assert_eq!(render_tokens(tokens, Vec::new(), false).text, super::super::unflat(&tree, 6).unwrap());
+    }
+
+    #[test]
+    fn worker_renders_retained_spans_at_their_output_tokens() {
+        for (source, single_line_ascii) in [
+            ("f::g(1,target)", true),
+            ("f::g(\"é\",target)", false),
+            ("f::g(1,\n  target)", false),
+        ] {
+            let input = InputSpan { attribute: true, range: 7..13 };
+            let spans = vec![(source.find("target").unwrap(), input)];
+            let output = render_tokens(source.parse().unwrap(), spans, single_line_ascii);
+            let [(offset, input)] = &output.spans[..] else { panic!("{:?}", output.spans) };
+            assert_eq!(Some(*offset), output.text.find("target"));
+            assert!(input.attribute);
+            assert_eq!(input.range, 7..13);
+        }
     }
 }
