@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796809565848,
+  "lastUpdate": 1796809573068,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -242752,6 +242752,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 237.172,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ee7948155c5a827326f4de42b08c51bac5fe6376",
+          "message": "Preserve spans through the proc-macro2 compiler wrapper (#1616)\n\n* Preserve spans through the proc-macro2 compiler wrapper\n\n* Batch proc-macro span mapping and reuse parsed fragments\n\n* Keep proc-macro diagnostic spans off the analysis path\n\n* Match spans by column in single-line ASCII macro output\n\n* Reduce proc-macro reply and leaf expansion overhead\n\n* Reuse ASCII line offsets when encoding proc-macro input\n\n* Avoid hex transport for single-line proc-macro output",
+          "timestamp": "2026-12-09T18:35:05+09:00",
+          "tree_id": "45ecfe9323872ffe85d1b402c66f62fc8ed9d832",
+          "url": "https://github.com/mizchi/zust/commit/ee7948155c5a827326f4de42b08c51bac5fe6376"
+        },
+        "date": 1796809572121,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.744,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.482,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.944,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.669,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.682,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.003,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.255,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 439,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 264.348,
             "unit": "MiB"
           }
         ]
