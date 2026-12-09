@@ -5807,9 +5807,13 @@ impl Cx<'_> {
             },
         };
         // A trait defining this impl is in scope in its own methods, including a trait defined in a module.
-        // Outside the impl, this lookup only knows root traits that do not share a name with a type.
+        // Outside the impl, this lookup only knows root traits that do not share a name with a type, and of them only
+        // those in scope at the item (`use b::B;` beside `mod a`'s `A`, both with a `pick` for `()`)
+        // (scopes matter only where several impls for `()` have the method: `#tuple0::pick#1` beside `#tuple0::pick`)
+        let several = self.prog.overloads.contains_key(&format!("#tuple0::{method}"));
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
-            || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)));
+            || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)
+                && !(several && self.prog.unit_trait_hidden(tr))));
         let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
         let scoped = enclosing_trait.and_then(|_| {
             let key = format!("#tuple0::{method}");
@@ -5835,7 +5839,7 @@ impl Cx<'_> {
         // (`use b::B;` beside `mod a`'s `A` with a `pick` too, in a crate's flattened modules), else none)
         let id = match named.or(scoped) {
             Some(id) => id,
-            None if self.prog.unit_trait_hidden(trait_name(ordinary).unwrap_or("")) => {
+            None if several && self.prog.unit_trait_hidden(trait_name(ordinary).unwrap_or("")) => {
                 let key = format!("#tuple0::{method}");
                 let found = self.prog.index.get(&key).copied().into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten().copied())
                     .find(|&id| self.prog.sigs[id as usize].has_self && trait_name(id).is_some_and(|tr| !self.prog.unit_trait_hidden(tr)));
