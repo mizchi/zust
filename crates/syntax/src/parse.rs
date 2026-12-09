@@ -5025,6 +5025,9 @@ impl Parser<'_> {
                 // has no name (E0431, rustc 1.100's message, at the `self`))
                 let (mut prefixes, mut path): (Vec<String>, String) = (vec![], String::new());
                 while !self.is_punct(";") {
+                    if self.is_punct("#") && (self.peek_is(1, "[") || self.peek_is(1, "!") && self.peek_is(2, "[")) {
+                        return Err(self.err_plain("attributes are not allowed inside imports"));
+                    }
                     let t = self.tok(0).ok_or_else(|| self.err("unterminated use"))?;
                     let leaf = t.kind == TokKind::Ident && t.text == "self" && path.is_empty() && (self.peek_is(1, "}") || self.peek_is(1, ",") || self.peek_is(1, ";"));
                     if leaf && !self.fragment {

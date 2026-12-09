@@ -10002,6 +10002,7 @@ compile-fail	unsized/unsized7.rs
 compile-fail	unsized/vec-of-unsized-type.rs
 compile-fail	unstable-feature-bound/unstable_feature_bound_staged_api.rs
 build-pass	unwind-abis/ffi-unwind-calls-lint.rs
+compile-fail	use/attr-in-use-tree.rs
 compile-fail	use/unused-trait-with-method-err.rs
 compile-fail	use/use-after-move-based-on-type.rs
 compile-fail	use/use-after-move-self-based-on-type.rs
