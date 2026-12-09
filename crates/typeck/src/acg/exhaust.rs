@@ -478,6 +478,30 @@ impl Cx<'_> {
         Ok(domain.encode(value))
     }
 
+    /// Compare range endpoints using the same integer ordering as coverage.
+    pub(crate) fn range_pattern_order(&self, lo: &Expr, hi: &Expr, t: Ty) -> Option<std::cmp::Ordering> {
+        let bound = |e: &Expr| {
+            if let Some(domain) = int_domain(t) {
+                return self.integer_pattern_bound(e, t, domain).ok();
+            }
+            match e {
+                Expr::Lit(s, _) => match super::lit::lit(s)? {
+                    super::lit::Lit::Char(c) => Some(u128::from(c)),
+                    _ => None,
+                },
+                Expr::Path(None, _) => {
+                    let c = &self.prog.consts[self.const_of(e)? as usize];
+                    if c.ty != Ty::Char || c.stat.is_some() {
+                        return None;
+                    }
+                    self.prog.eval_const_as(e, t).ok().map(|value| value as u128)
+                }
+                _ => None,
+            }
+        };
+        Some(bound(lo)?.cmp(&bound(hi)?))
+    }
+
     /// `(a, .., z)` / `V(a, b)`: positional sub-patterns, `..` filled with wildcards
     fn fields_positional(&self, v: &[Pat], fts: &[Ty], ci: usize, depth: u32) -> Result<N, Unknown> {
         let rest = v.iter().position(|p| matches!(p, Pat::Rest));

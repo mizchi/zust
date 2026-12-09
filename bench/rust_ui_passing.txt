@@ -3011,6 +3011,7 @@ compile-fail	error-codes/E0025.rs
 compile-fail	error-codes/E0026.rs
 compile-fail	error-codes/E0027.rs
 compile-fail	error-codes/E0029.rs
+compile-fail	error-codes/E0030.rs
 compile-fail	error-codes/E0033.rs
 compile-fail	error-codes/E0038.rs
 compile-fail	error-codes/E0040.rs
@@ -5526,6 +5527,7 @@ compile-fail	match/match-option-result-mismatch.rs
 compile-fail	match/match-pattern-field-mismatch-2.rs
 compile-fail	match/match-pattern-field-mismatch.rs
 run-pass	match/match-range-char-const.rs
+compile-fail	match/match-range-fail-2.rs
 compile-fail	match/match-range-fail.rs
 compile-fail	match/match-ref-mut-invariance.rs
 compile-fail	match/match-ref-mut-let-invariance.rs
@@ -7211,6 +7213,7 @@ compile-fail	pattern/multiple-bindings-on-var.rs
 compile-fail	pattern/mut-pattern-of-immutable-borrow.rs
 compile-fail	pattern/no-patterns-in-args-2.rs
 compile-fail	pattern/no-patterns-in-args.rs
+compile-fail	pattern/non-constant-in-const-path.rs
 compile-fail	pattern/or-pattern-binding-mismatch.rs
 compile-fail	pattern/or-pattern-mismatched-variable-and-variant.rs
 compile-fail	pattern/pat-shadow-in-nested-binding.rs
