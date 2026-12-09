@@ -22236,6 +22236,9 @@ impl<T> VecDeque<T> {
     pub fn iter(&self) -> DqIter<T> {
         DqIter { d: self as *const VecDeque<T>, i: 0, n: self.len }
     }
+    pub fn iter_mut(&mut self) -> DqIterMut<T> {
+        DqIterMut { d: self as *mut VecDeque<T>, i: 0, n: self.len }
+    }
     pub fn into_iter(self) -> DqIntoIter<T> {
         DqIntoIter { d: self }
     }
@@ -22456,6 +22459,35 @@ impl<T> DqIter<T> {
         if self.i < self.n {
             self.n -= 1;
             Some(unsafe { &*(*self.d).dq_at(self.n) })
+        } else {
+            None
+        }
+    }
+}
+
+pub struct DqIterMut<T> {
+    d: *mut VecDeque<T>,
+    i: usize,
+    n: usize,
+}
+
+impl<T> Iterator for DqIterMut<T> {
+    type Item = &mut T;
+    fn next(&mut self) -> Option<&mut T> {
+        if self.i < self.n {
+            self.i += 1;
+            Some(unsafe { &mut *(*self.d).dq_at(self.i - 1) })
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DqIterMut<T> {
+    pub fn next_back(&mut self) -> Option<&mut T> {
+        if self.i < self.n {
+            self.n -= 1;
+            Some(unsafe { &mut *(*self.d).dq_at(self.n) })
         } else {
             None
         }

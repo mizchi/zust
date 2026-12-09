@@ -602,6 +602,7 @@ impl<'p> Cx<'p> {
             prog,
             scopes: vec![vec![]],
             loops: vec![],
+            loop_hints: vec![],
             ret: Ty::Unit,
             is_main: false,
             user_code: true,
@@ -1697,6 +1698,11 @@ pub struct Cx<'p> {
     pub prog: &'p Program,
     pub scopes: Vec<Vec<(String, Loc, Ty)>>,
     pub loops: Vec<Loop>,
+    /// The hint of a `loop` or labeled block that is an unannotated `let`'s initializer (Bk::exp_hint), by the loop's
+    /// exit block, for the value of each `break` until one gives the type the values are coerced to
+    /// (`loop { break Some(v); }` moves v; after a `break Some(w)`, `break Some(v)` reborrows). Not in Loop: its size
+    /// is that of the allocation of every fn's loops
+    pub loop_hints: Vec<(Block, Option<Ty>)>,
     pub pending_label: Option<String>,
     pub ret: Ty,
     pub is_main: bool,
@@ -4248,6 +4254,8 @@ impl Cx<'_> {
             let nb: &'static crate::parse::Block = Box::leak(Box::new(crate::parse::Block { stmts, spos }));
             return self.block_stmts(nb, expected, propagate_divergence);
         }
+        let hint = self.bk.block_hint.take();
+        let hint_paths = !std::mem::take(&mut self.bk.block_hint_np);
         self.scopes.push(vec![]);
         let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024;
         // In older editions the tail's temporaries outlive the block's locals.
@@ -4956,6 +4964,10 @@ impl Cx<'_> {
                     // (a statement's value has no expected type: `Box::new(v);` moves a `&mut` place in)
                     self.bk.hint_next = exp.is_none();
                     self.bk.hint_ann_next = None;
+                    // (the tail of a block that is an unannotated `let`'s initializer: Bk::block_hint)
+                    if last && !*semi {
+                        self.bk_give_hint_to(&hint, hint_paths);
+                    }
                     // (a statement's temporaries borrowed by its outermost call, or by an assignment (`x = &f();`: no
                     // `let` extends them): they go away at its end)
                     let ext0 = self.bk.direct.len();

@@ -1731,6 +1731,8 @@ impl Cx<'_> {
                                 .find(|p| p.line != 0)
                                 .unwrap_or(SP);
                             let ne: &Expr = self.keep_expr(nested);
+                            let h = self.bk_take_hint();
+                            self.bk_give_hint(&h);
                             return self.expr(ne, expected).map_err(|m| self.at(at, m));
                         }
                         body = crate::parse::Block { stmts: vec![Stmt::Expr(nested, false)], spos: Default::default() };
@@ -1741,12 +1743,21 @@ impl Cx<'_> {
         if let Expr::Let(..) = &**cond {
             return self.if_let(e, cond, expected);
         }
+        // (an unannotated `let`'s initializer: so is each branch's value (Bk::exp_hint). Each is checked against what
+        // the `let` expects, `let o = if c { Some(v) } else { None };` moves v)
+        let hint = self.bk_take_hint();
         // (a condition the types decide: only the side taken)
         match self.type_cond(cond) {
-            Some(true) => return self.block(then_branch, expected),
+            Some(true) => {
+                self.bk.block_hint = hint;
+                return self.block(then_branch, expected);
+            }
             Some(false) => {
                 return match else_branch {
-                    Some(e) => self.expr(e, expected),
+                    Some(e) => {
+                        self.bk_give_hint(&hint);
+                        self.expr(e, expected)
+                    }
                     None => Ok((None, Ty::Unit)),
                 };
             }
@@ -1777,6 +1788,7 @@ impl Cx<'_> {
 
         self.b.switch_to_block(then_blk);
         let kv0 = self.known_var.clone();
+        self.bk.block_hint = hint;
         let (tv, tt) = self.block(then_branch, expected)?;
         // (`if c { false }` with no `else`, where no value is wanted: the block must be `()`, at its tail as rustc
         // points (E0308); where one is wanted, E0317 below)
@@ -1792,7 +1804,13 @@ impl Cx<'_> {
 
         self.b.switch_to_block(else_blk);
         let (ev, et) = match else_branch {
-            Some(e) => self.expr(e, result_ty.or(expected))?,
+            Some(e) => {
+                // (an annotation's holes the then branch filled: the else branch is checked against them)
+                if !(super::borrowck::hint_holed(&hint) && !super::borrowck::block_gives_no_type(then_branch, tt)) {
+                    self.bk_give_hint(&hint);
+                }
+                self.expr(e, result_ty.or(expected))?
+            }
             None => (None, Ty::Unit),
         };
         // (a mismatch is the else branch's, at its tail as rustc points; with no else, at the `if` (E0317))
