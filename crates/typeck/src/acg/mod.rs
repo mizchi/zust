@@ -6162,7 +6162,12 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
     let user_bound = || rs.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
         prog.user_traits.contains(bound.split('<').next().unwrap_or(bound).trim())
     }));
-    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() {
+    // (or a Display or Debug bound: `self.0.fmt(f)` of a `D: Debug` field calls the bound's fmt, whatever the instance's
+    // type also implements (fmt_method, #1339))
+    let fmt_bound = || rs.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
+        matches!(bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next(), Some("Display" | "Debug"))
+    }));
+    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() && !fmt_bound() {
         return vec![];
     }
     let mut out = vec![];
