@@ -19,7 +19,7 @@
 
 use crate::fxhash::FxMap;
 use crate::program::Program;
-use crate::types::{Summary, Ty, CONST_GENERIC, CONST_LEN_BASE};
+use crate::types::{Summary, Ty, TySyn, CONST_GENERIC, CONST_LEN_BASE};
 
 /// The mark of an error the solver proved (`No`) of a goal that names no placeholder: it holds whatever the type
 /// parameters of the fn being checked are, so a placeholder instance reports it
@@ -674,6 +674,53 @@ impl TraitDb {
             }
         }
         None
+    }
+
+    /// The callable bounds of a free function's parameter are a complete
+    /// environment when every other bound is a known marker or std trait
+    /// without callable supertraits.
+    #[cold]
+    pub fn placeholder_callable_lacks(&self, p: &Program, t: Ty, bound: &str, names: &[&str], args: &[Ty]) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        let Some(given) = &p.structs[sid as usize].placeholder else { return false };
+        let Some((required_kind, required_params, required_ret)) = crate::ast_summary::parse_fn_bound(bound) else { return false };
+        if bound.contains('\'') || ["Fn", "FnMut", "FnOnce"].iter().any(|name| self.user.contains(*name)) {
+            return false;
+        }
+        let Some((owner, _)) = p.placeholder_owner(sid) else { return false };
+        let caller = &p.sigs[owner as usize];
+        if caller.impl_of.is_some() || caller.impl_trait.is_some() || caller.trait_of.is_some()
+            || p.closures.contains_key(&owner) || p.fn_preds.contains_key(&owner)
+        {
+            return false;
+        }
+        let signature = |params: &[TySyn], ret: &TySyn, names: &[&str], args: &[Ty]| {
+            params.iter().chain([ret]).map(|ty| {
+                let ty = p.subst(p.resolve_g(ty, names).ok()?, args);
+                (!p.has_param(ty) && !p.holds_placeholder(ty, 0) && !p.mentions_assoc(ty)).then_some(ty)
+            }).collect::<Option<Vec<_>>>()
+        };
+        let Some(expected) = signature(&required_params, &required_ret, names, args) else { return false };
+        let caller_names: Vec<_> = caller.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut saw_callable = false;
+        for bound in given {
+            let bound = bound.trim();
+            let marker = matches!(bound, "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || STD_EXACT.contains(&bound);
+            if bound.starts_with('\'') || marker && !self.user.contains(bound) {
+                continue;
+            }
+            let Some((kind, params, ret)) = crate::ast_summary::parse_fn_bound(bound) else { return false };
+            if bound.contains('\'') {
+                return false;
+            }
+            saw_callable = true;
+            let implies_kind = kind == required_kind || kind == "Fn" || required_kind == "FnOnce";
+            let Some(actual) = signature(&params, &ret, &caller_names, &[]) else { return false };
+            if implies_kind && actual == expected {
+                return false;
+            }
+        }
+        saw_callable
     }
 
     /// A type parameter's placeholder t surely lacks std's trait tr (one of STD_EXACT): its bounds are all traits zustc

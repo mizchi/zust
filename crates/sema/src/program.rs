@@ -1867,6 +1867,12 @@ impl Insts {
                 if prog.tdb.placeholder_lacks(prog, t, tr.trim()) {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr.trim()), crate::traits::SOLVED_NO));
                 }
+                if self.lenient && tr.starts_with("Fn") && !own && prog.is_placeholder_ty(t)
+                    && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
+                    && prog.tdb.placeholder_callable_lacks(prog, t, tr, &gn, &args)
+                {
+                    return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr), crate::traits::SOLVED_NO));
+                }
                 // (an auto trait of a type parameter's placeholder: only by its bounds (Coinductive.lean's csolve, with
                 // the bounds as the environment); it holds whatever the caller's parameters are, so it is reported from a
                 // placeholder instance too)

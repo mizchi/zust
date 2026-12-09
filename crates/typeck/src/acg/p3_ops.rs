@@ -196,6 +196,12 @@ impl Cx<'_> {
                 !whole
             }
             Ty::Struct(sid) => {
+                if self.prog.is_placeholder(sid) {
+                    return self.env_rigid && !self.prog.user_traits.contains(tr)
+                        && !self.prog.fn_preds.contains_key(&self.root)
+                        && self.prog.placeholder_owner(sid).is_some()
+                        && self.prog.tdb.placeholder_lacks(self.prog, t, tr);
+                }
                 let b = self.prog.base_of(sid);
                 if self.prog.is_tuple(b) {
                     // (a tuple compares with its own type only, `impl<A: PartialEq, ..> PartialEq for (A, ..)`: each field
@@ -677,7 +683,11 @@ impl Cx<'_> {
         // element of an array, a slice, a tuple or behind a reference)
         if cmp && !assign && self.user_code && !lt.is_int() && self.lacks_cmp(lt, &|| self.peek(right), if op == "==" || op == "!=" { "PartialEq" } else { "PartialOrd" }, 0) {
             let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
-            return err(pos, format!("binary operation `{op}` cannot be applied to type `{}` (E0369)", self.prog.tn(lt)));
+            let message = format!("binary operation `{op}` cannot be applied to type `{}`", self.prog.tn(lt));
+            if self.prog.holds_placeholder(lt, 0) {
+                return Err(self.at(pos, format!("{message} {RIGID_COMPARISON}")));
+            }
+            return err(pos, format!("{message} (E0369)"));
         }
         // (a fat raw pointer's pair, copied before the right side runs: `p == { p = q; p }` compares the old p)
         if lt.is_fat() && matches!(lt, Ty::Ptr(..)) {

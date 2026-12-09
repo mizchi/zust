@@ -126,6 +126,7 @@ pub fn borrow_error(e: &str) -> bool {
 }
 
 const RIGID_ASSOC_MISMATCH: &str = "(E0308, solved)";
+const RIGID_COMPARISON: &str = "(E0369, solved)";
 
 /// borrow_error, and the borrow check's other errors: a use of what is not initialized (E0381), a temporary freed while
 /// borrowed (E0716), a match guard's change (E0510), a returned borrow (E0515, E0713), a closure that outlives what it
@@ -1101,7 +1102,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (nor what the trait solver proved of a type with no placeholder in it: crate::traits::SOLVED_NO)
     let solved = |e: &str| e.contains(crate::traits::SOLVED_NO)
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
-        || e.contains(RIGID_ASSOC_MISMATCH);
+        || e.contains(RIGID_ASSOC_MISMATCH)
+        || e.contains(RIGID_COMPARISON);
     if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
@@ -1116,6 +1118,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         e.replace(crate::traits::SOLVED_NO, "(E0277)")
             .replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)")
             .replace(RIGID_ASSOC_MISMATCH, "(E0308)")
+            .replace(RIGID_COMPARISON, "(E0369)")
     } else {
         e
     });

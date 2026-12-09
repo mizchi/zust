@@ -1193,9 +1193,22 @@ impl Cx<'_> {
     }
 
     /// パターンの判定値 (リテラル / 範囲の端) を place の型で作る
-    pub(crate) fn pat_const(&mut self, e: &Expr, t: Ty) -> R<Value> {
+    fn pat_const(&mut self, e: &Expr, t: Ty) -> R<Value> {
         // (`i32::MIN..=-1` や const の名前は式として評価する)
         let Expr::Lit(l, _) = e else {
+            if self.user_code && let Expr::Path(None, path) = e {
+                let item = if let Some(name) = ident_of(path) {
+                    if self.lookup(name).is_some() {
+                        return Err(self.at(path.pos, "runtime values cannot be referenced in patterns (E0080)".into()));
+                    }
+                    self.prog.const_index.get(name).copied()
+                } else {
+                    self.static_of(e)
+                };
+                if item.is_some_and(|ci| self.prog.consts[ci as usize].stat.is_some()) {
+                    return Err(self.at(path.pos, "statics cannot be referenced in patterns (E0158)".into()));
+                }
+            }
             let (v, vt) = self.expr(e, Some(t))?;
             self.same(SP, vt, t)?;
             return v.ok_or_else(|| "range pattern bound has no value".to_string());
@@ -1788,17 +1801,28 @@ impl Cx<'_> {
                         if !(t.is_int() || t == Ty::Char) {
                             return err(SP, "range patterns need an integer or char");
                         }
+                        let lo = start.as_deref().map(|e| self.pat_const(e, t)).transpose()?;
+                        let hi = end.as_deref().map(|e| self.pat_const(e, t)).transpose()?;
+                        if self.user_code && let (Some(start), Some(end)) = (start.as_deref(), end.as_deref())
+                            && let Some(order) = self.range_pattern_order(start, end, t)
+                        {
+                            let pos = crate::parse::expr_pos(start);
+                            if *inclusive && order.is_gt() {
+                                return Err(self.at(pos, "lower bound for range pattern must be less than or equal to upper bound (E0030)".into()));
+                            }
+                            if !*inclusive && !order.is_lt() {
+                                return Err(self.at(pos, "lower bound for range pattern must be less than upper bound (E0579)".into()));
+                            }
+                        }
                         let (v, _) = self.read(p);
                         let v = v.unwrap();
                         let s = t.signed();
-                        if let Some(lo) = start {
-                            let lo = self.pat_const(lo, t)?;
+                        if let Some(lo) = lo {
                             let cc = if s { IntCC::SignedGreaterThanOrEqual } else { IntCC::UnsignedGreaterThanOrEqual };
                             let c = self.b.ins().icmp(cc, v, lo);
                             self.require(c, fail);
                         }
-                        if let Some(hi) = end {
-                            let hi = self.pat_const(hi, t)?;
+                        if let Some(hi) = hi {
                             let cc = match (*inclusive, s) {
                                 (true, true) => IntCC::SignedLessThanOrEqual,
                                 (true, false) => IntCC::UnsignedLessThanOrEqual,

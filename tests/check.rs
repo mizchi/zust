@@ -5558,6 +5558,31 @@ fn byte_literals_participate_in_integer_pattern_checks() {
 }
 
 #[test]
+fn range_patterns_need_ordered_constant_endpoints() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (items, value, pattern, code) in [
+        ("", "0i32", "-1..=-12", "E0030"),
+        ("", "0i32", "-2..-2", "E0579"),
+        ("", "0u64", "0xFFFF_FFFF_FFFF_FFFF..=1", "E0030"),
+        ("", "0u128", "u128::MAX..=1", "E0030"),
+        ("", "'x'", "'z'..='a'", "E0030"),
+        ("const LOW: u8 = 4 + 2;", "0u8", "LOW..=5", "E0030"),
+        ("static TOP: u8 = 5;", "0u8", "0..=TOP", "E0158"),
+        ("mod m { pub static TOP: u8 = 5; }", "0u8", "0..=m::TOP", "E0158"),
+        ("", "0i32", "0..=local", "E0080"),
+    ] {
+        let source = format!("{items}\nfn main() {{\n    let local = 5;\n    match {value} {{\n        {pattern} => {{}}, _ => {{}}\n    }}\n}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(code), "{diagnostics:?}");
+    }
+    let good = "const LOW: i32 = -7; fn main() { match -5 { LOW..-1 => {}, -1..=-1 => {}, _ => {} } }";
+    let diagnostics = check(good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn unreachable_slice_patterns() {
     // (rustc 1.100 under deny(unreachable_patterns): a slice pattern of `[T]` covered by the arms before it, by length
     // and elements; `[x, ..]` covers every length from 1 on)
@@ -8182,6 +8207,37 @@ fn generic_return_types_treat_unbound_projections_as_rigid() {
     }
     let good = "trait Family { type Value; }\nfn f<T: Family<Value = u32>>(v: T::Value) -> u32 { v }\nfn main() {}";
     assert!(check(good).is_empty(), "{good}");
+}
+
+#[test]
+fn generic_calls_check_their_callable_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "fn take(_: impl FnMut(i32) -> bool) {}\n";
+    for bound in ["FnMut(u32) -> bool", "FnMut(i32, i32) -> bool", "FnMut(i32) -> u8", "FnOnce(i32) -> bool"] {
+        let source = format!("{prefix}fn forward(f: impl {bound}) {{\n    take(f);\n}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 3, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with("(E0277)"), "{diagnostics:?}");
+    }
+    for bound in ["FnMut(i32) -> bool", "Fn(i32) -> bool + Send"] {
+        let source = format!("{prefix}fn forward(f: impl {bound}) {{ take(f); }}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn generic_slice_comparisons_need_an_element_bound() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "fn compare<T>(a: &[T], b: &[T]) -> bool {\n    a == b\n}\nfn main() {}";
+    let diagnostics = check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.ends_with("(E0369)"), "{diagnostics:?}");
+    let good = source.replace("<T>", "<T: PartialEq>");
+    let diagnostics = check(&good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
