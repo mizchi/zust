@@ -2547,6 +2547,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("From") && sc.has("from") {
         need.insert("identity");
     }
+    // (and `T::from` as a fn value, not called (`.map(String::from)` of Strings): the reflexive one is `identity`)
+    if !need.contains("identity") && sc.has("::from") && src.match_indices("::from").any(|(i, _)| {
+        let rest = src[i + "::from".len()..].trim_start();
+        !rest.starts_with(|c: char| c == '(' || c == '_' || c.is_alphanumeric())
+    }) {
+        need.insert("identity");
+    }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && type_function_path(&sc, "Box", "from") {
         need.extend(["__exr_box_new", "__core_identity"]);
