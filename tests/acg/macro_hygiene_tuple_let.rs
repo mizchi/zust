@@ -51,6 +51,18 @@ macro_rules! local_fn {
     }};
 }
 
+// (a fn of the name in an inner block is not in the let's scope: the initializer calls the outer `sign`)
+macro_rules! inner_fn {
+    () => {{
+        {
+            fn sign(x: i32) -> i32 { x * 100 }
+            let _ = sign(0);
+        }
+        let sign = sign(-5).0;
+        sign
+    }};
+}
+
 struct S {
     f: i32,
 }
@@ -86,6 +98,6 @@ fn main() {
     let a = 10;
     let b = 20;
     println!("{}", shadow!(a * b));
-    println!("{}", local_fn!());
+    println!("{} {}", local_fn!(), inner_fn!());
     println!("{}", field_call!(2));
 }

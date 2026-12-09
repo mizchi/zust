@@ -1812,12 +1812,14 @@ fn path_segment(tokens: &[Pt], k: usize) -> bool {
 
 /// The tokens (by address) of the calls of `kept` names in the initializers of the lets that bind them: they name an
 /// outer item, the let's binding not being in scope there, and keep their names where the binding is renamed. None
-/// for a name the body defines a fn of: the fn is renamed with the binding, and so is the call
+/// where a fn of the name is in the let's scope (its block's or an enclosing block's, not an inner block's): the fn is
+/// renamed with the binding, and so is the call
 fn kept_calls(body: &[Pt], kept: &[String], out: &mut Vec<usize>) {
+    // (a fn of the name among the block's own items: a repetition's are the block's, an inner group's are not)
     fn defines_fn(body: &[Pt], name: &str) -> bool {
         body.iter().enumerate().any(|(k, t)| match t {
             Pt::Tok(TokenTree::Ident(f)) if f == "fn" => matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Ident(n))) if *n == name),
-            Pt::Group(_, inner) | Pt::Rep(inner, _, _) => defines_fn(inner, name),
+            Pt::Rep(inner, _, _) => defines_fn(inner, name),
             _ => false,
         })
     }
@@ -1844,7 +1846,8 @@ fn kept_calls(body: &[Pt], kept: &[String], out: &mut Vec<usize>) {
             }
         }
     }
-    fn walk(body: &[Pt], kept: &[&String], out: &mut Vec<usize>) {
+    // (scopes: the blocks around body, outermost first, body last)
+    fn walk<'a>(body: &'a [Pt], scopes: &mut Vec<&'a [Pt]>, kept: &[String], out: &mut Vec<usize>) {
         for (i, t) in body.iter().enumerate() {
             match t {
                 Pt::Tok(TokenTree::Ident(k)) if k == "let" => {
@@ -1852,20 +1855,22 @@ fn kept_calls(body: &[Pt], kept: &[String], out: &mut Vec<usize>) {
                     let end = stmt.iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ';')).unwrap_or(stmt.len());
                     let Some(eq) = stmt[..end].iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '=')) else { continue };
                     for n in kept {
-                        if binds(&stmt[..eq], n) {
+                        if binds(&stmt[..eq], n) && !scopes.iter().any(|s| defines_fn(s, n)) {
                             calls(&stmt[eq + 1..end], n, out);
                         }
                     }
                 }
-                Pt::Group(_, inner) | Pt::Rep(inner, _, _) => walk(inner, kept, out),
+                Pt::Group(_, inner) => {
+                    scopes.push(inner);
+                    walk(inner, scopes, kept, out);
+                    scopes.pop();
+                }
+                Pt::Rep(inner, _, _) => walk(inner, scopes, kept, out),
                 _ => {}
             }
         }
     }
-    let kept: Vec<&String> = kept.iter().filter(|n| !defines_fn(body, n)).collect();
-    if !kept.is_empty() {
-        walk(body, &kept, out);
-    }
+    walk(body, &mut vec![body], kept, out);
 }
 
 /// The names a tuple pattern binds, where each of its elements is a plain name (`ref`/`mut` allowed), `_` or such a
@@ -6938,6 +6943,11 @@ const VALUE: V = include!("value.rs");
         assert!(norm.contains("let(value__mh,)=(S{f:value(2)}.f,);"), "{norm}");
         assert!(norm.contains("+sign__mh+value__mh"), "{norm}");
         assert!(norm.contains("fnsign__mh(x:i32)->i32{x}letsign__mh=sign__mh(3);sign__mh"), "{norm}");
+        // (a fn of the name in an inner block is not in the let's scope: the call is the outer fn's)
+        let src = "macro_rules! m { () => {{ { fn sign(x: i32) -> i32 { x } } let sign = sign(1); sign }}; } fn main() { let _ = m!(); }";
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("letsign__mh=sign(1);sign__mh"), "{norm}");
     }
 
     #[test]
