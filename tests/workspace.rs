@@ -2611,3 +2611,39 @@ pub fn run() -> u32 { ().pick() * 10 + c::run() }
     assert_eq!(actual, expected);
     assert_eq!(actual, "21\n");
 }
+
+/// The same inside another trait's impl for `()`: only the imported trait's method, as rustc
+#[test]
+fn unit_receiver_method_in_an_impl_of_the_trait_in_scope() {
+    let (actual, expected) = zustc_and_rustc(
+        "unit_receiver_trait_in_scope_impl",
+        &[
+            ("ws.txt", "lib picks picks.rs edition=2021\nbin app app.rs picks edition=2021\n"),
+            ("picks.rs", r#"
+mod a {
+    pub trait A { fn pick(self) -> u32; }
+    impl A for () { fn pick(self) -> u32 { 1 } }
+}
+mod b {
+    pub trait B { fn pick(self) -> u32; }
+    impl B for () { fn pick(self) -> u32 { 2 } }
+}
+mod c {
+    use crate::a::A;
+    pub trait Run2 { fn run2(self) -> u32; }
+    impl Run2 for () { fn run2(self) -> u32 { ().pick() } }
+}
+use b::B;
+use c::Run2;
+pub trait Run { fn run(self) -> u32; }
+impl Run for () {
+    fn run(self) -> u32 { ().pick() }
+}
+pub fn run() -> u32 { ().run() * 10 + ().run2() }
+"#),
+            ("app.rs", "fn main() { println!(\"{}\", picks::run()); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "21\n");
+}
