@@ -4847,6 +4847,14 @@ impl Cx<'_> {
         if !generics.is_empty() || !args.is_empty() || !self.prog.user_trait_methods(name).is_empty() {
             return false;
         }
+        // (a derived `Clone`'s `clone()` of a type that holds no reference: a new value with nowhere to keep the borrow,
+        // `|registry| registry.start_close(id.clone())` (tracing-subscriber))
+        if name == "clone" && !has_refs(self.prog, receiver, 0)
+            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Clone"))
+            && self.prog.self_method_of(sid, name).is_none()
+        {
+            return true;
+        }
         let Some(id) = self.prog.self_method_of(sid, name) else { return false };
         let sig = &self.prog.sigs[id as usize];
         !sig.is_generic() && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none()
