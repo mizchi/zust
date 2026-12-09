@@ -20,7 +20,7 @@ rw errors no-op	10.725	2	dcfe6354
 rw errors edit-app	472.679	0.5	13fa69b0
 rw errors edit-type	611.665	0.5	13fa69b0
 rw derive no-op	13.696	2	dcfe6354
-rw derive edit-app	11451.081	0.5	fb2bb6ae
+rw derive edit-app	11509.03	0.5	4f28bf1f
 rw derive edit-type	10037.601	0.5	5267d7aa
 rw async no-op	19.996	2	ec3c2e34
 rw async edit-app	16835.208	0.5	13fa69b0
