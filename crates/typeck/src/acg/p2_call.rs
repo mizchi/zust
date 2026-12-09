@@ -3616,7 +3616,7 @@ impl Cx<'_> {
                     self.bk_acc(recv, borrowck::Acc::Move);
                 }
                 let args = margs.iter().collect::<Vec<_>>();
-                let apart = self.recv_apart_begin(id, receiver, recv_mark, false);
+                let apart = self.recv_apart_begin(id, receiver, recv_mark, false, false);
                 let result = self.call_fn(id, Some((value, receiver)), &args, tf, expected, SP);
                 if let Some(temporaries) = apart {
                     self.bk_call_temps_end(temporaries);
@@ -4335,7 +4335,7 @@ impl Cx<'_> {
                     if recv_temp.is_none() && (!self.bk_ty(p0t).0 || super::p6_match_drop::holds_mut_ref(self.prog, p0t, 0)) {
                         self.bk_acc(recv, borrowck::Acc::Move);
                     }
-                    let apart = self.recv_apart_begin(id, p0t, recv_mark, false);
+                    let apart = self.recv_apart_begin(id, p0t, recv_mark, false, false);
                     let r = self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
                     if let Some(t0) = apart {
                         self.bk_call_temps_end(t0);
@@ -4393,11 +4393,11 @@ impl Cx<'_> {
         let t0 = self.bk.call_temps.len();
         if self.bk_on() && !via_deref {
             let flows = self.bk_ret_from(id, 0);
-            // (a result of what self points to only (bk_ret_skips_self_region), of a receiver that is a local shared
+            // (a result of what self points to only (bk_ret_skips_self_region), of a receiver that is a local
             // reference: what that referent holds, not the reference's loan nor a reborrow of it)
             let referent_only = self.bk_ret_skips_self_region(id)
                 && matches!(strip_paren(recv), Expr::Path(None, _))
-                && self.bk_place(recv).is_some_and(|(p, t)| p.proj.is_empty() && matches!(t, Some(Ty::Ref(false, _))));
+                && self.bk_place(recv).is_some_and(|(p, t)| p.proj.is_empty() && matches!(t, Some(Ty::Ref(..))));
             let flows = flows && !referent_only;
             // (a receiver a call made, borrowed by `&self` / `&mut self` for a result that borrows it, in a `let`'s
             // initializer: a temporary freed at the end of the statement (E0716 when the result is used after))
@@ -4422,7 +4422,7 @@ impl Cx<'_> {
             } else {
                 self.bk_recv_ev(recv, bk_recv_ty, flows)
             };
-            if referent_only && let Some((p, Some(Ty::Ref(false, u)))) = self.bk_place(recv)
+            if referent_only && let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(recv)
                 && let Some(at) = recv_mark.0.checked_sub(1)
             {
                 let c = self.bk_copy_out_of(p.local, *u);
@@ -4697,7 +4697,13 @@ impl Cx<'_> {
             && matches!(strip_paren(recv), Expr::Ref(_, x) if is_place_expr(x))
             && self.bk_on()
             && !self.bk_ret_from(id, 0);
-        let apart = if ref_rvalue { self.ref_recv_apart_begin(recv_mark) } else { self.recv_apart_begin(id, recv_ty, recv_mark, via_deref) };
+        // (`opt.map(|x| x.m())` of an Option / Result whose closure's call returns what x points to holds only
+        // (bk_clo_referent_call): the result holds what the receiver's references point to, not their loans; object's
+        // `let descs = table.as_ref().map(|table| table.descriptors()).transpose()?`)
+        let referent = matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
+            && a.first().is_some_and(|c| self.bk_clo_referent_call(c)))
+            && matches!(recv_ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "Option" | "Result"));
+        let apart = if ref_rvalue { self.ref_recv_apart_begin(recv_mark) } else { self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, referent) };
         let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field);
         if let Some(t0) = apart {
             self.bk_call_temps_end(t0);
@@ -6661,7 +6667,7 @@ impl Cx<'_> {
             }
             _ => (v, t),
         };
-        let apart = if recv_is_ref { None } else { self.recv_apart_begin(id, recv_ty, recv_mark, false) };
+        let apart = if recv_is_ref { None } else { self.recv_apart_begin(id, recv_ty, recv_mark, false, false) };
         let args: Vec<&Expr> = margs.iter().collect();
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP).map(Some);
         if let Some(t0) = apart {
@@ -6697,7 +6703,7 @@ impl Cx<'_> {
 
     /// A receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until the
     /// call (bk_call_temps_end of the result), not in the result
-    fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool) -> Option<usize> {
+    fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, referent: bool) -> Option<usize> {
         let apart_t0 = self.bk.call_temps.len();
         // (a `&self` / `&mut self` method whose result names no lifetime, tokio oneshot's `inner.poll_recv(cx)` of
         // `fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>>`: the receiver's loans are held
@@ -6741,7 +6747,9 @@ impl Cx<'_> {
             && self.bk.frames.len() == recv_mark.0
             && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
         {
-            if self.static_result(&self.prog.sigs[id as usize]) && !self.bk_ret_from(id, 0) {
+            if referent {
+                Some(false)
+            } else if self.static_result(&self.prog.sigs[id as usize]) && !self.bk_ret_from(id, 0) {
                 Some(true)
             } else if !via_deref && !matches!(recv_ty, Ty::Ref(..)) {
                 self.recv_apart(id, recv_ty)
