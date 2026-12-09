@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796794439291,
+  "lastUpdate": 1796794446809,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -242068,6 +242068,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 259.477,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3eb35ab082fd1921b3642150fa07ce0c7e0cb21d",
+          "message": "Rc / Arc Default: a new box, not a zero-filled pointer (#1338) (#1609)\n\n* Rc / Arc Default: a new box, not a zero-filled pointer (#1338)\n\nDefault::default() of an Rc<T> or Arc<T> fell to the default glue, which\nzero-fills a type with no Default impl of its own: a clone or a read then\nwent through a null pointer (futures' LocalPool::new crashed at start).\nThe prelude now has std's impl<T: Default> Default for Rc<T> / Arc<T>,\nselected with the Default trait's declaration when Rc or Arc meets a\ndefault call.\n\nThe collections whose default is their empty, all-zero value (VecDeque,\nHashSet, BTreeMap, BTreeSet) now count as Default, and Cell<T> does when\nT does, so RefCell<VecDeque<_>> and Rc<RefCell<..>> meet the impls'\nT: Default bound.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* realworld async app: the crash at start is fixed (#1338)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* prelude: Rc / Arc's Default impl only with the trait's declaration\n\nA default another prelude item names (HashMap's with_hasher) brought the\nimpl without the Default trait: 'cannot find trait Default'.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T05:23:16Z",
+          "tree_id": "9d0d39866a86f0cc43682d578d73a4c9c6c80ca3",
+          "url": "https://github.com/mizchi/zust/commit/3eb35ab082fd1921b3642150fa07ce0c7e0cb21d"
+        },
+        "date": 1796794445771,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.869,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.424,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.081,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 24.508,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.19,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.434,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 13.299,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 492.373,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 259.219,
             "unit": "MiB"
           }
         ]
