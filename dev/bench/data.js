@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796794446809,
+  "lastUpdate": 1796794453554,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -325903,6 +325903,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2c2db534f893061ac5dcf4615b945d2ab55f19fc"
         },
         "date": 1796792867379,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 73.529,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 76.19,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.469,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3eb35ab082fd1921b3642150fa07ce0c7e0cb21d",
+          "message": "Rc / Arc Default: a new box, not a zero-filled pointer (#1338) (#1609)\n\n* Rc / Arc Default: a new box, not a zero-filled pointer (#1338)\n\nDefault::default() of an Rc<T> or Arc<T> fell to the default glue, which\nzero-fills a type with no Default impl of its own: a clone or a read then\nwent through a null pointer (futures' LocalPool::new crashed at start).\nThe prelude now has std's impl<T: Default> Default for Rc<T> / Arc<T>,\nselected with the Default trait's declaration when Rc or Arc meets a\ndefault call.\n\nThe collections whose default is their empty, all-zero value (VecDeque,\nHashSet, BTreeMap, BTreeSet) now count as Default, and Cell<T> does when\nT does, so RefCell<VecDeque<_>> and Rc<RefCell<..>> meet the impls'\nT: Default bound.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* realworld async app: the crash at start is fixed (#1338)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* prelude: Rc / Arc's Default impl only with the trait's declaration\n\nA default another prelude item names (HashMap's with_hasher) brought the\nimpl without the Default trait: 'cannot find trait Default'.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T05:23:16Z",
+          "tree_id": "9d0d39866a86f0cc43682d578d73a4c9c6c80ca3",
+          "url": "https://github.com/mizchi/zust/commit/3eb35ab082fd1921b3642150fa07ce0c7e0cb21d"
+        },
+        "date": 1796794452588,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
