@@ -966,6 +966,21 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             i = e + 1;
             continue;
         }
+        // An attribute in a use tree is a syntax error. Validate it as
+        // written, before cfg stripping can remove the attribute or leaf.
+        if t(i) == b"use" && t(i + 1) != b"<" && !s[..toks[i].1].ends_with(b"r#") {
+            let attr = (i + 1..toks.len()).take_while(|&k| {
+                toks[k].0 == 0 || matches!(t(k), b":" | b"{" | b"}" | b"," | b"*" | b"#")
+            }).find(|&k| t(k) == b"#" && (t(k + 1) == b"[" || t(k + 1) == b"!" && t(k + 2) == b"["));
+            if attr.is_some() {
+                let end = thing_end(s, &toks, i, i);
+                if let Some(record) = disabled.as_deref_mut() {
+                    record(toks[i].1, toks[end].2);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
         if t(i) != b"#" {
             i += 1;
             continue;
@@ -1117,6 +1132,24 @@ mod tests {
         let o = strip(src, &c).unwrap_or_else(|| src.to_string());
         assert_eq!(o.len(), src.len());
         o.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn cfg_does_not_hide_attributes_in_use_trees() {
+        for source in [
+            "use crate::{\n    #[cfg(all())] item,\n};",
+            "#[cfg(any())]\nuse ::example::{group::{\n    #[cfg(any())] item,\n}};",
+        ] {
+            let mut error = None;
+            strip_validating(source, &CfgSet::default(), &mut None, &mut vec![], &mut error);
+            let error = error.expect(source);
+            let line = source.lines().position(|line| line.contains("] item")).unwrap() + 1;
+            assert_eq!(error, format!("{line}:5: attributes are not allowed inside imports"));
+        }
+        let source = "#[cfg(all())] use crate::{r#type, other};";
+        let mut error = None;
+        assert!(strip_validating(source, &CfgSet::default(), &mut None, &mut vec![], &mut error).is_some());
+        assert!(error.is_none(), "{error:?}");
     }
 
     #[test]
