@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796857859693,
+  "lastUpdate": 1796857868507,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -334554,6 +334554,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 84.173,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6de0a6346f197e1c61667153bc57d3776e2549b8",
+          "message": "-O: fold the branches a dominating branch has decided (repeated index checks) (#1645)\n\nAfter Cranelift's mid-end (GVN, redundant-load elimination) the index checks of one loop body read one SSA value of\nthe index and of the length; a `brif c` below a block that is the only successor of a `brif c` (or of the inverse\ncomparison) becomes a jump (known_branches). The function is then lowered through the ISA, not ctx.compile, so the\nmid-end runs once. nbody's step: 14 checks per iteration -> 2, 1.08x faster; sort 1.03x; build time unchanged.\nZUSTC_NO_KNOWN_BRANCHES=1 turns it off.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T22:44:07Z",
+          "tree_id": "8e23eb83adb0effc1391d8eed1a62501b619c1fb",
+          "url": "https://github.com/mizchi/zust/commit/6de0a6346f197e1c61667153bc57d3776e2549b8"
+        },
+        "date": 1796857867088,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 84.848,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 72.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 60.606,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 66.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.889,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 84.351,
             "unit": "%"
           }
         ]
