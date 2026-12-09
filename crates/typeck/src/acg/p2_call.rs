@@ -10217,7 +10217,12 @@ impl Cx<'_> {
             self.fn_value_bound = None;
             if apart || fallback || callback_output || poll_context.is_some() {
                 let srcs = self.bk_frame_end_quiet();
-                if !apart {
+                // (a consumed callable whose output holds no reference: nothing it borrows reaches the result, not
+                // even what a captured Copy reference holds (Bk::confined_as): `Some(*e).ok_or_else(|| e.to_string())?`
+                // with `e = &c[0]` returned (cc))
+                let output_apart = (fallback || callback_output)
+                    && r.as_ref().is_ok_and(|x| self.closure_sig(x.1).is_some_and(|(_, out)| !self.prog.has_param(out) && !self.bk_ty(out).1));
+                if !apart && !output_apart {
                     if let Some((_, pin, future)) = poll_context {
                         let pointee = self.bk_pinned_contents(pin, future);
                         self.bk.src(borrowck::Src::Local(pointee));

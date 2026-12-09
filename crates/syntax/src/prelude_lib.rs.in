@@ -11028,6 +11028,7 @@ pub trait __PathExt {
     fn parent(&self) -> Option<&str>;
     fn ancestors(&self) -> Ancestors<'_>;
     fn with_extension(&self, e: &str) -> PathBuf;
+    fn with_file_name<S: __AsPathStr>(&self, name: S) -> PathBuf;
     fn to_string_lossy(&self) -> Cow<'_, str>;
     fn to_str(&self) -> Option<&str>;
     fn as_os_str(&self) -> &str;
@@ -11059,12 +11060,14 @@ impl __PathExt for str {
         b
     }
     fn file_name(&self) -> Option<&str> {
-        let t = self.trim_end_matches('/');
+        // (trailing `/` and `/.` components are not the name, as std's components drop them: `a/.` and `a/./`
+        // name `a`; a `.` left is the whole path's)
+        let t = __exr_path_trim_end(self);
         let n = match t.rfind('/') {
             Some(i) => &t[i + 1..],
             None => t,
         };
-        if n.is_empty() || n == ".." || (n == "." && t.len() == self.len()) {
+        if n.is_empty() || n == ".." || n == "." {
             None
         } else {
             Some(n)
@@ -11106,6 +11109,12 @@ impl __PathExt for str {
     fn with_extension(&self, e: &str) -> PathBuf {
         let mut b = PathBuf { s: String::from(self) };
         b.set_extension(e);
+        b
+    }
+    // (std's: the path with its last component, if it names a file, replaced)
+    fn with_file_name<S: __AsPathStr>(&self, name: S) -> PathBuf {
+        let mut b = PathBuf { s: String::from(self) };
+        b.set_file_name(name);
         b
     }
     // (std's type: the text itself, a path being a str here, borrowed)
@@ -11180,6 +11189,12 @@ impl PathBuf {
             }
             None => false,
         }
+    }
+    pub fn set_file_name<S: __AsPathStr>(&mut self, name: S) {
+        if __PathExt::file_name(self.s.as_str()).is_some() {
+            self.pop();
+        }
+        self.push(name.__as_path_str());
     }
     pub fn set_extension(&mut self, e: &str) -> bool {
         let Some(stem) = __PathExt::file_stem(self.s.as_str()) else { return false };
