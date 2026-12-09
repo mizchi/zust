@@ -7122,6 +7122,7 @@ fn competing_numeric_from_uses_the_call_sites_trait_scope() {
         "use cast::NumCast;
          fn convert<T: NumCast>(x: u8) -> Option<T> { T::from(x) }
          fn main() { let _ = convert::<i64>(value()); }",
+        "use cast::NumCast; fn main() { let _: i64 = From::from(value()); }",
         "fn main() {
              { use crate::cast::NumCast as _; let _ = <i64 as cast::NumCast>::from(value()); }
              let _: i64 = i64::from(2u8);
@@ -7135,6 +7136,7 @@ fn competing_numeric_from_uses_the_call_sites_trait_scope() {
     }
     for body in [
         "use cast::NumCast; fn main() { let _: i64 = i64::from(value()); }",
+        "use cast::NumCast; fn main() { let _: fn(u8) -> i64 = i64::from; }",
         "use cast as numeric; use numeric::NumCast as _; fn main() { let _: i64 = i64::from(value()); }",
         "use exports::Cast as _; fn main() { let _: i64 = i64::from(value()); }",
         "fn main() { use crate::cast::*; let _: i64 = i64::from(2u8); }",

@@ -1198,9 +1198,6 @@ impl Cx<'_> {
     }
 
     fn expr_at(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
-        if !self.prog.numeric_from_scopes.is_empty() && let Expr::Path(None, path) = e {
-            self.check_numeric_from_path(path)?;
-        }
         // (the type arguments a path writes are well formed: `None::<Static<T>>` with `struct Static<T: 'static>(T)`)
         if self.rg.on && self.inline_depth == 0 {
             let p = match e {
@@ -7878,9 +7875,6 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
-        if !self.prog.numeric_from_scopes.is_empty() && let Expr::Path(None, path) = strip_paren(func) {
-            self.check_numeric_from_path(path)?;
-        }
         if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
             return Ok(result);
         }
@@ -8287,7 +8281,8 @@ impl Cx<'_> {
                                 if !crate::program::prim_from(a, t) {
                                     return err(SP, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(a), self.prog.tn(t)));
                                 }
-                                Some(format!("{}::from", self.prog.tn(t)))
+                                let cast = self.keep_expr(Expr::Cast(Box::new(x.clone()), ty_named(&self.prog.tn(t))));
+                                return self.expr(cast, expected);
                             } else if self.no_trait_method(&n) {
                                 Some(format!("{}::from", self.prog.tn(t)))
                             } else {
@@ -8308,6 +8303,9 @@ impl Cx<'_> {
             if let [ts, m] = p.segs.as_slice() {
                 if m.name == "from" && ts.args.is_empty() && m.args.is_empty() {
                     if let Some(t) = Ty::prim(&ts.name).filter(|t| t.is_int() || t.is_float()) {
+                        if !self.prog.numeric_from_scopes.is_empty() {
+                            self.check_numeric_from_path(p)?;
+                        }
                         // (the program's own `from` of the number is one of another trait's; its `impl From<J> for f64`
                         // leaves the numbers' widening `from`)
                         // (and beside a program trait's `from` that std's From takes the path from, #318: the same
@@ -8994,7 +8992,8 @@ impl Cx<'_> {
         r
     }
 
-    fn check_numeric_from_path(&self, path: &crate::parse::Path) -> R<()> {
+    #[cold]
+    pub(crate) fn check_numeric_from_path(&self, path: &crate::parse::Path) -> R<()> {
         let (line, column) = self.origin.diagnostic_pos(path.pos);
         if self.prog.ambiguous_number_from(path, &self.env, (line, column.saturating_sub(1))) {
             return Err(self.at(path.pos, "multiple applicable items in scope (E0034)".into()));

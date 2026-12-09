@@ -2999,7 +2999,8 @@ impl Session {
         };
         // The numeric From preference assumes that std's From is imported. Preserve the existing lookup for
         // inputs that disable the implicit prelude until its visibility is tracked per item.
-        if src0.contains("no_implicit_prelude") {
+        let competing_traits = prog.competing_number_from_traits();
+        let has_no_implicit_prelude = if !competing_traits.is_empty() && src0.contains("no_implicit_prelude") {
             let tokens;
             let source_tokens = match src0_toks.as_deref() {
                 Some(tokens) => tokens,
@@ -3008,15 +3009,17 @@ impl Session {
                     &tokens
                 }
             };
-            prog.has_no_implicit_prelude = source_tokens.windows(3).any(|tokens| {
+            source_tokens.windows(3).any(|tokens| {
                 let word = |i: usize| &src0.as_bytes()[tokens[i].1..tokens[i].2];
                 word(0) == b"[" && word(1) == b"no_implicit_prelude" && word(2) == b"]"
-            });
-        }
-        if src0.contains("from") {
-            let competing_traits = prog.competing_number_from_traits();
+            })
+        } else {
+            false
+        };
+        if !has_no_implicit_prelude {
             prog.numeric_from_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &competing_traits);
         }
+        prog.has_no_implicit_prelude = has_no_implicit_prelude;
         let own = if own_lines == 0 {
             src0
         } else {

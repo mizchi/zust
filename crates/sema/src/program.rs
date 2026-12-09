@@ -16476,8 +16476,11 @@ impl Program {
             return vec![];
         }
         let mut traits = Vec::new();
-        for owner in ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"] {
-            for &id in self.number_from_candidates(&format!("{owner}::from")) {
+        for group in [
+            "i8::from", "i16::from", "i32::from", "i64::from", "i128::from", "isize::from",
+            "u8::from", "u16::from", "u32::from", "u64::from", "u128::from", "usize::from", "f32::from", "f64::from",
+        ] {
+            for &id in self.number_from_candidates(group) {
                 if self.number_from_trait(id) == Some(false) {
                     let tr = self.sigs[id as usize].impl_trait.as_deref().unwrap();
                     traits.push(tr.split('<').next().unwrap_or(tr).trim());
