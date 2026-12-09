@@ -17,13 +17,13 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-09 14:45 UTC on `0974500`: 229 of 273 crates build (85.3% of their downloads); 388 errors in 35 packages.
+Survey of 2026-12-09 15:39 UTC on `79b8b13`: 231 of 273 crates build (85.9% of their downloads); 383 errors in 33 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.8% | 2 |
 | 2 | cannot subtract `…` from `…` (E0369) | none yet | 2.4% | 0 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.2% | 1 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.9% | 1 |
 | 4 | macro `…` is not supported | none yet | 0.6% | 0 |
 | 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.5% | 1 |
 | 6 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
@@ -39,7 +39,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.8% | 1 | mismatched types (to sort by cause) |
-| T1 | [#256](https://github.com/mizchi/zust/issues/256) | 1.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.9% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 1 | value paths zustc cannot resolve |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |

@@ -229,3 +229,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-09 | [Region (lifetime) checking, part 122: `&mut` places moved in the branches, block tails and `break` values of `let` initializers, `IntoIterator::into_iter(&mut w)`, and `VecDeque::iter_mut`](2026-12-09-01-region-check-122.md) |
 | 2026-12-09 | [Region (lifetime) checking, part 123: labeled-block tails after a `break`, `format_args!` arguments held together, `break` values held until they are stored, and `VecDeque` iterator lengths](2026-12-09-02-region-check-123.md) |
 | 2026-12-09 | [Region (lifetime) checking, part 124: values reborrowed through reference locals, format arguments that hold references, and `write!`'s destination](2026-12-09-03-region-check-124.md) |
+| 2026-12-09 | [Region (lifetime) checking, part 125: reborrows through `&mut` locals, drains behind `&mut` references, str methods of Strings, and `write!` through `Deref`](2026-12-09-04-region-check-125.md) |
