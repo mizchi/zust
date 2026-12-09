@@ -21,6 +21,11 @@ use crate::types::{Summary, Ty};
 
 pub type R<T> = Result<T, String>;
 
+/// A diagnostic location sidecar does not require semantic context tracking.
+fn expansion_contexts(map: &crate::srcmap::SrcMap) -> Option<&crate::macro_spans::MacroSpans> {
+    map.macro_spans.as_ref().filter(|spans| !spans.has_proc_locations() || spans.has_macro_context())
+}
+
 mod associated_names;
 mod bodies;
 mod const_argument_types;
@@ -1362,9 +1367,7 @@ impl Session {
         crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
         crate::macros::UNBOUND.with(|c| c.borrow_mut().take());
         crate::macros::DUP_EXPORT.with(|c| c.borrow_mut().take());
-        let mut macro_spans = self.ctx.map.macro_spans.as_ref()
-            .filter(|spans| !spans.has_proc_locations() || spans.has_macro_context())
-            .map(crate::macro_spans::MacroSpans::contexts_only);
+        let mut macro_spans = expansion_contexts(&self.ctx.map).map(crate::macro_spans::MacroSpans::contexts_only);
         let (mut src, mut items, mut user, prelude_line0) =
             with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut())?;
         let macro_spans_key = macro_spans.as_ref().map_or(0, |spans| {

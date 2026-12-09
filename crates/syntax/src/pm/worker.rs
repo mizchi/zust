@@ -167,6 +167,7 @@ struct Reply {
     round_trip: Duration,
     nanos: u64,
     tokens: TokenStream,
+    may_compile_error: bool,
     decoded_at: Instant,
     spans: Vec<(usize, InputSpan)>,
 }
@@ -208,7 +209,7 @@ impl Worker {
         encode_hex(attr.unwrap_or(""), &mut request);
         request.push('\n');
         let encoded = start.elapsed();
-        let Reply { round_trip, nanos, tokens, decoded_at, mut spans } = match self.exchange(name, &request, env) {
+        let Reply { round_trip, nanos, tokens, may_compile_error, decoded_at, mut spans } = match self.exchange(name, &request, env) {
             Ok(reply) => reply,
             Err(error) => {
                 self.process = None;
@@ -222,7 +223,7 @@ impl Worker {
             let source = if span.attribute { attr } else { Some(body) };
             source.and_then(|source| source.get(span.range.clone())).is_some()
         });
-        if let Some((offset, message)) = standalone_compile_error(tokens.clone()) {
+        if may_compile_error && let Some((offset, message)) = standalone_compile_error(tokens.clone()) {
             let span = spans.into_iter().find(|(at, _)| *at == offset).map(|(_, span)| span);
             return Err(ExpandError::Macro(ExpansionError { message, span }));
         }
@@ -267,8 +268,10 @@ impl Worker {
         let (source, spans) = payload.rsplit_once('\t').ok_or_else(|| ExpandError::Worker("missing spans in reply".into()))?;
         let spans = output_spans(spans).ok_or_else(|| ExpandError::Worker("invalid input spans in reply".into()))?;
         let source = decode_hex(source).map_err(ExpandError::Worker)?;
+        // Walking a clone can copy the entire token stream. Most output cannot be a compile_error!.
+        let may_compile_error = source.contains("compile_error");
         let tokens: TokenStream = source.parse().map_err(|e| ExpandError::Worker(format!("invalid output tokens: {e}")))?;
-        Ok(Reply { round_trip, nanos, tokens, decoded_at, spans })
+        Ok(Reply { round_trip, nanos, tokens, may_compile_error, decoded_at, spans })
     }
 }
 

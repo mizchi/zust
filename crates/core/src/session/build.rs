@@ -1998,6 +1998,8 @@ impl Session {
         if map.macro_spans.is_none() && deps.iter().any(|&j| dep_loaded[j].as_ref().unwrap().1.macro_spans.is_some()) {
             map.macro_spans = Some(crate::macro_spans::MacroSpans::new(edition));
         }
+        let track_contexts = map.macro_spans.is_some() && (expansion_contexts(own_map).is_some()
+            || deps.iter().any(|&j| expansion_contexts(&dep_loaded[j].as_ref().unwrap().1).is_some()));
         let own_lines = n_lines(own) + 1;
         let mut at = own_lines + 1;
         src.push('\n');
@@ -2048,7 +2050,9 @@ impl Session {
             }
             map.files.extend(m.files.iter().cloned());
             if let Some(joined) = &mut map.macro_spans {
-                joined.append(src.len(), t.len(), effective_edition(&crates[j]), spans.as_ref());
+                if track_contexts {
+                    joined.append(src.len(), t.len(), effective_edition(&crates[j]), spans.as_ref());
+                }
                 if let Some(spans) = &spans {
                     joined.append_proc_locations(src.len(), t.len(), at - 1, spans);
                 }
@@ -2058,6 +2062,9 @@ impl Session {
             let end = at + n_lines(t) + 1;
             ranges.push((at, end, vec![], crate_tag(&crates[j].name)));
             at = end;
+        }
+        if !track_contexts && map.macro_spans.as_ref().is_some_and(|spans| !spans.has_proc_locations()) {
+            map.macro_spans = None;
         }
         // (the crates visible from dependency crate j: j itself and j's transitive dependencies)
         for (k, &j) in deps.iter().enumerate() {
@@ -2437,7 +2444,7 @@ impl Session {
         if !own_map.crate_aliases.is_empty() {
             h.add(&own_map.crate_aliases);
         }
-        if let Some(spans) = &own_map.macro_spans {
+        if let Some(spans) = expansion_contexts(own_map) {
             h.add(spans);
         }
         for f in &own_map.files {
@@ -2453,7 +2460,7 @@ impl Session {
             if !map.crate_aliases.is_empty() {
                 h.add(&map.crate_aliases);
             }
-            if let Some(spans) = &map.macro_spans {
+            if let Some(spans) = expansion_contexts(map) {
                 h.add(spans);
             }
             for f in &loaded[j].as_ref().unwrap().1.files {
