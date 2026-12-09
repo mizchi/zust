@@ -4174,6 +4174,7 @@ compile-fail	impl-trait/precise-capturing/unexpected-token.rs
 compile-fail	impl-trait/printing-binder.rs
 compile-fail	impl-trait/projection-mismatch-in-impl-where-clause.rs
 build-pass	impl-trait/projection.rs
+check-pass	impl-trait/question_mark.rs
 check-pass	impl-trait/recursive-auto-trait.rs
 check-pass	impl-trait/recursive-impl-trait-type-direct.rs
 compile-fail	impl-trait/recursive-impl-trait-type-through-non-recursive.rs
@@ -4464,6 +4465,7 @@ compile-fail	inference/need_type_info/expr-struct-type-relative-enum.rs
 compile-fail	inference/need_type_info/expr-struct-type-relative-gat.rs
 compile-fail	inference/need_type_info/expr-struct-type-relative.rs
 compile-fail	inference/need_type_info/infer-var-for-self-param.rs
+compile-fail	inference/need_type_info/issue-103053.rs
 compile-fail	inference/need_type_info/issue-107745-avoid-expr-from-macro-expansion.rs
 compile-fail	inference/need_type_info/issue-109905.rs
 compile-fail	inference/need_type_info/issue-113264-incorrect-impl-trait-in-path-suggestion.rs
@@ -4617,6 +4619,7 @@ compile-fail	let-else/let-else-break-help-issue-142602.rs
 compile-fail	let-else/let-else-check.rs
 compile-fail	let-else/let-else-deref-coercion.rs
 compile-fail	let-else/let-else-destructuring.rs
+run-pass	let-else/let-else-drop-order.rs
 compile-fail	let-else/let-else-if.rs
 check-pass	let-else/let-else-irrefutable-152938.rs
 check-pass	let-else/let-else-irrefutable.rs
@@ -8985,6 +8988,7 @@ check-pass	threads-sendsync/recursive-thread-spawn.rs
 run-pass	threads-sendsync/send-is-not-static-par-for.rs
 run-pass	threads-sendsync/send-resource.rs
 run-pass	threads-sendsync/send-type-inference.rs
+run-pass	threads-sendsync/send_str_hashmap.rs
 run-pass	threads-sendsync/send_str_treemap.rs
 run-pass	threads-sendsync/sendable-class.rs
 run-pass	threads-sendsync/sendfn-is-a-block.rs
