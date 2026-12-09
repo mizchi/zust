@@ -2661,7 +2661,7 @@ impl Inf<'_> {
 
     /// `i32::pow(2, 10)` / `Trait::m(&x, a)` / `Ord::cmp(&a, &b)` / `HashMap::from([..])` などをメソッド呼び出しなどに
     /// 書き換えたもの (front.rs の prim_method_call と同じ規則)
-    fn prim_method_call(&self, f: &Expr, args: &[Expr]) -> Option<Expr> {
+    fn prim_method_call(&self, f: &Expr, args: &[Expr], num_arg: bool) -> Option<Expr> {
         let Expr::Path(None, p) = f else { return None };
         if args.is_empty() {
             return None;
@@ -2716,7 +2716,7 @@ impl Inf<'_> {
         if t == Ty::Char || t == Ty::Bool {
             return None;
         }
-        if m == "from" && args.len() == 1 && (self.fn_by(p).is_none() || self.prog.prim_from_is_std(ty)) {
+        if m == "from" && args.len() == 1 && (self.fn_by(p).is_none() || num_arg || self.prog.prim_from_is_std(ty)) {
             return Some(Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(args[0].clone()))), Box::new(PTy::Path(None, path1(ty)))))));
         }
         if m.starts_with("from") || m.starts_with("try_from") || m == "default" || m == "new" {
@@ -4118,7 +4118,27 @@ impl Inf<'_> {
             self.unify(value, ty);
             return self.known(output);
         }
-        if let Some(x) = self.prim_method_call(f, args) {
+        // (`usize::from(byte)` beside a `From` impl of the program's or the prelude's for usize (its
+        // `From<NonZero<usize>>`): a local that is a number, an integer literal's variable included, is the widening
+        // cast still, so a later use fixes the literal's type (regex-automata's `for byte in 0..=255 {
+        // map[usize::from(byte)]; DebugByte(byte) }`, byte a u8), as the type checker's num_arg)
+        let num_arg = match (f, args) {
+            (Expr::Path(None, p), [Expr::Path(None, x)])
+                if p.segs.len() == 2 && p.segs[1].name == "from" && x.segs.len() == 1 && x.segs[0].args.is_empty()
+                    && Ty::prim(&p.segs[0].name).is_some_and(|t| t.is_int() || t.is_float()) =>
+            {
+                self.lookup(&x.segs[0].name).is_some_and(|v| {
+                    let r = self.find(v) as usize;
+                    match self.shape[r] {
+                        Some(Shape::Known(a)) => a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char),
+                        None => self.int_lit[r] || self.float_lit[r],
+                        _ => false,
+                    }
+                })
+            }
+            _ => false,
+        };
+        if let Some(x) = self.prim_method_call(f, args, num_arg) {
             // (`A::get(&&s)` of a trait with an impl for references: the method call it becomes is A's, which
             // ref_impl_method keeps to (as the code generator's explicit_traits))
             if !self.prog.ref_dispatch.is_empty() {
