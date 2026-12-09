@@ -11682,7 +11682,10 @@ impl Cx<'_> {
             }
             match r {
                 Ty::Ref(_, i) | Ty::Box(i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => holds(prog, *i, t, depth + 1),
-                Ty::Struct(sid) => prog.structs[sid as usize].args.iter().any(|&a| holds(prog, a, t, depth + 1)),
+                // (not a closure's arguments: the types of its captures and its signature, no value of which is the
+                // opaque type's (darling's `self.0.iter().filter(|path| ..)` for an `impl Iterator<Item = &Path>`,
+                // whose `&&Path` closure parameter is no `&Path` of the opaque type))
+                Ty::Struct(sid) if !prog.is_closure(prog.base_of(sid)) => prog.structs[sid as usize].args.iter().any(|&a| holds(prog, a, t, depth + 1)),
                 _ => false,
             }
         }
@@ -12197,7 +12200,17 @@ impl Cx<'_> {
                     let types: Vec<_> = gens.iter().map(|g| self.env.params.iter().find(|p| p.0 == g.0).map_or(Ty::Unit, |p| p.1)).collect();
                     crate::traits::instantiate_bound(self.prog, b, &names, &types)
                 } else { None };
-                let path = format!("<{} as {}>::{method}", self.prog.tn(t), bound.as_deref().unwrap_or(tr));
+                // (`self` by value of a `&T`, the trait implemented for references (`impl<T: ?Sized + Tr> Tr for &T`):
+                // rustc's by-value step on the receiver's type takes the reference as Self, not T, whose own method
+                // would move out of it (quote's spanned.rs `self.into_token_stream()` of `self: &T`, T = TokenStream,
+                // whose `into_token_stream(self)` is its own))
+                let self_is_ref = by_ref && references == 1 && !takes_ref && sig.has_self
+                    && matches!(self.peek(recv), Some(Ty::Ref(false, _)))
+                    && self.prog.ref_impls_of.get(tr).is_some_and(|impls| {
+                        impls.iter().any(|(m, bs)| !m && bs.iter().all(|b| b == "?Sized" || b.split('<').next().unwrap_or(b).trim() == tr))
+                    });
+                let self_name = if self_is_ref { format!("&{}", self.prog.tn(t)) } else { self.prog.tn(t) };
+                let path = format!("<{self_name} as {}>::{method}", bound.as_deref().unwrap_or(tr));
                 let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&path, expr_start(recv)) else { continue };
                 // (the call's own type arguments: `x.m::<u8>()`)
                 if let Some(last) = p.segs.last_mut() {
@@ -12207,7 +12220,7 @@ impl Cx<'_> {
                 // (`&self` / `&mut self` of a value: borrowed as the method takes it; `self` of a `&T`: the value)
                 let a0 = match (takes_ref, by_ref) {
                     (true, false) => Expr::Ref(takes_mut, Box::new(r)),
-                    (false, true) => Expr::Unary("*".to_string(), Box::new(r), Default::default()),
+                    (false, true) if !self_is_ref => Expr::Unary("*".to_string(), Box::new(r), Default::default()),
                     _ => r,
                 };
                 let mut args = vec![a0];
