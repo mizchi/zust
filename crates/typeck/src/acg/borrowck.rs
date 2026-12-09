@@ -1810,9 +1810,26 @@ impl Bk {
                     _ => {}
                 }
             }
-            if converged && moves.iter().zip(&drops).any(|(m, d)| m & d != 0) {
-                drop_moved = moves.iter().zip(&drops).map(|(m, d)| m & d).collect();
-                moved_in = min;
+            // (only the locals that may hold loans: the liveness of the others keeps no loan live. A store through a
+            // reference gives loans to locals no event names (`*q = &y`): then any local may)
+            if loans_on && converged && moves.iter().zip(&drops).any(|(m, d)| m & d != 0) {
+                let mut holds = vec![0u64; words];
+                for e in evs.iter().flatten() {
+                    let l = match e {
+                        Ev::Def(l, s) | Ev::Flow(l, s) | Ev::Keep(l, s) | Ev::HoldThrough(l, s) if !s.is_empty() => *l,
+                        Ev::Store(..) => {
+                            holds.fill(!0);
+                            break;
+                        }
+                        _ => continue,
+                    };
+                    holds[l as usize / 64] |= 1 << (l % 64);
+                }
+                let dm: Vec<u64> = moves.iter().zip(&drops).zip(&holds).map(|((m, d), h)| m & d & h).collect();
+                if dm.iter().any(|w| *w != 0) {
+                    drop_moved = dm;
+                    moved_in = min;
+                }
             }
         }
         // ---- liveness of locals (backward): live_in[b] as a bit set
@@ -1828,7 +1845,8 @@ impl Bk {
         let clr = |v: &mut [u64], i: u32| v[i as usize / 64] &= !(1 << (i % 64));
         // (a read of a local that may hold loans keeps it live; only those matter for loans)
         // (the drop of a local in drop_moved keeps it drop-live instead (dlive, the second half of each row's words))
-        let dm = |l: u32| drop_moved.get(l as usize / 64).is_some_and(|w| w >> (l % 64) & 1 == 1);
+        let any_dm = !drop_moved.is_empty();
+        let dm = |l: u32| any_dm && drop_moved[l as usize / 64] >> (l % 64) & 1 == 1;
         let transfer_back = |live: &mut Vec<u64>, e: &Ev| match e {
             Ev::Acc(p, a, _) => {
                 if *a == Acc::Write && p.proj.is_empty() {
@@ -2060,12 +2078,31 @@ impl Bk {
                 }
             }
             let mut live = live_out.to_vec();
-            for (i, e) in evs.iter().enumerate().rev() {
-                live_at[i * w..(i + 1) * w].copy_from_slice(&live);
-                if !drop_moved.is_empty() {
-                    for k in 0..w0 {
-                        live_at[i * w + k] |= live[w0 + k] & !moved_after[i * w0 + k];
+            // (the usual case, no drop_moved local: the liveness alone)
+            if drop_moved.is_empty() {
+                for (i, e) in evs.iter().enumerate().rev() {
+                    live_at[i * w..(i + 1) * w].copy_from_slice(&live);
+                    match e {
+                        Ev::Acc(p, a, _) => {
+                            let w = &mut live[p.local as usize / 64];
+                            if *a == Acc::Write && p.proj.is_empty() {
+                                *w &= !(1 << (p.local % 64));
+                            } else {
+                                *w |= 1 << (p.local % 64);
+                            }
+                        }
+                        Ev::Def(l, _) | Ev::Bind(l, _) | Ev::Dead(l, _) => live[*l as usize / 64] &= !(1 << (l % 64)),
+                        _ => {}
                     }
+                }
+            }
+            for (i, e) in evs.iter().enumerate().rev() {
+                if drop_moved.is_empty() {
+                    break;
+                }
+                live_at[i * w..(i + 1) * w].copy_from_slice(&live);
+                for k in 0..w0 {
+                    live_at[i * w + k] |= live[w0 + k] & !moved_after[i * w0 + k];
                 }
                 let clear = |live: &mut Vec<u64>, l: u32| {
                     live[l as usize / 64] &= !(1 << (l % 64));

@@ -294,7 +294,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
         ["unsafe", "impl", "GlobalAlloc", "for", "System"] | ["impl", "GlobalAlloc", "for", "System"] => Some("System"),
         ["impl", param, bound, "Sized", tr, "for", "mut", target]
-            if param == target && tr == bound && matches!(*tr, "Read" | "BufRead" | "Write") => Some(*tr),
+            if param == target && tr == bound && matches!(*tr, "Read" | "BufRead" | "Write" | "__FWr") => Some(*tr),
         // (the descriptor traits of a raw descriptor and of a reference, and an address's conversions: impls of no
         // prelude type, so with the trait's name only)
         ["impl", t, "for", "i32"] if matches!(*t, "AsRawFd" | "FromRawFd" | "IntoRawFd") => Some(*t),

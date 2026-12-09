@@ -7940,7 +7940,8 @@ impl __FWr for Formatter {
 }
 
 // (std's `impl<W: Write + ?Sized> Write for &mut W`: a `&mut String` given for `W: fmt::Write`, tracing-subscriber's
-// `Writer::new(&mut buf)` of a `buf: &mut String`)
+// `Writer::new(&mut buf)` of a `buf: &mut String`; only where the trait's name is needed, build.rs's
+// prelude_impl_gate. Each method forwards: a default method of an impl for a reference is not run through one, #144)
 impl<W: __FWr + ?Sized> __FWr for &mut W {
     fn write_str(&mut self, s: &str) -> Result<(), __FmtError> {
         (**self).write_str(s)
