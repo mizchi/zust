@@ -7367,6 +7367,7 @@ run-pass	privacy/pub-priv-dep/std-pub.rs
 run-pass	privacy/pub-restricted-path-usage-55376.rs
 run-pass	privacy/required-pub-in-blocks.rs
 check-pass	privacy/restricted/private-in-public.rs
+compile-fail	privacy/restricted/relative-2018.rs
 compile-fail	privacy/sealed-traits/false-sealed-traits-note.rs
 compile-fail	privacy/sealed-traits/private-trait.rs
 compile-fail	privacy/sealed-traits/re-exported-trait.rs
@@ -7855,10 +7856,12 @@ compile-fail	resolve/outer-generic-in-trait-method.rs
 compile-fail	resolve/parse_error.rs
 compile-fail	resolve/privacy-enum-ctor.rs
 compile-fail	resolve/private-constructor-self-issue-147343.rs
+compile-fail	resolve/pub-in-path-153848.rs
 run-pass	resolve/reference-clone-nonclone-11820.rs
 compile-fail	resolve/regression-struct-called-as-function-148919.rs
 compile-fail	resolve/resolve-assoc-suggestions.rs
 compile-fail	resolve/resolve-bad-import-prefix.rs
+compile-fail	resolve/resolve-bad-visibility.rs
 compile-fail	resolve/resolve-conflict-extern-crate-vs-extern-crate.rs
 compile-fail	resolve/resolve-conflict-import-vs-extern-crate.rs
 compile-fail	resolve/resolve-conflict-import-vs-import.rs
@@ -7916,6 +7919,7 @@ check-pass	resolve/use-shadowing-14082.rs
 compile-fail	resolve/use_suggestion.rs
 compile-fail	resolve/use_suggestion_placement.rs
 compile-fail	resolve/visibility-indeterminate.rs
+compile-fail	resolve/visibility-order-dependent.rs
 compile-fail	return/dont-suggest-through-inner-const.rs
 run-pass	return/early-return-with-unreachable-code-24353.rs
 compile-fail	return/infer-return-ty-for-fn-sig-issue-125488.rs
