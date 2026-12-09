@@ -7001,6 +7001,15 @@ impl Cx<'_> {
                 return;
             }
             tree
+        } else if let Ty::Slice(elem) | Ty::Array(elem, _) = lt
+            && rtr.len() > k
+            && let Some(tree) = Self::builtin_elem_tree(prog, t, *elem, r, &rtr[k..])
+            && tree.len() == n
+        {
+            // A result made of references to the elements (`l.get(i)`, `l.first()`, `l.split_at(i)` of
+            // `&[&'data [u8]]`): the references borrow the receiver, the elements keep the regions stored in the
+            // slice (object's `libraries.get(index).copied()` is a `&'data [u8]`)
+            tree
         } else {
             // (a placeholder's region in the result is its own, not the receiver's: `v.iter()` of `&[T]` is `Iter<T>`)
             match self.rg.fresh(prog, t).filter(|_| !self.rg.ph.is_empty()) {
@@ -7009,6 +7018,42 @@ impl Cx<'_> {
             }
         };
         self.rg.calls.insert(e as *const Expr as usize, (t, tree));
+    }
+
+    /// The tree of a builtin slice method's result t built of references to the slice's elements (elem, whose
+    /// regions are etr) and slices of them: each reference borrows r, each element is etr. None for any other
+    /// shape (a struct but Option, a type that holds regions of its own)
+    fn builtin_elem_tree(prog: &Program, t: Ty, elem: Ty, r: u32, etr: &[u32]) -> Option<Vec<u32>> {
+        if t == elem {
+            return Some(etr.to_vec());
+        }
+        if count(prog, t, 0) == Some(0) {
+            return Some(vec![]);
+        }
+        match t {
+            Ty::Ref(_, i) => {
+                let mut tree = vec![r];
+                tree.extend(Self::builtin_elem_tree(prog, *i, elem, r, etr)?);
+                Some(tree)
+            }
+            Ty::Slice(i) | Ty::Array(i, _) if *i == elem => Some(etr.to_vec()),
+            // (a tuple or an Option: its arguments' trees, side by side)
+            Ty::Struct(sid) => {
+                let (sd, base, _) = adt(prog, sid);
+                if !(prog.is_tuple(sid) || prog.structs[base as usize].name == "Option")
+                    || lts_of(prog, base) != 0
+                    || prog.closure_of_struct.contains_key(&base)
+                {
+                    return None;
+                }
+                let mut tree = vec![];
+                for &a in &sd.args {
+                    tree.extend(Self::builtin_elem_tree(prog, a, elem, r, etr)?);
+                }
+                Some(tree)
+            }
+            _ => None,
+        }
     }
 
     /// `Box::new(x)` (x of type t): the box's tree is x's
