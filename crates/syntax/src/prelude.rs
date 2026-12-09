@@ -4231,6 +4231,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     if o == "RandomState" && name.as_deref() == Some("default") && !random_state_default {
                         continue;
                     }
+                    // (Rc / Arc's Default impl only with the trait's declaration (rc_default): a `default` other prelude
+                    // items name, HashMap's `with_hasher(__exr_default())`, does not bring the trait)
+                    if matches!(o, "Rc" | "Arc") && name.as_deref() == Some("default") && !rc_default {
+                        continue;
+                    }
                     // (the methods of a map entry's two kinds, of names every program has (`get`, `insert`, `remove`,
                     // `key`): only for a program that names a kind, as the match that gives it one does, or asks an
                     // entry its key. `entry(k).or_insert(v)` calls none of them)
