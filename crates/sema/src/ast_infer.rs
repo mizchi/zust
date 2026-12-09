@@ -382,6 +382,9 @@ struct Inf<'p> {
     into_of: Vec<(u32, Ty)>,
     /// Bindings whose declared type or initializer identifies a standard Path.
     path_vars: crate::fxhash::FxSet<u32>,
+    // (the parameters whose written type is a slice, an array or a Vec of paths, `objs: &[&Path]`: a `for` loop's
+    // binding over one is a path value, `obj.strip_prefix(dir)` std's Path::strip_prefix (cc))
+    path_slice_vars: crate::fxhash::FxSet<u32>,
     path_to_owned_calls: Vec<u64>,
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
@@ -608,6 +611,7 @@ fn infer_block(
             .collect(),
         into_of: vec![],
         path_vars: Default::default(),
+        path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
         box_try_into: vec![],
         vec_box_conversions: vec![],
@@ -664,6 +668,8 @@ fn infer_block(
         for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
             if matches!(pat, Pat::Ident(_, _, _, None)) && s.written_path_type(ty) {
                 s.path_vars.insert(variable);
+            } else if matches!(pat, Pat::Ident(_, _, _, None)) && s.written_path_slice_type(ty) {
+                s.path_slice_vars.insert(variable);
             }
         }
     }
@@ -3858,6 +3864,14 @@ impl Inf<'_> {
         };
         self.scopes.push(vec![]);
         self.pat(p, item, None);
+        if self.prog.track_path_values
+            && let Pat::Ident(_, _, n, None) = p
+            && !self.path_slice_vars.is_empty()
+            && self.path_slice_value(it)
+            && let Some(v) = self.lookup(n)
+        {
+            self.path_vars.insert(v);
+        }
         self.block(body);
         self.scopes.pop();
         self.known(Ty::Unit)
@@ -4894,6 +4908,31 @@ impl Inf<'_> {
         crate::ast_types::tysyn(ty, None).is_ok_and(|ty| self.prog.std_path_type(&ty))
     }
 
+    /// `&[&Path]`, `[&Path; N]`, `Vec<&Path>` (through references): the elements are paths
+    fn written_path_slice_type(&self, ty: &PTy) -> bool {
+        let Ok(mut ty) = crate::ast_types::tysyn(ty, None) else { return false };
+        while let crate::types::TySyn::Ref(_, inner) = ty {
+            ty = *inner;
+        }
+        match ty {
+            crate::types::TySyn::Slice(e) | crate::types::TySyn::Array(e, _) => self.prog.std_path_type(&e),
+            crate::types::TySyn::App(name, args) if name == "Vec" && args.len() == 1 => self.prog.std_path_type(&args[0]),
+            _ => false,
+        }
+    }
+
+    /// A value whose elements a `for` loop binds as paths: a path slice parameter, a reference to one, or its `iter()`
+    fn path_slice_value(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) | Expr::Ref(_, inner) => self.path_slice_value(inner),
+            Expr::Path(None, path) if path.segs.len() == 1 => {
+                self.lookup(&path.segs[0].name).is_some_and(|v| self.path_slice_vars.contains(&v))
+            }
+            Expr::MethodCall(recv, m, _, args, _) if m == "iter" && args.is_empty() => self.path_slice_value(recv),
+            _ => false,
+        }
+    }
+
     fn path_value(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Paren(inner) | Expr::Ref(_, inner) => self.path_value(inner),
@@ -5433,6 +5472,11 @@ impl Inf<'_> {
             self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
             let result = self.apply_recv(Some(id), avs, boxed);
             self.turbofish = None;
+            // (the collection's elements from the item, as at the other `collect`s below: `let v: Vec<_> =
+            // it.collect()` of `it: &mut dyn Iterator<Item = &str>`, then `v[0].len()`)
+            if n == "collect" {
+                self.collects.push((rv, result));
+            }
             return result;
         }
         if n == "replace" && let [value] = args

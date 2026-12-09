@@ -4,4 +4,10 @@
 /out/foo.lib
 x
 /x
+4
+Some("a") x
+Some("a") x
+Some("c") b/x
+None ./x
+None /./x
 a/c.rs

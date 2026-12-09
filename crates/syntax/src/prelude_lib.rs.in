@@ -11060,12 +11060,14 @@ impl __PathExt for str {
         b
     }
     fn file_name(&self) -> Option<&str> {
-        let t = self.trim_end_matches('/');
+        // (trailing `/` and `/.` components are not the name, as std's components drop them: `a/.` and `a/./`
+        // name `a`; a `.` left is the whole path's)
+        let t = __exr_path_trim_end(self);
         let n = match t.rfind('/') {
             Some(i) => &t[i + 1..],
             None => t,
         };
-        if n.is_empty() || n == ".." || (n == "." && t.len() == self.len()) {
+        if n.is_empty() || n == ".." || n == "." {
             None
         } else {
             Some(n)

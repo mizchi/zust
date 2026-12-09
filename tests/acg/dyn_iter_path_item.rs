@@ -27,6 +27,12 @@ fn mapped<'a>(objs: &mut dyn Iterator<Item = &'a str>) -> usize {
     m.next().map_or(0, |s| s.trim().len())
 }
 
+// (`collect` through the reference: the collection's elements are the Item, so `v[0]` is a `&str`)
+fn collected(it: &mut dyn Iterator<Item = &str>) -> usize {
+    let v: Vec<_> = it.collect();
+    v[0].len()
+}
+
 fn main() {
     let a = [Path::new("ab"), Path::new("cde"), Path::new("f")];
     let more = vec![PathBuf::from("ghij"), PathBuf::from("k")];
@@ -38,6 +44,11 @@ fn main() {
     println!("{}", dst.with_file_name(format!("{}.lib", "foo")).display());
     println!("{}", Path::new("dir/").with_file_name("x").display());
     println!("{}", Path::new("/").with_file_name("x").display());
+    println!("{}", collected(&mut ["abcd", "e"].into_iter()));
+    // (a trailing `.` component is not the name: `a/.` and `a/./` both name `a`)
+    for p in ["a/.", "a/./", "b/c/.", ".", "/."] {
+        println!("{:?} {}", Path::new(p).file_name(), Path::new(p).with_file_name("x").display());
+    }
     let mut b = PathBuf::from("a/b.txt");
     b.set_file_name("c.rs");
     println!("{}", b.display());
