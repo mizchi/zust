@@ -4138,6 +4138,15 @@ impl Cx<'_> {
                 None => None,
             },
         };
+        // (or an alias to a projection, which the type names: ref-cast's `CurrentCrate::<&Value, &Self> {}` with
+        // `type CurrentCrate<From, To> = <To as RefCastOkay<From>>::CurrentCrate`)
+        // (only such an alias: one to a struct itself, `type A = S<NoClone>`, is not checked against S's bounds here)
+        let to_projection = path.segs.last().and_then(|last| self.prog.aliases.get(&last.name))
+            .is_some_and(|(_, rhs)| !matches!(rhs, crate::types::TySyn::Named(_) | crate::types::TySyn::App(..)));
+        let found = found.or_else(|| match self.parse_ty(&crate::parse::Ty::Path(None, path.clone())) {
+            Ok(Ty::Struct(s)) if to_projection && !self.prog.structs[s as usize].is_enum => Some(s),
+            _ => None,
+        });
         let Some(sid) = found else {
             // (`Self::Output::Simple {}` with `type Output<T> = Bar<T>;`: the generic associated type's arguments are
             // not given, nothing else says them)

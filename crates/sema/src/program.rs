@@ -14302,7 +14302,9 @@ impl Program {
             return None;
         }
         let &result = self.struct_index.get("Result")?;
-        let mut matches = self.fns_named("try_from")?.iter().copied().filter_map(|id| {
+        // (an impl for a reference, `impl<'a> TryFrom<&'a mut Value> for &'a mut Schema`, names its fn `__ref_try_from`)
+        let named = |n: &str| self.fns_named(n).unwrap_or(&[]).iter().copied();
+        let mut matches = named("try_from").chain(if matches!(target, Ty::Ref(..)) { Some(named("__ref_try_from")) } else { None }.into_iter().flatten()).filter_map(|id| {
             let sig = &self.sigs[id as usize];
             if sig.is_generic() || sig.self_ty != Some(target) || sig.params != [source]
                 || sig.impl_trait.as_deref().is_none_or(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() != Some("TryFrom"))
