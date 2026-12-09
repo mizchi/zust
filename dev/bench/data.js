@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796841877723,
+  "lastUpdate": 1796844208628,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -172673,6 +172673,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 39.305,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8194ad3e77fe9d2267b65d020d357b51a125fd2b",
+          "message": "Prefer std's inherent fn over a program trait impl for prim path calls (#1626)\n\n* Prefer std's inherent fn over a program trait impl for prim path calls (#1340)\n\n`u128::from_str_radix(..)` / `<u32>::from_str_radix(..)` resolved to a trait\nimpl of the program's for the number when one has a fn of the same name\n(num-traits' `impl Num for u32`, whose body is that call), so the call\nrecursed until the stack overflowed. rustc's path lookup takes an inherent fn\nbefore a trait's: `fn_of_path_self` now takes the prelude's `__`-trait\nstand-in of the inherent fn for a prim owner when its params match, and\n`pick_overload` keeps that pick. `<T as Num>::` / `T::` in generic code and\nexplicit `<u64 as Loose>::` still call the traits' fns.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Test a path call's fn cheaply first for the #1340 stand-in lookup\n\nThe lookup of the prelude's inherent stand-in ran its overload-group\nlookup for every path call (the `patterns check` KPI went past its\nceiling). Test the fn's self type and trait first, and the group only\nfor a trait impl fn for a number, bool, char or str.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Keep std's inherent fn beside traits of other parameters; not Path's for str\n\nTwo cases from review of the #1340 lookup:\n\n- A trait impl of the program's for the number whose fn has other\n  parameters (`impl Narrow for u64 { fn from_str_radix(s: &str, radix:\n  u8) }`) made pick_overload re-pick among the trait fns, and\n  `u64::from_str_radix` recursed again. The stand-in now stays whatever\n  the trait fns' parameters, as rustc's path lookup takes the inherent fn\n  first; and where the fn indexed first has other parameters than the\n  stand-in, the prelude's one fn of the name for the type is taken.\n- `str::is_absolute` beside the prelude's Path adapters (`impl __PathExt\n  for str`, Path = str) took Path's fn over the program's trait for str.\n  A path that names str no longer takes a Path adapter stand-in.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T19:13:13Z",
+          "tree_id": "2118fe44a75c45547b6581c24bae55d3614fc42e",
+          "url": "https://github.com/mizchi/zust/commit/8194ad3e77fe9d2267b65d020d357b51a125fd2b"
+        },
+        "date": 1796844205633,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 133.972,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.914,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 21.384,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 58.689,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 30.07,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 323.82,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.387,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.281,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 808.299,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 602.003,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.847,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 73.775,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 268.043,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.105,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.18,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.012,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 628.079,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3990.968,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.31,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 106.057,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.063,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 67.685,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 79.009,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 177.692,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 55.625,
             "unit": "ms"
           }
         ]
