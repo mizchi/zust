@@ -2677,7 +2677,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("from_bytes") && sc.has("OsStr") {
         need.insert("__exr_os_str_of_bytes");
     }
-    if sc.has("OsStrExt::as_bytes") {
+    if sc.has("OsStrExt") && type_function_path(&sc, "OsStrExt", "as_bytes") {
         need.insert("__exr_os_str_as_bytes");
     }
     if sc.has("create_dir_all") {

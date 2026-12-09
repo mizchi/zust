@@ -248,7 +248,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             }
         }
         // (`str::parse::<u32>` as a value, `.map(str::parse::<u32>)` (cc): a closure of the method call with the
-        // turbofish, whose result the turbofish's FromStr gives (the path call's is not inferred))
+        // turbofish, whose result the turbofish's FromStr gives (the path call's is not inferred); its parameter is
+        // the path's `&str`, so a `fn(String) -> _` it is not)
         if next_ok
             && last > k + 3
             && ty == "str"
@@ -256,7 +257,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
         {
             let method = String::from_utf8_lossy(&s[toks[k + 3].1..toks[last].2]).into_owned();
-            repl.push((toks[k].1, toks[last].2, format!("(|__fv| __fv.{method}())")));
+            repl.push((toks[k].1, toks[last].2, format!("(|__fv: &str| __fv.{method}())")));
             k = last + 1;
             continue;
         }

@@ -1,0 +1,1 @@
+2:66: mismatched types: expected `fn(String) -> Result<u32, ParseIntError>`, found `fn(&str) -> Result<u32, ParseIntError>`
