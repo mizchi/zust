@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796857850659,
+  "lastUpdate": 1796857859693,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -248452,6 +248452,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 246.898,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6de0a6346f197e1c61667153bc57d3776e2549b8",
+          "message": "-O: fold the branches a dominating branch has decided (repeated index checks) (#1645)\n\nAfter Cranelift's mid-end (GVN, redundant-load elimination) the index checks of one loop body read one SSA value of\nthe index and of the length; a `brif c` below a block that is the only successor of a `brif c` (or of the inverse\ncomparison) becomes a jump (known_branches). The function is then lowered through the ISA, not ctx.compile, so the\nmid-end runs once. nbody's step: 14 checks per iteration -> 2, 1.08x faster; sort 1.03x; build time unchanged.\nZUSTC_NO_KNOWN_BRANCHES=1 turns it off.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T22:44:07Z",
+          "tree_id": "8e23eb83adb0effc1391d8eed1a62501b619c1fb",
+          "url": "https://github.com/mizchi/zust/commit/6de0a6346f197e1c61667153bc57d3776e2549b8"
+        },
+        "date": 1796857858369,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.94,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.521,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.778,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.725,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.851,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.49,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.491,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 517.939,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 257.586,
             "unit": "MiB"
           }
         ]
