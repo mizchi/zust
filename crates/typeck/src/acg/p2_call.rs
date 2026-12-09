@@ -10417,9 +10417,10 @@ impl Cx<'_> {
             // (mismatched_types/fn-variance-1.rs). Only the references' shape: an integer literal's type may be
             // settled later)
             if let (Some((bps, _)), true) = (&fb, self.user_code) {
-                let bs: Vec<Ty> = bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect();
-                let reflexive = matches!(bs.as_slice(), [t] if self.reflexive_from_value(strip_paren(a), *t));
-                if let Some(f) = self.fn_item(strip_paren(a)).filter(|_| !reflexive) {
+                // (the bound's types only once the argument names a fn item: substituting them for every argument
+                // costs the traits KPI)
+                let item = self.fn_item(strip_paren(a)).map(|f| (f, bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect::<Vec<Ty>>()));
+                if let Some((f, bs)) = item.filter(|(_, bs)| !matches!(bs.as_slice(), [t] if self.reflexive_from_value(strip_paren(a), *t))) {
                     let f = if bs.iter().any(|&t| self.prog.has_param(t)) { f } else { self.overload_fitting(f, &bs) };
                     let fs = &self.prog.sigs[f as usize];
                     if !fs.is_generic() && fs.params.len() == bps.len() {
