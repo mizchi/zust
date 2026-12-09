@@ -1028,6 +1028,26 @@ pub fn forward_derive(item: TokenStream) -> TokenStream {
         let (ok, _, err) = zago_no_server(&["check", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
         assert!(!ok && err.contains(&format!("src/main.rs:{position}: span probe")), "{err}");
     }
+
+    let unresolved = "cannot find value `missing`";
+    for (source, file, position, message) in [
+        ("fn main() {\n    let _value = pm::forward!{\n        missing\n    };\n}\n", "src/main.rs", "3:9", unresolved),
+        ("#[pm::forward_attr]\nfn main() {\n    let _value = pm::forward!{\n        missing\n    };\n}\n", "src/main.rs", "4:9", unresolved),
+        ("macro_rules! id { ($x:ident) => { $x }; }\n#[pm::forward_attr]\nfn main() {\n    let _value = id!(\n        missing\n    );\n}\n", "src/main.rs", "5:9", unresolved),
+        ("mod reported;\nfn main() {}\n", "src/reported.rs", "3:9", unresolved),
+        ("#[pm::forward_attr]\nfn main() {\n    let _value: bool = 42;\n}\n", "src/main.rs", "3:24", "mismatched types"),
+    ] {
+        sc.write(&[
+            ("src/main.rs", source),
+            ("src/reported.rs", "pub fn report() {\n    let _value = pm::forward!{\n        missing\n    };\n}\n"),
+        ]);
+        let (ok, _, err) = cargo(&["check", "--offline", "--color", "never"], &manifest, &cargo_target);
+        assert!(!ok && err.contains(message) && err.contains(&format!("--> {file}:{position}")), "{err}");
+        for _ in 0..2 {
+            let (ok, _, err) = zago_no_server(&["check", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
+            assert!(!ok && err.contains(&format!("{file}:{position}: {message}")), "{err}");
+        }
+    }
 }
 
 #[test]

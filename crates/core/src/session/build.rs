@@ -2049,6 +2049,9 @@ impl Session {
             map.files.extend(m.files.iter().cloned());
             if let Some(joined) = &mut map.macro_spans {
                 joined.append(src.len(), t.len(), effective_edition(&crates[j]), spans.as_ref());
+                if let Some(spans) = &spans {
+                    joined.append_proc_locations(src.len(), t.len(), at - 1, spans);
+                }
             }
             src.push_str(t);
             src.push('\n');
@@ -2193,7 +2196,7 @@ impl Session {
         let diags = self.check(&src);
         // (a program's type renamed against the prelude's: its own name, as zustc shows it; in the message only, not
         // in the file's path)
-        let out = diags.iter().map(|d| self.ctx.map.relocate_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")))).collect();
+        let out = diags.iter().map(|d| self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")), &src)).collect();
         // (its types at their files' places, as its errors are put)
         if self.record_types {
             let map = &self.ctx.map;
@@ -2297,11 +2300,11 @@ impl Session {
             let res = (|| {
                 let a = self.analyze(&src).map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
-                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))
+                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
                 })?;
                 let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| {
                     let e = build_const_err(e, &src, &a);
-                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))
+                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
                 })?;
                 Ok((a, obj))
             })();
@@ -2929,10 +2932,14 @@ impl Session {
                 let needs_lint_context = !macro_editions.is_empty()
                     && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
                 let track_macro_spans = mixed || needs_lint_context;
+                let track_proc_locations = pms.iter().any(crate::pm::Lib::has_native_worker);
                 // (with macro spans, the cache holds them too, and they follow the editions of the macros' definitions)
                 if track_macro_spans {
                     kh.add("macro spans");
                     kh.add(&macro_editions);
+                }
+                if track_proc_locations {
+                    kh.add("proc-macro locations");
                 }
                 let pkey = key_hex(kh.finish());
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
@@ -2943,7 +2950,12 @@ impl Session {
                         if k == pkey {
                             // (with macro spans: the own text's and the interface's, each on a line of its own (empty for
                             // none), before the texts)
-                            let (spans_ok, own_spans, stub_spans, rest) = match track_macro_spans {
+                            let (has_spans, rest) = if track_proc_locations && !track_macro_spans {
+                                rest.strip_prefix("proc locations\n").map_or((false, rest), |rest| (true, rest))
+                            } else {
+                                (track_macro_spans, rest)
+                            };
+                            let (spans_ok, own_spans, stub_spans, rest) = match has_spans {
                                 false => (true, None, None, rest),
                                 true => match rest.split_once('\n').and_then(|(own, rest)| Some((own, rest.split_once('\n')?))) {
                                     Some((own, (stub, rest))) => {
@@ -2981,7 +2993,7 @@ impl Session {
                     }
                 }
                 let marker = crate::macros::DEP_MACROS_MARKER;
-                let mut spans = track_macro_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
+                let mut spans = (track_macro_spans || track_proc_locations).then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
                     && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !text.contains("module_path")
@@ -3048,14 +3060,16 @@ impl Session {
                     origins.truncate(exp.len());
                 }
                 let mut map = map;
-                map.macro_spans = spans.filter(crate::macro_spans::MacroSpans::has_macro_context);
+                map.macro_spans = spans.filter(|spans| spans.has_proc_locations() || track_macro_spans && spans.has_macro_context());
                 let exp = crate::macros::lower_std_macro_aliases_with_spans(&exp, crate_module, map.macro_spans.as_mut()).unwrap_or(exp);
                 let mut stub_map = map.clone();
                 let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
+                stub_map.macro_spans = stub_map.macro_spans.filter(|spans| spans.has_proc_locations() || track_macro_spans);
                 if cache_expansion {
-                    let spans = if track_macro_spans {
+                    let spans = if track_macro_spans || map.macro_spans.is_some() {
+                        let header = if track_macro_spans { "" } else { "proc locations\n" };
                         let text = |m: &crate::srcmap::SrcMap| m.macro_spans.as_ref().map_or(String::new(), crate::macro_spans::MacroSpans::to_text);
-                        format!("{}\n{}\n", text(&map), text(&stub_map))
+                        format!("{header}{}\n{}\n", text(&map), text(&stub_map))
                     } else {
                         String::new()
                     };

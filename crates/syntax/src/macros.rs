@@ -1562,6 +1562,7 @@ type OriginMarks = Vec<(usize, OriginMark)>;
 struct SpanTranscription<'a> {
     template: Context,
     input: &'a dyn Fn(usize) -> TokenOrigin,
+    proc_input: Option<&'a dyn Fn(usize) -> Option<usize>>,
 }
 
 struct DefinitionEditions<'a> {
@@ -1591,6 +1592,9 @@ impl DefinitionEditions<'_> {
                 None => {}
             }
             self.marks.push((offset, OriginMark::Token(origin)));
+            if let Some(input) = spans.proc_input.and_then(|locate| locate(at)) {
+                self.marks.push((offset, OriginMark::ProcInput(input)));
+            }
         }
     }
 }
@@ -4528,10 +4532,18 @@ fn expand_joined(
                             template_context = origins.spans.as_mut().map(|spans| spans.expansion(r.edition, r.external));
                             let input_edition = |at| origin_at(&origins, args_start + at).0;
                             let input_span = |at| origins.spans.as_ref().unwrap().at(args_start + at);
+                            let proc_input = |at| {
+                                let input = args_start + at;
+                                origins.proc_input_offset(input).map(|_| input)
+                            };
                             let mut editions = (!macro_editions.is_empty() || template_context.is_some()).then(|| DefinitionEditions {
                                 template: r.edition,
                                 input: &input_edition,
-                                spans: template_context.map(|template| SpanTranscription { template, input: &input_span }),
+                                spans: template_context.map(|template| SpanTranscription {
+                                    template,
+                                    input: &input_span,
+                                    proc_input: (!origins.proc_inputs.is_empty()).then_some(&proc_input as &dyn Fn(usize) -> Option<usize>),
+                                }),
                                 marks: Vec::new(),
                             });
                             transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"))?;
@@ -4674,8 +4686,8 @@ fn expand_joined(
             i = ge + 1;
         }
         if reps.is_empty() && !pm_done {
-            if let (Some(out), Some(spans)) = (out_spans, origins.spans.take()) {
-                *out = spans;
+            if let Some(out) = out_spans {
+                origins.finish_spans(out, src);
             }
             return Ok((Some(text), may_have_std_aliases));
         }
@@ -4769,8 +4781,8 @@ fn expand_joined(
             }
         }
         if !again {
-            if let (Some(out), Some(spans)) = (out_spans, origins.spans.take()) {
-                *out = spans;
+            if let Some(out) = out_spans {
+                origins.finish_spans(out, src);
             }
             return Ok((Some(text), may_have_std_aliases));
         }
@@ -4994,8 +5006,9 @@ impl ExpansionOrigins {
         }
     }
 
-    fn record_proc_inputs(&mut self, marks: Vec<(usize, usize)>) {
+    fn record_proc_inputs(&mut self, mut marks: Vec<(usize, usize)>) {
         if !marks.is_empty() {
+            marks.dedup_by_key(|(output, _)| *output);
             self.proc_inputs.push((self.edits.len(), marks));
         }
     }
@@ -5031,6 +5044,45 @@ impl ExpansionOrigins {
             }
         }
         has_origin.then_some(at)
+    }
+
+    fn finish_spans(&mut self, out: &mut MacroSpans, source: &str) {
+        let Some(mut spans) = self.spans.take() else { return };
+        if !self.proc_inputs.is_empty() {
+            spans.set_proc_locations(self.proc_locations(source));
+        }
+        *out = spans;
+    }
+
+    /// Find the marked tokens still present after all replacements, then resolve their original positions.
+    #[cold]
+    fn proc_locations(&self, source: &str) -> Vec<(usize, u32, u32)> {
+        let mut points = Vec::new();
+        let mut inputs = self.proc_inputs.iter().peekable();
+        for (index, &(start, old_len, new_len)) in self.edits.iter().enumerate() {
+            let first = points.partition_point(|&at| at < start);
+            let end = points.partition_point(|&at| at < start + old_len);
+            for at in &mut points[end..] {
+                *at = *at - old_len + new_len;
+            }
+            let marks = inputs.next_if(|(edit, _)| *edit == index).into_iter().flat_map(|(_, marks)| marks);
+            points.splice(first..end, marks.map(|&(output, _)| start + output));
+        }
+        // Walk the original source in order even when a macro reordered its input tokens.
+        let mut resolved: Vec<_> = points.into_iter()
+            .filter_map(|output| Some((self.proc_input_offset(output)?, output)))
+            .collect();
+        resolved.sort_unstable();
+        let mut previous = 0;
+        let mut pos = crate::parse::Pos { line: 1, col: 0 };
+        let mut locations: Vec<_> = resolved.into_iter().filter_map(|(input, output)| {
+            let between = source.get(previous..input)?;
+            pos = crate::parse::pos_at(between, between.len(), pos);
+            previous = input;
+            Some((output, pos.line, pos.col))
+        }).collect();
+        locations.sort_unstable_by_key(|&(output, _, _)| output);
+        locations
     }
 
     fn strip_cfg(&mut self, text: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {

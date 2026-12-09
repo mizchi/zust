@@ -17,15 +17,15 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-09 04:05 UTC on `19bff7b`: 228 of 273 crates build (85.0% of their downloads); 503 errors in 37 packages.
+Survey of 2026-12-09 04:49 UTC on `18d55cb`: 228 of 273 crates build (85.0% of their downloads); 497 errors in 37 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.4% | 9 |
 | 2 | the trait `…` is not implemented for `…` (E0277) | none yet | 1.2% | 3 |
 | 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.9% | 0 |
-| 4 | macro `…` is not supported | none yet | 0.6% | 0 |
-| 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
+| 4 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
+| 5 | macro `…` is not supported | none yet | 0.6% | 0 |
 | 6 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.5% | 0 |
 | 7 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
 | 8 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
@@ -51,7 +51,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.0% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
-No issue yet, the next to file: the trait `…` is not implemented for `…` (E0277) (1.2%); macro `…` is not supported (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); cannot return a reference to a local variable: `…` is droppe… (0.5%); unsupported expression in constant (0.3%).
+No issue yet, the next to file: the trait `…` is not implemented for `…` (E0277) (1.2%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.6%); cannot return a reference to a local variable: `…` is droppe… (0.5%); unsupported expression in constant (0.3%).
 
 <!-- /crate-priorities -->
 
