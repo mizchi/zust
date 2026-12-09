@@ -38,9 +38,9 @@ use the front end and the type checker without the code generator.
 Rules that hold across the crates:
 
 - No dependency points up. A check that needs the driver's view lives in zust-core, not in a lower crate.
-- zust-base, zust-ir and minclif use no crates.io dependency. They, and the modules `tests/selfhost.sh` lists (the lexer,
-  parser, `macro_rules!` expander, prelude selection, program tables, cache encoding), must stay within the Rust that
-  zustc compiles, because the self-host test compiles them with zustc.
+- zust-base, zust-ir and minclif use no crates.io dependency. They, and the modules `tests/selfhost.sh` lists (the linker
+  driver, the cache encoding), must stay within the Rust that zustc compiles, because the self-host test compiles them
+  with zustc. The syntax crate as a whole is to be self-hosted too (#1604).
 - Lower crates re-export what they build on (`zust_core::lexer`, `crate::fxhash` inside zust-syntax), because the
   self-host build puts every module of the compiler into one crate and the paths must resolve the same way there.
 - Each crate is measured by the KPIs in `bench/kpi_track.py` (instruction counts of `check -j 1`, builds, the LSP

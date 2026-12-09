@@ -148,8 +148,10 @@ probe を足す。
 tests/selfhost.sh
 ```
 
-zustc 自身のソースの一部 (lexer / prelude / link / macros / parse / 型推論 など) を zustc でコンパイルし、rustc で
-コンパイルしたものと出力が同じかを確かめる。
+zustc 自身のソースのうち外部クレートを使わない部分 (リンカの駆動、minclif バックエンド、キャッシュのエンコード) を
+zustc でコンパイルし、rustc でコンパイルしたものと出力が同じかを確かめる。CI が実行する
+(`.github/workflows/selfhost.yml`)。syntax クレートのモジュールはもうそうした部分に切り出せない。クレート全体を 1 つの
+ステップとして自己ホストするのは mizchi/zust#1604。
 
 ```bash
 tests/selfhost_compiler.sh

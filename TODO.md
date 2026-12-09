@@ -419,11 +419,8 @@ test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 m
 
 ## Tooling
 
-- `tests/selfhost.sh`: rustc builds every step's combined source, but zustc compiles only the `link` and `minclif`
-  steps (the script stops at `lexer`). zustc's own sources use what zustc does not support yet: the `lexer` step
-  stops at `Vec::partition_point` (lexer.rs), and `Option::get_or_insert` is still missing; maybe more behind these.
-  (`[u8]::starts_with`, `as_deref` on an `Option<Box<Vec<_>>>`, `str::get(..2)`, `String::ends_with` with a closure
-  and `std::process::Child`, which this list named before, work now.)
+- `tests/selfhost.sh` runs the `link`, `minclif` and `enc` steps, in CI. The steps that compiled slices of the syntax
+  crate are gone (its modules depend on one another now); self-hosting the whole syntax crate as one step is #1604.
   The `enc` step's own `main` stops at `"x".into()` in a struct literal with `..Default::default()`.
 - `tests/selfhost_compiler.sh --bootstrap-only` currently stops in stage 1. The combined source type-checks with
   rustc, but zustc reports E0434 on the `None` in the nested `ann` function in `ast_consteval.rs`.

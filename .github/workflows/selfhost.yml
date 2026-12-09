@@ -10,7 +10,8 @@ on:
       - crates/**
       - src/**
       - tests/minclif.rs
-      - tests/selfhost/build_minclif.py
+      - tests/selfhost/build_*.py
+      - tests/selfhost.sh
       - tests/selfhost_minclif.sh
   push:
     branches: [main]
@@ -22,7 +23,8 @@ on:
       - crates/**
       - src/**
       - tests/minclif.rs
-      - tests/selfhost/build_minclif.py
+      - tests/selfhost/build_*.py
+      - tests/selfhost.sh
       - tests/selfhost_minclif.sh
   workflow_dispatch:
 
@@ -47,5 +49,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build seed compiler
         run: time cargo build --locked --release --bin zustc
-      - name: Compile and test the self-hosted backend
-        run: time tests/selfhost_minclif.sh
+      # (selfhost.sh runs selfhost_minclif.sh, between its link and enc steps)
+      - name: Compile and test the self-hosted parts (link, minclif backend, enc)
+        run: time tests/selfhost.sh

@@ -32,6 +32,7 @@ while reading `macro_rules!` are kept in thread-locals and placed in the source 
 
 Tests: unit tests in the modules, `tests/parse.rs` (the parser against syn on zustc's own sources),
 `tests/macros_expand.rs` (the fast expander against the reference one), `tests/prep_inc.rs` and
-`tests/split_inc.rs` (the incremental preprocessing and split against the full ones), and `tests/selfhost.sh`.
+`tests/split_inc.rs` (the incremental preprocessing and split against the full ones), and `tests/selfhost.sh` (its
+`enc` step; the whole crate is to be self-hosted as one step, #1604).
 
 Depends on: zust-base, proc-macro2 (the self-host build uses `tests/selfhost/mini_pm2.rs` instead).
