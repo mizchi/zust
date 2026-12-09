@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796786817957,
+  "lastUpdate": 1796786831229,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -324061,6 +324061,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c77eb2ae2e237d07725478b9cb9c06bfbab77547"
         },
         "date": 1796786024290,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.788,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 86.957,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 58.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 86.764,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f01f213bae6592b612e3c5b5008fb9c4be34f15f",
+          "message": "selfhost.sh: keep the steps that still self-host, and run it in CI (#212) (#1605)\n\nThe steps that compiled slices of the syntax crate (lexer, prelude,\nmacros, parse, ast_closure, ast_types, ast_summary, program) had stopped\nbuilding even with rustc: the modules now depend on one another (lexer\nreaches 20 of the crate's modules through crate:: paths). Remove them and\ntheir build scripts; self-hosting the whole syntax crate as one step is\n#1604. The script keeps link, minclif and enc, which zustc builds to the\nsame output as rustc, builds only the zustc binary, and runs in the\nSelf-host workflow in place of selfhost_minclif.sh alone.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T03:00:26Z",
+          "tree_id": "cb9c23fc25e1dab80d22f32bdd03b94f767ecae1",
+          "url": "https://github.com/mizchi/zust/commit/f01f213bae6592b612e3c5b5008fb9c4be34f15f"
+        },
+        "date": 1796786823945,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
