@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-09 09:55 UTC on `ee79481`: 224 of 273 crates build (83.3% of their downloads); 425 errors in 38 packages.
+Survey of 2026-12-09 10:37 UTC on `018f58c`: 224 of 273 crates build (83.3% of their downloads); 415 errors in 38 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -32,7 +32,7 @@ Survey of 2026-12-09 09:55 UTC on `ee79481`: 224 of 273 crates build (83.3% of t
 | 9 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
 | 10 | cannot move out of `…`, which is behind a reference | none yet | 0.4% | 0 |
 | 11 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
-| 12 | calls on a value of an opaque type (`…`) reached in this form (a closure's resul… | none yet | 0.4% | 0 |
+| 12 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -44,11 +44,10 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.3% | 1 | E0277: std impls the prelude lacks, found as a bound |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
-| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.0% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
-| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.0% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
 No issue yet, the next to file: cannot subtract `…` from `…` (E0369) (2.4%); the trait `…` is not implemented for `…` (E0277) (1.2%); macro `…` is not supported (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.5%); cannot return a reference to a local variable: `…` is droppe… (0.5%).
