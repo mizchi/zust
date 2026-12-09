@@ -8115,6 +8115,9 @@ impl Cx<'_> {
                 segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos,
             });
             if self.parse_ty(&owner).ok() == Some(ty) {
+                if !self.prog.numeric_from_scopes.is_empty() && (ty.is_int() || ty.is_float()) {
+                    self.check_numeric_from_path(p)?;
+                }
                 let candidate = self.callee(func).map(|(id, _)| id).or_else(|| match ty {
                     Ty::Struct(sid) => self.prog.method(sid, "from"),
                     _ => None,
@@ -8280,6 +8283,9 @@ impl Cx<'_> {
                         // From::from(v); Ok(r)` in a fn returning `Result<Input, ()>` (untrusted's read_bytes, #316))
                         let target = expected.or_else(|| self.peek(c).filter(|&t| Some(t) != self.peek(x)));
                         if let Some(t) = target.filter(|&t| simple(t) && !self.prog.has_param(t)) {
+                            if (t.is_int() || t.is_float()) && !self.prog.user_traits.contains("From") && self.peek(x) == Some(t) {
+                                return self.expr_with_fixed_type(x, t);
+                            }
                             let n = format!("{}::from", self.ty_key(t));
                             let src = if self.trait_candidate(&n, "From").is_some() {
                                 Some(format!("<{} as From>::from", self.prog.tn(t)))
@@ -9003,9 +9009,13 @@ impl Cx<'_> {
 
     #[cold]
     pub(crate) fn check_numeric_from_path(&self, path: &crate::parse::Path) -> R<()> {
+        if !self.user_code {
+            return Ok(());
+        }
         let (line, column) = self.origin.diagnostic_pos(path.pos);
+        let line = crate::prep::hoisted_at(&self.prog.numeric_from_hoists, line as usize).map_or(line, |original| original as u32);
         if self.prog.ambiguous_number_from(path, &self.env, (line, column.saturating_sub(1))) {
-            return Err(self.at(path.pos, "multiple applicable items in scope (E0034)".into()));
+            return Err(format!("{line}:{column}: multiple applicable items in scope (E0034)"));
         }
         Ok(())
     }

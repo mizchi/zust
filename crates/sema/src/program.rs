@@ -1115,6 +1115,7 @@ pub struct Program {
     /// Numeric paths need disambiguation only if a program trait competes with the prelude's From.
     pub disambiguate_numeric_from: bool,
     pub numeric_from_scopes: Vec<crate::lexer::TraitScope>,
+    pub numeric_from_hoists: Vec<(usize, usize)>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
@@ -2966,6 +2967,7 @@ impl Program {
             own_last_line: 0,
             disambiguate_numeric_from: true,
             numeric_from_scopes: vec![],
+            numeric_from_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
@@ -16515,6 +16517,18 @@ impl Program {
     fn number_from_candidates(&self, name: &str) -> &[u32] {
         self.overloads.get(name).map(Vec::as_slice)
             .or_else(|| self.index.get(name).map(std::slice::from_ref)).unwrap_or_default()
+    }
+
+    /// Pick the standard conversion that matches a numeric From path used as a function value.
+    pub fn number_from_fn_value(&self, id: u32, expected: &FnTy) -> u32 {
+        if self.number_from_trait(id) != Some(true) {
+            return id;
+        }
+        let name = &self.names[id as usize];
+        self.number_from_candidates(name.split('#').next().unwrap_or(name)).iter().copied().find(|&candidate| {
+            let sig = &self.sigs[candidate as usize];
+            sig.ret == expected.ret && sig.params == expected.params && self.number_from_trait(candidate) == Some(true)
+        }).unwrap_or(id)
     }
 
     /// From is in the prelude and every numeric type has the reflexive From<T> for T.

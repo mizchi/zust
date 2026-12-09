@@ -5767,7 +5767,7 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
             return vec![];
         }
     }
-    resolve_trait_scopes(src, src_toks, root_module, &[], &[]).into_iter()
+    resolve_trait_scopes::<false>(src, src_toks, root_module, &[], &[]).into_iter()
         .map(|(start, end, traits)| (start.0, end.0, traits)).collect()
 }
 
@@ -5780,13 +5780,12 @@ pub fn selected_trait_scopes(
     if selected.is_empty() {
         return vec![];
     }
-    resolve_trait_scopes(src, tokens, root_module, crates, selected)
+    resolve_trait_scopes::<true>(src, tokens, root_module, crates, selected)
 }
 
-fn resolve_trait_scopes(
+fn resolve_trait_scopes<const LEXICAL: bool>(
     src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
 ) -> Vec<TraitScope> {
-    let lexical = !selected.is_empty();
     let s = src.as_bytes();
     let own;
     let toks: &[(u8, usize, usize)] = match src_toks {
@@ -5800,17 +5799,18 @@ fn resolve_trait_scopes(
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
     // (modules: path, opening `{`, closing `}`; as rename_module_collisions_fix finds them)
-    let mut mods: Vec<(Vec<Vec<u8>>, usize, usize)> = vec![];
+    let mut mods: Vec<(Vec<Vec<u8>>, usize, usize, bool)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![];
     // (traits: name, scope; usize::MAX is the root)
     let mut traits: Vec<(Vec<u8>, usize, bool)> = vec![];
+    let mut types: Vec<(Vec<u8>, usize, bool)> = vec![];
     let mut depth = 0i32;
     let mut k = 0;
     while k < toks.len() {
         if is_id(k, b"mod") && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') {
             let mut path = stack.last().map(|&(m, _)| mods[m].0.clone()).unwrap_or_default();
             path.push(tok(k + 1).to_vec());
-            mods.push((path, k + 2, usize::MAX));
+            mods.push((path, k + 2, usize::MAX, LEXICAL && pub_before(toks, s, k)));
             stack.push((mods.len() - 1, depth));
             depth += 1;
             k += 3;
@@ -5824,8 +5824,15 @@ fn resolve_trait_scopes(
                 let (m, _) = stack.pop().unwrap();
                 mods[m].2 = k;
             }
-        } else if is_id(k, b"trait") && k + 1 < toks.len() && toks[k + 1].0 == 0 && stack.last().map_or(!lexical || depth == 0, |&(_, d)| d + 1 == depth) {
-            traits.push((tok(k + 1).to_vec(), stack.last().map_or(usize::MAX, |&(m, _)| m), !lexical || pub_before(toks, s, k)));
+        } else if k + 1 < toks.len() && toks[k + 1].0 == 0
+            && stack.last().map_or(!LEXICAL || depth == 0, |&(_, d)| d + 1 == depth)
+        {
+            let scope = stack.last().map_or(usize::MAX, |&(m, _)| m);
+            if is_id(k, b"trait") {
+                traits.push((tok(k + 1).to_vec(), scope, !LEXICAL || pub_before(toks, s, k)));
+            } else if LEXICAL && toks[k].0 == 0 && matches!(tok(k), b"struct" | b"enum" | b"union" | b"type") {
+                types.push((tok(k + 1).to_vec(), scope, pub_before(toks, s, k)));
+            }
         }
         k += 1;
     }
@@ -5843,7 +5850,7 @@ fn resolve_trait_scopes(
     };
     let trait_key = |name: &[u8], module| {
         let collides = traits.iter().any(|(other, scope, _)| other == name && *scope != module);
-        if lexical {
+        if LEXICAL {
             let qualified = flat(module, name);
             if selected.contains(&qualified.as_str()) {
                 return Some(qualified);
@@ -5878,7 +5885,7 @@ fn resolve_trait_scopes(
     let root_path: Vec<Vec<u8>> = root_module.into_iter().map(|name| name.as_bytes().to_vec()).collect();
     let resolve = |from: usize, segs: &[Vec<u8>]| -> Option<usize> {
         let mut base: Vec<Vec<u8>> = if from == usize::MAX { vec![] } else { mods[from].0.clone() };
-        let crate_root = if lexical && base.first().is_some_and(|root| crates.iter().any(|name| name.as_bytes() == root)) {
+        let crate_root = if LEXICAL && base.first().is_some_and(|root| crates.iter().any(|name| name.as_bytes() == root)) {
             base[..1].to_vec()
         } else {
             root_path.clone()
@@ -5904,7 +5911,7 @@ fn resolve_trait_scopes(
             base.clone_from(&crate_root);
             base.extend(rest.iter().cloned());
             return mod_of_path(&base).or_else(|| {
-                if !lexical {
+                if !LEXICAL {
                     return None;
                 }
                 let (first, tail) = rest.split_first()?;
@@ -5947,7 +5954,7 @@ fn resolve_trait_scopes(
     let mut module = usize::MAX;
     let mut k = 0;
     while k < toks.len() {
-        if lexical && is_sym(k, b'{') {
+        if LEXICAL && is_sym(k, b'{') {
             if modules.peek().is_some_and(|(_, m)| m.1 == k) {
                 module = modules.next().unwrap().0;
                 scopes.push(module);
@@ -5957,7 +5964,7 @@ fn resolve_trait_scopes(
                 visible.push(Vec::new());
                 scopes.push(slot);
             }
-        } else if lexical && is_sym(k, b'}') && scopes.len() > 1 {
+        } else if LEXICAL && is_sym(k, b'}') && scopes.len() > 1 {
             let slot = scopes.pop().unwrap();
             if slot > root_slot {
                 blocks[slot - root_slot - 1].1 = k;
@@ -5965,7 +5972,7 @@ fn resolve_trait_scopes(
                 module = scopes.iter().rev().copied().find(|&scope| scope < root_slot).unwrap_or(usize::MAX);
             }
         } else if is_id(k, b"use") && (k + 1 == toks.len() || !is_sym(k + 1, b'<')) {
-            let (scope, module) = if lexical {
+            let (scope, module) = if LEXICAL {
                 (*scopes.last().unwrap(), module)
             } else {
                 let module = scope_of(k);
@@ -5977,7 +5984,7 @@ fn resolve_trait_scopes(
             }
             let mut items = vec![];
             use_walk(toks, s, k + 1, end, vec![], &mut items);
-            let public = !lexical || pub_before(toks, s, k);
+            let public = !LEXICAL || pub_before(toks, s, k);
             for (path, binding) in items {
                 let (path, name) = if binding == b"*" {
                     (path, b"*".to_vec())
@@ -5997,8 +6004,18 @@ fn resolve_trait_scopes(
         public || owner == usize::MAX || (from != usize::MAX && mods[from].0.starts_with(&mods[owner].0))
     };
     // Module aliases can also be introduced in a block or re-exported by another module.
-    type ModuleAlias = (usize, Vec<u8>, usize, bool);
+    #[derive(PartialEq, Eq)]
+    struct ModuleAlias {
+        scope: usize,
+        name: Vec<u8>,
+        target: usize,
+        public: bool,
+        glob: bool,
+    }
     let mut aliases: Vec<ModuleAlias> = Vec::new();
+    // Explicit imports of non-trait types can shadow traits from a glob.
+    type TypeImport = (usize, Vec<u8>, bool);
+    let mut type_imports: Vec<TypeImport> = Vec::new();
     let module_path = |module: usize| mods.get(module).map_or(&[][..], |m| m.0.as_slice());
     let child_module = |module, name: &[u8]| {
         let mut path = module_path(module).to_vec();
@@ -6006,9 +6023,9 @@ fn resolve_trait_scopes(
         mod_of_path(&path)
     };
     let module_binding = |aliases: &[ModuleAlias], from, module, name: &[u8]| {
-        child_module(module, name).or_else(|| aliases.iter().find_map(|(scope, binding, target, public)| {
-            (*scope == slot_of(module) && binding == name && accessible(from, module, *public)).then_some(*target)
-        }))
+        child_module(module, name).or_else(|| aliases.iter()
+            .filter(|alias| alias.scope == slot_of(module) && alias.name == name && accessible(from, module, alias.public))
+            .min_by_key(|alias| alias.glob).map(|alias| alias.target))
     };
     let imported_module = |aliases: &[ModuleAlias], import: &Import| {
         let walk = |module, path: &[Vec<u8>]| {
@@ -6017,8 +6034,8 @@ fn resolve_trait_scopes(
         let mut scope = import.scope;
         if let Some((first, rest)) = import.path.split_first() {
             loop {
-                if let Some((_, _, target, _)) = aliases.iter().find(|(slot, name, _, _)| *slot == scope && name == first) {
-                    return walk(*target, rest);
+                if let Some(alias) = aliases.iter().filter(|alias| alias.scope == scope && &alias.name == first).min_by_key(|alias| alias.glob) {
+                    return walk(alias.target, rest);
                 }
                 if scope <= root_slot {
                     break;
@@ -6037,28 +6054,51 @@ fn resolve_trait_scopes(
     // (scope, name, resolved trait, by a glob, public)
     let mut imported: Vec<(usize, Vec<u8>, String, bool, bool)> = vec![];
     // (a name a scope defines or imports by name shadows the same name from a glob: `use a::*; use b::M;` is b's M)
-    let named_in = |imported: &[(usize, Vec<u8>, String, bool, bool)], sc: usize, n: &[u8]| {
-        traits.iter().any(|(t, tsc, _)| slot_of(*tsc) == sc && t == n)
-            || imported.iter().any(|(isc, i, _, g, _)| *isc == sc && i == n && !g)
+    let named_in = |imported: &[(usize, Vec<u8>, String, bool, bool)], aliases: &[ModuleAlias], type_imports: &[TypeImport], sc, n: &[u8]| {
+        n != b"_" && (
+            traits.iter().any(|(t, tsc, _)| slot_of(*tsc) == sc && t == n)
+            || imported.iter().any(|(isc, i, _, glob, _)| *isc == sc && i == n && !glob)
+            || LEXICAL && (types.iter().any(|(name, scope, _)| slot_of(*scope) == sc && name == n)
+                || type_imports.iter().any(|(scope, name, _)| *scope == sc && name == n)
+                || aliases.iter().any(|alias| alias.scope == sc && alias.name == n && !alias.glob))
+        )
     };
     // Recompute bindings at each step to account for named imports that shadow a glob's bindings.
     let max_passes = (uses.len() + 1) * (traits.len() + 1) + 1;
     for _ in 0..max_passes {
         let mut next: Vec<(usize, Vec<u8>, String, bool, bool)> = vec![];
         let mut next_aliases = Vec::new();
+        let mut next_type_imports = Vec::new();
         for import in &uses {
-            let Some(m) = (if lexical { imported_module(&aliases, import) } else { resolve(import.module, &import.path) }) else { continue };
-            if lexical && !matches!(import.binding.as_slice(), b"*" | b"_") {
-                let target = module_binding(&aliases, import.module, m, &import.name);
-                if let Some(target) = target {
-                    next_aliases.push((import.scope, import.binding.clone(), target, import.public));
+            let Some(m) = (if LEXICAL { imported_module(&aliases, import) } else { resolve(import.module, &import.path) }) else { continue };
+            let glob = import.name == b"*";
+            if LEXICAL && glob {
+                let parent = module_path(m);
+                next_aliases.extend(mods.iter().enumerate().filter_map(|(target, (path, _, _, public))| {
+                    let [name] = path.strip_prefix(parent)? else { return None };
+                    accessible(import.module, m, *public).then(|| ModuleAlias {
+                        scope: import.scope, name: name.clone(), target, public: import.public, glob,
+                    })
+                }));
+                next_aliases.extend(aliases.iter().filter(|alias| {
+                    alias.scope == slot_of(m) && accessible(import.module, m, alias.public)
+                }).map(|alias| ModuleAlias {
+                    scope: import.scope, name: alias.name.clone(), target: alias.target, public: import.public, glob,
+                }));
+            } else if LEXICAL && import.binding != b"_" {
+                if let Some(target) = module_binding(&aliases, import.module, m, &import.name) {
+                    next_aliases.push(ModuleAlias { scope: import.scope, name: import.binding.clone(), target, public: import.public, glob });
+                } else if types.iter().any(|(name, scope, public)| *scope == m && name == &import.name && accessible(import.module, m, *public))
+                    || type_imports.iter().any(|(scope, name, public)| *scope == slot_of(m) && name == &import.name && accessible(import.module, m, *public))
+                {
+                    next_type_imports.push((import.scope, import.binding.clone(), import.public));
                 }
             }
-            let effective = || imported.iter().filter(|(scope, name, _, glob, public)| {
+            let effective = || imported.iter().filter(|(scope, name, _, from_glob, public)| {
                 *scope == slot_of(m) && accessible(import.module, m, *public)
-                    && !(*glob && named_in(&imported, *scope, name)) && name != b"_"
+                    && !(*from_glob && named_in(&imported, &aliases, &type_imports, *scope, name))
+                    && (name != b"_" || LEXICAL && glob)
             });
-            let glob = import.name == b"*";
             let found: Vec<(Vec<u8>, String)> = if glob {
                 let mut bindings = keys.iter().filter(|(_, sc, public, _)| *sc == m && accessible(import.module, m, *public))
                     .map(|(name, _, _, key)| (name.to_vec(), key.clone())).collect::<Vec<_>>();
@@ -6081,14 +6121,20 @@ fn resolve_trait_scopes(
                 }
             }
         }
-        if next == imported && next_aliases == aliases {
+        // A cycle of glob imports must not keep adding the same module binding.
+        next_aliases.sort_unstable_by(|a, b| {
+            (a.scope, &a.name, a.glob, a.target, a.public).cmp(&(b.scope, &b.name, b.glob, b.target, b.public))
+        });
+        next_aliases.dedup();
+        if next == imported && next_aliases == aliases && next_type_imports == type_imports {
             break;
         }
         imported = next;
         aliases = next_aliases;
+        type_imports = next_type_imports;
     }
     for (scope, name, key, glob, _) in &imported {
-        if !(*glob && named_in(&imported, *scope, name)) && !visible[*scope].contains(key) {
+        if !(*glob && named_in(&imported, &aliases, &type_imports, *scope, name)) && !visible[*scope].contains(key) {
             visible[*scope].push(key.clone());
         }
     }
@@ -6120,7 +6166,7 @@ fn resolve_trait_scopes(
         }
     }
     out.sort_by_key(|&(start, _, _)| start);
-    if lexical && out.iter().all(|(_, _, traits)| traits.is_empty()) {
+    if LEXICAL && out.iter().all(|(_, _, traits)| traits.is_empty()) {
         out.clear();
     }
     out

@@ -3010,15 +3010,25 @@ impl Session {
                     &tokens
                 }
             };
-            source_tokens.windows(3).any(|tokens| {
-                let word = |i: usize| &src0.as_bytes()[tokens[i].1..tokens[i].2];
-                word(0) == b"[" && word(1) == b"no_implicit_prelude" && word(2) == b"]"
+            source_tokens.iter().enumerate().any(|(i, &(_, start, end))| {
+                if &src0.as_bytes()[start..end] != b"#" {
+                    return false;
+                }
+                let mut words = source_tokens[i + 1..].iter().map(|&(_, start, end)| &src0.as_bytes()[start..end]);
+                let open = match words.next() {
+                    Some(b"!") => words.next(),
+                    word => word,
+                };
+                open == Some(b"[") && words.next() == Some(b"no_implicit_prelude") && words.next() == Some(b"]")
             })
         } else {
             false
         };
         if has_competing_numeric_from && !has_no_implicit_prelude {
             prog.numeric_from_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &competing_traits);
+            if !prog.numeric_from_scopes.is_empty() {
+                prog.numeric_from_hoists.clone_from(&marks);
+            }
         }
         prog.disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
         let own = if own_lines == 0 {
@@ -4110,6 +4120,7 @@ impl Session {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.numeric_from_scopes);
+            hash.add(&prog.numeric_from_hoists);
             hash.finish()
         });
         let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
@@ -16996,12 +17007,13 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.const_transmute_lints.is_empty() {
+        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.numeric_from_scope_key.is_none() {
             a.iface_fp
         } else {
             let mut h = KeyHasher::new();
             h.add(&a.iface_fp);
             h.add(&a.prog.const_transmute_lints);
+            h.add(&a.numeric_from_scope_key);
             h.finish() as u64
         };
         let mut old = match self.chk.take() {
