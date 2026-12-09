@@ -1130,6 +1130,7 @@ impl Cx<'_> {
         // view, try the concrete impl before a structurally matching generic one.
         let concrete = |id: &&u32| !self.prog.sigs[**id as usize].is_generic();
         let right = views(rt);
+        let mut rejected = None;
         for (xl, addl) in views(lt) {
             for &(xr, addr) in &right {
                 for &id in cands.iter().filter(concrete).chain(cands.iter().filter(|id| !concrete(id))) {
@@ -1142,15 +1143,25 @@ impl Cx<'_> {
                         continue;
                     }
                     let Some(targs) = sol.into_iter().collect::<Option<Vec<Ty>>>() else { continue; };
+                    // Bounds can refer to type arguments solved from either operand.
+                    let instance = match self.request_call_instance(id, targs) {
+                        Ok(instance) => instance,
+                        Err(error) => {
+                            rejected.get_or_insert(error);
+                            continue;
+                        }
+                    };
                     let la = if addl { self.addr_of_value(l, lt) } else { l };
                     let ra = if addr { self.addr_of_value(r, rt) } else { r };
-                    let name = self.prog.names[id as usize].clone();
-                    let v = self.call_named(&name, targs, &[(la, Ty::Ref(false, intern(xl))), (ra, Ty::Ref(false, intern(xr)))], span)?;
+                    let v = self.call_instance(instance, &[(la, Ty::Ref(false, intern(xl))), (ra, Ty::Ref(false, intern(xr)))], span)?;
                     return Ok(Some(v));
                 }
             }
         }
-        Ok(None)
+        match rejected {
+            Some(error) => err(span, error),
+            None => Ok(None),
+        }
     }
 
     /// Decides `<` and so on from partial_cmp's result code (-1 / 0 / 1, None is 2)
@@ -1261,18 +1272,34 @@ impl Cx<'_> {
         {
             return Some(rt);
         }
+        let infer_generic = !lt0.is_int() && super::p2_call::is_unsuffixed_int_lit(rhs);
         let mut found = None;
         for &id in cands {
             let sig = &self.prog.sigs[id as usize];
             let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else { continue };
-            if sig.is_generic() || self.prog.has_param(*pr) {
-                continue;
-            }
-            if (*ps == lt || *ps == lt0) && fits(*pr, rhs) {
-                if found.is_some_and(|f| f != *pr) {
+            let hint = if sig.is_generic() {
+                if !infer_generic || !pr.is_int() && !self.prog.has_param(*pr) {
+                    continue;
+                }
+                // A bound on the impl's receiver can rule out an otherwise matching integer RHS.
+                std::iter::once(lt).chain((lt0 != lt).then_some(lt0)).find_map(|lhs| {
+                    let mut solution = vec![None; sig.generics.len()];
+                    if !self.prog.match_ty_exact(*ps, lhs, &mut solution) || !self.prog.impl_sized_args_fit(id, &solution) {
+                        return None;
+                    }
+                    let args = solution.into_iter().collect::<Option<Vec<_>>>()?;
+                    let hint = self.prog.subst(*pr, &args);
+                    (hint.is_int() && self.prog.impl_bounds_hold(id, lhs)
+                        && self.prog.fn_pred_error(id, &args).is_none()).then_some(hint)
+                })
+            } else {
+                (!self.prog.has_param(*pr) && (*ps == lt || *ps == lt0) && fits(*pr, rhs)).then_some(*pr)
+            };
+            if let Some(hint) = hint {
+                if found.is_some_and(|prior| prior != hint) {
                     return None;
                 }
-                found = Some(*pr);
+                found = Some(hint);
             }
         }
         found
@@ -1785,6 +1812,8 @@ impl Cx<'_> {
 
         let mut result_ty: Option<Ty> = None;
         let mut param: Option<Value> = None;
+        // (the `&str` / `&[T]` both branches are coerced to, as for a match's arms)
+        let expected = expected.or_else(|| else_branch.as_ref().and_then(|_| self.branch_common(e)));
 
         self.b.switch_to_block(then_blk);
         let kv0 = self.known_var.clone();
@@ -1823,6 +1852,14 @@ impl Cx<'_> {
             None => Ok((None, Ty::Never)),
             Some(t) => Ok((param, t)),
         }
+    }
+
+    /// The `&str` / `&[T]` the type inference gave a match or an `if` whose branches are of it and of a shared
+    /// reference to its std owner (`Some(s) => s` with `s: &Arc<str>` beside `None => "none"`, rustc's CoerceMany):
+    /// what each branch is coerced to, the first one too
+    pub(crate) fn branch_common(&self, e: &Expr) -> Option<Ty> {
+        // (the inference's own record of the expression, not peek's: it is asked of every if and match)
+        self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str | Ty::Slice(_))))
     }
 
     pub(crate) fn finish_arm(

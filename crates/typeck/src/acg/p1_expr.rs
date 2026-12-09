@@ -1839,7 +1839,7 @@ impl Cx<'_> {
                     None => self.block(b, expected),
                 };
                 self.bk.block_hint = None;
-                self.bk.block_hint_np = false;
+                self.bk.block_hint_lbl = None;
                 self.unsafe_ok -= *uns as u32;
                 self.bk_use_block_value(b, e);
                 r
@@ -2402,6 +2402,7 @@ impl Cx<'_> {
                     self.b.ins().trap(TrapCode::unwrap_user(1));
                 }
                 self.b.switch_to_block(exit);
+                self.bk_use_breaks(exit, lbody as *const crate::parse::Block as usize, borrowck::pos(e));
                 if lp.breaks == 0 {
                     // A loop without break returns no value (its type is !)
                     return Ok((None, Ty::Never));
@@ -2438,19 +2439,41 @@ impl Cx<'_> {
                 let mut args = vec![];
                 if let Some(e) = value {
                     let want = self.loops[li].val;
-                    // (Cx::loop_hints: until a value gives the type)
+                    // (Cx::loop_hints: until a value gives the type; one that diverges gives none, `break 'a panic!()`)
                     let brk = self.loops[li].brk;
-                    let h = self.loop_hints.iter().rposition(|(b, _)| *b == brk).map(|i| {
-                        let a = self.loop_hints[i].1;
-                        if !borrowck::gives_no_type(e, Ty::Unit) {
-                            self.loop_hints.remove(i);
+                    let h = self.loop_hints.iter().rfind(|(b, _)| *b == brk).map(|x| x.1);
+                    // (a `break`'s value is no extending expression: a temporary its `&` borrows is dropped at the
+                    // `break`, `let o = loop { break &String::new(); };` used after is E0716)
+                    let (st0, dr0) = (self.bk.stmt_temps.len(), self.bk.direct.len());
+                    if self.bk_on() {
+                        match strip_paren(e) {
+                            x @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) => {
+                                borrowck::direct_temps(self.prog, x, &mut self.bk.direct)
+                            }
+                            _ => borrowck::direct_ref(self.prog, e, &mut self.bk.direct),
                         }
-                        a
-                    });
+                    }
                     self.bk_give_hint(&h);
-                    let (v, t) = self.expr(e, want)?;
+                    let r = self.expr(e, want);
+                    self.bk.direct.truncate(dr0);
+                    let (v, t) = r?;
                     if t == Ty::Never {
                         return Ok((None, Ty::Never));
+                    }
+                    // (what it borrows is held until the value is stored, after the locals of the scopes left are
+                    // gone: `let o = loop { let s = ..; break &s; };` is E0597)
+                    let depth = self.loops[li].depth;
+                    self.bk_break_value(brk, depth, e, t);
+                    if self.bk_on() && self.bk.stmt_temps.len() > st0 {
+                        let sp = err_pos(e);
+                        for id in self.bk.stmt_temps[st0..].to_vec() {
+                            self.bk_ev(borrowck::Ev::Dead(id, sp));
+                        }
+                    }
+                    if h.is_some() && !borrowck::gives_no_type(e, t) {
+                        if let Some(i) = self.loop_hints.iter().rposition(|(b, _)| *b == brk) {
+                            self.loop_hints.remove(i);
+                        }
                     }
                     match want {
                         Some(w) => self.same(SP, t, w)?,
@@ -4769,6 +4792,25 @@ impl Cx<'_> {
                     // body only reads as a value (`o.map(|i| &s[i..end])` with `end: usize`))
                     for ln in ls {
                         let Some(lo) = self.bk.loans.get(ln as usize) else { continue };
+                        // (one used only as the receiver of calls whose value goes nowhere, with arguments that cannot be
+                        // given a borrow: the closure's value is made of none of it, also through a reference (`this.used`
+                        // of `this: &mut G`, captured as `(*this).used`))
+                        if lo.capture {
+                            let fields = lo.place.proj.iter().skip_while(|x| matches!(x, borrowck::Proj::Deref(_)));
+                            if fields.clone().all(|x| matches!(x, borrowck::Proj::Field(_)))
+                                && let Some(l) = self.bk.locals.get(lo.place.local as usize)
+                            {
+                                let fs: Vec<String> = fields.filter_map(|x| match x {
+                                    borrowck::Proj::Field(f) => Some(f.clone()),
+                                    _ => None,
+                                }).collect();
+                                let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                if place.is_some_and(|place| crate::ast_closure::capture_discarded_calls_only(c, &name, &fs, &|call| self.bk_receiver_apart(call, place, fs.len()))) {
+                                    self.bk.confined.insert(ln, sid);
+                                    continue;
+                                }
+                            }
+                        }
                         // (or of a field of a local, edition 2021's disjoint capture: `Cursor { s: self.s, .. }` with
                         // `self: Cursor<'a>` and `s: &'a [u8]`)
                         if !lo.capture || !lo.place.proj.iter().all(|x| matches!(x, borrowck::Proj::Field(_))) {
@@ -5987,6 +6029,15 @@ impl Cx<'_> {
                 let result = self.call_fn(id, Some((fat, receiver)), &args, tf, expected, SP);
                 self.bk_call_temps_end(first_temp);
                 return result;
+            }
+            // (a `&mut dyn Iterator`'s adapter takes a reborrow of the reference, the object left where it is)
+            if matches!(ty, Ty::Ref(true, _)) {
+                if self.bk_on() {
+                    self.bk_mut_use(recv);
+                }
+                let tmp = self.temp_fresh(ty);
+                self.copy(tmp, fat, ty);
+                return self.call_fn(id, Some((tmp, ty)), &args, tf, expected, SP);
             }
             let tmp = self.consume_dyn_box(recv, fat, ty, recv_temp)?;
             return self.call_fn(id, Some((tmp, ty)), &args, tf, expected, SP);
@@ -8064,6 +8115,9 @@ impl Cx<'_> {
                 segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos,
             });
             if self.parse_ty(&owner).ok() == Some(ty) {
+                if !self.prog.numeric_from_scopes.is_empty() && (ty.is_int() || ty.is_float()) {
+                    self.check_numeric_from_path(p)?;
+                }
                 let candidate = self.callee(func).map(|(id, _)| id).or_else(|| match ty {
                     Ty::Struct(sid) => self.prog.method(sid, "from"),
                     _ => None,
@@ -8229,6 +8283,9 @@ impl Cx<'_> {
                         // From::from(v); Ok(r)` in a fn returning `Result<Input, ()>` (untrusted's read_bytes, #316))
                         let target = expected.or_else(|| self.peek(c).filter(|&t| Some(t) != self.peek(x)));
                         if let Some(t) = target.filter(|&t| simple(t) && !self.prog.has_param(t)) {
+                            if (t.is_int() || t.is_float()) && !self.prog.user_traits.contains("From") && self.peek(x) == Some(t) {
+                                return self.expr_with_fixed_type(x, t);
+                            }
                             let n = format!("{}::from", self.ty_key(t));
                             let src = if self.trait_candidate(&n, "From").is_some() {
                                 Some(format!("<{} as From>::from", self.prog.tn(t)))
@@ -8239,7 +8296,8 @@ impl Cx<'_> {
                                 if !crate::program::prim_from(a, t) {
                                     return err(SP, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(a), self.prog.tn(t)));
                                 }
-                                Some(format!("{}::from", self.prog.tn(t)))
+                                let cast = self.keep_expr(Expr::Cast(Box::new(x.clone()), ty_named(&self.prog.tn(t))));
+                                return self.expr(cast, expected);
                             } else if self.no_trait_method(&n) {
                                 Some(format!("{}::from", self.prog.tn(t)))
                             } else {
@@ -8260,6 +8318,9 @@ impl Cx<'_> {
             if let [ts, m] = p.segs.as_slice() {
                 if m.name == "from" && ts.args.is_empty() && m.args.is_empty() {
                     if let Some(t) = Ty::prim(&ts.name).filter(|t| t.is_int() || t.is_float()) {
+                        if !self.prog.numeric_from_scopes.is_empty() {
+                            self.check_numeric_from_path(p)?;
+                        }
                         // (the program's own `from` of the number is one of another trait's; its `impl From<J> for f64`
                         // leaves the numbers' widening `from`)
                         // (and beside a program trait's `from` that std's From takes the path from, #318: the same
@@ -8944,6 +9005,19 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         r
+    }
+
+    #[cold]
+    pub(crate) fn check_numeric_from_path(&self, path: &crate::parse::Path) -> R<()> {
+        if !self.user_code {
+            return Ok(());
+        }
+        let (line, column) = self.origin.diagnostic_pos(path.pos);
+        let line = crate::prep::hoisted_at(&self.prog.numeric_from_hoists, line as usize).map_or(line, |original| original as u32);
+        if self.prog.ambiguous_number_from(path, &self.env, (line, column.saturating_sub(1))) {
+            return Err(format!("{line}:{column}: multiple applicable items in scope (E0034)"));
+        }
+        Ok(())
     }
 }
 

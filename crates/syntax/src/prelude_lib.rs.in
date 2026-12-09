@@ -2164,6 +2164,69 @@ fn __exr_slice_split<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __Slic
     __SliceSplit { rest: s, pred, done: false }
 }
 
+// `s.split_inclusive(pred)`: each piece keeps the element that ends it (std's SplitInclusive)
+pub struct __SliceSplitInclusive<'a, T, F> {
+    rest: &'a [T],
+    pred: F,
+    done: bool,
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> Iterator for __SliceSplitInclusive<'a, T, F> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        if self.done {
+            return None;
+        }
+        let rest = self.rest;
+        let mut index = 0;
+        while index < rest.len() {
+            if (self.pred)(&rest[index]) {
+                break;
+            }
+            index += 1;
+        }
+        let end = if index < rest.len() { index + 1 } else { rest.len() };
+        if end == rest.len() {
+            self.done = true;
+        }
+        self.rest = &rest[end..];
+        Some(&rest[..end])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done { (0, Some(0)) } else { (1, Some(core::cmp::max(1, self.rest.len()))) }
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> DoubleEndedIterator for __SliceSplitInclusive<'a, T, F> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        if self.done {
+            return None;
+        }
+        let rest = self.rest;
+        // (the last element ends the last piece whatever it is: look for an earlier end)
+        let mut start = if rest.is_empty() { 0 } else { rest.len() - 1 };
+        while start != 0 {
+            if (self.pred)(&rest[start - 1]) {
+                break;
+            }
+            start -= 1;
+        }
+        if start == 0 {
+            self.done = true;
+        }
+        self.rest = &rest[..start];
+        Some(&rest[start..])
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> FusedIterator for __SliceSplitInclusive<'a, T, F> {}
+
+fn __exr_slice_split_inclusive<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __SliceSplitInclusive<'a, T, F> {
+    __SliceSplitInclusive { rest: s, pred, done: s.is_empty() }
+}
+
 pub struct __SliceRSplit<'a, T, F> {
     split: __SliceSplit<'a, T, F>,
 }
@@ -4146,6 +4209,10 @@ pub trait Iterator {
                 _ => return false,
             }
         }
+    }
+    // (`a.to_lowercase().ne(b.to_lowercase())` (nom): the negation of eq)
+    fn ne<I: Iterator>(self, other: I) -> bool {
+        !self.eq(other)
     }
     // 終わったら最初から (元のイテレータを複製しておく)
     fn cycle(self) -> Cycle<Self> {
@@ -8517,6 +8584,10 @@ struct __IoCustom {
     dbg: String,
     // (`io::Error::from(kind)`'s: std's `Kind(..)`, whose message is the kind's description)
     simple: bool,
+    // (`io::Error::new`'s payload itself, boxed (never freed, as the rest), and its type: `downcast` moves it out, once,
+    // the copies of the error sharing it; 0 for the others, and once taken)
+    val: usize,
+    tid: Option<TypeId>,
 }
 
 unsafe extern "C" {
@@ -8700,7 +8771,8 @@ impl IoError {
     pub fn new<E: Display + Debug>(kind: ErrorKind, error: E) -> IoError {
         let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
         unsafe {
-            p.write(__IoCustom { kind: format!("{:?}", kind), msg: format!("{}", error), dbg: format!("{:?}", error), simple: false });
+            let (msg, dbg) = (format!("{}", error), format!("{:?}", error));
+            p.write(__IoCustom { kind: format!("{:?}", kind), msg: msg, dbg: dbg, simple: false, val: Box::into_raw(Box::new(error)) as usize, tid: Some(TypeId::of::<E>()) });
         }
         // (code 4 marks a custom Interrupted, which a read loop retries as std's does by kind: the rest of a custom
         // error is its payload's)
@@ -8708,6 +8780,20 @@ impl IoError {
     }
     pub fn other<E: Display + Debug>(error: E) -> IoError {
         IoError::new(ErrorKind::Other, error)
+    }
+    // (`io::Error::new(kind, e)`'s e, where it is an E: quick-xml's `error.downcast::<EncodingError>()`)
+    pub fn downcast<E: Error + Send + Sync + 'static>(self) -> Result<E, IoError> {
+        if self.cx != 0 {
+            let c = self.cx as *mut __IoCustom;
+            unsafe {
+                if (*c).val != 0 && (*c).tid == Some(TypeId::of::<E>()) {
+                    let v = (*c).val as *mut E;
+                    (*c).val = 0;
+                    return Ok(v.read());
+                }
+            }
+        }
+        Err(self)
     }
     fn __custom(&self) -> &__IoCustom {
         unsafe { &*(self.cx as *const __IoCustom) }
@@ -8844,7 +8930,7 @@ impl From<ErrorKind> for IoError {
         let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
         let msg = __exr_io_kind_desc::<()>(name.as_str()).to_string();
         unsafe {
-            p.write(__IoCustom { kind: name, msg: msg, dbg: String::new(), simple: true });
+            p.write(__IoCustom { kind: name, msg: msg, dbg: String::new(), simple: true, val: 0, tid: None });
             if i < 64 {
                 __EXR_IO_KINDS[i] = p as usize;
             }
@@ -11196,6 +11282,22 @@ impl __AsBytes for PathBuf {
         self.s.as_bytes()
     }
 }
+// (std's `AsRef<OsStr>` / `AsRef<Path>` of a shared or boxed str: cc's `Arc<OsStr>` env values)
+impl __AsPathStr for Arc<str> {
+    fn __as_path_str(&self) -> &str {
+        &**self
+    }
+}
+impl __AsPathStr for Rc<str> {
+    fn __as_path_str(&self) -> &str {
+        &**self
+    }
+}
+impl __AsPathStr for Box<str> {
+    fn __as_path_str(&self) -> &str {
+        &**self
+    }
+}
 
 // `Path::new(s)`: 同じ文字列
 pub fn __exr_path_new<P: __AsPathStr>(p: &P) -> &str {
@@ -11210,6 +11312,11 @@ pub unsafe fn __exr_os_from_bytes(b: &[u8]) -> &str {
 // `OsStr::from_bytes(b)` (std::os::unix::ffi::OsStrExt's): the same, safe as std's is
 pub fn __exr_os_str_of_bytes(b: &[u8]) -> &str {
     unsafe { core::str::from_utf8_unchecked(b) }
+}
+
+// `OsStrExt::as_bytes(s)` (std::os::unix::ffi's, by the trait's path): the text's bytes
+pub fn __exr_os_str_as_bytes(s: &str) -> &[u8] {
+    s.as_bytes()
 }
 
 unsafe extern "C" {
@@ -11970,6 +12077,38 @@ impl Debug for __Child {
     }
 }
 
+pub struct CommandArgs<'a> {
+    args: &'a [String],
+    i: usize,
+}
+
+impl<'a> Iterator for CommandArgs<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        if self.i < self.args.len() {
+            self.i += 1;
+            Some(self.args[self.i - 1].as_str())
+        } else {
+            None
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.args.len() - self.i, Some(self.args.len() - self.i))
+    }
+}
+
+impl<'a> ExactSizeIterator for CommandArgs<'a> {
+    fn len(&self) -> usize {
+        self.args.len() - self.i
+    }
+}
+
+impl<'a> CommandArgs<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.i == self.args.len()
+    }
+}
+
 impl Drop for Command {
     fn drop(&mut self) {
         for k in 0..3 {
@@ -12070,6 +12209,10 @@ impl Command {
     }
     pub fn get_program(&self) -> &str {
         self.prog.as_str()
+    }
+    // (std's `CommandArgs`: the arguments given, without the program)
+    pub fn get_args(&self) -> CommandArgs<'_> {
+        CommandArgs { args: self.args.as_slice(), i: 0 }
     }
     pub fn get_current_dir(&self) -> Option<&str> {
         match &self.__cwd {
@@ -22477,6 +22620,13 @@ impl<T> Debug for DqIter<T> {
 }
 
 impl<T> DqIter<T> {
+    // (std's ExactSizeIterator: the elements still to come, after next and next_back alike)
+    pub fn len(&self) -> usize {
+        self.n - self.i
+    }
+    pub fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.n - self.i, Some(self.n - self.i))
+    }
     pub fn next_back(&mut self) -> Option<&T> {
         if self.i < self.n {
             self.n -= 1;
@@ -22506,6 +22656,13 @@ impl<T> Iterator for DqIterMut<T> {
 }
 
 impl<T> DqIterMut<T> {
+    // (std's ExactSizeIterator: the elements still to come, after next and next_back alike)
+    pub fn len(&self) -> usize {
+        self.n - self.i
+    }
+    pub fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.n - self.i, Some(self.n - self.i))
+    }
     pub fn next_back(&mut self) -> Option<&mut T> {
         if self.i < self.n {
             self.n -= 1;
@@ -26771,7 +26928,7 @@ fn __exr_resolve<G>(host: &str, port: u16) -> Result<Vec<SocketAddr>, IoError> {
         dbg.push_str("\"");
         let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
         unsafe {
-            p.write(__IoCustom { kind: String::from("Uncategorized"), msg: msg, dbg: dbg, simple: false });
+            p.write(__IoCustom { kind: String::from("Uncategorized"), msg: msg, dbg: dbg, simple: false, val: 0, tid: None });
         }
         return Err(IoError { code: 0, os: false, cx: p as usize });
     }

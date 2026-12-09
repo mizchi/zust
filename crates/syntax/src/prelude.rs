@@ -2677,6 +2677,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("from_bytes") && sc.has("OsStr") {
         need.insert("__exr_os_str_of_bytes");
     }
+    if sc.has("OsStrExt") && type_function_path(&sc, "OsStrExt", "as_bytes") {
+        need.insert("__exr_os_str_as_bytes");
+    }
     if sc.has("create_dir_all") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
@@ -2702,6 +2705,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         if need.contains("ancestors") || need.contains("Ancestors") {
             need.extend(["ancestors", "Ancestors", "parent", "FusedIterator"]);
+        }
+        if need.contains("get_args") || need.contains("CommandArgs") {
+            need.extend(["CommandArgs", "ExactSizeIterator", "len"]);
         }
         if sc.has("to_owned") {
             need.insert("to_path_buf");
@@ -2798,11 +2804,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("into_iter");
     }
     // (`for (k, v) in m` with m: `&mut HashMap<K, V>`, or `for (k, v) in &mut m`: the loop calls the map's
-    // `iter_mut`, which no word of the source names; so does `for x in &mut d` of a VecDeque)
+    // `iter_mut`, which no word of the source names; so does `for x in &mut d` of a VecDeque, and `in &mut(d)`)
     // (nor `v.into_iter()` with v: `&mut Vec<T>` or `&mut [T]`, which is its `iter_mut`)
     if (need.contains("HashMap") || need.contains("BTreeMap") || need.contains("VecDeque"))
         && sc.has("for")
-        && (sc.has("in &mut ") || sc.has("mut HashMap") || sc.has("mut BTreeMap") || sc.has("mut VecDeque"))
+        && (sc.has("in &mut ") || sc.has("in &mut(") || sc.has("mut HashMap") || sc.has("mut BTreeMap") || sc.has("mut VecDeque"))
         || sc.has("into_iter") && (sc.has("mut Vec") || sc.has("mut ["))
     {
         need.insert("iter_mut");
@@ -2932,6 +2938,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (a helper giving a String: the String it is, and its `&*s` / `as_str` (`&*NAME.to_ascii_lowercase()`))
     if found.iter().any(|f| matches!(*f, "__exr_str_to_ascii_lowercase" | "__exr_str_to_ascii_uppercase" | "__exr_str_to_lowercase" | "__exr_str_to_uppercase")) {
         need.extend(["String", "as_str"]);
+    }
+    // (a str method of a String that String has not (`s.trim()`, `s.split(',')`): acg calls it on `s.as_str()`, which
+    // nothing else may need in a program that formats nothing)
+    if need.contains("String")
+        && (found.iter().any(|f| f.starts_with("__exr_str_"))
+            || ["split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains", "find", "chars"].iter().any(|n| need.contains(*n)))
+    {
+        need.insert("as_str");
     }
     need.extend(found);
     if iter_helper {
@@ -3103,6 +3117,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_at_mut", "__exr_slice_split_at_mut"),
         ("split", "__exr_slice_split"),
         ("rsplit", "__exr_slice_rsplit"),
+        ("split_inclusive", "__exr_slice_split_inclusive"),
         ("split_mut", "__exr_slice_split_mut"),
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),

@@ -254,8 +254,9 @@ pub struct Bk {
     /// The hint (exp_hint, with its hint_ann_next) of the block being lowered: its tail is such an initializer too
     /// (`let o = { Some(v) };`, an if's branch, a match's arm). Taken by block_stmts
     pub block_hint: Option<Option<Ty>>,
-    /// With block_hint: not for a `&mut` place at the tail (a labeled block's `break 'a w` gave its type first)
-    pub block_hint_np: bool,
+    /// With block_hint, the block's own label's exit (a labeled block): its tail gets the hint while the block's
+    /// Cx::loop_hints entry is there (no `break 'a w` before it gave the type it is coerced to)
+    pub block_hint_lbl: Option<Block>,
     /// The place the pattern being bound matches (the scrutinee, then its parts)
     pub pat_path: Option<BPlace>,
     /// The method call an operator was rewritten to (its address)
@@ -306,6 +307,10 @@ pub struct Bk {
     /// A block's value that holds what one of its locals holds (`{ let y = &x; y }`): a hidden local made at its tail,
     /// while its locals live, which stands for it after (its direct sources, as the block's names are gone then)
     pub block_val: HashMap<usize, u32>,
+    /// The values of `break v`s that hold loans (by the exit they jump to), each a hidden local made at the
+    /// `break`, while the locals of the scopes it leaves live, and read after the loop or labeled block (the
+    /// store of its value: `let o = loop { let s = ..; break &s; };` is E0597, as block_val)
+    pub brk_vals: Vec<(Block, u32)>,
     /// The block a statement discards (`{ .. };`, its address): its value is not used after it
     pub stmt_block: usize,
     /// Loan made for an expression (`&x`: the address of x; `x.m()` with a borrowed receiver: of the call)
@@ -1429,6 +1434,9 @@ struct State {
     dead: Vec<u32>,
     /// Loans stored behind a reference the function was given (`*x = &local`): they outlive the function
     escaped: Vec<u32>,
+    /// Locals that went out of scope on some path here and are not bound again yet (sorted): a binding of one is a
+    /// new variable of a loop's next iteration
+    ended: Vec<u32>,
 }
 
 fn add_sorted(v: &mut Vec<u32>, x: u32) -> bool {
@@ -1455,6 +1463,9 @@ impl State {
         }
         for &x in &o.escaped {
             ch |= add_sorted(&mut self.escaped, x);
+        }
+        for &x in &o.ended {
+            ch |= add_sorted(&mut self.ended, x);
         }
         for m in &o.moved {
             if !self.moved.iter().any(|x| x.place == m.place && x.uninit == m.uninit) {
@@ -2157,8 +2168,16 @@ impl Bk {
                         st.inited.push(*l);
                         st.inited.sort_unstable();
                     }
-                    // (what it holds through the regions of its type stays: NLL's liveness is of the variable)
-                    let kept = self.region_held(st, *l);
+                    // (what it holds through the regions of its type stays: NLL's liveness is of the variable. Not a
+                    // loan of a local already gone where the local went out of scope before, a binding again on a
+                    // loop's back edge: the new variable's region has points only where its new value is live
+                    // (schemars' `for mut segment in ..` with `let replaced: String; .. segment = &replaced;` in the
+                    // body, `segment` bound again))
+                    let mut kept = self.region_held(st, *l);
+                    if let Ok(k) = st.ended.binary_search(l) {
+                        st.ended.remove(k);
+                        kept.retain(|ln| st.dead.binary_search(ln).is_err());
+                    }
                     st.holds.retain(|h| h.0 != *l);
                     if !kept.is_empty() {
                         st.set_holds(*l, kept);
@@ -2168,6 +2187,10 @@ impl Bk {
                     st.dead.retain(|&ln| self.loans[ln as usize].place.local != *l);
                 }
                 Ev::Dead(l, sp) => {
+                    // (only a local that may hold loans through its regions: of no other does a binding again keep any)
+                    if self.held_by.iter().any(|h| h.1.contains(l)) {
+                        add_sorted(&mut st.ended, *l);
+                    }
                     for (ln, lo) in self.loans.iter().enumerate() {
                         // (a borrow through a `&mut` field of the `Drop` value going away: gone with it, for a local
                         // that takes it after (`let r = { let s = S(&mut x); &mut *s.0 };`, E0713 at the Keep))
@@ -4332,6 +4355,30 @@ impl Cx<'_> {
         self.bk.discard_temps.push(id);
     }
 
+    /// What e's value holds directly (bk_direct), and what the reference locals it reborrows through hold: the loan of
+    /// `*s` that `s.as_str()`, `s.first()` or `&s[..]` makes with s: `&String` is rooted at s, not at what s points to,
+    /// which a reborrow keeps borrowed as long as it is used (`let o = loop { let t = ..; let s = &t; break s.as_str();
+    /// };` is E0597, and with `let s = &mut t;` `break s.as_mut_str()` too). (Not through the hidden receiver of a
+    /// lowered `drain(..)` (`self.bindings.drain(..)`): its `&mut` borrow ends where the drain is collected, which the
+    /// collecting call takes out of what it holds, not out of a block's value)
+    pub(crate) fn bk_direct_through(&self, e: &Expr, out: &mut Vec<Src>) {
+        let n0 = out.len();
+        self.bk_direct(e, out);
+        for k in n0..out.len() {
+            let Src::Loan(l) = out[k] else { continue };
+            let p = &self.bk.loans[l as usize].place;
+            let local = &self.bk.locals[p.local as usize];
+            let through = p.proj.iter().any(|x| matches!(x, Proj::Shr))
+                || p.proj.iter().any(|x| matches!(x, Proj::Deref(false))) && local.name != "__exr_drain_recv";
+            if through && local.refs {
+                let s = Src::Local(p.local);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+
     /// The tail e of the block blk, whose value (of type t) may hold references: what it holds directly through the
     /// block's locals is kept in a hidden local, which lives with the enclosing block's locals and stands for the
     /// block's value after it (bk_direct): `let r = { let x = 1; let y = &x; y };` used after is E0597
@@ -4340,7 +4387,7 @@ impl Cx<'_> {
             return;
         }
         let mut d = vec![];
-        self.bk_direct(e, &mut d);
+        self.bk_direct_through(e, &mut d);
         if d.is_empty() {
             return;
         }
@@ -4351,6 +4398,42 @@ impl Cx<'_> {
         self.bk_ev(Ev::Def(id, d));
         self.bk.block_val.insert(blk as *const crate::parse::Block as usize, id);
         self.bk.scope_temps.push((self.scopes.len().saturating_sub(2), id));
+    }
+
+    /// A `break e` out of the loop or labeled block whose exit is brk and whose scopes start at depth: what e
+    /// borrows directly is held by a hidden local of the enclosing scope until the value is stored (Bk::brk_vals)
+    pub(crate) fn bk_break_value(&mut self, brk: Block, depth: usize, e: &Expr, t: Ty) {
+        if !self.bk_on() || self.bk.level < 2 || !self.bk_ty(t).1 {
+            return;
+        }
+        let mut d = vec![];
+        self.bk_direct_through(e, &mut d);
+        if d.is_empty() {
+            return;
+        }
+        let id = self.bk.locals.len() as u32;
+        let (copy, refs) = self.bk_ty(t);
+        self.bk.locals.push(Local { name: TEMP.to_string(), ty: t, copy, refs, mutable: Some(true), decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
+        self.bk_ev(Ev::Def(id, d));
+        self.bk.brk_vals.push((brk, id));
+        self.bk.scope_temps.push((depth.saturating_sub(1), id));
+    }
+
+    /// After the loop or labeled block whose exit is brk (its body block at key): its value is stored unless a
+    /// statement discards it (Bk::stmt_block), which reads the values of its `break`s (bk_break_value)
+    pub(crate) fn bk_use_breaks(&mut self, brk: Block, key: usize, sp: Sp) {
+        if !self.bk_on() || !self.bk.brk_vals.iter().any(|x| x.0 == brk) {
+            return;
+        }
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bk.brk_vals).into_iter().partition(|x| x.0 == brk);
+        self.bk.brk_vals = rest;
+        if self.bk.stmt_block == key {
+            return;
+        }
+        for (_, local) in mine {
+            self.bk_ev(Ev::Acc(BPlace { local, proj: vec![] }, Acc::Read, sp));
+        }
     }
 
     /// A temporary of type t that holds what srcs borrow and whose drop may use it: a hidden local of the statement,
@@ -5005,6 +5088,43 @@ impl Cx<'_> {
                 || !has_refs(self.prog, receiver, 0),
                 |regions| regions.slots.first().and_then(|codes| codes.first()) == Some(&crate::types::R_ELIDED),
             )
+    }
+
+    /// Whether no argument of the method call `recv.m(..)` can be given the borrow of its receiver: the method its
+    /// receiver's type has (the capture's place, of type place, then the fields recv names past its first `skip`
+    /// ones), whose receiver is a reference of an elided region that nothing else names (or no lifetime is written),
+    /// neither generic nor a trait's that the program may implement elsewhere. Its result may: the caller discards it
+    pub(crate) fn bk_receiver_apart(&self, call: &Expr, place: Ty, skip: usize) -> bool {
+        let Expr::MethodCall(recv, method, generics, _, _) = call else { return false };
+        if !generics.is_empty() || !self.prog.user_trait_methods(method).is_empty() {
+            return false;
+        }
+        let mut fields = vec![];
+        let mut b = strip_paren(recv);
+        while let Expr::Field(x, f, _) = b {
+            fields.push(Proj::Field(f.clone()));
+            b = strip_paren(x);
+        }
+        fields.reverse();
+        let mut t = place;
+        for f in fields.get(skip..).unwrap_or_default() {
+            while let Ty::Ref(_, i) | Ty::Box(i) = t {
+                t = *i;
+            }
+            let Some(u) = self.place_ty(t, std::slice::from_ref(f)) else { return false };
+            t = u;
+        }
+        while let Ty::Ref(_, i) | Ty::Box(i) = t {
+            t = *i;
+        }
+        let Ty::Struct(sid) = t else { return false };
+        let Some(id) = self.prog.self_method(sid, method) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(..)))
+            && !sig.is_extern && !sig.is_unsafe && sig.trait_of.is_none()
+            && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && sig.regions.as_deref().is_none_or(|r| r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED))
     }
 
     /// Whether a call's shared argument borrow is separate from what the call can retain.
@@ -6771,8 +6891,10 @@ impl Cx<'_> {
                         }
                     } else if matches!(rt, Some(Ty::Str | Ty::Slice(_))) && self.peek(e).is_some_and(|t| {
                         matches!(t, Ty::Struct(s) if is_view(self.prog, s))
-                            || matches!((rt, t), (Some(Ty::Str), Ty::Ref(false, Ty::Str)))
-                                && crate::prelude::str_method_name(name) != name
+                            // (any str method's result that holds references holds the str: `s.trim()`,
+                            // `s.strip_prefix('a')`, `s.split_once(',')`. Not `parse`'s, a `FromStr` value made from
+                            // it, which a `&'static str` it holds does not borrow)
+                            || matches!(rt, Some(Ty::Str)) && name != "parse"
                     }) {
                         // (a view of a str / slice (`s.chars()`, `s.split(',')`): it holds what the receiver does)
                         self.bk_direct(recv, out);
@@ -6998,17 +7120,25 @@ pub(crate) fn hint_holed(h: &Option<Option<Ty>>) -> bool {
     matches!(h, Some(Some(t)) if *t != Ty::Param(crate::program::HOLE))
 }
 
-/// A branch's value that gives no type to what the branches are coerced to (`None`, `{ None }`), or none at all
-/// (it diverges)
+/// A branch's value that gives no type to what the branches are coerced to (`None`, `Option::None`, `{ { None } }`),
+/// or none at all (it diverges). `None::<T>` and `Option::<T>::None` give one
 pub(crate) fn gives_no_type(e: &Expr, t: Ty) -> bool {
-    let e = match strip_paren(e) {
-        Expr::Block(None, _, b) => match b.stmts.last() {
-            Some(crate::parse::Stmt::Expr(x, false)) => strip_paren(x),
+    let mut e = strip_paren(e);
+    while let Expr::Block(None, _, b) = e {
+        match b.stmts.last() {
+            Some(crate::parse::Stmt::Expr(x, false)) => e = strip_paren(x),
             _ => return t == Ty::Never,
-        },
-        e => e,
-    };
-    t == Ty::Never || matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "None" && p.segs[0].args.is_empty())
+        }
+    }
+    t == Ty::Never || matches!(e, Expr::Path(None, p) if bare_none(p))
+}
+
+/// `None` of Option without type arguments: `None`, `Option::None`, `std::option::Option::None` (core's too)
+fn bare_none(p: &crate::parse::Path) -> bool {
+    let n = p.segs.len();
+    (1..=4).contains(&n)
+        && p.segs.iter().all(|s| s.args.is_empty())
+        && p.segs.iter().rev().zip(["None", "Option", "option", "std"]).enumerate().all(|(k, (s, w))| s.name == w || k == 3 && s.name == "core")
 }
 
 /// The value of a block that is the branch of an `if` (gives_no_type)

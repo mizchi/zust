@@ -35,6 +35,32 @@ fn shared_ref_coerces(mut from: Ty, to: Ty) -> bool {
     false
 }
 
+/// Whether a shared reference to a std owner of an unsized value (`&String`, `&Vec<T>`, `&Box<str>`, `&Arc<str>`,
+/// `&Rc<[T]>`) coerces to a `&str` / `&[T]` by deref
+fn deref_unsized_coerces(prog: &Program, from: Ty, to: Ty) -> bool {
+    let (Ty::Ref(_, inner), Ty::Ref(false, target)) = (from, to) else { return false };
+    if !matches!(*target, Ty::Str | Ty::Slice(_)) {
+        return false;
+    }
+    match *inner {
+        Ty::Box(b) => *b == *target,
+        Ty::Struct(sid) => {
+            let base = prog.base_of(sid);
+            if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from) {
+                return false;
+            }
+            let first = prog.structs[sid as usize].args.first().copied();
+            match prog.structs[base as usize].name.as_str() {
+                "String" => *target == Ty::Str,
+                "Vec" => matches!(*target, Ty::Slice(e) if first == Some(*e)),
+                "Arc" | "Rc" => first == Some(*target),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The unsigned integer type of an integer type's width (itself when unsigned): `unsigned_abs`'s
 pub fn unsigned_of(t: Ty) -> Ty {
     match t {
@@ -816,6 +842,25 @@ fn item_like_name(n: &str) -> bool {
 }
 
 impl Inf<'_> {
+    /// Where an if's two branches meet when one is a reference to a std owner of an unsized value and the other one
+    /// to that value (`&String` / `&Arc<str>` / `&Box<str>` beside `&str`, `&Vec<T>` beside `&[T]`), in either
+    /// order: the unsized one, by deref coercion (rustc's CoerceMany)
+    fn deref_unsized_meet(&mut self, a: u32, b: u32) -> Option<u32> {
+        // (a cheap look first: both are references, as the shapes say; it is asked of every if with an else)
+        let is_ref = |this: &mut Self, v: u32| {
+            let r = this.find(v);
+            matches!(this.shape[r as usize], Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))))
+        };
+        if !is_ref(self, a) || !is_ref(self, b) {
+            return None;
+        }
+        let (ta, tb) = (self.resolve(a)?, self.resolve(b)?);
+        if deref_unsized_coerces(self.prog, ta, tb) {
+            return Some(b);
+        }
+        deref_unsized_coerces(self.prog, tb, ta).then_some(a)
+    }
+
     fn finish_cow_collects(&mut self) {
         for (result, collection, variant) in std::mem::take(&mut self.cow_collects) {
             let cow = self.prog.struct_index["Cow"];
@@ -2661,7 +2706,7 @@ impl Inf<'_> {
 
     /// `i32::pow(2, 10)` / `Trait::m(&x, a)` / `Ord::cmp(&a, &b)` / `HashMap::from([..])` などをメソッド呼び出しなどに
     /// 書き換えたもの (front.rs の prim_method_call と同じ規則)
-    fn prim_method_call(&self, f: &Expr, args: &[Expr]) -> Option<Expr> {
+    fn prim_method_call(&self, f: &Expr, args: &[Expr], num_arg: bool) -> Option<Expr> {
         let Expr::Path(None, p) = f else { return None };
         if args.is_empty() {
             return None;
@@ -2716,7 +2761,7 @@ impl Inf<'_> {
         if t == Ty::Char || t == Ty::Bool {
             return None;
         }
-        if m == "from" && args.len() == 1 && (self.fn_by(p).is_none() || self.prog.prim_from_is_std(ty)) {
+        if m == "from" && args.len() == 1 && (self.fn_by(p).is_none() || num_arg || self.prog.prim_from_is_std(ty)) {
             return Some(Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(args[0].clone()))), Box::new(PTy::Path(None, path1(ty)))))));
         }
         if m.starts_with("from") || m.starts_with("try_from") || m == "default" || m == "new" {
@@ -3006,6 +3051,17 @@ impl Inf<'_> {
                                 coerced = true;
                                 Some(ty)
                             }
+                            // (a `&String` / `&Arc<str>` / `&Box<str>` / `&Vec<T>` arm beside a `&str` / `&[T]` one, in
+                            // either order: the unsized target, by deref coercion (rustc's CoerceMany), `match &opt {
+                            // Some(s) => s, None => "none" }` with `opt: Option<Arc<str>>` (cc))
+                            (prev, ty) if deref_unsized_coerces(self.prog, prev, ty) => {
+                                coerced = true;
+                                Some(ty)
+                            }
+                            (prev, ty) if deref_unsized_coerces(self.prog, ty, prev) => {
+                                coerced = true;
+                                Some(prev)
+                            }
                             _ => None,
                         });
                     }
@@ -3143,6 +3199,11 @@ impl Inf<'_> {
                 match els {
                     Some(x) => {
                         let x = self.expr_expected_var(x, expected);
+                        // (a branch of a reference to a std owner beside one of its `&str` / `&[T]`, in either order:
+                        // the unsized target, as for a match's arms)
+                        if let Some(meet) = self.deref_unsized_meet(t, x) {
+                            return meet;
+                        }
                         self.unify(t, x);
                         t
                     }
@@ -4118,7 +4179,27 @@ impl Inf<'_> {
             self.unify(value, ty);
             return self.known(output);
         }
-        if let Some(x) = self.prim_method_call(f, args) {
+        // (`usize::from(byte)` beside a `From` impl of the program's or the prelude's for usize (its
+        // `From<NonZero<usize>>`): a local that is a number, an integer literal's variable included, is the widening
+        // cast still, so a later use fixes the literal's type (regex-automata's `for byte in 0..=255 {
+        // map[usize::from(byte)]; DebugByte(byte) }`, byte a u8), as the type checker's num_arg)
+        let num_arg = match (f, args) {
+            (Expr::Path(None, p), [Expr::Path(None, x)])
+                if p.segs.len() == 2 && p.segs[1].name == "from" && x.segs.len() == 1 && x.segs[0].args.is_empty()
+                    && Ty::prim(&p.segs[0].name).is_some_and(|t| t.is_int() || t.is_float()) =>
+            {
+                self.lookup(&x.segs[0].name).is_some_and(|v| {
+                    let r = self.find(v) as usize;
+                    match self.shape[r] {
+                        Some(Shape::Known(a)) => a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char),
+                        None => self.int_lit[r] || self.float_lit[r],
+                        _ => false,
+                    }
+                })
+            }
+            _ => false,
+        };
+        if let Some(x) = self.prim_method_call(f, args, num_arg) {
             // (`A::get(&&s)` of a trait with an impl for references: the method call it becomes is A's, which
             // ref_impl_method keeps to (as the code generator's explicit_traits))
             if !self.prog.ref_dispatch.is_empty() {
@@ -5336,7 +5417,7 @@ impl Inf<'_> {
         let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))
             .then(|| self.auto_deref(r, None).0);
         if let Some(boxed) = boxed
-            && let Some(t @ Ty::Box(Ty::Dyn(_))) = self.resolve(boxed)
+            && let Some(t @ (Ty::Box(Ty::Dyn(_)) | Ty::Ref(true, Ty::Dyn(_)))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
             && (boxed == r || matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
         {
@@ -6223,7 +6304,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut"
+            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_inclusive" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

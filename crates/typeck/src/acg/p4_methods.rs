@@ -178,6 +178,7 @@ impl Cx<'_> {
             "split_last_mut" => Some(("__exr_slice_split_last_mut", true)),
             "split" if self.slice_recv(mc_recv) => Some(("__exr_slice_split", false)),
             "rsplit" if self.slice_recv(mc_recv) => Some(("__exr_slice_rsplit", false)),
+            "split_inclusive" if self.slice_recv(mc_recv) => Some(("__exr_slice_split_inclusive", false)),
             "split_mut" if self.slice_recv(mc_recv) => Some(("__exr_slice_split_mut", true)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
             // the type of the range's receiver is not known here)
@@ -472,6 +473,19 @@ impl Cx<'_> {
                 {
                     self.rg_alias_call(&e, mc);
                 }
+                // (a result that holds references (`s.trim()`, `s.split(' ')`, `s.strip_prefix('a')`) holds the loan of
+                // `s.as_str()`: the call's own, for what its value holds directly (bk_direct: a format argument held
+                // while a later one clears s, a `break s.trim()`). Not `parse`'s, a `FromStr` value that need not
+                // borrow it)
+                if self.bk_on()
+                    && name != "parse"
+                    && let Ok(Some((_, t))) = &r
+                    && super::borrowck::has_refs(self.prog, *t, 0)
+                    && let Expr::MethodCall(nm_recv, _, _, _, _) = &e
+                    && let Some(ln) = self.bk.loan_of.remove(&(&**nm_recv as *const Expr as usize))
+                {
+                    self.bk.loan_of.entry(mc as *const Expr as usize).or_insert(ln);
+                }
                 // (e is thrown away here, so also remove the records for its address)
                 for k in keys {
                     self.lets.remove(&k);
@@ -510,7 +524,7 @@ impl Cx<'_> {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
                 // A split iterator also keeps the borrow of a Vec's storage across the slice coercion.
-                if vec_slice && matches!(f, "__exr_slice_split" | "__exr_slice_rsplit") {
+                if vec_slice && matches!(f, "__exr_slice_split" | "__exr_slice_rsplit" | "__exr_slice_split_inclusive") {
                     self.bk_builtin_recv(mc, mc_recv, false, true);
                     if self.bk_on() {
                         self.bk_builtin_temp_borrow(mc, mc_recv, rt);

@@ -83,6 +83,7 @@ pub struct Analysis {
     /// First-line character offsets of the user items in the original source.
     item_cols: Vec<u32>,
     pub prog: Program,
+    numeric_from_scope_key: Option<Key>,
     /// Bare variants whose resolution depends on an import, keyed by their resolved enum and layout.
     imported_variant_keys: FxMap<String, Key>,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
@@ -2996,6 +2997,76 @@ impl Session {
                 (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
             })
         };
+        // The numeric From preference assumes that std's From is imported. Preserve the existing lookup for
+        // inputs that disable the implicit prelude until its visibility is tracked per item.
+        let competing_traits = prog.competing_number_from_traits();
+        let has_competing_numeric_from = !competing_traits.is_empty();
+        let has_no_implicit_prelude = if has_competing_numeric_from && src0.contains("no_implicit_prelude") {
+            let tokens;
+            let source_tokens = match src0_toks.as_deref() {
+                Some(tokens) => tokens,
+                None => {
+                    tokens = lexer::tokenize(src0.as_bytes());
+                    &tokens
+                }
+            };
+            let tok = |i: usize| {
+                let (_, start, end) = source_tokens[i];
+                &src0.as_bytes()[start..end]
+            };
+            let mut found = false;
+            let mut i = 0;
+            while i < source_tokens.len() {
+                // The token tree of a macro definition or invocation (`macro_rules! m { .. }`, `m!( .. )`) is not
+                // expanded here: an attribute written in it marks no module until the macro is used.
+                if source_tokens[i].0 == 0 && i + 1 < source_tokens.len() && tok(i + 1) == b"!" {
+                    let mut j = i + 2;
+                    if tok(i) == b"macro_rules" && j < source_tokens.len() && source_tokens[j].0 == 0 {
+                        j += 1;
+                    }
+                    if j < source_tokens.len() && matches!(tok(j), b"(" | b"[" | b"{") {
+                        let mut depth = 0usize;
+                        while j < source_tokens.len() {
+                            match tok(j) {
+                                b"(" | b"[" | b"{" => depth += 1,
+                                b")" | b"]" | b"}" => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                if tok(i) == b"#" {
+                    let mut words = (i + 1..source_tokens.len()).map(tok);
+                    let open = match words.next() {
+                        Some(b"!") => words.next(),
+                        word => word,
+                    };
+                    if open == Some(b"[") && words.next() == Some(b"no_implicit_prelude") && words.next() == Some(b"]") {
+                        found = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            found
+        } else {
+            false
+        };
+        if has_competing_numeric_from && !has_no_implicit_prelude {
+            prog.numeric_from_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &competing_traits);
+            if !prog.numeric_from_scopes.is_empty() {
+                prog.numeric_from_hoists.clone_from(&marks);
+            }
+        }
+        prog.disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
         let own = if own_lines == 0 {
             src0
         } else {
@@ -4081,7 +4152,14 @@ impl Session {
                 }
             }
         }
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let numeric_from_scope_key = (has_no_implicit_prelude || !prog.numeric_from_scopes.is_empty()).then(|| {
+            let mut hash = KeyHasher::new();
+            hash.add(&has_no_implicit_prelude);
+            hash.add(&prog.numeric_from_scopes);
+            hash.add(&prog.numeric_from_hoists);
+            hash.finish()
+        });
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -12833,6 +12911,13 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
+            if let Some(key) = a.numeric_from_scope_key && ii < pf
+                && a.src[a.items[ii].start..a.items[ii].end].contains("from")
+            {
+                h.add(&key);
+                h.add(&a.items[ii].line);
+                h.add(&a.item_cols.get(ii));
+            }
             if ii < pf && !a.prog.const_transmute_lints.is_empty() {
                 h.add(&a.prog.const_transmute_lints);
             }
@@ -16958,12 +17043,13 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.const_transmute_lints.is_empty() {
+        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.numeric_from_scope_key.is_none() {
             a.iface_fp
         } else {
             let mut h = KeyHasher::new();
             h.add(&a.iface_fp);
             h.add(&a.prog.const_transmute_lints);
+            h.add(&a.numeric_from_scope_key);
             h.finish() as u64
         };
         let mut old = match self.chk.take() {

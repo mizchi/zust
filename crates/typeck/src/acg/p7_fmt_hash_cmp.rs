@@ -359,7 +359,8 @@ impl Cx<'_> {
             if args.is_empty() {
                 return err(span, format!("`{name}!` needs a destination"));
             }
-            Some(args.remove(0))
+            let d = args.remove(0);
+            Some(self.fmt_deref_dest(d))
         } else {
             None
         };
@@ -580,7 +581,7 @@ impl Cx<'_> {
         // Each argument is evaluated once (without moving) and made into an address
         let mut vals: Vec<(Value, Ty, Sp)> = vec![];
         self.in_fmt_args += 1;
-        let r = self.fmt_eval_args(&all, &width_args, &mut vals);
+        let r = self.fmt_eval_args(&all, &width_args, &mut vals, dest);
         self.in_fmt_args -= 1;
         r?;
         if vals.len() < all.len() {
@@ -879,8 +880,133 @@ impl Cx<'_> {
         all: &[&Expr],
         width_args: &[usize],
         vals: &mut Vec<(Value, Ty, Sp)>,
+        dest: Option<&Expr>,
     ) -> R<()> {
+        // (format_args! takes a reference to each argument in turn, all held until the text is made: a later
+        // argument that changes, moves or mutably borrows an earlier one's place is E0506 / E0505 / E0502,
+        // `println!("{:?} {}", v, { v.push(1); 1 })`. Only where a later one may do so: not a place, `&place` or literal)
+        // (`write!(s, ..)` is `s.write_fmt(format_args!(..))`: a two-phase borrow of s, reserved while the arguments
+        // are evaluated and taken once they are, while they are all held: `write!(s, "{}", { s.push('a'); 1 })` is
+        // E0499, `write!(s, "{}", s)` E0502)
+        let t0 = self.bk.call_temps.len();
+        let reserved = dest.and_then(|d| self.bk_fmt_dest(d));
+        let dest_held = reserved.is_some();
+        let hold = self.bk_on() && (dest_held || all.iter().skip(1).any(|a| !fmt_arg_inert(a)));
+        let r = self.fmt_eval_args_held(all, width_args, vals, hold, dest_held);
+        if let (Ok(()), Some((p, tid, sp, true))) = (&r, reserved) {
+            self.bk_ev(borrowck::Ev::Acc(borrowck::BPlace { local: tid, proj: vec![] }, borrowck::Acc::Read, SP));
+            self.bk_ev(borrowck::Ev::Dead(tid, SP));
+            if let Some(t) = self.bk.call_temps.iter_mut().rev().find(|t| **t == tid) {
+                *t = u32::MAX;
+            }
+            let ln = self.bk.loans.len() as u32;
+            self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+            self.bk_ev(borrowck::Ev::Acc(p, borrowck::Acc::Borrow(ln), sp));
+        }
+        if hold || dest_held {
+            self.bk_call_temps_end(t0);
+        }
+        r
+    }
+
+    /// The destination of `write!(d, ..)` with d of a type that writes nothing itself but derefs mutably to one that
+    /// does (a `Box<String>`, a `RefMut<String>`, a guard of the program's): the place `*d`, as rustc's method call
+    /// `d.write_fmt(..)` reaches the writer through the deref, which bk_fmt_dest borrows for the arguments (a Box's
+    /// two-phase, an overloaded `deref_mut`'s before them: `write!(b, "{}", { drop(b); 1 })` is E0505). d is not
+    /// evaluated twice (`write!(c.borrow_mut(), ..)`)
+    fn fmt_deref_dest<'e>(&mut self, d: &'e Expr) -> &'e Expr {
+        let (fty, sty) = (self.formatter_ty().ok(), self.string_ty().ok());
+        let writes = |cx: &Self, t: Ty| {
+            Some(t) == fty
+                || Some(t) == sty
+                || matches!(t, Ty::Struct(s) if cx.prog.method(s, "write_str").is_some())
+                || cx.prog.trait_fn_for("Write", "write_fmt", t).is_some()
+        };
+        // (through a `&mut` too: `write!(b, ..)` of a `b: &mut Box<String>` is `**b`)
+        let (ty, by_ref) = match self.peek(d) {
+            Some(Ty::Ref(true, inner)) => (Some(*inner), true),
+            t => (t, false),
+        };
+        let target = match ty {
+            // (a Box's: `write!(b, ..)` of a `Box<String>`)
+            Some(Ty::Box(inner)) => Some(*inner),
+            Some(t @ Ty::Struct(sid)) if !writes(self, t) && self.prog.method(sid, "deref_mut").is_some() => self.deref_target(sid),
+            _ => None,
+        };
+        match target {
+            Some(target) if writes(self, target) => {
+                let mut place = d.clone();
+                for _ in 0..1 + by_ref as usize {
+                    place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                }
+                self.keep_expr(place)
+            }
+            _ => d,
+        }
+    }
+
+    /// The destination of `write!(d, ..)`, a place: the reservation of its two-phase `&mut` borrow (of d, or of `*d` with
+    /// d: `&mut W`), a shared loan held by a call temporary until the arguments are evaluated (fmt_eval_args; true: to
+    /// be taken then). An element of an overloaded index (`v[0]` of a Vec) is `*v.index_mut(0)`, whose `&mut` borrow of v
+    /// is made before the arguments: `write!(v[0], "{}", v.len())` is E0502. So is `*g` through an overloaded
+    /// `DerefMut` (`*g.deref_mut()`, fmt_deref_dest): `write!(g, "{}", g.0.len())` is E0502
+    fn bk_fmt_dest(&mut self, d: &Expr) -> Option<(borrowck::BPlace, u32, Sp, bool)> {
+        let d = strip_paren(d);
+        if !self.bk_on() || self.bk.level < 2 || !is_place_expr(d) {
+            return None;
+        }
+        let deref_mut = match d {
+            Expr::Unary(op, x, _) if op == "*" => self
+                .bk_place(x)
+                .filter(|(_, t)| matches!(t, Some(Ty::Struct(sid)) if self.prog.method(*sid, "deref_mut").is_some())),
+            _ => None,
+        };
+        let is_deref_mut = deref_mut.is_some();
+        let (mut p, t) = match deref_mut {
+            Some(pt) => pt,
+            None => self.bk_place(d)?,
+        };
+        match t? {
+            Ty::Ref(true, _) => p.proj.push(borrowck::ref_deref(true)),
+            Ty::Ref(..) | Ty::Ptr(..) => return None,
+            _ => {}
+        }
+        let overloaded = is_deref_mut || matches!(d, Expr::Index(b, _, _) if matches!(self.peek(b).map(|t| self.strip_refs(t)), Some(Ty::Struct(_))));
+        let sp = err_pos(d);
+        let ln = self.bk.loans.len() as u32;
+        self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: overloaded, sp, at: sp, quiet: false, capture: false });
+        if !overloaded {
+            self.bk.reserved.push(ln);
+        }
+        self.bk_ev(borrowck::Ev::Acc(p.clone(), borrowck::Acc::Borrow(ln), sp));
+        self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
+        let tid = *self.bk.call_temps.last()?;
+        Some((p, tid, sp, !overloaded))
+    }
+
+    fn fmt_eval_args_held(&mut self, all: &[&Expr], width_args: &[usize], vals: &mut Vec<(Value, Ty, Sp)>, hold: bool, all_held: bool) -> R<()> {
         for (ai, a) in all.iter().enumerate() {
+            if hold && (all_held || ai + 1 < all.len()) {
+                // (`&place`, `&&place` too: what the reference holds is the place's loan)
+                let mut pe = strip_paren(a);
+                while let Expr::Ref(false, x) = pe {
+                    pe = strip_paren(x);
+                }
+                if let Some((p, pt)) = Some(pe).filter(|x| is_place_expr(x)).and_then(|x| self.bk_place(x)) {
+                    let sp = err_pos(a);
+                    let ln = self.bk.loans.len() as u32;
+                    // (and what a reference the place is reached through holds, or the place's value holds: the
+                    // reference to it keeps that borrowed, `let r = &v; println!("{:?} {}", r, { v.push(1); 1 })`, `*r`)
+                    let mut srcs = vec![borrowck::Src::Loan(ln)];
+                    let through = p.proj.iter().any(|x| matches!(x, borrowck::Proj::Shr | borrowck::Proj::Deref(false)));
+                    if self.bk.locals[p.local as usize].refs && (through || pt.is_some_and(|t| self.bk_ty(t).1)) {
+                        srcs.push(borrowck::Src::Local(p.local));
+                    }
+                    self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: false, sp, at: sp, quiet: true, capture: false });
+                    self.bk_ev(borrowck::Ev::Acc(p, borrowck::Acc::Borrow(ln), sp));
+                    self.bk_call_temp_all(&srcs);
+                }
+            }
             let (v, t) = if is_place_expr(a) {
                 match self.place(a)? {
                     Place::Mem(p, o, t) => (self.addr_plus(p, o), t),
@@ -897,6 +1023,18 @@ impl Cx<'_> {
                 let (v, t) = self.expr(a, exp)?;
                 if t == Ty::Never {
                     return Ok(());
+                }
+                // (a value that holds references holds what it borrows until then: `s.as_str()`, `v.first()`. Its
+                // shared loans only: a call's `&mut` receiver or argument need not be what its result holds,
+                // `Pin::new(&mut r).poll(cx)`)
+                if hold && (all_held || ai + 1 < all.len()) && self.bk_ty(t).1 {
+                    let mut d = vec![];
+                    self.bk_direct_through(a, &mut d);
+                    d.retain(|s| match *s {
+                        borrowck::Src::Loan(l) => !self.bk.loans[l as usize].mutable,
+                        borrowck::Src::Local(l) => matches!(self.bk.locals[l as usize].ty, Ty::Ref(false, _)),
+                    });
+                    self.bk_call_temp_all(&d);
                 }
                 let v = match v {
                     Some(v) if t.is_agg() => {
@@ -1868,4 +2006,13 @@ pub(crate) fn lit_char_pos(t: &str, start: Sp, k: usize) -> Option<Sp> {
         n += 1;
     }
     None
+}
+
+/// A format argument that changes nothing it is given: a place, `&place` or a literal (fmt_eval_args)
+fn fmt_arg_inert(a: &Expr) -> bool {
+    match strip_paren(a) {
+        Expr::Lit(..) => true,
+        Expr::Ref(false, x) => is_place_expr(strip_paren(x)),
+        x => is_place_expr(x),
+    }
 }

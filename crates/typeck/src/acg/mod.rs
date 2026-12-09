@@ -4262,8 +4262,8 @@ impl Cx<'_> {
             let nb: &'static crate::parse::Block = Box::leak(Box::new(crate::parse::Block { stmts, spos }));
             return self.block_stmts(nb, expected, propagate_divergence);
         }
-        let hint = self.bk.block_hint.take();
-        let hint_paths = !std::mem::take(&mut self.bk.block_hint_np);
+        let mut hint = self.bk.block_hint.take();
+        let hint_lbl = self.bk.block_hint_lbl.take();
         self.scopes.push(vec![]);
         let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024;
         // In older editions the tail's temporaries outlive the block's locals.
@@ -4972,9 +4972,14 @@ impl Cx<'_> {
                     // (a statement's value has no expected type: `Box::new(v);` moves a `&mut` place in)
                     self.bk.hint_next = exp.is_none();
                     self.bk.hint_ann_next = None;
-                    // (the tail of a block that is an unannotated `let`'s initializer: Bk::block_hint)
+                    // (the tail of a block that is an unannotated `let`'s initializer: Bk::block_hint. Not a labeled
+                    // block's after a `break 'a w` that gave the type the values are coerced to (Bk::block_hint_lbl):
+                    // the tail is checked against that type, so `Some(v)` and a bare `v` reborrow, as a later `break`'s)
                     if last && !*semi {
-                        self.bk_give_hint_to(&hint, hint_paths);
+                        if hint_lbl.is_some_and(|x| !self.loop_hints.iter().any(|(b, _)| *b == x)) {
+                            hint = None;
+                        }
+                        self.bk_give_hint(&hint);
                     }
                     // (a statement's temporaries borrowed by its outermost call, or by an assignment (`x = &f();`: no
                     // `let` extends them): they go away at its end)
@@ -5012,7 +5017,10 @@ impl Cx<'_> {
                     // changes when the tail's temporaries go, not the block's value)
                     let saved_discard = self.bk.discard;
                     let saved_stmt_block = self.bk.stmt_block;
-                    if let (true, Expr::Block(None, _, b)) = (*semi, strip_paren(e)) {
+                    // (also a loop's or a labeled block's: the values of its `break`s, bk_use_breaks)
+                    // (and the tail of such a block is discarded too: `{ loop { .. break &s; } };`)
+                    let discarded = *semi || (last && self.bk.stmt_block == blk as *const crate::parse::Block as usize);
+                    if let (true, Expr::Block(_, _, b) | Expr::Loop(_, b)) = (discarded, strip_paren(e)) {
                         self.bk.stmt_block = b as *const crate::parse::Block as usize;
                     }
                     let mark_discard = self.bk.discard_temps.len();

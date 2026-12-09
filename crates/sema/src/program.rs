@@ -1111,6 +1111,11 @@ pub struct Program {
     /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
     pub own_src: String,
     pub own_last_line: u32,
+    /// Keep the existing numeric trait lookup when a source disables the implicit prelude.
+    /// Numeric paths need disambiguation only if a program trait competes with the prelude's From.
+    pub disambiguate_numeric_from: bool,
+    pub numeric_from_scopes: Vec<crate::lexer::TraitScope>,
+    pub numeric_from_hoists: Vec<(usize, usize)>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
@@ -2960,6 +2965,9 @@ impl Program {
             hoisted_traits: FxMap::default(),
             own_src: String::new(),
             own_last_line: 0,
+            disambiguate_numeric_from: true,
+            numeric_from_scopes: vec![],
+            numeric_from_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
@@ -4600,6 +4608,20 @@ impl Program {
                 n.ends_with("::partial_cmp") && n.contains("::<PartialOrd<")
             })
             .collect();
+        // The first method has the unsuffixed name. Include its numbered overloads in source order.
+        let include_overloads = |methods: &mut Vec<u32>| {
+            let before = methods.len();
+            for i in 0..before {
+                if let Some(overloads) = p.overloads.get(&p.names[methods[i] as usize]) {
+                    methods.extend(overloads.iter().skip(1).copied());
+                }
+            }
+            if methods.len() != before {
+                methods.sort_unstable();
+            }
+        };
+        include_overloads(&mut p.peq);
+        include_overloads(&mut p.pord);
         // (the trait arguments of the program's impls of its generic traits, for each of their methods, when they name
         // none of the impl's parameters: `impl Get<u64> for S`'s `get` is not `Get<u8>`'s (Cx::impl_targs_differ))
         for i in 0..p.names.len() {
@@ -7025,11 +7047,24 @@ impl Program {
     /// supertrait's; with tr, only when tr is the object's trait or one of its supertraits (an impl of another trait
     /// for the object, `impl Other for dyn Obj<A = u8> { type A = u16; }`, gives that trait's A)
     fn dyn_binding(&self, t: Ty, tr: Option<&str>, name: &str) -> Option<Ty> {
+        // (and a `&mut dyn Iterator<Item = X>`'s Item, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I`: the
+        // adapters its by-value methods make of the reference, `objs.chain(..)` (cc))
+        // (by the bare name or the one qualified by the trait, `#tr:Iterator:Item`, that an adapter's bound asks)
+        let (bare, qualified) = crate::ast_types::split_trait_assoc(name);
+        let (t, by_mut_ref) = match t {
+            Ty::Ref(true, d @ Ty::Dyn(_)) if bare == "Item" && qualified.is_none_or(|q| q == "Iterator") && !self.user_traits.contains("Iterator")
+                && tr.is_none_or(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("Iterator")) => (*d, true),
+            t => (t, false),
+        };
+        let name = if by_mut_ref { bare } else { name };
         let Ty::Dyn(s) = t else { return None };
         if !s.contains('=') {
             return None;
         }
         let (dtr, parts) = self.dyn_parts(s)?;
+        if by_mut_ref && !self.trait_or_super(&dtr, "Iterator") {
+            return None;
+        }
         if let Some(tr) = tr {
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             if !self.trait_or_super(&dtr, tr.rsplit("::").next().unwrap_or(tr)) {
@@ -7846,11 +7881,17 @@ impl Program {
     }
 
     pub fn boxed_dyn_iterator_method(&self, ty: Ty, method: &str) -> Option<u32> {
-        if !matches!(ty, Ty::Box(Ty::Dyn(_))) {
+        // (and of a `&mut dyn Iterator`, std's `impl<I: Iterator + ?Sized> Iterator for &mut I`: its by-value
+        // adapters take the reference itself, `objs.chain(..)` with `objs: &mut dyn Iterator<Item = &Path>` (cc))
+        let by_ref = matches!(ty, Ty::Ref(true, Ty::Dyn(_)));
+        if !matches!(ty, Ty::Box(Ty::Dyn(_))) && !by_ref {
             return None;
         }
         let id = self.trait_fn_for("Iterator", method, ty)?;
         let sig = &self.sigs[id as usize];
+        if by_ref && sig.params.first() != Some(&Ty::Param(0)) {
+            return None;
+        }
         // These adapters run the default body with the sized box as `Self`.
         (sig.trait_of.as_deref() == Some("Iterator")
             && sig.has_self
@@ -8278,7 +8319,7 @@ impl Program {
                 "len" | "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_first" | "split_first_mut" | "split_last"
                     | "split_last_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "as_ptr" | "as_mut_ptr" | "swap"
                     | "reverse" | "iter" | "iter_mut" | "windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-                    | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
+                    | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplit" | "split_inclusive" | "contains"
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
@@ -16382,6 +16423,9 @@ impl Program {
         if let Some(inherent) = self.prelude_inherent_of_path(id, p, env) {
             return inherent;
         }
+        if self.disambiguate_numeric_from && let Some(from) = self.std_from_of_number_path(id, p, env) {
+            return from;
+        }
         if self.self_ty_groups.is_empty() {
             return id;
         }
@@ -16466,6 +16510,104 @@ impl Program {
         sig.self_ty.is_some_and(prim_standin_owner)
             && self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)
             && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().starts_with("__"))
+    }
+
+    /// `i64::from(x)` where a trait of the program's other than From has a `from` for the number too (num-traits'
+    /// `impl NumCast for i64 { fn from<N: ToPrimitive>(n: N) -> Option<i64> }`, indexed before the prelude's): std's
+    /// From impl of the group (`impl From<NonZero<i64>> for i64`), which the call's arguments choose among further.
+    /// rustc takes From there, as the other trait is not in scope (in scope, the path is E0034). Before, chrono's
+    /// `1 + i64::from(scan::short_month0(..)?)` was NumCast's, an Option ("expected `i32`, found `i64`"). None where
+    /// id is not such a fn, or the group has no From impl for the number
+    fn std_from_of_number_path(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> Option<u32> {
+        if self.number_from_trait(id) != Some(false) {
+            return None;
+        }
+        let owner = self.path_self(p, env).filter(|t| t.is_int() || t.is_float())?;
+        let name = &self.names[id as usize];
+        self.overloads.get(name.split('#').next().unwrap_or(name))?.iter().copied().find(|&c| {
+            self.sigs[c as usize].self_ty == Some(owner) && self.number_from_trait(c) == Some(true)
+        })
+    }
+
+    /// Of a `from` of a trait impl for a number: Some(true) for a From impl's, Some(false) for one of a trait of the
+    /// program's other than From (num-traits' `impl NumCast for i64`), which a path call `i64::from(x)` does not take
+    /// beside std's From (std_from_of_number_path; pick_overload leaves it out of the candidates). None for any other fn
+    pub fn number_from_trait(&self, id: u32) -> Option<bool> {
+        // (the cheap tests first: this runs for each path call)
+        let sig = &self.sigs[id as usize];
+        if !sig.self_ty.is_some_and(|t| t.is_int() || t.is_float()) || sig.has_self {
+            return None;
+        }
+        let tr = sig.impl_trait.as_deref()?;
+        let name = &self.names[id as usize];
+        if name.split('#').next().unwrap_or(name).rsplit("::").next() != Some("from") {
+            return None;
+        }
+        if tr.split('<').next().unwrap_or(tr).trim() == "From" {
+            return Some(true);
+        }
+        (!self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)).then_some(false)
+    }
+
+    pub fn competing_number_from_traits(&self) -> Vec<&str> {
+        if self.user_traits.is_empty() {
+            return vec![];
+        }
+        let mut traits = Vec::new();
+        for group in [
+            "i8::from", "i16::from", "i32::from", "i64::from", "i128::from", "isize::from",
+            "u8::from", "u16::from", "u32::from", "u64::from", "u128::from", "usize::from", "f32::from", "f64::from",
+        ] {
+            for &id in self.number_from_candidates(group) {
+                if self.number_from_trait(id) == Some(false) {
+                    let tr = self.sigs[id as usize].impl_trait.as_deref().unwrap();
+                    traits.push(tr.split('<').next().unwrap_or(tr).trim());
+                }
+            }
+        }
+        traits.sort_unstable();
+        traits.dedup();
+        traits
+    }
+
+    fn number_from_candidates(&self, name: &str) -> &[u32] {
+        self.overloads.get(name).map(Vec::as_slice)
+            .or_else(|| self.index.get(name).map(std::slice::from_ref)).unwrap_or_default()
+    }
+
+    /// Pick the standard conversion that matches a numeric From path used as a function value.
+    pub fn number_from_fn_value(&self, id: u32, expected: &FnTy) -> u32 {
+        if self.number_from_trait(id) != Some(true) {
+            return id;
+        }
+        let name = &self.names[id as usize];
+        self.number_from_candidates(name.split('#').next().unwrap_or(name)).iter().copied().find(|&candidate| {
+            let sig = &self.sigs[candidate as usize];
+            sig.ret == expected.ret && sig.params == expected.params && self.number_from_trait(candidate) == Some(true)
+        }).unwrap_or(id)
+    }
+
+    /// From is in the prelude and every numeric type has the reflexive From<T> for T.
+    /// Rust resolves the associated item before testing the argument and result types.
+    pub fn ambiguous_number_from(&self, p: &crate::parse::Path, env: &TyEnv, position: (u32, u32)) -> bool {
+        if self.numeric_from_scopes.is_empty() || p.segs.last().is_none_or(|item| item.name != "from") {
+            return false;
+        }
+        let Some((_, _, visible)) = self.numeric_from_scopes.iter().rev()
+            .find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .filter(|(_, _, visible)| !visible.is_empty())
+        else { return false };
+        let Some(written_owner) = p.segs.iter().rev().nth(1) else { return false };
+        // T::from uses the declared bounds even when this instance substitutes a numeric type for T.
+        if written_owner.name == "Self" || env.params.iter().any(|(name, _)| *name == written_owner.name) {
+            return false;
+        }
+        let Some(owner) = self.path_self(p, env).filter(|t| t.is_int() || t.is_float()) else { return false };
+        self.number_from_candidates(&format!("{}::from", self.tn(owner))).iter().copied().any(|id| {
+            let sig = &self.sigs[id as usize];
+            sig.self_ty == Some(owner) && self.number_from_trait(id) == Some(false) && sig.impl_trait.as_deref()
+                .is_some_and(|tr| visible.iter().any(|key| key == tr.split('<').next().unwrap_or(tr).trim()))
+        })
     }
 
     /// Whether each impl parameter bound to a DST was declared `?Sized`.
@@ -19191,6 +19333,20 @@ impl Program {
                 }
             }
         }
+        // (`core::ops::Deref::deref`, a std trait's fn by its full path (cc's `.map(core::ops::Deref::deref)`): the
+        // prelude's trait's, as `Deref::deref` names it. Not a program's own trait of the name, which the std path does
+        // not name (`std::string::ToString::to_string` beside a `trait ToString`))
+        if n >= 4 && p.segs[..n - 2].iter().all(|s| !s.args) && matches!(p.segs[0].name.as_str(), "std" | "core" | "alloc") {
+            let tr = p.segs[n - 2].name.as_str();
+            if self.traits.contains_key(tr) && !self.user_traits.contains(tr)
+                && p.segs[1..n - 2].iter().all(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase()))
+            {
+                let prelude = |r: u32| self.item_of.get(r as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from);
+                if let Some(r) = self.fn_by_p_inner(&p.tail(n - 2), self_sid).filter(|&r| prelude(r)) {
+                    return Some(r);
+                }
+            }
+        }
         let q = self.strip_mods_p(p)?;
         // (one a module re-exports, `support::poll_fn` of `mod support { pub use std::future::poll_fn; }` (tokio's
         // `join!` / `select!`): the std fn, as for a bare name)
@@ -19361,7 +19517,9 @@ impl Program {
                 // OsStrExt::from_bytes(b))` (socket2): the trait has that one fn without a receiver, for OsStr. Not a
                 // program's own trait of the name)
                 ("OsStr", "from_bytes") if std_path_alias() => Some("__exr_os_str_of_bytes"),
-                ("OsStrExt", "from_bytes") if !self.traits.contains_key("OsStrExt") => Some("__exr_os_str_of_bytes"),
+                ("OsStrExt", "from_bytes") if !self.traits.contains_key("OsStrExt") && !self.index.contains_key("OsStrExt::from_bytes") => Some("__exr_os_str_of_bytes"),
+                // (and its `as_bytes` by the trait's path, `OsStrExt::as_bytes(obj.as_os_str())` (cc): the text's bytes)
+                ("OsStrExt", "as_bytes") if !self.traits.contains_key("OsStrExt") && !self.index.contains_key("OsStrExt::as_bytes") => Some("__exr_os_str_as_bytes"),
                 ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
                 // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
@@ -19809,7 +19967,7 @@ const BUILTIN_STR: &[&str] = &[
 /// Program::builtin_static: std's own methods of a slice (by reference)
 const BUILTIN_SLICE: &[&str] = &[
     "len", "is_empty", "first", "last", "split_first", "split_last", "get", "get_unchecked", "as_ptr", "as_ptr_range", "iter", "windows", "chunks", "chunks_exact",
-    "rchunks", "rchunks_exact", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
+    "rchunks", "rchunks_exact", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "split_inclusive", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
 ];

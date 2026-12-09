@@ -1376,6 +1376,17 @@ mod dep {
         assert!(out.contains("{ d__b__m() * 10 + d__a__m__inner() }"), "{out}");
     }
 
+    /// A value's place of a name std's prelude gives as a value is the prelude's, not a type an import brings of that
+    /// name: nom's `use crate::internal::Err` (an enum) beside `Err(Needed::Unknown)`, which is `Result::Err`. The
+    /// enum's paths, `Err::Error(1)` and `Result<u8, Err<u8>>`, take the import
+    #[test]
+    fn a_prelude_value_is_not_an_imported_type() {
+        let src = "mod d {\n    pub mod internal {\n        pub enum Needed { Unknown }\n        pub enum Err<E> { Error(E) }\n    }\n    pub mod traits {\n        use crate::internal::{Err, Needed};\n        pub fn f() -> Result<u8, Needed> { Err(Needed::Unknown) }\n        pub fn g() -> Result<u8, Err<u8>> { Err(Err::Error(1)) }\n    }\n}\nfn main() {}\n";
+        let out = flatten_modules_in(src, &["d".to_string()]).unwrap();
+        assert!(out.contains("{ Err(d__internal__Needed::Unknown) }"), "{out}");
+        assert!(out.contains("-> Result<u8, d__internal__Err<u8>> { Err(d__internal__Err::Error(1)) }"), "{out}");
+    }
+
     /// A fn named like a primitive is a value in an expression's place (#254 review): `let f = u32;` takes the fn, the
     /// annotation and a binding among generics the type
     #[test]
@@ -5756,6 +5767,25 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
             return vec![];
         }
     }
+    resolve_trait_scopes::<false>(src, src_toks, root_module, &[], &[]).into_iter()
+        .map(|(start, end, traits)| (start.0, end.0, traits)).collect()
+}
+
+/// A lexical source range and the selected traits in scope there.
+pub type TraitScope = ((u32, u32), (u32, u32), Vec<String>);
+
+pub fn selected_trait_scopes(
+    src: &str, tokens: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
+) -> Vec<TraitScope> {
+    if selected.is_empty() {
+        return vec![];
+    }
+    resolve_trait_scopes::<true>(src, tokens, root_module, crates, selected)
+}
+
+fn resolve_trait_scopes<const LEXICAL: bool>(
+    src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
+) -> Vec<TraitScope> {
     let s = src.as_bytes();
     let own;
     let toks: &[(u8, usize, usize)] = match src_toks {
@@ -5769,17 +5799,18 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
     // (modules: path, opening `{`, closing `}`; as rename_module_collisions_fix finds them)
-    let mut mods: Vec<(Vec<Vec<u8>>, usize, usize)> = vec![];
+    let mut mods: Vec<(Vec<Vec<u8>>, usize, usize, bool)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![];
     // (traits: name, scope; usize::MAX is the root)
-    let mut traits: Vec<(Vec<u8>, usize)> = vec![];
+    let mut traits: Vec<(Vec<u8>, usize, bool)> = vec![];
+    let mut types: Vec<(Vec<u8>, usize, bool)> = vec![];
     let mut depth = 0i32;
     let mut k = 0;
     while k < toks.len() {
         if is_id(k, b"mod") && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') {
             let mut path = stack.last().map(|&(m, _)| mods[m].0.clone()).unwrap_or_default();
             path.push(tok(k + 1).to_vec());
-            mods.push((path, k + 2, usize::MAX));
+            mods.push((path, k + 2, usize::MAX, LEXICAL && pub_before(toks, s, k)));
             stack.push((mods.len() - 1, depth));
             depth += 1;
             k += 3;
@@ -5793,18 +5824,17 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
                 let (m, _) = stack.pop().unwrap();
                 mods[m].2 = k;
             }
-        } else if is_id(k, b"trait") && k + 1 < toks.len() && toks[k + 1].0 == 0 && stack.last().is_none_or(|&(_, d)| d + 1 == depth) {
-            traits.push((tok(k + 1).to_vec(), stack.last().map_or(usize::MAX, |&(m, _)| m)));
+        } else if k + 1 < toks.len() && toks[k + 1].0 == 0
+            && stack.last().map_or(!LEXICAL || depth == 0, |&(_, d)| d + 1 == depth)
+        {
+            let scope = stack.last().map_or(usize::MAX, |&(m, _)| m);
+            if is_id(k, b"trait") {
+                traits.push((tok(k + 1).to_vec(), scope, !LEXICAL || pub_before(toks, s, k)));
+            } else if LEXICAL && toks[k].0 == 0 && matches!(tok(k), b"struct" | b"enum" | b"union" | b"type") {
+                types.push((tok(k + 1).to_vec(), scope, pub_before(toks, s, k)));
+            }
         }
         k += 1;
-    }
-    let colliding: Vec<&Vec<u8>> = traits
-        .iter()
-        .filter(|(n, sc)| traits.iter().any(|(n2, sc2)| n2 == n && sc2 != sc))
-        .map(|(n, _)| n)
-        .collect();
-    if colliding.is_empty() {
-        return vec![];
     }
     // (the flattened name: `a__b__M`, or `M` at the root, which keeps its name)
     let flat = |m: usize, n: &[u8]| -> String {
@@ -5818,6 +5848,24 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
         v.push_str(&String::from_utf8_lossy(n));
         v
     };
+    let trait_key = |name: &[u8], module| {
+        let collides = traits.iter().any(|(other, scope, _)| other == name && *scope != module);
+        if LEXICAL {
+            let qualified = flat(module, name);
+            if selected.contains(&qualified.as_str()) {
+                return Some(qualified);
+            }
+            let short = std::str::from_utf8(name).ok()?;
+            return (!collides && selected.contains(&short)).then(|| short.to_owned());
+        }
+        collides.then(|| flat(module, name))
+    };
+    let keys: Vec<_> = traits.iter().filter_map(|(name, scope, public)| {
+        Some((name.as_slice(), *scope, *public, trait_key(name, *scope)?))
+    }).collect();
+    if keys.is_empty() {
+        return vec![];
+    }
     let mod_of_path = |p: &[Vec<u8>]| -> Option<usize> {
         if p.is_empty() {
             return Some(usize::MAX);
@@ -5837,9 +5885,14 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
     let root_path: Vec<Vec<u8>> = root_module.into_iter().map(|name| name.as_bytes().to_vec()).collect();
     let resolve = |from: usize, segs: &[Vec<u8>]| -> Option<usize> {
         let mut base: Vec<Vec<u8>> = if from == usize::MAX { vec![] } else { mods[from].0.clone() };
+        let crate_root = if LEXICAL && base.first().is_some_and(|root| crates.iter().any(|name| name.as_bytes() == root)) {
+            base[..1].to_vec()
+        } else {
+            root_path.clone()
+        };
         let mut rest = segs;
         if rest.first().is_some_and(|x| x.as_slice() == b"crate") {
-            base.clone_from(&root_path);
+            base.clone_from(&crate_root);
             rest = &rest[1..];
         } else if rest.first().is_some_and(|x| x.as_slice() == b"self") {
             rest = &rest[1..];
@@ -5855,108 +5908,266 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
             if let Some(m) = mod_of_path(&rel) {
                 return Some(m);
             }
-            base.clone_from(&root_path);
+            base.clone_from(&crate_root);
+            base.extend(rest.iter().cloned());
+            return mod_of_path(&base).or_else(|| {
+                if !LEXICAL {
+                    return None;
+                }
+                let (first, tail) = rest.split_first()?;
+                let owner = crate_root.first().map_or(&b""[..], Vec::as_slice);
+                let external = crates.iter().find_map(|entry| {
+                    let (scope, binding) = entry.split_once(':')?;
+                    let (alias, target) = binding.split_once('=')?;
+                    (scope.as_bytes() == owner && alias.as_bytes() == first).then_some(target)
+                });
+                if let Some(target) = external {
+                    let mut path = vec![target.as_bytes().to_vec()];
+                    path.extend_from_slice(tail);
+                    return mod_of_path(&path);
+                }
+                mod_of_path(rest)
+            });
         }
         base.extend(rest.iter().cloned());
         mod_of_path(&base)
     };
-    let n_scopes = mods.len() + 1;
-    let ix = |sc: usize| if sc == usize::MAX { mods.len() } else { sc };
-    let mut visible: Vec<Vec<String>> = vec![vec![]; n_scopes];
-    for (n, sc) in &traits {
-        if colliding.contains(&n) {
-            visible[ix(*sc)].push(flat(*sc, n));
-        }
+    let root_slot = mods.len();
+    let slot_of = |sc: usize| if sc == usize::MAX { root_slot } else { sc };
+    let mut visible = vec![Vec::new(); root_slot + 1];
+    for (_, sc, _, key) in &keys {
+        visible[slot_of(*sc)].push(key.clone());
     }
-    // (the `use` items: (scope, module path, name or `*`, the name used). Resolved below to a fixed point, so a trait
-    // re-exported by `pub use` in one module and imported from there in another is followed)
-    let mut uses: Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)> = vec![];
+    // Import targets are lexical blocks or module bodies. Only module bindings can be re-exported.
+    struct Import {
+        scope: usize,
+        module: usize,
+        path: Vec<Vec<u8>>,
+        name: Vec<u8>,
+        binding: Vec<u8>,
+        public: bool,
+    }
+    let mut uses = Vec::new();
+    let mut blocks = Vec::<(usize, usize, usize)>::new(); // open, close, parent slot
+    let mut scopes = vec![root_slot];
+    let mut modules = mods.iter().enumerate().peekable();
+    let mut module = usize::MAX;
     let mut k = 0;
     while k < toks.len() {
-        if !is_id(k, b"use") || (k + 1 < toks.len() && is_sym(k + 1, b'<')) {
-            k += 1;
-            continue;
+        if LEXICAL && is_sym(k, b'{') {
+            if modules.peek().is_some_and(|(_, m)| m.1 == k) {
+                module = modules.next().unwrap().0;
+                scopes.push(module);
+            } else {
+                let slot = visible.len();
+                blocks.push((k, toks.len() - 1, *scopes.last().unwrap()));
+                visible.push(Vec::new());
+                scopes.push(slot);
+            }
+        } else if LEXICAL && is_sym(k, b'}') && scopes.len() > 1 {
+            let slot = scopes.pop().unwrap();
+            if slot > root_slot {
+                blocks[slot - root_slot - 1].1 = k;
+            } else {
+                module = scopes.iter().rev().copied().find(|&scope| scope < root_slot).unwrap_or(usize::MAX);
+            }
+        } else if is_id(k, b"use") && (k + 1 == toks.len() || !is_sym(k + 1, b'<')) {
+            let (scope, module) = if LEXICAL {
+                (*scopes.last().unwrap(), module)
+            } else {
+                let module = scope_of(k);
+                (slot_of(module), module)
+            };
+            let mut end = k + 1;
+            while end < toks.len() && !is_sym(end, b';') {
+                end += 1;
+            }
+            let mut items = vec![];
+            use_walk(toks, s, k + 1, end, vec![], &mut items);
+            let public = !LEXICAL || pub_before(toks, s, k);
+            for (path, binding) in items {
+                let (path, name) = if binding == b"*" {
+                    (path, b"*".to_vec())
+                } else if let Some((name, parent)) = path.split_last() {
+                    (parent.to_vec(), name.clone())
+                } else {
+                    continue;
+                };
+                uses.push(Import { scope, module, path, name, binding, public });
+            }
+            k = end;
         }
-        let sc = scope_of(k);
-        let mut e = k;
-        while e < toks.len() && !is_sym(e, b';') {
-            e += 1;
-        }
-        let mut items = vec![];
-        use_walk(&toks, s, k + 1, e, vec![], &mut items);
-        for (path, local) in items {
-            if local.as_slice() == b"*" {
-                uses.push((sc, path, b"*".to_vec(), local));
-            } else if let Some((name, mpath)) = path.split_last() {
-                uses.push((sc, mpath.to_vec(), name.clone(), local));
+        k += 1;
+    }
+    // A private binding may be imported by a descendant of its module.
+    let accessible = |from: usize, owner: usize, public: bool| {
+        public || owner == usize::MAX || (from != usize::MAX && mods[from].0.starts_with(&mods[owner].0))
+    };
+    // Module aliases can also be introduced in a block or re-exported by another module.
+    #[derive(PartialEq, Eq)]
+    struct ModuleAlias {
+        scope: usize,
+        name: Vec<u8>,
+        target: usize,
+        public: bool,
+        glob: bool,
+    }
+    let mut aliases: Vec<ModuleAlias> = Vec::new();
+    // Explicit imports of non-trait types can shadow traits from a glob.
+    type TypeImport = (usize, Vec<u8>, bool);
+    let mut type_imports: Vec<TypeImport> = Vec::new();
+    let module_path = |module: usize| mods.get(module).map_or(&[][..], |m| m.0.as_slice());
+    let child_module = |module, name: &[u8]| {
+        let mut path = module_path(module).to_vec();
+        path.push(name.to_vec());
+        mod_of_path(&path)
+    };
+    let module_binding = |aliases: &[ModuleAlias], from, module, name: &[u8]| {
+        child_module(module, name).or_else(|| aliases.iter()
+            .filter(|alias| alias.scope == slot_of(module) && alias.name == name && accessible(from, module, alias.public))
+            .min_by_key(|alias| alias.glob).map(|alias| alias.target))
+    };
+    let imported_module = |aliases: &[ModuleAlias], import: &Import| {
+        let walk = |module, path: &[Vec<u8>]| {
+            path.iter().try_fold(module, |module, name| module_binding(aliases, import.module, module, name))
+        };
+        let mut scope = import.scope;
+        if let Some((first, rest)) = import.path.split_first() {
+            loop {
+                if let Some(alias) = aliases.iter().filter(|alias| alias.scope == scope && &alias.name == first).min_by_key(|alias| alias.glob) {
+                    return walk(alias.target, rest);
+                }
+                if scope <= root_slot {
+                    break;
+                }
+                scope = blocks[scope - root_slot - 1].2;
             }
         }
-        k = e + 1;
-    }
-    // (scope, name used there, the flattened trait, by a glob): what each scope imported, including what it
-    // re-exports
-    let mut imported: Vec<(usize, Vec<u8>, String, bool)> = vec![];
-    // (a name a scope defines or imports by name shadows the same name from a glob: `use a::*; use b::M;` is b's M)
-    let named_in = |imported: &[(usize, Vec<u8>, String, bool)], sc: usize, n: &[u8]| {
-        traits.iter().any(|(t, tsc)| *tsc == sc && t.as_slice() == n) || imported.iter().any(|(isc, i, _, g)| *isc == sc && i.as_slice() == n && !g)
+        resolve(import.module, &import.path).or_else(|| {
+            (1..import.path.len()).rev().find_map(|prefix_len| {
+                let (prefix, rest) = import.path.split_at(prefix_len);
+                let module = resolve(import.module, prefix)?;
+                walk(module, rest)
+            })
+        })
     };
-    // (each pass computes every binding again from what the previous pass found, so one forwarded before a named
-    // import shadowed it is dropped when it is: `pub use a::*; mod g { use super::M; } pub use b::M;` gives g only
-    // b's M. The bindings grow pass by pass to the fixed point, as rustc's import resolution; a cycle that does not
-    // settle stops after enough passes for any chain)
+    // (scope, name, resolved trait, by a glob, public)
+    let mut imported: Vec<(usize, Vec<u8>, String, bool, bool)> = vec![];
+    // (a name a scope defines or imports by name shadows the same name from a glob: `use a::*; use b::M;` is b's M)
+    let named_in = |imported: &[(usize, Vec<u8>, String, bool, bool)], aliases: &[ModuleAlias], type_imports: &[TypeImport], sc, n: &[u8]| {
+        n != b"_" && (
+            traits.iter().any(|(t, tsc, _)| slot_of(*tsc) == sc && t == n)
+            || imported.iter().any(|(isc, i, _, glob, _)| *isc == sc && i == n && !glob)
+            || LEXICAL && (types.iter().any(|(name, scope, _)| slot_of(*scope) == sc && name == n)
+                || type_imports.iter().any(|(scope, name, _)| *scope == sc && name == n)
+                || aliases.iter().any(|alias| alias.scope == sc && alias.name == n && !alias.glob))
+        )
+    };
+    // Recompute bindings at each step to account for named imports that shadow a glob's bindings.
     let max_passes = (uses.len() + 1) * (traits.len() + 1) + 1;
     for _ in 0..max_passes {
-        // (what m passes on: its bindings, less a glob's that a named one shadows)
-        let effective = |m: usize| -> Vec<(Vec<u8>, String)> {
-            imported.iter().filter(|(isc, n, _, g)| *isc == m && !(*g && named_in(&imported, m, n))).map(|(_, n, f, _)| (n.clone(), f.clone())).collect()
-        };
-        let mut next: Vec<(usize, Vec<u8>, String, bool)> = vec![];
-        for (sc, mpath, name, local) in &uses {
-            let Some(m) = resolve(*sc, mpath) else { continue };
-            let glob = name.as_slice() == b"*";
-            let found: Vec<(Vec<u8>, String)> = if glob {
-                // (a glob: the module's traits of a colliding name, and what it imported)
-                let mut v: Vec<(Vec<u8>, String)> =
-                    traits.iter().filter(|(n, tsc)| *tsc == m && colliding.contains(&n)).map(|(n, _)| (n.clone(), flat(m, n))).collect();
-                v.extend(effective(m));
-                v
-            } else if traits.iter().any(|(n, tsc)| n == name && *tsc == m) {
-                if !colliding.contains(&name) {
-                    continue;
+        let mut next: Vec<(usize, Vec<u8>, String, bool, bool)> = vec![];
+        let mut next_aliases = Vec::new();
+        let mut next_type_imports = Vec::new();
+        for import in &uses {
+            let Some(m) = (if LEXICAL { imported_module(&aliases, import) } else { resolve(import.module, &import.path) }) else { continue };
+            let glob = import.name == b"*";
+            if LEXICAL && glob {
+                let parent = module_path(m);
+                next_aliases.extend(mods.iter().enumerate().filter_map(|(target, (path, _, _, public))| {
+                    let [name] = path.strip_prefix(parent)? else { return None };
+                    accessible(import.module, m, *public).then(|| ModuleAlias {
+                        scope: import.scope, name: name.clone(), target, public: import.public, glob,
+                    })
+                }));
+                next_aliases.extend(aliases.iter().filter(|alias| {
+                    alias.scope == slot_of(m) && accessible(import.module, m, alias.public)
+                }).map(|alias| ModuleAlias {
+                    scope: import.scope, name: alias.name.clone(), target: alias.target, public: import.public, glob,
+                }));
+            } else if LEXICAL && import.binding != b"_" {
+                if let Some(target) = module_binding(&aliases, import.module, m, &import.name) {
+                    next_aliases.push(ModuleAlias { scope: import.scope, name: import.binding.clone(), target, public: import.public, glob });
+                } else if types.iter().any(|(name, scope, public)| *scope == m && name == &import.name && accessible(import.module, m, *public))
+                    || type_imports.iter().any(|(scope, name, public)| *scope == slot_of(m) && name == &import.name && accessible(import.module, m, *public))
+                {
+                    next_type_imports.push((import.scope, import.binding.clone(), import.public));
                 }
-                vec![(local.clone(), flat(m, name))]
+            }
+            let effective = || imported.iter().filter(|(scope, name, _, from_glob, public)| {
+                *scope == slot_of(m) && accessible(import.module, m, *public)
+                    && !(*from_glob && named_in(&imported, &aliases, &type_imports, *scope, name))
+                    && (name != b"_" || LEXICAL && glob)
+            });
+            let found: Vec<(Vec<u8>, String)> = if glob {
+                let mut bindings = keys.iter().filter(|(_, sc, public, _)| *sc == m && accessible(import.module, m, *public))
+                    .map(|(name, _, _, key)| (name.to_vec(), key.clone())).collect::<Vec<_>>();
+                bindings.extend(effective().map(|(_, name, key, _, _)| (name.clone(), key.clone())));
+                bindings
+            } else if traits.iter().any(|(name, sc, _)| *name == import.name && *sc == m) {
+                keys.iter().filter(|(name, sc, public, _)| *sc == m && *name == import.name && accessible(import.module, m, *public))
+                    .map(|(_, _, _, key)| (import.binding.clone(), key.clone())).collect()
             } else {
-                // (what m binds to the name)
-                effective(m).into_iter().filter(|(n, _)| n == name).map(|(_, f)| (local.clone(), f)).collect()
+                effective().filter(|(_, name, _, _, _)| *name == import.name)
+                    .map(|(_, _, key, _, _)| (import.binding.clone(), key.clone())).collect()
             };
-            for (n, f) in found {
-                match next.iter_mut().find(|(isc, n2, f2, _)| isc == sc && *n2 == n && *f2 == f) {
-                    // (one that came by a glob and by name as well: it is a named binding)
-                    Some(e) => e.3 &= glob,
-                    None => next.push((*sc, n, f, glob)),
+            for (name, key) in found {
+                match next.iter_mut().find(|(scope, n, k, _, _)| *scope == import.scope && *n == name && *k == key) {
+                    Some(entry) => {
+                        entry.3 &= glob;
+                        entry.4 |= import.public;
+                    }
+                    None => next.push((import.scope, name, key, glob, import.public)),
                 }
             }
         }
-        if next == imported {
+        // A cycle of glob imports must not keep adding the same module binding.
+        next_aliases.sort_unstable_by(|a, b| {
+            (a.scope, &a.name, a.glob, a.target, a.public).cmp(&(b.scope, &b.name, b.glob, b.target, b.public))
+        });
+        next_aliases.dedup();
+        if next == imported && next_aliases == aliases && next_type_imports == type_imports {
             break;
         }
         imported = next;
+        aliases = next_aliases;
+        type_imports = next_type_imports;
     }
-    let named = |sc: usize, n: &[u8]| named_in(&imported, sc, n);
-    for (sc, n, f, glob) in &imported {
-        if *glob && named(*sc, n) {
-            continue;
-        }
-        if !visible[ix(*sc)].contains(f) {
-            visible[ix(*sc)].push(f.clone());
+    for (scope, name, key, glob, _) in &imported {
+        if !(*glob && named_in(&imported, &aliases, &type_imports, *scope, name)) && !visible[*scope].contains(key) {
+            visible[*scope].push(key.clone());
         }
     }
-    // (the line of token k: newline offsets found once, then a binary search)
-    let nls: Vec<usize> = s.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i).collect();
-    let line_of = |k: usize| -> u32 { (nls.partition_point(|&p| p < toks[k.min(toks.len() - 1)].1) + 1) as u32 };
-    let mut out = vec![(1, u32::MAX, std::mem::take(&mut visible[mods.len()]))];
-    for (i, m) in mods.iter().enumerate() {
-        out.push((line_of(m.1), line_of(m.2), std::mem::take(&mut visible[i])));
+    let newlines: Vec<_> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let position = |k: usize| {
+        let offset = toks[k.min(toks.len() - 1)].1;
+        let before = newlines.partition_point(|&at| at < offset);
+        let start = before.checked_sub(1).map_or(0, |last| newlines[last] + 1);
+        (1 + before as u32, src[start..offset].chars().count() as u32)
+    };
+    let ranges = std::iter::once((0, toks.len(), root_slot))
+        .chain(mods.iter().enumerate().map(|(i, m)| (m.1, m.2, i)));
+    let mut out: Vec<_> = ranges.map(|(open, close, slot)| {
+        let (start, end) = if slot == root_slot { ((1, 0), (u32::MAX, u32::MAX)) } else { (position(open), position(close)) };
+        (start, end, visible[slot].clone())
+    }).collect();
+    let mut inherited: Vec<_> = (0..visible.len()).collect();
+    for (i, (open, close, parent)) in blocks.into_iter().enumerate() {
+        let slot = root_slot + 1 + i;
+        let parent = inherited[parent];
+        let mut own = std::mem::take(&mut visible[slot]);
+        own.retain(|tr| !visible[parent].contains(tr));
+        if own.is_empty() {
+            inherited[slot] = parent;
+        } else {
+            own.extend(visible[parent].iter().cloned());
+            out.push((position(open), position(close), own.clone()));
+            visible[slot] = own;
+        }
+    }
+    out.sort_by_key(|&(start, _, _)| start);
+    if LEXICAL && out.iter().all(|(_, _, traits)| traits.is_empty()) {
+        out.clear();
     }
     out
 }
@@ -9809,6 +10020,12 @@ impl<'a> Names<'a> {
         match self.item_at(m, m, n, want) {
             GlobHit::Item(nn, _) => Some(nn),
             // (a macro's name takes nothing else)
+            // (nor does a value's place take a type of a name std's prelude gives as a value: `Err(Needed::Unknown)`
+            //  beside `use crate::internal::Err`, nom's enum, is the prelude's `Result::Err`)
+            GlobHit::None if want == NS_VALUE && matches!(n, b"Ok" | b"Err" | b"Some" | b"None") => match self.item_at(m, m, n, NS_ANY) {
+                GlobHit::Item(nn, ns) if ns != NS_TYPE => Some(nn),
+                _ => None,
+            },
             GlobHit::None if want != NS_ANY && want != NS_MACRO => self.lookup_from(m, m, n, NS_ANY),
             _ => None,
         }

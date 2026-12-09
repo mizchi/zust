@@ -573,7 +573,11 @@ impl Cx<'_> {
                 match source {
                     borrowck::Src::Loan(index) if index as usize >= first_loan => {
                         let loan = &self.bk.loans[index as usize];
-                        if loan.mutable && (loan.place == place || aliases.contains(&loan.place.local)) {
+                        // (the vector's place, or what it points to: `v.drain(..)` with v: `&mut Vec<T>` borrows `*v`)
+                        let of_vector = loan.place.local == place.local
+                            && loan.place.proj.starts_with(&place.proj)
+                            && loan.place.proj[place.proj.len()..].iter().all(|p| matches!(p, borrowck::Proj::Deref(_)));
+                        if loan.mutable && (of_vector || aliases.contains(&loan.place.local)) {
                             continue;
                         }
                     }
@@ -1960,6 +1964,12 @@ impl Cx<'_> {
                     && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
                     && let Some(target @ Ty::Struct(_)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
                 {
+                    // (into its own type, std's `From<T> for T`: the value itself, not the target's `From<&str>` of
+                    // its Deref (a `Cow<str>` into a `Cow<str>`, quick-xml's `raw.into()` of `impl Into<Cow<'a, str>>`
+                    // given a Cow, which would borrow it))
+                    if receiver_ty == target {
+                        return self.expr(recv, Some(target));
+                    }
                     let name = format!("{}::from", self.ty_key(target));
                     if let Some(id) = self.trait_candidate_where(&name, "From", |id| {
                         let sig = &self.prog.sigs[id as usize];
@@ -8307,6 +8317,16 @@ impl Cx<'_> {
         let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
             return id;
         };
+        // (`i64::from(nz)`, std's From impl the path took (std_from_of_number_path): not a `from` of another trait of the
+        // program's for the number, num-traits' generic `NumCast::from<N>`, which any argument fits, and which rustc does
+        // not take there)
+        let std_from: Vec<u32>;
+        let cands: &Vec<u32> = if self.prog.disambiguate_numeric_from && recv.is_none() && self.prog.number_from_trait(id) == Some(true) {
+            std_from = cands.iter().copied().filter(|&c| self.prog.number_from_trait(c) != Some(false)).collect();
+            &std_from
+        } else {
+            cands
+        };
         // (a function without `self` in impls for other self types (`impl L for [u8; 4]` / `[u8; 2]`, `fn n<T>(x: T)`):
         // not an overload of this one. The caller chose it by the self type, and its first argument says nothing of
         // that. Methods with `self` are told apart by the receiver below)
@@ -10098,7 +10118,7 @@ impl Cx<'_> {
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
                 && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip)
                     && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
-                        || self.elided_argument_apart(&sig0, i + skip, pt))));
+                        || self.elided_argument_apart(id, &sig0, i + skip, pt))));
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
@@ -13227,7 +13247,38 @@ impl Cx<'_> {
 
     /// A borrow passed inside a concrete aggregate can end at the call when
     /// every region it holds is elided and the result's regions are explicit.
-    fn elided_argument_apart(&self, sig: &FnSig, index: usize, param: Ty) -> bool {
+    fn elided_argument_apart(&self, id: u32, sig: &FnSig, index: usize, param: Ty) -> bool {
+        // (a reference of an elided lifetime to what holds no reference, where elision gives the result's elided
+        // regions to another argument (`fn get(&mut self, key: &str) -> &mut V`): its region is a fresh one that
+        // nothing outlives, which the result cannot name, whatever the argument is made of (schemars' `let next =
+        // match object.entry(segment) {..}` with `segment = &replaced` in the loop, `object` returned))
+        if let Ty::Ref(_, pointee) = param {
+            const KNOWN: u64 = 1 << 63;
+            let from = sig.ret_from & !(KNOWN | crate::types::OPAQUE_FROM);
+            let elided_input = match sig.regions.as_deref() {
+                None => true,
+                Some(r) => r.slots.len() == sig.params.len() + 1 && r.slots.get(index).is_some_and(|s| *s == [crate::types::R_ELIDED]),
+            };
+            if !(index == 0 && sig.has_self) && index < 62 && sig.ret_from & (KNOWN | crate::types::OPAQUE_FROM) == KNOWN
+                && from != 0 && from >> index & 1 == 0 && elided_input
+                && !self.prog.has_param(param) && !borrowck::has_refs(self.prog, *pointee, 0)
+            {
+                return true;
+            }
+        }
+        // (and a value of the fn's own type parameter that the result does not name, bound by what names no lifetime
+        // and no `Self` (`fn entry<S: Into<String>>(&mut self, key: S) -> Entry<'_>`): the result cannot hold it, as
+        // it outlives no lifetime of the result's (ret_names_param: nor through another parameter the result names))
+        if let Ty::Param(k) = param
+            && !(index == 0 && sig.has_self)
+            && sig.ret_from >> 63 == 1 && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && let Some((name, bounds)) = sig.generics.get(k as usize)
+            && !bounds.iter().any(|b| b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w == "Self" || (w.starts_with('\'') && w != "'static")))
+            && !sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(n, _)| n == name))
+            && !self.prog.ret_names_param(id, k)
+        {
+            return true;
+        }
         let Some(regions) = &sig.regions else { return false };
         let Some((output, inputs)) = regions.slots.split_last() else { return false };
         let Some(input) = inputs.get(index) else { return false };
