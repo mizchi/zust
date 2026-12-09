@@ -16393,6 +16393,9 @@ impl Program {
 
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
+        if let Some(from) = self.std_from_of_number_path(id, p, env) {
+            return from;
+        }
         if self.self_ty_groups.is_empty() {
             return id;
         }
@@ -16424,6 +16427,43 @@ impl Program {
             Some(t) => self.fn_for_self_ty(id, t),
             None => id,
         }
+    }
+
+    /// `i64::from(x)` where a trait of the program's other than From has a `from` for the number too (num-traits'
+    /// `impl NumCast for i64 { fn from<N: ToPrimitive>(n: N) -> Option<i64> }`, indexed before the prelude's): std's
+    /// From impl of the group (`impl From<NonZero<i64>> for i64`), which the call's arguments choose among further.
+    /// rustc takes From there, as the other trait is not in scope (in scope, the path is E0034). Before, chrono's
+    /// `1 + i64::from(scan::short_month0(..)?)` was NumCast's, an Option ("expected `i32`, found `i64`"). None where
+    /// id is not such a fn, or the group has no From impl for the number
+    fn std_from_of_number_path(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> Option<u32> {
+        if self.number_from_trait(id) != Some(false) {
+            return None;
+        }
+        let owner = self.path_self(p, env).filter(|t| t.is_int() || t.is_float())?;
+        let name = &self.names[id as usize];
+        self.overloads.get(name.split('#').next().unwrap_or(name))?.iter().copied().find(|&c| {
+            self.sigs[c as usize].self_ty == Some(owner) && self.number_from_trait(c) == Some(true)
+        })
+    }
+
+    /// Of a `from` of a trait impl for a number: Some(true) for a From impl's, Some(false) for one of a trait of the
+    /// program's other than From (num-traits' `impl NumCast for i64`), which a path call `i64::from(x)` does not take
+    /// beside std's From (std_from_of_number_path; pick_overload leaves it out of the candidates). None for any other fn
+    pub fn number_from_trait(&self, id: u32) -> Option<bool> {
+        // (the cheap tests first: this runs for each path call)
+        let sig = &self.sigs[id as usize];
+        if !sig.self_ty.is_some_and(|t| t.is_int() || t.is_float()) || sig.has_self {
+            return None;
+        }
+        let tr = sig.impl_trait.as_deref()?;
+        let name = &self.names[id as usize];
+        if name.split('#').next().unwrap_or(name).rsplit("::").next() != Some("from") {
+            return None;
+        }
+        if tr.split('<').next().unwrap_or(tr).trim() == "From" {
+            return Some(true);
+        }
+        (!self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)).then_some(false)
     }
 
     /// Whether each impl parameter bound to a DST was declared `?Sized`.
