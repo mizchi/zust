@@ -1113,6 +1113,7 @@ pub struct Program {
     pub own_last_line: u32,
     /// Keep the existing numeric trait lookup when a source disables the implicit prelude.
     pub has_no_implicit_prelude: bool,
+    pub numeric_from_scopes: Vec<crate::lexer::TraitScope>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
@@ -2963,6 +2964,7 @@ impl Program {
             own_src: String::new(),
             own_last_line: 0,
             has_no_implicit_prelude: false,
+            numeric_from_scopes: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
@@ -16467,6 +16469,52 @@ impl Program {
             return Some(true);
         }
         (!self.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from)).then_some(false)
+    }
+
+    pub fn competing_number_from_traits(&self) -> Vec<&str> {
+        if self.has_no_implicit_prelude || self.user_traits.is_empty() {
+            return vec![];
+        }
+        let mut traits = Vec::new();
+        for owner in ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"] {
+            for &id in self.number_from_candidates(&format!("{owner}::from")) {
+                if self.number_from_trait(id) == Some(false) {
+                    let tr = self.sigs[id as usize].impl_trait.as_deref().unwrap();
+                    traits.push(tr.split('<').next().unwrap_or(tr).trim());
+                }
+            }
+        }
+        traits.sort_unstable();
+        traits.dedup();
+        traits
+    }
+
+    fn number_from_candidates(&self, name: &str) -> &[u32] {
+        self.overloads.get(name).map(Vec::as_slice)
+            .or_else(|| self.index.get(name).map(std::slice::from_ref)).unwrap_or_default()
+    }
+
+    /// From is in the prelude and every numeric type has the reflexive From<T> for T.
+    /// Rust resolves the associated item before testing the argument and result types.
+    pub fn ambiguous_number_from(&self, p: &crate::parse::Path, env: &TyEnv, position: (u32, u32)) -> bool {
+        if self.numeric_from_scopes.is_empty() || p.segs.last().is_none_or(|item| item.name != "from") {
+            return false;
+        }
+        let Some((_, _, visible)) = self.numeric_from_scopes.iter().rev()
+            .find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .filter(|(_, _, visible)| !visible.is_empty())
+        else { return false };
+        let Some(written_owner) = p.segs.iter().rev().nth(1) else { return false };
+        // T::from uses the declared bounds even when this instance substitutes a numeric type for T.
+        if written_owner.name == "Self" || env.params.iter().any(|(name, _)| *name == written_owner.name) {
+            return false;
+        }
+        let Some(owner) = self.path_self(p, env).filter(|t| t.is_int() || t.is_float()) else { return false };
+        self.number_from_candidates(&format!("{}::from", self.tn(owner))).iter().copied().any(|id| {
+            let sig = &self.sigs[id as usize];
+            sig.self_ty == Some(owner) && self.number_from_trait(id) == Some(false) && sig.impl_trait.as_deref()
+                .is_some_and(|tr| visible.iter().any(|key| key == tr.split('<').next().unwrap_or(tr).trim()))
+        })
     }
 
     /// Whether each impl parameter bound to a DST was declared `?Sized`.

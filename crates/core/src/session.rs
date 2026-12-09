@@ -83,6 +83,7 @@ pub struct Analysis {
     /// First-line character offsets of the user items in the original source.
     item_cols: Vec<u32>,
     pub prog: Program,
+    numeric_from_scope_key: Option<Key>,
     /// Bare variants whose resolution depends on an import, keyed by their resolved enum and layout.
     imported_variant_keys: FxMap<String, Key>,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
@@ -3007,9 +3008,14 @@ impl Session {
                     &tokens
                 }
             };
-            prog.has_no_implicit_prelude = source_tokens.iter().any(|&(kind, start, end)| {
-                kind == 0 && &src0.as_bytes()[start..end] == b"no_implicit_prelude"
+            prog.has_no_implicit_prelude = source_tokens.windows(3).any(|tokens| {
+                let word = |i: usize| &src0.as_bytes()[tokens[i].1..tokens[i].2];
+                word(0) == b"[" && word(1) == b"no_implicit_prelude" && word(2) == b"]"
             });
+        }
+        if src0.contains("from") {
+            let competing_traits = prog.competing_number_from_traits();
+            prog.numeric_from_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &competing_traits);
         }
         let own = if own_lines == 0 {
             src0
@@ -4096,7 +4102,12 @@ impl Session {
                 }
             }
         }
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let numeric_from_scope_key = (!prog.numeric_from_scopes.is_empty()).then(|| {
+            let mut hash = KeyHasher::new();
+            hash.add(&prog.numeric_from_scopes);
+            hash.finish()
+        });
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -12850,6 +12861,13 @@ impl Session {
             h.add(&lint);
             if a.prog.has_no_implicit_prelude {
                 h.add("no_implicit_prelude");
+            }
+            if ii < pf && let Some(key) = a.numeric_from_scope_key
+                && a.src[a.items[ii].start..a.items[ii].end].contains("from")
+            {
+                h.add(&key);
+                h.add(&a.items[ii].line);
+                h.add(&a.item_cols.get(ii));
             }
             if ii < pf && !a.prog.const_transmute_lints.is_empty() {
                 h.add(&a.prog.const_transmute_lints);

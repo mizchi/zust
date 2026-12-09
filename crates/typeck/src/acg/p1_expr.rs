@@ -1198,6 +1198,9 @@ impl Cx<'_> {
     }
 
     fn expr_at(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        if !self.prog.numeric_from_scopes.is_empty() && let Expr::Path(None, path) = e {
+            self.check_numeric_from_path(path)?;
+        }
         // (the type arguments a path writes are well formed: `None::<Static<T>>` with `struct Static<T: 'static>(T)`)
         if self.rg.on && self.inline_depth == 0 {
             let p = match e {
@@ -7875,6 +7878,9 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        if !self.prog.numeric_from_scopes.is_empty() && let Expr::Path(None, path) = strip_paren(func) {
+            self.check_numeric_from_path(path)?;
+        }
         if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
             return Ok(result);
         }
@@ -8986,6 +8992,14 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         r
+    }
+
+    fn check_numeric_from_path(&self, path: &crate::parse::Path) -> R<()> {
+        let (line, column) = self.origin.diagnostic_pos(path.pos);
+        if self.prog.ambiguous_number_from(path, &self.env, (line, column.saturating_sub(1))) {
+            return Err(self.at(path.pos, "multiple applicable items in scope (E0034)".into()));
+        }
+        Ok(())
     }
 }
 

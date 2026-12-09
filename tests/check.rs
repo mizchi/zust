@@ -7105,6 +7105,59 @@ fn competing_reference_trait_defaults_are_ambiguous() {
 }
 
 #[test]
+fn competing_numeric_from_uses_the_call_sites_trait_scope() {
+    let definition = "mod cast {
+        pub trait NumCast: Sized { fn from(arg: u8) -> Option<Self>; }
+        impl NumCast for i64 { fn from(arg: u8) -> Option<Self> { Some(arg as i64 + 1000) } }
+    }
+    mod exports { pub use crate::cast::NumCast as Cast; }
+    fn value() -> u8 { 2 }
+    ";
+    let mut session = Session::new(Options::default());
+    let unqualified = "fn main() { let _: i64 = i64::from(value()); }";
+    for body in [
+        unqualified,
+        "use exports::Cast as _;
+         fn main() { let _ = <i64 as cast::NumCast>::from(value()); }",
+        "use cast::NumCast;
+         fn convert<T: NumCast>(x: u8) -> Option<T> { T::from(x) }
+         fn main() { let _ = convert::<i64>(value()); }",
+        "fn main() {
+             { use crate::cast::NumCast as _; let _ = <i64 as cast::NumCast>::from(value()); }
+             let _: i64 = i64::from(2u8);
+         }",
+        "use cast::NumCast;
+         mod nested { pub fn f() -> i64 { i64::from(2u8) } }
+         fn main() { let _ = nested::f(); }",
+    ] {
+        let diagnostics = session.check(&format!("{definition}{body}"));
+        assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+    }
+    for body in [
+        "use cast::NumCast; fn main() { let _: i64 = i64::from(value()); }",
+        "use cast as numeric; use numeric::NumCast as _; fn main() { let _: i64 = i64::from(value()); }",
+        "use exports::Cast as _; fn main() { let _: i64 = i64::from(value()); }",
+        "fn main() { use crate::cast::*; let _: i64 = i64::from(2u8); }",
+        "fn main() { let _: i64 = i64::from(2u8); use crate::cast::NumCast as _; }",
+    ] {
+        let diagnostics = session.check(&format!("{definition}{body}"));
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0034")), "{body}: {diagnostics:?}");
+    }
+    assert!(session.check(&format!("{definition}{unqualified}")).is_empty());
+
+    let distinct = "trait NumCast: Sized { fn from(x: u8) -> Option<Self>; }
+        impl NumCast for i64 { fn from(x: u8) -> Option<Self> { Some(x as i64) } }
+        mod unrelated { pub trait NumCast {} }
+        mod nested {
+            use crate::unrelated::NumCast as _;
+            pub fn convert() -> i64 { i64::from(2u8) }
+        }
+        fn main() { let _ = nested::convert(); }";
+    let diagnostics = session.check(distinct);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn poll_clone_requires_a_clonable_payload() {
     let source = "use std::task::Poll;\n\
         struct NotClone;\n\
