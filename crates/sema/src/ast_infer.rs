@@ -1041,6 +1041,28 @@ impl Inf<'_> {
             let ret = self.prog.subst(sig.ret, &types);
             return self.known(Ty::Fn(intern_fn(FnTy { params, ret })));
         }
+        // (`T::from` as a value, a From impl's fn: which impl, or std's reflexive `From<T> for T`, is the one its
+        // argument fits, `.map(String::from)` of Strings or of `&str`s. A `fn(?) -> T` whose parameter the call
+        // through it gives, as a generic fn's value (gen_fn_value); acg picks the fn (fn_value_with_owner))
+        if let Some(id) = id
+            && let [_, .., member] = p.segs.as_slice()
+            && member.name == "from" && member.args.is_empty()
+            && !self.prog.user_traits.contains("From")
+            && let signature = &self.prog.sigs[id as usize]
+            && !signature.is_generic() && signature.params.len() == 1 && !self.prog.has_param(signature.ret)
+            && match signature.impl_trait.as_deref() {
+                Some(name) => name.split('<').next() == Some("From"),
+                // (the prelude's String has its conversions as one fn of its own)
+                None => self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                    && matches!(signature.ret, Ty::Struct(s) if self.prog.structs[s as usize].name == "String"),
+            }
+        {
+            let ret = signature.ret;
+            let v = self.var();
+            let (param, ret) = (self.var(), self.known(ret));
+            self.gen_fns.push((v, id, Some((vec![param], ret))));
+            return v;
+        }
         match id {
             Some(id) if !self.prog.const_index.contains_key(&p.segs.last().unwrap().name)
                 && {

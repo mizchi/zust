@@ -1780,6 +1780,24 @@ impl Cx<'_> {
                         return self.expr(ne, expected);
                     }
                 }
+                // (and through an owner's Deref: `(**c).to_owned()` with `c: &Arc<Path>`, `(*b).len()` with `b:
+                // Box<str>`, Rc / Cow of a str: `(&*b).m()`, `&mut *b` for a `&mut self` method of a Box or a
+                // DerefMut owner)
+                let owner = self.peek(inner);
+                if matches!(owner, Some(Ty::Box(_) | Ty::Struct(_))) && matches!(self.peek(recv), Some(Ty::Str)) {
+                    let mutable = match owner {
+                        Some(Ty::Box(_)) => true,
+                        // (the prelude's String, whose DerefMut to str is built in)
+                        Some(Ty::Struct(s)) => self.prog.structs[s as usize].name == "String" || self.prog.deref_mut_of.contains(&self.prog.base_of(s)),
+                        _ => false,
+                    } && match self.prog.prim_method(Ty::Str, method) {
+                        Some(i) => matches!(self.prog.sigs[i as usize].params.first(), Some(Ty::Ref(true, _))),
+                        None => MUT_SLICE_METHODS.contains(&method.as_str()) || method.ends_with("_mut"),
+                    };
+                    let r = Expr::Ref(mutable, Box::new(strip_paren(recv).clone()));
+                    let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(r), method.clone(), gargs.clone(), margs.clone(), msp));
+                    return self.expr(ne, expected);
+                }
             }
         }
         // (#144: a method of `impl<T: B> Tr for &T` that rustc's probe takes for this receiver, which runs the impl's
@@ -10399,8 +10417,10 @@ impl Cx<'_> {
             // (mismatched_types/fn-variance-1.rs). Only the references' shape: an integer literal's type may be
             // settled later)
             if let (Some((bps, _)), true) = (&fb, self.user_code) {
-                if let Some(f) = self.fn_item(strip_paren(a)) {
-                    let bs: Vec<Ty> = bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect();
+                // (the bound's types only once the argument names a fn item: substituting them for every argument
+                // costs the traits KPI)
+                let item = self.fn_item(strip_paren(a)).map(|f| (f, bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect::<Vec<Ty>>()));
+                if let Some((f, bs)) = item.filter(|(_, bs)| !matches!(bs.as_slice(), [t] if self.reflexive_from_value(strip_paren(a), *t))) {
                     let f = if bs.iter().any(|&t| self.prog.has_param(t)) { f } else { self.overload_fitting(f, &bs) };
                     let fs = &self.prog.sigs[f as usize];
                     if !fs.is_generic() && fs.params.len() == bps.len() {

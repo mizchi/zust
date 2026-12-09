@@ -1103,21 +1103,23 @@ pub fn is_view(prog: &Program, sid: u32) -> bool {
 /// Whether a value of type t may hold a reference (and so a loan)
 pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
     // (the structs already answered: a few, so a list)
-    fn go(prog: &Program, t: Ty, seen: &mut Vec<u32>, memo: &mut Vec<(u32, bool)>) -> bool {
+    // (dyn_static: inside a field of a prelude struct that names no type or lifetime parameter, where a trait object
+    // written anywhere is `'static` (`Command`'s `Vec<Box<dyn FnMut() -> .. + Send + Sync>>`))
+    fn go(prog: &Program, t: Ty, seen: &mut Vec<u32>, memo: &mut Vec<(u32, bool)>, dyn_static: bool) -> bool {
         match t {
             Ty::Ref(..) => true,
-            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => go(prog, *i, seen, memo),
+            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => go(prog, *i, seen, memo, dyn_static),
             // (a trait object holds what it was made of, unless its type says it is `'static`: `dyn Any` (whose
             // trait has `'static` for a supertrait, as a panic's payload, `Box<dyn Any + Send>`) or one written
             // `+ 'static`)
-            Ty::Dyn(n) => !static_dyn_text(n),
+            Ty::Dyn(n) => !dyn_static && !static_dyn_text(n),
             Ty::Param(_) => true,
             Ty::Struct(sid) => {
                 // (a recursive type: what it holds is what the rest of it holds)
                 if seen.contains(&sid) {
                     return false;
                 }
-                if let Some(&(_, r)) = memo.iter().find(|m| m.0 == sid) {
+                if !dyn_static && let Some(&(_, r)) = memo.iter().find(|m| m.0 == sid) {
                     return r;
                 }
                 if seen.len() > 64 {
@@ -1152,23 +1154,27 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
                     prog.struct_item.get(b as usize).is_some_and(|&i| i < prog.prelude_from)
                         && prog.adt_regions.get(&b).is_none_or(|r| r.lts.is_empty())
                 };
+                let closed = sd.args.is_empty() && prog.adt_regions.get(&prog.base_of(sid)).is_none_or(|r| r.lts.is_empty());
+                let in_fields = dyn_static || closed;
                 let r = clo
                     || sd.symbolic
                     || if user() {
-                        sd.args.iter().any(|&a| go(prog, a, seen, memo))
+                        sd.args.iter().any(|&a| go(prog, a, seen, memo, dyn_static))
                     } else {
-                        sd.fields.iter().any(|f| !static_dyn(f.1) && go(prog, f.1, seen, memo))
-                            || sd.variants.iter().any(|v| v.fields.iter().any(|f| go(prog, f.1, seen, memo)))
-                            || sd.args.iter().any(|&a| go(prog, a, seen, memo))
+                        sd.fields.iter().any(|f| !static_dyn(f.1) && go(prog, f.1, seen, memo, in_fields))
+                            || sd.variants.iter().any(|v| v.fields.iter().any(|f| go(prog, f.1, seen, memo, in_fields)))
+                            || sd.args.iter().any(|&a| go(prog, a, seen, memo, dyn_static))
                     };
                 seen.pop();
-                memo.push((sid, r));
+                if !dyn_static {
+                    memo.push((sid, r));
+                }
                 r
             }
             _ => false,
         }
     }
-    go(prog, t, &mut vec![], &mut vec![])
+    go(prog, t, &mut vec![], &mut vec![], false)
 }
 
 fn at(origin: super::ItemOrigin, sp: Sp) -> String {
@@ -5095,7 +5101,12 @@ impl Cx<'_> {
     /// ones), whose receiver is a reference of an elided region that nothing else names (or no lifetime is written),
     /// neither generic nor a trait's that the program may implement elsewhere. Its result may: the caller discards it
     pub(crate) fn bk_receiver_apart(&self, call: &Expr, place: Ty, skip: usize) -> bool {
-        let Expr::MethodCall(recv, method, generics, _, _) = call else { return false };
+        let Expr::MethodCall(recv, method, generics, args, _) = call else { return false };
+        // (std's `Clone::clone_from(&mut self, source: &Self)`: its value is `()`, so the receiver's borrow reaches
+        // nothing but the receiver (cc's `.map(|(tool, ..)| { name.clone_from(&tool); .. })` with the result returned)
+        if method == "clone_from" && generics.is_empty() && args.len() == 1 && self.bk_std_clone_from() {
+            return true;
+        }
         if !generics.is_empty() || !self.prog.user_trait_methods(method).is_empty() {
             return false;
         }
@@ -5127,6 +5138,18 @@ impl Cx<'_> {
             && sig.regions.as_deref().is_none_or(|r| r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED))
     }
 
+    /// Whether `clone_from` is std's `Clone::clone_from` (the prelude's, with no program trait or method of the name
+    /// beside it)
+    fn bk_std_clone_from(&self) -> bool {
+        self.prog.index.get("__exr_clone_from").is_some_and(|&id| self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from))
+            && !self.prog.user_traits.contains("Clone")
+            && !self.prog.names.iter().zip(&self.prog.sigs).any(|(symbol, sig)| {
+                let method = symbol.rsplit("::").next().unwrap_or(symbol).split('#').next().unwrap_or(symbol);
+                method.trim_start_matches("__ref_") == "clone_from"
+                    && sig.impl_trait.as_deref().or(sig.trait_of.as_deref()) != Some("Clone")
+            })
+    }
+
     /// Whether a call's shared argument borrow is separate from what the call can retain.
     pub(crate) fn bk_short_shared_arg(&self, call: &Expr, arg: usize) -> bool {
         use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
@@ -5135,13 +5158,7 @@ impl Cx<'_> {
             // `Clone::clone_from(&mut self, source: &Self)` can copy what `Self` holds. It cannot
             // store a borrow of `source` itself. With no receiver type yet, rule out any other method.
             Expr::MethodCall(_, name, generics, args, _) if name == "clone_from" && generics.is_empty() && args.len() == 1 && arg == 0 => {
-                return self.prog.index.get("__exr_clone_from").is_some_and(|&id| self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from))
-                    && !self.prog.user_traits.contains("Clone")
-                    && !self.prog.names.iter().zip(&self.prog.sigs).any(|(symbol, sig)| {
-                        let method = symbol.rsplit("::").next().unwrap_or(symbol).split('#').next().unwrap_or(symbol);
-                        method.trim_start_matches("__ref_") == name
-                            && sig.impl_trait.as_deref().or(sig.trait_of.as_deref()) != Some("Clone")
-                    });
+                return self.bk_std_clone_from();
             }
             Expr::Call(callee, _) => strip_paren(callee),
             _ => return false,
