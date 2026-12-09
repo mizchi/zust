@@ -19724,6 +19724,68 @@ impl<T: __ZeroablePrimitive + Debug> Debug for NonZero<T> {
     }
 }
 
+// std's `impl From<NonZeroU8> for u8` and the like: the number (ruzstd's `<NonZeroUsize as Into<usize>>::into(x)`)
+impl From<NonZero<u8>> for u8 {
+    fn from(n: NonZero<u8>) -> u8 {
+        n.0
+    }
+}
+impl From<NonZero<u16>> for u16 {
+    fn from(n: NonZero<u16>) -> u16 {
+        n.0
+    }
+}
+impl From<NonZero<u32>> for u32 {
+    fn from(n: NonZero<u32>) -> u32 {
+        n.0
+    }
+}
+impl From<NonZero<u64>> for u64 {
+    fn from(n: NonZero<u64>) -> u64 {
+        n.0
+    }
+}
+impl From<NonZero<u128>> for u128 {
+    fn from(n: NonZero<u128>) -> u128 {
+        n.0
+    }
+}
+impl From<NonZero<usize>> for usize {
+    fn from(n: NonZero<usize>) -> usize {
+        n.0
+    }
+}
+impl From<NonZero<i8>> for i8 {
+    fn from(n: NonZero<i8>) -> i8 {
+        n.0
+    }
+}
+impl From<NonZero<i16>> for i16 {
+    fn from(n: NonZero<i16>) -> i16 {
+        n.0
+    }
+}
+impl From<NonZero<i32>> for i32 {
+    fn from(n: NonZero<i32>) -> i32 {
+        n.0
+    }
+}
+impl From<NonZero<i64>> for i64 {
+    fn from(n: NonZero<i64>) -> i64 {
+        n.0
+    }
+}
+impl From<NonZero<i128>> for i128 {
+    fn from(n: NonZero<i128>) -> i128 {
+        n.0
+    }
+}
+impl From<NonZero<isize>> for isize {
+    fn from(n: NonZero<isize>) -> isize {
+        n.0
+    }
+}
+
 pub type NonZeroU8 = NonZero<u8>;
 impl NonZero<u8> {
     pub const MIN: NonZeroU8 = NonZero(1);

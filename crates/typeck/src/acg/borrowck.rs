@@ -453,13 +453,13 @@ pub struct Bk {
     pub held_by: Vec<(u32, Vec<u32>)>,
     /// The loan of each method call's receiver, by the call's address (while the region check is on)
     pub recv_loans: HashMap<usize, u32>,
-    /// Receiver loan that does not flow into the first field of this call's tuple result.
-    pub tuple_call_receiver: Option<(usize, u32)>,
+    /// Receiver loan that does not flow into some fields of this call's tuple result (their indices).
+    pub tuple_call_receiver: Option<(usize, u32, Vec<usize>)>,
     /// The receiver local bk_recv_ev found reached through the shared reference it points to, and the local of what
     /// that reference holds: the receiver's read (place_as) is that, not the local (method_call)
     pub recv_through_shared: Option<(u32, u32)>,
-    /// The loan to omit when directly destructuring that tuple's first field by value.
-    pub tuple_first_receiver: Option<u32>,
+    /// The loan to omit when directly destructuring those fields of that tuple by value.
+    pub tuple_first_receiver: Option<(u32, Vec<usize>)>,
     /// bk_loan_only is taking a method's receiver (`for x in v.iter_mut()`): a reference is auto-dereferenced
     pub recv_deref: bool,
     /// The scrutinee being lowered is a `let`'s initializer (its temporary is extended)
@@ -4735,6 +4735,49 @@ impl Cx<'_> {
     }
 
     /// A returned NonNull can carry a lifetime from inside the receiver independently of its outer borrow.
+    /// The fields of a method's tuple result that the receiver's loan does not flow into: the first one by
+    /// bk_separate_tuple_receiver, and a first or last field `&'d T` (T holding no references, written without a path)
+    /// whose region is a named one the receiver's type does not name (twox-hash's
+    /// `fn extend<'d>(&mut self, data: &'d [u8]) -> (Option<&Lanes>, &'d [u8])`)
+    pub(crate) fn bk_tuple_fields_free_of_receiver(&self, id: u32) -> Vec<usize> {
+        use crate::types::R_STATIC;
+        if self.bk_separate_tuple_receiver(id) {
+            return vec![0];
+        }
+        let sig = &self.prog.sigs[id as usize];
+        let (Some(Ty::Ref(_, _)), Ty::Struct(tuple)) = (sig.params.first(), sig.ret) else { return vec![] };
+        if !self.prog.is_tuple(tuple) || self.prog.overloads.contains_key(&self.prog.names[id as usize]) || sig.trait_of.is_some() {
+            return vec![];
+        }
+        let Some(regions) = sig.regions.as_deref() else { return vec![] };
+        let (Some(receiver), Some(result)) = (regions.slots.first(), regions.slots.last()) else { return vec![] };
+        if regions.slots.len() != sig.params.len() + 1 || !regions.outlives.is_empty() {
+            return vec![];
+        }
+        let fields = &self.prog.structs[tuple as usize].args;
+        // (a reference to what holds no regions as written: a scalar, `str`, or a slice / array of scalars)
+        let plain = |t: Ty| {
+            let scalar = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str);
+            match t {
+                Ty::Slice(i) | Ty::Array(i, _) => scalar(*i),
+                t => scalar(t),
+            }
+        };
+        let free = |code: Option<&u8>| code.is_some_and(|&c| c < R_STATIC && !receiver.contains(&c));
+        let mut out = vec![];
+        if let (Some(Ty::Ref(_, i)), true) = (fields.first(), fields.len() >= 2) {
+            if plain(**i) && free(result.first()) {
+                out.push(0);
+            }
+        }
+        if let (Some(Ty::Ref(_, i)), true) = (fields.last(), fields.len() >= 2) {
+            if plain(**i) && free(result.last()) {
+                out.push(fields.len() - 1);
+            }
+        }
+        out
+    }
+
     pub(crate) fn bk_separate_tuple_receiver(&self, id: u32) -> bool {
         use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
         let sig = &self.prog.sigs[id as usize];
