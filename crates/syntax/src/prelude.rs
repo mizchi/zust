@@ -2490,8 +2490,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["write_fmt", "__exr_fmt_arguments"]);
         }
     }
-    // (`Vec::from(b)` / `b.into()` of a `Box<[T]>`: its into_vec)
-    if need.contains("Box") && (need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into")) {
+    // (`Vec::from(b)` / `b.into()` of a `Box<[T]>`: its into_vec. Only where a boxed slice is written or made: a
+    // program with boxes, vectors and `into` (bench/gen_traits.py) has no use for it)
+    if need.contains("Box")
+        && (sc.has("Box<[") || sc.has("Box < [") || need.contains("into_boxed_slice"))
+        && (need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into"))
+    {
         need.insert("into_vec");
     }
     if need.contains("into_vec") {
