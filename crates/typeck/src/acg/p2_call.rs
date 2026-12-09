@@ -5806,12 +5806,16 @@ impl Cx<'_> {
                 _ => None,
             },
         };
-        // A trait defining this impl is in scope in its own methods, including a trait defined in a module.
-        // Outside the impl, this lookup only knows root traits that do not share a name with a type, and of them only
-        // those in scope at the item (`use b::B;` beside `mod a`'s `A`, both with a `pick` for `()`)
-        // (scopes matter only where several impls for `()` have the method: `#tuple0::pick#1` beside `#tuple0::pick`)
+        // Dependency methods are compiled in their defining crate. The consumer's
+        // root trait list does not contain their private traits.
+        let dependency = |id: u32| {
+            let item = self.prog.item_of[id as usize]?;
+            self.prog.item_crate.get(item as usize).copied().filter(|&id| id < u32::MAX - 1)
+        };
+        let caller_dependency = dependency(self.root);
         let several = self.prog.overloads.contains_key(&format!("#tuple0::{method}"));
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
+            || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
             || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)
                 && !(several && self.prog.unit_trait_hidden(tr))));
         let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
@@ -5839,10 +5843,10 @@ impl Cx<'_> {
         // (`use b::B;` beside `mod a`'s `A` with a `pick` too, in a crate's flattened modules), else none)
         let id = match named.or(scoped) {
             Some(id) => id,
-            None if several && self.prog.unit_trait_hidden(trait_name(ordinary).unwrap_or("")) => {
+            None if several && !visible(ordinary) => {
                 let key = format!("#tuple0::{method}");
                 let found = self.prog.index.get(&key).copied().into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten().copied())
-                    .find(|&id| self.prog.sigs[id as usize].has_self && trait_name(id).is_some_and(|tr| !self.prog.unit_trait_hidden(tr)));
+                    .find(|&id| self.prog.sigs[id as usize].has_self && visible(id));
                 let Some(id) = found else { return Ok(None) };
                 id
             }
@@ -7337,7 +7341,11 @@ impl Cx<'_> {
                 if let [a] = cands.as_slice() {
                     if a.len() == want.len() {
                         let mut s2 = sol.to_vec();
-                        if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
+                        // A projection with a known base constrains the impl's argument.
+                        if want.iter().zip(a).all(|(&w, &x)| {
+                            let formal = self.prog.partial_subst(w, sol);
+                            self.prog.match_ty_exact(formal, x, &mut s2)
+                        }) {
                             sol.copy_from_slice(&s2);
                         }
                     }
@@ -7432,10 +7440,21 @@ impl Cx<'_> {
         for ((name, _), &ty) in caller.generics.iter().zip(&symbolic) {
             env.params.iter_mut().find(|(n, _)| n == name)?.1 = ty;
         }
-        let source = self.bound_receiver_ty(recv, &symbolic, &env, 0)?;
-        if !self.prog.holds_placeholder(source, 0) {
-            return None;
-        }
+        let source = self.bound_receiver_ty(recv, &symbolic, &env, 0).or_else(|| {
+            // Bindings introduced by patterns need the body inference pass.
+            let body = self.generic_body.filter(|_| self.inline_depth == 0)?;
+            let types = self.generic_body_types.get_or_init(|| {
+                env.self_ty = caller.self_ty.map(|ty| self.prog.subst(ty, &symbolic))
+                    .or_else(|| env.params.iter().find_map(|(name, ty)| (name == "Self").then_some(*ty)));
+                env.self_sid = match env.self_ty { Some(Ty::Struct(sid)) => Some(sid), _ => None };
+                let mut signature = caller.clone();
+                signature.params = caller.params.iter().map(|&ty| self.prog.subst(ty, &symbolic)).collect();
+                signature.ret = self.prog.subst(caller.ret, &symbolic);
+                crate::ast_infer::infer_ctx(self.prog, body.sig.recv.is_some(), &body.sig.params, &body.block, &signature,
+                    &env, &[], Some(signature.ret), Some((self.root, 0))).0
+            });
+            types.get(&(strip_paren(recv) as *const Expr as usize)).copied()
+        }).filter(|&ty| self.prog.holds_placeholder(ty, 0))?;
         let mut declared = vec![None; sol.len()];
         if !self.prog.match_ty_exact(sig.self_ty?, source, &mut declared) {
             return None;

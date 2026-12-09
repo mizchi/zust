@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-09 10:37 UTC on `018f58c`: 224 of 273 crates build (83.3% of their downloads); 415 errors in 38 packages.
+Survey of 2026-12-09 11:20 UTC on `5623ed1`: 226 of 273 crates build (84.1% of their downloads); 413 errors in 37 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -30,9 +30,9 @@ Survey of 2026-12-09 10:37 UTC on `018f58c`: 224 of 273 crates build (83.3% of t
 | 7 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.5% | 0 |
 | 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
 | 9 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
-| 10 | cannot move out of `…`, which is behind a reference | none yet | 0.4% | 0 |
-| 11 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
-| 12 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
+| 10 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
+| 11 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
+| 12 | unsupported expression in constant | none yet | 0.3% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
