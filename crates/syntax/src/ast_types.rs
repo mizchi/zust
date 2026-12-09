@@ -643,6 +643,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("hash_set", "Iter") => Some("HmSetIter"),
             ("hash_set", "IntoIter") => Some("SetIntoIter"),
             ("vec_deque", "Iter") => Some("DqIter"),
+            ("vec_deque", "IterMut") => Some("DqIterMut"),
             ("linked_list", "Iter") => Some("__LinkedListIter"),
             ("vec_deque", "IntoIter") => Some("DqIntoIter"),
             ("future", "Ready") => Some("__FutReady"),
