@@ -4355,18 +4355,22 @@ impl Cx<'_> {
         self.bk.discard_temps.push(id);
     }
 
-    /// What e's value holds directly (bk_direct), and what the shared reference locals it reborrows through hold: the
-    /// loan of `*s` that `s.as_str()`, `s.first()` or `&s[..]` makes with s: `&String` is rooted at s, not at what s
-    /// points to, which a reborrow keeps borrowed as long as it is used (`let o = loop { let t = ..; let s = &t; break
-    /// s.as_str(); };` is E0597). (Not through a `&mut` local: the prelude's adapters take a result to hold what their
-    /// receiver holds, which a `&mut` receiver's `drain(..).collect()` does not)
+    /// What e's value holds directly (bk_direct), and what the reference locals it reborrows through hold: the loan of
+    /// `*s` that `s.as_str()`, `s.first()` or `&s[..]` makes with s: `&String` is rooted at s, not at what s points to,
+    /// which a reborrow keeps borrowed as long as it is used (`let o = loop { let t = ..; let s = &t; break s.as_str();
+    /// };` is E0597, and with `let s = &mut t;` `break s.as_mut_str()` too). (Not through the hidden receiver of a
+    /// lowered `drain(..)` (`self.bindings.drain(..)`): its `&mut` borrow ends where the drain is collected, which the
+    /// collecting call takes out of what it holds, not out of a block's value)
     pub(crate) fn bk_direct_through(&self, e: &Expr, out: &mut Vec<Src>) {
         let n0 = out.len();
         self.bk_direct(e, out);
         for k in n0..out.len() {
             let Src::Loan(l) = out[k] else { continue };
             let p = &self.bk.loans[l as usize].place;
-            if p.proj.iter().any(|x| matches!(x, Proj::Shr)) && self.bk.locals[p.local as usize].refs {
+            let local = &self.bk.locals[p.local as usize];
+            let through = p.proj.iter().any(|x| matches!(x, Proj::Shr))
+                || p.proj.iter().any(|x| matches!(x, Proj::Deref(false))) && local.name != "__exr_drain_recv";
+            if through && local.refs {
                 let s = Src::Local(p.local);
                 if !out.contains(&s) {
                     out.push(s);
@@ -6887,8 +6891,10 @@ impl Cx<'_> {
                         }
                     } else if matches!(rt, Some(Ty::Str | Ty::Slice(_))) && self.peek(e).is_some_and(|t| {
                         matches!(t, Ty::Struct(s) if is_view(self.prog, s))
-                            || matches!((rt, t), (Some(Ty::Str), Ty::Ref(false, Ty::Str)))
-                                && crate::prelude::str_method_name(name) != name
+                            // (any str method's result that holds references holds the str: `s.trim()`,
+                            // `s.strip_prefix('a')`, `s.split_once(',')`. Not `parse`'s, a `FromStr` value made from
+                            // it, which a `&'static str` it holds does not borrow)
+                            || matches!(rt, Some(Ty::Str)) && name != "parse"
                     }) {
                         // (a view of a str / slice (`s.chars()`, `s.split(',')`): it holds what the receiver does)
                         self.bk_direct(recv, out);
