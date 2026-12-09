@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796809579971,
+  "lastUpdate": 1796809587042,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -394504,6 +394504,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/88ee6b4214c9266471d4317b7a1977b47ac0a811"
         },
         "date": 1796805138194,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2177,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1666,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6222,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ee7948155c5a827326f4de42b08c51bac5fe6376",
+          "message": "Preserve spans through the proc-macro2 compiler wrapper (#1616)\n\n* Preserve spans through the proc-macro2 compiler wrapper\n\n* Batch proc-macro span mapping and reuse parsed fragments\n\n* Keep proc-macro diagnostic spans off the analysis path\n\n* Match spans by column in single-line ASCII macro output\n\n* Reduce proc-macro reply and leaf expansion overhead\n\n* Reuse ASCII line offsets when encoding proc-macro input\n\n* Avoid hex transport for single-line proc-macro output",
+          "timestamp": "2026-12-09T18:35:05+09:00",
+          "tree_id": "45ecfe9323872ffe85d1b402c66f62fc8ed9d832",
+          "url": "https://github.com/mizchi/zust/commit/ee7948155c5a827326f4de42b08c51bac5fe6376"
+        },
+        "date": 1796809585782,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
