@@ -42,6 +42,31 @@ macro_rules! plain {
     }};
 }
 
+// (a fn of the name in the body: it is renamed with the binding, and so is the initializer's call)
+macro_rules! local_fn {
+    () => {{
+        fn sign(x: i32) -> i32 { x * 100 }
+        let sign = sign(3);
+        sign + 1
+    }};
+}
+
+struct S {
+    f: i32,
+}
+
+fn value(x: i32) -> i32 {
+    x + 40
+}
+
+// (a field's `:` is no path's `::`: `value(1)` is the initializer's call of the outer fn)
+macro_rules! field_call {
+    ($e:expr) => {{
+        let (value,) = (S { f: value(1) }.f,);
+        value + $e
+    }};
+}
+
 macro_rules! shadow {
     ($e:expr) => {{
         let (a, (b, _)) = (1, (2, 3));
@@ -61,4 +86,6 @@ fn main() {
     let a = 10;
     let b = 20;
     println!("{}", shadow!(a * b));
+    println!("{}", local_fn!());
+    println!("{}", field_call!(2));
 }
