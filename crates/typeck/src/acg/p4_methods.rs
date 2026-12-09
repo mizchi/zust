@@ -1139,6 +1139,12 @@ impl Cx<'_> {
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
                     fname.as_str()
+                } else if m == "split_terminator"
+                    && mc_args.first().and_then(|a| self.peek(a)).is_some_and(|t| t != Ty::Char)
+                    && self.prog.index.contains_key("__exr_str_split_terminator_str")
+                {
+                    // (a str separator: `s.split_terminator(", ")`)
+                    "split_terminator_str"
                 } else {
                     m
                 };
