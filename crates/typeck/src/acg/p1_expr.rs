@@ -8123,7 +8123,8 @@ impl Cx<'_> {
                     let sig = &self.prog.sigs[id as usize];
                     sig.impl_trait.as_deref().is_some_and(|name| name.split('<').next() == Some("From"))
                         || (sig.impl_trait.is_none()
-                            && last.name == "String"
+                            // (the prelude's String, by its name or an alias of it: `OsString::from(s)` of a String)
+                            && matches!(ty, Ty::Struct(s) if self.prog.structs[s as usize].name == "String")
                             && self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from))
                 }) {
                     return self.expr_with_fixed_type(x, ty);
