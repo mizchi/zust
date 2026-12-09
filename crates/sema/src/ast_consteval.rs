@@ -2416,7 +2416,8 @@ pub(crate) fn const_destructured_array(prog: &Program, expr: &Expr, depth: u32) 
             if generics.is_empty() && arguments.is_empty() && matches!(method.as_str(), "to_le_bytes" | "to_be_bytes" | "to_ne_bytes") =>
         {
             let (value, ty) = prog.eval_t(receiver, depth, None)?;
-            let bytes = ty.filter(|ty| ty.bits >= 8).ok_or("expected a typed integer in a constant byte conversion")?.bits / 8;
+            let bytes = ty.and_then(|ty| It::of_name(ty.name()))
+                .ok_or("expected a typed integer in a constant byte conversion")?.bits / 8;
             let mut items: Vec<_> = value.to_le_bytes()[..bytes as usize].iter()
                 .map(|&byte| crate::program::typed_lit(i128::from(byte), Some(It::U8), span.start)).collect();
             if method == "to_be_bytes" {
@@ -3247,7 +3248,10 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 Stmt::Item(item) if let crate::parse::ItemKind::Const(name, Some(ty), Some(value)) = &item.kind => {
                     let ty = prog.resolve(&crate::ast_types::tysyn(ty, None)?)?;
                     let want = It::of_ty(ty).ok_or_else(bad)?;
-                    let (value, _) = prog.eval_t(value, 0, Some(want))?;
+                    let (value, actual) = prog.eval_t(value, 0, Some(want))?;
+                    if actual.is_some_and(|actual| actual.name() != want.name()) {
+                        return Err("mismatched type of a local constant".into());
+                    }
                     env.push((name.clone(), CVal::Int(value, Some(want))));
                 }
                 Stmt::Expr(Expr::While(None, c, body), _) if let Expr::Let(pat, x) = &**c => loop {
