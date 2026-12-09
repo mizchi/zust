@@ -3674,6 +3674,9 @@ impl Cx<'_> {
         };
         // (`Cow::into_owned` where a `Cow<str>` is given, which the prelude has as a type of its own: that type's method)
         let id = match (expected, &bound_params) {
+            (Some(Ty::Fn(f)), _) if self.prog.disambiguate_numeric_from && q.is_none() && p.segs.last().is_some_and(|member| member.name == "from") => {
+                self.prog.number_from_fn_value(id, f)
+            }
             (Some(Ty::Fn(f)), _) => self.cow_form_method(id, p, f.params.first().copied()),
             (_, Some(bp)) => self.cow_form_method(id, p, bp.first().copied()),
             _ => id,
@@ -3847,6 +3850,11 @@ impl Cx<'_> {
 
     pub(crate) fn path_value(&mut self, e: &Expr, _expected: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
+        if q.is_none() && matches!(p.segs.as_slice(), [.., _, member] if member.name == "from")
+            && !self.prog.numeric_from_scopes.is_empty()
+        {
+            self.check_numeric_from_path(p)?;
+        }
         // (`g(f1)` after `let f1 = f;`: the fn f, its instance from the expected type)
         if q.is_none() && let Some(&(_, target)) = ident_of(p).and_then(|n| self.fn_aliases.iter().rev().find(|a| a.0 == n)) {
             return self.expr(target, _expected);
