@@ -7939,6 +7939,21 @@ impl __FWr for Formatter {
     }
 }
 
+// (std's `impl<W: Write + ?Sized> Write for &mut W`: a `&mut String` given for `W: fmt::Write`, tracing-subscriber's
+// `Writer::new(&mut buf)` of a `buf: &mut String`; only where the trait's name is needed, build.rs's
+// prelude_impl_gate. Each method forwards: a default method of an impl for a reference is not run through one, #144)
+impl<W: __FWr + ?Sized> __FWr for &mut W {
+    fn write_str(&mut self, s: &str) -> Result<(), __FmtError> {
+        (**self).write_str(s)
+    }
+    fn write_char(&mut self, c: char) -> Result<(), __FmtError> {
+        (**self).write_char(c)
+    }
+    fn write_fmt(&mut self, args: Arguments<'_>) -> Result<(), __FmtError> {
+        (**self).write_fmt(args)
+    }
+}
+
 // std::io's vectored buffers. A slice is the pointer/length pair used by iovec on Unix.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -20308,6 +20323,10 @@ impl<K, V, S> HashMap<K, V, S> {
     pub fn len(&self) -> usize {
         self.len
     }
+    // (how many it holds before it grows: grow's three quarters of the table, less the removed slots it still counts)
+    pub fn capacity(&self) -> usize {
+        (self.cap * 3 / 4).saturating_sub(self.used - self.len)
+    }
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -21060,6 +21079,9 @@ impl<T, S> HashSet<T, S> {
     }
     pub fn len(&self) -> usize {
         self.m.len()
+    }
+    pub fn capacity(&self) -> usize {
+        self.m.capacity()
     }
     pub fn is_empty(&self) -> bool {
         self.m.len() == 0
@@ -22236,6 +22258,9 @@ impl<T> VecDeque<T> {
     pub fn iter(&self) -> DqIter<T> {
         DqIter { d: self as *const VecDeque<T>, i: 0, n: self.len }
     }
+    pub fn iter_mut(&mut self) -> DqIterMut<T> {
+        DqIterMut { d: self as *mut VecDeque<T>, i: 0, n: self.len }
+    }
     pub fn into_iter(self) -> DqIntoIter<T> {
         DqIntoIter { d: self }
     }
@@ -22456,6 +22481,35 @@ impl<T> DqIter<T> {
         if self.i < self.n {
             self.n -= 1;
             Some(unsafe { &*(*self.d).dq_at(self.n) })
+        } else {
+            None
+        }
+    }
+}
+
+pub struct DqIterMut<T> {
+    d: *mut VecDeque<T>,
+    i: usize,
+    n: usize,
+}
+
+impl<T> Iterator for DqIterMut<T> {
+    type Item = &mut T;
+    fn next(&mut self) -> Option<&mut T> {
+        if self.i < self.n {
+            self.i += 1;
+            Some(unsafe { &mut *(*self.d).dq_at(self.i - 1) })
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DqIterMut<T> {
+    pub fn next_back(&mut self) -> Option<&mut T> {
+        if self.i < self.n {
+            self.n -= 1;
+            Some(unsafe { &mut *(*self.d).dq_at(self.n) })
         } else {
             None
         }

@@ -597,7 +597,21 @@ pub fn derive_bridge(input: TokenStream) -> TokenStream {
     let input: syn::DeriveInput = syn::parse2(input).unwrap();
     let name = input.ident;
     let method = quote::format_ident!("{}{}", "value", 42u32);
-    quote::quote!(impl #name { fn #method() -> u32 { Some(42).unwrap() } }).into()
+    let value: proc_macro2::TokenStream = "42".parse().unwrap();
+    assert_eq!(value.clone().into_iter().count(), 1);
+    quote::quote!(impl #name { fn #method() -> u32 { Some(#value).unwrap() } }).into()
+}
+
+#[proc_macro]
+pub fn forward(input: TokenStream) -> TokenStream {
+    proc_macro2::TokenStream::from(input).into()
+}
+
+#[proc_macro]
+pub fn reject(input: TokenStream) -> TokenStream {
+    let input = proc_macro2::TokenStream::from(input);
+    let span = input.into_iter().next().unwrap().span();
+    quote::quote_spanned!(span=> compile_error! { "span probe" }).into()
 }
 "#),
     ]);
@@ -608,9 +622,22 @@ pub fn derive_bridge(input: TokenStream) -> TokenStream {
     let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
     assert!(ok, "cargo run: {err}");
     let args = ["run", "--build-script-compiler", "zustc", "--time"];
-    let (ok, actual, err) = zago_no_server(&args, &manifest, &sc.0.join("zust"));
+    let target = sc.0.join("zust");
+    let (ok, actual, err) = zago_no_server(&args, &manifest, &target);
     assert!(ok && err.contains("built by zustc") && err.contains("expanded Bridge"), "{err}");
     assert_eq!(actual, expected);
+
+    for (name, input, message) in [
+        ("forward", "missing", "cannot find value `missing`"),
+        ("reject", "flag", "span probe"),
+    ] {
+        let source = format!("fn main() {{\n    let _value = bridge::{name}! {{\n        {input}\n    }};\n}}\n");
+        sc.write(&[("src/main.rs", &source)]);
+        let (ok, _, err) = cargo(&["check", "--offline", "--color", "never"], &manifest, &cargo_target);
+        assert!(!ok && err.contains(message) && err.contains("--> src/main.rs:3:9"), "{err}");
+        let (ok, _, err) = zago_no_server(&["check", "--proc-macro-compiler", "zustc"], &manifest, &target);
+        assert!(!ok && err.contains(&format!("src/main.rs:3:9: {message}")), "{err}");
+    }
 }
 
 #[test]
@@ -1065,9 +1092,11 @@ use proc_macro::TokenStream;
 
 #[proc_macro]
 pub fn answer(_: TokenStream) -> TokenStream {
-    let generated: TokenStream = "42u32".parse().unwrap();
-    // The native shim currently renders generated source without implementing iteration over it.
-    generated.into_iter().next().unwrap().into()
+    let executable = std::env::current_exe().unwrap();
+    if executable.to_str().unwrap().ends_with("/worker") {
+        std::process::exit(78);
+    }
+    "42u32".parse().unwrap()
 }
 
 #[proc_macro]

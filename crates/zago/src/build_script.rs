@@ -391,11 +391,13 @@ impl<'a> Runner<'a> {
             if spec.name == "proc_macro" || spec.aliases.iter().any(|(alias, _)| alias == "proc_macro") || crates.iter().any(|(_, c)| c.name == spec.name) {
                 return Err(format!("duplicate host library `{}`", spec.name));
             }
-            // The worker supplies a text bridge. proc-macro2's fallback owns token parsing and generation;
-            // its compiler wrapper and span probes describe the installed rustc's libproc_macro.
+            // Use the compiler wrapper with the worker's proc_macro API. The unstable probes
+            // describe the installed rustc's libproc_macro, not the worker.
             if package.name == "proc-macro2" {
+                let semver_exempt = spec.cfgs.iter().any(|(name, _)| name == "procmacro2_semver_exempt");
                 spec.cfgs.retain(|(name, _)| !matches!(name.as_str(),
-                    "wrap_proc_macro" | "proc_macro_span" | "proc_macro_span_file" | "proc_macro_span_location" | "super_unstable"));
+                    "proc_macro_span" | "proc_macro_span_file" | "proc_macro_span_location" | "super_unstable")
+                    && !(semver_exempt && name == "wrap_proc_macro"));
             }
             crates.push((node, spec));
         }
