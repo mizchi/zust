@@ -138,6 +138,7 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
     if e.ends_with("attempt to use a non-constant value in a constant (E0435)")
         || (e.ends_with("(E0170)") && e.contains("pattern binding `"))
         || e.ends_with("use of unstable library feature `fn_traits` (E0658)")
+        || e.ends_with(" is not a future (E0277)")
         // (a call's generic arguments of the wrong kind or number: a constant for a type (E0747), lifetime arguments
         // with late-bound lifetimes (E0794, the late_bound_lifetime_arguments lint), another number of them (E0107))
         || e.ends_with("constant provided when a type was expected (E0747)")

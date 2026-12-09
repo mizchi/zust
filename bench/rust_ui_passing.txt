@@ -503,6 +503,7 @@ check-pass	async-await/async-trait-fn.rs
 compile-fail	async-await/async-unsafe-fn-call-in-safe.rs
 compile-fail	async-await/await-keyword/await-macro-rustfix.rs
 compile-fail	async-await/await-keyword/incorrect-syntax-suggestions.rs
+compile-fail	async-await/await-ref-future.rs
 build-pass	async-await/await-sequence.rs
 check-pass	async-await/await-unsize.rs
 check-pass	async-await/bound-normalization.rs
@@ -561,6 +562,7 @@ check-pass	async-await/in-trait/returning-possibly-unsized-self.rs
 compile-fail	async-await/in-trait/unconstrained-impl-region.rs
 compile-fail	async-await/incorrect-move-async-order-issue-79694.rs
 compile-fail	async-await/inference_var_self_argument.rs
+compile-fail	async-await/issue-101715.rs
 compile-fail	async-await/issue-108572.rs
 check-pass	async-await/issue-54239-private-type-triggers-lint.rs
 compile-fail	async-await/issue-61076.rs
@@ -8737,6 +8739,7 @@ compile-fail	suggestions/issue-89064.rs
 compile-fail	suggestions/issue-89640.rs
 compile-fail	suggestions/issue-90213-expected-boxfuture-self-ice.rs
 compile-fail	suggestions/issue-94171.rs
+compile-fail	suggestions/issue-96555.rs
 compile-fail	suggestions/issue-97704.rs
 compile-fail	suggestions/issue-99240-2.rs
 compile-fail	suggestions/js-style-comparison-op-separate-eq-token.rs

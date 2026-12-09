@@ -7518,6 +7518,21 @@ fn impl_types_use_associated_equalities_to_constrain_parameters() {
 }
 
 #[test]
+fn await_requires_a_future_and_points_at_the_await_token() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "async fn f() {\n    ()\n        .await;\n}\nfn main() {}",
+        "async fn f() {}\nasync fn g() {\n    (&f()).await;\n}\nfn main() {}",
+        "async fn f<T>(_: T) {\n    1u8\n        .await;\n}\nfn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 3, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with("is not a future (E0277)"), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn directly_recursive_async_impl_methods_need_boxing() {
     let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let src = "struct Value;\nimpl Value {\n    async fn count(&self, n: usize) {\n        if n > 0 { self.count(n - 1).await; }\n    }\n}\nfn main() {}\n";
