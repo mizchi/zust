@@ -80,12 +80,12 @@ impl std::str::FromStr for TokenStream {
 impl std::fmt::Display for TokenStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut text = String::new();
-        render(self, &mut text);
+        render(self, &mut text, 0, &mut String::new());
         f.write_str(&text)
     }
 }
 
-fn render(stream: &TokenStream, text: &mut String) {
+fn render(stream: &TokenStream, text: &mut String, request: u64, spans: &mut String) {
     let TokenStream::Input(trees) = stream else {
         if let TokenStream::Output(source) = stream { text.push_str(source); }
         return;
@@ -94,6 +94,16 @@ fn render(stream: &TokenStream, text: &mut String) {
     for tree in trees {
         if space { text.push(' '); }
         space = true;
+        if request != 0 {
+            let span = tree.span();
+            if span.request == request && !matches!(tree, TokenTree::Group(group) if group.delimiter() == Delimiter::None) {
+                let output = text.len();
+                let input = if span.attr { "a" } else { "b" };
+                let start = span.start;
+                let end = span.end;
+                spans.push_str(&format!("{output}:{input}:{start}:{end};"));
+            }
+        }
         match tree {
             TokenTree::Ident(ident) => text.push_str(&ident.0),
             TokenTree::Literal(literal) => text.push_str(&literal.0),
@@ -102,7 +112,7 @@ fn render(stream: &TokenStream, text: &mut String) {
                 space = punct.spacing() != Spacing::Joint;
             }
             TokenTree::Group(group) => match group.delimiter() {
-                Delimiter::None => render(&group.1, text),
+                Delimiter::None => render(&group.1, text, request, spans),
                 delimiter => {
                     let (open, close) = match delimiter {
                         Delimiter::Parenthesis => ('(', ')'),
@@ -110,7 +120,7 @@ fn render(stream: &TokenStream, text: &mut String) {
                         _ => ('[', ']'),
                     };
                     text.push(open);
-                    render(&group.1, text);
+                    render(&group.1, text, request, spans);
                     text.push(close);
                 }
             },
@@ -159,7 +169,7 @@ impl Extend<TokenTree> for TokenStream {
                 let added = Self::from_iter(trees);
                 if !added.is_empty() {
                     source.push('\n');
-                    render(&added, source);
+                    render(&added, source, 0, &mut String::new());
                 }
             }
         }
@@ -372,7 +382,7 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
         if stdin.read_line(&mut line).unwrap() == 0 { break; }
         let request = line.strip_suffix("\n").unwrap_or(line.as_str());
         let request = request.strip_suffix("\r").unwrap_or(request);
-        let request = request.strip_prefix("ZPM3\t").expect("invalid proc-macro worker request");
+        let request = request.strip_prefix("ZPM4\t").expect("invalid proc-macro worker request");
         let mut fields = request.split('\t');
         let name = fields.next().unwrap();
         let input = fields.next().unwrap();
@@ -388,16 +398,13 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
         let start = std::time::Instant::now();
         let output = expand(name, input, attr);
         let nanos = start.elapsed().as_nanos() as u64;
-        let mut error_span = None;
+        let mut spans = String::new();
         let source = match output {
             TokenStream::Output(source) => source,
-            TokenStream::Input(trees) => {
-                if let Some(TokenTree::Ident(ident)) = trees.first() {
-                    if ident.0 == "compile_error" && ident.1.request == request_id {
-                        error_span = Some(ident.1);
-                    }
-                }
-                TokenStream::Input(trees).to_string()
+            input @ TokenStream::Input(_) => {
+                let mut source = String::new();
+                render(&input, &mut source, request_id, &mut spans);
+                source
             }
         };
         let hex = b"0123456789abcdef";
@@ -406,14 +413,7 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
             encoded.push(hex[(byte >> 4) as usize] as char);
             encoded.push(hex[(byte & 15) as usize] as char);
         }
-        if let Some(span) = error_span {
-            let source = if span.attr { "a" } else { "b" };
-            let start = span.start;
-            let end = span.end;
-            println!("ZPM3\t{nanos}\t{encoded}\t{source}:{start}:{end}");
-        } else {
-            println!("ZPM3\t{nanos}\t{encoded}");
-        }
+        println!("ZPM4\t{nanos}\t{encoded}\t{spans}");
         stdout.flush().unwrap();
     }
 }
