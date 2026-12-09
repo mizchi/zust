@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796812729290,
+  "lastUpdate": 1796812736093,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -327745,6 +327745,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/018f58ca305e722812a3510a05b04293d70e63b3"
         },
         "date": 1796811963944,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 68.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80.952,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.47,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c52932e30e2330baed5c1e06e7707838aa6f6dfd",
+          "message": "Keep zerocopy derives on the proc-macro2 compiler wrapper (#1619)\n\n* Resolve by-value methods on shared generic references\n\n* Avoid temporary allocations in reference trait probes",
+          "timestamp": "2026-12-09T19:18:19+09:00",
+          "tree_id": "b88de344cf7eb161e4d941153c2c1ed88cdbbe18",
+          "url": "https://github.com/mizchi/zust/commit/c52932e30e2330baed5c1e06e7707838aa6f6dfd"
+        },
+        "date": 1796812735052,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
