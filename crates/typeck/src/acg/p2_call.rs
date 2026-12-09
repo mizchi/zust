@@ -8342,6 +8342,16 @@ impl Cx<'_> {
         let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
             return id;
         };
+        // (`i64::from(nz)`, std's From impl the path took (std_from_of_number_path): not a `from` of another trait of the
+        // program's for the number, num-traits' generic `NumCast::from<N>`, which any argument fits, and which rustc does
+        // not take there)
+        let std_from: Vec<u32>;
+        let cands: &Vec<u32> = if self.prog.disambiguate_numeric_from && recv.is_none() && self.prog.number_from_trait(id) == Some(true) {
+            std_from = cands.iter().copied().filter(|&c| self.prog.number_from_trait(c) != Some(false)).collect();
+            &std_from
+        } else {
+            cands
+        };
         // (a function without `self` in impls for other self types (`impl L for [u8; 4]` / `[u8; 2]`, `fn n<T>(x: T)`):
         // not an overload of this one. The caller chose it by the self type, and its first argument says nothing of
         // that. Methods with `self` are told apart by the receiver below)

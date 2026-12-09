@@ -1858,7 +1858,8 @@ impl Cx<'_> {
     /// reference to its std owner (`Some(s) => s` with `s: &Arc<str>` beside `None => "none"`, rustc's CoerceMany):
     /// what each branch is coerced to, the first one too
     pub(crate) fn branch_common(&self, e: &Expr) -> Option<Ty> {
-        self.peek(e).filter(|t| matches!(t, Ty::Ref(false, Ty::Str | Ty::Slice(_))))
+        // (the inference's own record of the expression, not peek's: it is asked of every if and match)
+        self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str | Ty::Slice(_))))
     }
 
     pub(crate) fn finish_arm(

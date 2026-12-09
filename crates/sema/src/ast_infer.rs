@@ -846,6 +846,14 @@ impl Inf<'_> {
     /// to that value (`&String` / `&Arc<str>` / `&Box<str>` beside `&str`, `&Vec<T>` beside `&[T]`), in either
     /// order: the unsized one, by deref coercion (rustc's CoerceMany)
     fn deref_unsized_meet(&mut self, a: u32, b: u32) -> Option<u32> {
+        // (a cheap look first: both are references, as the shapes say; it is asked of every if with an else)
+        let is_ref = |this: &mut Self, v: u32| {
+            let r = this.find(v);
+            matches!(this.shape[r as usize], Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))))
+        };
+        if !is_ref(self, a) || !is_ref(self, b) {
+            return None;
+        }
         let (ta, tb) = (self.resolve(a)?, self.resolve(b)?);
         if deref_unsized_coerces(self.prog, ta, tb) {
             return Some(b);
