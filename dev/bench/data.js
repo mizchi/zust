@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796786831229,
+  "lastUpdate": 1796786838389,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -391165,6 +391165,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c77eb2ae2e237d07725478b9cb9c06bfbab77547"
         },
         "date": 1796786031055,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2176,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6222,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f01f213bae6592b612e3c5b5008fb9c4be34f15f",
+          "message": "selfhost.sh: keep the steps that still self-host, and run it in CI (#212) (#1605)\n\nThe steps that compiled slices of the syntax crate (lexer, prelude,\nmacros, parse, ast_closure, ast_types, ast_summary, program) had stopped\nbuilding even with rustc: the modules now depend on one another (lexer\nreaches 20 of the crate's modules through crate:: paths). Remove them and\ntheir build scripts; self-hosting the whole syntax crate as one step is\n#1604. The script keeps link, minclif and enc, which zustc builds to the\nsame output as rustc, builds only the zustc binary, and runs in the\nSelf-host workflow in place of selfhost_minclif.sh alone.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T03:00:26Z",
+          "tree_id": "cb9c23fc25e1dab80d22f32bdd03b94f767ecae1",
+          "url": "https://github.com/mizchi/zust/commit/f01f213bae6592b612e3c5b5008fb9c4be34f15f"
+        },
+        "date": 1796786837194,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
