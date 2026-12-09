@@ -13575,6 +13575,14 @@ impl<T> Rc<T> {
     }
 }
 
+// (a new value's default in a box of its own: without this impl the default glue zero-filled the Rc, and a clone or a
+// read went through a null pointer (#1338; futures' LocalPool::new))
+impl<T: Default> Default for Rc<T> {
+    fn default() -> Rc<T> {
+        Rc::new(T::default())
+    }
+}
+
 impl<T: ?Sized> Rc<T> {
     fn __bx(&self) -> *mut __RcHead {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
@@ -13742,6 +13750,13 @@ impl<T: ?Sized> Display for Rc<T> {
 // (ポインタは型を消して持つ: `Arc<RefCell<Node>>` を Node が持つとき、レイアウトが中身を辿らないように)
 pub struct Arc<T: ?Sized> {
     p: *mut T,
+}
+
+// (as Rc's: a new box, not a zero-filled Arc (#1338))
+impl<T: Default> Default for Arc<T> {
+    fn default() -> Arc<T> {
+        Arc::new(T::default())
+    }
 }
 
 impl<T> Arc<T> {

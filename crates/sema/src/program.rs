@@ -6697,15 +6697,25 @@ impl Program {
                     self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr)
                 }
             }
-            // The prelude's collections and Option are Default (empty / None: an all-zero bit pattern)
+            // The prelude's collections and Option are Default (empty / None: an all-zero bit pattern; VecDeque's null
+            // buffer is its `new()`, HashSet / BTreeMap / BTreeSet hold a HashMap or Vecs. `RefCell<VecDeque<_>>` and
+            // `Rc<RefCell<..>>` default through them (#1338))
             Ty::Struct(sid)
                 if tr == "Default"
                     && matches!(
                         self.structs[self.base_of(sid) as usize].name.as_str(),
-                        "Vec" | "String" | "HashMap" | "BinaryHeap" | "Option"
+                        "Vec" | "String" | "HashMap" | "BinaryHeap" | "Option" | "VecDeque" | "HashSet" | "BTreeMap" | "BTreeSet"
                     ) =>
             {
                 true
+            }
+            // (`Cell<T>` holds its T alone: Default when T is, as std's `impl<T: Default> Default for Cell<T>`)
+            Ty::Struct(sid)
+                if tr == "Default"
+                    && self.structs[self.base_of(sid) as usize].name == "Cell"
+                    && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+            {
+                self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
             // Vec / String compare depending on their elements (before the methods below: `Vec<NoClone>` has a clone method)
             Ty::Struct(sid)
