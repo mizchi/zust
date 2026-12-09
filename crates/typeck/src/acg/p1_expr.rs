@@ -2114,6 +2114,18 @@ impl Cx<'_> {
                         _ => self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at),
                     };
                 }
+                if let Some(value) = value
+                    && self.prog.index.contains_key("__exr_await_into")
+                    && self.prog.assoc_of_trait(ty, "IntoFuture", "IntoFuture").is_some_and(|future| future != ty)
+                {
+                    return self.call_named("__exr_await_into", vec![ty], &[(value, ty)], span.at);
+                }
+                if self.user_code && ty != Ty::Never && !self.prog.has_param(ty)
+                    && !self.prog.names_placeholder(ty, 0)
+                    && !self.prog.implements(ty, "Future") && !self.prog.implements(ty, "IntoFuture")
+                {
+                    return Err(self.at(span.at, format!("`{}` is not a future (E0277)", self.prog.tn(ty))));
+                }
                 Ok((value, ty))
             }
             Expr::Unary(..) => self.unary(e, expected),

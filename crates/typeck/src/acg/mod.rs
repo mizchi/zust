@@ -125,6 +125,8 @@ pub fn borrow_error(e: &str) -> bool {
         .any(|k| e.contains(k))
 }
 
+const RIGID_ASSOC_MISMATCH: &str = "(E0308, solved)";
+
 /// borrow_error, and the borrow check's other errors: a use of what is not initialized (E0381), a temporary freed while
 /// borrowed (E0716), a match guard's change (E0510), a returned borrow (E0515, E0713), a closure that outlives what it
 /// borrows (E0373), a use of what is mutably borrowed (E0503) or partly moved (E0382), an assignment to a part of
@@ -138,6 +140,7 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
     if e.ends_with("attempt to use a non-constant value in a constant (E0435)")
         || (e.ends_with("(E0170)") && e.contains("pattern binding `"))
         || e.ends_with("use of unstable library feature `fn_traits` (E0658)")
+        || e.ends_with(" is not a future (E0277)")
         // (a call's generic arguments of the wrong kind or number: a constant for a type (E0747), lifetime arguments
         // with late-bound lifetimes (E0794, the late_bound_lifetime_arguments lint), another number of them (E0107))
         || e.ends_with("constant provided when a type was expected (E0747)")
@@ -1096,7 +1099,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     };
     let held = |e: &str| e.ends_with("in the current scope (E0599)") && e.contains("found for type parameter `");
     // (nor what the trait solver proved of a type with no placeholder in it: crate::traits::SOLVED_NO)
-    let solved = |e: &str| e.contains(crate::traits::SOLVED_NO) || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"));
+    let solved = |e: &str| e.contains(crate::traits::SOLVED_NO)
+        || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
+        || e.contains(RIGID_ASSOC_MISMATCH);
     if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
@@ -1107,7 +1112,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
     let r = if placeholder { r.map_err(|e| e.replace(" #)", ")").replace(" #>", ">").replace(" #,", ",").replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
-    let r = r.map_err(|e| if solved(&e) { e.replace(crate::traits::SOLVED_NO, "(E0277)").replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)") } else { e });
+    let r = r.map_err(|e| if solved(&e) {
+        e.replace(crate::traits::SOLVED_NO, "(E0277)")
+            .replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)")
+            .replace(RIGID_ASSOC_MISMATCH, "(E0308)")
+    } else {
+        e
+    });
     r?;
     cx.bk_check()?;
     let rerun = cx.rg.rerun && !force_rg;
@@ -2230,7 +2241,41 @@ impl Cx<'_> {
             if panic_err() {
                 panic!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
             }
-            Err(self.at(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got))))
+            let mut message = format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
+            if self.env_rigid && self.prog.any_placeholder() && self.rigid_associated_mismatch(got, want, 0) {
+                message.push(' ');
+                message.push_str(RIGID_ASSOC_MISMATCH);
+            }
+            Err(self.at(span, message))
+        }
+    }
+
+    /// A closed projection has no equality binding that could identify it
+    /// with another type in the generic function's environment.
+    #[cold]
+    fn rigid_associated_mismatch(&self, a: Ty, b: Ty, depth: u32) -> bool {
+        if a == b || depth > 8 {
+            return false;
+        }
+        let rigid_projection = |t| matches!(t, Ty::Struct(sid) if self.prog.is_placeholder(sid) && self.prog.assoc_placeholder_closed(sid));
+        let comparable = |t| {
+            matches!(t, Ty::Struct(sid) if self.prog.is_placeholder(sid) && self.prog.placeholder_owner(sid).is_some())
+                || !matches!(t, Ty::Dyn(_)) && !self.prog.has_param(t) && !self.prog.names_placeholder(t, 0) && !self.prog.mentions_assoc(t)
+        };
+        if rigid_projection(a) && comparable(b) || rigid_projection(b) && comparable(a) {
+            return true;
+        }
+        let mismatch = |a, b| self.rigid_associated_mismatch(a, b, depth + 1);
+        match (a, b) {
+            (Ty::Struct(a), Ty::Struct(b)) if self.prog.base_of(a) == self.prog.base_of(b) => {
+                let a = &self.prog.structs[a as usize].args;
+                let b = &self.prog.structs[b as usize].args;
+                a.len() == b.len() && a.iter().zip(b).any(|(&a, &b)| mismatch(a, b))
+            }
+            (Ty::Array(a, n), Ty::Array(b, m)) if n == m => mismatch(*a, *b),
+            (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) if m == n => mismatch(*a, *b),
+            (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => mismatch(*a, *b),
+            _ => false,
         }
     }
 

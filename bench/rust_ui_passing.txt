@@ -303,6 +303,7 @@ check-pass	associated-types/associated-types-issue-20371.rs
 run-pass	associated-types/associated-types-issue-21212.rs
 run-pass	associated-types/associated-types-iterator-binding.rs
 run-pass	associated-types/associated-types-method.rs
+compile-fail	associated-types/associated-types-multiple-types-one-trait.rs
 run-pass	associated-types/associated-types-nested-projections.rs
 compile-fail	associated-types/associated-types-no-suitable-bound.rs
 compile-fail	associated-types/associated-types-no-suitable-supertrait-2.rs
@@ -346,6 +347,7 @@ check-pass	associated-types/cache/chrono-scan.rs
 check-pass	associated-types/cache/elision.rs
 compile-fail	associated-types/cache/poison-copy-via-projection.rs
 compile-fail	associated-types/constraint-on-bogus-type-param-in-where-clause.rs
+compile-fail	associated-types/dont-suggest-self-referential-constraint.rs
 compile-fail	associated-types/dyn-impl-missing-assoc-type-ice-152668.rs
 check-pass	associated-types/enum-variant-with-assoc-type-and-lifetimes.rs
 compile-fail	associated-types/fn-ptr-coercion-normalize-ice-132767.rs
@@ -391,6 +393,7 @@ compile-fail	associated-types/issue-26262.rs
 run-pass	associated-types/issue-27901.rs
 check-pass	associated-types/issue-28871.rs
 check-pass	associated-types/issue-31597.rs
+compile-fail	associated-types/issue-32323.rs
 compile-fail	associated-types/issue-36499.rs
 check-pass	associated-types/issue-37808.rs
 check-pass	associated-types/issue-37883.rs
@@ -413,6 +416,7 @@ compile-fail	associated-types/issue-64855.rs
 check-pass	associated-types/issue-69398.rs
 check-pass	associated-types/issue-71113.rs
 compile-fail	associated-types/issue-72806.rs
+compile-fail	associated-types/issue-87261.rs
 check-pass	associated-types/issue-91069.rs
 run-pass	associated-types/method-on-impl-with-assoc-type-projection.rs
 compile-fail	associated-types/mismatch-two-relevant-impls.rs
@@ -503,6 +507,7 @@ check-pass	async-await/async-trait-fn.rs
 compile-fail	async-await/async-unsafe-fn-call-in-safe.rs
 compile-fail	async-await/await-keyword/await-macro-rustfix.rs
 compile-fail	async-await/await-keyword/incorrect-syntax-suggestions.rs
+compile-fail	async-await/await-ref-future.rs
 build-pass	async-await/await-sequence.rs
 check-pass	async-await/await-unsize.rs
 check-pass	async-await/bound-normalization.rs
@@ -561,6 +566,7 @@ check-pass	async-await/in-trait/returning-possibly-unsized-self.rs
 compile-fail	async-await/in-trait/unconstrained-impl-region.rs
 compile-fail	async-await/incorrect-move-async-order-issue-79694.rs
 compile-fail	async-await/inference_var_self_argument.rs
+compile-fail	async-await/issue-101715.rs
 compile-fail	async-await/issue-108572.rs
 check-pass	async-await/issue-54239-private-type-triggers-lint.rs
 compile-fail	async-await/issue-61076.rs
@@ -778,6 +784,7 @@ run-pass	binding/borrowed-ptr-pattern-3.rs
 run-pass	binding/borrowed-ptr-pattern-infallible.rs
 run-pass	binding/borrowed-ptr-pattern-option.rs
 run-pass	binding/borrowed-ptr-pattern.rs
+compile-fail	binding/const-param.rs
 run-pass	binding/exhaustive-bool-match-sanity.rs
 run-pass	binding/expr-match-generic-unique1.rs
 run-pass	binding/expr-match-generic-unique2.rs
@@ -1986,6 +1993,7 @@ check-pass	const-generics/generic_const_exprs/associated-const.rs
 compile-fail	const-generics/generic_const_exprs/bad-multiply.rs
 compile-fail	const-generics/generic_const_exprs/const-generics-closure.rs
 compile-fail	const-generics/generic_const_exprs/feature-gate-generic_const_exprs.rs
+compile-fail	const-generics/generic_const_parameter_types/bad-param-in-pat.rs
 compile-fail	const-generics/ice-118285-fn-ptr-value.rs
 compile-fail	const-generics/ice-const-generic-function-return-ty.rs
 compile-fail	const-generics/ice-unexpected-inference-var-122549.rs
@@ -4023,6 +4031,7 @@ check-pass	impl-trait/in-trait/box-coerce-span-in-default.rs
 check-pass	impl-trait/in-trait/deep-match-works.rs
 compile-fail	impl-trait/in-trait/deep-match.rs
 compile-fail	impl-trait/in-trait/default-body-type-err-2.rs
+compile-fail	impl-trait/in-trait/default-body-type-err.rs
 check-pass	impl-trait/in-trait/default-body.rs
 check-pass	impl-trait/in-trait/default-method-binder-shifting.rs
 check-pass	impl-trait/in-trait/default-method-constraint.rs
@@ -7365,6 +7374,7 @@ run-pass	privacy/pub-priv-dep/std-pub.rs
 run-pass	privacy/pub-restricted-path-usage-55376.rs
 run-pass	privacy/required-pub-in-blocks.rs
 check-pass	privacy/restricted/private-in-public.rs
+compile-fail	privacy/restricted/relative-2018.rs
 compile-fail	privacy/sealed-traits/false-sealed-traits-note.rs
 compile-fail	privacy/sealed-traits/private-trait.rs
 compile-fail	privacy/sealed-traits/re-exported-trait.rs
@@ -7853,10 +7863,12 @@ compile-fail	resolve/outer-generic-in-trait-method.rs
 compile-fail	resolve/parse_error.rs
 compile-fail	resolve/privacy-enum-ctor.rs
 compile-fail	resolve/private-constructor-self-issue-147343.rs
+compile-fail	resolve/pub-in-path-153848.rs
 run-pass	resolve/reference-clone-nonclone-11820.rs
 compile-fail	resolve/regression-struct-called-as-function-148919.rs
 compile-fail	resolve/resolve-assoc-suggestions.rs
 compile-fail	resolve/resolve-bad-import-prefix.rs
+compile-fail	resolve/resolve-bad-visibility.rs
 compile-fail	resolve/resolve-conflict-extern-crate-vs-extern-crate.rs
 compile-fail	resolve/resolve-conflict-import-vs-extern-crate.rs
 compile-fail	resolve/resolve-conflict-import-vs-import.rs
@@ -7876,6 +7888,7 @@ compile-fail	resolve/resolve-speculative-adjustment.rs
 compile-fail	resolve/resolve-type-param-in-item-in-trait.rs
 compile-fail	resolve/resolve-unknown-trait.rs
 compile-fail	resolve/resolve-variant-assoc-item.rs
+compile-fail	resolve/shadow-const-param.rs
 check-pass	resolve/slice-as-slice.rs
 run-pass	resolve/struct-function-same-name-2445.rs
 build-pass	resolve/struct-function-same-name-2487.rs
@@ -7914,6 +7927,7 @@ check-pass	resolve/use-shadowing-14082.rs
 compile-fail	resolve/use_suggestion.rs
 compile-fail	resolve/use_suggestion_placement.rs
 compile-fail	resolve/visibility-indeterminate.rs
+compile-fail	resolve/visibility-order-dependent.rs
 compile-fail	return/dont-suggest-through-inner-const.rs
 run-pass	return/early-return-with-unreachable-code-24353.rs
 compile-fail	return/infer-return-ty-for-fn-sig-issue-125488.rs
@@ -8737,6 +8751,7 @@ compile-fail	suggestions/issue-89064.rs
 compile-fail	suggestions/issue-89640.rs
 compile-fail	suggestions/issue-90213-expected-boxfuture-self-ice.rs
 compile-fail	suggestions/issue-94171.rs
+compile-fail	suggestions/issue-96555.rs
 compile-fail	suggestions/issue-97704.rs
 compile-fail	suggestions/issue-99240-2.rs
 compile-fail	suggestions/js-style-comparison-op-separate-eq-token.rs

@@ -17799,6 +17799,10 @@ impl<F: Future> Future for AssertUnwindSafe<F> {
 pub fn __exr_await<F: Future>(mut f: F) -> F::Output {
     __exr_await_mut(&mut f)
 }
+// Await a value that provides a future through its IntoFuture implementation.
+pub fn __exr_await_into<F: IntoFuture>(f: F) -> F::Output {
+    __exr_await(f.into_future())
+}
 pub fn __exr_await_mut<F: Future + ?Sized>(f: &mut F) -> F::Output {
     let mut noop = Context::from_waker(Waker::noop());
     loop {

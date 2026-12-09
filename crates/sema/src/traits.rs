@@ -594,10 +594,83 @@ impl TraitDb {
         let pr = pred_of(p, t, b, gn)?;
         for (n, x) in &pr.eqs {
             let x = p.subst(*x, inst);
-            if let Some(u) = self.normalize(p, t, n, Some(&pr.tr)) {
+            let value = self.normalize(p, t, n, Some(&pr.tr)).or_else(|| {
+                if n == "Target" && pr.tr == "Deref" && !self.user.contains("Deref")
+                    && !p.names_placeholder(x, 0) && !p.mentions_assoc(x)
+                    && let Ty::Ref(_, target) | Ty::Box(target) = t
+                {
+                    return Some(*target);
+                }
+                None
+            });
+            if let Some(u) = value {
                 if u != x && !p.has_param(x) {
                     return Some((format!("<{} as {}>::{n}", p.tn(t), pr.tr), u, x));
                 }
+            }
+        }
+        None
+    }
+
+    /// Compare the associated type equalities required by a call with the
+    /// bounds available for its caller's type parameter.
+    #[cold]
+    pub fn placeholder_binding_mismatch(
+        &self, p: &Program, t: Ty, bound: &str, names: &[&str], args: &[Ty],
+    ) -> Option<(String, Ty, Ty)> {
+        let Ty::Struct(sid) = t else { return None };
+        let goal = pred_of(p, t, bound, names)?;
+        if goal.eqs.is_empty() || !goal.eqs_read || bound.contains('\'') {
+            return None;
+        }
+        let (owner, _) = p.placeholder_owner(sid)?;
+        let parameters = &p.sigs[owner as usize].generics;
+        let caller_names: Vec<_> = parameters.iter().map(|(name, _)| name.as_str()).collect();
+        let caller_args: Vec<_> = parameters.iter().enumerate().map(|(i, (name, bounds))| {
+            Ty::Struct(p.placeholder(owner, i as u32, name, bounds))
+        }).collect();
+        let same_trait = |pred: &Pred| {
+            if pred.tr != goal.tr {
+                return false;
+            }
+            match (&pred.args, &goal.args) {
+                (Some(actual), Some(required)) if actual.len() == required.len() => {
+                    actual.iter().zip(required).all(|(&a, &b)| p.subst(a, &caller_args) == p.subst(b, args))
+                }
+                _ => false,
+            }
+        };
+        let given: Vec<_> = p.structs[sid as usize].placeholder.as_ref()?.iter()
+            .filter(|text| !text.contains('\''))
+            .filter_map(|text| pred_of(p, t, text, &caller_names))
+            .filter(same_trait).collect();
+        if given.is_empty() || given.iter().any(|pred| !pred.eqs_read) {
+            return None;
+        }
+        for (name, wanted) in goal.eqs {
+            let want = p.subst(wanted, args);
+            if p.has_param(want) || p.names_placeholder(want, 0) {
+                continue;
+            }
+            let mut values = given.iter().flat_map(|pred| pred.eqs.iter())
+                .filter(|(member, _)| *member == name).map(|(_, ty)| p.subst(*ty, &caller_args));
+            let found = if let Some(ty) = values.next() {
+                if values.any(|other| other != ty) || p.has_param(ty) || p.names_placeholder(ty, 0) {
+                    continue;
+                }
+                ty
+            } else {
+                let Some(assoc) = p.assoc_placeholder(sid, &name).filter(|&id| p.assoc_placeholder_closed(id)) else {
+                    continue;
+                };
+                let Some((_, qualified, _)) = p.assoc_placeholder_of(assoc) else { continue };
+                if !pred_of(p, t, &qualified, &caller_names).is_some_and(|pred| same_trait(&pred)) {
+                    continue;
+                }
+                Ty::Struct(assoc)
+            };
+            if found != want {
+                return Some((format!("<{} as {}>::{name}", display_ty(p, t), goal.tr), found, want));
             }
         }
         None

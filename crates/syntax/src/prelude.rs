@@ -3316,6 +3316,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`fut.await` of a future the program implements or gets: `__exr_await` polls it (Program::future_output))
     if need.contains("Future") && sc.has("await") {
         need.extend(["__exr_await", "__exr_await_mut", "__core_yield_now", "Waker", "Context", "Poll", "Pin"]);
+        if need.contains("IntoFuture") || sc.has("IntoFuture") {
+            need.extend(["IntoFuture", "__exr_await_into"]);
+        }
     }
     // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
     let mut range_len = false;

@@ -2870,6 +2870,33 @@ fn private_paths() {
 }
 
 #[test]
+fn restricted_visibility_requires_an_ancestor_module() {
+    let check = |edition: u16, source: &str| {
+        Session::new(Options { jobs: 1, edition, ..Options::default() }).check(source)
+    };
+    for (edition, source, line, message) in [
+        (2021, "mod sibling {}\nmod m { pub(in crate::sibling) struct S; }\nfn main() {}", 2, "ancestor modules (E0742)"),
+        (2021, "mod m { pub(in m) struct S; }\nfn main() {}", 1, "relative paths are not supported in visibilities"),
+        (2021, "mod m { pub(in ::core) struct S; }\nfn main() {}", 1, "ancestor modules (E0742)"),
+        (2015, "enum E {}\npub(in E) struct S;\nfn main() {}", 2, "expected module, found enum `::E` (E0577)"),
+        (2015, "pub /* comment */ ( in /* another */ missing ) mod m {}\nfn main() {}", 1, "cannot find module or crate `missing`"),
+    ] {
+        let diagnostics = check(edition, source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+    for (edition, source) in [
+        (2015, "mod m { mod n { pub(in m) struct S; } }\nfn main() {}"),
+        (2021, "mod m { mod n { pub(in crate::m) struct S; pub(in super) struct T; } }\nfn main() {}"),
+        (2021, "#[cfg(any())] pub(in unknown) struct S;\nfn main() {}"),
+    ] {
+        let diagnostics = check(edition, source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn review106_third_round() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {
@@ -7518,6 +7545,21 @@ fn impl_types_use_associated_equalities_to_constrain_parameters() {
 }
 
 #[test]
+fn await_requires_a_future_and_points_at_the_await_token() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "async fn f() {\n    ()\n        .await;\n}\nfn main() {}",
+        "async fn f() {}\nasync fn g() {\n    (&f()).await;\n}\nfn main() {}",
+        "async fn f<T>(_: T) {\n    1u8\n        .await;\n}\nfn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 3, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with("is not a future (E0277)"), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn directly_recursive_async_impl_methods_need_boxing() {
     let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let src = "struct Value;\nimpl Value {\n    async fn count(&self, n: usize) {\n        if n > 0 { self.count(n - 1).await; }\n    }\n}\nfn main() {}\n";
@@ -8100,6 +8142,71 @@ fn rest_patterns_are_checked_in_their_enclosing_pattern() {
 }
 
 #[test]
+fn opaque_deref_targets_constrain_inference_and_report_mismatches() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "use std::ops::Deref;\n";
+    for item in [
+        "fn f() -> impl Deref<Target = u16> { &1u32 }",
+        "fn f() -> impl Deref<Target = u16> { Box::new(1u32) }",
+        "trait Trait { fn f(&self) -> impl Deref<Target = u16> { &1u32 } }",
+    ] {
+        let src = format!("{prefix}{item}\nfn main() {{}}");
+        let diagnostics = check(&src);
+        assert_eq!(diagnostics.len(), 1, "{src}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("Deref>::Target == u16") && diagnostics[0].msg.ends_with("(E0271)"), "{diagnostics:?}");
+    }
+    for item in [
+        "fn f() -> impl Deref<Target = u16> { &1 }",
+        "fn f() -> impl Deref<Target = u16> { Box::new(1) }",
+        "trait Trait { fn f(&self) -> impl Deref<Target = u16> { &1 } }",
+        "fn f<T>(value: T) -> impl Deref<Target = T> { Box::new(value) }",
+    ] {
+        let src = format!("{prefix}{item}\nfn main() {{}}");
+        let diagnostics = check(&src);
+        assert!(diagnostics.is_empty(), "{src}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn generic_return_types_treat_unbound_projections_as_rigid() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "trait Family { type Value; }\nfn f<T: Family>(v: T::Value) -> u32 { v }\nfn main() {}",
+        "trait Family { type Value; }\nfn f<T: Family>(v: Option<T>) -> Option<T::Value> { v }\nfn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with("(E0308)"), "{diagnostics:?}");
+    }
+    let good = "trait Family { type Value; }\nfn f<T: Family<Value = u32>>(v: T::Value) -> u32 { v }\nfn main() {}";
+    assert!(check(good).is_empty(), "{good}");
+}
+
+#[test]
+fn generic_calls_require_the_right_associated_type_equality() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = r#"
+trait Properties {
+    type X;
+    type Y;
+}
+fn requires_y<T: Properties<Y = i32>>(_: &T) {}
+"#;
+    for bound in ["Properties<X = u32>", "Properties<Y = u32>"] {
+        let source = format!("{prefix}fn caller<T: {bound}>(value: &T) {{ requires_y(value); }}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 7, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("type mismatch resolving") && diagnostics[0].msg.ends_with("(E0271)"), "{diagnostics:?}");
+    }
+    let source = format!("{prefix}fn caller<T: Properties<X = u32, Y = i32>>(value: &T) {{ requires_y(value); }}\nfn main() {{}}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+}
+
+#[test]
 fn const_arguments_keep_their_types_before_instantiation() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for (source, line, message) in [
@@ -8148,4 +8255,23 @@ fn main() {}
 "#;
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn const_parameters_cannot_appear_in_patterns() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (body, message) in [
+        ("let (x, N) = (1, 2);", "constant parameters cannot be referenced in patterns (E0158)"),
+        ("let N @ _ = 1;", "let bindings cannot shadow const parameters (E0530)"),
+        ("match 1 { N @ _ => () }", "match bindings cannot shadow const parameters (E0530)"),
+        ("match 1 { 0..=N => (), _ => () }", "constant parameters cannot be referenced in patterns (E0158)"),
+    ] {
+        let source = format!("mod m {{\nfn f<T, const N: i32>(_: T) {{\n{body}\n}}\n}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 3, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with(message), "{diagnostics:?}");
+    }
+    assert!(check("fn f<const N: i32>() { let n = N; match n { 0..=2 => (), _ => () } }\nfn main() { f::<1>(); }").is_empty());
+    assert!(check("mod m { pub const N: i32 = 1; }\nfn f<const N: i32>() { use crate::m::N; let N = 1 else { return }; }\nfn main() { f::<2>(); }").is_empty());
 }
