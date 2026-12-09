@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796792868053,
+  "lastUpdate": 1796792873965,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -393020,6 +393020,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/1d0e41c7cbcc5d18b3e73eca64f46d3ea160e836"
         },
         "date": 1796792203462,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2176,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1666,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6222,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2c2db534f893061ac5dcf4615b945d2ab55f19fc",
+          "message": "Relocate workspace diagnostics from native proc-macro output to input (#1611)\n\n* Relocate workspace diagnostics from native proc-macro output to input\n\n* Only extend the preparation cache when it carries locations\n\n* Retain locations through declarative substitutions and scan columns once",
+          "timestamp": "2026-12-09T13:56:25+09:00",
+          "tree_id": "5288bf49d33631b9c85ebe5f35d28a859977cd25",
+          "url": "https://github.com/mizchi/zust/commit/2c2db534f893061ac5dcf4615b945d2ab55f19fc"
+        },
+        "date": 1796792873308,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
