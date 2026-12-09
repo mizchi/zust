@@ -65,7 +65,8 @@ pub struct Task {
     #[serde(default)]
     pub labels: Vec<String>,
     // (written by a function of its own: chrono's Serialize for NaiveDateTime calls `self.inner.fmt(f)` under a `Debug`
-    // bound, which zustc dispatches to Display (mizchi/zust#1339), so the text would lose its `T`)
+    // bound, which zustc dispatched to Display until mizchi/zust#1339 was fixed, losing the text's `T`. Kept so that the
+    // benchmark's code stays the same)
     #[serde(serialize_with = "iso8601")]
     pub created_at: NaiveDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
