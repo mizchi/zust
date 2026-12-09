@@ -8914,7 +8914,7 @@ impl Cx<'_> {
         // (the arguments are evaluated and their loans still live: the reservation ends, the `&mut` loan is taken)
         if let Some((ev, tid)) = act {
             if let borrowck::Ev::Acc(_, borrowck::Acc::Borrow(l), _) = ev {
-                self.bk.activations.push(l);
+                self.bk.add_activation(l);
             }
             if self.bk_on() {
                 self.bk_ev(borrowck::Ev::Acc(borrowck::BPlace { local: tid, proj: vec![] }, borrowck::Acc::Read, SP));

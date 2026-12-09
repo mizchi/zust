@@ -916,7 +916,7 @@ impl Cx<'_> {
             }
             let ln = self.bk.loans.len() as u32;
             self.bk.loans.push(borrowck::Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
-            self.bk.activations.push(ln);
+            self.bk.add_activation(ln);
             self.bk_ev(borrowck::Ev::Acc(p, borrowck::Acc::Borrow(ln), sp));
         }
         if hold || dest_held {

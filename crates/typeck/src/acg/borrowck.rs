@@ -203,7 +203,8 @@ pub struct Bk {
     pub reserved: Vec<u32>,
     /// The loans that are two-phase borrows' activations (the `&mut` loan taken once the arguments are evaluated):
     /// not a use of a moved place, which the reservation already is (a move before it), or which conflicts with the
-    /// reservation (a move among the arguments, `b.extend_from_slice({ drop(b); &[1] })`, E0505 at the move)
+    /// reservation (a move among the arguments, `b.extend_from_slice({ drop(b); &[1] })`, E0505 at the move). Sorted
+    /// (Bk::add_activation)
     pub activations: Vec<u32>,
     /// Record events (user code only, not while inlining)
     pub on: bool,
@@ -1528,6 +1529,13 @@ impl State {
 }
 
 impl Bk {
+    /// Record a two-phase borrow's activation (Bk::activations, kept sorted: looked up at each access)
+    pub(crate) fn add_activation(&mut self, l: u32) {
+        if let Err(i) = self.activations.binary_search(&l) {
+            self.activations.insert(i, l);
+        }
+    }
+
     /// Whether a place goes through a deref of a `&'static` field of what a parameter points to
     /// (Bk::static_fields): a borrow of it (`&(*(*m).a).0`) is constrained by 'static at that shared deref, not by
     /// the parameter's reference
@@ -2283,7 +2291,7 @@ impl Bk {
                             }
                         }
                         // (an activation's moved place is the reservation's, which the loans check reports)
-                        if !(loans_on && matches!(a, Acc::Borrow(l) if self.activations.contains(l))) {
+                        if !(loans_on && matches!(a, Acc::Borrow(l) if self.activations.binary_search(l).is_ok())) {
                             self.check_moved(st, p, *a, *sp, errs);
                         }
                         if loans_on {
@@ -4028,7 +4036,7 @@ impl Cx<'_> {
             let tid = *self.bk.call_temps.last()?;
             let real = self.bk.loans.len() as u32;
             self.bk.loans.push(Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
-            self.bk.activations.push(real);
+            self.bk.add_activation(real);
             self.bk.arg_acts.push((Ev::Acc(p, Acc::Borrow(real), sp), tid));
             if self.rg.on {
                 self.bk.loan_of.insert(a as *const Expr as usize, real);
