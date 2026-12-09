@@ -154,8 +154,10 @@ add a language feature, add a probe here.
 tests/selfhost.sh
 ```
 
-Compiles parts of zustc's own source (lexer, prelude, link, macros, parse, type inference, and more) with zustc and
-checks that the output is the same as the rustc-compiled version.
+Compiles parts of zustc's own source that use no external crate (the linker driver, the minclif backend, the cache
+encoding) with zustc and checks that the output is the same as the rustc-compiled version. CI runs it
+(`.github/workflows/selfhost.yml`). The syntax crate's modules are no longer separable into such parts; self-hosting the
+whole crate as one step is mizchi/zust#1604.
 
 ```bash
 tests/selfhost_compiler.sh
