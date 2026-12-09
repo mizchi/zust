@@ -3010,17 +3010,53 @@ impl Session {
                     &tokens
                 }
             };
-            source_tokens.iter().enumerate().any(|(i, &(_, start, end))| {
-                if &src0.as_bytes()[start..end] != b"#" {
-                    return false;
+            let tok = |i: usize| {
+                let (_, start, end) = source_tokens[i];
+                &src0.as_bytes()[start..end]
+            };
+            let mut found = false;
+            let mut i = 0;
+            while i < source_tokens.len() {
+                // The token tree of a macro definition or invocation (`macro_rules! m { .. }`, `m!( .. )`) is not
+                // expanded here: an attribute written in it marks no module until the macro is used.
+                if source_tokens[i].0 == 0 && i + 1 < source_tokens.len() && tok(i + 1) == b"!" {
+                    let mut j = i + 2;
+                    if tok(i) == b"macro_rules" && j < source_tokens.len() && source_tokens[j].0 == 0 {
+                        j += 1;
+                    }
+                    if j < source_tokens.len() && matches!(tok(j), b"(" | b"[" | b"{") {
+                        let mut depth = 0usize;
+                        while j < source_tokens.len() {
+                            match tok(j) {
+                                b"(" | b"[" | b"{" => depth += 1,
+                                b")" | b"]" | b"}" => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
                 }
-                let mut words = source_tokens[i + 1..].iter().map(|&(_, start, end)| &src0.as_bytes()[start..end]);
-                let open = match words.next() {
-                    Some(b"!") => words.next(),
-                    word => word,
-                };
-                open == Some(b"[") && words.next() == Some(b"no_implicit_prelude") && words.next() == Some(b"]")
-            })
+                if tok(i) == b"#" {
+                    let mut words = (i + 1..source_tokens.len()).map(tok);
+                    let open = match words.next() {
+                        Some(b"!") => words.next(),
+                        word => word,
+                    };
+                    if open == Some(b"[") && words.next() == Some(b"no_implicit_prelude") && words.next() == Some(b"]") {
+                        found = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            found
         } else {
             false
         };
