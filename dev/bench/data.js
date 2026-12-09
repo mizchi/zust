@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796817419251,
+  "lastUpdate": 1796817425737,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -397101,6 +397101,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b6782fa4313142bb27e0072f40ad93c5ad93befe"
         },
         "date": 1796816701671,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2177,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1667,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6222,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fddc1edcb6957c913e43af4942110aa36c7e1f3a",
+          "message": "Region check part 123: labeled-block tails after a break, format_args! arguments held together, break values held until stored, VecDeque iterator lengths (#1623)\n\nRegion check part 123: labeled-block tails after a break, format_args! arguments held together, break values held until stored, VecDeque iterator lengths",
+          "timestamp": "2026-12-09T20:36:14+09:00",
+          "tree_id": "4700cf2bcb2ee1915ade2c2ea4d3119461f64361",
+          "url": "https://github.com/mizchi/zust/commit/fddc1edcb6957c913e43af4942110aa36c7e1f3a"
+        },
+        "date": 1796817424958,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
