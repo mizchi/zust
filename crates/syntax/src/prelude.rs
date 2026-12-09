@@ -174,6 +174,26 @@ fn boxed_slice_at(src: &str, i: usize) -> bool {
     src[i + 3..].trim_start().strip_prefix('<').is_some_and(|rest| rest.trim_start().starts_with('['))
 }
 
+/// Whether the `split` at i is a `.split(..)` that may take a separator that is not a char: `s.split("ab")`, and so
+/// in a macro's expansion, whose tokens are spaced (`part0 . split ("[{" )`, tracing-subscriber's directives in a
+/// `feature! { .. }`)
+fn split_by_str_at(src: &str, i: usize) -> bool {
+    let b = src.as_bytes();
+    if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') || !src[..i].trim_end().ends_with('.') {
+        return false;
+    }
+    let after = &src[i + "split".len()..];
+    if after.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+        return false;
+    }
+    after.trim_start().strip_prefix('(').is_some_and(|arg| !arg.trim_start().starts_with('\''))
+}
+
+#[cfg(test)]
+fn may_split_by_str(src: &str) -> bool {
+    src.match_indices("split").any(|(i, _)| split_by_str_at(src, i))
+}
+
 /// Whether an argument to a text method could be a collection of characters.
 fn may_use_char_set(src: &str, method: &str) -> bool {
     src.match_indices(method).any(|(i, name)| {
@@ -199,6 +219,14 @@ fn may_use_char_set(src: &str, method: &str) -> bool {
         }
         true
     })
+}
+
+#[cfg(test)]
+#[test]
+fn str_separators_are_seen_in_spaced_expansions() {
+    assert!(may_split_by_str(r#"fn f(s: &str) { s.split("ab"); }"#));
+    assert!(may_split_by_str(r#"part0 . split ("[{" )"#));
+    assert!(!may_split_by_str("fn f(s: &str) { s.split(','); s  .  split  (  '='  ) ; s.split_at(1); split(x); }"));
 }
 
 #[cfg(test)]
@@ -2910,9 +2938,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["chars", "Iterator", "next"]);
     }
     // `s.split("ab")` (a separator that is not a char)
-    if need.contains("split")
-        && sc.any_pre("split_str", &[".split("], &|user_src: &str| user_src.match_indices(".split(").any(|(i, m)| user_src.as_bytes().get(i + m.len()) != Some(&b'\'')))
-    {
+    // (the `split`s found by the index, as the `Box`es above)
+    if need.contains("split") && sc.has("split") && sc.any_text_match("split", |i| split_by_str_at(src, i)) {
         need.extend(["__exr_str_split_str", "Iterator"]);
     }
     if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &|src| may_use_char_set(src, "split")) {

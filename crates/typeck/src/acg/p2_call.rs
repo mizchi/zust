@@ -5334,6 +5334,16 @@ impl Cx<'_> {
                 if !matches!(st.args.as_slice(), [Ty::Param(crate::program::HOLE)]) {
                     return None;
                 }
+                // (the type expected or inferred for the call, where it fills the hole: smallvec's
+                // `collect::<SmallVec<_>>()` into a field of `IntoIter<[SpanRef; 16]>`, whose parameter is the array
+                // and not the item (tracing-subscriber's Scope::from_root))
+                let base = self.prog.base_of(s);
+                let known = expected.into_iter().chain(self.peek(e)).find(|&t| {
+                    matches!(t, Ty::Struct(k) if self.prog.base_of(k) == base) && !has_hole(self.prog, t) && !self.prog.has_param(t)
+                });
+                if known.is_some() {
+                    return known;
+                }
                 let item = self.peek(recv).and_then(|r| self.prog.assoc_of(r, "Item")).filter(|&i| !has_hole(self.prog, i) && !self.prog.has_param(i))?;
                 self.prog.instantiate(self.prog.base_of(s), vec![item]).ok().map(Ty::Struct)
             }),
@@ -13145,6 +13155,24 @@ impl Cx<'_> {
         let Some(regions) = &sig.regions else { return false };
         let Some((output, inputs)) = regions.slots.split_last() else { return false };
         let Some(input) = inputs.get(index) else { return false };
+        // (a reference of an elided lifetime to what holds no reference, beside a result whose regions are all written
+        // (`fn span(&'a self, id: &Id) -> Option<SpanRef<'a, Self>>`): the result cannot hold its loan, whatever the
+        // argument is made of (tracing-subscriber's `self.registry.span(self.next.as_ref()?)?`, then `self.next = ..`)
+        if let Ty::Ref(_, pointee) = param {
+            if inputs.len() != sig.params.len() || (index == 0 && sig.has_self) || sig.ret_from & crate::types::OPAQUE_FROM != 0
+                || self.prog.has_param(param) || borrowck::has_refs(self.prog, *pointee, 0)
+            {
+                return false;
+            }
+            let mut state = regionck::RgSt::default();
+            let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
+            let elided = state.var();
+            let mut instantiate = |ty, slots: &[u8]| state.instantiate(self.prog, ty, Some(slots), &named, &[], &mut |_| elided);
+            let arg = instantiate(param, input);
+            let result = instantiate(sig.ret, output);
+            return arg.is_some_and(|slots| slots == [elided])
+                && result.is_some_and(|slots| slots.iter().all(|r| *r == regionck::STATIC || named.contains(r)));
+        }
         if inputs.len() != sig.params.len() || !matches!(param, Ty::Struct(_))
             || !input.contains(&crate::types::R_ELIDED) || sig.ret_from & crate::types::OPAQUE_FROM != 0
             || self.prog.has_param(param) || self.prog.has_param(sig.ret)
