@@ -6687,7 +6687,9 @@ impl Program {
                             .all(|f| self.implements(f.1, tr)))
             }
             // The prelude flattens either a collection or an iterator.
-            Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) | Ty::Array(..) if tr == "__Flat" => self.flat_collection_item(t).is_some()
+            // (an array: by its owning iterator, flat_into_iter)
+            Ty::Array(..) if tr == "__Flat" => self.flat_into_iter(t).is_some(),
+            Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) if tr == "__Flat" => self.flat_collection_item(t).is_some()
                 || self.implements(t, "Iterator")
                 || self.flat_into_iter(t).is_some(),
             // Tuples: when every element implements it (as core's impls do)
@@ -14405,8 +14407,11 @@ impl Program {
         }
         // (an array (`[Cow::Borrowed(""), s.into()]`, darling's path_to_string): std's `IntoIterator for [T; N]`, its
         // by-value IntoIter)
+        // (only that owning iterator: the slice iterator a Copy array is gone through by elsewhere would borrow the
+        // callback's temporary array)
         if let Ty::Array(..) = source {
-            return self.std_into_iter_assoc(source, "IntoIter").filter(|&iter| iter != source);
+            let owning = self.struct_index.get("__ArrayIntoIter").copied();
+            return self.std_into_iter_assoc(source, "IntoIter").filter(|&iter| matches!(iter, Ty::Struct(s) if Some(self.base_of(s)) == owning));
         }
         let id = self.trait_fn_for("IntoIterator", "into_iter", source)?;
         if !self.item_of[id as usize].is_some_and(|item| item < self.prelude_from) {

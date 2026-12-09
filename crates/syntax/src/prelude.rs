@@ -2970,7 +2970,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (a flat_map callback that returns an array (`[Cow::Borrowed("::"), s.into()]`): gone through by its owning
     // iterator, as `IntoIterator::into_iter` of it)
-    if need.contains("flat_map") && !need.contains("__ArrayIntoIter") && sc.src.contains("flat_map(") {
+    if need.contains("flat_map") && !need.contains("__ArrayIntoIter") {
         need.extend(["__ArrayIntoIter", "__exr_array_into_iter", "__exr_string_from_utf8_unchecked"]);
     }
     // (flatten over a sequence of references becomes `flat_map(|x| x.iter())`)
