@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796832650909,
+  "lastUpdate": 1796832658940,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -400811,6 +400811,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/62c046cc681f7b8ad7694f0fbdf734fa8bfb72f8"
         },
         "date": 1796831256348,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2177,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1667,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.25,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6223,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f06f46f72058792bba960a91f1dbe80a934e1170",
+          "message": "Share native proc-macro workers across target directories (#1635)",
+          "timestamp": "2026-12-10T00:58:23+09:00",
+          "tree_id": "793bf01b699e8579f94b4611194009fce560baea",
+          "url": "https://github.com/mizchi/zust/commit/f06f46f72058792bba960a91f1dbe80a934e1170"
+        },
+        "date": 1796832657982,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
