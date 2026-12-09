@@ -730,6 +730,16 @@ impl Cx<'_> {
 
         // `String == &str` / `&str == String`: compares with the String as a &str
         let (mut l, mut lt, mut r, mut rt) = (l, lt, r, rt);
+        // (an unsized struct behind a reference's deref beside one a `Deref` impl gave, `*s.name() == *owned` with
+        // `owned: EbcdicString: Deref<Target = EbcdicStr>` (object's goff): both are the pair of the same place, compared
+        // as the struct)
+        if cmp {
+            match (lt, rt) {
+                (t, Ty::Ref(_, i)) if t.is_dst_struct() && *i == t => rt = t,
+                (Ty::Ref(_, i), t) if t.is_dst_struct() && *i == t => lt = t,
+                _ => {}
+            }
+        }
         // `i32 + &i32` and so on: a reference to an integer becomes its value first (as core's `impl Add<&i32> for i32`)
         if let (Ty::Ref(_, a), Ty::Ref(_, c)) = (lt, rt) {
             if a == c && (a.is_int() || a.is_float() || matches!(a, Ty::Char | Ty::Bool)) && !is_shift {

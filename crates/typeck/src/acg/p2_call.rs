@@ -1905,7 +1905,17 @@ impl Cx<'_> {
                 || self.prog.self_method(sid, "clone").is_some();
             let derived_clone = (method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone")))
                 || (method == "to_owned" && margs.is_empty() && own_clone());
-            if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
+            // (nor a blanket impl's method whose bounds do not hold of the struct: `self.data.len()` of a `Cow<[u8]>`
+            // beside object's `impl<T: Read + Seek> ReadCacheOps for T`, where rustc's probe goes on to the slice)
+            let prog = self.prog;
+            let default_applies = |id: u32| {
+                prog.blanket_method(method) != Some(id) || {
+                    let sig = &prog.sigs[id as usize];
+                    sig.trait_of.as_deref().or(sig.impl_trait.as_deref()).and_then(|tr| prog.blanket_bounds.get(tr))
+                        .is_none_or(|bs| blanket_impls_hold(prog, Ty::Struct(sid), bs, &mut vec![], &mut vec![]))
+                }
+            };
+            if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none_or(|id| !default_applies(id)) {
                 // A conversion from the original receiver is available at this
                 // probe step, before any method of the dereference target.
                 if method == "into" && gargs.is_empty() && margs.is_empty()
