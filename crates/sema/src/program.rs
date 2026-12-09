@@ -1111,6 +1111,8 @@ pub struct Program {
     /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
     pub own_src: String,
     pub own_last_line: u32,
+    /// Keep the existing numeric trait lookup when a source disables the implicit prelude.
+    pub has_no_implicit_prelude: bool,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
@@ -2960,6 +2962,7 @@ impl Program {
             hoisted_traits: FxMap::default(),
             own_src: String::new(),
             own_last_line: 0,
+            has_no_implicit_prelude: false,
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
@@ -16457,7 +16460,7 @@ impl Program {
         }
         let tr = sig.impl_trait.as_deref()?;
         let name = &self.names[id as usize];
-        if name.split('#').next().unwrap_or(name).rsplit("::").next() != Some("from") {
+        if name.split('#').next().unwrap_or(name).rsplit("::").next() != Some("from") || self.has_no_implicit_prelude {
             return None;
         }
         if tr.split('<').next().unwrap_or(tr).trim() == "From" {

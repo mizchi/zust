@@ -2996,6 +2996,21 @@ impl Session {
                 (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
             })
         };
+        // The numeric From preference assumes that std's From is imported. Preserve the existing lookup for
+        // inputs that disable the implicit prelude until its visibility is tracked per item.
+        if src0.contains("no_implicit_prelude") {
+            let tokens;
+            let source_tokens = match src0_toks.as_deref() {
+                Some(tokens) => tokens,
+                None => {
+                    tokens = lexer::tokenize(src0.as_bytes());
+                    &tokens
+                }
+            };
+            prog.has_no_implicit_prelude = source_tokens.iter().any(|&(kind, start, end)| {
+                kind == 0 && &src0.as_bytes()[start..end] == b"no_implicit_prelude"
+            });
+        }
         let own = if own_lines == 0 {
             src0
         } else {
@@ -12833,6 +12848,9 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
+            if a.prog.has_no_implicit_prelude {
+                h.add("no_implicit_prelude");
+            }
             if ii < pf && !a.prog.const_transmute_lints.is_empty() {
                 h.add(&a.prog.const_transmute_lints);
             }
