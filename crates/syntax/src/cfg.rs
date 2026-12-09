@@ -40,6 +40,13 @@ pub struct CfgSet {
 impl CfgSet {
     /// the value `env!(name)` / `option_env!(name)` gives in this crate
     pub fn env_var(&self, name: &str) -> Option<String> {
+        if name == "OUT_DIR" {
+            OUT_DIR_READ.with(|read| {
+                if read.get().is_some() {
+                    read.set(Some(true));
+                }
+            });
+        }
         match self.env.iter().rev().find(|(k, _)| k == name) {
             Some((_, v)) => Some(v.clone()),
             None => {
@@ -2295,7 +2302,23 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
 }
 
 thread_local! {
+    static OUT_DIR_READ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static ENV_READS: std::cell::RefCell<Option<Vec<(String, Option<String>)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether preparation read the build's OUT_DIR, including through an explicit crate environment.
+pub fn recording_out_dir_read<T>(enabled: bool, f: impl FnOnce() -> T) -> (T, bool) {
+    if !enabled {
+        return (f(), false);
+    }
+    let outer = OUT_DIR_READ.with(|read| read.replace(Some(false)));
+    let result = f();
+    let used = OUT_DIR_READ.with(|read| {
+        let used = read.get() == Some(true);
+        read.set(outer.map(|outer| outer || used));
+        used
+    });
+    (result, used)
 }
 
 /// f's result, and the variables of the process's environment that `env!` / `option_env!` read during it (CfgSet::
