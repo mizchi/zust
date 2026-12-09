@@ -5384,9 +5384,10 @@ impl Cx<'_> {
         // a `K: Borrow<Q>` in the instance K = Q = &str, where neither the bound nor the type expected names a target
         // (cc's VecMap::get_mut through its `insert`). Only in a fn with a Borrow bound, and of a receiver that is no
         // struct: a struct's own `borrow` through Deref (an `Rc<RefCell<T>>`'s) is the ordinary call's)
-        // (with that bound, the type expected only where it is its target or the receiver's own type, as above)
+        // (with that bound, the type expected only where it is its target or the receiver's own type, as above, with
+        // its references or without: `s.borrow()` as a `&String` of `s: &String` beside `K: Borrow<str>` with K = String)
         let wanted = match (declared, bound) {
-            (None, Some(bq)) => wanted.filter(|&w| w == bq || w == t),
+            (None, Some(bq)) => wanted.filter(|&w| w == bq || w == t || w == base),
             _ => wanted,
         };
         wanted.into_iter().chain(bound).find_map(|q| self.borrow_as(recv, t, base, q))
