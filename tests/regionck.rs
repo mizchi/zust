@@ -10874,3 +10874,111 @@ fn part122_into_iter_of_references_and_vecdeque_iter_mut() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part123_branch_values_that_give_no_type_and_labeled_block_tails() {
+    // (a branch's value that gives no type to what the branches are coerced to: `None` written as `Option::None` or
+    // `std::option::Option::None`, or in blocks nested in the branch (`{ { None } }`): the next branch's `Some(v)` still
+    // moves v. A labeled block's tail, until a `break 'a w` gives the type (one that diverges, `break 'a panic!()`,
+    // gives none): a bare `&mut` place there is moved too, and under holes so is `Some(v)`. Each as rustc 1.97)
+    const MOVED: &str = "moved value";
+    let cases = [
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = if c { { { None } } } else { Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = if c { Option::None } else { Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: u8) { let _o: Option<_> = match c { 0 => Option::None, _ => Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = if c { std::option::Option::None } else { Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = if c { core::option::Option::None } else { Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o = 'a: { if c { break 'a panic!(); } v }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o = 'a: { if c { break 'a return; } v }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = 'a: { if c { break 'a None; } Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = 'a: { if c { break 'a Option::None; } Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = 'a: { if c { break 'a None; } { Some(v) } }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o = loop { if c { break panic!(); } break v; }; *v = 1; }\n",
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|s| (*s, Some((1, MOVED)), Some((1, MOVED)))).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part123_values_that_give_the_type_reborrow() {
+    // (`None::<T>` and `Option::<T>::None` give the type; after a labeled block's `break 'a w` gave it, the tail is
+    // checked against it with or without an annotation: `Some(v)`, a bare `v` and an `if`'s branches reborrow. Each as
+    // rustc 1.97)
+    let cases = [
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = if c { None::<&mut u8> } else { Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: bool) { let _o: Option<_> = if c { Option::<&mut u8>::None } else { Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, c: u8) { let _o: Option<_> = match c { 0 => Option::<&mut u8>::None, _ => Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, w: &mut u8, c: bool) { let _o: Option<_> = if c { { { Some(w) } } } else { Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, w: &mut u8, c: bool) { let _o = 'a: { if c { break 'a Some(w); } Some(v) }; *v = 1; }\n",
+        "fn f(v: &mut u8, w: &mut u8, c: bool) { let _o: Option<_> = 'a: { if c { break 'a Some(w); } { Some(v) } }; *v = 1; }\n",
+        "fn f(v: &mut u8, w: &mut u8, c: bool) { let _o = 'a: { if c { break 'a w; } if c { v } else { &mut 0 } }; *v = 1; }\n",
+        "fn f(v: &mut u8, w: &mut u8, c: bool) { let _o: &mut u8 = 'a: { if c { break 'a w; } v }; *v = 1; }\n",
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|s| (*s, None, None)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part123_format_arguments_borrowed_together() {
+    // (format_args! takes a reference to each argument in turn and holds them all until the text is made: a later
+    // argument that mutably borrows, assigns or moves an earlier one's place is an error, in println!, format!,
+    // write!, panic! and assert! alike. Not one before it (`{}` of `{ v.push(1); 1 }` first), nor an implicit
+    // `{v:?}`, which is taken after the explicit ones. Each as rustc 1.97)
+    const SHARED: &str = "cannot borrow `v` as mutable because it is also borrowed as immutable";
+    const SHARED_DEREF: &str = "cannot borrow `*v` as mutable because it is also borrowed as immutable";
+    const ASSIGN: &str = "cannot assign to `x` because it is borrowed";
+    const MOVE: &str = "cannot move out of `v` because it is borrowed";
+    let w = "use std::fmt::Write;\n";
+    let cases = [
+        ("fn f(mut v: Vec<u8>) { println!(\"{:?} {}\", v, v.iter_mut().count()); }\n".to_string(), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { println!(\"{:?} {}\", v, { v.push(1); 1 }); }\n".to_string(), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { let _s = format!(\"{:?} {}\", &v, { v.push(1); 1 }); }\n".to_string(), Some((1, SHARED))),
+        ("fn f(v: &mut Vec<u8>) { println!(\"{:?} {}\", v, { v.push(1); 1 }); }\n".to_string(), Some((1, SHARED_DEREF))),
+        ("fn f(mut v: Vec<u8>) { println!(\"{:?} {}\", v[0], { v.push(1); 1 }); }\n".to_string(), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { println!(\"{:?} {x}\", v, x = { v.push(1); 1 }); }\n".to_string(), Some((1, SHARED))),
+        ("fn f(mut v: Vec<u8>) { panic!(\"{:?} {}\", v, { v.push(1); 1 }); }\n".to_string(), Some((1, SHARED))),
+        (format!("{w}fn f(mut v: Vec<u8>) {{ let _ = write!(String::new(), \"{{:?}} {{}}\", v, v.iter_mut().count()); }}\n"), Some((2, SHARED))),
+        ("fn f(mut x: u8) { println!(\"{} {}\", x, { x += 1; x }); }\n".to_string(), Some((1, ASSIGN))),
+        ("fn f(v: Vec<u8>) { println!(\"{:?} {:?}\", v, drop(v)); }\n".to_string(), Some((1, MOVE))),
+        ("fn f(mut v: Vec<u8>) { println!(\"{} {:?}\", { v.push(1); 1 }, v); }\n".to_string(), None),
+        ("fn f(mut v: Vec<u8>) { println!(\"{} {:?}\", v.iter_mut().count(), v); }\n".to_string(), None),
+        ("fn f(mut v: Vec<u8>) { let n = v.len(); println!(\"{v:?} {}\", { v.push(1); n }); }\n".to_string(), None),
+        ("fn f(mut v: (u8, u8)) { println!(\"{} {}\", v.0, { v.1 = 2; 1 }); }\n".to_string(), None),
+        ("fn f(mut v: Vec<u8>) { println!(\"{:?} {:?} {}\", v, &v, v.len()); v.push(1); }\n".to_string(), None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part123_break_values_held_until_stored() {
+    // (a `break`'s value is stored after the jump leaves the scopes, when their locals are gone and the value's
+    // temporaries are dropped (a `break` is no extending expression): `let o = loop { let s = ..; break &s; };` is E0597,
+    // `break &String::new()` E0716, also out of a labeled block and in `let _ =`. Not where a statement discards the
+    // value (`loop { .. break &s; };`, `{ loop { .. } };`, `'a: { .. &s };`), nor of a promoted constant (`&5`) or of an
+    // outer local. Each as rustc 1.97)
+    const DEAD: &str = "`s` does not live long enough";
+    const TEMP: &str = "temporary value dropped while borrowed";
+    let cases = [
+        ("fn f() { let o = loop { let s = String::new(); break &s; }; let _ = o.len(); }\n", Some((1, DEAD))),
+        ("fn f() { let _o = loop { let s = String::new(); break &s; }; }\n", Some((1, DEAD))),
+        ("fn f() { let _ = loop { let s = String::new(); break &s; }; }\n", Some((1, DEAD))),
+        ("fn f() { let o = 'a: { let s = String::new(); if s.is_empty() { break 'a s.as_str(); } \"x\" }; let _ = o.len(); }\n", Some((1, DEAD))),
+        ("fn f() { let o = loop { let s = String::new(); break (&s, 1); }; let _ = o.0.len(); }\n", Some((1, DEAD))),
+        ("fn f() { let _ = { loop { let s = String::new(); break &s; } }; }\n", Some((1, DEAD))),
+        ("fn f() { let o = loop { break &String::new(); }; let _ = o.len(); }\n", Some((1, TEMP))),
+        ("fn f() { let o = 'a: { break 'a &String::new(); }; let _ = o.len(); }\n", Some((1, TEMP))),
+        ("fn f() { let o = loop { break Some(&String::new()); }; let _ = o; }\n", Some((1, TEMP))),
+        ("fn f() { let o = loop { break String::new().as_str(); }; let _ = o.len(); }\n", Some((1, TEMP))),
+        ("fn f() { loop { let s = String::new(); break &s; }; }\n", None),
+        ("fn f() { { loop { let s = String::new(); break &s; } }; }\n", None),
+        ("fn f() { 'a: { let s = String::new(); &s }; }\n", None),
+        ("fn f() { 'a: { let s = String::new(); break 'a &s; }; }\n", None),
+        ("fn f() { let s = String::new(); let o = loop { let t = &s; break (t, 1); }; let _ = o.0.len(); }\n", None),
+        ("fn f() { let o = loop { break &5; }; let _ = o; }\n", None),
+        ("fn f() { let o = loop { let s = String::new(); break s.len(); }; let _ = o; }\n", None),
+        ("fn f() { let o = 'a: { let s = String::new(); loop { break 'a s.len(); } }; let _ = o; }\n", None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (*s, *e, *e)).collect();
+    part118_cases(&cases);
+}

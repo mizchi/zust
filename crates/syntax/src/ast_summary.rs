@@ -5512,8 +5512,14 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
+    // Layout helpers can require a named bound even when they take no value arguments.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
-        && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy")) && sig.preds.is_empty()
+        && sig.preds.is_empty()
+        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy"))
+            || sig.params.is_empty() && sig.ret == TySyn::Prim(Ty::Usize)
+                && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
+                    !bound.contains(['<', '('])
+                })))
         && let Some(parameters) = fs.params.iter().map(|(pattern, _)| match pattern {
             Pat::Ident(false, _, name, None) => Some(name.clone()),
             Pat::Wild => Some("_".to_string()),

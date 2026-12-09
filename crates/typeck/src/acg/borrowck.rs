@@ -254,8 +254,9 @@ pub struct Bk {
     /// The hint (exp_hint, with its hint_ann_next) of the block being lowered: its tail is such an initializer too
     /// (`let o = { Some(v) };`, an if's branch, a match's arm). Taken by block_stmts
     pub block_hint: Option<Option<Ty>>,
-    /// With block_hint: not for a `&mut` place at the tail (a labeled block's `break 'a w` gave its type first)
-    pub block_hint_np: bool,
+    /// With block_hint, the block's own label's exit (a labeled block): its tail gets the hint while the block's
+    /// Cx::loop_hints entry is there (no `break 'a w` before it gave the type it is coerced to)
+    pub block_hint_lbl: Option<Block>,
     /// The place the pattern being bound matches (the scrutinee, then its parts)
     pub pat_path: Option<BPlace>,
     /// The method call an operator was rewritten to (its address)
@@ -306,6 +307,10 @@ pub struct Bk {
     /// A block's value that holds what one of its locals holds (`{ let y = &x; y }`): a hidden local made at its tail,
     /// while its locals live, which stands for it after (its direct sources, as the block's names are gone then)
     pub block_val: HashMap<usize, u32>,
+    /// The values of `break v`s that hold loans (by the exit they jump to), each a hidden local made at the
+    /// `break`, while the locals of the scopes it leaves live, and read after the loop or labeled block (the
+    /// store of its value: `let o = loop { let s = ..; break &s; };` is E0597, as block_val)
+    pub brk_vals: Vec<(Block, u32)>,
     /// The block a statement discards (`{ .. };`, its address): its value is not used after it
     pub stmt_block: usize,
     /// Loan made for an expression (`&x`: the address of x; `x.m()` with a borrowed receiver: of the call)
@@ -4371,6 +4376,42 @@ impl Cx<'_> {
         self.bk.scope_temps.push((self.scopes.len().saturating_sub(2), id));
     }
 
+    /// A `break e` out of the loop or labeled block whose exit is brk and whose scopes start at depth: what e
+    /// borrows directly is held by a hidden local of the enclosing scope until the value is stored (Bk::brk_vals)
+    pub(crate) fn bk_break_value(&mut self, brk: Block, depth: usize, e: &Expr, t: Ty) {
+        if !self.bk_on() || self.bk.level < 2 || !self.bk_ty(t).1 {
+            return;
+        }
+        let mut d = vec![];
+        self.bk_direct(e, &mut d);
+        if d.is_empty() {
+            return;
+        }
+        let id = self.bk.locals.len() as u32;
+        let (copy, refs) = self.bk_ty(t);
+        self.bk.locals.push(Local { name: TEMP.to_string(), ty: t, copy, refs, mutable: Some(true), decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
+        self.bk_ev(Ev::Def(id, d));
+        self.bk.brk_vals.push((brk, id));
+        self.bk.scope_temps.push((depth.saturating_sub(1), id));
+    }
+
+    /// After the loop or labeled block whose exit is brk (its body block at key): its value is stored unless a
+    /// statement discards it (Bk::stmt_block), which reads the values of its `break`s (bk_break_value)
+    pub(crate) fn bk_use_breaks(&mut self, brk: Block, key: usize, sp: Sp) {
+        if !self.bk_on() || !self.bk.brk_vals.iter().any(|x| x.0 == brk) {
+            return;
+        }
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bk.brk_vals).into_iter().partition(|x| x.0 == brk);
+        self.bk.brk_vals = rest;
+        if self.bk.stmt_block == key {
+            return;
+        }
+        for (_, local) in mine {
+            self.bk_ev(Ev::Acc(BPlace { local, proj: vec![] }, Acc::Read, sp));
+        }
+    }
+
     /// A temporary of type t that holds what srcs borrow and whose drop may use it: a hidden local of the statement,
     /// dropped at its end (bk_temps_end), so the loans live until then. Returns the local (a call that takes the
     /// temporary by value ends what it holds there)
@@ -7053,17 +7094,25 @@ pub(crate) fn hint_holed(h: &Option<Option<Ty>>) -> bool {
     matches!(h, Some(Some(t)) if *t != Ty::Param(crate::program::HOLE))
 }
 
-/// A branch's value that gives no type to what the branches are coerced to (`None`, `{ None }`), or none at all
-/// (it diverges)
+/// A branch's value that gives no type to what the branches are coerced to (`None`, `Option::None`, `{ { None } }`),
+/// or none at all (it diverges). `None::<T>` and `Option::<T>::None` give one
 pub(crate) fn gives_no_type(e: &Expr, t: Ty) -> bool {
-    let e = match strip_paren(e) {
-        Expr::Block(None, _, b) => match b.stmts.last() {
-            Some(crate::parse::Stmt::Expr(x, false)) => strip_paren(x),
+    let mut e = strip_paren(e);
+    while let Expr::Block(None, _, b) = e {
+        match b.stmts.last() {
+            Some(crate::parse::Stmt::Expr(x, false)) => e = strip_paren(x),
             _ => return t == Ty::Never,
-        },
-        e => e,
-    };
-    t == Ty::Never || matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "None" && p.segs[0].args.is_empty())
+        }
+    }
+    t == Ty::Never || matches!(e, Expr::Path(None, p) if bare_none(p))
+}
+
+/// `None` of Option without type arguments: `None`, `Option::None`, `std::option::Option::None` (core's too)
+fn bare_none(p: &crate::parse::Path) -> bool {
+    let n = p.segs.len();
+    (1..=4).contains(&n)
+        && p.segs.iter().all(|s| s.args.is_empty())
+        && p.segs.iter().rev().zip(["None", "Option", "option", "std"]).enumerate().all(|(k, (s, w))| s.name == w || k == 3 && s.name == "core")
 }
 
 /// The value of a block that is the branch of an `if` (gives_no_type)

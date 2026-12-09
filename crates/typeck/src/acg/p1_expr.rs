@@ -1839,7 +1839,7 @@ impl Cx<'_> {
                     None => self.block(b, expected),
                 };
                 self.bk.block_hint = None;
-                self.bk.block_hint_np = false;
+                self.bk.block_hint_lbl = None;
                 self.unsafe_ok -= *uns as u32;
                 self.bk_use_block_value(b, e);
                 r
@@ -2402,6 +2402,7 @@ impl Cx<'_> {
                     self.b.ins().trap(TrapCode::unwrap_user(1));
                 }
                 self.b.switch_to_block(exit);
+                self.bk_use_breaks(exit, lbody as *const crate::parse::Block as usize, borrowck::pos(e));
                 if lp.breaks == 0 {
                     // A loop without break returns no value (its type is !)
                     return Ok((None, Ty::Never));
@@ -2438,19 +2439,41 @@ impl Cx<'_> {
                 let mut args = vec![];
                 if let Some(e) = value {
                     let want = self.loops[li].val;
-                    // (Cx::loop_hints: until a value gives the type)
+                    // (Cx::loop_hints: until a value gives the type; one that diverges gives none, `break 'a panic!()`)
                     let brk = self.loops[li].brk;
-                    let h = self.loop_hints.iter().rposition(|(b, _)| *b == brk).map(|i| {
-                        let a = self.loop_hints[i].1;
-                        if !borrowck::gives_no_type(e, Ty::Unit) {
-                            self.loop_hints.remove(i);
+                    let h = self.loop_hints.iter().rfind(|(b, _)| *b == brk).map(|x| x.1);
+                    // (a `break`'s value is no extending expression: a temporary its `&` borrows is dropped at the
+                    // `break`, `let o = loop { break &String::new(); };` used after is E0716)
+                    let (st0, dr0) = (self.bk.stmt_temps.len(), self.bk.direct.len());
+                    if self.bk_on() {
+                        match strip_paren(e) {
+                            x @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) => {
+                                borrowck::direct_temps(self.prog, x, &mut self.bk.direct)
+                            }
+                            _ => borrowck::direct_ref(self.prog, e, &mut self.bk.direct),
                         }
-                        a
-                    });
+                    }
                     self.bk_give_hint(&h);
-                    let (v, t) = self.expr(e, want)?;
+                    let r = self.expr(e, want);
+                    self.bk.direct.truncate(dr0);
+                    let (v, t) = r?;
                     if t == Ty::Never {
                         return Ok((None, Ty::Never));
+                    }
+                    // (what it borrows is held until the value is stored, after the locals of the scopes left are
+                    // gone: `let o = loop { let s = ..; break &s; };` is E0597)
+                    let depth = self.loops[li].depth;
+                    self.bk_break_value(brk, depth, e, t);
+                    if self.bk_on() && self.bk.stmt_temps.len() > st0 {
+                        let sp = err_pos(e);
+                        for id in self.bk.stmt_temps[st0..].to_vec() {
+                            self.bk_ev(borrowck::Ev::Dead(id, sp));
+                        }
+                    }
+                    if h.is_some() && !borrowck::gives_no_type(e, t) {
+                        if let Some(i) = self.loop_hints.iter().rposition(|(b, _)| *b == brk) {
+                            self.loop_hints.remove(i);
+                        }
                     }
                     match want {
                         Some(w) => self.same(SP, t, w)?,

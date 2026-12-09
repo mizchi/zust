@@ -1,0 +1,16 @@
+debug
+display
+debug
+"str"
+str
+"s"
+[1, 2]
+3
+2.5
+'c'
+c
+Der { a: 1 }
+der-display
+debugdebug
+debug
+Some(debug)

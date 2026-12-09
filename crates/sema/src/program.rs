@@ -408,6 +408,12 @@ struct ScalarConstFn {
     body: String,
 }
 
+struct ScalarConstBoundCheck {
+    ty: Ty,
+    bound: String,
+    line: usize,
+}
+
 /// The types in a generic associated constant's declaration, over the impl's parameters.
 #[derive(Clone, Debug)]
 pub struct GenericConst {
@@ -1074,7 +1080,7 @@ pub struct Program {
     /// Functions whose const parameters can be inferred from the result before evaluation.
     pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
     const_scalar_fns: FxMap<String, ScalarConstFn>,
-    scalar_const_copy_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<(Ty, usize)>>>>,
+    scalar_const_bound_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<ScalarConstBoundCheck>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
     /// Associated const functions defined for specific instances of a generic type.
@@ -2937,7 +2943,7 @@ impl Program {
             const_fns: Default::default(),
             const_generic_fns: Default::default(),
             const_scalar_fns: Default::default(),
-            scalar_const_copy_checks: None,
+            scalar_const_bound_checks: None,
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
             const_constructors: Default::default(),
@@ -3175,7 +3181,7 @@ impl Program {
             }
         }
         if !p.const_scalar_fns.is_empty() {
-            p.scalar_const_copy_checks = Some(Default::default());
+            p.scalar_const_bound_checks = Some(Default::default());
         }
         if !p.const_pointer_layouts.is_empty() || !p.const_callable_fns.is_empty() {
             for (name, signature) in sums[..user.min(sums.len())].iter().flat_map(|sm| &sm.fns) {
@@ -5638,10 +5644,10 @@ impl Program {
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
-        if let Some(checks) = p.scalar_const_copy_checks.take() {
-            for &(ty, line) in checks.lock().unwrap().iter() {
-                if !p.implements(ty, "Copy") {
-                    return Err(format!("{line}:1: the trait bound `{}: Copy` is not satisfied (E0277)", p.tn(ty)));
+        if let Some(checks) = p.scalar_const_bound_checks.take() {
+            for ScalarConstBoundCheck { ty, bound, line } in checks.lock().unwrap().iter() {
+                if !p.scalar_const_bound_holds(*ty, bound) {
+                    return Err(format!("{line}:1: the trait bound `{}: {bound}` is not satisfied (E0277)", p.tn(*ty)));
                 }
             }
         }
@@ -10551,21 +10557,19 @@ impl Program {
         let output = scalar(self.subst(result, &types))?;
         let inputs = templates.iter().map(|&ty| scalar(self.subst(ty, &types))).collect::<Option<Vec<_>>>()?;
         Some((|| {
-            let mut deferred_copy_checks = Vec::new();
+            let mut deferred_checks = Vec::new();
             for (&ty, (_, bounds)) in types.iter().zip(&function.generics) {
-                if !bounds.iter().any(|bound| bound == "Copy") {
-                    continue;
-                }
-                // A constant used in a field's type can be folded before the
-                // program registers the struct's Copy impls. Check those after layout.
-                let mut element = ty;
-                while let Ty::Array(inner, _) = element {
-                    element = *inner;
-                }
-                if matches!(element, Ty::Struct(_)) && self.scalar_const_copy_checks.is_some() {
-                    deferred_copy_checks.push((ty, function.line));
-                } else if !self.implements(ty, "Copy") {
-                    return Err(format!("the trait bound `{}: Copy` is not satisfied (E0277)", self.tn(ty)));
+                for bound in bounds.iter().filter(|bound| !relaxed_bound(bound)) {
+                    let mut element = ty;
+                    while let Ty::Array(inner, _) = element {
+                        element = *inner;
+                    }
+                    // Trait impls can be unavailable while laying out a type that uses the constant.
+                    if self.scalar_const_bound_checks.is_some() && (bound != "Copy" || matches!(element, Ty::Struct(_))) {
+                        deferred_checks.push(ScalarConstBoundCheck { ty, bound: bound.clone(), line: function.line });
+                    } else if !self.scalar_const_bound_holds(ty, bound) {
+                        return Err(format!("the trait bound `{}: {bound}` is not satisfied (E0277)", self.tn(ty)));
+                    }
                 }
             }
             let mut values = Vec::with_capacity(args.len());
@@ -10583,11 +10587,18 @@ impl Program {
             if actual.is_some_and(|actual| actual.name() != output.name()) {
                 return Err(placed_at("mismatched return type in constant call".into(), path.pos));
             }
-            if !deferred_copy_checks.is_empty() && let Some(checks) = &self.scalar_const_copy_checks {
-                checks.lock().unwrap().extend(deferred_copy_checks);
+            if !deferred_checks.is_empty() && let Some(checks) = &self.scalar_const_bound_checks {
+                checks.lock().unwrap().extend(deferred_checks);
             }
             Ok((output.wrap(value), Some(output)))
         })())
+    }
+
+    fn scalar_const_bound_holds(&self, ty: Ty, bound: &str) -> bool {
+        if bound == "Copy" {
+            return self.implements(ty, bound);
+        }
+        self.tdb.holds_in(self, ty, bound, &[], &[]) == crate::traits::Ans::Yes
     }
 
     /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
@@ -11198,8 +11209,16 @@ impl Program {
                 Err(placed_at("radix must lie in the range `[2, 36]` (E0080)".into(), path.pos))
             }
             // (`usize::max_value()`: the type's `MAX`, getrandom's `const FD_UNINIT: usize = usize::max_value();` (#265))
-            Expr::Call(f, args) if let Some((ty, big_endian, bytes)) = self.const_from_bytes(f, args) =>
+            Expr::Call(f, args) if let Some((ty, big_endian, input)) = self.const_from_bytes(f, args) =>
             {
+                let converted;
+                let bytes = match strip_parens(input) {
+                    Expr::Array(bytes) => bytes,
+                    value => {
+                        converted = crate::ast_consteval::const_destructured_array(self, value, depth + 1)?;
+                        &converted
+                    }
+                };
                 if bytes.len() != (ty.bits / 8) as usize {
                     return Err("invalid byte array length for integer conversion".into());
                 }
@@ -11362,9 +11381,18 @@ impl Program {
                 let b = crate::parse::parse_expr(&body)?;
                 let Expr::Block(_, _, b) = b else { return Err("unsupported const fn".into()) };
                 let rt = int_of(&rt);
-                // (its places are in the body's text, not the source's: an E0080 there is at the call, as rustc's
-                // `evaluation of `X` failed inside this call`)
-                let (v, t) = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true, None).map_err(|e| placed_at(unplaced(e), p.pos))?;
+                let result = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true, None);
+                // The scalar evaluator does not carry mutable byte arrays. Reuse the array evaluator when
+                // a string-based function needs them, and preserve definite constant evaluation errors.
+                let (v, t) = result.or_else(|error| {
+                    if const_eval_err(&error) || !pts.iter().any(|param| param == "&str") {
+                        return Err(error);
+                    }
+                    let result = rt.ok_or_else(|| error.clone())?;
+                    let ret = Ty::prim(result.name()).ok_or_else(|| error.clone())?;
+                    let value = crate::ast_consteval::eval_const_string_body(self, &b, &pts, &ps, args, ret, depth + 1)?;
+                    self.eval_t_in(&value, depth + 1, Some(result), None)
+                }).map_err(|e| placed_at(unplaced(e), p.pos))?;
                 match rt.or(t).or(want) {
                     Some(it) => Ok((it.wrap(v), Some(it))),
                     None => un(v),
@@ -12081,7 +12109,7 @@ impl Program {
     /// an operator's operands'; None for an unsuffixed literal): what an unsuffixed literal beside it is
     fn const_from_bytes<'a>(
         &self, function: &'a crate::parse::Expr, args: &'a [crate::parse::Expr],
-    ) -> Option<(It, bool, &'a [crate::parse::Expr])> {
+    ) -> Option<(It, bool, &'a crate::parse::Expr)> {
         use crate::parse::Expr;
         let Expr::Path(None, path) = strip_parens(function) else { return None };
         let [owner, method] = path.segs.as_slice() else { return None };
@@ -12092,8 +12120,14 @@ impl Program {
         }
         let ty = It::of_ty(Ty::prim(&owner.name).filter(|ty| ty.is_int())?)?;
         let [array] = args else { return None };
-        let Expr::Array(bytes) = strip_parens(array) else { return None };
-        self.fn_by_p(&PPath::of(path), None).is_none().then_some((ty, method.name == "from_be_bytes", bytes))
+        let array = strip_parens(array);
+        match array {
+            Expr::Array(_) => {}
+            Expr::MethodCall(_, method, types, args, _) if types.is_empty() && args.is_empty()
+                && matches!(method.as_str(), "to_ne_bytes" | "to_le_bytes" | "to_be_bytes") => {}
+            _ => return None,
+        }
+        self.fn_by_p(&PPath::of(path), None).is_none().then_some((ty, method.name == "from_be_bytes", array))
     }
 
     fn static_ty(&self, e: &crate::parse::Expr) -> Option<It> {

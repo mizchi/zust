@@ -992,9 +992,21 @@ impl Cx<'_> {
         if matches!(base, Ty::Dyn(_) | Ty::Param(_) | Ty::Box(_)) || self.prog.has_param(base) {
             return Ok(None);
         }
+        // (a value whose type in the generic body is a type parameter with a Display or Debug bound, `self.0` of
+        // `W<D>` with `D: Debug`, in its instance: the bound's, whatever else the instance's type implements (#1339))
+        let bound = if self.explicit_trait.is_none() { self.generic_fmt_bound(recv) } else { None };
         if let Ty::Struct(sid) = base {
+            if let Some(tr) = bound.filter(|_| self.prog.structs[sid as usize].placeholder.is_none()) {
+                let own = |s: u32| format!("{}::<{tr}>::fmt", self.prog.structs[s as usize].name);
+                if self.prog.index.contains_key(&own(sid)) || self.prog.index.contains_key(&own(self.prog.base_of(sid))) {
+                    self.explicit_trait = Some(("fmt".to_string(), tr.to_string()));
+                    return Ok(None);
+                }
+            }
             // (a default `fmt` of a trait the type has an impl of; a blanket impl's is judged below, by its bounds)
-            if self.prog.structs[sid as usize].placeholder.is_some() || self.prog.self_method(sid, "fmt").is_some() || self.prog.impl_default_method(sid, "fmt").is_some() {
+            if self.prog.structs[sid as usize].placeholder.is_some()
+                || bound.is_none() && (self.prog.self_method(sid, "fmt").is_some() || self.prog.impl_default_method(sid, "fmt").is_some())
+            {
                 return Ok(None);
             }
         }
@@ -1060,7 +1072,7 @@ impl Cx<'_> {
         // (prim_method ends at the blanket impls' methods, whatever their bounds: not that answer)
         let is_blanket = |id: &u32| self.prog.blanket.get("fmt") == Some(id) || self.prog.blanket_all.get("fmt").is_some_and(|v| v.contains(id));
         let prim_fmt = self.prog.prim_method(base, "fmt").filter(|id| !is_blanket(id)).is_some();
-        if !named_std && (prim_fmt || blanket_fmt() || self.prog.user_traits.iter().any(user_fmt)) {
+        if !named_std && bound.is_none() && (prim_fmt || blanket_fmt() || self.prog.user_traits.iter().any(user_fmt)) {
             return Ok(None);
         }
         let tr = match self.explicit_trait.as_ref().filter(|(m, _)| m == "fmt") {
@@ -1068,7 +1080,7 @@ impl Cx<'_> {
             Some(_) => return Ok(None),
             // (a value of a type parameter with a Display or Debug bound, `x: T` with `T: Debug`, in its instance: the
             // bound's, as rustc's lookup takes it, whatever is imported (bound_method_call's choice for other methods))
-            None if self.param_fmt_bound(recv).is_some() => self.param_fmt_bound(recv).unwrap_or("Display").to_string(),
+            None if bound.is_some() => bound.unwrap_or("Display").to_string(),
             None => match self.fmt_trait_for_type(base, pos)? {
                 Some(tr) => tr.to_string(),
                 None => return Ok(None),
@@ -1308,6 +1320,32 @@ impl Cx<'_> {
     fn param_fmt_bound(&self, recv: &Expr) -> Option<&'static str> {
         let bounds = self.parameter_bounds(recv)?;
         let has = |n: &str| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).rsplit("::").next().map(str::trim) == Some(n));
+        match (has("Display"), has("Debug")) {
+            (true, false) => Some("Display"),
+            (false, true) => Some("Debug"),
+            _ => None,
+        }
+    }
+
+    /// The fmt trait (Display or Debug) a value takes from the bounds of the type parameter it has in the generic body:
+    /// a parameter `x: T` (param_fmt_bound), or what gen_ty finds, `self.0` / `self.inner` / `*r` of a `D` or `&D` with
+    /// `D: Debug` (#1339). None without one such bound, or with both (rustc's E0034; `T: Error` gives both)
+    fn generic_fmt_bound(&self, recv: &Expr) -> Option<&'static str> {
+        if let Some(tr) = self.param_fmt_bound(recv) {
+            return Some(tr);
+        }
+        if self.env.params.is_empty() {
+            return None;
+        }
+        let mut g = self.gen_ty(recv, 0)?;
+        while let Ty::Ref(_, i) = g {
+            g = *i;
+        }
+        let Ty::Param(i) = g else { return None };
+        let bounds = &self.prog.sigs.get(self.root as usize)?.generics.get(i as usize)?.1;
+        let has = |n: &str| bounds.iter().any(|b| {
+            b.split('<').next().unwrap_or(b).rsplit("::").next().map(str::trim) == Some(n) || self.prog.bound_implies(b, &[n], false, 0)
+        });
         match (has("Display"), has("Debug")) {
             (true, false) => Some("Display"),
             (false, true) => Some("Debug"),
