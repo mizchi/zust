@@ -8117,7 +8117,10 @@ impl Cx<'_> {
             if !crate::program::prim_from(from, target) {
                 return err(SP, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(from), self.prog.tn(target)));
             }
-            // (`(x as u8) as u16`: x read once, as the source type, a literal's included)
+            // (x of the source type, as the trait's argument names it: `from(3.5)` or a u16 for a u8 is a mismatch, a
+            // literal takes the type as its suffix; then `(x as u8) as u16`, x read once)
+            let args = self.from_source_args(p, cargs)?;
+            let x = &args[0];
             let inner = Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(x.clone()))), ty_named(&self.prog.tn(from)))));
             let cast = self.keep_expr(Expr::Cast(Box::new(inner), ty_named(&self.prog.tn(target))));
             return self.expr(cast, Some(target));
