@@ -1552,6 +1552,7 @@ fn tt_text(t: &TokenTree, out: &mut String) {
 enum OriginMark {
     Definition(u16),
     Token(TokenOrigin),
+    ProcInput(usize),
 }
 
 type OriginMarks = Vec<(usize, OriginMark)>;
@@ -3828,18 +3829,21 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
 
 /// The outermost attribute and derive uses of the text, expanded (crate::pm::expand_items) and put in its place with
 /// as many lines as they had; the definitions' places (textual scope) move with the text. Whether one ran
-fn pm_items(text: &mut String, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins) -> Result<bool, String> {
-    let preps = crate::pm::expand_items(text, pms, env)?;
+fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins) -> Result<bool, String> {
+    let preps = crate::pm::expand_items_spanned(text, pms, env, |offset, message| {
+        origins.proc_diagnostic(source, text, offset, message)
+    })?;
     if preps.is_empty() {
         return Ok(false);
     }
-    for (a, e, rep) in preps.into_iter().rev() {
+    for item in preps.into_iter().rev() {
+        let (a, e, mut r) = (item.start, item.end, item.text);
         let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
-        let mut r = rep;
         for _ in 0..nl {
             r.push('\n');
         }
         let (old_len, new_len) = (e - a, r.len());
+        origins.record_proc_inputs(item.origins);
         origins.record(a, old_len, new_len);
         for v in first.values_mut() {
             if *v != usize::MAX && *v >= e {
@@ -4173,7 +4177,7 @@ fn expand_joined(
     // (each pass runs the outermost of an item's attributes: again while one runs, `#[a] #[pm::rules] fn ..`)
     if !pms.is_empty() {
         for _ in 0..64 {
-            if !pm_items(&mut text, pms, env, cfg, &mut first, &mut origins)? {
+            if !pm_items(&mut text, src, pms, env, cfg, &mut first, &mut origins)? {
                 break;
             }
         }
@@ -4238,7 +4242,7 @@ fn expand_joined(
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
-        let mut pm_done = !pms.is_empty() && pm_items(&mut text, pms, env, cfg, &mut first, &mut origins)?;
+        let mut pm_done = !pms.is_empty() && pm_items(&mut text, src, pms, env, cfg, &mut first, &mut origins)?;
         if pm_done && !may_have_std_aliases {
             may_have_std_aliases = may_use_std_macro_alias(&text);
         }
@@ -4548,10 +4552,14 @@ fn expand_joined(
                     let (lib, name) = pm_bang.expect("a proc macro's call");
                     pm_done = true;
                     let args_start = toks[i + 2].2;
-                    Some(crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &text[args_start..toks[ge].1], env).map_err(|error| {
+                    let expansion = crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &text[args_start..toks[ge].1], env).map_err(|error| {
                         let offset = error.span.map_or(at, |span| args_start + span.range.start);
-                        crate::pm::diagnostic_at(&text, offset, &error.message)
-                    })?)
+                        origins.proc_diagnostic(src, &text, offset, &error.message)
+                    })?;
+                    definition_editions.extend(expansion.spans.into_iter().map(|(output, span)| {
+                        (output, OriginMark::ProcInput(args_start + span.range.start))
+                    }));
+                    Some(expansion.text)
                 }
             };
             let Some(body) = body else {
@@ -4712,11 +4720,18 @@ fn expand_joined(
                 r.push('\n');
             }
             if origins.spans.is_some() || again && round < depth_limit {
+                if !pms.is_empty() && !editions.is_empty() {
+                    origins.record_proc_inputs(editions.iter().filter_map(|&(output, mark)| match mark {
+                        OriginMark::ProcInput(input) => Some((output, input)),
+                        _ => None,
+                    }).collect());
+                    editions.retain(|(_, mark)| !matches!(mark, OriginMark::ProcInput(_)));
+                }
                 if let Some(spans) = origins.spans.as_mut() {
                     let default = context.map_or_else(|| spans.at(a), TokenOrigin::from);
                     let marks = editions.iter().filter_map(|&(at, mark)| match mark {
                         OriginMark::Token(origin) => Some((at, origin)),
-                        OriginMark::Definition(_) => None,
+                        _ => None,
                     });
                     spans.replace(a, e - a, r.len(), std::iter::once((0, default)).chain(marks));
                     editions.retain(|(_, mark)| matches!(mark, OriginMark::Definition(_)));
@@ -4925,6 +4940,8 @@ struct ExpansionOrigins {
     edits: Vec<(usize, usize, usize)>,
     // The edit and the offsets and editions of the `macro_rules` keywords it inserted.
     definition_editions: Vec<(usize, OriginMarks)>,
+    /// Output positions of an edit and the input positions they retained, in the text before that edit.
+    proc_inputs: Vec<(usize, Vec<(usize, usize)>)>,
     spans: Option<MacroSpans>,
 }
 
@@ -4975,6 +4992,45 @@ impl ExpansionOrigins {
         if let Some(spans) = self.spans.as_mut() {
             spans.replace(start, old_len, new_len, [(0, spans.at(start))]);
         }
+    }
+
+    fn record_proc_inputs(&mut self, marks: Vec<(usize, usize)>) {
+        if !marks.is_empty() {
+            self.proc_inputs.push((self.edits.len(), marks));
+        }
+    }
+
+    fn proc_diagnostic(&self, source: &str, text: &str, offset: usize, message: &str) -> String {
+        match self.proc_input_offset(offset) {
+            Some(original) => crate::pm::diagnostic_at(source, original, message),
+            None => crate::pm::diagnostic_at(text, offset, message),
+        }
+    }
+
+    fn proc_input_offset(&self, mut at: usize) -> Option<usize> {
+        if self.proc_inputs.is_empty() {
+            return None;
+        }
+        let mut inputs = self.proc_inputs.iter().rev().peekable();
+        let mut has_origin = false;
+        for (index, &(start, old_len, new_len)) in self.edits.iter().enumerate().rev() {
+            let marks = inputs.next_if(|(edit, _)| *edit == index).map(|(_, marks)| marks);
+            if at >= start + new_len {
+                at = at - new_len + old_len;
+            } else if at >= start {
+                let offset = at - start;
+                let input = marks.and_then(|marks| marks.binary_search_by_key(&offset, |&(output, _)| output).ok().map(|i| marks[i].1));
+                if let Some(input) = input {
+                    at = input;
+                    has_origin = true;
+                } else if has_origin {
+                    at = start;
+                } else {
+                    return None;
+                }
+            }
+        }
+        has_origin.then_some(at)
     }
 
     fn strip_cfg(&mut self, text: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {

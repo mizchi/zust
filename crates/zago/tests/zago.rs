@@ -977,6 +977,34 @@ pub fn bad_body(_: TokenStream, item: TokenStream) -> TokenStream { reject_item(
 
 #[proc_macro_derive(Reject)]
 pub fn derive_bad(item: TokenStream) -> TokenStream { reject_item(item) }
+
+#[proc_macro]
+pub fn forward(input: TokenStream) -> TokenStream { input }
+
+#[proc_macro_attribute]
+pub fn forward_attr(_: TokenStream, item: TokenStream) -> TokenStream { item }
+
+#[proc_macro_derive(Forward, attributes(forward))]
+pub fn forward_derive(item: TokenStream) -> TokenStream {
+    for token in item {
+        if let TokenTree::Group(group) = token {
+            if group.delimiter() == Delimiter::Bracket {
+                let mut attr = group.stream().into_iter();
+                if let Some(TokenTree::Ident(name)) = attr.next() {
+                    if name.to_string() == "forward" {
+                        if let Some(TokenTree::Group(args)) = attr.next() {
+                            let name = Ident::new("reject", Span::call_site());
+                            let bang = Punct::new('!', Spacing::Alone);
+                            let args = Group::new(Delimiter::Brace, args.stream());
+                            return [TokenTree::from(name), bang.into(), args.into()].into_iter().collect();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    TokenStream::new()
+}
 "#),
     ]);
     let manifest = sc.0.join("Cargo.toml");
@@ -989,6 +1017,10 @@ pub fn derive_bad(item: TokenStream) -> TokenStream { reject_item(item) }
         ("#[pm::bad_arg(\n    α\n)]\nfn main() {}\n", "2:5"),
         ("#[allow(dead_code)]\n#[pm::bad_body]\nfn main() {}\n", "3:4"),
         ("#[derive(pm::Reject)]\nstruct Thing;\nfn main() {}\n", "2:8"),
+        ("fn main() {\n    pm::forward!{ pm::reject!{\n        α\n    }}\n}\n", "3:9"),
+        ("#[pm::forward_attr]\nfn main() {\n    pm::reject!{\n        α\n    }\n}\n", "4:9"),
+        ("#[pm::forward_attr]\nfn main() {\n    pm::forward!{ pm::reject!{\n        α\n    }}\n}\n", "4:9"),
+        ("use pm::reject;\n#[derive(pm::Forward)]\n#[forward(\n    α\n)]\nstruct Thing;\nfn main() {}\n", "4:5"),
     ] {
         sc.write(&[("src/main.rs", source)]);
         let (ok, _, err) = cargo(&["check", "--offline", "--color", "never"], &manifest, &cargo_target);
