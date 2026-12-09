@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-09, 18d55cb<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-09, 1d0e41c<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -49,7 +49,7 @@ same run.
 | const generics | <!-- ui:const-generics -->82.2% (83 / 101) | <!-- cf:const-generics -->79.8% (103 / 129) | `generic_const_exprs`; `type_name` of a const generic instance ([const-generic-type_name](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/const-generics/const-generic-type_name.rs)) |
 | generic associated types | <!-- ui:generic-associated-types -->100.0% (45 / 45) | <!-- cf:generic-associated-types -->82.0% (50 / 61) | |
 | casts | <!-- ui:cast -->89.7% (26 / 29) | <!-- cf:cast -->83.3% (40 / 48) | `as _` / `as *const _` take the source or expected type; a pointer of unknown kind is E0641 |
-| `impl Trait` | <!-- ui:impl-trait -->86.4% (102 / 118) | <!-- cf:impl-trait -->76.7% (125 / 163) | type alias `impl Trait` (TAIT). Return position works, also nested (`-> Option<impl Debug>`), in trait methods and generic fns (typed per instance) |
+| `impl Trait` | <!-- ui:impl-trait -->87.3% (103 / 118) | <!-- cf:impl-trait -->76.7% (125 / 163) | type alias `impl Trait` (TAIT). Return position works, also nested (`-> Option<impl Debug>`), in trait methods and generic fns (typed per instance) |
 | layout | <!-- ui:packed,layout -->87.1% (27 / 31) | <!-- cf:packed,layout -->80.0% (16 / 20) | `repr(packed)` / `repr(align)` are ignored ([packed-struct-size](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/packed/packed-struct-size.rs)); no niche optimization (see enums) |
 
 Also supported, with no directory of their own: type aliases and paths (`impl foo::Point`) as impl self types,
@@ -197,7 +197,7 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>impl-trait</code>: 54 failing (pass tests 102 / 118 · compile-fail 125 / 163)</summary>
+<details><summary><code>impl-trait</code>: 53 failing (pass tests 103 / 118 · compile-fail 125 / 163)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
@@ -205,9 +205,9 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | cannot infer the `…` return type of `…` | 6 | [cross-return-site-inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/cross-return-site-inference.rs), [fallback_inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/fallback_inference.rs), [in-trait/issue-102140.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-trait/issue-102140.rs) |
 | check | cannot infer the `…` return type of `…` | 5 | [defining-use-uncaptured-non-universal-region.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/defining-use-uncaptured-non-universal-region.rs), [lifetime-ambiguity-regression.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/lifetime-ambiguity-regression.rs), [nested-hkl-lifetime.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/nested-hkl-lifetime.rs) |
 | check | unsupported expression in constant | 3 | [in-ctfe/array-len-size-of.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len-size-of.rs), [in-ctfe/array-len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len.rs), [in-ctfe/enum-discr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/enum-discr.rs) |
-| check | mismatched types: expected `…`, found `…` | 2 | [question_mark.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/question_mark.rs), [trait_upcasting.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/trait_upcasting.rs) |
 | check | type annotations needed (the return type of `…` is not known from its body) | 2 | [unsize_adt.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/unsize_adt.rs), [unsize_slice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/unsize_slice.rs) |
-| | 10 other reasons | 12 | |
+| fail, wrong line | `…` is not allowed in generics | 2 | [impl-trait-in-macro.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/impl-trait-in-macro.rs), [universal-two-impl-traits.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/universal-two-impl-traits.rs) |
+| | 10 other reasons | 11 | |
 
 </details>
 
