@@ -2933,7 +2933,6 @@ impl Session {
                     && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
                 let track_macro_spans = mixed || needs_lint_context;
                 let track_proc_locations = pms.iter().any(crate::pm::Lib::has_native_worker);
-                let track_spans = track_macro_spans || track_proc_locations;
                 // (with macro spans, the cache holds them too, and they follow the editions of the macros' definitions)
                 if track_macro_spans {
                     kh.add("macro spans");
@@ -2951,7 +2950,12 @@ impl Session {
                         if k == pkey {
                             // (with macro spans: the own text's and the interface's, each on a line of its own (empty for
                             // none), before the texts)
-                            let (spans_ok, own_spans, stub_spans, rest) = match track_spans {
+                            let (has_spans, rest) = if track_proc_locations && !track_macro_spans {
+                                rest.strip_prefix("proc locations\n").map_or((false, rest), |rest| (true, rest))
+                            } else {
+                                (track_macro_spans, rest)
+                            };
+                            let (spans_ok, own_spans, stub_spans, rest) = match has_spans {
                                 false => (true, None, None, rest),
                                 true => match rest.split_once('\n').and_then(|(own, rest)| Some((own, rest.split_once('\n')?))) {
                                     Some((own, (stub, rest))) => {
@@ -2989,7 +2993,7 @@ impl Session {
                     }
                 }
                 let marker = crate::macros::DEP_MACROS_MARKER;
-                let mut spans = track_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
+                let mut spans = (track_macro_spans || track_proc_locations).then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
                     && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !text.contains("module_path")
@@ -3062,9 +3066,10 @@ impl Session {
                 let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
                 stub_map.macro_spans = stub_map.macro_spans.filter(|spans| spans.has_proc_locations() || track_macro_spans);
                 if cache_expansion {
-                    let spans = if track_spans {
+                    let spans = if track_macro_spans || map.macro_spans.is_some() {
+                        let header = if track_macro_spans { "" } else { "proc locations\n" };
                         let text = |m: &crate::srcmap::SrcMap| m.macro_spans.as_ref().map_or(String::new(), crate::macro_spans::MacroSpans::to_text);
-                        format!("{}\n{}\n", text(&map), text(&stub_map))
+                        format!("{header}{}\n{}\n", text(&map), text(&stub_map))
                     } else {
                         String::new()
                     };
