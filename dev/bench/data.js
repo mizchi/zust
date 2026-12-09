@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796786810779,
+  "lastUpdate": 1796786817957,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -240700,6 +240700,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 253.16,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f01f213bae6592b612e3c5b5008fb9c4be34f15f",
+          "message": "selfhost.sh: keep the steps that still self-host, and run it in CI (#212) (#1605)\n\nThe steps that compiled slices of the syntax crate (lexer, prelude,\nmacros, parse, ast_closure, ast_types, ast_summary, program) had stopped\nbuilding even with rustc: the modules now depend on one another (lexer\nreaches 20 of the crate's modules through crate:: paths). Remove them and\ntheir build scripts; self-hosting the whole syntax crate as one step is\n#1604. The script keeps link, minclif and enc, which zustc builds to the\nsame output as rustc, builds only the zustc binary, and runs in the\nSelf-host workflow in place of selfhost_minclif.sh alone.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T03:00:26Z",
+          "tree_id": "cb9c23fc25e1dab80d22f32bdd03b94f767ecae1",
+          "url": "https://github.com/mizchi/zust/commit/f01f213bae6592b612e3c5b5008fb9c4be34f15f"
+        },
+        "date": 1796786816808,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.314,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.686,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.082,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 15.951,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.66,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.821,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.136,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 536.929,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 259.316,
             "unit": "MiB"
           }
         ]
