@@ -1,0 +1,3 @@
+reg:Some(Id(2)) reg:Some(Id(1)) reg:None
+Some("b") None
+Some("a") 5

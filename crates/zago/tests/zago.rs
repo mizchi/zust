@@ -789,6 +789,7 @@ fn main() {
     let args = ["run", "--offline", "--locked", "-j1", "--time"];
     let (ok, actual, err) = zago_no_server(&args, &manifest, &sc.0.join("zust"));
     assert!(ok && err.contains("proc-macro worker zerocopy_derive built by zustc") && err.contains("expanded KnownLayout"), "{err}");
+    assert!(!err.contains("retrying with proc-macro2's text bridge"), "{err}");
     assert_eq!(actual, expected);
 }
 
