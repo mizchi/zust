@@ -2182,7 +2182,10 @@ impl Bk {
                     st.dead.retain(|&ln| self.loans[ln as usize].place.local != *l);
                 }
                 Ev::Dead(l, sp) => {
-                    add_sorted(&mut st.ended, *l);
+                    // (only a local that may hold loans through its regions: of no other does a binding again keep any)
+                    if self.held_by.iter().any(|h| h.1.contains(l)) {
+                        add_sorted(&mut st.ended, *l);
+                    }
                     for (ln, lo) in self.loans.iter().enumerate() {
                         // (a borrow through a `&mut` field of the `Drop` value going away: gone with it, for a local
                         // that takes it after (`let r = { let s = S(&mut x); &mut *s.0 };`, E0713 at the Keep))
