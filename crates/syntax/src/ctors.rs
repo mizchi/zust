@@ -233,6 +233,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
         {
             let owner = matches!(ty, "From" | "Into" | "ToString" | "ToOwned" | "Clone" | "AsRef" | "AsMut" | "TryFrom" | "TryInto" | "Borrow" | "str")
+                // (`Box::from` as an argument, into the Box the use asks for, `.map(Box::from).collect()` into a
+                // `Box<[Box<OsStr>]>` (cc's logger.rs); not one a binding's written fn type takes, `let f: fn(u32) ->
+                // Box<dyn Error> = Box::from`, which the path's own reading checks)
+                || ty == "Box" && name == "from" && (is_sym(p, b'(') || is_sym(p, b','))
                 || crate::types::Ty::prim(ty).is_some()
                 // (or an alias of one, `type Limb = u64;` and `ORDER.map(Limb::from)` (ring); by name once, each
                 // reading of an alias scans the source)
@@ -242,6 +246,19 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 k = last + 1;
                 continue;
             }
+        }
+        // (`str::parse::<u32>` as a value, `.map(str::parse::<u32>)` (cc): a closure of the method call with the
+        // turbofish, whose result the turbofish's FromStr gives (the path call's is not inferred))
+        if next_ok
+            && last > k + 3
+            && ty == "str"
+            && name == "parse"
+            && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
+        {
+            let method = String::from_utf8_lossy(&s[toks[k + 3].1..toks[last].2]).into_owned();
+            repl.push((toks[k].1, toks[last].2, format!("(|__fv| __fv.{method}())")));
+            k = last + 1;
+            continue;
         }
         // (a number's or a char's built-in method of no other parameter as a value, `read_while(u8::is_ascii_digit)` /
         // `.map(u32::count_ones)` / `.map(f64::sqrt)` (chrono): the same closure, whose call the method answers)

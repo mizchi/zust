@@ -8295,7 +8295,7 @@ impl Program {
                 "len" | "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_first" | "split_first_mut" | "split_last"
                     | "split_last_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "as_ptr" | "as_mut_ptr" | "swap"
                     | "reverse" | "iter" | "iter_mut" | "windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-                    | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
+                    | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplit" | "split_inclusive" | "contains"
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
@@ -19186,6 +19186,20 @@ impl Program {
                 }
             }
         }
+        // (`core::ops::Deref::deref`, a std trait's fn by its full path (cc's `.map(core::ops::Deref::deref)`): the
+        // prelude's trait's, as `Deref::deref` names it. Not a program's own trait of the name, which the std path does
+        // not name (`std::string::ToString::to_string` beside a `trait ToString`))
+        if n >= 4 && p.segs[..n - 2].iter().all(|s| !s.args) && matches!(p.segs[0].name.as_str(), "std" | "core" | "alloc") {
+            let tr = p.segs[n - 2].name.as_str();
+            if self.traits.contains_key(tr) && !self.user_traits.contains(tr)
+                && p.segs[1..n - 2].iter().all(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase()))
+            {
+                let prelude = |r: u32| self.item_of.get(r as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from);
+                if let Some(r) = self.fn_by_p_inner(&p.tail(n - 2), self_sid).filter(|&r| prelude(r)) {
+                    return Some(r);
+                }
+            }
+        }
         let q = self.strip_mods_p(p)?;
         // (one a module re-exports, `support::poll_fn` of `mod support { pub use std::future::poll_fn; }` (tokio's
         // `join!` / `select!`): the std fn, as for a bare name)
@@ -19357,6 +19371,8 @@ impl Program {
                 // program's own trait of the name)
                 ("OsStr", "from_bytes") if std_path_alias() => Some("__exr_os_str_of_bytes"),
                 ("OsStrExt", "from_bytes") if !self.traits.contains_key("OsStrExt") => Some("__exr_os_str_of_bytes"),
+                // (and its `as_bytes` by the trait's path, `OsStrExt::as_bytes(obj.as_os_str())` (cc): the text's bytes)
+                ("OsStrExt", "as_bytes") if !self.traits.contains_key("OsStrExt") => Some("__exr_os_str_as_bytes"),
                 ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
                 // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
@@ -19804,7 +19820,7 @@ const BUILTIN_STR: &[&str] = &[
 /// Program::builtin_static: std's own methods of a slice (by reference)
 const BUILTIN_SLICE: &[&str] = &[
     "len", "is_empty", "first", "last", "split_first", "split_last", "get", "get_unchecked", "as_ptr", "as_ptr_range", "iter", "windows", "chunks", "chunks_exact",
-    "rchunks", "rchunks_exact", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
+    "rchunks", "rchunks_exact", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "split_inclusive", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
 ];
