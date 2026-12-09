@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796844216916,
+  "lastUpdate": 1796844226107,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -333578,6 +333578,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/561e98c873f3b575aeb6a2598c042c89ecc2aa08"
         },
         "date": 1796841868973,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 84.848,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 72.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 60.606,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 66.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.889,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 84.351,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8194ad3e77fe9d2267b65d020d357b51a125fd2b",
+          "message": "Prefer std's inherent fn over a program trait impl for prim path calls (#1626)\n\n* Prefer std's inherent fn over a program trait impl for prim path calls (#1340)\n\n`u128::from_str_radix(..)` / `<u32>::from_str_radix(..)` resolved to a trait\nimpl of the program's for the number when one has a fn of the same name\n(num-traits' `impl Num for u32`, whose body is that call), so the call\nrecursed until the stack overflowed. rustc's path lookup takes an inherent fn\nbefore a trait's: `fn_of_path_self` now takes the prelude's `__`-trait\nstand-in of the inherent fn for a prim owner when its params match, and\n`pick_overload` keeps that pick. `<T as Num>::` / `T::` in generic code and\nexplicit `<u64 as Loose>::` still call the traits' fns.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Test a path call's fn cheaply first for the #1340 stand-in lookup\n\nThe lookup of the prelude's inherent stand-in ran its overload-group\nlookup for every path call (the `patterns check` KPI went past its\nceiling). Test the fn's self type and trait first, and the group only\nfor a trait impl fn for a number, bool, char or str.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Keep std's inherent fn beside traits of other parameters; not Path's for str\n\nTwo cases from review of the #1340 lookup:\n\n- A trait impl of the program's for the number whose fn has other\n  parameters (`impl Narrow for u64 { fn from_str_radix(s: &str, radix:\n  u8) }`) made pick_overload re-pick among the trait fns, and\n  `u64::from_str_radix` recursed again. The stand-in now stays whatever\n  the trait fns' parameters, as rustc's path lookup takes the inherent fn\n  first; and where the fn indexed first has other parameters than the\n  stand-in, the prelude's one fn of the name for the type is taken.\n- `str::is_absolute` beside the prelude's Path adapters (`impl __PathExt\n  for str`, Path = str) took Path's fn over the program's trait for str.\n  A path that names str no longer takes a Path adapter stand-in.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T19:13:13Z",
+          "tree_id": "2118fe44a75c45547b6581c24bae55d3614fc42e",
+          "url": "https://github.com/mizchi/zust/commit/8194ad3e77fe9d2267b65d020d357b51a125fd2b"
+        },
+        "date": 1796844223720,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
