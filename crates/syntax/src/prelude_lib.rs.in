@@ -22455,6 +22455,13 @@ impl<T> Debug for DqIter<T> {
 }
 
 impl<T> DqIter<T> {
+    // (std's ExactSizeIterator: the elements still to come, after next and next_back alike)
+    pub fn len(&self) -> usize {
+        self.n - self.i
+    }
+    pub fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.n - self.i, Some(self.n - self.i))
+    }
     pub fn next_back(&mut self) -> Option<&T> {
         if self.i < self.n {
             self.n -= 1;
@@ -22484,6 +22491,13 @@ impl<T> Iterator for DqIterMut<T> {
 }
 
 impl<T> DqIterMut<T> {
+    // (std's ExactSizeIterator: the elements still to come, after next and next_back alike)
+    pub fn len(&self) -> usize {
+        self.n - self.i
+    }
+    pub fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.n - self.i, Some(self.n - self.i))
+    }
     pub fn next_back(&mut self) -> Option<&mut T> {
         if self.i < self.n {
             self.n -= 1;
