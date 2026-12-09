@@ -1261,18 +1261,34 @@ impl Cx<'_> {
         {
             return Some(rt);
         }
+        let infer_generic = !lt0.is_int() && super::p2_call::is_unsuffixed_int_lit(rhs);
         let mut found = None;
         for &id in cands {
             let sig = &self.prog.sigs[id as usize];
             let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else { continue };
-            if sig.is_generic() || self.prog.has_param(*pr) {
-                continue;
-            }
-            if (*ps == lt || *ps == lt0) && fits(*pr, rhs) {
-                if found.is_some_and(|f| f != *pr) {
+            let hint = if sig.is_generic() {
+                if !infer_generic || !pr.is_int() && !self.prog.has_param(*pr) {
+                    continue;
+                }
+                // A bound on the impl's receiver can rule out an otherwise matching integer RHS.
+                std::iter::once(lt).chain((lt0 != lt).then_some(lt0)).find_map(|lhs| {
+                    let mut solution = vec![None; sig.generics.len()];
+                    if !self.prog.match_ty_exact(*ps, lhs, &mut solution) || !self.prog.impl_sized_args_fit(id, &solution) {
+                        return None;
+                    }
+                    let args = solution.into_iter().collect::<Option<Vec<_>>>()?;
+                    let hint = self.prog.subst(*pr, &args);
+                    (hint.is_int() && self.prog.impl_bounds_hold(id, lhs)
+                        && self.prog.fn_pred_error(id, &args).is_none()).then_some(hint)
+                })
+            } else {
+                (!self.prog.has_param(*pr) && (*ps == lt || *ps == lt0) && fits(*pr, rhs)).then_some(*pr)
+            };
+            if let Some(hint) = hint {
+                if found.is_some_and(|prior| prior != hint) {
                     return None;
                 }
-                found = Some(*pr);
+                found = Some(hint);
             }
         }
         found

@@ -41,6 +41,23 @@ fn slices<T: PartialEq<U>, U>(a: &[T], b: &[U]) -> bool {
     *a == *b
 }
 
+trait Short {}
+trait Long {}
+struct Kind;
+impl Short for Kind {}
+
+struct Number<T>(u16, std::marker::PhantomData<T>);
+impl<T: Short> PartialEq<u16> for Number<T> {
+    fn eq(&self, rhs: &u16) -> bool {
+        self.0 == *rhs
+    }
+}
+impl<T: Long> PartialEq<u32> for Number<T> {
+    fn eq(&self, rhs: &u32) -> bool {
+        u32::from(self.0) == *rhs
+    }
+}
+
 fn main() {
     println!("{} {}", fixed(&A(1), &1u16), fixed(&A(1), &2u16));
     println!("{} {}", generic(&A(3), &3u16), generic(&A(3), &4u16));
@@ -50,4 +67,6 @@ fn main() {
     let y: V<u16> = V { v: vec![5, 6] };
     let z: V<u16> = V { v: vec![5] };
     println!("{} {} {}", x == y, x == z, x != z);
+    let number = Number::<Kind>(258, std::marker::PhantomData);
+    println!("{} {}", number == 258, number == 257);
 }
