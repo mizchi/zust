@@ -174,7 +174,6 @@ fn boxed_slice_at(src: &str, i: usize) -> bool {
     src[i + 3..].trim_start().strip_prefix('<').is_some_and(|rest| rest.trim_start().starts_with('['))
 }
 
-/// Whether an argument to a text method could be a collection of characters.
 /// Whether some `.split(..)` may take a separator that is not a char: `s.split("ab")`, and so in a macro's expansion,
 /// whose tokens are spaced (`part0 . split ("[{" )`, tracing-subscriber's directives in a `feature! { .. }`)
 fn may_split_by_str(src: &str) -> bool {
@@ -191,6 +190,7 @@ fn may_split_by_str(src: &str) -> bool {
     })
 }
 
+/// Whether an argument to a text method could be a collection of characters.
 fn may_use_char_set(src: &str, method: &str) -> bool {
     src.match_indices(method).any(|(i, name)| {
         if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
