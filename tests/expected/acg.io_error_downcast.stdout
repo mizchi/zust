@@ -1,0 +1,6 @@
+encoding EncodingError("bad utf-8")
+io other (InvalidData)
+io a message (InvalidData)
+io invalid data (InvalidData)
+plain encoding: x
+plain No such file or directory (os error 2)
