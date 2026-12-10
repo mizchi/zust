@@ -109,8 +109,8 @@ pub struct TraitDb {
     assoc_supers: FxMap<String, Vec<String>>,
     /// Defaulted associated types also participate in projection name lookup.
     default_assoc_types: FxSet<(String, String)>,
-    /// Lazily narrow projections of nominal types in large impl groups.
-    nominal_projections: OnceLock<FxMap<String, NominalProjections>>,
+    /// Lazily narrow goals on nominal types in large impl groups.
+    nominal_impls: OnceLock<FxMap<String, NominalImpls>>,
     pub clauses: FxMap<String, Vec<Clause>>,
     /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
     /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
@@ -139,10 +139,10 @@ pub struct TraitDb {
     pub static_traits: crate::fxhash::FxSet<String>,
 }
 
-const INDEX_PROJECTIONS_AFTER: usize = 16;
+const INDEX_IMPLS_AFTER: usize = 16;
 
 #[derive(Clone, Debug, Default)]
-struct NominalProjections {
+struct NominalImpls {
     by_base: FxMap<u32, Vec<usize>>,
     open: Vec<usize>,
 }
@@ -587,12 +587,12 @@ impl TraitDb {
         cx.normalize(t, name, tr, args)
     }
 
-    fn nominal_projection_indexes(&self, p: &Program) -> &FxMap<String, NominalProjections> {
-        self.nominal_projections.get_or_init(|| {
-            self.clauses.iter().filter(|(_, clauses)| clauses.len() > INDEX_PROJECTIONS_AFTER)
+    fn nominal_impl_indexes(&self, p: &Program) -> &FxMap<String, NominalImpls> {
+        self.nominal_impls.get_or_init(|| {
+            self.clauses.iter().filter(|(_, clauses)| clauses.len() > INDEX_IMPLS_AFTER)
                 .map(|(name, clauses)| {
-                    let mut index = NominalProjections::default();
-                    for (position, clause) in clauses.iter().enumerate().filter(|(_, clause)| !clause.assocs.is_empty()) {
+                    let mut index = NominalImpls::default();
+                    for (position, clause) in clauses.iter().enumerate() {
                         match clause.self_ty {
                             Some(Ty::Struct(sid)) if !p.is_placeholder(sid) => {
                                 index.by_base.entry(p.base_of(sid)).or_default().push(position);
@@ -640,6 +640,26 @@ impl TraitDb {
     /// Bar2<Ok = Self::Ok>` with `type Sibling = Foo2`): `Self` in b is the impl's self type, and its associated types
     /// are normalized by the solver. Some((projection, it, asked)) when a binding is another type (E0271)
     pub fn assoc_bound(&self, p: &Program, t: Ty, b: &str, declaration: Substitution<'_>, implementation: Substitution<'_>) -> (Ans, Option<(String, Ty, Ty)>) {
+        self.instantiated_bound(p, t, b, declaration, implementation, false)
+    }
+
+    /// Direct supertraits whose written arguments can be checked by the solver.
+    pub fn parameterized_supertraits(&self, child: &str) -> impl Iterator<Item = &str> {
+        self.assoc_supers.get(child).into_iter().flatten().filter_map(move |bound| {
+            if !bound.contains('<') || bound.contains('\'') {
+                return None;
+            }
+            let parent = trait_name(bound);
+            (parent != child && (self.user.contains(parent) || parent == "Iterator")).then_some(bound.as_str())
+        })
+    }
+
+    /// Prove the written supertrait with exact argument types after substituting Self and the impl's arguments.
+    pub fn supertrait_bound(&self, p: &Program, t: Ty, b: &str, declaration: Substitution<'_>, implementation: Substitution<'_>) -> (Ans, Option<(String, Ty, Ty)>) {
+        self.instantiated_bound(p, t, b, declaration, implementation, true)
+    }
+
+    fn instantiated_bound(&self, p: &Program, t: Ty, b: &str, declaration: Substitution<'_>, implementation: Substitution<'_>, strict: bool) -> (Ans, Option<(String, Ty, Ty)>) {
         if b == "Sized" {
             if p.maybe_unsized(t) {
                 return (Ans::No, None);
@@ -651,7 +671,7 @@ impl TraitDb {
         let (names, args) = declaration;
         let Some(pr) = pred_of(p, t, b, names) else { return (Ans::Overflow, None) };
         let search = Search { rigid_parameters: (!implementation.0.is_empty()).then_some(&implementation), ..Search::default() };
-        let cx = Cx { db: self, p, search, steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
+        let cx = Cx { db: self, p, search, steps: 0, strict, rigid_env: true, norm_depth: 0 };
         let singleton = [args.first().copied()];
         let slots = (args.len() > 1).then(|| args.iter().copied().map(Some).collect::<Vec<_>>());
         let sol = slots.as_deref().unwrap_or(&singleton);
@@ -674,9 +694,19 @@ impl TraitDb {
             }
         }
         w.eqs = eqs;
-        if self.user.contains(&w.tr) && w.eqs_read {
+        let local = self.user.contains(&w.tr);
+        let iterator = strict && !local && w.tr == "Iterator";
+        if (local || iterator) && w.eqs_read {
             for (n, x) in &w.eqs {
-                if let Some((u, owner)) = cx.normalize_binding(t, n, &w.tr, w.args.as_deref()) {
+                let actual = if local {
+                    cx.normalize_binding(t, n, &w.tr, w.args.as_deref())
+                } else if n == "Item" && p.implements(t, "Iterator") {
+                    p.normalize(t, "Iterator", n).filter(|&ty| ground(p, ty, 0))
+                        .map(|ty| (ty, BindingOwner::Written("Iterator")))
+                } else {
+                    None
+                };
+                if let Some((u, owner)) = actual {
                     if u != *x {
                         return (Ans::No, Some((owner.projection(p, t, n), u, *x)));
                     }
@@ -2379,8 +2409,19 @@ impl Cx<'_> {
             }
             self.search.stack.push(key);
         }
+        let (candidates, positions) = if let Ty::Struct(sid) = t
+            && cs.len() > INDEX_IMPLS_AFTER
+            && let Some(index) = self.db.nominal_impl_indexes(self.p).get(tr)
+            && index.open.is_empty()
+        {
+            // The nominal head determines which candidates can match. With open
+            // heads, keep the original order between them and nominal candidates.
+            (&[][..], index.by_base.get(&self.p.base_of(sid)).map_or(&[][..], Vec::as_slice))
+        } else {
+            (cs.as_slice(), &[][..])
+        };
         let mut r = Ans::No;
-        for c in cs {
+        for c in candidates.iter().chain(positions.iter().map(|&index| &cs[index])) {
             r = r.or(self.candidate(fuel, c, t, args));
             if r == Ans::Yes {
                 break;
@@ -2745,8 +2786,8 @@ impl Cx<'_> {
         }
         let qualified = tr.and_then(|name| self.db.clauses.get(name));
         if let (Some(clauses), Some(tr), Ty::Struct(sid)) = (qualified, tr, t)
-            && clauses.len() > INDEX_PROJECTIONS_AFTER
-            && let Some(index) = self.db.nominal_projection_indexes(self.p).get(tr)
+            && clauses.len() > INDEX_IMPLS_AFTER
+            && let Some(index) = self.db.nominal_impl_indexes(self.p).get(tr)
         {
             let candidates = index.by_base.get(&self.p.base_of(sid)).into_iter().flatten()
                 .chain(&index.open).map(|&position| &clauses[position]);
@@ -3368,14 +3409,14 @@ mod tests {
 
     #[test]
     fn indexed_projections_preserve_generic_and_blanket_impls() {
-        use super::{INDEX_PROJECTIONS_AFTER, TySyn};
+        use super::{INDEX_IMPLS_AFTER, TySyn};
 
         let mut source = String::from("trait Projected { type Output; }
             trait Marker {} struct Open; impl Marker for Open {}
             impl<T: Marker> Projected for T { type Output = bool; }
             struct Wrapped<T>(T);
             impl<T> Projected for Wrapped<T> { type Output = T; }");
-        for i in 0..=INDEX_PROJECTIONS_AFTER {
+        for i in 0..=INDEX_IMPLS_AFTER {
             source.push_str(&format!("struct Other{i}; impl Projected for Other{i} {{ type Output = u8; }}"));
         }
         let p = program(&source);
