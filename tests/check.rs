@@ -8534,3 +8534,24 @@ fn main() {
     let diagnostics = check(&source.replace("let g: f32", "let g: char"));
     assert!(!diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+/// A struct literal through an alias to an instance whose arguments do not meet the struct's bounds is E0277 at the
+/// path, as rustc says (structs/struct-path-alias-bounds.rs)
+#[test]
+fn alias_instance_literal_checks_the_struct_bounds() {
+    let source = r#"
+struct S<T: Clone> { a: T }
+struct NoClone;
+type A = S<NoClone>;
+fn main() {
+    let s = A { a: NoClone };
+}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 6, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("the trait bound `NoClone: Clone` is not satisfied"), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("struct NoClone;", "#[derive(Clone)]\nstruct NoClone;"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

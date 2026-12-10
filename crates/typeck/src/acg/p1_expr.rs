@@ -4226,8 +4226,26 @@ impl Cx<'_> {
         // `type Vector3f = Vector3<f32>`: the struct, with the alias's arguments as written ones)
         let found = match found {
             None if !to_projection && let Some(s) = self.alias_struct_instance(path) => {
-                written = Some(self.prog.structs[s as usize].args.iter().map(|&a| Some(a)).collect());
-                Some(self.prog.base_of(s))
+                // (the struct's bounds of what the alias gives its parameters, `type A = S<NoClone>` with `struct S<T:
+                // Clone>`: E0277 at the path (structs/struct-path-alias-bounds.rs); a std trait only for the types
+                // `implements` judges exactly, scalars and structs of no parameters)
+                let prog = self.prog;
+                let sd = &prog.structs[s as usize];
+                for (k, tr) in prog.adt_trait_bounds.get(&prog.base_of(s)).into_iter().flatten() {
+                    let Some(&a) = sd.args.get(*k) else { continue };
+                    let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit)
+                        || matches!(a, Ty::Struct(x) if prog.structs[x as usize].base.is_none() && prog.structs[x as usize].generics.is_empty());
+                    let unmet = if prog.tdb.user.contains(tr.as_str()) {
+                        prog.tdb.holds(prog, a, tr) == crate::traits::Ans::No
+                    } else {
+                        judged && !prog.implements(a, tr)
+                    };
+                    if unmet {
+                        return Err(self.at(path.pos, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", prog.tn(a))));
+                    }
+                }
+                written = Some(sd.args.iter().map(|&a| Some(a)).collect());
+                Some(prog.base_of(s))
             }
             found => found,
         };
