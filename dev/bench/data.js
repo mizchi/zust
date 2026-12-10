@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796928990824,
+  "lastUpdate": 1796929001094,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -258712,6 +258712,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 254.91,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c1a4a10e96e0da975f74b75d96f2355903dc8459",
+          "message": "Merge pull request #1693: Diagnose ambiguous trait calls before selecting an impl\n\nDiagnose ambiguous trait calls before selecting an impl",
+          "timestamp": "2026-12-11T03:45:30+09:00",
+          "tree_id": "69c18e2fdd4c66e38cf4607be0bc81f3b03ff5c6",
+          "url": "https://github.com/mizchi/zust/commit/c1a4a10e96e0da975f74b75d96f2355903dc8459"
+        },
+        "date": 1796929000003,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.862,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.559,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.222,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 32.284,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.987,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.768,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.666,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 464.045,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 270.906,
             "unit": "MiB"
           }
         ]
