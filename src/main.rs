@@ -190,6 +190,10 @@ fn main() {
             // (the file as written was looked at for that: Session::cfg_checked)
             s.cfg_checked = true;
         }
+        // (where the other files are: an error in a macro's body there stays at the call)
+        if map.files.len() > 1 {
+            s.file_segs = map.segs.clone();
+        }
         let diags = s.check(&src);
         for d in &diags {
             // (a line of the root file: its line there (a `#[macro_use] mod` is inlined where it is declared); one of

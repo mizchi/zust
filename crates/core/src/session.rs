@@ -1139,6 +1139,13 @@ pub struct Session {
     pub cfg_checked: bool,
     /// In a `check`: its analysis adds const_check_item
     checking: bool,
+    /// In a check of a source with `macro_rules!` macros of its own: the key of the text its analysis read, for the
+    /// places of errors in their expansions (expansion_locations)
+    front_key: Option<Key>,
+    /// In a check of a crate of several files: the files' lines in the combined source (SrcMap::segs). An error in a
+    /// macro's body in another file than the root is not placed there (main reports a line of another file as it is in
+    /// the combined source)
+    pub file_segs: Vec<(u32, u32, u32)>,
     /// The lines of the constants that the check's const_check_item reads, in its order
     const_lines: Vec<usize>,
     /// and where their initializers are (ConstPlace), for an error's place in one
@@ -1202,7 +1209,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1307,8 +1314,90 @@ impl Session {
         crate::prep::moved_lines(renamed.as_deref().unwrap_or(src0), &crates, Some(&cfg))
     }
 
+    /// The crates and the configuration analyze prepares src0 (configured) with
+    fn front_config(&self, src0: &str) -> (Vec<String>, crate::cfg::CfgSet) {
+        let mut crates = self.ctx.deps.clone();
+        crates.extend(self.ctx.lib.iter().cloned());
+        crates.extend(self.ctx.externs.iter().cloned());
+        let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        cfg.edition = self.edition();
+        cfg.test_harness |= self.ctx.test_harness;
+        if self.ctx.standalone_path && crate::macros::may_use_file_macro(src0) {
+            cfg.source_files = Some(self.ctx.map.source_files(true).into_boxed_slice());
+        }
+        if src0.contains("module_path") && self.ctx.own_lines == 0 {
+            let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
+            cfg.crate_name = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
+                .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
+        }
+        (crates, cfg)
+    }
+
+    /// The text the last check's analysis read, prepared again with the places in the source of the tokens the
+    /// expansions of the program's own `macro_rules!` macros emit (MacroSpans::with_locations). Only for a check's
+    /// errors, so a check without any pays nothing; None when the text is not the one the analysis read
+    #[cold]
+    fn expansion_locations(&self, src0: &str) -> Option<(String, crate::macro_spans::MacroSpans)> {
+        let key = self.front_key?;
+        let stripped;
+        let src0 = if self.ctx.map.inputs.is_empty() {
+            match crate::cfg::strip_configured(src0, &self.opts.cfg_with(&self.opts.features), &mut vec![]) {
+                Some(t) => {
+                    stripped = t;
+                    stripped.as_str()
+                }
+                None => src0,
+            }
+        } else {
+            src0
+        };
+        let (crates, cfg) = self.front_config(src0);
+        let mut spans = expansion_contexts(&self.ctx.map).map_or_else(|| crate::macro_spans::MacroSpans::new(self.edition()), crate::macro_spans::MacroSpans::contexts_only)
+            .with_locations();
+        let (text, ..) = with_prelude_with_spans(src0, &crates, &mut vec![], Some(&cfg), &mut FrontMemo::default(), Some(&mut spans)).ok()?;
+        let mut h = KeyHasher::new();
+        h.add(text.as_str());
+        (h.finish() == key && spans.has_proc_locations()).then_some((text, spans))
+    }
+
+    /// The check's diagnostics at tokens of the program's own macros' expansions, at those tokens' places in the source
+    /// (place_in_expansion): whether each one was placed so. One in an item moved out of a fn body (past the program's
+    /// lines) only when `hoisted` says it holds there; none in a line of another file than the root (file_segs)
+    #[cold]
+    fn place_in_expansions(&self, src0: &str, diags: &mut [Diagnostic], hoisted: &dyn Fn(&str) -> bool) -> Vec<bool> {
+        let mut placed = vec![false; diags.len()];
+        if diags.is_empty() || self.front_key.is_none() {
+            return placed;
+        }
+        let user_lines = src0.bytes().filter(|&c| c == b'\n').count() + 1;
+        // (an expansion is on the line of its call: none is on a line without a `!`, nor where an item moved out of a
+        // fn body does not hold. No expansion again for those)
+        let candidate = |d: &Diagnostic| {
+            if d.line > user_lines {
+                hoisted(&d.msg)
+            } else {
+                src0.split('\n').nth(d.line.wrapping_sub(1)).is_some_and(|row| row.contains('!'))
+            }
+        };
+        if !diags.iter().any(candidate) {
+            return placed;
+        }
+        let Some((text, spans)) = self.expansion_locations(src0) else { return placed };
+        for (d, placed) in diags.iter_mut().zip(&mut placed) {
+            if candidate(d)
+                && let Some((line, col)) = place_in_expansion(&text, &spans, d.line, d.col, &d.msg)
+                && self.file_segs.iter().rfind(|&&(first, ..)| first as usize <= line).is_none_or(|&(_, file, _)| file == 0)
+            {
+                (d.line, d.col) = (line, col);
+                *placed = true;
+            }
+        }
+        placed
+    }
+
     /// 要約はアイテムのハッシュで引く
     pub fn analyze(&mut self, src0: &str) -> R<Analysis> {
+        self.front_key = None;
         // (closures' captures by edition: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(self.edition() >= 2021));
         let mut externs = std::mem::take(&mut self.externs);
@@ -1347,21 +1436,8 @@ impl Session {
         };
         let archive = !self.checking && !self.opts.test && self.opts.module_writer.is_none()
             && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && native_archive(src0);
-        let mut crates = self.ctx.deps.clone();
-        crates.extend(self.ctx.lib.iter().cloned());
-        crates.extend(self.ctx.externs.iter().cloned());
+        let (crates, cfg) = self.front_config(src0);
         let mut fix = vec![];
-        let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
-        cfg.edition = self.edition();
-        cfg.test_harness |= self.ctx.test_harness;
-        if self.ctx.standalone_path && crate::macros::may_use_file_macro(src0) {
-            cfg.source_files = Some(self.ctx.map.source_files(true).into_boxed_slice());
-        }
-        if src0.contains("module_path") && self.ctx.own_lines == 0 {
-            let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
-            cfg.crate_name = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
-                .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
-        }
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));
         crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take());
@@ -1371,6 +1447,11 @@ impl Session {
         let mut macro_spans = expansion_contexts(&self.ctx.map).map(crate::macro_spans::MacroSpans::contexts_only);
         let (mut src, mut items, mut user, prelude_line0) =
             with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut())?;
+        if self.checking && src0.contains("macro_rules") {
+            let mut h = KeyHasher::new();
+            h.add(src.as_str());
+            self.front_key = Some(h.finish());
+        }
         let macro_spans_key = macro_spans.as_ref().map_or(0, |spans| {
             let mut h = KeyHasher::new();
             h.add(spans);
@@ -16916,6 +16997,44 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str, edition: u16) -> O
     None
 }
 
+/// A diagnostic at line:col (one-based, in characters) of the text a check read, when a local macro's expansion emitted
+/// the token there: where rustc reports it. A token of the macro's body is at its place in the definition, one of the
+/// call's arguments at its place in the call; but an error that does not name an unresolved name begins at the `$x`
+/// the argument was substituted for when rustc's span begins there (MacroSpans::occurrence: an ident or path
+/// fragment, or the start of an expression the body goes on with).
+/// None (the diagnostic stays at the call) for a place zustc does not know as rustc's: a line's (column 1), a parse
+/// error's at the token it stopped at (`.. (found `x`)`: rustc parses an argument's fragment where the macro is
+/// called, zustc the text the expansion gives), a type zustc could not infer, and an unused `#[must_use]` value (rustc
+/// reports that at the call)
+fn place_in_expansion(text: &str, spans: &crate::macro_spans::MacroSpans, line: usize, col: usize, msg: &str) -> Option<(usize, usize)> {
+    if col <= 1 || msg.contains(" (found `") || msg.starts_with("cannot infer ") || msg.contains("that must be used") {
+        return None;
+    }
+    let start = match line {
+        0 => return None,
+        1 => 0,
+        _ => text.match_indices('\n').nth(line - 2)?.0 + 1,
+    };
+    let row = &text[start..];
+    let row = &row[..row.find('\n').unwrap_or(row.len())];
+    let (byte, _) = row.char_indices().nth(col - 1)?;
+    let offset = start + byte;
+    let unresolved = ["cannot find ", "failed to resolve", "unresolved ", "use of undeclared "].iter().any(|m| msg.starts_with(m));
+    if let Some((line, col)) = spans.occurrence(offset).filter(|_| !unresolved).or_else(|| spans.proc_location(offset)) {
+        return Some((line as usize, col as usize + 1));
+    }
+    // (a place in a token or just past it, `const A = ..` missing its type after `A`: as far into the token's place,
+    // which the expansion copied as written)
+    let tokens = crate::lexer::tokenize(row.as_bytes());
+    let k = tokens.partition_point(|&(_, token_start, _)| token_start <= byte).checked_sub(1)?;
+    let (_, token_start, token_end) = tokens[k];
+    if byte > token_end {
+        return None;
+    }
+    let (line, col) = spans.proc_location(start + token_start)?;
+    Some((line as usize, col as usize + 1 + row[token_start..byte].chars().count()))
+}
+
 /// When (line, col) of src is a macro call (`name!(..)`), the place of the name n in its arguments. Read by tokens, so
 /// a delimiter or the name inside a literal or a comment does not count. None when the program's definition of the
 /// macro writes n itself (`($unused:ident) => { x }`): the name may come from its body, and stays at the call
@@ -17020,7 +17139,13 @@ impl Session {
         let mut a = match r {
             Ok(a) => a,
             Err(e) => {
-                let d = Diagnostic::parse(&self.analysis_error_location(src, diff_marker_first(src, e)));
+                let e = diff_marker_first(src, e);
+                let mut placed = Diagnostic::parse(&e);
+                let d = if self.place_in_expansions(src, std::slice::from_mut(&mut placed), &hoisted_err_holds)[0] {
+                    placed
+                } else {
+                    Diagnostic::parse(&self.analysis_error_location(src, e))
+                };
                 // (a std collection named with no `use` of it, at an earlier line: rustc reports it first)
                 if let Some(u) = undeclared_std_collection(src).map(|u| Diagnostic::parse(&u)).filter(|u| (u.line, u.col) < (d.line, d.col)) {
                     return vec![u, d];
@@ -17319,9 +17444,10 @@ impl Session {
             errs.extend(a.late_err.clone());
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
+        let placed = self.place_in_expansions(src, &mut d, &|m| acg::borrow_check_error(m) || hoisted_check_err_holds(m));
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
         // at the argument, as rustc)
-        for x in d.iter_mut() {
+        for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
             if let Some(n) = x.msg.strip_prefix("cannot find value `").and_then(|r| r.split('`').next()) {
                 if let Some((l, c)) = macro_arg_at(src, x.line, x.col, n) {
                     x.line = l;

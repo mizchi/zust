@@ -5478,9 +5478,9 @@ fn a_name_a_macro_argument_writes_is_reported_at_the_argument() {
     // (by tokens: a `)` in a string argument closes nothing)
     let d = s.check("macro_rules! m { ($s:literal, $id:ident) => { $id } }\nfn main() {\n    m!(\")\",\n        x\n    );\n}\n");
     assert_eq!(d.first().map(|d| (d.line, d.col)), Some((4, 9)), "{d:?}");
-    // (a name the definition writes itself may come from its body: it stays at the call)
+    // (a name the definition writes itself: in its body, as rustc reports it)
     let d = s.check("macro_rules! m {\n    ($unused:ident) => { x };\n}\nfn main() {\n    m!(\n        x\n    );\n}\n");
-    assert_eq!(d.first().map(|d| (d.line, d.col)), Some((5, 5)), "{d:?}");
+    assert_eq!(d.first().map(|d| (d.line, d.col)), Some((2, 26)), "{d:?}");
 }
 
 #[test]
