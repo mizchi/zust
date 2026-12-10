@@ -19054,7 +19054,64 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 }))
             })
         });
-        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result) {
+        let checks_projection_return = || {
+            let Ty::Param(result) = sig.ret else { return false };
+            if !calls_bound || sig.impl_of.is_some() || sig.trait_of.is_some() || sig.impl_trait.is_some()
+                || made.contains_key(&(id as u32))
+                || !body.contains("return") && !body.trim_end().trim_end_matches('}').trim_end().ends_with(')')
+            {
+                return false;
+            }
+            let Some((result, _)) = sig.generics.get(result as usize) else { return false };
+            let mut methods = Vec::new();
+            for bound in sig.generics.iter().flat_map(|(_, bounds)| bounds) {
+                let tr = bound.split('<').next().unwrap_or(bound).trim();
+                if !p.tdb.user.contains(tr) {
+                    continue;
+                }
+                for &method in p.traits.get(tr).into_iter().flatten() {
+                    let sig = &p.sigs[method as usize];
+                    let Ty::Assoc(assoc) = sig.ret else { continue };
+                    let Some(name) = p.names[method as usize].rsplit("::").next() else { continue };
+                    if !sig.has_self || !calls_spaced_method(name) {
+                        continue;
+                    }
+                    let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+                    if owner.is_none_or(|owner| owner == tr) && bound.contains('=')
+                        && crate::ast_summary::assoc_bindings(bound).iter().any(|(name, ty)| {
+                            name == member && matches!(ty, crate::types::TySyn::Named(ty) if ty == result)
+                        })
+                    {
+                        continue;
+                    }
+                    methods.push(name);
+                }
+            }
+            if methods.is_empty() {
+                return false;
+            }
+            let Ok(function) = fn_ast(a, id as u32) else { return false };
+            fn method_name(expr: &Expr) -> Option<&str> {
+                match expr {
+                    Expr::Paren(value) => method_name(value),
+                    Expr::MethodCall(_, name, ..) => Some(name),
+                    Expr::Call(callee, _) if let Expr::Path(_, path) = &**callee && path.segs.len() > 1 => {
+                        path.segs.last().map(|seg| seg.name.as_str())
+                    }
+                    _ => None,
+                }
+            }
+            let stmts = &function.block.stmts;
+            stmts.iter().enumerate().any(|(i, stmt)| {
+                let expr = match stmt {
+                    Stmt::Expr(Expr::Return(Some(expr), _), _) => &**expr,
+                    Stmt::Expr(expr, false) if i + 1 == stmts.len() => expr,
+                    _ => return false,
+                };
+                method_name(expr).is_some_and(|name| methods.contains(&name))
+            })
+        };
+        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_projection_return()) {
             if !skipped && !wanted() {
                 continue;
             }

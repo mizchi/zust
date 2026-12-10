@@ -9149,6 +9149,7 @@ compile-fail	trait-bounds/mismatch-fn-trait.rs
 compile-fail	trait-bounds/negative-bound-not-supported-58857.rs
 compile-fail	trait-bounds/ownership-mismatch-on-arg.rs
 compile-fail	trait-bounds/projection-predicate-not-satisfied-69455.rs
+compile-fail	trait-bounds/restrict-assoc-type-of-generic-bound.rs
 compile-fail	trait-bounds/sort-missing-ord-bound.rs
 compile-fail	trait-bounds/suggest-maybe-sized-bound.rs
 compile-fail	trait-bounds/super-assoc-mismatch.rs

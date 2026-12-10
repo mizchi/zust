@@ -1941,6 +1941,20 @@ fn opaque_arguments_keep_their_relaxed_sized_bound() {
 }
 
 #[test]
+fn generic_returns_compare_a_bound_methods_associated_result() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "trait Output { type Value; fn get(self) -> Self::Value; }\n";
+    for expr in ["t.get()", "Output::get(t)"] {
+        let source = format!("{prefix}fn f<T: Output, R>(t: T) -> R {{\n    return {expr};\n}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("<T as Output>::Value") && d.msg.ends_with("(E0308)")), "{source}\n{diagnostics:?}");
+        let source = source.replace("T: Output, R", "T: Output<Value = R>, R");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn associated_types_are_sized_unless_relaxed() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     for value in ["[u8]", "dyn Marker", "Wrapper<[u8]>"] {
