@@ -963,7 +963,10 @@ pub fn unrenamed(name: &str) -> &str {
     name
 }
 
-/// The name a struct / enum / trait / union item defines (from its first identifiers: `pub struct Name`)
+/// The name a struct / enum / trait / union item defines (from its first identifiers: `pub struct Name`), or a type
+/// alias (`type Range = std::ops::Range<usize>;`, whose name the program's other items would otherwise take as the
+/// prelude's struct). Not an alias named as an associated type of std's traits (`type Output = ..;` beside an impl
+/// of Add would rename the impl's), nor `Result`, which the program builder keeps beside the prelude's enum
 fn type_def_name<'a>(src: &'a str, it: &SrcItem) -> Option<&'a str> {
     if !matches!(it.kind, ItemKind::Normal | ItemKind::TraitHeader) {
         return None;
@@ -971,10 +974,16 @@ fn type_def_name<'a>(src: &'a str, it: &SrcItem) -> Option<&'a str> {
     // (past the attributes and the visibility, however many words they have: `#[derive(Clone, Debug)] pub(crate)
     // struct Iter` is 6 words before its name; another item's keyword first means it defines no type)
     let mut ids = it.idents.iter().map(|&(a, b)| &src[a as usize..b as usize]);
-    let is_ty = |w: &str| matches!(w, "struct" | "enum" | "trait" | "union");
-    let other = |w: &str| matches!(w, "fn" | "impl" | "mod" | "const" | "static" | "type" | "use" | "macro_rules" | "extern");
-    ids.find(|w| is_ty(w) || other(w)).filter(|w| is_ty(w))?;
-    ids.next()
+    let is_ty = |w: &str| matches!(w, "struct" | "enum" | "trait" | "union" | "type");
+    let other = |w: &str| matches!(w, "fn" | "impl" | "mod" | "const" | "static" | "use" | "macro_rules" | "extern");
+    let kw = ids.find(|w| is_ty(w) || other(w)).filter(|w| is_ty(w))?;
+    let name = ids.next()?;
+    (kw != "type" || !is_assoc_name_or_result(name)).then_some(name)
+}
+
+/// An associated type's name of std's traits, or `Result`: a type alias of the name is not renamed (type_def_name)
+fn is_assoc_name_or_result(w: &str) -> bool {
+    matches!(w, "Output" | "Item" | "Target" | "Error" | "Err" | "IntoIter" | "Owned" | "Result")
 }
 
 /// The names the prelude gives a struct / enum / trait / union (build.rs lists them)
@@ -1011,7 +1020,7 @@ pub(crate) fn rename_user_collisions_with_spans(
     let toks = crate::lexer::tokenize(b);
     let defined: Vec<&str> = toks
         .windows(2)
-        .filter(|w| w[0].0 == 0 && w[1].0 == 0 && matches!(&src[w[0].1..w[0].2], "struct" | "enum" | "trait" | "union"))
+        .filter(|w| w[0].0 == 0 && w[1].0 == 0 && matches!(&src[w[0].1..w[0].2], "struct" | "enum" | "trait" | "union" | "type"))
         .map(|w| &src[w[1].1..w[1].2])
         .filter(|w| hit.contains(w))
         .collect();
@@ -4641,9 +4650,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // String < (sort / max and so on)
                 || (name.as_deref() == Some("__exr_str_cmp")
                     && (need.contains("sort") || need.contains("String") || need.contains("max") || need.contains("min")))
-                // A range may be used as a value (`(0..n).map(..)`)
+                // A range may be used as a value (`(0..n).map(..)`; `let r = 0..1; r.start`, which needs no
+                // Iterator: a `..` anywhere counts)
                 || (matches!(name.as_deref(), Some("Range") | Some("RangeInclusive"))
-                    && need.contains("Iterator"))
+                    && (need.contains("Iterator") || sc.has("..")))
                 || (matches!(name.as_deref(), Some(BOX_FREE) | Some(DROP_GLUE))
                     && (need.contains("Box") || need.contains("Drop")))
                 || (name.as_deref().is_some_and(|n| n.starts_with("__exr_fnptr") || n.starts_with("__exr_fnref"))

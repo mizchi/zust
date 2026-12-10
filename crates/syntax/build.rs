@@ -119,8 +119,13 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
         if !matches!(it.kind, lexer::ItemKind::Normal | lexer::ItemKind::TraitHeader) {
             continue;
         }
-        let mut ids = it.idents.iter().take(6).map(|&(a, b)| &src[a as usize..b as usize]);
-        if ids.any(|w| matches!(w, "struct" | "enum" | "trait" | "union")) {
+        // (past the attributes, however many words they have: `#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd,
+        // Ord, Hash)] pub enum Option` is 11 words before its name; another item's keyword first means it defines no
+        // type, as prelude::type_def_name reads a program's)
+        let mut ids = it.idents.iter().map(|&(a, b)| &src[a as usize..b as usize]);
+        let is_ty = |w: &str| matches!(w, "struct" | "enum" | "trait" | "union");
+        let other = |w: &str| matches!(w, "fn" | "impl" | "mod" | "const" | "static" | "type" | "use" | "macro_rules" | "extern");
+        if ids.find(|w| is_ty(w) || other(w)).is_some_and(is_ty) {
             if let Some(n) = ids.next() {
                 write!(out, "{n:?},").unwrap();
             }

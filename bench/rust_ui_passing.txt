@@ -115,6 +115,7 @@ run-pass	array-slice-vec/slice_binary_search.rs
 check-pass	array-slice-vec/slice_is_sorted_by_borrow.rs
 compile-fail	array-slice-vec/subslice-only-once-semantic-restriction.rs
 check-pass	array-slice-vec/subslice-range-return-ref.rs
+compile-fail	array-slice-vec/suggest-array-length.rs
 run-pass	array-slice-vec/variance-vec-covariant.rs
 run-pass	array-slice-vec/vec-dst.rs
 run-pass	array-slice-vec/vec-fixed-length.rs
@@ -847,6 +848,7 @@ run-pass	binding/match-phi.rs
 run-pass	binding/match-pipe-binding.rs
 run-pass	binding/match-range-infer.rs
 run-pass	binding/match-range-static.rs
+run-pass	binding/match-range.rs
 run-pass	binding/match-reassign.rs
 run-pass	binding/match-ref-binding-in-guard-3256.rs
 run-pass	binding/match-ref-binding-mut-option.rs
@@ -2485,6 +2487,7 @@ compile-fail	consts/issue-91434.rs
 compile-fail	consts/issue-91560.rs
 check-pass	consts/issue-94371.rs
 run-pass	consts/issue-broken-mir.rs
+build-pass	consts/large-zst-array-77062.rs
 check-pass	consts/let-irrefutable-pattern-ice-120337.rs
 run-pass	consts/load-preserves-partial-init.rs
 compile-fail	consts/local-var-in-associated-const.rs
@@ -2881,6 +2884,7 @@ compile-fail	dst/dst-sized-trait-param.rs
 run-pass	dst/dst-struct-sole.rs
 run-pass	dst/dst-struct.rs
 run-pass	dst/dst-trait.rs
+compile-fail	dst/dyn-fn-type-in-generic-enum.rs
 compile-fail	dst/issue-90528-unsizing-not-suggestion-110063.rs
 compile-fail	dst/issue-90528-unsizing-suggestion-1.rs
 compile-fail	dst/issue-90528-unsizing-suggestion-2.rs
@@ -3883,6 +3887,7 @@ compile-fail	generics/unused-type-and-lifetime-param.rs
 check-pass	generics/unused-type-parameter-regression-36075.rs
 compile-fail	generics/wrong-number-of-args-in-macro.rs
 compile-fail	generics/wrong-number-of-args.rs
+compile-fail	half-open-range-patterns/exclusive_range_pattern_syntax_collision3.rs
 compile-fail	half-open-range-patterns/feature-gate-half-open-range-patterns-in-slices.rs
 compile-fail	half-open-range-patterns/half-open-range-pats-bad-types.rs
 compile-fail	half-open-range-patterns/half-open-range-pats-exhaustive-fail.rs
@@ -5203,6 +5208,7 @@ check-pass	lint/unused/must-use-block-expr.rs
 check-pass	lint/unused/must-use-box-from-raw.rs
 check-pass	lint/unused/must-use-macros.rs
 check-pass	lint/unused/must-use-ops.rs
+compile-fail	lint/unused/must_use-array.rs
 compile-fail	lint/unused/must_use-pin.rs
 compile-fail	lint/unused/must_use-trait.rs
 compile-fail	lint/unused/must_use-unit.rs
@@ -5823,6 +5829,7 @@ compile-fail	mismatched_types/numeric-literal-cast.rs
 compile-fail	mismatched_types/recovered-block.rs
 compile-fail	mismatched_types/ref-pat-suggestions.rs
 compile-fail	mismatched_types/show_module.rs
+compile-fail	mismatched_types/similar_paths.rs
 compile-fail	mismatched_types/starts-with-stringify-type-mismatch-48364.rs
 compile-fail	mismatched_types/string-clone-mismatch-61106.rs
 compile-fail	mismatched_types/suggest-adding-or-removing-ref-for-binding-pattern.rs
@@ -5884,6 +5891,7 @@ compile-fail	modules/super-at-crate-root.rs
 run-pass	modules/use-keyword-reexport-type-alias.rs
 run-pass	modules/use-statement-duplicate-check-7663.rs
 compile-fail	moves/arc-consumed-in-looped-closure.rs
+compile-fail	moves/assign-value-after-at-pattern-issue-145564.rs
 compile-fail	moves/borrow-closures-instead-of-move.rs
 compile-fail	moves/do-not-suggest-removing-wrong-ref-pattern-issue-132806.rs
 compile-fail	moves/invalid-suggestions-destructuring-assignment-drop.rs
@@ -6066,6 +6074,7 @@ compile-fail	nll/issue-51191.rs
 compile-fail	nll/issue-51244.rs
 compile-fail	nll/issue-51268.rs
 check-pass	nll/issue-51351.rs
+compile-fail	nll/issue-51512.rs
 check-pass	nll/issue-51770.rs
 run-pass	nll/issue-52057.rs
 compile-fail	nll/issue-52059-report-when-borrow-and-drop-conflict.rs
@@ -6761,6 +6770,7 @@ compile-fail	parser/issues/issue-70549-resolve-after-recovered-self-ctor.rs
 compile-fail	parser/issues/issue-70552-ascription-in-parens-after-call.rs
 compile-fail	parser/issues/issue-70583-block-is-empty-1.rs
 compile-fail	parser/issues/issue-70583-block-is-empty-2.rs
+run-pass	parser/issues/issue-7222.rs
 compile-fail	parser/issues/issue-72253.rs
 compile-fail	parser/issues/issue-72373.rs
 compile-fail	parser/issues/issue-73568-lifetime-after-mut.rs
@@ -7225,6 +7235,7 @@ compile-fail	pattern/bindings-after-at/borrowck-pat-by-move-and-ref-inverse-prom
 compile-fail	pattern/bindings-after-at/borrowck-pat-by-move-and-ref-inverse.rs
 compile-fail	pattern/bindings-after-at/borrowck-pat-by-move-and-ref.rs
 check-pass	pattern/bindings-after-at/borrowck-pat-ref-both-sides.rs
+compile-fail	pattern/bindings-after-at/borrowck-pat-ref-mut-and-ref.rs
 compile-fail	pattern/bindings-after-at/borrowck-pat-ref-mut-twice.rs
 compile-fail	pattern/bindings-after-at/copy-and-move-mixed.rs
 compile-fail	pattern/bindings-after-at/default-binding-modes-both-sides-independent.rs
@@ -7337,9 +7348,11 @@ run-pass	pattern/slice-pattern-recursion-15104.rs
 check-pass	pattern/slice-patterns-nested.rs
 compile-fail	pattern/static-binding-shadow-16149.rs
 compile-fail	pattern/string-match-as-str-suggestion.rs
+compile-fail	pattern/struct-field-duplicate-binding-15260.rs
 compile-fail	pattern/struct-mismatch-destructure-14541.rs
 compile-fail	pattern/struct-parser-recovery-issue-126344.rs
 run-pass	pattern/struct-pattern-in-fn-arg.rs
+compile-fail	pattern/struct-pattern-nonexistent-field.rs
 compile-fail	pattern/struct-pattern-on-non-struct-resolve-error.rs
 compile-fail	pattern/struct-pattern-with-missing-fields-resolve-error.rs
 compile-fail	pattern/struct-variant-as-tuple-variant.rs
@@ -7538,6 +7551,7 @@ compile-fail	range/impossible_range.rs
 run-pass	range/inclusive-range-in-closure.rs
 compile-fail	range/issue-54505-no-literals.rs
 compile-fail	range/issue-54505.rs
+compile-fail	range/issue-73553-misinterp-range-literal.rs
 compile-fail	range/misleading-field-access-hint.rs
 compile-fail	range/range-1.rs
 run-pass	range/range-implement-clone.rs
@@ -9853,6 +9867,7 @@ compile-fail	typeck/issue-91328.rs
 compile-fail	typeck/issue-91450-inner-ty-error.rs
 check-pass	typeck/issue-91633.rs
 compile-fail	typeck/issue-93486.rs
+compile-fail	typeck/issue-96530.rs
 compile-fail	typeck/issue-96738.rs
 compile-fail	typeck/issue-98260.rs
 compile-fail	typeck/issue-98982.rs

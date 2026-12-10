@@ -7036,6 +7036,17 @@ impl Cx<'_> {
                     self.bk_direct_part(x, et(i), out);
                 }
             }
+            // (a range of its ends, the prelude's Range / RangeInclusive struct: `&a..&b` at a block's tail holds
+            // both loans, as `Range { start: &a, end: &b }` does)
+            Expr::Range(lo, hi, _) => {
+                let want = match self.peek(e) {
+                    Some(Ty::Struct(sid)) => self.prog.structs[sid as usize].fields.first().map(|f| f.1),
+                    _ => None,
+                };
+                for x in lo.iter().chain(hi.iter()) {
+                    self.bk_direct_part(x, want, out);
+                }
+            }
             // (an element coerced as the Array arm's: `[&x; 1]` of x a reference)
             Expr::Repeat(x, _) => {
                 let want = match self.peek(e) {
