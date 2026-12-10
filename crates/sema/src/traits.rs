@@ -717,6 +717,14 @@ impl TraitDb {
         cx.normalize(t, name, tr, args)
     }
 
+    /// Resolve an associated type binding for inference, including one declared by a supertrait.
+    #[cold]
+    pub fn infer_binding(&self, p: &Program, t: Ty, tr: &str, name: &str, args: &[Ty]) -> Option<Ty> {
+        let search = Search { expand_trait_defaults: true, ..Search::default() };
+        let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.normalize_binding(t, name, tr, Some(args)).map(|(value, _)| value)
+    }
+
     fn nominal_impl_indexes(&self, p: &Program) -> &FxMap<String, NominalImpls> {
         self.nominal_impls.get_or_init(|| {
             self.clauses.iter().filter(|(_, clauses)| clauses.len() > INDEX_IMPLS_AFTER)

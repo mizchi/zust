@@ -1187,6 +1187,27 @@ impl Solver<'_> {
                         }
                     }
                 }
+                let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
+                if self.prog.tdb.user.contains(tr) && self.known_in_full(v, 0)
+                    && let Some(subject) = self.resolve(v)
+                    && !self.prog.holds_placeholder(subject, 0) && !matches!(subject, Ty::Dyn(_))
+                {
+                    let Some((_, arguments)) = crate::ast_summary::bound_args(b) else { continue };
+                    let Some(args) = arguments.iter().map(|argument| {
+                        let written = self.prog.resolve_g(argument, &names).ok()?;
+                        let variable = self.known_g(written, pv);
+                        self.known_in_full(variable, 0).then(|| self.resolve(variable)).flatten()
+                    }).collect::<Option<Vec<_>>>() else { continue };
+                    for (member, wanted) in crate::ast_summary::assoc_bindings(b) {
+                        let Ok(wanted) = self.prog.resolve_g(&wanted, &names) else { continue };
+                        if let Some(value) = self.prog.tdb.infer_binding(self.prog, subject, tr, &member, &args) {
+                            let bound = self.known_g(wanted, pv);
+                            let value = self.known(value);
+                            self.unify(bound, value);
+                        }
+                    }
+                    continue;
+                }
                 // (a number's own arithmetic, `T: Add<Output = U>` given f32: its Output is the number, which the
                 // program writes no impl of (taffy's `Rect::horizontal_axis_sum`))
                 if b.split('<').next().is_some_and(|tr| matches!(tr.trim().rsplit("::").next(), Some("Add" | "Sub" | "Mul" | "Div" | "Rem")))

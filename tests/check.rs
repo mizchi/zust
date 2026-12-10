@@ -9380,6 +9380,35 @@ fn requires_y<T: Properties<Y = i32>>(_: &T) {}
 }
 
 #[test]
+fn call_inference_uses_the_associated_types_declaring_trait() {
+    let source = r#"
+trait Other { type Item; }
+trait Wanted<K = u8> { type Item; }
+trait Inherited<K>: Wanted<K> {}
+struct Value;
+struct Unique;
+impl Other for Value { type Item = bool; }
+impl Wanted<u16> for Value { type Item = char; }
+impl Wanted for Value { type Item = u32; }
+impl Inherited<u16> for Value {}
+impl Wanted<u16> for Unique { type Item = bool; }
+fn defaulted<T: Wanted<Item = E>, E>(_: T) -> Option<E> { None }
+fn inherited<T: Inherited<u16, Item = E>, E>(_: T) -> Option<E> { None }
+fn inferred<T: Wanted<K, Item = E>, K, E>(_: T) -> Option<E> { None }
+fn main() {
+    let a = defaulted(Value);
+    let b = inherited(Value);
+    let c = inferred(Unique);
+    let _: Option<u32> = a;
+    let _: Option<char> = b;
+    let _: Option<bool> = c;
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn associated_bindings_use_the_declaring_supertrait() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let prefix = r#"

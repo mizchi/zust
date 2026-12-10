@@ -6814,7 +6814,8 @@ impl Cx<'_> {
     /// `where Self: Iterator<Item = &T>`). The `_` of `collect::<Vec<_>>()` is filled with `Self::Item`
     pub(crate) fn solve_assoc_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-        for _ in 0..2 {
+        for pass in 0..2 {
+            let mut waiting_for_args = false;
             for (g, (_, bounds)) in sig.generics.iter().enumerate() {
                 let Some(gt) = sol[g] else { continue };
                 if self.prog.has_param(gt) {
@@ -6823,6 +6824,30 @@ impl Cx<'_> {
                 for b in bounds {
                     for (name, want) in assoc_constraints(b) {
                         let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
+                        let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
+                        if self.prog.tdb.user.contains(tr) && !self.prog.holds_placeholder(gt, 0) && !matches!(gt, Ty::Dyn(_)) {
+                            let target = self.prog.partial_subst(want, sol);
+                            if !self.prog.has_param(target) {
+                                continue;
+                            }
+                            let Some((_, args)) = crate::ast_summary::bound_args(b) else { continue };
+                            let Some(args) = args.iter().map(|syn| {
+                                let arg = self.prog.resolve_bound_g(syn, &names, sig.self_ty).ok()?;
+                                let arg = self.prog.partial_subst(arg, sol);
+                                if self.prog.has_param(arg) {
+                                    waiting_for_args = true;
+                                    return None;
+                                }
+                                Some(arg)
+                            }).collect::<Option<Vec<_>>>() else { continue };
+                            if let Some(actual) = self.prog.tdb.infer_binding(self.prog, gt, tr, &name, &args) {
+                                let mut candidate = sol.to_vec();
+                                if self.prog.match_ty_exact(target, actual, &mut candidate) {
+                                    sol.copy_from_slice(&candidate);
+                                }
+                            }
+                            continue;
+                        }
                         // (`I: IntoIterator<Item = A>` with a Vec or a HashMap: the prelude's collections have an `into_iter`
                         // method, not an IntoIterator impl; the Item is that of the iterator it returns)
                         let actual = self.prog.assoc_of(gt, &name).or_else(|| {
@@ -6844,6 +6869,9 @@ impl Cx<'_> {
                         }
                     }
                 }
+            }
+            if pass == 0 && waiting_for_args {
+                self.args_from_bounds(sig, sol);
             }
         }
         for g in 0..sol.len() {
