@@ -23791,14 +23791,15 @@ fn field_pos(text: &str, is_enum: bool, vi: usize, fi: usize) -> Option<(usize, 
     };
     // (the body: past the item's attributes (`#[doc = "struct "]`), the name and its generics (`<T: Fn(u8) -> u8>`),
     // the first `{` or `(`)
-    let kw = if is_enum { "enum " } else { "struct " };
+    // (a union's fields as a struct's: `union U { .. }`)
+    let kws: &[&str] = if is_enum { &["enum "] } else { &["struct ", "union "] };
     let mut from = text.len() - text.trim_start().len();
     while text[from..].starts_with("#[") {
         from += 2 + attr_end(&text[from + 2..]);
         from += text[from.min(text.len())..].len() - text[from.min(text.len())..].trim_start().len();
         from = from.min(text.len());
     }
-    let mut i = from + text[from..].find(kw)? + kw.len();
+    let mut i = kws.iter().filter_map(|kw| text[from..].find(kw).map(|k| from + k + kw.len())).min()?;
     let mut angle = 0i32;
     while i < b.len() {
         match b[i] {

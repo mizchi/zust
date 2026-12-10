@@ -11,7 +11,12 @@ fn paren(e: &Expr) -> Expr {
 impl Cx<'_> {
     /// The place an operator's error is reported at: the binary expression's start
     fn op_pos(&self, e: &Expr) -> Sp {
-        if let Expr::Binary(_, _, _, sp) | Expr::AssignOp(_, _, _, sp) = e { sp.start } else { SP }
+        // (E0369 at the operator, as rustc (`x = ()` then `*y` on the next line); E0368 at the whole `a += b`)
+        match e {
+            Expr::Binary(_, _, _, sp) => sp.at,
+            Expr::AssignOp(_, _, _, sp) => sp.start,
+            _ => SP,
+        }
     }
 
     /// E0277 for arithmetic of a float and an unsuffixed integer literal (`x + 100` with `x: f32`), where the literal
@@ -336,7 +341,7 @@ impl Cx<'_> {
             // placeholder_mismatch tells)
             if let (Some(Ty::Struct(_)), "+" | "-" | "*" | "/" | "%", false) = (self.peek(right), op, assign) {
                 if self.prog.structs[*sid as usize].placeholder.is_some() {
-                    return err(self.op_pos(e), self.cannot_op(op, lt, right));
+                    return Err(self.at(self.op_pos(e), self.cannot_op(op, lt, right)));
                 }
             }
         }
@@ -368,7 +373,7 @@ impl Cx<'_> {
                     } else {
                         self.cannot_op(op, lt, right)
                     };
-                    return err(self.op_pos(e), m);
+                    return Err(self.at(self.op_pos(e), m));
                 }
                 // (a bound with the operator's right side, `A: Add<B>` / where `Ul: Add<Ur>` (typenum): as its method,
                 // `a.add(b)`, whose Rhs is the bound's, not the numeric path's `A + A`)
@@ -389,7 +394,7 @@ impl Cx<'_> {
         {
             let (value, ty) = self.expr(left, Some(lhs))?;
             let Some(value) = value else { return Ok((None, Ty::Never)) };
-            return self.call_fn(id, Some((value, ty)), &[right], None, expected, self.op_pos(e));
+            return self.call_fn(id, Some((value, ty)), &[right], None, expected, expr_start(e));
         }
         // (a number's compound assignment by the program's impl, `impl RemAssign<&BigUint> for u32` (num-bigint):
         // `x %= &b` as its method, `x.rem_assign(&b)`)
@@ -501,7 +506,7 @@ impl Cx<'_> {
                     } else {
                         self.cannot_op(op, lt, right)
                     };
-                    return err(self.op_pos(e), msg);
+                    return Err(self.at(self.op_pos(e), msg));
                 }
             }
         }
@@ -675,7 +680,7 @@ impl Cx<'_> {
         let Some(mut l) = l else {
             // (a `()` has no value either, but it does not diverge: `() + 1` has no `Add` (E0369))
             if lt == Ty::Unit && self.user_code && !cmp {
-                return err(self.op_pos(e), self.cannot_op(op, lt, right));
+                return Err(self.at(self.op_pos(e), self.cannot_op(op, lt, right)));
             }
             return Ok((None, Ty::Never));
         };
@@ -723,7 +728,7 @@ impl Cx<'_> {
                 if cmp {
                     return err(self.op_pos(e), format!("mismatched types: expected `{}`, found `()`", self.prog.tn(lt)));
                 }
-                return err(self.op_pos(e), self.cannot_op(op, lt, right).replace("(E0369)", "(E0277)"));
+                return Err(self.at(self.op_pos(e), self.cannot_op(op, lt, right).replace("(E0369)", "(E0277)")));
             }
             return Ok((None, Ty::Never));
         };
@@ -759,7 +764,7 @@ impl Cx<'_> {
                 _ => false,
             };
             if one_ref {
-                return err(self.op_pos(e), format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(lt), self.prog.tn(rt)));
+                return Err(self.at(self.op_pos(e), format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(lt), self.prog.tn(rt))));
             }
         }
         if !matches!(op, "==" | "!=") || !lt.is_agg() {
