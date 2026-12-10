@@ -8347,6 +8347,18 @@ impl Cx<'_> {
             if !sig.has_body && !placeholder {
                 return err(span, format!("`{}` has no implementation for `{}`", self.prog.names[id as usize], self.prog.tn(args[0])));
             }
+            if sig.has_body && !placeholder && self.user_code
+                && let Some(tr) = tr0
+                && let Some(&end) = self.prog.trait_ngen.get(tr).filter(|&&n| n > 1)
+                && let Some(trait_args) = args.get(1..end)
+                // A generic body's concrete recheck can still see a provisional numeric default.
+                && self.prog.tdb.excludes_default_call(self.prog, args[0], tr, trait_args, !self.prog.sigs[self.root as usize].is_generic())
+            {
+                let args_text = trait_args.iter().map(|&ty| crate::traits::display_ty(self.prog, ty)).collect::<Vec<_>>().join(", ");
+                let goal = format!("{tr}<{args_text}>");
+                let recv = crate::traits::display_ty(self.prog, args[0]);
+                return err(span, format!("{} (E0277)", crate::traits::not_held(&recv, &goal)));
+            }
         }
         let mut g = self.insts.lock().unwrap();
         // The placeholder check can prove a mutable reference lacks Copy or

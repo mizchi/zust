@@ -274,6 +274,28 @@ fn main() {}
 }
 
 #[test]
+fn default_method_requires_an_impl_for_its_inferred_trait_arguments() {
+    let source = r#"trait Choose<T> { fn choose<M>(&self, value: T, _marker: M) -> T { value } }
+struct Choice;
+impl Choose<u8> for Choice {}
+impl Choose<u16> for Choice {}
+fn main() { let choice = Choice; choice.choose(VALUE, true); }"#;
+    let check = |value| Session::new(Options::default()).check(&source.replace("VALUE", value));
+    for (value, trait_arg) in [("1usize", "usize"), ("1i32", "i32"), ("1", "i32")] {
+        let errors = check(value);
+        let goal = format!("Choice: Choose<{trait_arg}>");
+        assert!(errors.iter().any(|error| error.line == 5 && error.msg.contains(&goal) && error.msg.contains("E0277")), "{value}: {errors:?}");
+    }
+    for value in ["1u8", "1u16"] {
+        let errors = check(value);
+        assert!(errors.is_empty(), "{value}: {errors:?}");
+    }
+    let expected = source.replace("choice.choose(VALUE, true);", "let _: u16 = choice.choose(1, true);");
+    let errors = Session::new(Options::default()).check(&expected);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn standard_operator_impl_requires_a_local_type() {
     let check = |source: &str| Session::new(Options::default()).check(source);
     let nonlocal = r#"struct Local;
