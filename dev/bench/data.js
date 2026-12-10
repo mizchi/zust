@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796894641995,
+  "lastUpdate": 1796894650102,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -252100,6 +252100,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 277.035,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "07b9e79160ddaa23dfd9410d5cc45d8f069ee90e",
+          "message": "zago check: keep what a check found clean for the next check (#1659)\n\nzago check checked every crate, the dependencies included, each time: its\nonly memory of earlier checks was in a Session's memory, which a process\nof its own loses. Now a crate the check found no error in keeps the\nfingerprint it was checked at (<name>.chk, the same fingerprint as a\nbuild's <name>.fp) and the marks of the functions it checked\n(<name>.check-cache, beside the build's <name>.cache, which a check reads\nbut does not write: a build keeps only the entries it used, so one shared\nfile would lose each other's). The next check skips a crate whose\nfingerprint is the same, and checks only the changed functions of the\nothers. A check that stops at an error keeps the marks it did not use, so\nthe edit that fixes it finds them. An editor's check (types recorded,\nonly some crates, unsaved texts) is as before.\n\nOn the derive app (serde, 8 crates): a check with nothing edited takes\n0.04 s instead of 13 s, one after an edit of main 1.3 s instead of 5 s,\nand one after the error is fixed 0.04 s.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T18:00:48+09:00",
+          "tree_id": "8211a808dd3c66cfbd765fc10994ea24ea31c23c",
+          "url": "https://github.com/mizchi/zust/commit/07b9e79160ddaa23dfd9410d5cc45d8f069ee90e"
+        },
+        "date": 1796894648988,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.83,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.466,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.076,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 29.511,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.817,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.1,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 19.907,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 454.032,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 272.391,
             "unit": "MiB"
           }
         ]
