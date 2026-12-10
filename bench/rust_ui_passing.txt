@@ -1477,13 +1477,16 @@ compile-fail	cast/ptr-to-ptr-principalless.rs
 check-pass	cast/ptr-to-ptr-unsized-adt-tail-with-static-region.rs
 compile-fail	cast/ptr-to-trait-obj-add-auto.rs
 check-pass	cast/ptr-to-trait-obj-add-super-auto.rs
+compile-fail	cast/ptr-to-trait-obj-drop-principal.rs
 check-pass	cast/ptr-to-trait-obj-ok.rs
+compile-fail	cast/ptr-to-trait-obj-wrap-upcast.rs
 build-pass	cast/raw-pointer-from-str-comparison.rs
 compile-fail	cast/raw-ptr-to-dyn-fn-raw-ptr.rs
 run-pass	cast/supported-cast.rs
 run-pass	cast/trait-object-cast-segfault-4333.rs
 compile-fail	cast/trait-object-size-error-14366.rs
 run-pass	cast/u8-to-char-cast-9918.rs
+compile-fail	cast/unsized-struct-cast.rs
 compile-fail	cast/unsized-union-ice.rs
 compile-fail	cast/unsupported-cast.rs
 compile-fail	cfg/both-true-false.rs

@@ -16,6 +16,32 @@ fn constant_initializers_preserve_unsafe_call_errors() {
 }
 
 #[test]
+fn wrapped_raw_pointer_casts_preserve_the_metadata_kind() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "trait Super {}\ntrait Sub: Super {}\nstruct Wrap<T: ?Sized>(T);\nstruct Other<T: ?Sized>(T);\n";
+    for valid in [
+        "fn cast(p: *const Wrap<dyn Super + Send>) -> *const Other<dyn Super> { p as _ }",
+        "fn cast(p: *const Wrap<dyn Sub>) -> *const Wrap<dyn Super> { p as _ }",
+        "fn cast(p: *const Wrap<str>) -> *const Other<[u8]> { p as _ }",
+    ] {
+        let errors = check(&format!("{declarations}{valid}\nfn main() {{}}"));
+        assert!(errors.is_empty(), "{valid}\n{errors:?}");
+    }
+    for invalid in [
+        "fn cast(p: *const dyn Sub) -> *const Wrap<dyn Super> { p as _ }",
+        "fn cast(p: *const Wrap<dyn Sub>) -> *const Other<dyn Super> { p as _ }",
+        "fn cast(p: *const Wrap<[u8]>) -> *const Other<dyn Super> { p as _ }",
+        "const _: *const Wrap<[u8]> = &[] as *const Wrap<[u8]>;",
+    ] {
+        let errors = check(&format!("{declarations}{invalid}\nfn main() {{}}"));
+        assert!(errors.iter().any(|error| error.line == 5 && error.msg.contains("E0606")), "{invalid}\n{errors:?}");
+    }
+    let constant = "impl Super for () {}\nconst P: *const (dyn Super + Send) = &();\nconst _: *const Wrap<dyn Send> = P as _;";
+    let errors = check(&format!("{declarations}{constant}\nfn main() {{}}"));
+    assert!(errors.iter().any(|error| error.line == 7 && error.msg.contains("E0606")), "{errors:?}");
+}
+
+#[test]
 fn const_drop_checks_live_values() {
     let check = |body| {
         let preamble = "struct Resource; impl Drop for Resource { fn drop(&mut self) {} }";
