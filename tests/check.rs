@@ -4646,6 +4646,24 @@ fn generic_parameter_defaults_where_rustc_rejects_them() {
     assert_eq!(first("#![feature(generic_const_exprs)]\nstruct F<const N: usize = { let N = 1; N }>;\nfn main() {}\n"), None);
 }
 
+#[test]
+fn trait_solver_checks_associated_types_of_the_selected_impl() {
+    let declarations = "trait Select<T> { type Output; }\n\
+        struct Chooser;\n\
+        impl Select<u8> for Chooser { type Output = u8; }\n\
+        impl Select<u16> for Chooser { type Output = u16; }\n\
+        trait Accept {}\n";
+    let body = "fn require<T: Accept>(_: T) {}\nfn main() { require(Chooser); }\n";
+    let check = |output| {
+        Session::new(Options { jobs: 1, ..Options::default() }).check(&format!(
+            "{declarations}impl<T: Select<u16, Output = {output}>> Accept for T {{}}\n{body}"
+        ))
+    };
+    let errors = check("u8");
+    assert!(errors.iter().any(|d| d.line == 8 && d.msg.contains("Chooser: Accept")), "{errors:?}");
+    assert!(check("u16").is_empty());
+}
+
 /// The trait solver's `No` of a goal with no type parameter in it (`Vec<u8>: Foo` with `impl<T: Bar> Foo for Vec<T>`
 /// and no `u8: Bar`) is reported from a generic fn nothing calls: it holds whatever the fn's parameters are
 #[test]

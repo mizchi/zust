@@ -370,8 +370,19 @@ const FUEL: u32 = 48;
 /// The most goals one question may visit
 const BUDGET: u32 = 20_000;
 
-/// A goal on the stack: (type, trait, arguments)
-type Key = (Ty, String, Vec<Ty>);
+/// An exact goal, using the trait name already owned by the database.
+type Key<'a> = (Ty, &'a str, Vec<Ty>);
+
+#[derive(Default)]
+struct Search<'a> {
+    stack: Vec<Key<'a>>,
+    // Entries are local to this solver invocation, so they share its environment and matching mode.
+    completed: FxMap<Key<'a>, (u32, Ans)>,
+    cycle_cuts: u32,
+}
+
+// Shallow one-off goals keep the stack used for cycle detection, without allocating a table.
+const MEMOIZE_AFTER: u32 = 24;
 
 impl TraitDb {
     /// The clauses of the impls of the program's traits in its first `user` summaries
@@ -537,8 +548,8 @@ impl TraitDb {
     /// The associated type `name` of the ground type t, by trait tr (None: any trait of the program's that defines
     /// it, when no other impl does): `normalize` of Normalize.lean
     pub fn normalize(&self, p: &Program, t: Ty, name: &str, tr: Option<&str>) -> Option<Ty> {
-        let cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
-        cx.normalize(t, name, tr)
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.normalize(t, name, tr, None)
     }
 
     /// Whether a bound b that a trait puts on its associated type holds of the impl's definition t (`type Sibling:
@@ -554,7 +565,7 @@ impl TraitDb {
             }
         }
         let Some(pr) = pred_of(p, t, b, &["Self"]) else { return (Ans::Overflow, None) };
-        let cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
         let sol = [Some(self_ty)];
         let mut w = pr.clone();
         if let Some(a) = &pr.args {
@@ -577,7 +588,7 @@ impl TraitDb {
         w.eqs = eqs;
         if self.user.contains(&w.tr) && w.eqs_read {
             for (n, x) in &w.eqs {
-                if let Some(u) = cx.normalize(t, n, Some(&w.tr)) {
+                if let Some(u) = cx.normalize(t, n, Some(&w.tr), w.args.as_deref()) {
                     if u != *x {
                         return (Ans::No, Some((format!("<{} as {}>::{n}", p.tn(t), w.tr), u, *x)));
                     }
@@ -592,9 +603,14 @@ impl TraitDb {
     /// bound asks), for E0271
     pub fn binding_mismatch(&self, p: &Program, t: Ty, b: &str, gn: &[&str], inst: &[Ty]) -> Option<(String, Ty, Ty)> {
         let pr = pred_of(p, t, b, gn)?;
+        if pr.eqs.is_empty() {
+            return None;
+        }
+        let args = pr.args.as_ref().map(|args| args.iter().map(|&arg| p.subst(arg, inst)).collect::<Vec<_>>());
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         for (n, x) in &pr.eqs {
             let x = p.subst(*x, inst);
-            let value = self.normalize(p, t, n, Some(&pr.tr)).or_else(|| {
+            let value = cx.normalize(t, n, Some(&pr.tr), args.as_deref()).or_else(|| {
                 if n == "Target" && pr.tr == "Deref" && !self.user.contains("Deref")
                     && !p.names_placeholder(x, 0) && !p.mentions_assoc(x)
                     && let Ty::Ref(_, target) | Ty::Box(target) = t
@@ -823,7 +839,7 @@ impl TraitDb {
     /// a specific candidate, so it cannot stand for another integer as a defaulted literal can.
     pub(crate) fn holds_exact(&self, p: &Program, t: Ty, bound: &str) -> Ans {
         let Some(pr) = pred_of(p, t, bound, &[]) else { return Ans::Overflow };
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
     }
 
@@ -833,20 +849,20 @@ impl TraitDb {
     /// obligations): a placeholder holds a trait only by its bounds (through their supertraits) or by an impl
     pub fn holds_rigid(&self, p: &Program, t: Ty, b: &str) -> Ans {
         let Some(pr) = pred_of(p, t, b, &[]) else { return Ans::Overflow };
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
     }
 
     /// Whether the complete bounds of this placeholder rule out the requested trait.
     pub fn excludes_rigid(&self, p: &Program, t: Ty, bound: &str) -> bool {
         let Some(predicate) = pred_of(p, t, bound, &[]) else { return false };
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
         cx.solve_pred(FUEL, &predicate) == Ans::No
     }
 
     /// Check an auto supertrait with the predicates declared by its impl header.
     pub fn holds_auto_with(&self, p: &Program, t: Ty, name: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
-        let cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
         cx.auto_goal(t, name, predicates)
     }
 
@@ -1064,7 +1080,7 @@ impl TraitDb {
             return None;
         }
         let cs = self.clauses.get(tr)?;
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         let mut found = None;
         for c in cs {
             let mut sol: Vec<Option<Ty>> = vec![None; c.n];
@@ -1101,7 +1117,7 @@ impl TraitDb {
             return None;
         }
         let cs = self.clauses.get(tr)?;
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         let mut found = None;
         for c in cs {
             let mut sol: Vec<Option<Ty>> = vec![None; c.n];
@@ -1132,7 +1148,7 @@ impl TraitDb {
         if matching.next().is_some() || !clause.where_ok {
             return false;
         }
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         let mut sol = sol.to_vec();
         for pred in &clause.body {
             if !pred.eqs_read || (pred.args.is_none() && self.user.contains(&pred.tr)) {
@@ -1144,7 +1160,7 @@ impl TraitDb {
             let Some(subject) = cx.isubst(pred.ty, &sol, 0) else { return false };
             for (name, formal) in &pred.eqs {
                 let actual = if self.user.contains(&pred.tr) {
-                    cx.normalize(subject, name, Some(&pred.tr))
+                    cx.normalize(subject, name, Some(&pred.tr), None)
                 } else if pred.tr == "Iterator" && name == "Item" && p.implements(subject, "Iterator") {
                     p.assocs.iter().filter(|assoc| assoc.name == "Item" && assoc.trait_name == "Iterator")
                         .find_map(|assoc| {
@@ -1202,7 +1218,7 @@ impl TraitDb {
         let Some(bounds) = p.callable_impl_bounds.get(&clause.item) else { return false };
         let names: Vec<_> = bounds.generics.iter().map(|(name, _)| name.as_str()).collect();
         let substitutions: Vec<_> = args.iter().copied().map(Some).collect();
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
         for pred in &mut remaining.body {
             if let Ty::Assoc(assoc) = pred.ty {
                 let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
@@ -1277,7 +1293,7 @@ impl TraitDb {
         for ty in goal.args.iter_mut().flatten().chain(goal.eqs.iter_mut().map(|(_, ty)| ty)) {
             *ty = p.subst(*ty, args);
         }
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
         cx.solve_pred(FUEL, &goal) == Ans::Yes
     }
 
@@ -1285,14 +1301,14 @@ impl TraitDb {
     pub fn holds_with(&self, p: &Program, t: Ty, tr: &str, args: Vec<Ty>) -> Ans {
         let Some(mut pr) = pred_of(p, t, tr, &[]) else { return Ans::Overflow };
         pr.args = Some(args);
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
     }
 
     /// Fill holes in a trait bound by a unique impl whose predicates can be proved.
     /// A forwarding impl can determine its argument from a more specific predicate.
     pub fn infer_bound_args(&self, p: &Program, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
         cx.infer_bound_args(subject, name, args, 8).ok().flatten()
     }
 
@@ -1306,7 +1322,7 @@ impl TraitDb {
         for e in pr.eqs.iter_mut() {
             e.1 = p.subst(e.1, inst);
         }
-        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
     }
 }
@@ -1469,7 +1485,7 @@ impl TraitDb {
             for w in &c.body {
                 let t = p.subst(w.ty, sub);
                 let args: Option<Vec<Ty>> = w.args.as_ref().map(|v| v.iter().map(|&x| p.subst(x, sub)).collect());
-                let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+                let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
                 if cx.solve(FUEL, t, &w.tr, &w.raw, args.as_deref()) != Ans::Yes {
                     return None;
                 }
@@ -1946,7 +1962,7 @@ pub fn preds_of(p: &Program, t: Ty, bounds: &[&str], gn: &[&str]) -> Vec<Pred> {
 struct Cx<'a> {
     db: &'a TraitDb,
     p: &'a Program,
-    stack: Vec<Key>,
+    search: Search<'a>,
     steps: u32,
     /// a `Yes` is reported (E0119): nothing weakened may give one (clauses not `exact`, a literal's leniency, std's
     /// traits but where `implements` is exact)
@@ -2146,17 +2162,23 @@ impl Cx<'_> {
         }
         // (an inductive cycle: this goal is being proved above. Only for a goal whose arguments are known: one
         // whose are not stands for any of them, and the cut that makes the stack sound is of one goal)
-        let key = args.map(|a| (t, tr.to_string(), a.to_vec()));
-        if let Some(k) = &key {
-            if self.stack.contains(k) {
-                return Ans::No;
-            }
-        }
-        let Some(cs) = self.db.clauses.get(tr) else {
+        let Some((name, cs)) = self.db.clauses.get_key_value(tr) else {
             return if rigid { Ans::Overflow } else { Ans::No };
         };
-        if let Some(k) = key.clone() {
-            self.stack.push(k);
+        let cycle_cuts = self.search.cycle_cuts;
+        if let Some(a) = args {
+            if self.search.stack.iter().any(|(ty, tr, args)| *ty == t && *tr == name && args == a) {
+                self.search.cycle_cuts += 1;
+                return Ans::No;
+            }
+            let key = (t, name.as_str(), a.to_vec());
+            if !self.search.completed.is_empty()
+                && let Some(&(cached_fuel, answer)) = self.search.completed.get(&key)
+                && cached_fuel == fuel
+            {
+                return answer;
+            }
+            self.search.stack.push(key);
         }
         let mut r = Ans::No;
         for c in cs {
@@ -2165,13 +2187,19 @@ impl Cx<'_> {
                 break;
             }
         }
-        if key.is_some() {
-            self.stack.pop();
-        }
         // (a placeholder or a trait object may hold the trait through bounds zustc does not read: a where clause on
         // an associated type, a supertrait with arguments)
         if rigid && r == Ans::No {
-            return Ans::Overflow;
+            r = Ans::Overflow;
+        }
+        if args.is_some() {
+            let key = self.search.stack.pop().expect("the current goal was pushed");
+            // A cycle answer depends on the stack leading to it. A sibling can prove the
+            // same goal via a different candidate, so neither that answer nor its callers
+            // may enter the table. Ambiguity and exhausted fuel likewise remain local.
+            if self.steps >= MEMOIZE_AFTER && r != Ans::Overflow && self.search.cycle_cuts == cycle_cuts {
+                self.search.completed.insert(key, (fuel, r));
+            }
         }
         r
     }
@@ -2320,7 +2348,11 @@ impl Cx<'_> {
             return if self.strict && r == Ans::Yes { Ans::Overflow } else { r };
         }
         for (n, x) in &w.eqs {
-            match self.normalize(w.ty, n, Some(&w.tr)) {
+            if !ground(self.p, *x, 0) {
+                r = r.and(Ans::Overflow);
+                continue;
+            }
+            match self.normalize(w.ty, n, Some(&w.tr), w.args.as_deref()) {
                 Some(u) if u == *x => {}
                 Some(_) => return Ans::No,
                 None => r = r.and(Ans::Overflow),
@@ -2333,29 +2365,39 @@ impl Cx<'_> {
     /// matches t exactly and whose where clauses hold (a strict `Yes`), and their definition of `name` under what
     /// matching found. One answer or none: two impls that give two (an incoherent program) or one zustc cannot decide
     /// leave it unknown
-    fn normalize(&self, t: Ty, name: &str, tr: Option<&str>) -> Option<Ty> {
-        if self.norm_depth > 8 || !ground(self.p, t, 0) {
+    fn normalize(&self, t: Ty, name: &str, tr: Option<&str>, args: Option<&[Ty]>) -> Option<Ty> {
+        if self.norm_depth > 8 || !ground(self.p, t, 0) || args.is_some_and(|a| a.iter().any(|&arg| !ground(self.p, arg, 0))) {
             return None;
         }
         if tr.is_none() && self.db.other_assoc.contains(name) {
             return None;
         }
         let mut found: Option<Ty> = None;
-        let mut trs: Vec<&String> = self.db.clauses.keys().filter(|k| tr.is_none_or(|t| k.as_str() == t)).collect();
-        trs.sort();
-        for k in trs {
-            for c in &self.db.clauses[k] {
+        let qualified = tr.and_then(|name| self.db.clauses.get(name));
+        let unqualified = tr.is_none().then(|| self.db.clauses.values());
+        for clauses in qualified.into_iter().chain(unqualified.into_iter().flatten()) {
+            for c in clauses {
                 let Some(&(_, v)) = c.assocs.iter().find(|a| a.0 == name).map(|a| a) else { continue };
                 let mut sol: Vec<Option<Ty>> = vec![None; c.n];
                 let Some(st) = c.self_ty else { return None };
                 if !mtch(self.p, st, t, &mut sol, false, 0) {
                     continue;
                 }
-                // (an impl of the trait with arguments: another impl may be the one for other arguments)
-                if c.args.as_ref().is_none_or(|a| !a.is_empty()) || !c.exact || !c.where_ok {
+                let head_args = c.args.as_deref()?;
+                if let Some(args) = args {
+                    if head_args.len() != args.len()
+                        || !head_args.iter().zip(args).all(|(&pattern, &arg)| mtch(self.p, pattern, arg, &mut sol, false, 0))
+                    {
+                        continue;
+                    }
+                } else if !head_args.is_empty() {
+                    // An unqualified projection cannot choose an impl over the trait's arguments.
                     return None;
                 }
-                let mut sub = Cx { db: self.db, p: self.p, stack: vec![], steps: 0, strict: true, rigid_env: false, norm_depth: self.norm_depth + 1 };
+                if !c.exact || !c.where_ok {
+                    return None;
+                }
+                let mut sub = Cx { db: self.db, p: self.p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: self.norm_depth + 1 };
                 match sub.body(FUEL, c, &sol) {
                     Ans::Yes => {}
                     Ans::No => continue,
@@ -2381,7 +2423,7 @@ impl Cx<'_> {
             Ty::Param(i) => sol.get(i as usize).copied().flatten()?,
             Ty::Assoc(a) => {
                 let b = self.isubst(a.base, sol, depth + 1)?;
-                self.normalize(b, &a.name, None)?
+                self.normalize(b, &a.name, None, None)?
             }
             Ty::Ref(m, i) => Ty::Ref(m, crate::types::intern(self.isubst(*i, sol, depth + 1)?)),
             Ty::Ptr(m, i) => Ty::Ptr(m, crate::types::intern(self.isubst(*i, sol, depth + 1)?)),
@@ -2763,7 +2805,55 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
 
 #[cfg(test)]
 mod tests {
-    use super::Ans;
+    use super::{Ans, Cx, FUEL, MEMOIZE_AFTER, Program, Search, Ty, pred_of};
+
+    fn program(source: &str) -> Program {
+        let items = crate::lexer::split(source).unwrap();
+        let mut summaries = Vec::new();
+        for item in &items {
+            let owner = crate::ast_summary::owner_of(item, &summaries);
+            summaries.push(crate::ast_summary::parse_and_summarize(source, item, owner.as_ref()).unwrap());
+        }
+        Program::build_with(&items, &mut summaries, false, items.len()).unwrap()
+    }
+
+    #[test]
+    fn repeated_obligations_reuse_their_proofs() {
+        let p = program("trait A {} trait B {} impl A for () {} impl B for () {}
+            impl<T: A + B> A for [T; 1] {} impl<T: A + B> B for [T; 1] {}");
+        let mut ty = Ty::Unit;
+        for _ in 0..22 {
+            ty = Ty::Array(crate::types::intern(ty), 1);
+        }
+        let mut cx = Cx { db: &p.tdb, p: &p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        assert_eq!(cx.solve_pred(FUEL, &pred_of(&p, ty, "A", &[]).unwrap()), Ans::Yes);
+        assert!(cx.steps < 256, "visited {} goals", cx.steps);
+    }
+
+    #[test]
+    fn a_cycle_cut_does_not_hide_a_sibling_proof() {
+        let p = program("trait A {} trait B {} trait Root {} trait Through {}
+            impl<T: B> A for T {} impl<T: A> B for T {}
+            impl A for () {} impl<T: B> Through for T {} impl<T: A + Through> Root for T {}");
+        let goal = pred_of(&p, Ty::Unit, "Root", &[]).unwrap();
+        let mut cx = Cx { db: &p.tdb, p: &p, search: Search::default(), steps: MEMOIZE_AFTER, strict: true, rigid_env: false, norm_depth: 0 };
+        assert_eq!(cx.solve_pred(FUEL, &goal), Ans::Yes);
+        assert!(cx.search.cycle_cuts > 0);
+        assert_eq!(p.tdb.holds(&p, Ty::Bool, "Root"), Ans::No);
+    }
+
+    #[test]
+    fn normalization_uses_all_trait_arguments() {
+        let p = program("trait Select<T> { type Output; }
+            impl Select<u8> for () { type Output = u8; }
+            impl Select<u16> for () { type Output = u16; }");
+        let answer = |bound| p.tdb.holds(&p, Ty::Unit, bound);
+        assert_eq!(answer("Select<u8, Output = u8>"), Ans::Yes);
+        assert_eq!(answer("Select<u16, Output = u16>"), Ans::Yes);
+        assert_eq!(answer("Select<u16, Output = u8>"), Ans::No);
+        assert_eq!(answer("Select<u32, Output = u8>"), Ans::No);
+        assert_eq!(p.tdb.normalize(&p, Ty::Unit, "Output", Some("Select")), None);
+    }
 
     #[test]
     fn default_hasher_hidden() {
