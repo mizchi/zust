@@ -11224,3 +11224,54 @@ fn part126_mut_ref_destinations_held_for_the_arguments() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part127_clone_through_deref() {
+    // (`w.clone()` on a type that is not Clone but derefs to one (an own Deref impl, a LazyLock / LazyCell) is the
+    // target's clone through autoderef; with a target that is not Clone either it is E0599 at the call. As rustc 1.97)
+    part118_cases(&[
+        ("use std::ops::Deref;\nstruct W(String);\nimpl Deref for W { type Target = String; fn deref(&self) -> &String { &self.0 } }\nfn f(w: W) -> String { w.clone() }\n", None, None),
+        ("use std::sync::LazyLock;\nstatic V: LazyLock<Vec<String>> = LazyLock::new(|| vec![String::new()]);\nfn f() -> Vec<String> { V.clone() }\n", None, None),
+        ("use std::ops::Deref;\nstruct N;\nstruct W(N);\nimpl Deref for W { type Target = N; fn deref(&self) -> &N { &self.0 } }\nfn f(w: W) { let _ = w.clone(); }\n", Some((5, "no method named `clone`")), Some((5, "no method named `clone`"))),
+    ]);
+}
+
+#[test]
+fn part127_for_loops_over_iterator_references() {
+    // (`for x in &mut it` loops over the iterator itself; `for x in &it` is E0277 (`&I` is not an iterator); a map
+    // is looped over by value, and a `for` over a captured Vec moves it out of an `Fn` closure (E0507). As rustc 1.97)
+    part118_cases(&[
+        ("fn f(v: Vec<u8>) -> u32 { let mut n = 0; for x in &mut v.iter() { n += *x as u32; } n }\n", None, None),
+        ("fn f(v: Vec<u8>) {\n    for _ in &v.iter().enumerate() {}\n}\n", Some((2, "is not an iterator")), Some((2, "is not an iterator"))),
+        ("use std::collections::HashMap;\nfn f(m: HashMap<u8, u8>) -> u32 { let mut n = 0; for (k, v) in m { n += (k + v) as u32; } n }\n", None, None),
+        ("fn f(v: Vec<u8>) { v.into_iter(); }\n", None, None),
+        ("fn call<F: Fn()>(f: F) { f() }\nfn f(v: Vec<u8>) {\n    call(move || for _ in v {});\n}\n", Some((3, "cannot move out of `v`")), Some((3, "cannot move out of `v`"))),
+    ]);
+}
+
+#[test]
+fn part127_adapters_on_iterator_typed_values_and_io_prelude() {
+    // (an adapter on a value typed as an iterator (vec::IntoIter, Chars, Range) without an `.iter()` in the source, and
+    // the traits that `use std::io::prelude::*` brings. Each accepted by rustc 1.97)
+    part118_cases(&[
+        ("use std::vec::IntoIter;\nfn f(it: &mut IntoIter<u8>) -> Vec<u8> { it.take_while(|&x| x < 3).collect() }\n", None, None),
+        ("fn f(it: std::str::Chars) -> usize { it.skip(1).count() }\n", None, None),
+        ("fn f(it: std::ops::Range<u8>) -> u32 { it.map(|x| x as u32).sum() }\n", None, None),
+        ("use std::io::prelude::*;\nfn f(mut r: std::fs::File) -> String { let mut s = String::new(); r.read_to_string(&mut s).unwrap(); s }\n", None, None),
+        ("use std::io::prelude::*;\nfn f(w: &mut Vec<u8>) { w.write_all(b\"x\").unwrap(); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part127_try_into_strings() {
+    // (`x.try_into()` into its own type is the reflexive `Ok(x)`, `"a".try_into()` into a String is
+    // `Ok("a".to_owned())`; compared with a String, the target is ambiguous (E0283). As rustc 1.97)
+    part118_cases(&[
+        ("use std::convert::TryInto;\nfn f(s: String) -> String { s.try_into().unwrap() }\n", None, None),
+        ("use std::convert::TryInto;\nfn f() -> String { \"a\".try_into().unwrap() }\n", None, None),
+        ("use std::convert::TryInto;\nfn f() -> Result<String, std::convert::Infallible> { let r: Result<String, _> = \"b\".try_into(); r }\n", None, None),
+        ("use std::convert::TryInto;\nfn f() -> String {\n    match \"_\".try_into() { Ok(a) => a, Err(_) => \"\".into() }\n}\n", None, None),
+        ("use std::convert::TryInto;\nfn f(s: String) {\n    if s == \"a\".try_into().unwrap() {}\n}\n", Some((3, "type annotations needed")), Some((3, "type annotations needed"))),
+        ("fn f(s: String) {\n    if s == \"a\".into() {}\n}\n", Some((2, "type annotations needed")), Some((2, "type annotations needed"))),
+    ]);
+}

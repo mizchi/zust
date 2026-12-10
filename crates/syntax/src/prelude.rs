@@ -2483,6 +2483,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("vec") {
         need.extend(["Vec", "with_capacity", "push", "__exr_memset"]);
     }
+    // (`"a".try_into()` into a String is the str's `to_owned`, which no word of the source names)
+    if need.contains("String") && sc.has("try_into") {
+        need.insert("to_owned");
+    }
     if need.contains("to_string") || need.contains("to_owned") {
         need.extend(["String", "from"]);
     }

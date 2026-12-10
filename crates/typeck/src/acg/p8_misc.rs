@@ -569,10 +569,15 @@ impl Cx<'_> {
             if let (Ty::Struct(sid), true, None) = (pt, self.user_code, &self.explicit_trait) {
                 let b = self.prog.base_of(sid);
                 let lazy = matches!(self.prog.structs[b as usize].name.as_str(), "LazyLock" | "LazyCell") && self.prog.struct_item.get(b as usize).is_some_and(|&ii| ii >= self.prog.prelude_from);
-                if (self.prog.method(sid, "deref").is_some() || self.prog.method(b, "deref").is_some())
+                if let Some(target) = self.deref_target(sid).or_else(|| self.deref_target(b))
                     && !user_clone(sid)
                     && (lazy || self.not_clone(pt, 0))
                 {
+                    // (a target with no Clone either: none of the probe's steps has a clone, E0599 at the type)
+                    if self.not_clone(target, 0) {
+                        let what = if self.prog.structs[b as usize].is_enum { "enum" } else { "struct" };
+                        return err(SP, format!("no method named `clone` found for {what} `{}` in the current scope (E0599)", self.prog.tn(pt)));
+                    }
                     let d = self.keep_expr(mcall(Expr::Paren(Box::new(Expr::Unary("*".into(), receiver.clone(), Default::default()))), "clone", vec![]));
                     return self.expr(d, None).map(Some);
                 }
