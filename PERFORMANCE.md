@@ -32,29 +32,46 @@ Every change is also measured on its own with `python3 bench/kpi_track.py`, so t
 visible: [bench/kpi_log.md](bench/kpi_log.md) has one row per change with its effect (Δ) and the total since the
 reference (Σ). The [benchmark dashboard](https://mizchi.github.io/zust/dev/bench/) has the CI numbers of every commit.
 
-## Against rustc, every week (real crates included)
+## Against rustc, every week (real crates and apps included)
 
 The KPIs hold zustc to its own past. The `rustc ratio` workflow (`.github/workflows/rustc-ratio.yml`, weekly) holds it
 to rustc: `bench/rustc_ratio.py` measures rustc's time (or size) over zustc's on the same runner, and each ratio has a
-floor in [bench/rustc_ratio.txt](bench/rustc_ratio.txt) that only goes up. Besides generated code it times
-`bench/scenarios.py`: apps of `cratebench/popular` with the library they use (base64, hashbrown, rand, syn) copied out
-of the registry as a path dependency, and edited the way one edits a crate of one's own workspace: the body of a plain
-function, the body of a generic one, a new public function, a comment, the app's `main`, and back to the start.
+floor in [bench/rustc_ratio.txt](bench/rustc_ratio.txt) that only goes up. Besides generated code it times every edit
+of the development loop on real code, zago against cargo:
 
-Measured 2026-12-06 in a 4-core container (rustc 1.100.1, ld.lld; medians of 3). Above 1, zustc is ahead:
+- `bench/scenarios.py`: apps of `cratebench/popular` with the library they use (base64, hashbrown, rand, syn) copied
+  out of the registry as a path dependency, and edited the way one edits a crate of one's own workspace;
+- `bench/realworld.py`: apps on crates.io (errors, derive, async, service).
 
-| rustc / zustc | cold | no-op | edit (plain fn) | edit (generic fn) | edit (the app) |
-|---|---:|---:|---:|---:|---:|
-| gen1000 (generated, one file) | 4.7x | 21x | 9.6x | | |
-| 56 crates, 50 generated (`bench/deps_bench.py`) | 2.4x | 7.8x | 14x (lowest crate) | | 3.6x |
-| base64 (8k lines) | 3.4x | 5.8x | 2.8x | 2.8x | 2.2x |
-| hashbrown (23k lines) | 1.8x | 1.5x | 1.3x | 1.1x | **0.71x** |
-| rand (10k lines, with chacha20 and getrandom) | **0.69x** | 1.4x | **0.79x** | **0.88x** | **0.40x** |
-| syn (50k lines) | **0.76x** | **0.48x** | **0.54x** | **0.59x** | **0.55x** |
+The edits: the body of a plain or a generic function, a new public function, a comment, a function's signature with its
+calls, a struct's field, the app's `main`, a type error and the build that fixes it, `check` and `test` after an edit.
+The workflow's summary counts the paths where zustc is ahead.
 
-On real crates of some size zustc is behind: an edit of the app alone re-reads each library it depends on to hash its
-interface (`interface_hash`: lexing, flattening modules, expanding macros), which is most of that build. The
-floors keep these from falling further while they are worked on.
+Measured 2026-12-10 in a 4-core container (rustc 1.100.1, ld.lld; medians of 3). **zustc is ahead on 45 of 100
+paths.** cargo / zago, above 1 zustc is ahead:
+
+| | cold | no-op | body | generic | sig | field | app | error | fix | check | test |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| base64 (8k lines) | 3.4x | 1.8x | 2.5x | 2.8x | 2.7x | 3.1x | 1.9x | 2.0x | 5.0x | 1.6x | 2.3x |
+| hashbrown (23k lines) | 1.4x | 1.9x | 1.1x | 1.3x | 1.5x | 1.5x | **0.70x** | **0.91x** | 2.9x | **0.30x** | 1.1x |
+| rand (10k lines) | **0.89x** | 2.2x | **0.87x** | **0.96x** | **0.99x** | **0.86x** | **0.50x** | **0.42x** | 2.1x | **0.13x** | **0.86x** |
+| syn (50k lines) | **0.89x** | 2.7x | **0.43x** | **0.45x** | **0.50x** | **0.58x** | **0.44x** | **0.21x** | **0.62x** | **0.20x** | **0.56x** |
+| errors (4 crates) | **0.85x** | 2.1x | | | | 2.0x | 2.2x | 1.2x | 14x | **0.71x** | **0.76x** |
+| derive (serde) | **0.63x** | 3.4x | | | | **0.56x** | **0.51x** | **0.23x** | 7.9x | **0.04x** | **0.28x** |
+| async (tokio) | **0.36x** | 2.6x | | | | **0.21x** | **0.09x** | **0.04x** | **0.61x** | **0.01x** | **0.06x** |
+| service (26 crates) | **0.24x** | 2.4x | | | | **0.17x** | **0.06x** | **0.03x** | **0.79x** | **0.01x** | **0.06x** |
+
+Generated code: gen1000 (one file, rustc `-Cincremental`) cold 4.1x, no-op 23x, edit 9.5x; 56 crates, 50 of them
+generated (`bench/deps_bench.py`) cold 2.2x, no-op 5.2x, an edit 2.1-14x.
+
+Where zustc is behind ([the report](docs/reports/2026-12-10-01-dev-loop-bench.md)):
+
+- `zago check` checks every crate again: its cache lives only in a Session's memory.
+- A build with a type error costs nearly what an edit build does; cargo stops at the crate with the error.
+- An edit of an app re-reads each library it depends on to hash its interface (`interface_hash`: lexing, flattening
+  modules, expanding macros), which is most of that build.
+
+The floors keep these from falling further while they are worked on.
 
 ## Against rustc, relax and rust-analyzer (snapshots)
 

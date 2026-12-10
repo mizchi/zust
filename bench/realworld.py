@@ -19,6 +19,13 @@ $ZUST_REALWORLD_WORK, so that paths, which go into the build, do not move the co
   edit-app   a line added at the start of `fn main` (an edit in the app's own code)
   edit-type  a doc comment added to a type with derives (a derive's input changes; for the proc-macro derives,
              their expansion has to be redone)
+  (zago and cargo only, not counted under valgrind:)
+  edit-field a new field (or variant) of that type, and the places that build it setting it: the type changes
+  error      a type error in `fn main` (`let _: u32 = "zust";`): the time until the build fails with it
+  fix        the error taken out again: the build after it
+  check      `zago check` / `cargo check` after an edit-app edit (what an editor runs on save)
+  test       `zago test` / `cargo test` after an edit-app edit, the app with a `#[test]` of its own (the test program's
+             build and its run)
 
 Each scenario is timed (the median of --reps builds) and, with valgrind, its instructions are counted (cachegrind,
 -j 1, every process the build starts: zago with zustc's work in it, the toolchain's proc-macro server, the linker),
@@ -90,6 +97,20 @@ TYPE_EDIT = {
     "service": ("src/model.rs", "pub struct Task {"),
 }
 SCENARIOS = ["no-op", "edit-app", "edit-type"]
+# app -> edit-field's edit: (file, the text after which the new member goes, the member ({n}: the repetition's
+# number), and the places that build the type: (file, text, what it becomes)). A field is skipped by serde, so that the
+# program's output stays as it was
+FIELD_EDIT = {
+    "derive": ("src/main.rs", "pub struct Money {\n", "    #[serde(skip)]\n    pub zust_bench_{n}: u32,\n", []),
+    "errors": ("src/main.rs", "pub enum ConfigError {\n", "    #[error(\"zust bench {n}\")]\n    ZustBench{n},\n", []),
+    "async": ("src/main.rs", "struct Done {\n", "    zust_bench_{n}: u32,\n",
+              [("src/main.rs", "Done { worker: id, job: name, value }", "Done { worker: id, job: name, value, zust_bench_{n}: 0 }")]),
+    "service": ("src/model.rs", "pub struct Task {\n", "    #[serde(skip)]\n    pub zust_bench_{n}: u32,\n",
+                [("src/store.rs", "        let task = Task {\n", "        let task = Task {\n            zust_bench_{n}: 0,\n")]),
+}
+# (zago's and cargo's only: the other tools' commands for them differ)
+DEV_SCENARIOS = ["edit-field", "error", "fix", "check", "test"]
+APP_TEST = "\n#[cfg(test)]\nmod zust_bench_tests {\n    #[test]\n    fn adds() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n"
 
 
 def clean_env(extra=None):
@@ -184,6 +205,31 @@ class Edits:
             text = base(p)
             at = text.index("\n" + anchor) + 1
             open(p, "w").write(text[:at] + f"/// (edited by bench/realworld.py: {n})\n" + text[at:])
+        elif scenario == "edit-field":
+            rel, after, member, sites = FIELD_EDIT[self.app]
+            texts = {}
+            for f in [rel] + [x[0] for x in sites]:
+                p = os.path.join(self.d, f)
+                texts[p] = texts.get(p) or base(p)
+            p = os.path.join(self.d, rel)
+            if after not in texts[p]:
+                raise RuntimeError(f"edit-field: no {after!r} in {rel}")
+            texts[p] = texts[p].replace(after, after + member.replace("{n}", str(n)), 1)
+            for f, old, new in sites:
+                p = os.path.join(self.d, f)
+                if old not in texts[p]:
+                    raise RuntimeError(f"edit-field: no {old!r} in {f}")
+                texts[p] = texts[p].replace(old, new.replace("{n}", str(n)))
+            for p, t in texts.items():
+                open(p, "w").write(t)
+        elif scenario == "error":
+            p = os.path.join(self.d, "src/main.rs")
+            text = base(p)
+            m = re.search(r"^fn main\(\)[^{]*\{\n", text, re.M)
+            open(p, "w").write(text[:m.end()] + f"    let _: u32 = \"zust {n}\";\n" + text[m.end():])
+        elif scenario == "app-test":
+            p = os.path.join(self.d, "src/main.rs")
+            open(p, "w").write(base(p) + APP_TEST)
 
     def revert(self):
         for p, text in self.saved.items():
@@ -254,6 +300,59 @@ def lines_of(d):
     return sum(open(os.path.join(r, f)).read().count("\n") for r, _, fs in os.walk(os.path.join(d, "src")) for f in fs if f.endswith(".rs"))
 
 
+def dev_scenarios(d, app, reps, prog, args, env):
+    """DEV_SCENARIOS with one tool: prog its program, args what follows the subcommand"""
+    def run(sub, check=True):
+        # (mtimes have a granularity: a change within it can look like no change)
+        time.sleep(0.02)
+        return sh([prog, sub, *args], d, env, check=check)
+    edits = Edits(d, app)
+    out, n = {}, 1000
+    run("build")
+    times = []
+    for _ in range(reps):
+        n += 1
+        edits.apply("edit-field", n)
+        times.append(run("build")[0])
+    edits.revert()
+    run("build")
+    out["edit-field"] = statistics.median(times)
+    times = {"error": [], "fix": []}
+    for _ in range(reps):
+        n += 1
+        edits.apply("error", n)
+        dt, p = run("build", check=False)
+        if p.returncode == 0:
+            raise RuntimeError(f"{prog}: the build with a type error succeeded")
+        times["error"].append(dt)
+        edits.revert()
+        times["fix"].append(run("build")[0])
+    out["error"], out["fix"] = statistics.median(times["error"]), statistics.median(times["fix"])
+    run("check")
+    times = []
+    for _ in range(reps):
+        n += 1
+        edits.apply("edit-app", n)
+        times.append(run("check")[0])
+    edits.revert()
+    out["check"] = statistics.median(times)
+    edits.apply("app-test", 0)
+    run("test")
+    times = []
+    for _ in range(reps):
+        n += 1
+        edits.apply("app-test", 0)
+        edits.apply("edit-app", n, on_top=True)
+        dt, p = run("test")
+        if "1 passed" not in p.stdout + p.stderr and "zust_bench_tests::adds" not in p.stdout + p.stderr:
+            raise RuntimeError(f"{prog} test: the app's test did not run:\n{(p.stdout + p.stderr)[-1500:]}")
+        times.append(dt)
+    edits.revert()
+    run("build")
+    out["test"] = statistics.median(times)
+    return out
+
+
 def measure(app, reps, vg):
     d = prepare(app)
     r = {"app": app, "lines": lines_of(d), "times": {}, "instructions": {}, "by_process": {}}
@@ -275,6 +374,7 @@ def measure(app, reps, vg):
                 edits.revert()
                 build(d)
         r["times"][sc] = statistics.median(times)
+    r["times"].update(dev_scenarios(d, app, reps, ZAGO, ["--offline"], clean_env()))
     r["phases"] = phases(d, app, n + 1)
     if vg:
         t = time.perf_counter()
@@ -336,6 +436,8 @@ def measure_tool(app, reps, tool):
                 edits.revert()
                 one()
         r["times"][sc] = statistics.median(times)
+    if tool == "cargo":
+        r["times"].update(dev_scenarios(d, app, reps, prog, ["--locked", "--offline", "-q"], env))
     return r
 
 
@@ -376,8 +478,10 @@ def markdown(results, header):
             def cell(x, key):
                 if x is None or "error" in x:
                     return "-"
-                return f"{x['cold_ms'] / 1e3:.1f}" if key == "cold" else f"{x['times'][key]:.0f}"
-            for key in ["cold", *SCENARIOS]:
+                if key == "cold":
+                    return f"{x['cold_ms'] / 1e3:.1f}"
+                return f"{x['times'][key]:.0f}" if key in x["times"] else "-"
+            for key in ["cold", *SCENARIOS, *DEV_SCENARIOS]:
                 out.append(f"| {r['app']} | {key} | {cell(zago, key)} | " + " | ".join(cell(ts.get(t), key) for t in tools) + " |")
             runs = [zago["run"] if zago else "error"] + [ts[t].get("run", "error") if t in ts and "error" not in ts[t] else "error" for t in tools]
             out.append(f"| {r['app']} | run | " + " | ".join(runs) + " |")
@@ -392,11 +496,13 @@ def markdown(results, header):
                 c = r.get("tools", {}).get(t)
                 if not c or "error" in c:
                     continue
-                x = " | ".join(f"{r['times'][s] / c['times'][s]:.1f}x" for s in SCENARIOS)
+                keys = SCENARIOS + DEV_SCENARIOS
+                x = " | ".join(f"{r['times'][s] / c['times'][s]:.1f}x" if s in r["times"] and s in c["times"] else "-" for s in keys)
                 ratios.append(f"| {r['app']} | {t} | {r['cold_ms'] / c['cold_ms']:.1f}x | {x} |")
         if ratios:
-            out += ["", "zago's time over each tool's:", "", "| app | tool | cold | " + " | ".join(SCENARIOS) + " |",
-                    "|---|---|---:|" + "---:|" * len(SCENARIOS), *ratios]
+            keys = SCENARIOS + DEV_SCENARIOS
+            out += ["", "zago's time over each tool's:", "", "| app | tool | cold | " + " | ".join(keys) + " |",
+                    "|---|---|---:|" + "---:|" * len(keys), *ratios]
     kinds = sorted({k for r in results if "error" not in r for by in r["by_process"].values() for k in by})
     if kinds:
         out += ["", "Instructions (M) by process:", "", "| app | scenario | " + " | ".join(kinds) + " |", "|---|---|" + "---:|" * len(kinds)]
