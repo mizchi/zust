@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796914965236,
+  "lastUpdate": 1796914975325,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -417135,6 +417135,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ef5bf676ee84ca4bed3965324d637ff0884ae8e9"
         },
         "date": 1796914226301,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2180,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6336,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "49eef9e9875ba6792deaf6151f8a9cfc13404748",
+          "message": "Keep trait arguments out of method turbofish slots (#1683)\n\n* Keep trait arguments out of method turbofish slots\n\n* Forward only method arguments to concrete trait impls\n\n* Preserve method arguments when the trait uses a default",
+          "timestamp": "2026-12-10T23:51:14+09:00",
+          "tree_id": "d84c3166e8bda741bac835139503b7f2219033e2",
+          "url": "https://github.com/mizchi/zust/commit/49eef9e9875ba6792deaf6151f8a9cfc13404748"
+        },
+        "date": 1796914974129,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
