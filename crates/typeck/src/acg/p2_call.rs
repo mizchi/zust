@@ -7857,16 +7857,23 @@ impl Cx<'_> {
     /// A bound `X: Iterator<Item = &T>` whose X yields no reference (`it.cloned()` of an iterator of u8): rustc's
     /// E0271 (the projection's type differs), where the T it leaves unsolved would be an inference failure
     fn ref_item_mismatch(&self, sig: &FnSig, sol: &[Option<Ty>]) -> Option<String> {
-        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        // (it runs at every generic call: the bound's text first, `Iterator<Item = &..>`, then the solution)
+        let ref_item = |b: &&String| {
+            let b = b.trim_start();
+            b.starts_with("Iterator") && b.contains("Item") && b.contains('&')
+        };
         for (g, (_, bounds)) in sig.generics.iter().enumerate() {
-            let Some(gt) = sol[g].filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) else { continue };
-            for b in bounds.iter().filter(|b| b.trim_start().starts_with("Iterator")) {
+            for b in bounds.iter().filter(ref_item) {
+                let Some(gt) = sol[g].filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) else { break };
+                let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
                 for (name, want) in assoc_constraints(b) {
                     if name != "Item" || !matches!(self.prog.resolve_g(&want, &names), Ok(Ty::Ref(..))) {
                         continue;
                     }
-                    // (the Iterator impl's Item, where another trait's impl gives the type an Item too)
-                    let Some(item) = self.prog.assoc_of_trait(gt, "Item", "Iterator").or_else(|| self.prog.assoc_of(gt, "Item")) else { continue };
+                    let Some(item) = self.prog.assoc_of(gt, "Item").filter(|t| !matches!(t, Ty::Ref(..))) else { continue };
+                    // (the Iterator impl's Item, where another trait's impl gives the type an Item too: looked for
+                    // only for an Item that is no reference, as it walks every impl's Item)
+                    let item = self.prog.assoc_of_trait(gt, "Item", "Iterator").unwrap_or(item);
                     if !matches!(item, Ty::Ref(..)) && !self.prog.has_param(item) && !has_hole(self.prog, item) {
                         let (x, i) = (self.prog.tn(gt), self.prog.tn(item));
                         return Some(format!("expected `{x}` to be an iterator that yields `&_`, but it yields `{i}` (E0271)"));

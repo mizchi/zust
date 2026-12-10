@@ -43,6 +43,31 @@ fn items() -> &'static [(PItem, Option<&'static str>, bool)] {
     PRELUDE_ITEMS
 }
 
+/// Whether a `for` loop iterates a place by value, `for (k, v) in dict {` / `for x in self.items {`: an expression
+/// of identifiers and fields only (not a call, a reference, a range or a block). By each `{` (a memchr) and the text
+/// before it, read backwards: a search for `for ` would read the whole source
+fn for_over_place(src: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (brace, _) in src.match_indices('{') {
+        let before = src[..brace].trim_end();
+        let at = before.rfind(|c: char| !(word(c) || c == '.')).map_or(0, |p| p + 1);
+        let place = &before[at..];
+        if place.is_empty() || place.starts_with(['.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']) || place.contains("..") {
+            continue;
+        }
+        let pre = before[..at].trim_end();
+        let Some(stem) = pre.strip_suffix("in").filter(|_| pre.len() < at) else { continue };
+        if stem.ends_with(word) {
+            continue;
+        }
+        let head = &stem[stem.rfind([';', '{', '}']).map_or(0, |p| p + 1)..];
+        if head.split(|c: char| !word(c)).any(|w| w == "for") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a call that makes an iterator (`.iter()` / `.into_iter()` / `(a..b)`) is followed by a method
 /// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`
 fn iter_chain(src: &str) -> bool {
@@ -87,20 +112,19 @@ fn iter_chain(src: &str) -> bool {
     }
     // (`for x in &mut v.iter()`: the loop's iterator is the reference, std's `impl Iterator for &mut I`, which the
     // code generator has only with the iterators)
-    let mut i = 0;
-    while let Some(k) = src[i..].find("in ") {
-        let at = i + k;
-        i = at + 3;
-        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
-            continue;
-        }
-        let rest = src[i..].trim_start();
-        if !rest.starts_with('&') {
-            continue;
-        }
-        let head = &rest[..rest.find(['{', ';']).unwrap_or(rest.len())];
-        if found.iter().any(|&end| end > i && end <= i + (src.len() - i - rest.len()) + head.len()) {
-            return true;
+    // (an item's, run for each: only one with an iterator made, and by its `&`s (a memchr) with an `in` before them,
+    // not by a search for `in ` over it)
+    if !found.is_empty() {
+        for (amp, _) in src.match_indices('&') {
+            let before = src[..amp].trim_end();
+            let Some(stem) = before.strip_suffix("in").filter(|_| before.len() < amp) else { continue };
+            if stem.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let head = &src[amp..amp + src[amp..].find(['{', ';']).unwrap_or(src.len() - amp)];
+            if found.iter().any(|&end| end > amp && end <= amp + head.len()) {
+                return true;
+            }
         }
     }
     // After the `)` of `(a..b).`
@@ -2873,8 +2897,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_deque_into_vec");
         }
     }
-    // (`for x in d` of a collection by value: the loop calls its `into_iter`, which no word of the source names)
-    if ["BTreeSet", "HashMap", "BTreeMap", "VecDeque", "BinaryHeap"].iter().any(|n| need.contains(n)) && sc.has("for") && sc.has("in") {
+    // (`for x in d` of a collection by value: the loop calls its `into_iter`, which no word of the source names. Of
+    // a map, a VecDeque or a BinaryHeap only where a loop iterates a place: `for r in m.iter().filter(..)` does not,
+    // and the into_iter methods are a cost to every program with a map and a loop, bench/gen_traits.py's)
+    if need.contains("BTreeSet") && sc.has("for") && sc.has("in")
+        || ["HashMap", "BTreeMap", "VecDeque", "BinaryHeap"].iter().any(|n| need.contains(n)) && for_over_place(user_src)
+    {
         need.insert("into_iter");
     }
     // (`for (k, v) in m` with m: `&mut HashMap<K, V>`, or `for (k, v) in &mut m`: the loop calls the map's
@@ -3502,8 +3530,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("BufReader") && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
-    // (`use std::io::prelude::*`: Read, Write, BufRead and Seek, which no word of the source names)
-    if sc.has("io::prelude") {
+    // (`use std::io::prelude::*`: Read, Write, BufRead and Seek, which no word of the source names. The word first:
+    // a path that is not there reads the whole source for a spaced one, `io  ::  prelude`)
+    if sc.has_text("prelude") && sc.has("io::prelude") {
         need.extend(["Read", "Write", "BufRead", "Seek"]);
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
