@@ -6324,10 +6324,6 @@ mod pwm {
     pub trait ErrorType { type Error: Error; }
     impl<T: ErrorType + ?Sized> ErrorType for &mut T { type Error = T::Error; }
 }
-trait Base { type Output; }
-trait Derived: Base {}
-impl<T: Derived> Base for T { type Output = u8; }
-fn byte<T: Derived>() -> T::Output { 1u8 }
 fn main() {}
 "#;
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
@@ -6336,6 +6332,26 @@ fn main() {}
     let invalid = source.replace("type Error = T::Error;", "type Error = ();");
     let errors = session.check(&invalid);
     assert!(errors.iter().any(|error| error.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
+fn assumed_associated_types_shadow_blanket_impl_values() {
+    let source = r#"
+trait Base { type Output; }
+trait Derived: Base {}
+impl<T: Derived> Base for T { type Output = u8; }
+struct Concrete;
+impl Derived for Concrete {}
+fn byte<T: Derived + Base<Output = u8>>() -> T::Output { 1u8 }
+fn concrete() -> <Concrete as Base>::Output { 1u8 }
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let unbound = source.replace(" + Base<Output = u8>", "");
+    let errors = session.check(&unbound);
+    assert!(errors.iter().any(|error| error.line == 7 && error.msg.contains("mismatched types")), "{errors:?}");
 }
 
 #[test]

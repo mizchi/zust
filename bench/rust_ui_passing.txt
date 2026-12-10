@@ -440,6 +440,7 @@ check-pass	associated-types/object-normalization.rs
 check-pass	associated-types/param-env-normalize-cycle.rs
 compile-fail	associated-types/param-env-shadowing-false-positive.rs
 compile-fail	associated-types/param-env-shadowing-gat.rs
+compile-fail	associated-types/param-env-shadowing-issue-149910.rs
 compile-fail	associated-types/param-env-shadowing-suggestion-no-ice-on-missing-assoc-value.rs
 compile-fail	associated-types/point-at-type-on-obligation-failure-2.rs
 compile-fail	associated-types/point-at-type-on-obligation-failure.rs
@@ -1754,6 +1755,7 @@ build-pass	codegen/subtyping-enforces-type-equality.rs
 run-pass	codegen/trait-objects-slice-coercion.rs
 compile-fail	codemap_tests/bad-format-args.rs
 compile-fail	codemap_tests/coherence-overlapping-inherent-impl-trait.rs
+compile-fail	codemap_tests/issue-11715.rs
 compile-fail	codemap_tests/issue-28308.rs
 compile-fail	codemap_tests/one_line.rs
 compile-fail	codemap_tests/overlapping_inherent_impls.rs
@@ -2916,6 +2918,7 @@ check-pass	dyn-compatibility/phantom-fn.rs
 compile-fail	dyn-compatibility/reference-to-bare-trait-in-fn-inputs-and-outputs-issue-125139.rs
 compile-fail	dyn-compatibility/require-assoc-for-all-super-substs.rs
 compile-fail	dyn-compatibility/sized-2.rs
+compile-fail	dyn-compatibility/sized-3.rs
 compile-fail	dyn-compatibility/sized.rs
 compile-fail	dyn-compatibility/spurious-dyn-compat-errors-58734.rs
 compile-fail	dyn-compatibility/static-constructor-prevents-dyn-no-api-guidance.rs
@@ -4363,6 +4366,7 @@ compile-fail	imports/issue-31212.rs
 check-pass	imports/issue-32119.rs
 check-pass	imports/issue-32222.rs
 compile-fail	imports/issue-32354-suggest-import-rename.rs
+compile-fail	imports/issue-32833.rs
 compile-fail	imports/issue-33464.rs
 compile-fail	imports/issue-37887.rs
 compile-fail	imports/issue-38293.rs
@@ -4657,6 +4661,7 @@ run-pass	let-else/let-else-non-copy.rs
 compile-fail	let-else/let-else-non-diverging.rs
 check-pass	let-else/let-else-ref-bindings-pass.rs
 run-pass	let-else/let-else-run-pass.rs
+compile-fail	let-else/let-else-scope.rs
 compile-fail	let-else/let-else-slicing-error.rs
 run-pass	let-else/let-else-source-expr-nomove-pass.rs
 run-pass	let-else/let-else-temp-borrowck.rs
@@ -7267,6 +7272,7 @@ compile-fail	pattern/match-at-pattern-shadows-name.rs
 run-pass	pattern/match-constant-and-byte-literal.rs
 compile-fail	pattern/match-enum-struct-variant-field-missing.rs
 compile-fail	pattern/match-errors-derived-error-suppression.rs
+compile-fail	pattern/missing-ctor-with-ill-formed-inner-ty-issue-148192.rs
 compile-fail	pattern/missing_lifetime.rs
 check-pass	pattern/move-ref-patterns/borrowck-move-ref-pattern-pass.rs
 compile-fail	pattern/move-ref-patterns/borrowck-move-ref-pattern.rs
@@ -7590,6 +7596,7 @@ compile-fail	regions/explicit-static-bound-on-trait.rs
 compile-fail	regions/forall-wf-ref-reflexive.rs
 check-pass	regions/forall-wf-reflexive.rs
 compile-fail	regions/higher-ranked-implied.rs
+compile-fail	regions/impl-trait-lifetime-conflict-hashmap-keys.rs
 run-pass	regions/init-res-into-things.rs
 compile-fail	regions/issue-101280.rs
 compile-fail	regions/issue-102374.rs
@@ -9976,6 +9983,7 @@ compile-fail	union/access_union_field.rs
 compile-fail	union/field_checks.rs
 compile-fail	union/issue-81199.rs
 check-pass	union/issue-99375.rs
+compile-fail	union/projection-as-union-type-error.rs
 check-pass	union/projection-as-union-type.rs
 run-pass	union/union-align.rs
 compile-fail	union/union-assignop.rs
@@ -10171,6 +10179,7 @@ check-pass	wf/wf-dyn-in-hrtb-bound-issue-157122.rs
 compile-fail	wf/wf-dyn-incompatible.rs
 compile-fail	wf/wf-fn-def-check-sig-2.rs
 compile-fail	wf/wf-fn-where-clause.rs
+compile-fail	wf/wf-foreign-fn-decl-ret.rs
 compile-fail	wf/wf-impl-associated-type-region.rs
 compile-fail	wf/wf-impl-associated-type-trait.rs
 compile-fail	wf/wf-impl-self-type.rs
@@ -10180,6 +10189,7 @@ compile-fail	wf/wf-in-fn-type-static.rs
 compile-fail	wf/wf-in-fn-where-clause.rs
 compile-fail	wf/wf-in-foreign-fn-decls-issue-80468.rs
 compile-fail	wf/wf-in-obj-type-static.rs
+compile-fail	wf/wf-packed-on-proj-of-type-as-unimpl-trait.rs
 compile-fail	wf/wf-static-method.rs
 compile-fail	wf/wf-trait-default-fn-where-clause.rs
 compile-fail	wf/wf-where-clauses-pre-normalization.rs

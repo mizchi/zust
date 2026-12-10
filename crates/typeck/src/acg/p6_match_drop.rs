@@ -405,7 +405,10 @@ impl Cx<'_> {
                     let t = self.prog.tn(place.ty()).replace('#', "");
                     return Err(self.at(expr_start(scrut), format!("non-exhaustive patterns: type `{t}` is non-empty (E0004)")));
                 }
-                return Err(self.at(expr_start(scrut), format!("non-exhaustive patterns: `{w}` not covered (E0004)")));
+                // (reported after the body's type check, see non_exhaustive_match: the arms are still checked)
+                if self.non_exhaustive_match.is_none() {
+                    self.non_exhaustive_match = Some(self.at(expr_start(scrut), format!("non-exhaustive patterns: `{w}` not covered (E0004)")));
+                }
             }
             if self.prog.deny_unreachable {
                 if let Some(i) = self.unreachable_arm(arms, &pats, place.ty()) {
@@ -1830,7 +1833,14 @@ impl Cx<'_> {
                         };
                         self.same(SP, ct, t)?;
                         if !(t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)) {
-                            return err(SP, "literal patterns need an integer, float, char, bool or string");
+                            // (a constant through a qualified path, `<() as Foo<'static>>::C` of an `Option<..>`: of
+                            // any type a constant pattern can have, as one named by a plain path)
+                            if !matches!(&**l, Expr::Path(Some(_), _)) {
+                                return err(SP, "literal patterns need an integer, float, char, bool or string");
+                            }
+                            let name = match &**l { Expr::Path(_, path) => path.segs.last().map(|s| s.name.clone()).unwrap_or_default(), _ => String::new() };
+                            let initializer = self.const_of(l).map(|ci| self.prog.consts[ci as usize].expr.as_str());
+                            self.validate_const_pattern(ct, &name, initializer)?;
                         }
                         let cond = self.eq_at(v.unwrap(), c.unwrap(), t, SP)?;
                         self.require(cond, fail);

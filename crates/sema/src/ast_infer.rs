@@ -1031,6 +1031,18 @@ impl Inf<'_> {
         self.prog.struct_by_p(&pp, self.self_sid)
     }
 
+    /// The type of `<Q as Tr>::C`'s constant C: the one type every associated constant of that name has, when it
+    /// names no type parameter
+    fn qualified_const_ty(&self, p: &crate::parse::Path) -> Option<Ty> {
+        let [.., last] = p.segs.as_slice() else { return None };
+        if p.segs.len() < 2 || !last.args.is_empty() || last.fn_args.is_some() {
+            return None;
+        }
+        let cs = self.prog.const_by_last.get(&last.name)?;
+        let t = self.prog.consts[*cs.first()? as usize].ty;
+        (cs.iter().all(|&c| self.prog.consts[c as usize].ty == t) && !self.prog.has_param(t)).then_some(t)
+    }
+
     /// A fn named as a value (`f`, `S::new`): its fn pointer type
     fn fn_path_value(&mut self, p: &Path) -> u32 {
         // (`mem::transmute`, an intrinsic: no fn pointer type of its own (Solver::intrinsic_vals))
@@ -3230,6 +3242,9 @@ impl Inf<'_> {
                 let t = self.prog.consts[ci as usize].ty;
                 self.known(t)
             }
+            // (a trait's associated constant through a qualified path, `<() as Foo<'static>>::C`, as a value or a
+            // pattern: the type its impls give it, when they all give one with no parameters)
+            Expr::Path(Some(_), p) if let Some(t) = self.qualified_const_ty(p) => self.known(t),
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
                 None if ident(p).is_some_and(|id| crate::program::const_generic_value(self.env, id).is_some()) => self.known(Ty::Usize),
@@ -4306,8 +4321,9 @@ impl Inf<'_> {
                 self.unify(av, bv);
                 return self.known(Ty::Ref(m, intern(Ty::Str)));
             }
+            // (with or without a turbofish: `let ok: Zst = *ptr::null();` takes the pointee from the use)
             let null = matches!(last, "null" | "null_mut") && args.is_empty() && p.segs.last().is_some_and(|s| {
-                matches!(s.args.first(), Some(GArg::Ty(t)) if !matches!(t, PTy::Infer))
+                s.args.is_empty() || matches!(s.args.first(), Some(GArg::Ty(t)) if !matches!(t, PTy::Infer))
             })
                 && (p.segs.len() != 1 || self.lookup(last).is_none())
                 && self.prog.fn_by_p(&PPath::of(p), self.env.self_sid).is_none();

@@ -4688,6 +4688,9 @@ impl Cx<'_> {
                 let mut t = t;
                 loop {
                     match t {
+                        // (Self a reference, `z.use_mut()` with `z: &mut &str` of `impl<T> Fake for T`: the reborrow
+                        // is of `*z`, the `&str`, not of the str behind it)
+                        Some(r @ Ty::Ref(..)) if r == *target => break,
                         Some(Ty::Ref(rm, i)) => {
                             p.proj.push(ref_deref(rm));
                             t = Some(*i);

@@ -6582,6 +6582,14 @@ fn renames_std(src: &str) -> bool {
             {
                 return true;
             }
+            if stmt.contains("ParseError") && words().any(|w| w == "string") && words().any(|w| w == "ParseError") {
+                return true;
+            }
+            if stmt.contains("hash_map") && words().any(|w| w == "hash_map")
+                && words().any(|w| matches!(w, "Keys" | "Values" | "ValuesMut" | "Iter" | "IterMut" | "IntoIter" | "Drain"))
+            {
+                return true;
+            }
             if (stmt.contains("IntoKeys") || stmt.contains("IntoValues"))
                 && words().any(|w| matches!(w, "hash_map" | "btree_map"))
                 && words().any(|w| matches!(w, "IntoKeys" | "IntoValues"))
@@ -6743,6 +6751,10 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         // (std's two `Weak`: the prelude's __RcWeak and __ArcWeak, told apart by the path)
         (b"rc" | b"sync", b"Weak") => NS_TYPE,
         (b"btree_map", b"Keys" | b"Values") => NS_TYPE,
+        // (hash_map's iterators, `use std::collections::hash_map::Keys;`: the prelude's Hm* types, by the path)
+        (b"hash_map", b"Keys" | b"Values" | b"ValuesMut" | b"Iter" | b"IterMut" | b"IntoIter" | b"Drain") => NS_TYPE,
+        // (string's `ParseError`, std's alias of Infallible)
+        (b"string", b"ParseError") => NS_TYPE,
         (b"hash_map" | b"btree_map", b"IntoKeys" | b"IntoValues") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
         (b"btree_set" | b"binary_heap", b"Iter") => NS_TYPE,

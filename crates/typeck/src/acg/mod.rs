@@ -761,6 +761,8 @@ impl<'p> Cx<'p> {
             dst_hint: None,
             unsize_to: None,
             adt_targs: None,
+            try_ok_fallback: false,
+            non_exhaustive_match: None,
             peek_ret: None,
             option_map_hint: None,
             peek_m: 0,
@@ -1096,6 +1098,10 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         cx.fmt_glue_body(&sig, true)
     } else {
         cx.body(f, &sig)
+    };
+    let r = match (r, cx.non_exhaustive_match.take()) {
+        (Ok(_), Some(e)) => Err(e),
+        (r, _) => r,
     };
     // (the types recorded, under the fn's name: lines from its line base, as its errors give them)
     if cx.types_rec {
@@ -1897,6 +1903,12 @@ pub struct Cx<'p> {
     pub unsize_to: Option<Ty>,
     /// `Ok::<_, ()>(x)`: the turbofish's type arguments (None for `_`), for the next adt_value
     pub adt_targs: Option<Vec<Option<Ty>>>,
+    /// The `Err(..)` operand of a `?` being built: an output type nothing decides is `()`, see try_fallback_hint
+    pub try_ok_fallback: bool,
+    /// The first `match` of the body whose arms are not exhaustive (E0004, at its scrutinee): reported once the
+    /// body's type check is through, as rustc checks patterns only of a body without type errors (an arm's
+    /// `let v: &bool = &42;` is E0308, not the E0004 of the match before it)
+    pub non_exhaustive_match: Option<String>,
     /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
     /// hint for the parameters only its result names, when the call has no expected type
     pub peek_ret: Option<(u32, Ty)>,
