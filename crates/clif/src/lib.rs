@@ -798,10 +798,13 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                         // (a variadic C fn (its name marked \u{2}) reads al as the number of xmm registers passed
                         // (minclif sets it). Cranelift has no way to set al, so the call goes to a trampoline after
                         // the fn's code (`mov al, 8; jmp n`) that the relocations below point it at)
-                        let va = n.starts_with('\u{2}');
+                        // (every call is a direct one, `call rel32` with a PLT32 relocation: the linker binds it to the
+                        // fn of the program, or to a PLT entry for one of a shared library (libc). Not a load of the
+                        // address from the GOT and an indirect call, which each call of the program paid: fib 1.3x, a
+                        // matmul's inner calls 1.7x slower)
                         let idx = name_of(&n, &mut names);
                         let nm = b.func.declare_imported_user_function(UserExternalName::new(0, idx));
-                        let fr = b.import_function(ExtFuncData { name: ExternalName::user(nm), signature: sr, colocated: va, patchable: false });
+                        let fr = b.import_function(ExtFuncData { name: ExternalName::user(nm), signature: sr, colocated: true, patchable: false });
                         frefs.insert(key, fr);
                         fr
                     }
