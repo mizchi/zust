@@ -4428,6 +4428,13 @@ impl Cx<'_> {
                 out.push((n.clone(), Some(*m), t));
                 true
             }
+            // (`let ref e: i32;` / `let ref mut x @ _v;` / `let a @ _b: i32;`: a reference binding to a place no value
+            // is ever given, and the subpattern's bindings: each declared without a value, a use E0381)
+            Pat::Ident(by_ref, m, n, sub) => {
+                let bt = if *by_ref { Ty::Ref(*m, intern(t)) } else { t };
+                out.push((n.clone(), Some(!*by_ref && *m), bt));
+                sub.as_deref().is_none_or(|s| self.uninit_parts(s, t, out))
+            }
             Pat::Tuple(ps) => match t {
                 Ty::Struct(sid) if prog.is_tuple(sid) && prog.structs[sid as usize].fields.len() == ps.len() => {
                     let fs: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).collect();

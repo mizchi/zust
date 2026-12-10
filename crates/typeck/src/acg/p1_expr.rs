@@ -4441,6 +4441,11 @@ impl Cx<'_> {
             }
             self.bind("__exr_base".into(), bt, bv);
             let Ty::Struct(bsid) = bt else {
+                // (`Person { first_name, ..man.clone() }` of `man: &Person`, Person without Clone: the base is a
+                // reference, E0308 at it)
+                if let Some(want) = st {
+                    return Err(self.at(err_pos(base), format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(bt))));
+                }
                 return err(SP, "the base of `..` must be a struct");
             };
             let all: Vec<String> = self.prog.structs[bsid as usize].fields.iter().map(|f| f.0.clone()).collect();

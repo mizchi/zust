@@ -9357,10 +9357,19 @@ impl Program {
         }
         // (a const generic argument's expression `{ A - 16 }` comes as the expression's text)
         let associated_alias = name.split_once("::").is_some_and(|(owner, _)| self.aliases.contains_key(owner));
+        // (`[u8; usize::MAX]`: a primitive's constant, which the program's constants do not hold)
+        let primitive = name.split_once("::").is_some_and(|(owner, member)| Ty::prim(owner).is_some() && !member.contains(':'));
         let v = if !self.const_index.contains_key(name) && (
-            associated_alias || name.starts_with(|c: char| c.is_ascii_digit())
+            associated_alias || primitive || name.starts_with(|c: char| c.is_ascii_digit())
             || name.bytes().any(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b':'))
         ) {
+            // (`[u8; u32::DOESNOTEXIST]`: no such constant of the primitive, nor of a trait the program implements for it)
+            if primitive && let Some((owner, member)) = name.split_once("::")
+                && Ty::prim(owner).is_some_and(|t| (t.is_int() || t.is_float() || t == Ty::Char) && prim_assoc_const(t, member).is_none())
+                && !self.const_index.keys().any(|k| k.rsplit_once("::").is_some_and(|(_, m)| m == member))
+            {
+                return Err(format!("no associated function or constant named `{member}` found for type `{owner}` in the current scope (E0599)"));
+            }
             let e = crate::parse::parse_expr(name)?;
             let (value, ty) = self.eval_t(&e, 1, None).map_err(unplaced)?;
             if associated_alias && let Some(ty) = ty && ty.name() != "usize" {

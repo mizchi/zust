@@ -78,6 +78,8 @@ pub struct FunctionBuilder {
     gvs: Vec<String>,
     /// Values made by iconst and their constants
     consts: crate::fxhash::FxMap<u32, i64>,
+    /// The values of f32const / f64const that are a NaN (a pattern may not be one)
+    nans: Vec<u32>,
     /// Jumps between blocks (the borrow checker's CFG)
     pub edges: Vec<(Block, Block)>,
     /// The current block has had a terminator placed (instructions after this are unreachable)
@@ -143,7 +145,7 @@ impl FunctionBuilder {
     pub fn new(sig: &Signature) -> FunctionBuilder {
         let ps = sig.params.iter().map(|p| p.value_type).collect();
         let rs = sig.returns.iter().map(|p| p.value_type).collect();
-        FunctionBuilder { m: M::new(ps, rs), funcs: vec![], sigs: vec![], results: vec![], gvs: vec![], consts: crate::fxhash::FxMap::default(), edges: vec![], dead: false, falls: vec![] }
+        FunctionBuilder { m: M::new(ps, rs), funcs: vec![], sigs: vec![], results: vec![], gvs: vec![], consts: crate::fxhash::FxMap::default(), nans: vec![], edges: vec![], dead: false, falls: vec![] }
     }
     pub fn ins(&mut self) -> Ins<'_> {
         Ins(self)
@@ -234,6 +236,10 @@ impl FunctionBuilder {
     pub fn iconst_value(&self, v: Value) -> Option<i64> {
         self.consts.get(&v.0).copied()
     }
+    /// Whether the value is an f32const / f64const of a NaN
+    pub fn is_nan_const(&self, v: Value) -> bool {
+        self.nans.contains(&v.0)
+    }
     pub fn inst_results(&self, i: Inst) -> &[Value] {
         &self.results[i.0 as usize]
     }
@@ -284,10 +290,18 @@ impl Ins<'_> {
         v
     }
     pub fn f64const(mut self, x: f64) -> Value {
-        self.m().f64const(x)
+        let v = self.m().f64const(x);
+        if x.is_nan() {
+            self.0.nans.push(v.0);
+        }
+        v
     }
     pub fn f32const(mut self, x: f32) -> Value {
-        self.m().f32const(x)
+        let v = self.m().f32const(x);
+        if x.is_nan() {
+            self.0.nans.push(v.0);
+        }
+        v
     }
     pub fn load(mut self, t: Type, _: MemFlagsData, a: Value, off: i32) -> Value {
         self.m().load(t, a, off)

@@ -938,6 +938,14 @@ impl Cx<'_> {
         Ty::from_suffix(&ty.name).is_some_and(|t| crate::program::prim_assoc_const(t, &item.name).is_some())
     }
 
+    /// A NaN constant matches nothing: rustc rejects it as a pattern.
+    fn nan_pattern(&self, t: Ty, c: Option<Value>) -> R<()> {
+        if t.is_float() && self.user_code && c.is_some_and(|c| self.b.is_nan_const(c)) {
+            return err(SP, "cannot use NaN in patterns".to_string());
+        }
+        Ok(())
+    }
+
     fn validate_const_pattern(&self, ty: Ty, name: &str, initializer: Option<&str>) -> R<()> {
         // An empty slice contains no values to match. Its element still needs PartialEq.
         if let Ty::Ref(_, Ty::Slice(element)) = ty
@@ -1627,6 +1635,7 @@ impl Cx<'_> {
                 let ce = self.keep_expr(Expr::Path(None, path.clone()));
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
+                self.nan_pattern(t, c)?;
                 let initializer = self.const_of(ce).map(|ci| self.prog.consts[ci as usize].expr.as_str());
                 self.validate_const_pattern(ct, &path.segs.last().unwrap().name, initializer)?;
                 if let (Some(v), Some(c)) = (self.read(p).0, c) {
@@ -1653,6 +1662,7 @@ impl Cx<'_> {
                 let ce = self.keep_expr(path_expr(&n));
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
+                self.nan_pattern(t, c)?;
                 let cond = self.eq_at(v.unwrap(), c.unwrap(), t, SP)?;
                 self.require(cond, fail);
                 Ok(())
@@ -1688,6 +1698,7 @@ impl Cx<'_> {
                 let ce = self.keep_expr(path_expr(n));
                 let (c, cty) = self.expr(ce, Some(ct))?;
                 self.same(SP, cty, ct)?;
+                self.nan_pattern(ct, c)?;
                 let c = match (c, int_pair && ct != t) {
                     (Some(c), true) => Some(self.convert(c, ct, t)),
                     (c, _) => c,
@@ -1832,6 +1843,10 @@ impl Cx<'_> {
                             e => self.expr(e, Some(t))?,
                         };
                         self.same(SP, ct, t)?;
+                        // (`NAN => ..` of `const NAN: f64 = f64::NAN;`: a NaN equals no value)
+                        if t.is_float() && self.user_code && c.is_some_and(|c| self.b.is_nan_const(c)) {
+                            return Err(self.at(crate::parse::expr_pos(l), "cannot use NaN in patterns".into()));
+                        }
                         if !(t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)) {
                             // (a constant through a qualified path, `<() as Foo<'static>>::C` of an `Option<..>`: of
                             // any type a constant pattern can have, as one named by a plain path)
@@ -1847,7 +1862,40 @@ impl Cx<'_> {
                         Ok(())
                     }
                     Pat::Range(start, end, inclusive) => {
+                        // (`1.0..=2.0` of an f64: the float's ordered comparisons, which a NaN fails)
+                        if t.is_float() {
+                            let lo = start.as_deref().map(|e| self.pat_const(e, t)).transpose()?;
+                            let hi = end.as_deref().map(|e| self.pat_const(e, t)).transpose()?;
+                            // (`NAN..=1.0` of `const NAN: f64 = f64::NAN;`: no value is in such a range)
+                            for (e, c) in [(start, lo), (end, hi)] {
+                                if let (Some(e), Some(c)) = (e.as_deref(), c) && self.user_code && self.b.is_nan_const(c) {
+                                    return Err(self.at(crate::parse::expr_pos(e), "cannot use NaN in patterns".into()));
+                                }
+                            }
+                            let (v, _) = self.read(p);
+                            let v = v.unwrap();
+                            if let Some(lo) = lo {
+                                let c = self.b.ins().fcmp(crate::ir::FloatCC::GreaterThanOrEqual, v, lo);
+                                self.require(c, fail);
+                            }
+                            if let Some(hi) = hi {
+                                let cc = if *inclusive { crate::ir::FloatCC::LessThanOrEqual } else { crate::ir::FloatCC::LessThan };
+                                let c = self.b.ins().fcmp(cc, v, hi);
+                                self.require(c, fail);
+                            }
+                            return Ok(());
+                        }
                         if !(t.is_int() || t == Ty::Char) {
+                            // (`[..9, 99..100, _]` of a `[Range<i32>; 3]`: an integer or char literal's end against
+                            // another type, E0308 at the end)
+                            let end_lit = start.as_deref().or(end.as_deref()).and_then(|e| match e {
+                                Expr::Lit(text, at) if text.starts_with('\'') => Some(("`char`", *at)),
+                                Expr::Lit(text, at) if text.starts_with(|c: char| c.is_ascii_digit()) && !text.contains('.') && !text.ends_with("f32") && !text.ends_with("f64") => Some(("integer", *at)),
+                                _ => None,
+                            });
+                            if self.user_code && !t.is_float() && let Some((found, at)) = end_lit {
+                                return Err(self.at(at, format!("mismatched types: expected `{}`, found {found}", self.prog.tn(t))));
+                            }
                             return err(SP, "range patterns need an integer or char");
                         }
                         let lo = start.as_deref().map(|e| self.pat_const(e, t)).transpose()?;
@@ -2005,10 +2053,12 @@ impl Cx<'_> {
         if matches!(p.ty(), Ty::Box(_)) {
             self.check_box_pattern_fields(path, pfields)?;
         }
+        let mut variant = false;
         let fields: Vec<(String, Ty, u32)> = if let Some((sid, vi)) = self.variant_on_record(path, p.ty()) {
             if let Some(fail) = fail {
                 self.test_variant(p, sid, vi, SP, fail)?;
             }
+            variant = self.prog.structs[sid as usize].is_enum;
             self.prog.structs[sid as usize].variants[vi].fields.clone()
         } else if self.pat_struct_by(path).is_some() {
             self.tuple_struct_fields(path, p.ty(), SP)?
@@ -2018,7 +2068,15 @@ impl Cx<'_> {
         let mut out = vec![];
         for (index, (fid, fpat)) in pfields.iter().enumerate() {
             let Some(&(_, fty, off)) = fields.iter().find(|f| f.0 == *fid) else {
-                return err(SP, format!("no field `{fid}`"));
+                // (E0026 at the field: its subpattern's line where it has one (`state: 0`), else the path's)
+                let at = match fpat {
+                    Pat::Lit(e) | Pat::Range(Some(e), ..) | Pat::Range(None, Some(e), _) => crate::parse::expr_pos(e),
+                    q => crate::parse::pat_pos(q),
+                };
+                let at = if at.line == 0 { path.pos } else { at };
+                let named: Vec<&str> = path.segs.iter().map(|s| s.name.as_str()).collect();
+                let what = if variant { "variant" } else { "struct" };
+                return Err(self.at(at, format!("{what} `{}` does not have a field named `{fid}` (E0026)", named.join("::"))));
             };
             if fid.as_bytes().first().is_some_and(u8::is_ascii_digit)
                 && pfields[..index].iter().any(|(previous, _)| previous == fid)

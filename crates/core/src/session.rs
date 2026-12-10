@@ -14484,7 +14484,10 @@ fn hoisted_err_holds(msg: &str) -> bool {
         "return type references lifetime `",
         // (a generic associated type's binding's lifetime that no binder of the item declares: an item in a fn body
         // sees no lifetime of the fn's)
-        "use of undeclared lifetime name `"];
+        "use of undeclared lifetime name `",
+        // (a primitive's constant that is not one, in an array length of a local fn's signature:
+        // `fn f(a: [u8; u32::DOESNOTEXIST])` in a fn body (E0599))
+        "no associated function or constant named `"];
     let unused = msg.starts_with("function `") && msg.contains("is never used") || msg.starts_with("type parameter `") && msg.ends_with("is never used (E0091)")
         // (two variants or foreign items of one name, in the item itself)
         || msg.starts_with("the name `") && msg.ends_with("is defined multiple times (E0428)");

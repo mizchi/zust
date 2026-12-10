@@ -11538,3 +11538,110 @@ fn part130_associated_constants_a_primitive_does_not_have() {
         ("trait Foo { const ID: i32 = 3; }\nimpl Foo for i32 {}\ntrait Bar { const B: u8; }\nimpl<T> Bar for T { const B: u8 = 1; }\nfn f() -> i32 {\n    i32::ID + u8::B as i32 + i32::BITS as i32 + f64::EPSILON as i32\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part131_program_types_named_like_prelude_types() {
+    // (a type of the program named like one of the prelude's (`enum Ordering`, `enum Option<T>`, `struct Reverse`,
+    // `struct PhantomData`), whatever its attributes: the program's, renamed apart, beside std's. As rustc 1.97)
+    part118_cases(&[
+        ("#[derive(Debug, PartialEq)]\nenum Ordering {\n    Less,\n    More,\n}\nfn f() -> (u8, Ordering) {\n    (std::cmp::max(1u8, 2), Ordering::More)\n}\n", None, None),
+        ("enum Option<T> {\n    Some(T),\n    None,\n}\npub fn foo() -> Option<u8> {\n    Some(42_u8)\n}\n", Some((6, "mismatched types")), Some((6, "mismatched types"))),
+        ("struct Reverse(u8);\nfn f() -> bool {\n    std::cmp::Reverse(3) < std::cmp::Reverse(2) && Reverse(1).0 == 1\n}\n", None, None),
+        ("struct PhantomData;\nfn f() -> (PhantomData, std::marker::PhantomData<u8>) {\n    (PhantomData, std::marker::PhantomData)\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part131_type_aliases_named_like_prelude_types() {
+    // (`type Ordering = i8;` / `type Range = std::ops::Range<usize>;` / `type Option = std::option::Option<u8>;`: the
+    // program's alias, not the prelude's type of that name. As rustc 1.97)
+    part118_cases(&[
+        ("type Ordering = i8;\nfn f(a: u8, b: u8) -> Ordering {\n    match a.cmp(&b) {\n        std::cmp::Ordering::Less => -1,\n        _ => 1,\n    }\n}\n", None, None),
+        ("type Range = std::ops::Range<usize>;\nfn demo(r: &Range) -> usize {\n    r.end - r.start\n}\nfn g() -> usize {\n    demo(&(1..10)) + demo(1..10)\n}\n", Some((6, "mismatched types")), Some((6, "mismatched types"))),
+        ("type Option = std::option::Option<u8>;\nfn f(x: Option) -> u8 {\n    x.unwrap_or(0)\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part131_ranges_as_values() {
+    // (`let r = 0..3u8; r.start`, `(0..5usize).len()`, `&v[r]` of a `Range` value: the prelude's Range / RangeInclusive,
+    // with or without an iterator in the program, not "ranges can only be used directly in `for` loops here". A
+    // range moved is moved (E0382); `&a..&b` at a block's tail holds both loans (E0597). As rustc 1.97)
+    part118_cases(&[
+        ("fn f() -> u8 {\n    let r = 0..3u8;\n    let s = 1..=4u8;\n    r.start + r.end + *s.start() + *s.end() + (0..5usize).len() as u8\n}\n", None, None),
+        ("fn f() -> u32 {\n    let range = 0..1;\n    let r = range;\n    let x = range.start;\n    x + r.end\n}\n", Some((4, "use of moved value")), Some((4, "use of moved value"))),
+        ("fn f() -> i32 {\n    let r = {\n        let a = 42;\n        let b = 42;\n        &a..&b\n    };\n    *r.start + *r.end\n}\n", Some((5, "`a` does not live long enough")), Some((5, "`a` does not live long enough"))),
+        ("fn f(v: &[u8]) -> &[u8] {\n    let r = 1..v.len();\n    &v[r]\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part131_array_lengths_inferred_in_lets() {
+    // (`let a: [i32; _] = [1, 2, 3];` / `[0; 3]` / `&[1, 2]` / nested: the length from the initializer; in a const's or a
+    // static's type, E0121. As rustc 1.97)
+    part118_cases(&[
+        ("fn f() -> usize {\n    let foo: [i32; _] = [1, 2, 3];\n    let bar: [i32; _] = [0; 3];\n    let r: &[i32; _] = &[1, 2];\n    let m: [[u8; _]; 2] = [[1, 2], [3, 4]];\n    foo.len() + bar.len() + r.len() + m[0].len()\n}\n", None, None),
+        ("const FOO: [i32; _] = [1, 2, 3];\n", Some((1, "the placeholder `_` is not allowed within types on item signatures for constants (E0121)")), Some((1, "the placeholder `_` is not allowed within types on item signatures for constants (E0121)"))),
+        ("static S: &[u8; _] = &[1];\n", Some((1, "the placeholder `_` is not allowed within types on item signatures for static variables (E0121)")), Some((1, "the placeholder `_` is not allowed within types on item signatures for static variables (E0121)"))),
+        ("fn f() {\n    let a: [u8; _] = [1, 2];\n    let b: [u8; 3] = a;\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+    ]);
+}
+
+#[test]
+fn part131_primitive_constants_in_array_lengths() {
+    // (`[u8; u32::DOESNOTEXIST]` is E0599 at the item; `[u8; u32::N]` of a trait the program implements for u32,
+    // `[0u8; u8::MAX as usize]`, `[(); usize::MAX]` are lengths. As rustc 1.97)
+    part118_cases(&[
+        ("fn f(a: [u8; u32::DOESNOTEXIST]) {}\n", Some((1, "no associated function or constant named `DOESNOTEXIST` found for type `u32` in the current scope (E0599)")), Some((1, "no associated function or constant named `DOESNOTEXIST` found for type `u32` in the current scope (E0599)"))),
+        ("trait Tr {\n    const N: usize;\n}\nimpl Tr for u32 {\n    const N: usize = 3;\n}\nfn f(a: [u8; u32::N]) -> usize {\n    a.len() + [0u8; u8::MAX as usize].len()\n}\n", None, None),
+        ("pub static FOO: [(); usize::MAX] = [(); usize::MAX];\nfn f() {\n    let _ = &[(); usize::MAX];\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part131_struct_pattern_fields() {
+    // (a field a struct pattern names twice is E0025 at the second, before "pattern does not mention all fields"; a field
+    // the struct or variant does not have is E0026 at it. As rustc 1.97)
+    part118_cases(&[
+        ("struct Foo {\n    a: usize,\n}\nfn f() {\n    let Foo {\n        a: _,\n        a: _\n    } = Foo { a: 29 };\n}\n", Some((7, "field `a` bound multiple times in the pattern (E0025)")), Some((7, "field `a` bound multiple times in the pattern (E0025)"))),
+        ("struct S {\n    a: u8,\n}\nfn f(s: S) -> u8 {\n    match s {\n        S {\n            b: 0,\n            ..\n        } => 1,\n        _ => 0,\n    }\n}\n", Some((7, "struct `S` does not have a field named `b` (E0026)")), Some((7, "struct `S` does not have a field named `b` (E0026)"))),
+        ("enum E {\n    V { a: u8 },\n}\nfn g(e: E) -> u8 {\n    let E::V { c, .. } = e;\n    c\n}\n", Some((5, "variant `E::V` does not have a field named `c` (E0026)")), Some((5, "variant `E::V` does not have a field named `c` (E0026)"))),
+        ("struct P {\n    x: u8,\n    y: u8,\n}\nfn f(p: P) -> u8 {\n    let P { x, y: z } = p;\n    x + z\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part131_struct_update_base_of_another_type() {
+    // (`Person { age: 3, ..man.clone() }` of `man: &Person`, Person without Clone: the base is `&Person`, E0308 at the
+    // base, not "the base of `..` must be a struct" at the literal. As rustc 1.97)
+    part118_cases(&[
+        ("struct Person {\n    first_name: String,\n    age: u32,\n}\nfn f(man: &Person) -> Person {\n    Person {\n        age: 3,\n        ..man.clone()\n    }\n}\n", Some((8, "mismatched types: expected `Person`, found `&Person`")), Some((8, "mismatched types: expected `Person`, found `&Person`"))),
+        ("#[derive(Clone)]\nstruct P {\n    a: String,\n    b: u32,\n}\nfn f(p: &P) -> P {\n    P { b: 1, ..p.clone() }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part131_ref_and_at_bindings_without_an_initializer() {
+    // (`let ref mut x @ _v;` / `let a @ _b: i32;` / `let ref e: i32;`: each binding declared without a value, a use E0381,
+    // not "`let` without initializer is not supported". As rustc 1.97)
+    part118_cases(&[
+        ("fn f() {\n    let ref mut x @ _v;\n    *x = 1;\n}\n", Some((3, "used binding `x` isn't initialized")), Some((3, "used binding `x` isn't initialized"))),
+        ("fn f() -> i32 {\n    let a @ _b: i32;\n    a\n}\n", Some((3, "used binding `a` isn't initialized")), Some((3, "used binding `a` isn't initialized"))),
+        ("fn f() {\n    let ref e: i32;\n    println!(\"{:?}\", e);\n}\n", Some((3, "used binding `e` isn't initialized")), Some((3, "used binding `e` isn't initialized"))),
+    ]);
+}
+
+#[test]
+fn part131_range_patterns_of_floats_and_of_other_types() {
+    // (`1.0..=2.0` / `2.5..3.0` of an f64 are range patterns, not "range patterns need an integer or char"; an integer
+    // range against `Option<u8>` or a `Range<i32>` element is E0308 at the range; a NaN constant is not a pattern. As
+    // rustc 1.97)
+    part118_cases(&[
+        ("fn f(x: f64) -> u8 {\n    match x {\n        1.0..=2.0 => 1,\n        2.5..3.0 => 2,\n        _ => 0,\n    }\n}\n", None, None),
+        ("fn g(o: Option<u8>) -> u8 {\n    match o {\n        0..=3 => 1,\n        _ => 0,\n    }\n}\n", Some((3, "mismatched types: expected `Option<u8>`, found integer")), Some((3, "mismatched types: expected `Option<u8>`, found integer"))),
+        ("fn f() {\n    match [5..4, 99..105, 43..44] {\n        [..9, 99..100, _] => {}\n        _ => {}\n    }\n}\n", Some((3, "mismatched types: expected `Range<i32>`, found integer")), Some((3, "mismatched types: expected `Range<i32>`, found integer"))),
+        // (a NaN constant, as the pattern or as a range end, matches nothing: rejected at the pattern)
+        ("const NAN: f64 = f64::NAN;\nfn f(x: f64) -> u8 {\n    match x {\n        NAN => 1,\n        _ => 0,\n    }\n}\n", Some((4, "cannot use NaN in patterns")), Some((4, "cannot use NaN in patterns"))),
+        ("const NAN: f32 = f32::NAN;\nfn f(x: f32) -> u8 {\n    match x {\n        NAN..=1.0 => 1,\n        _ => 0,\n    }\n}\n", Some((4, "cannot use NaN in patterns")), Some((4, "cannot use NaN in patterns"))),
+    ]);
+}

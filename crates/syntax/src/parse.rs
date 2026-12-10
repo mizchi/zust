@@ -570,6 +570,35 @@ pub enum GArg {
     Const(Expr),
 }
 
+/// `let a: [i32; _] = [1, 2, 3];`, `let r: &[u8; _] = &[0; 4];`: an array length `_` in a let's annotation, which
+/// rustc infers, given by the initializer's array expression (its elements' count, a repeat's count). Another
+/// initializer leaves the `_` ("cannot find constant `_`")
+fn fill_array_len_holes(t: &mut Ty, init: &Expr) {
+    let hole = |n: &Expr| matches!(n, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_");
+    let mut init = init;
+    while let Expr::Paren(x) = init {
+        init = x;
+    }
+    match (t, init) {
+        (Ty::Array(el, n), Expr::Array(es)) => {
+            if hole(n) {
+                **n = Expr::Lit(es.len().to_string(), expr_pos(init));
+            }
+            if let Some(first) = es.first() {
+                fill_array_len_holes(el, first);
+            }
+        }
+        (Ty::Array(el, n), Expr::Repeat(x, count)) => {
+            if hole(n) {
+                **n = (**count).clone();
+            }
+            fill_array_len_holes(el, x);
+        }
+        (Ty::Ref(_, _, inner), Expr::Ref(_, x)) => fill_array_len_holes(inner, x),
+        _ => {}
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Ty {
     Path(Option<Box<Ty>>, Path),
@@ -2885,6 +2914,7 @@ impl Parser<'_> {
                     rest = true;
                     break;
                 }
+                let at = self.i;
                 let r = self.eat_ident("ref");
                 let m = self.eat_ident("mut");
                 let n = match self.tok(0) {
@@ -2901,6 +2931,13 @@ impl Parser<'_> {
                 // at the `:`)
                 if (r || m) && self.is_punct(":") && !self.punct_at(1, ":") {
                     return Err(self.err_plain("expected `,`"));
+                }
+                // (`Foo { a: _, a: _ }`: a field the pattern names twice, E0025 at the second, whatever the type
+                // (the type check would see the struct's fields first: "pattern does not mention all fields"))
+                let fname = field_name(n.clone());
+                if fs.iter().any(|(f, _): &(String, Pat)| *f == fname) {
+                    let t = &self.toks[at];
+                    return Err(format!("{}:{}: field `{fname}` bound multiple times in the pattern (E0025)", t.line, t.col + 1));
                 }
                 if self.eat_punct(":") {
                     fs.push((field_name(n), self.pat()?));
@@ -4115,6 +4152,10 @@ impl Parser<'_> {
             if !macro_capture {
                 self.expect_punct(";")?;
             }
+            let mut t = t;
+            if let (Some(t), Some(init)) = (t.as_mut(), init.as_ref()) {
+                fill_array_len_holes(t, init);
+            }
             return Ok(Stmt::Let(p, t, init, els, spos));
         }
         // (a statement starting with `if .. {}` / `match .. {}` / `{ .. }` etc. ends there: the next `*p = 1;` is not made a multiplication)
@@ -5128,7 +5169,7 @@ impl Parser<'_> {
                     self.ty()?
                 };
                 if !self.fragment && !missing && ty_has_infer(&t) {
-                    return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for statics (E0121)"));
+                    return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for static variables (E0121)"));
                 }
                 // (`static X: T;` in an extern block: a symbol of the program it links with, no initializer)
                 if self.is_punct(";") && !self.in_extern && !self.fragment {
@@ -5914,7 +5955,9 @@ fn ty_has_infer(t: &Ty) -> bool {
             q.as_deref().is_some_and(ty_has_infer)
                 || p.segs.iter().any(|s| s.args.iter().any(arg) || s.fn_args.as_ref().is_some_and(|(ps, r)| ps.iter().any(ty_has_infer) || r.as_deref().is_some_and(ty_has_infer)))
         }
-        Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => ty_has_infer(i),
+        Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) => ty_has_infer(i),
+        // (`[i32; _]`: its length too)
+        Ty::Array(i, n) => ty_has_infer(i) || matches!(&**n, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_"),
         Ty::Tuple(ts) => ts.iter().any(ty_has_infer),
         Ty::Fn(ps, r) => ps.iter().any(ty_has_infer) || ty_has_infer(r),
         // (`&dyn Fn(_)`: the arguments of a bound's trait)
