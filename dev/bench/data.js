@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796892278033,
+  "lastUpdate": 1796892285891,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -251416,6 +251416,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 270.906,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3241ae74d50e5be2bd8be172c518eb3e9dc67811",
+          "message": "rustc ratio: incremental cargo for the realworld apps, Measure fails on failure (#1653)\n\n* Bench every edit of the development loop against cargo\n\nscenarios.py and realworld.py measure more of what one does while\ndeveloping: a signature change (with its callers), a new struct field, a\nbuild with a type error and the build that fixes it, `check` against\n`cargo check` and `test` against `cargo test` (plus add-fn, comment and\nrevert in the ratio floors). rustc_ratio.py puts every one of them, and\nthe four real-world apps, under a floor, and prints on how many paths\nzustc is ahead.\n\nThe rustc-ratio workflow checks out the cratebench/vendor submodules,\nwhich deps_bench.py builds: without them it has never passed. Its\ntimeout grows for the new scenarios. scenarios.py no longer follows an\nexported CARGO_TARGET_DIR (zago and cargo shared one target directory).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* rustc ratio: cargo incremental in the realworld apps, failures fail the Measure step\n\n- bench/realworld.py: clean_env drops CARGO_INCREMENTAL, as bench/scenarios.py does. CI's rust-cache exports\n  CARGO_INCREMENTAL=0, so cargo's edit builds of the `rw <app>` metrics were timed without its incremental cache, and\n  their floors would have been set from ratios that favour zustc.\n- bench/realworld.py, bench/scenarios.py: CARGO_BUILD_TARGET_DIR is dropped with CARGO_TARGET_DIR.\n- rustc-ratio.yml: the steps run under bash with pipefail. `measure | tee` hid the measurement's failure (the run of\n  2026-12-07 shows Measure green, then Check the floors failing on a missing out/rustc_ratio.json).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GojFH5F2Vhb3pDUMYcT\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T17:33:39+09:00",
+          "tree_id": "cd8ebb1ea5dbaee544fbb3dbda8dce05311e5f35",
+          "url": "https://github.com/mizchi/zust/commit/3241ae74d50e5be2bd8be172c518eb3e9dc67811"
+        },
+        "date": 1796892284870,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.793,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.573,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.945,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 30.909,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.535,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.268,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.708,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 457.644,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 268.434,
             "unit": "MiB"
           }
         ]
