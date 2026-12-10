@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796902483207,
+  "lastUpdate": 1796902491141,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -413796,6 +413796,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/104aa5b9704041e408bb8498d5ddf66ec50f0981"
         },
         "date": 1796901852337,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.54,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6318,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a588c201f169af87b2d92efe420e3c7c16cfd663",
+          "message": "Keep trait defaults on boxes when another impl overrides them (#1676)",
+          "timestamp": "2026-12-10T20:16:45+09:00",
+          "tree_id": "71de53857a4d3cdba63c8573d6c5581f69d7bcff",
+          "url": "https://github.com/mizchi/zust/commit/a588c201f169af87b2d92efe420e3c7c16cfd663"
+        },
+        "date": 1796902490099,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
