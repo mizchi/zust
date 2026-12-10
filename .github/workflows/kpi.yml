@@ -67,15 +67,9 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      # (valgrind as the measuring jobs install it, from the packages ci.yml keeps or else from the mirror: the key
-      # names the version installed, which each measuring job checks it has too)
-      - name: Restore valgrind's packages
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/apt-debs
-          key: apt-valgrind-ubuntu-24.04-v1
+      # The planner and measuring jobs install from refreshed indices, then compare their toolchain fingerprints.
       - name: Install valgrind
-        run: bash scripts/ci_install_valgrind.sh
+        run: bash scripts/ci_install_valgrind.sh --refresh
       # (the key of a commit's KPIs: the files they are measured from (not the documents, nor the KPI log that main's
       # commits append to, nor the ceilings the ratchet job lowers; submodules by their commits), and what moves the counts besides them: the toolchain,
       # valgrind, the runner's OS and its C library (cachegrind counts its instructions too). A commit that changes
@@ -201,11 +195,6 @@ jobs:
           cache-targets: "false"
           shared-key: kpi
           save-if: ${{ matrix.side == 'head' && matrix.part == 'gen5000' }}
-      - name: Restore valgrind's packages
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/apt-debs
-          key: apt-valgrind-ubuntu-24.04-v1
       - name: Install wild, and valgrind in the background
         env:
           INSTALLER: ${{ needs.plan.outputs.installer }}
@@ -214,7 +203,7 @@ jobs:
           # (as in ci.yml: the build does not need valgrind; nothing of the step's output stays open in the background.
           # The head's script, which plan passes on, for the base too, as plan installed it)
           echo "$INSTALLER" | base64 -d > ~/ci_install_valgrind.sh
-          { bash ~/ci_install_valgrind.sh >~/valgrind-install.log 2>&1 </dev/null && echo 0 || echo 1; } >~/valgrind-install.done 2>/dev/null &
+          { bash ~/ci_install_valgrind.sh --refresh >~/valgrind-install.log 2>&1 </dev/null && echo 0 || echo 1; } >~/valgrind-install.done 2>/dev/null &
       - name: Build
         run: cargo build --release --workspace
       - name: Wait for valgrind
