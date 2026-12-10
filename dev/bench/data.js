@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796895246830,
+  "lastUpdate": 1796895254914,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -252328,6 +252328,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 272.391,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6e375beebe451018397acf4e2aabb354f621294f",
+          "message": "Region check part 128: inference failures behind other errors, tuple-struct constructors as field values (#1664)\n\n* Region check part 128: inference failures behind other errors, tuple-struct constructors as field values\n\nrustc reports E0282/E0283 only in a body with no other type error. When a fn's\nfirst error is an inference failure, acg checks it again with `!` for what\nnothing decides, and reports that check's error when it is one rustc's type\ncheck gives there (mismatched types, argument count, no method), with `!`\nprinted `_`. Errors about the `!` itself, of two types one up to the `!`s, of a\nliteral's default, of a borrow check, after a call/method/field of a `!` local\n(rustc's eager E0282) or after a closure instance the `!` reached are not taken.\n\nA call parameter's mismatch now names its type with what the arguments decided\n(\"expected `i32`\", \"expected `&_`\"), outside placeholder instances.\n\n`Bar { bar: Foo }` with a tuple struct Foo: the constructor as a struct\nliteral's field value is rewritten as a call argument's is.\n\ncompile-fail 6266 -> 6274 (+8), 0 regressions; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 128 report: results with main ae77167 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T18:20:45+09:00",
+          "tree_id": "b1731324bfc7fb0d9e6e117a39d493688cbf42f9",
+          "url": "https://github.com/mizchi/zust/commit/6e375beebe451018397acf4e2aabb354f621294f"
+        },
+        "date": 1796895253797,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.589,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.357,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.705,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.854,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.705,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.483,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 14.828,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 374.092,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 268.883,
             "unit": "MiB"
           }
         ]
