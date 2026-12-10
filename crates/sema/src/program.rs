@@ -18252,7 +18252,7 @@ fn syn_names(t: &TySyn, n: &str) -> bool {
     }
 }
 
-fn syn_has_assoc(t: &TySyn) -> bool {
+pub(crate) fn syn_has_assoc(t: &TySyn) -> bool {
     match t {
         TySyn::Assoc(..) => true,
         TySyn::App(n, a) => n.contains("::") || a.iter().any(syn_has_assoc),

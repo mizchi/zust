@@ -102,6 +102,14 @@ pub struct Clause {
     pub head: Option<Box<crate::types::RHeadSyn>>,
 }
 
+#[derive(Clone, Debug)]
+struct ImplProjection {
+    item: usize,
+    subject: Ty,
+    owner: String,
+    args: Vec<Ty>,
+}
+
 /// The program's impls of its own traits, by trait name
 #[derive(Default, Debug, Clone)]
 pub struct TraitDb {
@@ -111,6 +119,8 @@ pub struct TraitDb {
     default_assoc_types: FxSet<(String, String)>,
     /// Lazily narrow goals on nominal types in large impl groups.
     nominal_impls: OnceLock<FxMap<String, NominalImpls>>,
+    /// Qualified projections written as trait arguments in concrete impl headers.
+    impl_projections: Vec<ImplProjection>,
     pub clauses: FxMap<String, Vec<Clause>>,
     /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
     /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
@@ -501,6 +511,13 @@ impl TraitDb {
                     }
                 }
             }
+            if !s.impl_trait_args.is_empty() && gn.is_empty() && s.where_types.is_empty() && s.hdr_regions.is_none() {
+                for arg in &s.impl_trait_args {
+                    if let Some(projection) = db.impl_projection(p, ii, arg) {
+                        db.impl_projections.push(projection);
+                    }
+                }
+            }
             if self_ty.is_some_and(|t| has_assoc(p, t, 0)) || args.as_ref().is_some_and(|a| a.iter().any(|&t| has_assoc(p, t, 0))) {
                 exact = false;
             }
@@ -526,6 +543,55 @@ impl TraitDb {
         }
         db.close_lt_traits();
         db
+    }
+
+    /// Read the obligation from the written projection, before resolving the impl argument can erase it.
+    fn impl_projection(&self, p: &Program, item: usize, arg: &TySyn) -> Option<ImplProjection> {
+        use crate::ast_types::{NO_STD_ASSOC, TARGS_PREFIX, split_trait_assoc};
+        let TySyn::Assoc(base, name) = arg else { return None };
+        let (subject, owner, member, args) = if let Some(qualified) = name.strip_prefix(TARGS_PREFIX) {
+            let (owner, member) = qualified.split_once('#')?;
+            let TySyn::Tuple(parts) = &**base else { return None };
+            let (subject, args) = parts.split_first()?;
+            (subject, owner, member, args)
+        } else {
+            let (member, owner) = split_trait_assoc(name);
+            (&**base, owner?, member, &[][..])
+        };
+        let owner = trait_name(owner);
+        let member = member.strip_prefix(NO_STD_ASSOC).unwrap_or(member);
+        if !self.user.contains(owner) || p.assoc_bounds_of(owner, member).is_none()
+            || std::iter::once(subject).chain(args).any(crate::program::syn_has_assoc)
+        {
+            return None;
+        }
+        let subject = p.resolve_g(subject, &[]).ok()?;
+        let mut args = args.iter().map(|arg| p.resolve_g(arg, &[]).ok()).collect::<Option<Vec<_>>>()?;
+        p.fill_trait_type_defaults(owner, subject, &mut args).ok()?;
+        if args.len() != p.trait_parameters(owner).len()
+            || std::iter::once(subject).chain(args.iter().copied()).any(|t| !ground(p, t, 0) || fn_ref(p, t, 0) || has_dyn(p, t, 0))
+        {
+            return None;
+        }
+        Some(ImplProjection { item, subject, owner: owner.to_string(), args })
+    }
+
+    /// Forming `<T as Tr<A>>::Item` in an impl header requires `T: Tr<A>`.
+    pub fn invalid_impl_projection(&self, p: &Program) -> Option<(usize, String)> {
+        if p.has_mods || !p.item_crate.is_empty() {
+            return None;
+        }
+        self.impl_projections.iter().find_map(|ImplProjection { item, subject, owner, args }| {
+            let search = Search { expand_trait_defaults: true, ..Search::default() };
+            let mut cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+            if cx.solve(FUEL, *subject, owner, owner, Some(args)) != Ans::No {
+                return None;
+            }
+            let bound = if args.is_empty() { owner.clone() } else {
+                format!("{owner}<{}>", args.iter().map(|&t| display_ty(p, t)).collect::<Vec<_>>().join(", "))
+            };
+            Some((*item, not_held(&display_ty(p, *subject), &bound)))
+        })
     }
 
     /// The where clauses of impl `item` on what is not one of its parameters, read by the driver from its header
