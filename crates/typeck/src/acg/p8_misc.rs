@@ -564,6 +564,19 @@ impl Cx<'_> {
                     });
                 }
             }
+            // (`w.clone()` of a type with no Clone that derefs, `W: Deref<Target = String>` or std's LazyLock: rustc's
+            // probe goes on to the target, whose clone it is (a `String`), `(*w).clone()`)
+            if let (Ty::Struct(sid), true, None) = (pt, self.user_code, &self.explicit_trait) {
+                let b = self.prog.base_of(sid);
+                let lazy = matches!(self.prog.structs[b as usize].name.as_str(), "LazyLock" | "LazyCell") && self.prog.struct_item.get(b as usize).is_some_and(|&ii| ii >= self.prog.prelude_from);
+                if (self.prog.method(sid, "deref").is_some() || self.prog.method(b, "deref").is_some())
+                    && !user_clone(sid)
+                    && (lazy || self.not_clone(pt, 0))
+                {
+                    let d = self.keep_expr(mcall(Expr::Paren(Box::new(Expr::Unary("*".into(), receiver.clone(), Default::default()))), "clone", vec![]));
+                    return self.expr(d, None).map(Some);
+                }
+            }
             let mut t = pt;
             while let Ty::Ref(_, i) = t {
                 if t.is_fat() {

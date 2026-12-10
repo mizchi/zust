@@ -3108,10 +3108,17 @@ impl Cx<'_> {
                     }
                     _ => None,
                 });
+                // (or the unwrap's, `let s: String = s0.try_into().unwrap()`, left in try_into_hint; an inferred
+                // `Result<String, _>` there may guess another error type)
+                let hinted = self.try_into_hint == Some(source) && target.is_none_or(|t| matches!(t, Ty::Struct(rs)
+                    if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result" && self.prog.structs[rs as usize].args.first() == Some(&source)));
                 if self.prog.std_reflexive_try_error(source, "TryInto", &[source]).is_some()
                     && let Some(result) = self.result_of(source, "Infallible")
-                    && (target == Some(result) || destination == Some(source))
+                    && (target == Some(result) || destination == Some(source) || hinted)
                 {
+                    if hinted {
+                        self.try_into_hint = None;
+                    }
                     let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![recv.clone()]));
                     return self.expr(ok, Some(result));
                 }

@@ -551,6 +551,12 @@ impl Cx<'_> {
             Ty::Array(t, _) => *t,
             Ty::Ref(_, Ty::Slice(t)) => **t,
             // &str has the same representation as [u8]
+            Ty::Ref(false, Ty::Str) if matches!(mc, Expr::MethodCall(_, m, ..) if m == "try_into") => {
+                if let Some(v) = self.str_try_into(mc, expected)? {
+                    return Ok(Some(v));
+                }
+                return self.str_method(mc);
+            }
             Ty::Ref(_, Ty::Str) => return self.str_method(mc),
             Ty::Ptr(_, t) => return self.ptr_method(mc, rt, *t),
             t if t.is_float() => return self.float_method(mc, t),
@@ -904,6 +910,31 @@ impl Cx<'_> {
     }
 
     /// &str: len / is_empty / as_bytes / as_ptr (the representation is the same as &[u8])
+    /// `"a".try_into()` into a String: std's blanket TryFrom over its `From<&str>`, which cannot fail (Infallible).
+    /// The target is the expected or inferred Result's, or the unwrap's (try_into_hint)
+    fn str_try_into(&mut self, mc: &Expr, expected: Option<Ty>) -> R<Option<V>> {
+        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { return Ok(None) };
+        if mc_name != "try_into" || !mc_args.is_empty() || !mc_tf.is_empty()
+            || !(self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
+            || !self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr.rsplit("::").next() == Some("TryInto"))
+        {
+            return Ok(None);
+        }
+        let Some(&string) = self.prog.struct_index.get("String") else { return Ok(None) };
+        let string = Ty::Struct(string);
+        let to_string = |t: Ty| matches!(t, Ty::Struct(rs) if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result"
+            && self.prog.structs[rs as usize].args.first() == Some(&string));
+        let target = expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied());
+        if !(target.is_some_and(to_string) || target.is_none() && self.try_into_hint == Some(string)) {
+            return Ok(None);
+        }
+        let Some(result) = self.result_of(string, "Infallible") else { return Ok(None) };
+        self.try_into_hint = None;
+        let owned = mcall(Expr::Paren(mc_recv.clone()), "to_owned", vec![]);
+        let ok: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![owned]));
+        self.expr(ok, Some(result)).map(Some)
+    }
+
     pub(crate) fn str_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;

@@ -258,6 +258,27 @@ impl Cx<'_> {
             let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
             return err(pos, format!("binary operation `{op}` cannot be applied to a fn item (cast it to a fn pointer)"));
         }
+        // (`s == x.try_into().unwrap()` / `s == x.into()` with s a String: its PartialEq impls are several (`str`,
+        // `&str`, `String`, `Path`, ..), so nothing chooses the conversion's target (E0283 at the conversion))
+        if !assign && matches!(op, "==" | "!=") && self.user_code
+            && let Some(Ty::Struct(ls)) = self.peek(left)
+            && self.prog.structs[self.prog.base_of(ls) as usize].name == "String"
+            && self.prog.struct_item.get(self.prog.base_of(ls) as usize).is_some_and(|&ii| ii >= self.prog.prelude_from)
+        {
+            let conv = match strip_paren(right) {
+                Expr::MethodCall(r, m, g, a, _) if matches!(m.as_str(), "unwrap" | "expect") && g.is_empty() => match strip_paren(r) {
+                    c @ Expr::MethodCall(_, m2, g2, a2, _) if m2 == "try_into" && g2.is_empty() && a2.is_empty() && a.len() <= 1 => Some(c),
+                    _ => None,
+                },
+                c @ Expr::MethodCall(_, m, g, a, _) if m == "into" && g.is_empty() && a.is_empty() => Some(c),
+                _ => None,
+            };
+            if let Some(Expr::MethodCall(recv, _, _, _, sp)) = conv
+                && self.peek(recv).is_some_and(|t| matches!(t, Ty::Ref(_, Ty::Str)) || matches!(t, Ty::Struct(s) if self.prog.structs[self.prog.base_of(s) as usize].name == "String"))
+            {
+                return Err(self.at(sp.at, "type annotations needed (E0283)".to_string()));
+            }
+        }
         // (`()` compares equal to itself and orders as equal: there are no bits to compare; `&()` too. The operands
         // are still evaluated, for what they do)
         if !assign && is_cmp(op) {

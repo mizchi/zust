@@ -85,6 +85,24 @@ fn iter_chain(src: &str) -> bool {
             i = end;
         }
     }
+    // (`for x in &mut v.iter()`: the loop's iterator is the reference, std's `impl Iterator for &mut I`, which the
+    // code generator has only with the iterators)
+    let mut i = 0;
+    while let Some(k) = src[i..].find("in ") {
+        let at = i + k;
+        i = at + 3;
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
+            continue;
+        }
+        let rest = src[i..].trim_start();
+        if !rest.starts_with('&') {
+            continue;
+        }
+        let head = &rest[..rest.find(['{', ';']).unwrap_or(rest.len())];
+        if found.iter().any(|&end| end > i && end <= i + (src.len() - i - rest.len()) + head.len()) {
+            return true;
+        }
+    }
     // After the `)` of `(a..b).`
     let mut i = 0;
     while let Some(k) = src[i..].find("..") {
@@ -3480,6 +3498,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("BufReader") && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
+    // (`use std::io::prelude::*`: Read, Write, BufRead and Seek, which no word of the source names)
+    if sc.has("io::prelude") {
+        need.extend(["Read", "Write", "BufRead", "Seek"]);
+    }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
@@ -3731,6 +3753,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || (producer && need.contains("next"))
         // (a slice iterator's type named: `xs: &mut std::slice::Iter<'a, T>`, iterated with no `iter()` of its own)
         || ["Iter", "IterMut"].iter().any(|n| need.contains(n))
+        // (or another iterator's, with an adapter called on it: `fn f(it: &mut IntoIter<u8>) { it.take_while(..) }`)
+        || (["IntoIter", "Chars", "CharIndices", "Peekable"].iter().any(|n| need.contains(n)) || sc.has_text("Range<"))
+            && ITER_NAMES.iter().any(|n| *n != "Iterator" && need.contains(n))
         // (and that one, whose `iter.into_iter()` of a `&[T]` is the slice's Iter; or `I::IntoIter: ExactSizeIterator`)
         || into_iter_bound
         || need.contains("ExactSizeIterator")
