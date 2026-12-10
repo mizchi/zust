@@ -19309,7 +19309,14 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 method_name(expr).is_some_and(|name| methods.contains(&name))
             })
         };
-        let checks_bound_ambiguity = || !p.multi_trait_methods.is_empty() && item.is_some_and(|it| {
+        // A lone bound without supertraits supplies declarations from only one trait.
+        let checks_bound_ambiguity = || !p.multi_trait_methods.is_empty() && sig.generics.iter().any(|(_, bounds)| {
+            match bounds.as_slice() {
+                [] => false,
+                [bound] => p.bound_has_supertraits(bound),
+                _ => true,
+            }
+        }) && item.is_some_and(|it| {
             it.idents.iter().any(|&(start, end)| {
                 let (start, end) = (start as usize, end as usize);
                 let method = &a.src[start..end];

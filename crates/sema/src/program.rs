@@ -13196,6 +13196,16 @@ impl Program {
         found
     }
 
+    /// Whether the written bound could provide a trait declaration other than its own.
+    pub fn bound_has_supertraits(&self, bound: &str) -> bool {
+        let name = bound.split('<').next().unwrap_or(bound).trim();
+        let name = name.rsplit("::").next().unwrap_or(name);
+        matches!(name, "Ord" | "Eq" | "PartialOrd" | "Copy")
+            || self.trait_supers.contains_key(name)
+            || self.trait_marker_supers.contains_key(name)
+            || crate::traits::iterator_supertraits(name).is_some()
+    }
+
     /// A bound b gives one of the traits `want`: itself, or through its supertraits. A trait zustc does not know (a
     /// std one's, `Fn(u8)`) gives them when `unknown` says so: as the caller's safe side is
     pub fn bound_implies(&self, b: &str, want: &[&str], unknown: bool, _depth: u32) -> bool {
