@@ -2,6 +2,28 @@
 use zustc::{Options, Session};
 
 #[test]
+fn calls_through_type_parameters_require_callable_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "fn invoke<F CALLABLE>(f: F) { f(); }\nfn main() { invoke(|| {}); }";
+    let errors = check(&source.replace(" CALLABLE", ""));
+    assert!(errors.iter().any(|error| error.line == 1 && error.msg.contains("expected function, found `F`") && error.msg.contains("E0618")), "{errors:?}");
+
+    for valid in [
+        source.replace("CALLABLE", ": FnOnce()"),
+        "fn invoke<F>(f: F) { let f = || {}; f(); }\nfn main() { invoke(0); }".to_string(),
+        "fn invoke<F: std::ops::Deref<Target = fn()>>(f: F) { f(); }\nfn main() {}".to_string(),
+    ] {
+        let errors = check(&valid);
+        assert!(errors.is_empty(), "{valid}\n{errors:?}");
+    }
+
+    let errors = check("struct Unit;\nfn main() { Unit(); }");
+    assert!(errors.iter().any(|error| error.line == 2 && error.msg.contains("unit struct `Unit`") && error.msg.contains("E0618")), "{errors:?}");
+    let errors = check("struct EmptyTuple();\nfn main() { EmptyTuple(); }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn constant_initializers_preserve_unsafe_call_errors() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let source = "const unsafe fn flip(x: u32) -> u32 { !x }\nconst VALUE: u32 = {\n    flip(1)\n};\nfn main() {}";
