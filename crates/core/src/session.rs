@@ -3966,7 +3966,7 @@ impl Session {
                         }
                     }
                 }
-                let mut parameterized = prog.tdb.parameterized_supertraits(tr).peekable();
+                let mut parameterized = prog.tdb.parameterized_supertraits(&prog, tr).peekable();
                 if supers.is_empty() && parameterized.peek().is_none() {
                     continue;
                 }
@@ -3974,6 +3974,7 @@ impl Session {
                 let Ok(t) = prog.resolve_g(st, &gn) else { continue };
                 let rigid: Vec<Ty> = sm.impl_generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(prog.placeholder(u32::MAX - ii as u32, k as u32, n, bs))).collect();
                 let t = prog.subst(t, &rigid);
+                let mut proven_parents = Vec::new();
                 // The rigid solver knows the caller's parameter bounds. Predicates on
                 // arbitrary where-clause subjects still need a richer parameter environment.
                 if !where_other.contains(&ii) && parameterized.peek().is_some() {
@@ -3991,7 +3992,7 @@ impl Session {
                         Some((names, args))
                     };
                     if let Some((names, args)) = declaration() {
-                        for bound in parameterized {
+                        for (parent, bound) in parameterized {
                             match prog.tdb.supertrait_bound(&prog, t, bound, (&names, &args), (&gn, &rigid)) {
                                 (_, Some((projection, got, wanted))) => {
                                     let member = projection.rsplit_once("::").map_or("", |(_, name)| name);
@@ -4005,12 +4006,13 @@ impl Session {
                                     return Err(format!("{}:1: {} (E0277)", items[ii].line,
                                         crate::traits::not_held(&name, shown.as_deref().unwrap_or(bound))));
                                 }
+                                (crate::traits::Ans::Yes, None) => proven_parents.push(parent),
                                 _ => {}
                             }
                         }
                     }
                 }
-                if supers.is_empty() {
+                if supers.iter().all(|name| proven_parents.contains(&name.as_str())) {
                     continue;
                 }
                 // Keep projection bounds such as `P: Producer<Item: Send>` available when
@@ -4048,7 +4050,7 @@ impl Session {
                         .collect()
                 };
                 for sup in &supers {
-                    if assumed.contains(sup) {
+                    if proven_parents.contains(&sup.as_str()) || assumed.contains(sup) {
                         continue;
                     }
                     // (a supertrait written with arguments, `trait UInt: From<u8>`: the recorded name has lost them,
