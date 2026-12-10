@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796942095852,
+  "lastUpdate": 1796942103205,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -424926,6 +424926,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/82e2b73d7359bc05c1854801c2790aa5e80272d2"
         },
         "date": 1796941183187,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6387,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c3d9c6c7957a44e52f495ea21777281e002e5d17",
+          "message": "Infer associated bindings through the declared trait (#1707)\n\n* Infer associated bindings through the declared trait\n\n* Preserve callable blanket impl inference",
+          "timestamp": "2026-12-11T07:23:34+09:00",
+          "tree_id": "ce8bda6d0d3bb49cd7a1ea96ce48780f092f15cb",
+          "url": "https://github.com/mizchi/zust/commit/c3d9c6c7957a44e52f495ea21777281e002e5d17"
+        },
+        "date": 1796942102392,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
