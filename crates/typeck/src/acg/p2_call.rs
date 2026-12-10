@@ -1336,6 +1336,46 @@ impl Cx<'_> {
         Some(&self.prog.sigs.get(self.root as usize)?.generics.iter().find(|g| g.0 == declared)?.1)
     }
 
+    /// Decide ambiguity from the parameter's written bounds in the generic body.
+    #[cold]
+    fn ambiguous_bound_method(&self, receiver: &Expr, method: &str) -> bool {
+        // A reference or blanket impl may add a candidate at an earlier receiver step.
+        if self.prog.ref_dispatch.contains_key(method) || self.prog.multi_blanket_methods.contains(method) {
+            return false;
+        }
+        let Some(bounds) = self.parameter_bounds(receiver) else { return false };
+        let Expr::Path(None, path) = strip_paren(receiver) else { return false };
+        let Some(name) = ident_of(path) else { return false };
+        let Some(declared) = self.generic_body.and_then(|body| body.sig.params.iter().find_map(|(pat, ty)| {
+            matches!(pat, Pat::Ident(_, _, argument, None) if argument == name).then_some(ty)
+        })) else { return false };
+        let (depth, last_ref) = match declared {
+            crate::parse::Ty::Ref(_, mutable, _) => (1, Some(*mutable)),
+            _ => (0, None),
+        };
+        let mut first = None;
+        let mut rank = usize::MAX;
+        let mut ambiguous = false;
+        for (id, owner) in super::bound_method_candidates(self.prog, bounds, method) {
+            let sig = &self.prog.sigs[id as usize];
+            let step = match sig.params.first() {
+                Some(Ty::Param(0)) => 3 * depth,
+                Some(Ty::Ref(mutable, Ty::Param(0))) => {
+                    if last_ref == Some(*mutable) { 3 * (depth - 1) } else { 3 * depth + 1 + usize::from(*mutable) }
+                }
+                _ => return false,
+            };
+            if step < rank {
+                first = Some(owner);
+                rank = step;
+                ambiguous = false;
+            } else if step == rank && first != Some(owner) {
+                ambiguous = true;
+            }
+        }
+        ambiguous
+    }
+
     /// The fmt trait a value of a type parameter takes from its bounds (`x: T` / `x: &T` with `T: Debug`), as
     /// bound_method_call finds the parameter: a parameter of the fn itself, not a `let` shadowing it. None without one
     /// such bound, or with both (rustc's E0034)
@@ -1592,6 +1632,11 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        if self.user_code && self.explicit_trait.is_none() && !self.env.params.is_empty()
+            && self.prog.multi_trait_methods.contains(method) && self.ambiguous_bound_method(recv, method)
+        {
+            return err(msp.at, format!("multiple applicable items in scope {}", super::RIGID_METHOD_AMBIGUITY));
+        }
         if method == "to_owned" && self.explicit_trait.is_none()
             && self.texts.path_to_owned.contains(&crate::ast_infer::expr_hash(e))
         {

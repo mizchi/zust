@@ -3242,6 +3242,11 @@ impl Session {
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
         prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
+        if let Some(&(first, _)) = marks.first() {
+            let user = user.min(items.len()).min(sums.len());
+            let first = items[..user].partition_point(|item| item.line < first);
+            prog.hoisted_trait_declarations.extend(sums[first..user].iter().filter_map(|s| s.trait_decl.clone()));
+        }
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
         // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
@@ -19309,7 +19314,32 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 method_name(expr).is_some_and(|name| methods.contains(&name))
             })
         };
-        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_projection_return()) {
+        // A lone bound without supertraits supplies declarations from only one trait.
+        let checks_bound_ambiguity = || !p.multi_trait_methods.is_empty() && sig.generics.iter().any(|(_, bounds)| {
+            match bounds.as_slice() {
+                [] => false,
+                [bound] => p.bound_has_supertraits(bound),
+                _ => true,
+            }
+        }) && item.is_some_and(|it| {
+            it.idents.iter().any(|&(start, end)| {
+                let (start, end) = (start as usize, end as usize);
+                let method = &a.src[start..end];
+                if !p.multi_trait_methods.contains(method)
+                    || p.multi_blanket_methods.contains(method) || p.ref_dispatch.contains_key(method)
+                    || !a.src[it.start..start].trim_end().ends_with('.') || !a.src[end..it.end].trim_start().starts_with('(')
+                {
+                    return false;
+                }
+                sig.generics.iter().any(|(_, bounds)| {
+                    let mut candidates = acg::bound_method_candidates(p, bounds, method);
+                    candidates.next().is_some_and(|(_, first)| candidates.any(|(_, owner)| owner != first))
+                })
+            })
+        });
+        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result
+            && !checks_projection_return() && !checks_bound_ambiguity())
+        {
             if !skipped && !wanted() {
                 continue;
             }
