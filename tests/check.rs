@@ -21,6 +21,17 @@ fn calls_through_type_parameters_require_callable_bounds() {
     assert!(errors.iter().any(|error| error.line == 2 && error.msg.contains("unit struct `Unit`") && error.msg.contains("E0618")), "{errors:?}");
     let errors = check("struct EmptyTuple();\nfn main() { EmptyTuple(); }");
     assert!(errors.is_empty(), "{errors:?}");
+    let deref = r#"
+fn target() -> u32 { 42 }
+struct Unit;
+impl std::ops::Deref for Unit {
+    type Target = fn() -> u32;
+    fn deref(&self) -> &Self::Target { &(target as fn() -> u32) }
+}
+fn main() { let _: u32 = Unit(); }
+"#;
+    let errors = check(deref);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]

@@ -8895,7 +8895,14 @@ impl Cx<'_> {
             if let Some(sid) = self.prog.struct_by_p(&pp, self.self_sid) {
                 if self.lookup(&p.segs[0].name).is_none() && self.prog.fn_by_p(&pp, self.self_sid).is_none() {
                     if self.user_code && p.pos.line != 0 && self.prog.unit_structs.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
-                        return err(p.pos, format!("expected function, found unit struct `{}` {}", self.prog.tn(Ty::Struct(sid)), super::RIGID_CALLABLE));
+                        let ty = Ty::Struct(sid);
+                        if self.prog.implements(ty, "Deref") {
+                            let span = crate::parse::Span { start: p.pos, at: p.pos };
+                            let callee = Expr::Unary("*".to_string(), func.clone(), span);
+                            let call = self.keep_expr(Expr::Call(Box::new(callee), cargs.clone()));
+                            return self.call_value(call, expected);
+                        }
+                        return err(p.pos, format!("expected function, found unit struct `{}` {}", self.prog.tn(ty), super::RIGID_CALLABLE));
                     }
                     let n = self.prog.structs[sid as usize].fields.len();
                     if n != cargs.len() {
