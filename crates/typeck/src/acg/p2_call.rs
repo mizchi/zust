@@ -1434,9 +1434,19 @@ impl Cx<'_> {
         let sig = &self.prog.sigs[self.root as usize];
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
+        let base = self.prog.base_of(sid);
         let mut selected = None;
         for (subject, qualifier, bounds) in predicates {
-            if self.prog.pred_subject(subject, qualifier, sig, &names, &types) != Some(self_ty) {
+            let subject_ty = self.prog.pred_subject(subject, qualifier, sig, &names, &types).or_else(|| {
+                // A projection within this receiver's type may still be rigid in the caller's environment.
+                if let crate::types::TySyn::App(name, _) = subject
+                    && self.prog.struct_index.get(name) == Some(&base)
+                {
+                    return self.resolve_body_ty(subject).ok();
+                }
+                None
+            });
+            if subject_ty != Some(self_ty) {
                 continue;
             }
             for bound in bounds {
