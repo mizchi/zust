@@ -4472,6 +4472,28 @@ fn trait_bounds_that_name_no_trait_in_scope() {
 }
 
 #[test]
+fn trait_names_on_projected_where_bounds() {
+    let check = |src| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let cases = [
+        ("trait Source { type Value; }\nfn f<T: Source>() where T::Value: Missing {}\nfn main() {}",
+            2, "cannot find trait `Missing` in this scope (E0405)"),
+        ("trait Source { type Value; }\nstruct S<T: Source> where T::Value: String { value: T }\nfn main() {}",
+            2, "expected trait, found struct `String` (E0404)"),
+        ("trait Source { type Value; }\ntype Value = u8;\nfn f<T: Source>() where T::Value: Value {}\nfn main() {}",
+            3, "expected trait, found type alias `Value` (E0404)"),
+        ("use std::io::Read;\nfn f<T: Read, Read>() {}\nfn main() {}",
+            2, "expected trait, found type parameter `Read` (E0404)"),
+    ];
+    for (source, line, message) in cases {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.first().map(|diagnostic| (diagnostic.line, diagnostic.msg.as_str())), Some((line, message)), "{diagnostics:?}");
+    }
+    let valid = "use std::fmt::Debug;\ntrait Source { type Value; }\nfn f<T: Source>() where T::Value: Debug {}\nstruct S<T>(T);\nimpl<T: Source> S<T> { fn f<Source>(_: Source) {} }\nfn main() {}";
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn unstable_items_of_std() {
     // (E0658 of a `use` of an unstable item of std's; each expected line and column is rustc 1.100's on the same source)
     let first = |src: &str| {
