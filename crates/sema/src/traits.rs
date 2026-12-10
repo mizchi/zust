@@ -17,7 +17,7 @@
 //! model's theorem still covers what is reported. The traits that are not the program's (std's) are asked of
 //! `Program::implements`, and believed only where it judges exactly.
 
-use crate::fxhash::FxMap;
+use crate::fxhash::{FxMap, FxSet};
 use crate::program::Program;
 use crate::types::{Summary, Ty, TySyn, CONST_GENERIC, CONST_LEN_BASE};
 
@@ -103,6 +103,10 @@ pub struct Clause {
 /// The program's impls of its own traits, by trait name
 #[derive(Default, Debug, Clone)]
 pub struct TraitDb {
+    /// Explicit supertrait references, with type arguments and where-Self edges retained.
+    assoc_supers: FxMap<String, Vec<String>>,
+    /// Defaulted associated types also participate in projection name lookup.
+    default_assoc_types: FxSet<(String, String)>,
     pub clauses: FxMap<String, Vec<Clause>>,
     /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
     /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
@@ -395,6 +399,19 @@ impl TraitDb {
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
             }
+            for (key, values) in &s.trait_generics {
+                match (key.as_str(), values.as_slice()) {
+                    (crate::types::ASSOC_SUPER_REFS, supers) | (crate::types::LT_SUPERS, [_, supers @ ..]) => {
+                        if let Some(tr) = &s.trait_decl {
+                            db.assoc_supers.insert(tr.clone(), supers.to_vec());
+                        }
+                    }
+                    (crate::types::DEFAULT_ASSOC_TYPE, [tr, member]) => {
+                        db.default_assoc_types.insert((tr.clone(), member.clone()));
+                    }
+                    _ => {}
+                }
+            }
         }
         for s in &sums[user.min(sums.len())..] {
             if let Some(tr) = &s.trait_decl {
@@ -594,9 +611,9 @@ impl TraitDb {
         w.eqs = eqs;
         if self.user.contains(&w.tr) && w.eqs_read {
             for (n, x) in &w.eqs {
-                if let Some(u) = cx.normalize(t, n, Some(&w.tr), w.args.as_deref()) {
+                if let Some((u, owner)) = cx.normalize_binding(t, n, &w.tr, w.args.as_deref()) {
                     if u != *x {
-                        return (Ans::No, Some((format!("<{} as {}>::{n}", p.tn(t), w.tr), u, *x)));
+                        return (Ans::No, Some((owner.projection(p, t, n), u, *x)));
                     }
                 }
             }
@@ -616,18 +633,18 @@ impl TraitDb {
         let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         for (n, x) in &pr.eqs {
             let x = p.subst(*x, inst);
-            let value = cx.normalize(t, n, Some(&pr.tr), args.as_deref()).or_else(|| {
+            let value = cx.normalize_binding(t, n, &pr.tr, args.as_deref()).or_else(|| {
                 if n == "Target" && pr.tr == "Deref" && !self.user.contains("Deref")
                     && !p.names_placeholder(x, 0) && !p.mentions_assoc(x)
                     && let Ty::Ref(_, target) | Ty::Box(target) = t
                 {
-                    return Some(*target);
+                    return Some((*target, BindingOwner::Written(&pr.tr)));
                 }
                 None
             });
-            if let Some(u) = value {
+            if let Some((u, owner)) = value {
                 if u != x && !p.has_param(x) {
-                    return Some((format!("<{} as {}>::{n}", p.tn(t), pr.tr), u, x));
+                    return Some((owner.projection(p, t, n), u, x));
                 }
             }
         }
@@ -1502,7 +1519,7 @@ impl TraitDb {
                 }
                 for (name, want) in &w.eqs {
                     let want = p.subst(*want, sub);
-                    if self.normalize(p, t, name, Some(&w.tr)) != Some(want) {
+                    if cx.normalize_binding(t, name, &w.tr, args.as_deref()).map(|(value, _)| value) != Some(want) {
                         return None;
                     }
                 }
@@ -1980,6 +1997,26 @@ struct Cx<'a> {
     norm_depth: u32,
 }
 
+enum BindingOwner<'a> {
+    Written(&'a str),
+    Inherited(&'a str, Vec<Ty>),
+}
+
+impl BindingOwner<'_> {
+    fn projection(&self, program: &Program, subject: Ty, member: &str) -> String {
+        match self {
+            Self::Written(trait_name) => format!("<{} as {trait_name}>::{member}", program.tn(subject)),
+            Self::Inherited(trait_name, args) if args.is_empty() => {
+                format!("<{} as {trait_name}>::{member}", program.tn(subject))
+            }
+            Self::Inherited(trait_name, args) => {
+                let args = args.iter().map(|&ty| program.tn(ty)).collect::<Vec<_>>().join(", ");
+                format!("<{} as {trait_name}<{args}>>::{member}", program.tn(subject))
+            }
+        }
+    }
+}
+
 impl Cx<'_> {
     fn infer_bound_args(&mut self, subject: Ty, name: &str, args: &[Ty], depth: u32) -> Result<Option<Vec<Ty>>, ()> {
         if depth == 0 || !ground(self.p, subject, 0) || self.steps >= 128 {
@@ -2364,13 +2401,101 @@ impl Cx<'_> {
                 r = r.and(Ans::Overflow);
                 continue;
             }
-            match self.normalize(w.ty, n, Some(&w.tr), w.args.as_deref()) {
-                Some(u) if u == *x => {}
+            match self.normalize_binding(w.ty, n, &w.tr, w.args.as_deref()) {
+                Some((u, _)) if u == *x => {}
                 Some(_) => return Ans::No,
                 None => r = r.and(Ans::Overflow),
             }
         }
         r
+    }
+
+    /// A binding on a subtrait can name an inherited item. A qualified projection
+    /// instead names the declaring trait directly.
+    fn normalize_binding<'a>(
+        &'a self, subject: Ty, member: &str, tr: &'a str, args: Option<&[Ty]>,
+    ) -> Option<(Ty, BindingOwner<'a>)> {
+        if let Some(value) = self.normalize(subject, member, Some(tr), args) {
+            return Some((value, BindingOwner::Written(tr)));
+        }
+        let with_defaults = args.filter(|args| args.len() < self.p.trait_parameters(tr).len()).and_then(|args| {
+            let mut args = args.to_vec();
+            self.p.fill_trait_type_defaults(tr, subject, &mut args).ok()?;
+            Some(args)
+        });
+        if let Some(args) = with_defaults.as_deref()
+            && let Some(value) = self.normalize(subject, member, Some(tr), Some(args))
+        {
+            return Some((value, BindingOwner::Written(tr)));
+        }
+        let (owner, args) = self.inherited_binding_owner(subject, member, tr, with_defaults.as_deref().or(args))?;
+        let value = self.normalize(subject, member, Some(owner), Some(&args))?;
+        Some((value, BindingOwner::Inherited(owner, args)))
+    }
+
+    fn inherited_binding_owner<'a>(
+        &'a self, subject: Ty, member: &str, root: &'a str, args: Option<&[Ty]>,
+    ) -> Option<(&'a str, Vec<Ty>)> {
+        if self.norm_depth > 8 || !self.db.assoc_supers.contains_key(root) || !ground(self.p, subject, 0) {
+            return None;
+        }
+        let declares = |name: &str| {
+            let key = (name.to_string(), member.to_string());
+            self.p.assoc_bounds.contains_key(&key) || self.db.default_assoc_types.contains(&key)
+        };
+        if declares(root) {
+            return None;
+        }
+        let mut args = args.or_else(|| self.p.trait_parameters(root).is_empty().then_some(&[][..]))?.to_vec();
+        self.p.fill_trait_type_defaults(root, subject, &mut args).ok()?;
+        let mut pending = vec![(root, args)];
+        let mut visited = FxSet::default();
+        let mut owner = None;
+        while let Some((name, args)) = pending.pop() {
+            if !visited.insert((name, args.clone())) {
+                continue;
+            }
+            if visited.len() > 64 || args.len() != self.p.trait_parameters(name).len()
+                || args.iter().any(|&arg| !ground(self.p, arg, 0))
+            {
+                return None;
+            }
+            if name != root && declares(name) {
+                if owner.is_some() {
+                    return None;
+                }
+                owner = Some((name, args.clone()));
+            }
+            let Some(supers) = self.db.assoc_supers.get(name) else { continue };
+            let parameters = self.p.trait_parameters(name);
+            for bound in supers {
+                let parent = trait_name(bound);
+                if !self.db.user.contains(parent) {
+                    // These built-in supertraits cannot introduce another associated type.
+                    if STD_EXACT.contains(&parent) || matches!(parent, "Sized" | "Send" | "Sync" | "Unpin" | "Any") {
+                        continue;
+                    }
+                    return None;
+                }
+                if bound.contains('\'') {
+                    return None;
+                }
+                let mut parent_args = if bound.contains('<') {
+                    let (_, written) = crate::ast_summary::bound_args(bound)?;
+                    let names: Vec<_> = parameters.iter().map(String::as_str).chain(["Self"]).collect();
+                    let values: Vec<_> = args.iter().copied().chain([subject]).map(Some).collect();
+                    written.iter().map(|arg| {
+                        let ty = self.p.resolve_g(arg, &names).ok()?;
+                        self.isubst(ty, &values, 0)
+                    }).collect::<Option<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
+                self.p.fill_trait_type_defaults(parent, subject, &mut parent_args).ok()?;
+                pending.push((parent, parent_args));
+            }
+        }
+        owner
     }
 
     /// `normalize` of Normalize.lean: the impls of tr (or of any program trait that defines `name`) whose head
@@ -2397,6 +2522,16 @@ impl Cx<'_> {
                 }
                 let head_args = c.args.as_deref()?;
                 if let Some(args) = args {
+                    let defaulted = if head_args.len() < args.len() {
+                        tr.filter(|tr| self.p.trait_parameters(tr).len() == args.len()).and_then(|tr| {
+                            let mut head = head_args.to_vec();
+                            self.p.fill_trait_type_defaults(tr, st, &mut head).ok()?;
+                            Some(head)
+                        })
+                    } else {
+                        None
+                    };
+                    let head_args = defaulted.as_deref().unwrap_or(head_args);
                     if head_args.len() != args.len()
                         || !head_args.iter().zip(args).all(|(&pattern, &arg)| mtch(self.p, pattern, arg, &mut sol, false, 0))
                     {
