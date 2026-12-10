@@ -3117,10 +3117,9 @@ impl Session {
                 return Err(format!("{}:{}: the trait bound `{}: GlobalAlloc` is not satisfied (E0277)", pos.line, pos.col + 1, prog.tn(def.ty)));
             }
         }
-        // (E0405 / E0404: a fn's trait bound that names no trait in scope; a single file's, whose names are all its own
-        // or std's)
+        // (E0405 / E0404 for trait bounds in a standalone file)
         if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() {
-            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, user) {
+            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition()) {
                 return Err(e);
             }
             if let Some(e) = unknown_impl_type(&prog, &src, src0, &items, user) {
@@ -15626,6 +15625,22 @@ fn fn_body_start(t: &str) -> Option<usize> {
         match b[i] {
             // (not a bracket in a literal: `[u8; b'[' as usize]`)
             b'\'' | b'"' if quote_end(b, i).is_some() => i = quote_end(b, i).unwrap_or(i),
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i += b[i..].iter().position(|&byte| byte == b'\n')?;
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut depth = 1;
+                i += 2;
+                while depth > 0 {
+                    match b.get(i..i + 2)? {
+                        b"/*" => { depth += 1; i += 2; }
+                        b"*/" => { depth -= 1; i += 2; }
+                        _ => i += 1,
+                    }
+                }
+                continue;
+            }
             b'<' | b'(' | b'[' => d += 1,
             b'>' if i > 0 && b[i - 1] == b'-' => {}
             b'>' | b')' | b']' => d -= 1,
@@ -17054,14 +17069,31 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], u
     None
 }
 
-/// A trait bound of a fn of the program's (its own type parameters', inline or in its where clause, and its `impl Tr`
-/// parameters') that names no trait in scope: "cannot find trait `Nope` in this scope", at the name (rustc 1.100's
-/// E0405; E0404 for `Debug` and `Hash`, std's derive macros of those names being in scope). Not a trait the program
-/// declares nor one of std's, which zustc may not have loaded; std's traits outside its prelude (`Debug`, `Display`,
-/// `Hash`, ..) only where the bound writes the name alone, no `use` of the program's writes it, and none is a glob
+/// Diagnose trait bounds that name a type or an unresolved trait. Imports may
+/// supply traits that the prelude did not load.
 #[cold]
 #[inline(never)]
-fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], user: usize) -> Option<String> {
+fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize, edition: u16) -> Option<String> {
+    use crate::parse::{Bound, GParam, ItemKind as Parsed};
+
+    fn generic_bounds(generics: &crate::parse::Generics) -> impl Iterator<Item = &Bound> {
+        let inline = generics.params.iter().filter_map(|parameter| match parameter {
+            GParam::Ty(_, bounds, _) => Some(bounds),
+            _ => None,
+        });
+        inline.chain(generics.preds.iter().map(|(_, bounds)| bounds)).flatten()
+    }
+
+    fn bound_offset(text: &str, pos: crate::parse::Pos) -> Option<usize> {
+        let line = pos.line.checked_sub(1)? as usize;
+        let start = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).nth(line)?;
+        Some(start + text[start..].char_indices().nth(pos.col as usize)?.0)
+    }
+
+    enum InvalidBound {
+        Missing,
+        Type(&'static str),
+    }
     // (the names the `use`s of the source as written write, read once at the first std trait outside the prelude:
     // the preprocessing takes std's `use`s away; and whether one is a glob)
     let mut used: Option<(bool, crate::fxhash::FxSet<&str>)> = None;
@@ -17084,55 +17116,155 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         });
         *globs || names.contains(n)
     };
+    let classify = |name: &str, shadows: bool| {
+        if shadows {
+            return Some(InvalidBound::Type("type parameter"));
+        }
+        if prog.use_names.contains(name) || prog.user_traits.contains(name) {
+            return None;
+        }
+        if matches!(name, "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce") && edition >= 2024 {
+            return None;
+        }
+        let known = prog.traits.contains_key(name) || STD_TRAITS.contains(&name);
+        if known {
+            return NON_PRELUDE_TRAITS.contains(&name).then_some(InvalidBound::Missing);
+        }
+        if let Some(&sid) = prog.struct_index.get(name) {
+            let kind = if prog.structs[sid as usize].is_enum { "enum" }
+                else if prog.unions.contains(name) { "union" } else { "struct" };
+            return Some(InvalidBound::Type(kind));
+        }
+        if prog.aliases.contains_key(name) {
+            return Some(InvalidBound::Type("type alias"));
+        }
+        if Ty::prim(name).is_some() || name == "str" {
+            return Some(InvalidBound::Type("builtin type"));
+        }
+        Some(InvalidBound::Missing)
+    };
+    let hoist_marks = std::cell::OnceCell::new();
+    let mut diagnostic = |item: &SrcItem, off: usize, name: &str, problem: InvalidBound| {
+        let message = match problem {
+            InvalidBound::Missing if imported(name) => return None,
+            InvalidBound::Missing => {
+                let code = if matches!(name, "Debug" | "Hash") { "E0404" } else { "E0405" };
+                format!("cannot find trait `{name}` in this scope ({code})")
+            }
+            InvalidBound::Type(kind) => format!("expected trait, found {kind} `{name}` (E0404)"),
+        };
+        let marks = hoist_marks.get_or_init(|| crate::prep::hoist_marks(src));
+        let (line, col) = item_pos(src, src0, marks, item, off);
+        Some((item.start + off, format!("{line}:{col}: {message}")))
+    };
+    // ADTs and empty impls have no function signature from which to read
+    // predicates on projections. Visit their syntax only when a candidate exists.
+    let header_error = items.iter().zip(sums).take(user).find_map(|(item, summary)| {
+        let is_impl = item.kind == crate::lexer::ItemKind::ImplHeader;
+        if !is_impl && summary.structs.is_empty() && summary.enums.is_empty() && summary.unions.is_empty() {
+            return None;
+        }
+        let raw = src.get(item.start..item.end)?;
+        let shadowed_impl = is_impl && summary.impl_trait.as_deref().is_some_and(|name| {
+            summary.impl_generics.iter().any(|(parameter, _)| parameter == name)
+        });
+        let projected_where = raw.split_once("where").is_some_and(|(_, rest)| rest.contains("::"));
+        if !shadowed_impl && !projected_where {
+            return None;
+        }
+        let fragment = if is_impl { std::borrow::Cow::Owned(format!("{raw}}}")) } else { std::borrow::Cow::Borrowed(raw) };
+        let parsed = crate::parse::parse_file(&fragment).ok()?;
+        let (generics, implemented) = match &parsed.items.first()?.kind {
+            Parsed::Struct(_, generics, _) | Parsed::Enum(_, generics, _) | Parsed::Union(_, generics, _) => (generics, None),
+            Parsed::Impl(generics, implemented, ..) => (generics, implemented.as_ref().map(|(_, path)| path)),
+            _ => return None,
+        };
+        let check_path = |path: &crate::parse::Path| {
+            let [segment] = path.segs.as_slice() else { return None };
+            if path.global || segment.name.contains("__") {
+                return None;
+            }
+            let shadows = generics.params.iter().any(|p| matches!(p, GParam::Ty(name, ..) if name == &segment.name));
+            let problem = classify(&segment.name, shadows)?;
+            Some((bound_offset(raw, path.pos)?, segment.name.clone(), problem))
+        };
+        if shadowed_impl && let Some((off, name, problem)) = implemented.and_then(check_path)
+            && matches!(problem, InvalidBound::Type("type parameter"))
+        {
+            return diagnostic(item, off, &name, problem);
+        }
+        generic_bounds(generics)
+            .filter_map(|bound| match bound { Bound::Trait(false, path) => check_path(path), _ => None })
+            .find_map(|(off, name, problem)| diagnostic(item, off, &name, problem))
+    });
     for (i, sg) in prog.sigs.iter().enumerate() {
         let Some(ii) = prog.item_of[i].filter(|&ii| (ii as usize) < user) else { continue };
-        for (_, bs) in &sg.generics {
-            for b in bs {
-                let name = b.split('<').next().unwrap_or("").trim();
-                // (not a lifetime, `?Sized`, a path or a higher-ranked bound, nor `use<..>` (precise capturing))
-                if name.is_empty() || name.starts_with('\'') || name.starts_with('?') || name.contains(' ') || name.contains("__") || matches!(name, "use" | "for" | "const" | "async") {
-                    continue;
+        let item = &items[ii as usize];
+        let raw = src.get(item.start..item.end).unwrap_or("");
+        let mut parsed_signature = None;
+        let mut first_error: Option<(usize, String)> = None;
+        let parameters = sg.generics.iter().flat_map(|(_, bounds)| bounds.iter().map(|bound| (bound, false)));
+        let predicates = prog.fn_preds.get(&(i as u32)).into_iter().flatten()
+            .flat_map(|(_, _, bounds)| bounds.iter().map(|bound| (bound, true)));
+        for (b, predicate) in parameters.chain(predicates) {
+            let name = b.split('<').next().unwrap_or("").trim();
+            // (not a lifetime, `?Sized`, a path or a higher-ranked bound, nor `use<..>` (precise capturing))
+            if name.is_empty() || name.starts_with('\'') || name.starts_with('?') || name.contains(' ') || name.contains("__") || matches!(name, "use" | "for" | "const" | "async") {
+                continue;
+            }
+            let std_outside = NON_PRELUDE_TRAITS.contains(&name);
+            let shadows = sg.generics.iter().any(|(parameter, bounds)| parameter == name
+                && !const_parameter_bound(bounds));
+            let Some(problem) = classify(name, shadows) else { continue };
+            if predicate || matches!(problem, InvalidBound::Type(_)) {
+                let signature = parsed_signature.get_or_insert_with(|| {
+                    let decl = fn_body_start(raw).map_or(std::borrow::Cow::Borrowed(raw), |end| {
+                        std::borrow::Cow::Owned(format!("{};", &raw[..end]))
+                    });
+                    let parsed = crate::parse::parse_trait_member(&decl).ok()?;
+                    let Parsed::Fn(signature, _) = parsed.items.into_iter().next()?.kind else { return None };
+                    Some(signature)
+                });
+                let Some(signature) = signature else { continue };
+                let path = generic_bounds(&signature.generics).find_map(|bound| match bound {
+                    Bound::Trait(false, path) if !path.global && matches!(path.segs.as_slice(), [segment] if segment.name == name) => Some(path),
+                    _ => None,
+                });
+                if let Some(off) = path.and_then(|path| bound_offset(raw, path.pos))
+                    && let Some(error) = diagnostic(item, off, name, problem)
+                    && first_error.as_ref().is_none_or(|first| error.0 < first.0)
+                {
+                    first_error = Some(error);
                 }
-                let known = prog.traits.contains_key(name) || prog.user_traits.contains(name) || STD_TRAITS.contains(&name);
-                let std_outside = NON_PRELUDE_TRAITS.contains(&name);
-                if known && !std_outside {
-                    continue;
-                }
-                // (a name a `use` brings, std's that zustc does not know too (`use std::marker::ConstParamTy_;`))
-                if prog.use_names.contains(name) || prog.user_traits.contains(name) {
-                    continue;
-                }
-                // (where the item writes the name alone, not as a path's last segment (`fmt::Debug`); a std trait as
-                // a bound (after `:`, `+`, `impl`, `dyn`), not a derive's expansion's)
-                let it = &items[ii as usize];
-                let text = src.get(it.start..it.end).unwrap_or("");
-                let tb = text.as_bytes();
-                let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
-                let bound_at = |k: usize| {
-                    let before = text[..k].trim_end();
-                    !std_outside || before.ends_with([':', '+']) || before.ends_with("impl") || before.ends_with("dyn")
-                };
-                let Some(at) = text.match_indices(name).map(|(k, _)| k).find(|&k| {
-                    (k == 0 || !id(tb[k - 1])) && tb.get(k + name.len()).is_none_or(|&c| !id(c)) && !text[..k].ends_with("::") && !text[k + name.len()..].starts_with("::")
-                        && !text[k + name.len()..].trim_start().starts_with('!')
-                        && bound_at(k)
-                }) else {
-                    continue;
-                };
-                // (a name a `use` brings, std's that zustc does not know too (`use std::marker::ConstParamTy_;`); read
-                // last, as it reads the whole source)
-                if imported(name) {
-                    continue;
-                }
-                let off = it.start + at;
-                let line = src[..off].matches('\n').count() + 1;
-                let col = off - src[..off].rfind('\n').map_or(0, |k| k + 1) + 1;
-                let code = if matches!(name, "Debug" | "Hash") { "E0404" } else { "E0405" };
-                return Some(format!("{line}:{col}: cannot find trait `{name}` in this scope ({code})"));
+                continue;
+            }
+            // (where the item writes the name alone, not as a path's last segment (`fmt::Debug`); a std trait as
+            // a bound (after `:`, `+`, `impl`, `dyn`), not a derive's expansion's)
+            let text = raw;
+            let tb = text.as_bytes();
+            let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+            let bound_at = |k: usize| {
+                let before = text[..k].trim_end();
+                !std_outside || before.ends_with([':', '+']) || before.ends_with("impl") || before.ends_with("dyn")
+            };
+            let Some(at) = text.match_indices(name).map(|(k, _)| k).find(|&k| {
+                (k == 0 || !id(tb[k - 1])) && tb.get(k + name.len()).is_none_or(|&c| !id(c)) && !text[..k].ends_with("::") && !text[k + name.len()..].starts_with("::")
+                    && !text[k + name.len()..].trim_start().starts_with('!')
+                    && bound_at(k)
+            }) else {
+                continue;
+            };
+            if let Some(error) = diagnostic(item, at, name, problem)
+                && first_error.as_ref().is_none_or(|first| error.0 < first.0)
+            {
+                first_error = Some(error);
             }
         }
+        if let Some((off, message)) = first_error {
+            return Some(header_error.filter(|(header_off, _)| *header_off < off).map_or(message, |(_, header)| header));
+        }
     }
-    None
+    header_error.map(|(_, message)| message)
 }
 
 /// A merge's diff marker in the source (`<<<<<<<` at a line's start, outside strings and comments) in place of the

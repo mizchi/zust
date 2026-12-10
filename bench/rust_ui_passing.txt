@@ -6450,6 +6450,7 @@ compile-fail	parser/bad-match.rs
 compile-fail	parser/bad-name.rs
 compile-fail	parser/bad-pointer-type.rs
 compile-fail	parser/bad-recover-kw-after-impl.rs
+check-pass	parser/bad-recover-ty-after-impl.rs
 compile-fail	parser/bad-struct-following-where.rs
 compile-fail	parser/bad-value-ident-false.rs
 compile-fail	parser/bad-value-ident-true.rs
@@ -7891,9 +7892,11 @@ compile-fail	resolve/issue-107563-ambiguous-glob-reexports.rs
 compile-fail	resolve/issue-109250.rs
 compile-fail	resolve/issue-111312.rs
 compile-fail	resolve/issue-111727.rs
+compile-fail	resolve/issue-112472-multi-generics-suggestion.rs
 check-pass	resolve/issue-114433-invalid-unused-qualifications-suggestion.rs
 compile-fail	resolve/issue-117920.rs
 compile-fail	resolve/issue-118295.rs
+compile-fail	resolve/issue-120559.rs
 compile-fail	resolve/issue-12796.rs
 compile-fail	resolve/issue-14254.rs
 compile-fail	resolve/issue-16058.rs
@@ -8399,6 +8402,7 @@ compile-fail	span/issue-29106.rs
 compile-fail	span/issue-29595.rs
 compile-fail	span/issue-33884.rs
 compile-fail	span/issue-34264.rs
+compile-fail	span/issue-35987.rs
 compile-fail	span/issue-36537.rs
 compile-fail	span/issue-39018.rs
 compile-fail	span/issue-39698.rs
@@ -9173,7 +9177,9 @@ run-pass	traits/assoc-type-in-supertrait.rs
 compile-fail	traits/associated-item-unsatisfied-trait-bounds.rs
 compile-fail	traits/associated_type_bound/116464-invalid-assoc-type-suggestion-in-trait-impl.rs
 compile-fail	traits/associated_type_bound/assoc-type-bounds-with-the-same-name-with-lacking-generic-arg-148121.rs
+compile-fail	traits/associated_type_bound/assoc-type-maybe-trait-147356.rs
 check-pass	traits/associated_type_bound/assoc-type-via-another-trait-issue-19479.rs
+compile-fail	traits/associated_type_bound/assoc_type_bound_with_struct.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-1.rs
 run-pass	traits/associated_type_bound/check-trait-object-bounds-2-ok.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-2.rs
