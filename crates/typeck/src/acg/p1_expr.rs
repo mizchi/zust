@@ -8177,6 +8177,36 @@ impl Cx<'_> {
         {
             return self.expr_with_fixed_type(x, ty);
         }
+        // (`<u16 as From<u8>>::from(x)`, what `T::from(byte)` with `T: From<u8>` becomes for T = u16 (cmov's
+        // word_to_slice): std's widening conversion, a cast, also where the program names NonZero and the prelude's
+        // `impl From<NonZero<u16>> for u16` would answer the path, the trait's argument aside. A narrowing one is E0277)
+        if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "From" && method.name == "from" && method.args.is_empty()
+            && !self.prog.tdb.user.contains("From")
+            && let [GArg::Ty(source)] = tr.args.as_slice()
+            && let Ok(target) = self.parse_ty(q)
+            && let Ok(from) = self.parse_ty(source)
+            && (target.is_int() || target.is_float())
+            && (from.is_int() || from.is_float() || matches!(from, Ty::Bool | Ty::Char))
+        {
+            if !crate::program::prim_from(from, target) {
+                return err(SP, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(from), self.prog.tn(target)));
+            }
+            // (x of the source type, as the trait's argument names it: `from(3.5)` or a u16 for a u8 is a mismatch, a
+            // literal takes the type as its suffix; then `(x as u8) as u16`, x read once)
+            let args = self.from_source_args(p, cargs)?;
+            let x = &args[0];
+            // (no cast to the source where x is of it already: the program wrote none, and under
+            // `#![deny(trivial_numeric_casts)]` `6u8 as u8` would be an error)
+            let inner = if self.peek(x) == Some(from) {
+                Expr::Paren(Box::new(x.clone()))
+            } else {
+                Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(x.clone()))), ty_named(&self.prog.tn(from)))))
+            };
+            let cast = self.keep_expr(Expr::Cast(Box::new(inner), ty_named(&self.prog.tn(target))));
+            return self.expr(cast, Some(target));
+        }
         // The standard reflexive conversion is available even when the type has
         // no explicit From implementation.
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice())
@@ -8398,17 +8428,21 @@ impl Cx<'_> {
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
             if let [ts, m] = p.segs.as_slice() {
                 if m.name == "from" && ts.args.is_empty() && m.args.is_empty() {
-                    if let Some(t) = Ty::prim(&ts.name).filter(|t| t.is_int() || t.is_float()) {
-                        if !self.prog.numeric_from_scopes.is_empty() {
+                    // (and `Self::from(x)` in an impl for a number, not a trait's default method: the number's, which
+                    // prim_method_call makes the cast)
+                    let self_num = ts.name == "Self" && !self.prog.sigs.get(self.root as usize).is_some_and(|s| s.trait_of.is_some());
+                    let t = if self_num { self.env.self_ty } else { Ty::prim(&ts.name) };
+                    if let Some(t) = t.filter(|t| t.is_int() || t.is_float()) {
+                        if !self_num && !self.prog.numeric_from_scopes.is_empty() {
                             self.check_numeric_from_path(p)?;
                         }
                         // (the program's own `from` of the number is one of another trait's; its `impl From<J> for f64`
                         // leaves the numbers' widening `from`)
                         // (and beside a program trait's `from` that std's From takes the path from, #318: the same
                         // widening-only check, or `u8::from(300u16)` would be a cast)
-                        if self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
-                            || self.trait_candidate(&format!("{}::from", ts.name), "From").is_some()
-                            || self.prog.prim_from_is_std(&ts.name)
+                        if (!self_num && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none())
+                            || self.trait_candidate(&format!("{}::from", self.prog.tn(t)), "From").is_some()
+                            || (!self_num && self.prog.prim_from_is_std(&ts.name))
                         {
                             let source = self.peek_syn(strip_paren(x)).or_else(|| self.peek(x));
                             if let Some(a) = source.filter(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char)) {
