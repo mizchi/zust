@@ -2574,6 +2574,27 @@ fn gat_arity_at_uses() {
 }
 
 #[test]
+fn gat_type_arguments_meet_declared_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Provider { type Item<T: Copy, U> where U: Copy; }\n\
+        impl Provider for () { type Item<T: Copy, U> = () where U: Copy; }\n\
+        fn main() { let _: <() as Provider>::Item<u8, u16>; }\n";
+    assert!(check(source).is_empty());
+    for args in ["String, u16", "u8, String"] {
+        let errors = check(&source.replace("u8, u16", args));
+        assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("String: Copy")), "{errors:?}");
+    }
+    let source = "trait Accept<const N: usize> {}\n\
+        impl Accept<3> for u16 {}\n\
+        trait Provider { type Item<T: Accept<N>, const N: usize>; }\n\
+        impl Provider for () { type Item<T: Accept<N>, const N: usize> = (); }\n\
+        fn main() { let _: <() as Provider>::Item<u16, 3>; }\n";
+    assert!(check(source).is_empty());
+    let errors = check(&source.replace("u16, 3", "u16, 4"));
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("u16: Accept")), "{errors:?}");
+}
+
+#[test]
 fn unsafe_attributes() {
     // (`#[unsafe(..)]` around an attribute that is not an unsafe one, the keyword where a path goes, and an unsafe
     // attribute without `unsafe` where that is an error, as rustc 1.100 reports them)

@@ -4255,8 +4255,8 @@ impl Session {
                 return Err(e);
             }
         }
-        // (E0107 at a use of a generic associated type without its arguments, or with the wrong number)
-        if let Some(e) = first_gat_arity_error(&src, src0, &items[..user]) {
+        // Check the arguments and declaration bounds of generic associated types.
+        if let Some(e) = first_gat_use_error(&prog, &src, src0, &items[..user], &sums[..user]) {
             return Err(e);
         }
         // (E0107 at a bound that gives one of the program's traits the wrong number of generic arguments)
@@ -5985,11 +5985,11 @@ fn first_rpitit_unconstrained(src: &str, orig: &str, items: &[SrcItem], sums: &[
     None
 }
 
-/// E0107 at a use of one of the program's generic associated types with the wrong number of arguments: none at all
+/// Check the arity and declaration bounds of a use of a generic associated type. Missing arguments
 /// (`Self::Item` / `Tr<Item = X>` for `type Item<'a>`: "missing generics"), too few / many lifetimes, or too few / many
 /// types and consts. Only uses whose trait is known are read: `Self::A` in the trait or in an impl of it, `<T as Tr>::A`,
 /// `<Self>::A`, and the binding `Tr<A = ..>`. Nothing is tokenized unless a trait declares a generic associated type
-fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
+fn first_gat_use_error(prog: &Program, src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
     use crate::lexer::ItemKind;
     let id = |&(a, b): &(u32, u32)| &src[a as usize..b as usize];
     // (the trait an item's `Self` implements or is: a trait's members, an impl's members of `impl Tr for X`)
@@ -6027,7 +6027,7 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
         }
     };
     // (the generic associated types: (trait, name) -> (lifetimes, types and consts))
-    let mut gats: crate::fxhash::FxMap<(&str, &str), (usize, usize)> = Default::default();
+    let mut gats: crate::fxhash::FxMap<(&str, &str), (usize, usize, Option<GatRequirements>)> = Default::default();
     for it in items {
         let ItemKind::TraitMember(h) = it.kind else { continue };
         let Some(k) = it.idents.iter().take(4).position(|x| id(x) == "type") else { continue };
@@ -6042,7 +6042,8 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
         let Some((parts, _)) = angle_parts(&t, b, 0) else { continue };
         let lifetime = |q: usize| lifetime_arg(b, t[q]);
         let lts = parts.iter().filter(|p| lifetime(p.0)).count();
-        gats.insert((tr, id(&it.idents[k + 1])), (lts, parts.len() - lts));
+        let requirements = gat_requirements(&src[it.start..it.end], &sums[h as usize]);
+        gats.insert((tr, id(&it.idents[k + 1])), (lts, parts.len() - lts, requirements));
     }
     if gats.is_empty() {
         return None;
@@ -6148,7 +6149,8 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
                 }
             }
             let Some(tr) = tr else { continue };
-            let Some(&(lts, tys)) = gats.get(&(tr, name)) else { continue };
+            let Some((lts, tys, requirements)) = gats.get(&(tr, name)) else { continue };
+            let (lts, tys) = (*lts, *tys);
             // (its arguments, `Self::A<'a>` or `Self::A::<'a>`)
             let args = if sym(k + 1, b'<') {
                 Some(k + 1)
@@ -6163,26 +6165,118 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
             if next.is_some_and(|q| sym(q, b'(')) {
                 continue;
             }
-            let (glts, gtys) = if let Some(open) = args {
-                let Some((parts, _)) = angle_parts(&t, b, open) else { continue };
+            let (glts, type_args) = if let Some(open) = args {
+                let Some((mut parts, _)) = angle_parts(&t, b, open) else { continue };
                 let lifetime = |q: usize| lifetime_arg(b, t[q]);
                 let binding = |p: &(usize, usize)| t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=');
                 let l = parts.iter().filter(|p| lifetime(p.0)).count();
-                (Some(l), parts.iter().filter(|p| !lifetime(p.0) && !binding(p)).count())
+                parts.retain(|p| !lifetime(p.0) && !binding(p));
+                (Some(l), parts)
             } else {
-                (None, 0)
+                (None, Vec::new())
             };
+            let gtys = type_args.len();
             let what = match glts {
                 None => format!("missing generics for associated type `{tr}::{name}`"),
                 Some(g) if g != lts => format!("associated type takes {lts} lifetime argument{} but {g} lifetime argument{} supplied", if lts == 1 { "" } else { "s" }, if g == 1 { " was" } else { "s were" }),
                 Some(_) if gtys != tys => format!("associated type takes {tys} generic argument{} but {gtys} generic argument{} supplied", if tys == 1 { "" } else { "s" }, if gtys == 1 { " was" } else { "s were" }),
-                _ => continue,
+                _ => {
+                    if let Some(requirements) = requirements {
+                        let written = type_args.iter().map(|&(first, last)| &text[t[first].1..t[last].2]);
+                        let parameters = const_generic_parameters(i, it, sums).map(|(name, _)| name.as_str())
+                            .chain(sums[i].assocs.iter().flat_map(|assoc| assoc.generics.iter().map(String::as_str)))
+                            .chain(sums[i].aliases.iter().flat_map(|(_, names, _)| names.iter().map(String::as_str)));
+                        if let Some(message) = requirements.failure(prog, written, parameters) {
+                            let (line, col) = item_pos(src, orig, &marks, it, t[k].1);
+                            return Some(format!("{line}:{col}: {message} (E0277)"));
+                        }
+                    }
+                    continue;
+                }
             };
             let (line, col) = item_pos(src, orig, &marks, it, t[k].1);
             return Some(format!("{line}:{col}: {what} (E0107)"));
         }
     }
     None
+}
+
+struct GatRequirements {
+    parameters: Vec<(String, bool)>,
+    owner_parameters: Vec<String>,
+    predicates: Vec<(crate::types::TySyn, Vec<String>)>,
+}
+
+fn gat_requirements(item: &str, owner: &Summary) -> Option<GatRequirements> {
+    use crate::parse::{GParam, ItemKind};
+    if !item.contains(':') {
+        return None;
+    }
+    let file = crate::parse::parse_file(&format!("trait __Gat {{ {item} }}")).ok()?;
+    let ItemKind::Trait(_, _, _, members) = &file.items.first()?.kind else { return None };
+    let ItemKind::Type(_, generics, _, _) = &members.first()?.kind else { return None };
+    let mut requirements = GatRequirements {
+        parameters: Vec::new(),
+        owner_parameters: owner.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect(),
+        predicates: Vec::new(),
+    };
+    for parameter in &generics.params {
+        match parameter {
+            GParam::Ty(name, bounds, _) => {
+                requirements.parameters.push((name.clone(), false));
+                if !bounds.is_empty() {
+                    requirements.predicates.push((crate::types::TySyn::Named(name.clone()), crate::ast_summary::bound_names(bounds).ok()?));
+                }
+            }
+            GParam::Const(name, ..) => {
+                requirements.parameters.push((name.clone(), true));
+            }
+            GParam::Lifetime(_) => {}
+        }
+    }
+    for (subject, bounds) in &generics.preds {
+        requirements.predicates.push((crate::ast_types::tysyn(subject, None).ok()?, crate::ast_summary::bound_names(bounds).ok()?));
+    }
+    requirements.predicates.retain_mut(|(_, bounds)| {
+        bounds.retain(|bound| !bound.starts_with(['\'', '?']));
+        !bounds.is_empty()
+    });
+    (!requirements.predicates.is_empty()).then_some(requirements)
+}
+
+impl GatRequirements {
+    fn failure<'a>(&self, prog: &Program, written: impl Iterator<Item = &'a str>, caller_parameters: impl Iterator<Item = &'a str>) -> Option<String> {
+        let caller_parameters: Vec<_> = caller_parameters.collect();
+        let mut args: Vec<_> = written.zip(&self.parameters).map(|(text, (_, is_const))| {
+            let ty = if *is_const {
+                crate::parse::parse_expr(text).ok().and_then(|expr| crate::ast_types::const_arg_syn(&expr).ok())?
+            } else {
+                crate::ast_summary::ty_of_text(text, None)?
+            };
+            prog.resolve_g(&ty, &caller_parameters).ok()
+        }).collect::<Option<_>>()?;
+        if args.len() != self.parameters.len() {
+            return None;
+        }
+        let mut names: Vec<_> = self.parameters.iter().map(|(name, _)| name.as_str()).collect();
+        // Keep the containing trait's parameters in scope when the path has
+        // no resolved value for them at this point.
+        names.extend(self.owner_parameters.iter().map(String::as_str));
+        names.push("Self");
+        args.resize(names.len(), Ty::Param(crate::program::HOLE));
+        for (subject, bounds) in &self.predicates {
+            let Ok(ty) = prog.resolve_g(subject, &names) else { continue };
+            let ty = prog.subst(ty, &args);
+            for bound in bounds {
+                if prog.tdb.holds_in(prog, ty, bound, &names, &args) == crate::traits::Ans::No {
+                    let name = crate::traits::display_ty(prog, ty);
+                    let instantiated = crate::traits::instantiate_bound(prog, bound, &names, &args);
+                    return Some(crate::traits::not_held(&name, instantiated.as_deref().unwrap_or(bound)));
+                }
+            }
+        }
+        None
+    }
 }
 
 /// One trait bound of a bound list (`Super<X = u8> + Zed + 'a`), from the token at `k`: (its first token, its name's

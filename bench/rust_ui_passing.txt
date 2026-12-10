@@ -3756,6 +3756,8 @@ compile-fail	generic-associated-types/mismatched-where-clause-regions.rs
 compile-fail	generic-associated-types/missing-bounds.rs
 compile-fail	generic-associated-types/missing_lifetime_args.rs
 compile-fail	generic-associated-types/missing_lifetime_const.rs
+compile-fail	generic-associated-types/multiple-type-params-with-unmet-bounds.rs
+compile-fail	generic-associated-types/own-bound-span.rs
 compile-fail	generic-associated-types/parse/trait-path-expected-token.rs
 compile-fail	generic-associated-types/parse/trait-path-expressions.rs
 compile-fail	generic-associated-types/parse/trait-path-missing-gen_arg.rs
