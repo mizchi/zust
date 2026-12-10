@@ -8487,3 +8487,50 @@ fn main() {}
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(diagnostics[0].msg.contains("mismatched types"), "{diagnostics:?}");
 }
+
+/// A struct pattern through an alias to another instance of the struct is a mismatch, as rustc says (the literal and
+/// pattern through an alias to an instance: tests/acg/alias_instance_struct_literal.rs)
+#[test]
+fn alias_instance_pattern_of_another_instance() {
+    let source = r#"
+pub struct Vector3<T> { pub v: [T; 3] }
+pub type Vector3f = Vector3<f32>;
+pub type Vector3u = Vector3<u16>;
+fn main() {
+    let d = Vector3f { v: [4.0, 5.0, 6.0] };
+    let Vector3u { v } = d;
+    let _ = v;
+}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 7, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("expected `Vector3<f32>`, found `Vector3<u16>`"), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("let Vector3u { v }", "let Vector3f { v }"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (a literal of the alias with a field of the other type)
+    let diagnostics = check(&source.replace("Vector3f { v: [4.0, 5.0, 6.0] }", "Vector3f { v: [4u8, 5, 6] }"));
+    assert!(diagnostics.iter().any(|d| d.line == 6 && d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+/// A result that no impl of the trait for the receiver gives is still an error after the impl is left to a later use
+/// (tests/acg/trait_result_overload_later_use.rs)
+#[test]
+fn trait_result_overload_without_an_impl_for_the_use() {
+    let source = r#"
+pub trait AsPrimitive<T: 'static + Copy>: 'static + Copy { fn as_(self) -> T; }
+impl AsPrimitive<u8> for u32 { fn as_(self) -> u8 { self as u8 } }
+impl AsPrimitive<f32> for u32 { fn as_(self) -> f32 { self as f32 } }
+fn main() {
+    let f = 9u32.as_();
+    let g: f32 = f;
+    let _ = g;
+}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("let g: f32", "let g: char"));
+    assert!(!diagnostics.is_empty(), "{diagnostics:?}");
+}

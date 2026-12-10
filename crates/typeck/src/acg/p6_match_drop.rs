@@ -1924,6 +1924,7 @@ impl Cx<'_> {
             let (pp, targs) = self.turbofish_split(path);
             targs.and_then(|_| self.prog.struct_by_p(&pp, self.self_sid))
         })
+        .or_else(|| self.alias_struct_instance(path))
     }
 
     pub(crate) fn tuple_struct_fields(&self, path: &Path, t: Ty, span: Sp) -> R<Vec<(String, Ty, u32)>> {
@@ -1940,6 +1941,12 @@ impl Cx<'_> {
                 }
                 self.turbofish_vs_expected(sid, &ts, Some(t))?;
             }
+        }
+        // (through an alias to an instance, `Vector3u { v }` of `type Vector3u = Vector3<u16>`: that instance)
+        if let Ty::Struct(x) = t && x != sid && self.prog.structs[sid as usize].args.iter().all(|&a| !self.prog.has_param(a))
+            && !self.prog.has_param(t) && self.prog.struct_by_p(&PPath::of(path), self.self_sid).is_none() && self.alias_struct_instance(path) == Some(sid)
+        {
+            return Err(self.at(path.pos, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(t), self.prog.tn(Ty::Struct(sid)))));
         }
         match t {
             Ty::Struct(x) if self.prog.base_of(x) == self.prog.base_of(sid) => Ok(self.prog.structs[x as usize].fields.clone()),

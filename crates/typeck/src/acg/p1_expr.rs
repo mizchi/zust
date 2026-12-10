@@ -48,6 +48,19 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
 }
 
 impl Cx<'_> {
+    /// The instance of a generic struct that an alias without parameters names, `Vector3f` of `type Vector3f =
+    /// Vector3<f32>` (moxcms), for a struct literal or pattern through it
+    pub(crate) fn alias_struct_instance(&self, path: &Path) -> Option<u32> {
+        let [seg] = path.segs.as_slice() else { return None };
+        if !seg.args.is_empty() || !self.prog.aliases.get(&seg.name).is_some_and(|(params, rhs)| params.is_empty() && matches!(rhs, crate::types::TySyn::App(..))) {
+            return None;
+        }
+        match self.parse_ty(&crate::parse::Ty::Path(None, path.clone())) {
+            Ok(Ty::Struct(s)) if !self.prog.structs[s as usize].is_enum && !self.prog.has_param(Ty::Struct(s)) => Some(s),
+            _ => None,
+        }
+    }
+
     /// A struct or enum of the program's in t (through its arguments, references, pointers, arrays and slices) whose
     /// parameter's bound, a trait of the program's alone (`struct NeedsBound<T: Bound>`), does not hold of what t gives
     /// the parameter: (that type, the trait). Only for types without type parameters or placeholders, by the trait
@@ -4209,6 +4222,15 @@ impl Cx<'_> {
             Ok(Ty::Struct(s)) if to_projection && !self.prog.structs[s as usize].is_enum => Some(s),
             _ => None,
         });
+        // (or an alias without parameters to an instance of a generic struct, moxcms' `Vector3f { v: [..] }` with
+        // `type Vector3f = Vector3<f32>`: the struct, with the alias's arguments as written ones)
+        let found = match found {
+            None if !to_projection && let Some(s) = self.alias_struct_instance(path) => {
+                written = Some(self.prog.structs[s as usize].args.iter().map(|&a| Some(a)).collect());
+                Some(self.prog.base_of(s))
+            }
+            found => found,
+        };
         let Some(sid) = found else {
             // (`Self::Output::Simple {}` with `type Output<T> = Bar<T>;`: the generic associated type's arguments are
             // not given, nothing else says them)
