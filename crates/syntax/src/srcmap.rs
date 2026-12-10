@@ -887,6 +887,13 @@ fn module_path_meta_error(src: &str, tokens: &[(u8, usize, usize)], start: usize
                         let found = token(group_end + 1);
                         return Some(error(group_end + 1, format!("expected `]`, found `{found}`")));
                     }
+                    if !inside_macro_tokens(src.as_bytes(), &tokens[..cursor]) {
+                        return Some(error(cursor, "malformed `path` attribute input".into()));
+                    }
+                }
+                "=" if input + 2 == close && crate::cfg::str_value(token(input + 1)).is_some() => {}
+                "]" | "=" if !inside_macro_tokens(src.as_bytes(), &tokens[..cursor]) => {
+                    return Some(error(cursor, "malformed `path` attribute input".into()));
                 }
                 "]" | "=" => {}
                 ":" if token(input + 1) == ":" => {}
@@ -921,6 +928,33 @@ struct ModuleFile {
     nested: Nested,
     private: bool,
     import_macros: bool,
+}
+
+const BLOCK_FILE_MODULE: &str = "cannot declare a file module inside a block unless it has a path attribute";
+
+/// Module declarations in unexpanded macro tokens are interpreted at their expansion site.
+#[cold]
+fn inside_macro_tokens(src: &[u8], tokens: &[(u8, usize, usize)]) -> bool {
+    let token = |i: usize| &src[tokens[i].1..tokens[i].2];
+    let mut closed = 0;
+    for (i, &(kind, start, end)) in tokens.iter().enumerate().rev() {
+        if kind != 1 || end != start + 1 {
+            continue;
+        }
+        match src[start] {
+            b')' | b']' | b'}' => closed += 1,
+            b'(' | b'[' | b'{' if closed != 0 => closed -= 1,
+            b'(' | b'[' | b'{' => {
+                let invocation = i >= 1 && token(i - 1) == b"!";
+                let definition = i >= 3 && token(i - 2) == b"!" && token(i - 3) == b"macro_rules";
+                if invocation || definition {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[inline(never)]
@@ -1039,6 +1073,20 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
                     && let Some(error) = module_path_meta_error(src, &toks, b, k)
                 {
                     return Err(error);
+                }
+                if path_attr.is_none() && depth > inline.len() as i32 {
+                    // A path on an inline ancestor starts a module directory even
+                    // inside a block. Only later unowned braces count as blocks.
+                    let owner = inline.iter().rposition(|(_, path, _)| path.is_ok());
+                    let module_depth = owner.map_or(inline.len() as i32, |i| {
+                        inline[i].0 + (inline.len() - i - 1) as i32
+                    });
+                    if depth > module_depth && !inside_macro_tokens(s, &toks[..k]) {
+                        let before = &src[..at];
+                        let line = line_count(before) + 1;
+                        let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+                        return Err(format!("{line}:{column}: {BLOCK_FILE_MODULE}"));
+                    }
                 }
                 let name = String::from_utf8_lossy(tok(k + 1)).into_owned();
                 kids.push(ModuleFile { name, path_attr, nested, private, import_macros });
@@ -1203,6 +1251,8 @@ fn main() {}
             ("#[path*] mod child;", "1:7: expected one of"),
             ("// module path\n#[path = ] mod child {}", "2:10: expected expression, found `]`"),
             ("#[path(foo) bar] pub mod child;", "1:13: expected `]`, found `bar`"),
+            ("#[path = 123]\nmod child;", "1:1: malformed `path` attribute input"),
+            ("#[path = filename!()]\nmod child;", "1:1: malformed `path` attribute input"),
         ] {
             let error = super::blank_mod_decls(src, &cfg).unwrap_err();
             assert!(error.starts_with(diagnostic), "{error}");
@@ -1518,10 +1568,10 @@ mod missing_mod_tests {
         let cfg = crate::cfg::CfgSet::default();
         let e = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap_err();
         assert_eq!(e, "src/main.rs:4:1: file not found for module `nowhere` (E0583)");
-        // (in a fn's block: rustc's error there is another one, so no line is claimed)
-        std::fs::write(dir.join("main.rs"), "fn main() {\n    mod nowhere;\n}\n").unwrap();
+        std::fs::write(dir.join("present.rs"), "pub struct Present;\n").unwrap();
+        std::fs::write(dir.join("main.rs"), "fn main() {\n    mod present;\n}\n").unwrap();
         let e = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap_err();
-        assert_eq!(e, "src/main.rs: file not found for module `nowhere`");
+        assert_eq!(e, format!("src/main.rs:2:5: {}", super::BLOCK_FILE_MODULE));
         // (after an ABI: rustc's parse error at the `mod`)
         std::fs::write(dir.join("main.rs"), "fn main() {}\nextern \"C\" mod nowhere;\n").unwrap();
         let e = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap_err();
