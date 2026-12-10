@@ -2053,6 +2053,28 @@ fn main() {
 }
 
 #[test]
+fn receiver_with_associated_argument_uses_its_declared_method_bound() {
+    let source = r#"
+trait Get<I> { type Output; fn get(&self, index: I) -> Self::Output; }
+trait Compare<R> { fn compare(&self, rhs: &R); }
+struct Input<A, B>(A, B);
+struct Empty;
+impl<A, B> Compare<Empty> for Input<A, B> { fn compare(&self, _: &Empty) {} }
+fn from_bound<A, B, D, I>(a: A, n: B, d: D, i: I)
+where
+    B: Get<I>,
+    Input<A, B::Output>: Compare<D>,
+{
+    let pair = Input(a, n.get(i));
+    pair.compare(&d);
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn receiver_types_follow_the_declared_self() {
     let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
     let valid = r#"use std::{pin::Pin, rc::Rc, sync::Arc};
