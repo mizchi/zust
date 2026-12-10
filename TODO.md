@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-10 08:20 UTC on `a0f4d0b`: 243 of 273 crates build (90.6% of their downloads); 348 errors in 30 packages.
+Survey of 2026-12-10 08:47 UTC on `5c0ce62`: 242 of 273 crates build (90.3% of their downloads); 358 errors in 31 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -31,8 +31,8 @@ Survey of 2026-12-10 08:20 UTC on `a0f4d0b`: 243 of 273 crates build (90.6% of t
 | 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.4% | 0 |
 | 9 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.4% | 0 |
 | 10 | unsupported expression in constant | none yet | 0.3% | 1 |
-| 11 | not an integer constant | none yet | 0.3% | 0 |
-| 12 | method `…` has an incompatible type for trait `…` (E0053) | none yet | 0.3% | 0 |
+| 11 | prelude: value `__CALLSITE` | [#250](https://github.com/mizchi/zust/issues/250) | 0.3% | 1 |
+| 12 | not an integer constant | none yet | 0.3% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -43,8 +43,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.4% | 1 | value paths zustc cannot resolve |
-| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
+| T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.3% | 1 | prelude: value `__CALLSITE` |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 1 | E0277: std impls the prelude lacks, found as a bound |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.0% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
