@@ -4597,8 +4597,11 @@ impl Parser<'_> {
                 self.i += 3;
                 Ty::Infer
             } else {
+                let ty_at = self.i;
                 let t = self.ty()?;
                 if !self.fragment && ty_has_infer(&t) {
+                    // (at the type, as rustc at its `_`: a macro's `$t` is where the macro is called)
+                    self.i = ty_at;
                     return Err(self.err_plain(PLACEHOLDER_FN));
                 }
                 t
