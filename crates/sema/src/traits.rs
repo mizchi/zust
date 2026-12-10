@@ -372,6 +372,7 @@ const BUDGET: u32 = 20_000;
 
 /// An exact goal, using the trait name already owned by the database.
 type Key<'a> = (Ty, &'a str, Vec<Ty>);
+type Substitution<'a> = (&'a [&'a str], &'a [Ty]);
 
 #[derive(Default)]
 struct Search<'a> {
@@ -379,6 +380,7 @@ struct Search<'a> {
     // Entries are local to this solver invocation, so they share its environment and matching mode.
     completed: FxMap<Key<'a>, (u32, Ans)>,
     cycle_cuts: u32,
+    rigid_parameters: Option<&'a Substitution<'a>>,
 }
 
 // Shallow one-off goals keep the stack used for cycle detection, without allocating a table.
@@ -555,7 +557,7 @@ impl TraitDb {
     /// Whether a bound b that a trait puts on its associated type holds of the impl's definition t (`type Sibling:
     /// Bar2<Ok = Self::Ok>` with `type Sibling = Foo2`): `Self` in b is the impl's self type, and its associated types
     /// are normalized by the solver. Some((projection, it, asked)) when a binding is another type (E0271)
-    pub fn assoc_bound(&self, p: &Program, t: Ty, b: &str, self_ty: Ty) -> (Ans, Option<(String, Ty, Ty)>) {
+    pub fn assoc_bound(&self, p: &Program, t: Ty, b: &str, declaration: Substitution<'_>, implementation: Substitution<'_>) -> (Ans, Option<(String, Ty, Ty)>) {
         if b == "Sized" {
             if p.maybe_unsized(t) {
                 return (Ans::No, None);
@@ -564,14 +566,18 @@ impl TraitDb {
                 return (Ans::Yes, None);
             }
         }
-        let Some(pr) = pred_of(p, t, b, &["Self"]) else { return (Ans::Overflow, None) };
-        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
-        let sol = [Some(self_ty)];
+        let (names, args) = declaration;
+        let Some(pr) = pred_of(p, t, b, names) else { return (Ans::Overflow, None) };
+        let search = Search { rigid_parameters: (!implementation.0.is_empty()).then_some(&implementation), ..Search::default() };
+        let cx = Cx { db: self, p, search, steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
+        let singleton = [args.first().copied()];
+        let slots = (args.len() > 1).then(|| args.iter().copied().map(Some).collect::<Vec<_>>());
+        let sol = slots.as_deref().unwrap_or(&singleton);
         let mut w = pr.clone();
         if let Some(a) = &pr.args {
             let mut v = vec![];
             for &x in a {
-                match cx.isubst(x, &sol, 0) {
+                match cx.isubst(x, sol, 0) {
                     Some(y) => v.push(y),
                     None => return (Ans::Overflow, None),
                 }
@@ -580,7 +586,7 @@ impl TraitDb {
         }
         let mut eqs = vec![];
         for (n, x) in &pr.eqs {
-            match cx.isubst(*x, &sol, 0) {
+            match cx.isubst(*x, sol, 0) {
                 Some(y) => eqs.push((n.clone(), y)),
                 None => return (Ans::Overflow, None),
             }
@@ -2109,7 +2115,12 @@ impl Cx<'_> {
         let mut rigid = false;
         if let Ty::Struct(sid) = t {
             if let Some(bs) = &self.p.structs[sid as usize].placeholder {
-                if self.strict && self.rigid_env {
+                if let Some((assumed, complete)) = self.assumed_trait_arguments(t, tr, args, bs) {
+                    if assumed {
+                        return Ans::Yes;
+                    }
+                    rigid = !complete;
+                } else if self.strict && self.rigid_env {
                     if bs.iter().any(|b| self.p.bound_implies(b, &[tr], false, 0)) {
                         // A matching trait name is enough for a marker trait. Keep
                         // parameterized supertraits open until their arguments are proved.
@@ -2121,13 +2132,14 @@ impl Cx<'_> {
                             Ans::Overflow
                         };
                     }
+                    rigid = !(self.rigid_env && bs.iter().all(|b| {
+                        self.known(b) || self.known_associated_bindings(t, b)
+                    }));
                 } else if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
                     return if self.strict { Ans::Overflow } else { Ans::Yes };
+                } else {
+                    rigid = !(self.rigid_env && bs.iter().all(|b| self.known(b)));
                 }
-                // (an impl's parameter whose bounds are all known: they are the whole environment)
-                rigid = !(self.rigid_env && bs.iter().all(|b| {
-                    self.known(b) || self.strict && self.known_associated_bindings(t, b)
-                }));
             }
         }
         if let Ty::Dyn(d) = t {
@@ -2484,6 +2496,36 @@ impl Cx<'_> {
             Ty::Struct(sid) if self.rigid_env => self.p.structs[sid as usize].placeholder.as_ref(),
             _ => None,
         }
+    }
+
+    /// Match the trait arguments of an impl's in-scope bounds against an exact goal.
+    fn assumed_trait_arguments(&self, subject: Ty, tr: &str, args: Option<&[Ty]>, bounds: &[String]) -> Option<(bool, bool)> {
+        let &(names, parameters) = self.search.rigid_parameters?;
+        let args = args.filter(|args| !args.is_empty())?;
+        if !parameters.contains(&subject) {
+            return None;
+        }
+        let mut complete = true;
+        for bound in bounds {
+            let bound = bound.trim();
+            let name = trait_name(bound);
+            if name == tr {
+                let actual = (!bound.contains('\'')).then(|| pred_of(self.p, subject, bound, names)).flatten().and_then(|pred| pred.args);
+                match actual {
+                    Some(actual) if actual.len() == args.len() => {
+                        if actual.iter().zip(args).all(|(&given, &required)| self.p.subst(given, parameters) == required) {
+                            return Some((true, true));
+                        }
+                    }
+                    _ => complete = false,
+                }
+            } else if self.p.bound_implies(bound, &[tr], false, 0)
+                || !self.known(bound) && !self.db.user.contains(name) && !bound.starts_with('\'')
+            {
+                complete = false;
+            }
+        }
+        Some((false, complete))
     }
 
     /// A bound whose trait zustc knows all of: one of the program's (its supertraits are recorded) or std's that
