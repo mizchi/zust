@@ -472,6 +472,11 @@ impl TraitDb {
                     _ => args = None,
                 }
             }
+            if let (Some(subject), Some(values)) = (self_ty, args.as_mut())
+                && p.fill_trait_type_defaults(&tr, subject, values).is_err()
+            {
+                args = None;
+            }
             let mut body = Vec::new();
             // (a where clause on a type that is not a parameter (`where Vec<T>: Debug`) is left out)
             let mut exact = self_ty.is_some() && args.is_some();
@@ -644,13 +649,17 @@ impl TraitDb {
     }
 
     /// Direct supertraits whose written arguments can be checked by the solver.
-    pub fn parameterized_supertraits(&self, child: &str) -> impl Iterator<Item = &str> {
+    pub fn parameterized_supertraits<'a>(&'a self, p: &'a Program, child: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
         self.assoc_supers.get(child).into_iter().flatten().filter_map(move |bound| {
-            if !bound.contains('<') || bound.contains('\'') {
+            if bound.contains('\'') {
                 return None;
             }
             let parent = trait_name(bound);
-            (parent != child && (self.user.contains(parent) || parent == "Iterator")).then_some(bound.as_str())
+            let local = self.user.contains(parent);
+            (parent != child
+                && (bound.contains('<') && (local || parent == "Iterator")
+                    || local && p.has_trait_type_defaults(parent)))
+                .then_some((parent, bound.as_str()))
         })
     }
 
@@ -683,6 +692,10 @@ impl TraitDb {
                     Some(y) => v.push(y),
                     None => return (Ans::Overflow, None),
                 }
+            }
+            if strict && self.user.contains(&w.tr) && p.fill_trait_type_defaults(&w.tr, t, &mut v).is_err()
+            {
+                return (Ans::Overflow, None);
             }
             w.args = Some(v);
         }
@@ -2978,10 +2991,19 @@ impl Cx<'_> {
             let bound = bound.trim();
             let name = trait_name(bound);
             if name == tr {
-                let actual = (!bound.contains('\'')).then(|| pred_of(self.p, subject, bound, names)).flatten().and_then(|pred| pred.args);
+                let actual = (!bound.contains('\'')).then(|| pred_of(self.p, subject, bound, names)).flatten().and_then(|pred| {
+                    let mut actual = pred.args?;
+                    for given in &mut actual {
+                        *given = self.p.subst(*given, parameters);
+                    }
+                    if actual.len() < args.len() {
+                        self.p.fill_trait_type_defaults(tr, subject, &mut actual).ok()?;
+                    }
+                    Some(actual)
+                });
                 match actual {
                     Some(actual) if actual.len() == args.len() => {
-                        if actual.iter().zip(args).all(|(&given, &required)| self.p.subst(given, parameters) == required) {
+                        if actual == args {
                             return Some((true, true));
                         }
                     }

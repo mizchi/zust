@@ -5027,6 +5027,29 @@ fn impls_prove_the_written_supertrait_arguments_and_bindings() {
 }
 
 #[test]
+fn supertrait_proof_substitutes_omitted_parent_arguments() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    for (source, line) in [
+        ("trait Parent<T = u8> {}\ntrait Child: Parent {}\nstruct S;\nimpl Parent<u16> for S {}\nimpl Child for S {}\nfn main() {}", 5),
+        ("trait Parent<X, Y = X> {}\ntrait Child<T>: Parent<T> {}\nstruct S;\nimpl Parent<u32, u16> for S {}\nimpl Child<u32> for S {}\nfn main() {}", 5),
+        ("trait Parent<T: ?Sized = Self> {}\ntrait Child: Parent {}\nstruct S;\nimpl Parent<u16> for S {}\nimpl Child for S {}\nfn main() {}", 5),
+        ("trait Parent<T = u8> {}\ntrait Child: Parent {}\nimpl<T: Parent<u16>> Child for T {}\nfn main() {}", 3),
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains("E0277")), "{source}\n{errors:?}");
+    }
+    for source in [
+        "trait Parent<T = u8> {} trait Child: Parent {} struct S; impl Parent for S {} impl Child for S {} fn main() {}",
+        "trait Parent<X, Y = X> {} trait Child<T>: Parent<T> {} struct S; impl Parent<u32> for S {} impl Child<u32> for S {} fn main() {}",
+        "trait Parent<T: ?Sized = Self> {} trait Child: Parent {} struct S; impl Parent<S> for S {} impl Child for S {} fn main() {}",
+        "trait Parent<T = u8> {} trait Child: Parent {} impl<T: Parent> Child for T {} fn main() {}",
+    ] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
+
+#[test]
 fn trait_solver_instantiates_associated_declaration_bounds() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "trait Accept<A> {}\n\

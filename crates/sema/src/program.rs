@@ -7420,6 +7420,10 @@ impl Program {
         Ok(())
     }
 
+    pub(crate) fn has_trait_type_defaults(&self, name: &str) -> bool {
+        self.trait_type_defaults.contains_key(name)
+    }
+
     pub fn fill_trait_type_defaults(&self, trait_name: &str, self_ty: Ty, args: &mut Vec<Ty>) -> R<()> {
         if let Some((edition, defaults)) = self.trait_type_defaults.get(trait_name)
             && args.len() < defaults.len()
