@@ -397,6 +397,7 @@ struct Search<'a> {
     completed: FxMap<Key<'a>, (u32, Ans)>,
     cycle_cuts: u32,
     rigid_parameters: Option<&'a Substitution<'a>>,
+    expand_trait_defaults: bool,
 }
 
 // Shallow one-off goals keep the stack used for cycle detection, without allocating a table.
@@ -471,11 +472,6 @@ impl TraitDb {
                     (Ok(t), Some(v)) => v.push(t),
                     _ => args = None,
                 }
-            }
-            if let (Some(subject), Some(values)) = (self_ty, args.as_mut())
-                && p.fill_trait_type_defaults(&tr, subject, values).is_err()
-            {
-                args = None;
             }
             let mut body = Vec::new();
             // (a where clause on a type that is not a parameter (`where Vec<T>: Debug`) is left out)
@@ -678,8 +674,17 @@ impl TraitDb {
             }
         }
         let (names, args) = declaration;
-        let Some(pr) = pred_of(p, t, b, names) else { return (Ans::Overflow, None) };
-        let search = Search { rigid_parameters: (!implementation.0.is_empty()).then_some(&implementation), ..Search::default() };
+        let predicate = if strict {
+            pred_with_resolved_types(t, b, |ty| p.resolve_supertrait_arg(ty, names).ok())
+        } else {
+            pred_of(p, t, b, names)
+        };
+        let Some(pr) = predicate else { return (Ans::Overflow, None) };
+        let search = Search {
+            rigid_parameters: (!implementation.0.is_empty()).then_some(&implementation),
+            expand_trait_defaults: strict,
+            ..Search::default()
+        };
         let cx = Cx { db: self, p, search, steps: 0, strict, rigid_env: true, norm_depth: 0 };
         let singleton = [args.first().copied()];
         let slots = (args.len() > 1).then(|| args.iter().copied().map(Some).collect::<Vec<_>>());
@@ -2134,6 +2139,10 @@ fn unify(p: &Program, a: Ty, b: Ty, sol: &mut [Option<Ty>], depth: u32) -> Optio
 
 /// A bound b on t as a predicate: None when it is no trait bound (`?Sized`, a lifetime, a const parameter's type)
 fn pred_of(p: &Program, t: Ty, b: &str, gn: &[&str]) -> Option<Pred> {
+    pred_with_resolved_types(t, b, |ty| p.resolve_g(ty, gn).ok())
+}
+
+fn pred_with_resolved_types(t: Ty, b: &str, resolve: impl Fn(&TySyn) -> Option<Ty>) -> Option<Pred> {
     let b = b.trim();
     if b.is_empty() || b.starts_with('?') || b.starts_with('\'') || b.starts_with(CONST_GENERIC) {
         return None;
@@ -2145,11 +2154,7 @@ fn pred_of(p: &Program, t: Ty, b: &str, gn: &[&str]) -> Option<Pred> {
         None
     } else {
         crate::ast_summary::bound_args(b).and_then(|(_, a)| {
-            let mut v = Vec::new();
-            for x in &a {
-                v.push(p.resolve_g(x, gn).ok()?);
-            }
-            Some(v)
+            a.iter().map(&resolve).collect()
         })
     };
     let mut eqs = vec![];
@@ -2161,9 +2166,9 @@ fn pred_of(p: &Program, t: Ty, b: &str, gn: &[&str]) -> Option<Pred> {
             eqs_read = false;
         }
         for (n, x) in bs {
-            match p.resolve_g(&x, gn) {
-                Ok(x) => eqs.push((n, x)),
-                Err(_) => eqs_read = false,
+            match resolve(&x) {
+                Some(x) => eqs.push((n, x)),
+                None => eqs_read = false,
             }
         }
     }
@@ -2435,7 +2440,7 @@ impl Cx<'_> {
         };
         let mut r = Ans::No;
         for c in candidates.iter().chain(positions.iter().map(|&index| &cs[index])) {
-            r = r.or(self.candidate(fuel, c, t, args));
+            r = r.or(self.candidate(fuel, c, t, tr, args));
             if r == Ans::Yes {
                 break;
             }
@@ -2458,7 +2463,7 @@ impl Cx<'_> {
     }
 
     /// One impl as a candidate for the goal (`candidate` of the model)
-    fn candidate(&mut self, fuel: u32, c: &Clause, t: Ty, args: Option<&[Ty]>) -> Ans {
+    fn candidate(&mut self, fuel: u32, c: &Clause, t: Ty, tr: &str, args: Option<&[Ty]>) -> Ans {
         let mut sol: Vec<Option<Ty>> = vec![None; c.n];
         let lenient = !self.strict && !EXPLICIT_ARGS.with(|e| e.get());
         if let Some(st) = c.self_ty {
@@ -2468,7 +2473,17 @@ impl Cx<'_> {
         }
         // (arguments not matched (not read, or not as many): any. Then a `Yes` is a weakened one)
         let mut weak = !c.exact || !c.where_ok;
-        match (&c.args, args) {
+        let head = c.args.as_deref();
+        // Keep written impl arguments in the database. Some queries identify
+        // the defining impl by that exact spelling.
+        let defaults = if self.search.expand_trait_defaults
+            && let (Some(subject), Some(written), Some(goal)) = (c.self_ty, head, args)
+        {
+            self.defaulted_impl_args(tr, subject, written, goal.len())
+        } else {
+            None
+        };
+        match (defaults.as_deref().or(head), args) {
             (Some(ha), Some(ga)) if ha.len() == ga.len() => {
                 for (&h, &g) in ha.iter().zip(ga) {
                     if !mtch(self.p, h, g, &mut sol, lenient, 0) {
@@ -2594,7 +2609,9 @@ impl Cx<'_> {
     /// A predicate: its trait, and the associated types it binds (`T: Tr<Assoc = X>` needs `<T as Tr>::Assoc` to
     /// normalize to X: `binding_no_sound` of Normalize.lean)
     fn solve_pred(&mut self, fuel: u32, w: &Pred) -> Ans {
-        let mut r = self.solve(fuel, w.ty, &w.tr, &w.raw, w.args.as_deref());
+        let defaults = w.args.as_deref().and_then(|args| self.supertrait_default_args(&w.tr, w.ty, args));
+        let args = defaults.as_deref().or(w.args.as_deref());
+        let mut r = self.solve(fuel, w.ty, &w.tr, &w.raw, args);
         if r == Ans::No || w.eqs.is_empty() {
             return r;
         }
@@ -2607,7 +2624,7 @@ impl Cx<'_> {
                 bindings = Ans::Overflow;
                 continue;
             }
-            match self.normalize_binding(w.ty, n, &w.tr, w.args.as_deref()) {
+            match self.normalize_binding(w.ty, n, &w.tr, args) {
                 Some((u, owner)) if u == *x => {
                     // An equality for the trait's own item also proves its trait reference
                     // when normalization used the rigid caller's assumptions.
@@ -2790,6 +2807,8 @@ impl Cx<'_> {
         if tr.is_none() && self.db.other_assoc.contains(name) {
             return None;
         }
+        let defaults = tr.and_then(|tr| self.supertrait_default_args(tr, t, args.unwrap_or(&[])));
+        let args = defaults.as_deref().or(args);
         // A rigid caller parameter takes its associated type from its assumptions.
         if let Some(&caller) = self.search.rigid_parameters && caller.1.contains(&t) {
             let tr = tr?;
@@ -2811,6 +2830,22 @@ impl Cx<'_> {
         self.normalize_candidates(t, name, tr, args, candidates)
     }
 
+    fn supertrait_default_args(&self, tr: &str, subject: Ty, written: &[Ty]) -> Option<Vec<Ty>> {
+        if !self.search.expand_trait_defaults {
+            return None;
+        }
+        self.defaulted_impl_args(tr, subject, written, self.p.trait_parameters(tr).len())
+    }
+
+    fn defaulted_impl_args(&self, tr: &str, subject: Ty, written: &[Ty], count: usize) -> Option<Vec<Ty>> {
+        if written.len() >= count || self.p.trait_parameters(tr).len() != count || !self.p.has_trait_type_defaults(tr) {
+            return None;
+        }
+        let mut args = written.to_vec();
+        self.p.fill_trait_type_defaults(tr, subject, &mut args).ok()?;
+        Some(args)
+    }
+
     fn normalize_candidates<'a>(
         &self, t: Ty, name: &str, tr: Option<&str>, args: Option<&[Ty]>, candidates: impl Iterator<Item = &'a Clause>,
     ) -> Option<Ty> {
@@ -2824,15 +2859,7 @@ impl Cx<'_> {
             }
             let head_args = c.args.as_deref()?;
             if let Some(args) = args {
-                let defaulted = if head_args.len() < args.len() {
-                    tr.filter(|tr| self.p.trait_parameters(tr).len() == args.len()).and_then(|tr| {
-                        let mut head = head_args.to_vec();
-                        self.p.fill_trait_type_defaults(tr, st, &mut head).ok()?;
-                        Some(head)
-                    })
-                } else {
-                    None
-                };
+                let defaulted = tr.and_then(|tr| self.defaulted_impl_args(tr, st, head_args, args.len()));
                 let head_args = defaulted.as_deref().unwrap_or(head_args);
                 if head_args.len() != args.len()
                     || !head_args.iter().zip(args).all(|(&pattern, &arg)| mtch(self.p, pattern, arg, &mut sol, false, 0))
@@ -2847,7 +2874,7 @@ impl Cx<'_> {
                 return None;
             }
             let rigid_parameters = self.search.rigid_parameters;
-            let search = Search { rigid_parameters, ..Search::default() };
+            let search = Search { rigid_parameters, expand_trait_defaults: self.search.expand_trait_defaults, ..Search::default() };
             let mut sub = Cx { db: self.db, p: self.p, search, steps: 0, strict: true, rigid_env: rigid_parameters.is_some(), norm_depth: self.norm_depth + 1 };
             if rigid_parameters.is_some() && (c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some())) {
                 return None;

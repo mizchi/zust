@@ -8851,12 +8851,20 @@ impl Program {
     }
 
     fn resolve_g_edition(&self, t: &TySyn, generics: &[&str], edition: u16) -> R<Ty> {
-        self.resolve_with_edition(t, &|n| {
+        self.resolve_generic(t, generics, edition, false)
+    }
+
+    pub(crate) fn resolve_supertrait_arg(&self, t: &TySyn, generics: &[&str]) -> R<Ty> {
+        self.resolve_generic(t, generics, self.edition, true)
+    }
+
+    fn resolve_generic(&self, t: &TySyn, generics: &[&str], edition: u16, preserve_defaulted_projections: bool) -> R<Ty> {
+        self.resolve_type(t, &|n| {
             generics
                 .iter()
                 .position(|g| *g == n)
                 .map(|i| Ty::Param(i as u8))
-        }, edition)
+        }, edition, preserve_defaulted_projections)
     }
 
     /// Asks names to resolve a name first, then looks up struct names
@@ -8865,7 +8873,12 @@ impl Program {
     }
 
     fn resolve_with_edition(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>, edition: u16) -> R<Ty> {
-        let r = |t: &TySyn| self.resolve_with_edition(t, names, edition);
+        self.resolve_type(t, names, edition, false)
+    }
+
+    fn resolve_type(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>, edition: u16, preserve_defaulted_projections: bool) -> R<Ty> {
+        let r = |t: &TySyn| self.resolve_type(t, names, edition, preserve_defaulted_projections);
+        let keep_projection = |tr| preserve_defaulted_projections && self.user_traits.contains(tr) && self.has_trait_type_defaults(tr);
         Ok(match t {
             TySyn::Prim(t) => *t,
             TySyn::Ref(m, inner) => Ty::Ref(*m, intern(self.bare_dyn(inner, names, edition).unwrap_or_else(|| r(inner))?)),
@@ -8966,6 +8979,10 @@ impl Program {
                 // W<u8>` beside `impl<Y> PA<W<Y>> for W<u8>`, the argument chooses once it is known, not the first)
                 let trn = tr.rsplit("::").next().unwrap_or(tr);
                 let fallible_conversion = matches!(trn, "TryFrom" | "TryInto") && name == "Error" && args.len() == 1;
+                if keep_projection(trn) {
+                    let tup = r(&TySyn::Tuple(parts.clone()))?;
+                    return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
+                }
                 if self.targ_traits.contains(trn) || fallible_conversion || tr == "Index" && name == "Output" && args == [Ty::Usize] {
                     let nm = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
                     let several = || {
@@ -9006,7 +9023,7 @@ impl Program {
                     // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known). Keep the trait for
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
-                        Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX)
+                        Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
                             || (self.user_traits.contains(tr) || tr == "Future" && n == "Output") && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
@@ -9082,7 +9099,7 @@ impl Program {
                     if g.is_empty() {
                         let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
                         let _expanding = AliasExpansion::enter(n, AliasExpansionStage::Body)?;
-                        return self.resolve_with_edition(t, names, alias_edition);
+                        return self.resolve_type(t, names, alias_edition, preserve_defaulted_projections);
                     }
                     // (every parameter with a default: `Bytes` for `type Bytes<T = u8>`, as `Bytes<>`)
                     if self.alias_fills(n, 0) {
@@ -9136,10 +9153,10 @@ impl Program {
                     && m == n
                     && let Some(&id) = self.struct_index.get(n)
                 {
-                    let bvals = bargs.iter().map(|a| self.resolve_with_edition(a, &sub, alias_edition)).collect::<R<Vec<Ty>>>()?;
+                    let bvals = bargs.iter().map(|a| self.resolve_type(a, &sub, alias_edition, preserve_defaulted_projections)).collect::<R<Vec<Ty>>>()?;
                     return Ok(Ty::Struct(self.instantiate(id, bvals)?));
                 }
-                return self.resolve_with_edition(&t, &sub, alias_edition);
+                return self.resolve_type(&t, &sub, alias_edition, preserve_defaulted_projections);
             }
             // (`Result<T>` that is not an alias of the program's: `std::io::Result` imported by name, Err the prelude's IoError)
             TySyn::App(n, args) if n == "Result" && args.len() == 1 => {

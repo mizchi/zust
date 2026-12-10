@@ -5050,6 +5050,52 @@ fn supertrait_proof_substitutes_omitted_parent_arguments() {
 }
 
 #[test]
+fn supertrait_proof_normalizes_projections_with_defaulted_arguments() {
+    let source = r#"trait Parent<X = u8> { type A; }
+struct S;
+impl Parent for S { type A = u8; }
+trait Need<T> {}
+impl Need<u16> for S {}
+trait Child: Parent + Need<<Self as Parent>::A> {}
+impl Child for S {}
+fn main() {}"#;
+    for implementation in ["impl Parent for", "impl Parent<u8> for"] {
+        for projected in ["Parent>::A", "Parent<u8>>::A"] {
+            let source = source.replace("impl Parent for", implementation).replace("Parent>::A", projected);
+            let diagnostics = Session::new(Options::default()).check(&source);
+            assert!(diagnostics.iter().any(|d| d.line == 7 && d.msg.contains("E0277")), "{source}\n{diagnostics:?}");
+            let valid = Session::new(Options::default()).check(&source.replace("Need<u16>", "Need<u8>"));
+            assert!(valid.is_empty(), "{source}\n{valid:?}");
+        }
+    }
+}
+
+#[test]
+fn const_callable_layout_keeps_written_impl_arguments() {
+    let source = r#"
+trait Callable<Args, Defaulted = u8> { type Output; }
+impl<F, A, R> Callable<(A,)> for F
+where
+    F: FnOnce(A) -> R,
+{
+    type Output = R;
+}
+const fn layout<F, Args, R>(_: F) -> usize
+where
+    F: Callable<Args, Output = R> + Copy,
+{
+    ::core::mem::size_of::<R>()
+}
+fn callback(_: u8) -> u16 { 0 }
+const SIZE: usize = layout::<_, _, _>(callback);
+static STORAGE: [u8; SIZE] = [0; SIZE];
+fn main() { assert_eq!(STORAGE.len(), 2); }
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn trait_solver_instantiates_associated_declaration_bounds() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "trait Accept<A> {}\n\
