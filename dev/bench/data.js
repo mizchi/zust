@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796894658211,
+  "lastUpdate": 1796894666515,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -409755,6 +409755,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 6277,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "07b9e79160ddaa23dfd9410d5cc45d8f069ee90e",
+          "message": "zago check: keep what a check found clean for the next check (#1659)\n\nzago check checked every crate, the dependencies included, each time: its\nonly memory of earlier checks was in a Session's memory, which a process\nof its own loses. Now a crate the check found no error in keeps the\nfingerprint it was checked at (<name>.chk, the same fingerprint as a\nbuild's <name>.fp) and the marks of the functions it checked\n(<name>.check-cache, beside the build's <name>.cache, which a check reads\nbut does not write: a build keeps only the entries it used, so one shared\nfile would lose each other's). The next check skips a crate whose\nfingerprint is the same, and checks only the changed functions of the\nothers. A check that stops at an error keeps the marks it did not use, so\nthe edit that fixes it finds them. An editor's check (types recorded,\nonly some crates, unsaved texts) is as before.\n\nOn the derive app (serde, 8 crates): a check with nothing edited takes\n0.04 s instead of 13 s, one after an edit of main 1.3 s instead of 5 s,\nand one after the error is fixed 0.04 s.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T18:00:48+09:00",
+          "tree_id": "8211a808dd3c66cfbd765fc10994ea24ea31c23c",
+          "url": "https://github.com/mizchi/zust/commit/07b9e79160ddaa23dfd9410d5cc45d8f069ee90e"
+        },
+        "date": 1796894665397,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6281,
             "unit": "tests"
           }
         ]
