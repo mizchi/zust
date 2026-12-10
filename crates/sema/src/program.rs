@@ -1596,6 +1596,32 @@ fn gat_split(gn: &[&str]) -> (usize, usize) {
 
 /// The mark of a `_` left to type inference (a value never used as a type parameter index)
 pub const HOLE: u8 = 250;
+
+thread_local! {
+    /// The check again of a fn whose first stopped at a type parameter nothing decides: `!` for it (acg's compile)
+    static INFER_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn infer_fallback() -> bool {
+    INFER_FALLBACK.with(|c| c.get())
+}
+
+pub fn set_infer_fallback(on: bool) {
+    INFER_FALLBACK.with(|c| c.set(on));
+    FALLBACK_CLOSURE.with(|c| c.set(false));
+}
+
+thread_local! {
+    /// Under infer_fallback: a closure's instance the `!` reached, whose body is not checked
+    static FALLBACK_CLOSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the check again made a closure's instance the `!` reached, whose body is not checked: rustc checks a
+/// closure's body in place, and an error of it (a call of the `!`, rustc's E0282) may come before the one the check
+/// again found
+pub fn fallback_skipped_closure() -> bool {
+    FALLBACK_CLOSURE.with(|c| c.get())
+}
 /// the key mark of a closure's fn-pointer instance in the instance table (not a type parameter)
 pub const FNPTR_MARK: u8 = 251;
 const FNONCE_MARK: u8 = 252;
@@ -1844,6 +1870,10 @@ impl Insts {
         let gn: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
         for ((pn, bounds), &t) in b.generics.iter().zip(&args) {
             for tr in bounds {
+                // (`!` has core's impls of these: `impl Ord for !`, ..)
+                if t == Ty::Never && matches!(tr.as_str(), "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash" | "Send" | "Sync") {
+                    continue;
+                }
                 // (an array is flattened by flat_map only, which stores its by-value iterator (`__FlatStorage`):
                 // `flatten()`, whose bound has no storage, keeps the array itself and cannot go through it)
                 if matches!(t, Ty::Array(..)) && tr.replace(' ', "").starts_with("__Flat<") && !tr.contains("__FlatStorage") {
@@ -2122,6 +2152,9 @@ impl Insts {
             }
         }
         let id = self.n_fns + self.list.len() as u32;
+        // (the check again of a fn whose first stopped at a type nothing decides, with `!` for it (acg's compile):
+        // an instance the `!` reaches is made for its signature only, not checked, nor kept for a request after)
+        let fallback = infer_fallback() && args.iter().any(|&t| prog.names_never(t, 0));
         self.list.push(Inst {
             base,
             args: args.clone(),
@@ -2129,6 +2162,12 @@ impl Insts {
             fnptr: false,
             once: false,
         });
+        if fallback {
+            if prog.names[base as usize].contains("::{closure#") {
+                FALLBACK_CLOSURE.with(|c| c.set(true));
+            }
+            return Ok(id);
+        }
         self.map.insert((base, args), id);
         self.pending.push(id);
         Ok(id)
@@ -11873,6 +11912,8 @@ impl Program {
                 let mut short = p.clone();
                 short.global = false;
                 short.segs = vec![p.segs[p.segs.len() - 2].clone(), p.segs[p.segs.len() - 1].clone()];
+                // (the owner is a real type: a generic parameter of the same name in the environment is not it)
+                let env = env.filter(|e| !e.params.iter().any(|(n, _)| *n == owner));
                 short.segs[0].name = owner;
                 self.eval_t_in(&Expr::Path(None, short), depth + 1, want, env)
             }
@@ -12268,6 +12309,19 @@ impl Program {
                 (Some(t), _) => It::of_ty(t),
                 _ => None,
             },
+            // (`crate::m::C` / `crate::S::BITS`, as eval_t_in: a module's const by its flattened name, or the
+            // type's own associated const)
+            Expr::Path(None, p) if p.segs.len() > 2 => {
+                if let Some(k) = self.module_const(p) {
+                    return self.const_index.get(k.as_str()).and_then(|&ci| It::of_ty(self.consts[ci as usize].ty));
+                }
+                let owner = self.module_type_name(p)?;
+                let mut short = p.clone();
+                short.global = false;
+                short.segs = vec![p.segs[p.segs.len() - 2].clone(), p.segs[p.segs.len() - 1].clone()];
+                short.segs[0].name = owner;
+                self.static_ty(&Expr::Path(None, short))
+            }
             Expr::MethodCall(recv, m, ..) => match m.as_str() {
                 "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" | "ilog2" | "ilog10" => Some(It::U32),
                 "cast_unsigned" => self.static_ty(recv).filter(|t| t.signed).map(|t| It { signed: false, ..t }),
@@ -12801,6 +12855,20 @@ impl Program {
     }
 
     /// t is a placeholder or has one in it (`&G#`, `Vec<T#>`)
+    /// t has `!` in it (an instance of the check again with `!` for what inference left, see infer_fallback)
+    pub fn names_never(&self, t: Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match t {
+            Ty::Never => true,
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Slice(i) | Ty::Array(i, _) => self.names_never(*i, depth + 1),
+            Ty::Struct(s) => self.structs[s as usize].args.iter().any(|&a| self.names_never(a, depth + 1)),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| self.names_never(a, depth + 1)),
+            _ => false,
+        }
+    }
+
     pub fn holds_placeholder(&self, t: Ty, depth: u32) -> bool {
         if depth > 16 {
             return false;

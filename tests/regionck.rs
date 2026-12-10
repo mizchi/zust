@@ -11339,3 +11339,42 @@ fn part127_ref_item_bounds_of_iterators_yielding_values() {
         ("fn f(v: &[u32]) -> u32 { v.iter().copied().sum() }\n", None, None),
     ]);
 }
+
+#[test]
+fn part128_inference_failures_behind_other_errors() {
+    // (rustc reports E0282/E0283 only in a body with no other type error: the fn is checked again with `!` for what
+    // inference left, and an error of the rest of it is the one reported, its `!`s printed `_`. On main each was
+    // "cannot infer type parameter". Lines and kinds as rustc 1.97)
+    part118_cases(&[
+        ("fn f() {\n    let v = Vec::new();\n    let _x: u8 = \"a\";\n    v.len();\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("fn f() {\n    let primes = Vec::new();\n    primes.contains(3);\n}\n", Some((3, "expected `&_`, found `i32`")), Some((3, "expected `&_`, found `i32`"))),
+        ("fn f() {\n    let mut r = vec![1];\n    let mut v = Vec::new();\n    v.sort();\n    r.push(v);\n}\n", Some((5, "expected `i32`, found `Vec<_>`")), Some((5, "expected `i32`, found `Vec<_>`"))),
+        ("use std::collections::HashSet;\nfn g(_: &mut HashSet<u32>) {}\nfn f() {\n    let mut v = Vec::new();\n    g(&mut v);\n}\n", Some((5, "found `&mut Vec<_>`")), Some((5, "found `&mut Vec<_>`"))),
+        ("fn g<T>(_: T, _: u8, _: u8) {}\nfn f() {\n    let x = Vec::new();\n    g(x, 1);\n}\n", Some((4, "expected 3 arguments, found 2")), Some((4, "expected 3 arguments, found 2"))),
+        ("fn f() {\n    let t = Err(0);\n    match t {\n        Some(_) => (),\n        None => (),\n    }\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("fn f() {\n    let v = Vec::new();\n    let w = v.clone();\n    let _: u8 = w;\n}\n", Some((4, "expected `u8`, found `Vec<_>`")), Some((4, "expected `u8`, found `Vec<_>`"))),
+        ("fn f() {\n    let v = Vec::new();\n    let _n: u16 = v.len();\n}\n", Some((3, "expected `u16`, found `usize`")), Some((3, "expected `u16`, found `usize`"))),
+        ("fn f() {\n    let x = None;\n    let _y: u8 = x.unwrap();\n    let _z: u16 = x.unwrap();\n}\n", Some((4, "expected `u16`, found `u8`")), Some((4, "expected `u16`, found `u8`"))),
+        // (no other error: the inference failure itself)
+        ("fn f() {\n    let v = Vec::new();\n    let _n = v.len();\n}\n", Some((2, "cannot infer type parameter")), Some((2, "cannot infer type parameter"))),
+        // (a borrow check's error is not one: rustc does not borrow-check a body its type check failed in, E0283 only)
+        ("fn h<T: Default>() -> T { T::default() }\nfn f() {\n    let a = h();\n    let s = String::new();\n    drop(s);\n    drop(s);\n    let _ = &a;\n}\n", Some((3, "cannot infer type parameter")), Some((3, "cannot infer type parameter"))),
+        // (a call of the `!`, where rustc must know the type and reports E0282 first, in a closure's body checked in
+        // place: unboxed-closures-failed-recursive-fn-2)
+        ("fn f() {\n    let mut c0 = None;\n    let v = vec![1];\n    loop {\n        let c1 = || match c0.take() { Some(c) => { return c(); } None => {} };\n        c1();\n        c0 = || v;\n    }\n}\n", Some((2, "type annotations needed")), Some((2, "type annotations needed"))),
+        // (nor two types one where the `!`s are any type: `Option<(!, !)>` and a `None`'s `Option<!>`)
+        ("struct S<A, B>(Option<(A, B)>);\nfn f() {\n    let _s = S(None);\n}\n", Some((3, "type annotations needed")), Some((3, "type annotations needed"))),
+    ]);
+}
+
+#[test]
+fn part128_tuple_struct_constructors_as_struct_literal_fields() {
+    // (`Bar { bar: Foo }` with `struct Foo(char, u16);`: the constructor, a fn item, as the field's value. On main
+    // "cannot find value `Foo`"; a struct's, an enum's variant's field types stay types. As rustc 1.97)
+    part118_cases(&[
+        ("struct Foo(char, u16);\nstruct Bar<T> { bar: T, n: u8 }\nfn f() -> u16 {\n    let thing = Bar { bar: Foo, n: 1 };\n    (thing.bar)('b', 2).1 + thing.n as u16\n}\n", None, None),
+        ("struct Foo(char, u16);\nstruct Bar<T> { bar: T }\nfn f() {\n    let thing = Bar { bar: Foo };\n    thing.bar.0;\n}\n", Some((5, "no field `0`")), Some((5, "no field `0`"))),
+        ("struct Foo(u8);\nstruct Baz { bar: Foo }\nenum E { V { bar: Foo }, W(Foo) }\nfn f(b: Baz, e: E) -> u8 {\n    let (E::V { bar: x } | E::W(x)) = e;\n    b.bar.0 + x.0\n}\n", None, None),
+        ("enum E { V { f: fn(u8) -> Foo } }\nstruct Foo(u8);\nfn g() -> E { E::V { f: Foo } }\nfn h() -> u8 { let E::V { f } = g(); f(3).0 }\n", None, None),
+    ]);
+}
