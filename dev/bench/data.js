@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796892293525,
+  "lastUpdate": 1796892301308,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -408602,6 +408602,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a0f4d0b01c1ec2a1dd024fe92eb27e73f5f8921a"
         },
         "date": 1796890834108,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6266,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3241ae74d50e5be2bd8be172c518eb3e9dc67811",
+          "message": "rustc ratio: incremental cargo for the realworld apps, Measure fails on failure (#1653)\n\n* Bench every edit of the development loop against cargo\n\nscenarios.py and realworld.py measure more of what one does while\ndeveloping: a signature change (with its callers), a new struct field, a\nbuild with a type error and the build that fixes it, `check` against\n`cargo check` and `test` against `cargo test` (plus add-fn, comment and\nrevert in the ratio floors). rustc_ratio.py puts every one of them, and\nthe four real-world apps, under a floor, and prints on how many paths\nzustc is ahead.\n\nThe rustc-ratio workflow checks out the cratebench/vendor submodules,\nwhich deps_bench.py builds: without them it has never passed. Its\ntimeout grows for the new scenarios. scenarios.py no longer follows an\nexported CARGO_TARGET_DIR (zago and cargo shared one target directory).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* rustc ratio: cargo incremental in the realworld apps, failures fail the Measure step\n\n- bench/realworld.py: clean_env drops CARGO_INCREMENTAL, as bench/scenarios.py does. CI's rust-cache exports\n  CARGO_INCREMENTAL=0, so cargo's edit builds of the `rw <app>` metrics were timed without its incremental cache, and\n  their floors would have been set from ratios that favour zustc.\n- bench/realworld.py, bench/scenarios.py: CARGO_BUILD_TARGET_DIR is dropped with CARGO_TARGET_DIR.\n- rustc-ratio.yml: the steps run under bash with pipefail. `measure | tee` hid the measurement's failure (the run of\n  2026-12-07 shows Measure green, then Check the floors failing on a missing out/rustc_ratio.json).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GojFH5F2Vhb3pDUMYcT\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T17:33:39+09:00",
+          "tree_id": "cd8ebb1ea5dbaee544fbb3dbda8dce05311e5f35",
+          "url": "https://github.com/mizchi/zust/commit/3241ae74d50e5be2bd8be172c518eb3e9dc67811"
+        },
+        "date": 1796892300284,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
