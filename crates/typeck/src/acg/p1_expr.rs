@@ -9232,9 +9232,13 @@ impl Cx<'_> {
         }
         let [owner, function] = path.segs.as_slice() else { return false };
         let Some(&sid) = self.prog.struct_index.get(&owner.name) else { return false };
-        if !owner.args.is_empty() || !self.prog.structs[sid as usize].generics.is_empty()
+        let adt = &self.prog.structs[sid as usize];
+        if !owner.args.is_empty() || !adt.generics.is_empty()
             || !self.prog.ambiguous_methods.get(&function.name).is_some_and(|types| types.contains(&Ty::Struct(sid)))
         {
+            return false;
+        }
+        if adt.is_enum && self.prog.variant_by_p(&PPath::of(path), self.self_sid).is_some() {
             return false;
         }
         let key = format!("{}::{}", owner.name, function.name);

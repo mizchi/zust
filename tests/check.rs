@@ -168,6 +168,11 @@ fn main() { S::get(); }"#;
     }
     let inherent = source.replace("fn main()", "impl S { fn get() {} } fn main()");
     assert!(check(&inherent).is_empty());
+    let variant = source.replace("struct S;", "enum S { Get(u8) }")
+        .replace("get", "Get")
+        .replace("S::Get();", "let _: S = S::Get(1);");
+    let errors = check(&variant);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
