@@ -3966,13 +3966,53 @@ impl Session {
                         }
                     }
                 }
-                if supers.is_empty() {
+                let mut parameterized = prog.tdb.parameterized_supertraits(tr).peekable();
+                if supers.is_empty() && parameterized.peek().is_none() {
                     continue;
                 }
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 let Ok(t) = prog.resolve_g(st, &gn) else { continue };
                 let rigid: Vec<Ty> = sm.impl_generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(prog.placeholder(u32::MAX - ii as u32, k as u32, n, bs))).collect();
                 let t = prog.subst(t, &rigid);
+                // The rigid solver knows the caller's parameter bounds. Predicates on
+                // arbitrary where-clause subjects still need a richer parameter environment.
+                if !where_other.contains(&ii) && parameterized.peek().is_some() {
+                    let parameters = prog.trait_parameters(tr);
+                    let declaration = || {
+                        let mut args = sm.impl_trait_args.iter().map(|syn| {
+                            prog.resolve_g(syn, &gn).ok().map(|ty| prog.subst(ty, &rigid))
+                        }).collect::<Option<Vec<_>>>()?;
+                        prog.fill_trait_type_defaults(tr, t, &mut args).ok()?;
+                        if args.len() != parameters.len() {
+                            return None;
+                        }
+                        args.push(t);
+                        let names = parameters.iter().map(String::as_str).chain(["Self"]).collect::<Vec<_>>();
+                        Some((names, args))
+                    };
+                    if let Some((names, args)) = declaration() {
+                        for bound in parameterized {
+                            match prog.tdb.supertrait_bound(&prog, t, bound, (&names, &args), (&gn, &rigid)) {
+                                (_, Some((projection, got, wanted))) => {
+                                    let member = projection.rsplit_once("::").map_or("", |(_, name)| name);
+                                    let line = supertrait_binding_line(bound, member, tr, ii, &items, &sums);
+                                    return Err(format!("{line}:1: type mismatch resolving `{projection} == {}`: it is `{}` (E0271)",
+                                        prog.tn(wanted).replace('#', ""), prog.tn(got).replace('#', "")));
+                                }
+                                (crate::traits::Ans::No, None) => {
+                                    let shown = crate::traits::instantiate_bound(&prog, bound, &names, &args);
+                                    let name = crate::traits::display_ty(&prog, t);
+                                    return Err(format!("{}:1: {} (E0277)", items[ii].line,
+                                        crate::traits::not_held(&name, shown.as_deref().unwrap_or(bound))));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if supers.is_empty() {
+                    continue;
+                }
                 // Keep projection bounds such as `P: Producer<Item: Send>` available when
                 // checking the fields of the implementing type for an auto supertrait.
                 let auto_predicates: Vec<_> = if supers.iter().any(|sup| matches!(sup.as_str(), "Send" | "Sync")) {
@@ -4384,6 +4424,24 @@ impl Session {
         }
         Ok(a)
     }
+}
+
+/// Point to an associated type definition when it provided the conflicting value.
+fn supertrait_binding_line(bound: &str, member: &str, child: &str, header: usize, items: &[SrcItem], sums: &[Summary]) -> usize {
+    let source = crate::ast_summary::assoc_bindings(bound).into_iter().find_map(|(name, value)| {
+        let crate::types::TySyn::Assoc(base, projection) = value else { return None };
+        if name != member || !matches!(&*base, crate::types::TySyn::Named(name) if name == "Self") {
+            return None;
+        }
+        let (name, owner) = crate::ast_types::split_trait_assoc(&projection);
+        owner.is_none_or(|owner| owner == child).then(|| name.to_string())
+    });
+    source.and_then(|name| {
+        items.iter().zip(sums).find(|(item, sum)| {
+            matches!(item.kind, ItemKind::ImplMember(h) if h as usize == header)
+                && sum.assocs.iter().any(|assoc| assoc.name == name)
+        }).map(|(item, _)| item.line)
+    }).unwrap_or(items[header].line)
 }
 
 /// `-> impl Iterator<..>` の戻り値を本体の型推論で決める (front.rs の resolve_opaque と同じ)

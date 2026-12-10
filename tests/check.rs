@@ -4980,6 +4980,53 @@ fn trait_solver_checks_associated_bounds_of_object_type_arguments() {
 }
 
 #[test]
+fn impls_prove_the_written_supertrait_arguments_and_bindings() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let cases = [
+        ("trait Parent<T> {}\ntrait Child<T>: Parent<T> {}\nstruct S;\nimpl Parent<u8> for S {}\nimpl Child<u16> for S {}\nfn main() {}", 5, "S: Parent<u16>"),
+        ("trait Parent<T> {}\ntrait Child<T>: Parent<T> {}\nimpl<T> Child<u16> for T where T: Parent<u8> {}\nfn main() {}", 3, "T: Parent<u16>"),
+        ("trait Parent { type Item; }\ntrait Child: Parent<Item = u8> {}\nstruct S;\nimpl Parent for S { type Item = u16; }\nimpl Child for S {}\nfn main() {}", 5, "E0271"),
+        ("use std::vec::IntoIter;\ntrait Child: Iterator<Item = <Self as Child>::Key> { type Key; }\nimpl Child for IntoIter<i32> {\n    type Key = u32;\n}\nfn main() {}", 4, "E0271"),
+    ];
+    for (source, line, message) in cases {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{source}\n{diagnostics:?}");
+    }
+    for source in [
+        "trait Parent<T> { type Item; }
+         trait Child<T = u8>: Parent<T, Item = T> {}
+         struct S;
+         impl Parent<u8> for S { type Item = u8; }
+         impl Child for S {}
+         fn main() {}",
+        "trait Parent<T> { type Item; }
+         trait Child<T>: Parent<T, Item = T> {}
+         struct S<T>(T);
+         impl<T> Parent<T> for S<T> { type Item = T; }
+         impl<T> Child<T> for S<T> {}
+         fn main() {}",
+        "trait Parent<T> {}
+         trait Child<T>: Parent<T> {}
+         struct S<T>(T);
+         impl<T> Child<T> for S<T> where S<T>: Parent<T> {}
+         fn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+
+    let mut many = String::from("trait Parent<T> {} trait Child<T>: Parent<T> {}\n");
+    for i in 0..20 {
+        many.push_str(&format!("struct Other{i}; impl Parent<u8> for Other{i} {{}}\n"));
+    }
+    many.push_str("struct S<T>(T); impl<T> Parent<T> for S<T> {}\n");
+    many.push_str("impl Child<u16> for S<u16> {}\nfn main() {}");
+    assert!(check(&many).is_empty());
+    let errors = check(&many.replace("Child<u16> for S<u16>", "Child<u8> for S<u16>"));
+    assert!(errors.iter().any(|d| d.line == 23 && d.msg.contains("Parent<u8>")), "{errors:?}");
+}
+
+#[test]
 fn trait_solver_instantiates_associated_declaration_bounds() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "trait Accept<A> {}\n\
