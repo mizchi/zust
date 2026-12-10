@@ -553,7 +553,22 @@ impl Cx<'_> {
             // &str has the same representation as [u8]
             Ty::Ref(_, Ty::Str) => return self.str_method(mc),
             Ty::Ptr(_, t) => return self.ptr_method(mc, rt, *t),
-            t if t.is_float() => return self.float_method(mc, t),
+            t if t.is_float() => {
+                let r = self.float_method(mc, t)?;
+                // (`x.sin_cos()`: the prelude's `__exr_f64_<m>`)
+                let pre = if t == Ty::F32 { "__exr_f32_" } else { "__exr_f64_" };
+                if r.is_none() && name == "sin_cos" && self.prog.index.contains_key(&format!("{pre}{name}")) {
+                    let (v, vt) = self.expr(&*mc_recv, None)?;
+                    let Some(mut v) = v else { return Ok(Some((None, Ty::Never))) };
+                    let mut vt = vt;
+                    while let Ty::Ref(_, i) = vt {
+                        v = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), v, 0);
+                        vt = *i;
+                    }
+                    return self.helper_method(pre, &name, mc, (v, t));
+                }
+                return Ok(r);
+            }
             t if t.is_int() || t == Ty::Bool || t == Ty::Char => {
                 let r = self.int_method(mc, t)?;
                 // `is_alphabetic` / `to_digit` etc. of char: the prelude's `__exr_char_<m>`

@@ -1683,15 +1683,42 @@ impl Inf<'_> {
         }
     }
 
-    /// A result that no later use decided takes the first candidate's, as the call would have without a later use
+    /// A result that no later use decided takes the candidate whose result is an argument of a bound of the generic
+    /// fn's of the candidates' trait, as rustc's body sees it (`T: AsPrimitive<usize>`, the instance's `src[0].as_() as
+    /// f32` (moxcms)); else the first one's, as the call would have without a later use
     fn finish_result_overloads(&mut self) {
+        let prog = self.prog;
+        // (the generic fn's bounds as (trait, its arguments), read once)
+        let mut bounds: Option<Vec<(String, Vec<Ty>)>> = None;
         for (cands, result) in std::mem::take(&mut self.result_overloads) {
             let root = self.find(result) as usize;
             if self.shape[root].is_some() {
                 continue;
             }
-            let first = self.prog.sigs[cands[0] as usize].ret;
-            let known = self.known(first);
+            let bounds = bounds.get_or_insert_with(|| {
+                let Some(sig) = self.gen_root.and_then(|r| prog.sigs.get(r as usize)) else { return vec![] };
+                let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+                sig.generics
+                    .iter()
+                    .flat_map(|(_, bs)| bs.iter())
+                    .filter_map(|b| {
+                        let (tr, syns) = crate::ast_summary::bound_args(b)?;
+                        let args = syns.iter().map(|syn| prog.resolve_g(syn, &names).ok().filter(|t| !prog.has_param(*t))).collect::<Option<Vec<Ty>>>()?;
+                        Some((tr, args))
+                    })
+                    .collect()
+            });
+            let named = |c: &u32| {
+                let sig = &prog.sigs[*c as usize];
+                sig.impl_trait.as_deref().is_some_and(|t| bounds.iter().any(|(tr, args)| tr.rsplit("::").next() == t.rsplit("::").next() && args.contains(&sig.ret)))
+            };
+            let mut by_bound = cands.iter().filter(|c| named(c));
+            let pick = match (by_bound.next(), by_bound.next()) {
+                (Some(&one), None) => one,
+                _ => cands[0],
+            };
+            let ret = prog.sigs[pick as usize].ret;
+            let known = self.known(ret);
             self.unify(result, known);
         }
     }
@@ -6670,6 +6697,9 @@ impl Inf<'_> {
         let pre = match self.shape[root as usize] {
             Some(Shape::Known(Ty::Str)) => Some("__exr_str_"),
             Some(Shape::Known(Ty::Char)) => Some("__exr_char_"),
+            // (a float's methods the prelude writes, `x.sin_cos()`)
+            Some(Shape::Known(Ty::F64)) if name == "sin_cos" => Some("__exr_f64_"),
+            Some(Shape::Known(Ty::F32)) if name == "sin_cos" => Some("__exr_f32_"),
             _ => None,
         };
         if let Some(pre) = pre {

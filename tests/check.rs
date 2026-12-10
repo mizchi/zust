@@ -8535,6 +8535,32 @@ fn main() {
     assert!(!diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+/// A bound's binding is checked against the impl of the bound's trait arguments: `T: Mul<T, Output = u8>` with T = u32
+/// is u32's own Mul, whose Output is u32 (not std's `Mul<Duration> for u32` beside it, nor a pass); the op-assign
+/// impl through a bound with the right side checks clean (tests/acg/op_assign_bound_rhs.rs)
+#[test]
+fn bound_binding_by_trait_arguments() {
+    let source = r#"
+use std::ops::{Mul, MulAssign};
+fn sq<T: Copy + Mul<T, Output = u8>>(a: T) -> u8 { a * a }
+pub struct W<T> { pub v: T }
+impl<T> MulAssign<u8> for W<T> where T: MulAssign<u8> {
+    fn mul_assign(&mut self, rhs: u8) { self.v *= rhs; }
+}
+fn main() {
+    let _ = sq(3u32);
+    let mut w = W { v: 2u8 };
+    w *= 3u8;
+}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("type mismatch resolving `<u32 as Mul>::Output == u8`: it is `u32`"), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("let _ = sq(3u32);", ""));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 /// A struct literal through an alias to an instance whose arguments do not meet the struct's bounds is E0277 at the
 /// path, as rustc says (structs/struct-path-alias-bounds.rs)
 #[test]

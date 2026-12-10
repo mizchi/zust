@@ -1104,43 +1104,50 @@ impl Cx<'_> {
                 if let Some(ni) = self.range_value_index(x) {
                     return Some(Expr::Ref(*m, Box::new(ni)));
                 }
-                // (a range a call gives, `&s[span.range()]` (aho-corasick's `impl Index<Span> for str`): evaluated once,
-                // `{ let __exr_rv = span.range(); &s[__exr_rv.start..__exr_rv.end] }`)
-                let Expr::Index(b, k, sp) = &**x else { return None };
-                if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..)) {
-                    return None;
-                }
-                let Some(Ty::Struct(sid)) = self.peek(k) else { return None };
-                let base = self.prog.base_of(sid) as usize;
-                if !self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from) {
-                    return None;
-                }
-                let seq = match self.peek(b).map(|t| self.strip_refs(t)) {
-                    Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
-                    Some(Ty::Struct(s)) => self.vec_fields(s).is_some() || self.prog.structs[self.prog.base_of(s) as usize].name == "String",
-                    _ => false,
-                };
-                if !seq {
-                    return None;
-                }
-                // (the base is evaluated before the range, as rustc does: a base with effects is bound first where it is a
-                // reference; an owned one with effects, whose temporary the result would borrow, is left as written)
-                let mut stmts = vec![];
-                let b = if self.pure_place(b) {
-                    b.clone()
-                } else if matches!(self.peek(b), Some(Ty::Ref(..))) {
-                    stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rb".into(), None), None, Some((**b).clone()), None, Default::default()));
-                    Box::new(path_expr("__exr_rb"))
-                } else {
-                    return None;
-                };
-                let r = Self::range_fields(&self.prog.structs[base].name, &path_expr("__exr_rv"))?;
-                stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some((**k).clone()), None, Default::default()));
-                stmts.push(Stmt::Expr(Expr::Ref(*m, Box::new(Expr::Index(b, Box::new(r), *sp))), false));
+                let (mut stmts, ix) = self.call_range_index(x)?;
+                stmts.push(Stmt::Expr(Expr::Ref(*m, Box::new(ix)), false));
                 Some(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }))
             }
             _ => None,
         }
+    }
+
+    /// `s[span.range()]` with a range a call gives (aho-corasick's `&s[span.range()]`, taffy's
+    /// `tracks[item.range()].iter()`): the statement binding the range once, and the index of its written range
+    pub(crate) fn call_range_index(&self, x: &Expr) -> Option<(Vec<Stmt>, Expr)> {
+        // (a range a call gives, `&s[span.range()]` (aho-corasick's `impl Index<Span> for str`): evaluated once,
+        // `{ let __exr_rv = span.range(); &s[__exr_rv.start..__exr_rv.end] }`)
+        let Expr::Index(b, k, sp) = x else { return None };
+        if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..)) {
+            return None;
+        }
+        let Some(Ty::Struct(sid)) = self.peek(k) else { return None };
+        let base = self.prog.base_of(sid) as usize;
+        if !self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        let seq = match self.peek(b).map(|t| self.strip_refs(t)) {
+            Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
+            Some(Ty::Struct(s)) => self.vec_fields(s).is_some() || self.prog.structs[self.prog.base_of(s) as usize].name == "String",
+            _ => false,
+        };
+        if !seq {
+            return None;
+        }
+        // (the base is evaluated before the range, as rustc does: a base with effects is bound first where it is a
+        // reference; an owned one with effects, whose temporary the result would borrow, is left as written)
+        let mut stmts = vec![];
+        let b = if self.pure_place(b) {
+            b.clone()
+        } else if matches!(self.peek(b), Some(Ty::Ref(..))) {
+            stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rb".into(), None), None, Some((**b).clone()), None, Default::default()));
+            Box::new(path_expr("__exr_rb"))
+        } else {
+            return None;
+        };
+        let r = Self::range_fields(&self.prog.structs[base].name, &path_expr("__exr_rv"))?;
+        stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some((**k).clone()), None, Default::default()));
+        Some((stmts, Expr::Index(b, Box::new(r), *sp)))
     }
 
     /// e is `recv.clone()` of a derived `Clone` (its result t a struct whose type derives it), recv a place reached

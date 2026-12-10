@@ -324,6 +324,12 @@ impl Cx<'_> {
                     }
                     return self.method_call(ne, expected);
                 }
+                // (`tracks[item.range()].iter()`, the range a call's: `{ let __exr_rv = item.range(); tracks[..].iter() }`)
+                if let Some((mut stmts, ix)) = self.call_range_index(strip_paren(r)) {
+                    stmts.push(Stmt::Expr(Expr::MethodCall(Box::new(ix), m.clone(), g.clone(), a.clone(), *sp), false));
+                    let ne: &Expr = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                    return self.expr(ne, expected);
+                }
             }
         }
         if let Expr::MethodCall(receiver, method, generics, args, span) = e

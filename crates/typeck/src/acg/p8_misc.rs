@@ -1346,6 +1346,20 @@ impl Cx<'_> {
                 let tr = self.b.ins().trunc(a);
                 (Some(self.b.ins().fsub(a, tr)), t)
             }
+            // (half-way cases to the even neighbour: libm's round unless that moved the value by exactly a half, then twice
+            // the rounding of its half, which is even; NaN and the infinities come back from round)
+            "round_ties_even" => {
+                let r = libm(self, "round", vec![a])?;
+                let d = self.b.ins().fsub(r, a);
+                let ad = self.b.ins().fabs(d);
+                let half = fc(self, 0.5);
+                let tie = self.b.ins().fcmp(FloatCC::Equal, ad, half);
+                let h = self.b.ins().fmul(a, half);
+                let rh = libm(self, "round", vec![h])?;
+                let two = fc(self, 2.0);
+                let even = self.b.ins().fmul(rh, two);
+                (Some(self.b.ins().select(tie, even, r)), t)
+            }
             "mul_add" => {
                 let b = arg(self, 0, t)?;
                 let c = arg(self, 1, t)?;
@@ -1576,7 +1590,7 @@ pub(crate) const FLOAT_BUILTINS: &[&str] = &[
     "sqrt", "abs", "floor", "ceil", "trunc", "fract", "mul_add", "copysign", "min", "max", "is_nan", "is_finite", "is_infinite",
     "is_sign_negative", "is_sign_positive", "signum", "to_bits", "recip", "to_degrees", "to_radians", "clamp", "powi", "log",
     "total_cmp", "abs_sub", "is_normal", "is_subnormal", "classify", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "rem_euclid",
-    "div_euclid", "to_int_unchecked",
+    "div_euclid", "to_int_unchecked", "round_ties_even",
 ];
 
 /// Whether `t.m(..)` of a number type t is a method codegen builds in (std's inherent method)
