@@ -2517,6 +2517,7 @@ compile-fail	consts/non-const-value-in-const.rs
 compile-fail	consts/non-constant-value-in-nested-const.rs
 run-pass	consts/non-scalar-cast.rs
 check-pass	consts/non-sync-references-in-const.rs
+compile-fail	consts/normalize-before-const-arg-has-type-goal.rs
 run-pass	consts/offset_from.rs
 compile-fail	consts/offset_ub.rs
 run-pass	consts/oncecell-const-init-57781.rs
