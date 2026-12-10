@@ -281,42 +281,38 @@ impl<'s> Check<'s> {
         if !candidates.visited.insert(candidate.clone()) {
             return false;
         }
-        let (defines, supers): (_, &mut dyn Iterator<Item = (&str, &str)>);
-        let mut local_supers;
-        let mut std_supers;
-        if let Some(decl) = local {
-            let Some(decl) = decl else { return false };
+        let mut visit = |defines: bool, supers: &mut dyn Iterator<Item = (&'a str, &'a str)>| {
+            if defines {
+                if let Some(earlier) = &candidates.found
+                    && (earlier.name != candidate.name || earlier.standard != candidate.standard
+                        || earlier.args.as_ref().zip(candidate.args.as_ref()).is_some_and(|(a, b)| a != b))
+                {
+                    return true;
+                }
+                if candidates.found.as_ref().is_none_or(|earlier| earlier.args.is_none()) {
+                    candidates.found = Some(candidate.clone());
+                }
+            }
+            for (parent_name, written) in supers {
+                let standard_name = parent_name.strip_prefix("std::");
+                if self.multiple_owners(standard_name.unwrap_or(parent_name), standard_name.is_some(), written,
+                    Some(&candidate), member, candidates, depth + 1)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        if let Some(Some(decl)) = local {
             let Some(members) = decl.members.get_or_init(|| self.read_trait(decl)) else { return false };
-            local_supers = members.supers.iter().map(|(name, written)| (name.as_str(), written.as_deref().unwrap_or(name)));
-            defines = members.types.iter().any(|name| name.trim_start_matches("r#") == member);
-            supers = &mut local_supers;
-        } else if let Some((types, parents)) = standard_members(name) {
-            std_supers = parents.iter().map(|&name| (name, name));
-            defines = types.contains(&member);
-            supers = &mut std_supers;
-        } else {
-            return false;
+            let defines = members.types.iter().any(|name| name.trim_start_matches("r#") == member);
+            let mut supers = members.supers.iter()
+                .map(|(name, written)| (name.as_str(), written.as_deref().unwrap_or(name)));
+            return visit(defines, &mut supers);
         }
-        if defines {
-            if let Some(earlier) = &candidates.found
-                && (earlier.name != candidate.name || earlier.standard != candidate.standard
-                    || earlier.args.as_ref().zip(candidate.args.as_ref()).is_some_and(|(a, b)| a != b))
-            {
-                return true;
-            }
-            if candidates.found.as_ref().is_none_or(|earlier| earlier.args.is_none()) {
-                candidates.found = Some(candidate.clone());
-            }
-        }
-        for (parent_name, written) in supers {
-            let standard_name = parent_name.strip_prefix("std::");
-            if self.multiple_owners(standard_name.unwrap_or(parent_name), standard_name.is_some(), written,
-                Some(&candidate), member, candidates, depth + 1)
-            {
-                return true;
-            }
-        }
-        false
+        local.is_none() && standard_members(name).is_some_and(|(types, parents)| {
+            visit(types.contains(&member), &mut parents.iter().map(|&name| (name, name)))
+        })
     }
 
     fn shorthand_needs_check<'a>(
