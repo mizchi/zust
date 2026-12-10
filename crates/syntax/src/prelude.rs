@@ -51,13 +51,12 @@ fn for_over_place(src: &str) -> bool {
     for (brace, _) in src.match_indices('{') {
         let before = src[..brace].trim_end();
         let at = before.rfind(|c: char| !(word(c) || c == '.')).map_or(0, |p| p + 1);
-        let place = &before[at..];
-        if place.is_empty() || place.starts_with(['.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']) || place.contains("..") {
-            continue;
-        }
+        // (the `in` first: most `{`s open an item or a block, with no `in` before them; and the place's `..` by its
+        // bytes, not a substring search for each `{`)
         let pre = before[..at].trim_end();
         let Some(stem) = pre.strip_suffix("in").filter(|_| pre.len() < at) else { continue };
-        if stem.ends_with(word) {
+        let place = before[at..].as_bytes();
+        if place.first().is_none_or(|&b| b == b'.' || b.is_ascii_digit()) || place.windows(2).any(|w| w == b"..") || stem.ends_with(word) {
             continue;
         }
         let head = &stem[stem.rfind([';', '{', '}']).map_or(0, |p| p + 1)..];
@@ -128,8 +127,20 @@ fn iter_chain(src: &str) -> bool {
         }
     }
     // After the `)` of `(a..b).`
+    // (each `..` by its first `.` (a memchr) and the byte after it: a substring search, set up for each item, costs
+    // more than the item's few `.`s)
+    let dots = |from: usize| {
+        let mut p = from;
+        while let Some(k) = src[p..].find('.') {
+            if b.get(p + k + 1) == Some(&b'.') {
+                return Some(p + k - from);
+            }
+            p += k + 1;
+        }
+        None
+    };
     let mut i = 0;
-    while let Some(k) = src[i..].find("..") {
+    while let Some(k) = dots(i) {
         let mut j = i + k + 2;
         // (`(0..v.len())`: calls inside the range's end are skipped over)
         let mut depth = 0u32;
