@@ -180,6 +180,7 @@ check-pass	associated-consts/double-elided.rs
 compile-fail	associated-consts/infer-placeholder-in-non-suggestable-pos.rs
 compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-impl.rs
 compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait.rs
+compile-fail	associated-consts/issue-47814.rs
 compile-fail	associated-consts/issue-58022.rs
 compile-fail	associated-consts/issue-63496.rs
 compile-fail	associated-consts/shadowed-const.rs
@@ -2047,6 +2048,8 @@ compile-fail	const-generics/invalid-const-arg-for-type-param.rs
 compile-fail	const-generics/invalid-path-in-const.rs
 compile-fail	const-generics/invalid-rustc_legacy_const_generics-issue-123077.rs
 compile-fail	const-generics/issues/index_array_bad_type.rs
+compile-fail	const-generics/issues/issue-56445-2.rs
+compile-fail	const-generics/issues/issue-56445-3.rs
 check-pass	const-generics/issues/issue-60818-struct-constructors.rs
 build-pass	const-generics/issues/issue-61336-1.rs
 compile-fail	const-generics/issues/issue-61336-2.rs
@@ -2090,6 +2093,7 @@ compile-fail	const-generics/min_const_generics/invalid-patterns.rs
 compile-fail	const-generics/min_const_generics/macro-fail-const.rs
 compile-fail	const-generics/min_const_generics/macro-fail.rs
 compile-fail	const-generics/min_const_generics/self-ty-in-const-1.rs
+compile-fail	const-generics/min_const_generics/self-ty-in-const-2.rs
 run-pass	const-generics/min_const_generics/type_and_const_defaults.rs
 compile-fail	const-generics/mistyped_const_in_pat.rs
 compile-fail	const-generics/not_wf_param_in_rpitit.rs

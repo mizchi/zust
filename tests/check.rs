@@ -1678,6 +1678,30 @@ fn main() {}
 }
 
 #[test]
+fn anonymous_constants_require_a_nongeneric_self_type() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for case in [
+        "struct Value<T>(T);\nimpl<T> Value<T> { const N: usize = 1; fn f() -> [u8; Self::N] { [0] } }",
+        "struct Value<'a>(&'a u8);\nimpl<'a> Value<'a> { const N: usize = 1; fn f() -> [u8; Self::N] { [0] } }",
+        "struct Value<'a>(&'a u8);\nimpl Value<'_> { const N: usize = 1; fn f() -> [u8; Self::N] { [0] } }",
+        "struct Value<'a>(&'a u8, [u8; Self::N]);\nimpl<'a> Value<'a> { const N: usize = 1; }",
+        "struct Value<T>(T);\nimpl<T> Value<T> { fn f() { let _: [u8; std::mem::size_of::<Self>()]; } }",
+    ] {
+        let diagnostics = check(&format!("{case}\nfn main() {{}}"));
+        assert!(diagnostics.iter().any(|error| error.msg.contains("generic `Self` types")), "{case}\n{diagnostics:?}");
+    }
+    for case in [
+        "struct Value<T>(T);\nimpl Value<u8> { fn f() { let _: [u8; std::mem::size_of::<Self>()] = [0]; } }",
+        "struct Value<'a>(&'a u8);\nimpl Value<'static> { const N: usize = 1; fn f() -> [u8; Self::N] { [0] } }",
+        "struct Value<'a>(&'a u8);\nimpl<'a> Value<'a> { const N: usize = 1; fn f() { let _ = [0; Self::N]; } }",
+        "trait Value<T> { const N: usize; type Array; }\nimpl<T> Value<T> for u8 { const N: usize = 1; type Array = [u8; Self::N]; }",
+    ] {
+        let diagnostics = check(&format!("{case}\nfn main() {{}}"));
+        assert!(diagnostics.is_empty(), "{case}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn stable_const_arguments_require_standalone_parameters() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let valid = r#"
