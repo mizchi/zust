@@ -8727,6 +8727,42 @@ fn main() { requires(Value); }
 }
 
 #[test]
+fn generic_calls_compare_inherited_associated_equalities() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let invalid = [
+        ("trait Family { type Output; }\ntrait Child: Family {}", "Family<Output = bool>", "Child<Output = char>"),
+        ("trait Family { type Output; }\ntrait Child: Family {}", "Child<Output = bool>", "Child + Family<Output = char>"),
+        ("trait Family<A> { type Output; }\ntrait Child<A> where Self: Family<A, Output = A> {}", "Family<char, Output = bool>", "Child<char>"),
+    ];
+    for (traits, required, given) in invalid {
+        let source = format!("{traits}\nfn require<T: {required}>(_: &T) {{}}\nfn caller<T: {given}>(t: &T) {{ require(t); }}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 4, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("as Family") && diagnostics[0].msg.ends_with("(E0271)"), "{diagnostics:?}");
+        let source = source.replace("Output = bool", "Output = char");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    for source in [r#"
+trait Family<A = u8> { type Output; }
+trait Child: Family {}
+fn require<T: Family<u16, Output = bool>>(_: &T) {}
+fn caller<T: Child<Output = char> + Family<u16, Output = bool>>(t: &T) { require(t); }
+fn main() {}
+"#, r#"
+trait Family<A> { type Output; }
+trait Child<A> where Self: Family<A, Output = A> {}
+fn require<T: Family<char, Output = char>>(_: &T) {}
+fn caller<T: Child<char> + Family<char>>(t: &T) { require(t); }
+fn main() {}
+"#] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn const_arguments_keep_their_types_before_instantiation() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for (source, line, message) in [
