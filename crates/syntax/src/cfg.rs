@@ -1050,6 +1050,12 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                     i = rb + 1;
                     continue;
                 }
+                // A rest or prefix range starts with `..`. An attribute there
+                // is a syntax error, even when configuration would remove it.
+                if let Some(&(_, start, _)) = toks.get(target) && s[start..].starts_with(b"..") {
+                    i = rb + 1;
+                    continue;
+                }
             }
             let pclose = matching(s, &toks, lb + 2);
             let (mut v, after) = eval(s, &toks, lb + 3, c);

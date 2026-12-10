@@ -8777,6 +8777,41 @@ fn check_memo_sees_a_changed_impl_trait_result_bound() {
 }
 
 #[test]
+fn patterns_and_attributes_are_validated_before_configuration() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let cases = [
+        ("#[cfg(any())]\nfn hidden((true) | false: bool) {}\nfn main() {}", 2, "function parameters require top-level or-patterns in parentheses"),
+        ("fn main() {\n    let | true = true;\n}", 2, "`let` bindings require top-level or-patterns in parentheses"),
+        ("fn main() {\n    match true { true |\n        if true => {}, _ => {} }\n}", 2, "a trailing `|` is not allowed in an or-pattern"),
+        ("struct S;\nfn main() {\n    let S { #[cfg(any())] .. } = S;\n}", 3, "expected identifier, found `..`"),
+        ("struct S { x: u8 }\nfn main() {\n    let _ = S { #[cfg(all())] ..S { x: 1 } };\n}", 3, "expected identifier, found `..`"),
+        ("fn main() {\n    let _ = [#[cfg(any())] ..];\n}", 2, "attributes are not allowed on range expressions starting with `..`"),
+        ("fn main() {\n    #[cfg(any())]\n}", 2, "expected statement after outer attribute"),
+        ("#[cfg(any())]\nfn hidden<T>() where <T>::Item: Copy {}\nfn main() {}", 2, "generic parameters on `where` clauses are reserved for future use"),
+    ];
+    for (source, line, message) in cases {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.first().map(|d| (d.line, d.msg.as_str())), Some((line, message)), "{source}\n{diagnostics:?}");
+    }
+
+    let valid = "
+        trait A { type Item; }
+        fn projection<T: A>() where <T as A>::Item: Copy {}
+        fn grouped((true | false): bool) {}
+        struct S { x: u8 }
+        fn main() {
+            let (true | false) = true;
+            for true | false in [true] {}
+            match true { | true | false => {} }
+            let S { #[cfg(any())] x, .. } = S { x: 1 };
+            grouped(false);
+        }
+    ";
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn rest_patterns_are_checked_in_their_enclosing_pattern() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for (source, line, message) in [

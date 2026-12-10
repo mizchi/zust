@@ -1876,6 +1876,10 @@ impl Parser<'_> {
             let name: String = a[1..].trim_start_matches('[').trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':').collect();
             names.push((at, name));
         }
+        if self.punct_at(0, "..") && let Some((at, _)) = names.first() {
+            self.i = *at;
+            return Err(self.err_plain("attributes are not allowed on range expressions starting with `..`"));
+        }
         let closure = self.is_punct("|") || self.is_ident("move") || (self.is_ident("async") && (self.peek_is(1, "|") || self.peek_is(1, "||") || self.peek_is(1, "move")));
         for (at, name) in names {
             let ok = matches!(name.as_str(), "allow" | "warn" | "deny" | "forbid" | "expect" | "doc" | "must_use" | "deprecated")
@@ -2599,7 +2603,14 @@ impl Parser<'_> {
         let mut v = vec![first];
         let mut at = vec![p0];
         while self.is_punct("|") && !self.punct_at(0, "||") {
+            let pipe = self.pos();
             self.i += 1;
+            if self.at_end() || self.is_close() || self.is_ident("if") || self.is_ident("in")
+                || self.is_punct(",") || self.is_punct(";") || self.is_punct("=")
+                || self.is_punct(":") && !self.punct_at(0, "::")
+            {
+                return Err(format!("{}:{}: a trailing `|` is not allowed in an or-pattern", pipe.line, pipe.col + 1));
+            }
             let first_token = self.i;
             at.push(self.pos());
             let alternative = self.pat_one()?;
@@ -2609,6 +2620,20 @@ impl Parser<'_> {
         let p = Pat::Or(v, at);
         self.no_double_binding(&p)?;
         Ok(p)
+    }
+
+    /// Function parameters and let statements require explicit grouping for top-level alternatives.
+    fn check_top_alt(&self, pattern: &Pat, start: usize, message: &str) -> R<()> {
+        let token = &self.toks[start];
+        if !matches!(pattern, Pat::Or(..)) && token.text != "|" {
+            return Ok(());
+        }
+        let at = self.shift(token.line, token.col);
+        // A parenthesized pattern has its first alternative after the opening delimiter.
+        if token.text == "|" || matches!(pattern, Pat::Or(_, alternatives) if alternatives.first() == Some(&at)) {
+            return Err(format!("{}:{}: {message}", at.line, at.col + 1));
+        }
+        Ok(())
     }
 
     /// A sequence allows a direct rest. A slice also allows a binding of that rest.
@@ -2877,10 +2902,14 @@ impl Parser<'_> {
             let mut fs = Vec::new();
             let mut rest = false;
             while !self.is_close() {
-                if self.is_punct("#") {
+                let attributed = self.is_punct("#");
+                if attributed {
                     self.attrs()?;
                 }
                 if self.punct_at(0, "..") {
+                    if attributed {
+                        return Err(self.err_plain("expected identifier, found `..`"));
+                    }
                     self.i += 2;
                     rest = true;
                     break;
@@ -3885,10 +3914,14 @@ impl Parser<'_> {
             let mut fs = Vec::new();
             let mut base = None;
             while !self.is_close() {
-                if self.is_punct("#") {
+                let attributed = self.is_punct("#");
+                if attributed {
                     self.attrs()?;
                 }
                 if self.punct_at(0, "..") {
+                    if attributed {
+                        return Err(self.err_plain("expected identifier, found `..`"));
+                    }
                     let rest = self.pos();
                     self.i += 2;
                     if self.is_close() {
@@ -4076,7 +4109,13 @@ impl Parser<'_> {
     }
 
     fn stmt_mode(&mut self, macro_capture: bool) -> R<Stmt> {
+        let attr_start = self.i;
         let attrs = self.attrs()?;
+        if !attrs.is_empty() && (self.is_close() || self.at_end()) {
+            let token = &self.toks[attr_start];
+            let at = self.shift(token.line, token.col);
+            return Err(format!("{}:{}: expected statement after outer attribute", at.line, at.col + 1));
+        }
         if self.item_follows() {
             let spos = self.pos();
             let mut it = self.item()?;
@@ -4104,7 +4143,9 @@ impl Parser<'_> {
         if self.is_ident("let") {
             let spos = self.pos();
             self.i += 1;
+            let pattern_start = self.i;
             let p = self.pat()?;
+            self.check_top_alt(&p, pattern_start, "`let` bindings require top-level or-patterns in parentheses")?;
             let t = if self.eat_punct(":") { Some(self.ty()?) } else { None };
             let init = if !(macro_capture && self.punct_at(0, "=>")) && self.eat_punct("=") {
                 Some(self.expr(true)?)
@@ -4338,6 +4379,17 @@ impl Parser<'_> {
         if !self.eat_ident("where") {
             return Ok(());
         }
+        // A parameter list immediately after `where` takes precedence over a
+        // bare `<T>::Item`. A qualified type such as `<T as Trait>::Item` does not.
+        if self.is_punct("<") && (self.punct_at(1, "#") || self.punct_at(1, ">") || self.peek_ident(1, "const")
+            || self.tok(1).is_some_and(|t| matches!(t.kind, TokKind::Ident | TokKind::Lifetime))
+                && (self.punct_at(2, ">") || self.punct_at(2, ",") || self.punct_at(2, "=")
+                    || self.punct_at(2, ":") && !self.punct_at(2, "::")))
+        {
+            let at = self.pos();
+            self.generics()?;
+            return Err(format!("{}:{}: generic parameters on `where` clauses are reserved for future use", at.line, at.col + 1));
+        }
         loop {
             if self.is_open("{") || self.is_punct(";") || self.is_punct("=") || self.at_end() {
                 break;
@@ -4559,6 +4611,7 @@ impl Parser<'_> {
             self.no_dup_check = nd;
             let p = match p {
                 Ok(p) if self.is_punct(":") && !self.punct_at(0, "::") => {
+                    self.check_top_alt(&p, save, "function parameters require top-level or-patterns in parentheses")?;
                     self.no_double_binding(&p)?;
                     p
                 }
