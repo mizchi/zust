@@ -18979,7 +18979,34 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (but one that statics tells (`need(move || t.test())` of `fn need<F: FnOnce() + 'static>`): the lifetime its
         // callee requires of a type parameter only the placeholders tell, whatever the bound's methods it calls. With
         // instances too: their recheck keeps only what a type parameter must outlive (E0310, E0311, E0309))
-        if calls_bound && (skipped || !statics()) {
+        // A qualified call can require a trait of a bound method's result. A default method on
+        // the inherent Self type can also have obligations separate from a same-named bound method.
+        let calls_local_trait = || !p.tdb.user.is_empty() && (body.contains("::") || body.contains("self")) && item.is_some_and(|it| {
+            it.idents.iter().any(|&(start, end)| {
+                let owner = &a.src[start as usize..end as usize];
+                let self_receiver = owner == "self" && sig.trait_of.is_none() && sig.impl_trait.is_none();
+                if !self_receiver && !p.tdb.user.contains(owner) {
+                    return false;
+                }
+                let tail = a.src[end as usize..it.end].trim_start();
+                let separator = if self_receiver { "." } else { "::" };
+                let Some(tail) = tail.strip_prefix(separator).map(str::trim_start) else { return false };
+                let name = tail.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                let after = tail[name.len()..].trim_start();
+                if name.is_empty() || !after.starts_with('(') && !after.starts_with("::") {
+                    return false;
+                }
+                if self_receiver {
+                    return matches!(sig.self_ty, Some(Ty::Struct(sid)) if p.impl_default_method(sid, name).is_some_and(|method| {
+                        p.sigs[method as usize].trait_of.as_deref().is_some_and(|tr| p.tdb.user.contains(tr))
+                    }));
+                }
+                p.traits.get(owner).is_some_and(|methods| methods.iter().any(|&method| {
+                    p.sigs[method as usize].has_self && p.names[method as usize].rsplit("::").next() == Some(name)
+                }))
+            })
+        });
+        if calls_bound && (skipped || !statics() && !calls_local_trait()) {
             if !skipped && !wanted() {
                 continue;
             }

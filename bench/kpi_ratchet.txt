@@ -4,27 +4,21 @@
 # ceilings that main measures below to what it measured. The ceilings hold in the `env` they were measured in: in
 # another one nothing is checked, and the next push to main measures them anew.
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
-env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
-no-op build	0.604	2	b7aaa62b
-edit one fn	577.44	0.5	69a43f6e
-check	3981.828	0.5	2c3f1fdf
-cache	1903.2	0.5	61c00e5b
-LSP session	10.0865	1	61c00e5b
-traits check	1221.738	0.5	f451962e
-traits edit	307.84	0.5	82b49c38
-crates no-op	3.019	2	dcfe6354
-crates edit	318.854	0.5	ea67f3d6
-patterns check	804.665	0.5	22d38306
-patterns edit	266.345	0.5	d1d46d6d
-rw errors no-op	10.942	2	22d38306
-rw errors edit-app	476.024	0.5	628ba00b
-rw errors edit-type	611.972	0.5	ea67f3d6
-rw derive no-op	13.696	2	dcfe6354
-rw derive edit-app	11509.03	0.5	4f28bf1f
-rw derive edit-type	10092.725	0.5	780561f7
-rw async no-op	19.996	2	ec3c2e34
-rw async edit-app	16835.208	0.5	13fa69b0
-rw async edit-type	16535.39	0.5	13fa69b0
-rw service no-op	39.305	2	ec3c2e34
-rw service edit-app	31422.646	0.5	13fa69b0
-rw service edit-type	30636.861	0.5	13fa69b0
+env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39
+no-op build	0.605	2	61c86dbe
+edit one fn	578.879	0.5	61c86dbe
+check	3997.208	0.5	61c86dbe
+cache	1902.0	0.5	61c86dbe
+LSP session	10.083	1	61c86dbe
+traits check	1219.394	0.5	61c86dbe
+traits edit	308.457	0.5	61c86dbe
+crates no-op	2.995	2	61c86dbe
+crates edit	320.072	0.5	61c86dbe
+patterns check	805.754	0.5	61c86dbe
+patterns edit	267.627	0.5	61c86dbe
+rw errors no-op	10.913	2	61c86dbe
+rw errors edit-app	476.152	0.5	61c86dbe
+rw errors edit-type	613.842	0.5	61c86dbe
+rw derive no-op	13.932	2	61c86dbe
+rw derive edit-app	11465.281	0.5	61c86dbe
+rw derive edit-type	10051.663	0.5	61c86dbe

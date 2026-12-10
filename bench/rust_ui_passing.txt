@@ -196,6 +196,7 @@ compile-fail	associated-item/issue-48027.rs
 compile-fail	associated-item/issue-87638.rs
 compile-fail	associated-item/missing-associated_item_or_field_def_ids.rs
 check-pass	associated-type-bounds/ambiguous-associated-type.rs
+compile-fail	associated-type-bounds/ambiguous-associated-type2.rs
 check-pass	associated-type-bounds/assoc-type-bound-through-where-clause.rs
 compile-fail	associated-type-bounds/assoc-type-eq-with-dyn-atb-fail.rs
 check-pass	associated-type-bounds/associated-item-through-where-clause.rs
@@ -266,6 +267,7 @@ compile-fail	associated-types/associated-type-as-value-in-impl-issue-142797.rs
 compile-fail	associated-types/associated-type-call.rs
 check-pass	associated-types/associated-type-const-nomalization.rs
 check-pass	associated-types/associated-type-projection-alias-in-field.rs
+compile-fail	associated-types/associated-type-projection-ambig-between-bound-and-where-clause.rs
 compile-fail	associated-types/associated-type-projection-from-multiple-supertraits.rs
 compile-fail	associated-types/associated-type-projection-from-supertrait.rs
 compile-fail	associated-types/associated-type-shadowed-from-non-local-supertrait.rs
@@ -275,7 +277,9 @@ compile-fail	associated-types/associated-type-where-non-lifetime-type.rs
 run-pass	associated-types/associated-types-basic.rs
 run-pass	associated-types/associated-types-binding-in-trait.rs
 run-pass	associated-types/associated-types-binding-in-where-clause.rs
+compile-fail	associated-types/associated-types-binding-to-type-defined-in-supertrait.rs
 check-pass	associated-types/associated-types-bound-ambiguity.rs
+compile-fail	associated-types/associated-types-bound-failure.rs
 run-pass	associated-types/associated-types-bound.rs
 run-pass	associated-types/associated-types-conditional-dispatch.rs
 run-pass	associated-types/associated-types-constant-type.rs
@@ -362,6 +366,7 @@ compile-fail	associated-types/hr-associated-type-bound-param-5.rs
 compile-fail	associated-types/hr-associated-type-bound-param-6.rs
 compile-fail	associated-types/ident-from-macro-expansion.rs
 check-pass	associated-types/impl-trait-member-type-resolution-57399.rs
+compile-fail	associated-types/impl-trait-return-missing-constraint.rs
 compile-fail	associated-types/impl-wf-cycle-1.rs
 compile-fail	associated-types/impl-wf-cycle-2.rs
 compile-fail	associated-types/impl-wf-cycle-3.rs
@@ -379,6 +384,7 @@ compile-fail	associated-types/issue-20005.rs
 check-pass	associated-types/issue-20763-1.rs
 check-pass	associated-types/issue-20763-2.rs
 check-pass	associated-types/issue-20825-2.rs
+compile-fail	associated-types/issue-20825.rs
 check-pass	associated-types/issue-21726.rs
 compile-fail	associated-types/issue-22037.rs
 check-pass	associated-types/issue-22066.rs
@@ -437,6 +443,7 @@ check-pass	associated-types/object-normalization.rs
 check-pass	associated-types/param-env-normalize-cycle.rs
 compile-fail	associated-types/param-env-shadowing-false-positive.rs
 compile-fail	associated-types/param-env-shadowing-gat.rs
+compile-fail	associated-types/param-env-shadowing-issue-149910.rs
 compile-fail	associated-types/param-env-shadowing-suggestion-no-ice-on-missing-assoc-value.rs
 compile-fail	associated-types/point-at-type-on-obligation-failure-2.rs
 compile-fail	associated-types/point-at-type-on-obligation-failure.rs
@@ -1930,6 +1937,7 @@ check-pass	const-generics/array-impls/alloc-traits-impls-length-33.rs
 check-pass	const-generics/array-impls/core-traits-impls-length-32.rs
 check-pass	const-generics/array-impls/core-traits-impls-length-33.rs
 run-pass	const-generics/array-wrapper-struct-ctor.rs
+compile-fail	const-generics/assoc_const_as_type_argument.rs
 compile-fail	const-generics/associated-const-bindings/const-bound-to-assoc-ty-99828.rs
 compile-fail	const-generics/associated-const-bindings/issue-105330.rs
 compile-fail	const-generics/associated-const-bindings/mismatched-types-with-generic-in-ace-no-feature-gate.rs
@@ -3079,6 +3087,7 @@ compile-fail	error-codes/E0201.rs
 compile-fail	error-codes/E0207.rs
 compile-fail	error-codes/E0214.rs
 compile-fail	error-codes/E0220.rs
+compile-fail	error-codes/E0221.rs
 compile-fail	error-codes/E0223.rs
 compile-fail	error-codes/E0229.rs
 compile-fail	error-codes/E0252.rs
@@ -8709,6 +8718,7 @@ compile-fail	suggestions/const-in-struct-pat.rs
 compile-fail	suggestions/const-no-type.rs
 compile-fail	suggestions/const-pat-non-exaustive-let-new-var.rs
 compile-fail	suggestions/constrain-suggest-ice.rs
+compile-fail	suggestions/constrain-trait.rs
 compile-fail	suggestions/copied-and-cloned.rs
 compile-fail	suggestions/correct-binder-for-arbitrary-bound-sugg.rs
 compile-fail	suggestions/count2len.rs
@@ -8833,6 +8843,7 @@ compile-fail	suggestions/issue-94171.rs
 compile-fail	suggestions/issue-96555.rs
 compile-fail	suggestions/issue-97704.rs
 compile-fail	suggestions/issue-99240-2.rs
+compile-fail	suggestions/issue-99597.rs
 compile-fail	suggestions/js-style-comparison-op-separate-eq-token.rs
 compile-fail	suggestions/js-style-comparison-op.rs
 compile-fail	suggestions/late-bound-in-borrow-closure-sugg.rs
@@ -9355,6 +9366,7 @@ build-pass	traits/issue-56202.rs
 check-pass	traits/issue-58344.rs
 run-pass	traits/issue-6128.rs
 run-pass	traits/issue-6334.rs
+compile-fail	traits/issue-65284-suggest-generic-trait-bound.rs
 check-pass	traits/issue-66768.rs
 compile-fail	traits/issue-7013.rs
 check-pass	traits/issue-70944.rs
@@ -9380,7 +9392,9 @@ check-pass	traits/make-sure-to-filter-projections-by-def-id.rs
 compile-fail	traits/map-types.rs
 compile-fail	traits/method-argument-mismatch-variance-ice-119867.rs
 run-pass	traits/method-on-deeply-nested-struct-perf.rs
+compile-fail	traits/method-on-unbounded-type-param.rs
 compile-fail	traits/missing-trait-bounds/missing-trait-bound-for-op.rs
+compile-fail	traits/missing-trait-bounds/missing-trait-bounds-for-method-call.rs
 run-pass	traits/monad.rs
 run-pass	traits/multidispatch-conditional-impl-not-considered.rs
 compile-fail	traits/multidispatch-convert-ambig-dest.rs
@@ -9465,6 +9479,7 @@ compile-fail	traits/send-trait-objects-basic.rs
 compile-fail	traits/similarly_named_trait.rs
 check-pass	traits/solver-cycles/100347-recursive-enum-cow-slice.rs
 check-pass	traits/solver-cycles/107481-self-referential-struct-cow-as-last-field.rs
+compile-fail	traits/solver-cycles/self-item-cycle.rs
 compile-fail	traits/span-bug-issue-121414.rs
 check-pass	traits/stack-error-order-dependence-2.rs
 check-pass	traits/stack-error-order-dependence.rs

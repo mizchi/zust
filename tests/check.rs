@@ -881,6 +881,46 @@ fn associated_type_of_an_unbounded_parameter_is_rejected() {
 }
 
 #[test]
+fn shorthand_projection_requires_a_unique_associated_type() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "trait A { type Item; }\ntrait B { type Item; }\n";
+    for source in [
+        format!("{declarations}fn f<T: A>(_: T::Item) where T: B {{}}\nfn main() {{}}"),
+        format!("{declarations}fn f<T: A + B>(_: T /* comment */ :: /* comment */ Item) {{}}\nfn main() {{}}"),
+        format!("{declarations}fn f<T: A + B>(_: T // comment\n    ::Item) {{}}\nfn main() {{}}"),
+        format!("{declarations}struct Wrap<T>(T);\nimpl<T: A> Wrap<T> {{\n    fn f(_: <T>::Item) where T: B {{}}\n}}\nfn main() {{}}"),
+        format!("{declarations}trait Both: A + B {{}}\nfn f<T: Both>(_: T::Item) {{}}\nfn main() {{}}"),
+        "trait A<P> { type Item; }\nfn f<T: A<u8> + A<u16>>(_: T::Item) {}\nfn main() {}".into(),
+        "trait A<P = u8> { type Item; }\nfn f<T: A + A<u16>>(_: T::Item) {}\nfn main() {}".into(),
+        "trait A<P, Q = u8> { type Item; }\nfn f<T: A<u8> + A<u16, u8>>(_: T::Item) {}\nfn main() {}".into(),
+        "trait A<P> { type Item; }\ntrait L<T>: A<T> {}\ntrait R: A<u16> {}\ntrait Both: L<u8> + R {}\nfn f<T: Both>(_: T::Item) {}\nfn main() {}".into(),
+    ] {
+        let errors = check(&source);
+        assert!(errors.iter().any(|d| d.msg.contains("ambiguous associated type `Item` in bounds of `T` (E0221)")), "{source}\n{errors:?}");
+    }
+    let qualified = format!("{declarations}fn f<T: A + B>(_: <T as A>::Item) {{}}\nfn main() {{}}");
+    let shared = "trait Base { type Item; }\ntrait Left: Base {}\ntrait Right: Base {}\nfn f<T: Left + Right>(_: T::Item) {}\nfn main() {}";
+    let equivalent_arguments = "type Byte = u8;\ntrait A<P> { type Item; }\nfn f<T: A<Byte> + A<u8>>(_: T::Item) {}\nfn main() {}";
+    let same_default = "trait A<P = u8> { type Item; }\nfn f<T: A + A<u8>>(_: T::Item) {}\nfn main() {}";
+    let shared_generic = "trait A<P> { type Item; }\ntrait L<T>: A<T> {}\ntrait R: A<u8> {}\nfn f<T: L<u8> + R>(_: T::Item) {}\nfn main() {}";
+    for source in [qualified.as_str(), shared, equivalent_arguments, same_default, shared_generic] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn shorthand_projection_in_supertrait_arguments_reports_cycles() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Parent<T> { type Item; }\ntrait Child: Parent<Self::Item> {}\nfn main() {}";
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("cycle detected when computing the super traits of `Child` with associated type name `Item` (E0391)")), "{errors:?}");
+    let source = "trait Parent<T> { type Item; }\ntrait Child: Parent<<Self as Child>::Item> { type Item; }\nfn main() {}";
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn trait_object_alias_needs_indirection_in_a_return_type() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let errors = check("type Output = dyn std::fmt::Debug;\nfn f() ->\n    Output { loop {} }\nfn main() {}\n");
@@ -3569,6 +3609,40 @@ fn blanket_impls_must_prove_iterator_supertraits() {
     let src = "trait Ext: IntoIterator {}\nimpl<I: Iterator<Item = u8>> Ext for I {}\nfn main() {}\n";
     let errors = check(src);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn generic_methods_require_the_receiver_traits() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    let pre = "trait Enabled { fn run(&self) {} }\nstruct Wrap<T>(T);\nimpl<T: Copy> Enabled for Wrap<T> {}\n";
+    let bad = format!("{pre}impl<T> Wrap<T> {{ fn call(&self) {{ self.run(); }} }}\nfn main() {{}}");
+    let errors = check(&bad);
+    assert!(errors.iter().any(|d| d.msg.contains("trait bounds were not satisfied") && d.msg.contains("Enabled") && d.msg.contains("E0599")), "{errors:?}");
+    let instantiated = bad.replace("fn main() {}", "fn main() { Wrap(0u8).call(); }");
+    let errors = check(&instantiated);
+    assert!(errors.iter().any(|d| d.msg.contains("trait bounds were not satisfied") && d.msg.contains("Enabled") && d.msg.contains("E0599")), "{errors:?}");
+    let good = bad.replace("impl<T> Wrap<T>", "impl<T: Copy> Wrap<T>");
+    assert!(check(&good).is_empty(), "{:?}", check(&good));
+    let deref = format!("{pre}struct Target;\nimpl Enabled for Target {{}}\nimpl<T> std::ops::Deref for Wrap<T> {{ type Target = Target; fn deref(&self) -> &Target {{ &Target }} }}\nimpl<T> Wrap<T> {{ fn call(&self) {{ self.run(); }} }}\nfn main() {{}}");
+    assert!(check(&deref).is_empty(), "{:?}", check(&deref));
+    let same_name = "trait Enabled { fn run(&self) {} }\nstruct Wrap<T: Enabled>(T);\nimpl<T: Enabled + Copy> Enabled for Wrap<T> {}\nimpl<T: Enabled> Wrap<T> { fn call(&self) { self.run(); } }\nfn main() {}";
+    let errors = check(same_name);
+    assert!(errors.iter().any(|d| d.msg.contains("trait bounds were not satisfied") && d.msg.contains("Enabled") && d.msg.contains("E0599")), "{errors:?}");
+
+    let missing = "trait Other {}\ntrait HasMethod { fn run(&self); }\nfn f<T: Other>(arg: T) { arg.run(); }\nfn main() {}";
+    let errors = check(missing);
+    assert!(errors.iter().any(|d| d.msg.contains("no method named `run` found for type parameter `T`")), "{errors:?}");
+    let comparison = "fn f<T>(a: &T, b: &T) -> std::cmp::Ordering { a.cmp(b) }\nfn main() {}";
+    let errors = check(comparison);
+    assert!(errors.iter().any(|d| d.msg.contains("no method named `cmp` found for type parameter `T`")), "{errors:?}");
+    let comparison = comparison.replace("fn f<T>", "fn f<T: Ord>");
+    assert!(check(&comparison).is_empty(), "{:?}", check(&comparison));
+
+    let ufcs = "trait ToNumber { fn number(&self) -> isize; }\ntrait Getter { type Value; fn get(&self) -> Self::Value; }\nfn f<T: Getter>(arg: T) -> isize { ToNumber::number(&arg.get()) }\nfn main() {}";
+    let errors = check(ufcs);
+    assert!(errors.iter().any(|d| d.msg.contains("Value: ToNumber") && d.msg.contains("E0277")), "{errors:?}");
+    let valid = ufcs.replace("T: Getter", "T: Getter<Value: ToNumber>");
+    assert!(check(&valid).is_empty(), "{:?}", check(&valid));
 }
 
 /// An impl is for a type only when the type meets the impl's bounds, its where clauses' too (issue #2): nested goals of
@@ -6291,10 +6365,6 @@ mod pwm {
     pub trait ErrorType { type Error: Error; }
     impl<T: ErrorType + ?Sized> ErrorType for &mut T { type Error = T::Error; }
 }
-trait Base { type Output; }
-trait Derived: Base {}
-impl<T: Derived> Base for T { type Output = u8; }
-fn byte<T: Derived>() -> T::Output { 1u8 }
 fn main() {}
 "#;
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
@@ -6303,6 +6373,26 @@ fn main() {}
     let invalid = source.replace("type Error = T::Error;", "type Error = ();");
     let errors = session.check(&invalid);
     assert!(errors.iter().any(|error| error.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
+fn assumed_associated_types_shadow_blanket_impl_values() {
+    let source = r#"
+trait Base { type Output; }
+trait Derived: Base {}
+impl<T: Derived> Base for T { type Output = u8; }
+struct Concrete;
+impl Derived for Concrete {}
+fn byte<T: Derived + Base<Output = u8>>() -> T::Output { 1u8 }
+fn concrete() -> <Concrete as Base>::Output { 1u8 }
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let unbound = source.replace(" + Base<Output = u8>", "");
+    let errors = session.check(&unbound);
+    assert!(errors.iter().any(|error| error.line == 7 && error.msg.contains("mismatched types")), "{errors:?}");
 }
 
 #[test]
@@ -8569,6 +8659,48 @@ fn requires_y<T: Properties<Y = i32>>(_: &T) {}
     let source = format!("{prefix}fn caller<T: Properties<X = u32, Y = i32>>(value: &T) {{ requires_y(value); }}\nfn main() {{}}");
     let diagnostics = check(&source);
     assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+}
+
+#[test]
+fn associated_bindings_use_the_declaring_supertrait() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = r#"
+trait Parent<P = u8> { type Item; }
+trait Left<T>: Parent<T> {}
+trait Right: Parent {}
+trait Both<T>: Left<T> + Right {}
+struct Value;
+impl Parent for Value { type Item = bool; }
+impl Parent<u16> for Value { type Item = char; }
+impl Left<u8> for Value {}
+impl Right for Value {}
+impl Both<u8> for Value {}
+fn requires<T: Both<u8, Item = bool>>(_: T) {}
+"#;
+    let valid = format!("{prefix}fn main() {{ requires(Value); }}");
+    assert!(check(&valid).is_empty(), "{valid}");
+    let invalid = valid.replace("Item = bool>>", "Item = char>>");
+    let through_where = invalid.replace("trait Left<T>: Parent<T>", "trait Left<T> where Self: Parent<T>");
+    for source in [invalid, through_where] {
+        let errors = check(&source);
+        assert!(errors.iter().any(|d| d.msg.contains("<Value as Parent<u8>>::Item") && d.msg.contains("E0271")), "{source}\n{errors:?}");
+    }
+    let via_impl = valid.replace("fn requires<T: Both<u8, Item = bool>>(_: T) {}", "trait Accepted {}\nimpl<T: Both<u8, Item = bool>> Accepted for T {}\nfn requires<T: Accepted>(_: T) {}");
+    assert!(check(&via_impl).is_empty(), "{via_impl}");
+    let invalid_impl = via_impl.replace("Item = bool>>", "Item = char>>");
+    let diagnostics = check(&invalid_impl);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Accepted") && d.msg.contains("E0277")), "{diagnostics:?}");
+
+    let own = r#"
+trait Parent { type Item; }
+trait Child: Parent { type Item; }
+struct Value;
+impl Parent for Value { type Item = u8; }
+impl Child for Value { type Item = u16; }
+fn requires<T: Child<Item = u16>>(_: T) {}
+fn main() { requires(Value); }
+"#;
+    assert!(check(own).is_empty(), "{own}");
 }
 
 #[test]

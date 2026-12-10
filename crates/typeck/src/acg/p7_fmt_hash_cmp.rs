@@ -1913,12 +1913,12 @@ impl Cx<'_> {
 
     /// `a.cmp(&b)` / `a.partial_cmp(&b)` (types with no hand-written impl: integers, tuples, derived types, etc.)
     pub(crate) fn ord_method(&mut self, mc: &Expr) -> R<Option<V>> {
-        let Expr::MethodCall(receiver, method, _, margs, _) = mc else { return Ok(None) };
+        let Expr::MethodCall(receiver, method, _, margs, span) = mc else { return Ok(None) };
         let name = method.to_string();
         if !matches!(name.as_str(), "cmp" | "partial_cmp") || margs.len() != 1 {
             return Ok(None);
         }
-        let helper = if name == "cmp" { "__exr_cmp_m" } else { "__exr_pcmp_m" };
+        let (helper, trait_name) = if name == "cmp" { ("__exr_cmp_m", "Ord") } else { ("__exr_pcmp_m", "PartialOrd") };
         if !self.prog.index.contains_key(helper) {
             return Ok(None);
         }
@@ -1946,6 +1946,15 @@ impl Cx<'_> {
             if let Some(id) = self.prog.self_method(sid, &name) {
                 let args: Vec<&Expr> = margs.iter().collect();
                 return self.call_fn(id, Some((ra, Ty::Ref(false, intern(rt)))), &args, None, None, SP).map(Some);
+            }
+            if self.env_rigid && self.prog.is_placeholder(sid)
+                && !self.prog.tdb.user.contains(trait_name)
+                && self.prog.tdb.placeholder_lacks(self.prog, rt, trait_name)
+                && self.prog.fns_named(&name).into_iter().flatten().all(|&id| {
+                    self.prog.sigs[id as usize].trait_of.as_deref().is_none_or(|tr| !self.prog.tdb.user.contains(tr))
+                })
+            {
+                return Err(self.at(span.at, format!("no method named `{name}` found for type parameter `{}` in the current scope {}", self.prog.tn(rt), super::RIGID_METHOD_BOUND)));
             }
         }
         let arg = &margs[0];
