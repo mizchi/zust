@@ -3,14 +3,16 @@ use zustc::{Options, Session};
 
 #[test]
 fn fn_trait_bounds_check_function_item_signatures() {
-    let declarations = r#"
+    let declarations = r##"
 extern "C" fn foreign() {}
 unsafe fn unchecked() {}
 extern "Rust" fn rust() {}
+extern r#"Rust"# fn raw_rust() {}
+extern "R\x75st" fn escaped_rust() {}
 fn by_value<F: FnOnce()>(_: F) {}
 fn by_reference<F: Fn()>(_: &F) {}
 fn by_mut_reference<F: FnMut()>(_: &mut F) {}
-"#;
+"##;
     for (expression, item) in [
         ("by_value(foreign)", "foreign"),
         ("by_reference(&foreign)", "foreign"),
@@ -19,9 +21,9 @@ fn by_mut_reference<F: FnMut()>(_: &mut F) {}
     ] {
         let source = format!("{declarations}fn main() {{\n    {expression};\n}}");
         let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
-        assert!(diagnostics.iter().any(|error| error.line == 9 && error.msg.contains(item) && error.msg.contains("E0277")), "{diagnostics:?}");
+        assert!(diagnostics.iter().any(|error| error.line == 11 && error.msg.contains(item) && error.msg.contains("E0277")), "{diagnostics:?}");
     }
-    let valid = format!("{declarations}fn main() {{ by_value(rust); by_value(|| unsafe {{ unchecked() }}); }}");
+    let valid = format!("{declarations}fn main() {{ by_value(rust); by_value(raw_rust); by_value(escaped_rust); by_value(|| unsafe {{ unchecked() }}); }}");
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&valid);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
