@@ -2422,8 +2422,24 @@ impl Cx<'_> {
         let r = match t {
             Ty::Param(i) => sol.get(i as usize).copied().flatten()?,
             Ty::Assoc(a) => {
+                use crate::ast_types::{NO_STD_ASSOC, TARGS_PREFIX, split_trait_assoc};
+                if let Some(qualified) = a.name.strip_prefix(TARGS_PREFIX) {
+                    let (tr, member) = qualified.split_once('#')?;
+                    let Ty::Struct(id) = a.base else { return None };
+                    if !self.p.is_tuple(id) {
+                        return None;
+                    }
+                    let (&self_ty, trait_args) = self.p.structs[id as usize].args.split_first()?;
+                    let self_ty = self.isubst(self_ty, sol, depth + 1)?;
+                    let args = trait_args.iter().map(|&arg| self.isubst(arg, sol, depth + 1)).collect::<Option<Vec<_>>>()?;
+                    let member = member.strip_prefix(NO_STD_ASSOC).unwrap_or(member);
+                    let tr = tr.rsplit("::").next().unwrap_or(tr);
+                    return self.normalize(self_ty, member, Some(tr), Some(&args));
+                }
                 let b = self.isubst(a.base, sol, depth + 1)?;
-                self.normalize(b, &a.name, None, None)?
+                let (member, tr) = split_trait_assoc(&a.name);
+                let member = member.strip_prefix(NO_STD_ASSOC).unwrap_or(member);
+                self.normalize(b, member, tr, None)?
             }
             Ty::Ref(m, i) => Ty::Ref(m, crate::types::intern(self.isubst(*i, sol, depth + 1)?)),
             Ty::Ptr(m, i) => Ty::Ptr(m, crate::types::intern(self.isubst(*i, sol, depth + 1)?)),
@@ -2846,13 +2862,18 @@ mod tests {
     fn normalization_uses_all_trait_arguments() {
         let p = program("trait Select<T> { type Output; }
             impl Select<u8> for () { type Output = u8; }
-            impl Select<u16> for () { type Output = u16; }");
+            impl Select<u16> for () { type Output = u16; }
+            trait Outer { type Output; }
+            impl<T: Select<u16>> Outer for [T; 1] { type Output = <T as Select<u16>>::Output; }");
         let answer = |bound| p.tdb.holds(&p, Ty::Unit, bound);
         assert_eq!(answer("Select<u8, Output = u8>"), Ans::Yes);
         assert_eq!(answer("Select<u16, Output = u16>"), Ans::Yes);
         assert_eq!(answer("Select<u16, Output = u8>"), Ans::No);
         assert_eq!(answer("Select<u32, Output = u8>"), Ans::No);
         assert_eq!(p.tdb.normalize(&p, Ty::Unit, "Output", Some("Select")), None);
+        let array = Ty::Array(crate::types::intern(Ty::Unit), 1);
+        assert_eq!(p.tdb.holds(&p, array, "Outer<Output = u16>"), Ans::Yes, "{:?}", p.tdb.clauses["Outer"]);
+        assert_eq!(p.tdb.holds(&p, array, "Outer<Output = u8>"), Ans::No);
     }
 
     #[test]
