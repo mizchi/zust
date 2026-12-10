@@ -944,8 +944,14 @@ fn shorthand_projection_in_a_parameters_own_bound_reports_cycles() {
 #[test]
 fn impl_where_projections_require_a_bound_on_their_subject() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
-    let prefix = "trait Family { type Item; }\ntrait Child: Family {}\ntrait Marker {}\ntrait Other<X> {}\n";
-    for predicate in ["<T as Family>::Item: Sized", "T: Other<<T as Family>::Item>"] {
+    let prefix = "trait Family { type Item; }\ntrait Child: Family {}\ntrait Marker {}\ntrait Other<X: ?Sized> {}\n";
+    for predicate in [
+        "<T as Family>::Item: Sized",
+        "T: Other<<T as Family>::Item>",
+        "T: FnOnce(<T as Family>::Item)",
+        "T: FnOnce() -> <T as Family>::Item",
+        "T: Other<dyn Fn() -> <T as Family>::Item>",
+    ] {
         let source = format!("{prefix}impl<T> Marker for T\nwhere {predicate} {{}}\nfn main() {{}}");
         let diagnostics = check(&source);
         assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("the trait bound `T: Family` is not satisfied (E0277)")), "{source}\n{diagnostics:?}");
