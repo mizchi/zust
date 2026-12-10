@@ -7633,6 +7633,14 @@ impl FromStr for f32 {
     }
 }
 
+// `x.sin_cos()` (kurbo): both of libm's
+fn __exr_f64_sin_cos<G>(a: f64) -> (f64, f64) {
+    (a.sin(), a.cos())
+}
+fn __exr_f32_sin_cos<G>(a: f32) -> (f32, f32) {
+    (a.sin(), a.cos())
+}
+
 // `f64::max` などを関数の値として使うとき (`fold(f64::MIN, f64::max)` / `f64::sqrt(x)`)
 fn __exr_f64_max<G>(a: f64, b: f64) -> f64 {
     a.max(b)

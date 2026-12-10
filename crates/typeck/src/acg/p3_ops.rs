@@ -373,10 +373,17 @@ impl Cx<'_> {
                 // (a bound with the operator's right side, `A: Add<B>` / where `Ul: Add<Ur>` (typenum): as its method,
                 // `a.add(b)`, whose Rhs is the bound's, not the numeric path's `A + A`)
                 let rhs_arg = |b: &String| b.split_once('<').is_some_and(|(n, a)| n.rsplit("::").next().unwrap_or(n).trim() == want && !a.trim_start().starts_with("Output"));
-                if !assign && bs.iter().any(rhs_arg) {
-                    let m = tr.to_ascii_lowercase();
+                // (and `a op= b` by a bound with the right side, `T: MulAssign<u8>` (moxcms' Rgb<T>): `a.mul_assign(b)`;
+                // not of a right side of the left's own type, which `T: MulAssign` may give as well)
+                if bs.iter().any(rhs_arg) && (!assign || self.peek(right).is_some_and(|r| r != lt)) {
+                    let m = if assign { format!("{}_assign", tr.to_ascii_lowercase()) } else { tr.to_ascii_lowercase() };
                     let ne = self.keep_expr(mcall(paren(left), &m, vec![right.clone()]));
-                    self.bk.op_call = ne as *const Expr as usize;
+                    // (a compound assignment reserves its mutable borrow while the right side is evaluated)
+                    if assign {
+                        self.bk.op_assign_call = ne as *const Expr as usize;
+                    } else {
+                        self.bk.op_call = ne as *const Expr as usize;
+                    }
                     return self.expr(ne, expected);
                 }
             }
