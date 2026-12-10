@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796924307954,
+  "lastUpdate": 1796924316651,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -419732,6 +419732,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5d4e890d48cb0225ddc288aaa886f73e0110e2d9"
         },
         "date": 1796922105516,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2180,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6351,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c80bb281de0c1f342175c3b5a6d5f55776710dd1",
+          "message": "Use default arguments in supertrait proof goals (#1691)\n\n* Use default arguments in supertrait proof goals\n\n* Keep written impl arguments in the trait database",
+          "timestamp": "2026-12-11T02:23:46+09:00",
+          "tree_id": "b12292fba6351160a49c86ad01b3c8fbeb6cbb07",
+          "url": "https://github.com/mizchi/zust/commit/c80bb281de0c1f342175c3b5a6d5f55776710dd1"
+        },
+        "date": 1796924315559,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
