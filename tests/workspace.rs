@@ -1813,6 +1813,43 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
 }
 
 #[test]
+fn qualified_shift_uses_the_imported_trait_bound() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("qualified_shift_bound");
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib shift_bound lib.rs edition=2021\n").unwrap();
+    std::fs::write(dir.join("lib.rs"), "#![no_std]\nmod numbers;\npub use numbers::shift;\n").unwrap();
+    let numbers = r#"
+use core::ops::Shl;
+pub struct Number<T>(T);
+pub type One = Number<u8>;
+impl<T> Shl<()> for Number<T> {
+    type Output = Self;
+    fn shl(self, _: ()) -> Self { self }
+}
+pub fn shift<I>(lhs: One, rhs: I) -> <One as Shl<I>>::Output
+where
+    One: Shl<I>,
+{
+    <One as Shl<I>>::shl(lhs, rhs)
+}
+"#;
+    let module = dir.join("numbers.rs");
+    std::fs::write(&module, numbers).unwrap();
+
+    let crates = read_workspace(&workspace).unwrap();
+    let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let report = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+    assert!(report.iter().all(|c| c.errors.is_empty() && c.blocked_by.is_none()), "{report:?}");
+
+    std::fs::write(&module, numbers.replace("shl(lhs, rhs)", "shl(lhs, ())")).unwrap();
+    let report = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+    assert!(report[0].errors.iter().any(|error| error.contains("mismatched types")), "{report:?}");
+}
+
+#[test]
 fn workspace_opaque_lifetime_capture_uses_the_defining_edition() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("opaque_capture_editions");
     std::fs::create_dir_all(&dir).unwrap();

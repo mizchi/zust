@@ -17,12 +17,12 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-10 14:29 UTC on `0987aa0`: 218 of 273 crates build (79.6% of their downloads); 359 errors in 39 packages.
+Survey of 2026-12-10 16:48 UTC on `d83ac77`: 231 of 273 crates build (84.8% of their downloads); 343 errors in 37 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.7% | 16 |
-| 2 | zago panicked: index out of bounds: the len is N but the index is N | none yet | 4.1% | 9 |
+| 1 | zago panicked: index out of bounds: the len is N but the index is N | none yet | 4.1% | 9 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.5% | 3 |
 | 3 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 2.0% | 5 |
 | 4 | macro `…` is not supported | none yet | 0.6% | 0 |
 | 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.7% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.5% | 1 | mismatched types (to sort by cause) |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |

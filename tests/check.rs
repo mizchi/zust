@@ -871,7 +871,7 @@ fn associated_type_of_an_unbounded_parameter_is_rejected() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for input in [
         "fn f<T>(\n    _: Option<T::Item>,\n) {}\nfn main() {}\n",
-        "fn f<'a, T: 'a>()\nwhere <T>::Item: Copy {}\nfn main() {}\n",
+        "fn f<'a, T: 'a>()\nwhere 'a: 'a, <T>::Item: Copy {}\nfn main() {}\n",
     ] {
         let errors = check(input);
         assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("associated type `Item` not found for `T` (E0220)")), "{errors:?}");
@@ -2009,6 +2009,69 @@ fn associated_type_feature_gates() {
     ] {
         assert!(session.check(input).is_empty(), "{input}");
     }
+}
+
+#[test]
+fn method_turbofish_preserves_the_trait_bound_arguments() {
+    let source = r#"
+trait Marker {}
+struct Internal;
+impl Marker for Internal {}
+trait Compare<R = u16> {
+    type Output;
+    fn compare<M: Marker>(&self, rhs: &R) -> Self::Output;
+}
+fn abstract_right<L: Compare<R>, R>(left: L, right: R) {
+    let _value = left.compare::<Internal>(&right);
+    let _value = <L as Compare<R>>::compare::<Internal>(&left, &right);
+}
+fn fixed_right<L: Compare<u16>>(left: L, right: u16) {
+    let _value = left.compare::<Internal>(&right);
+}
+struct Value;
+impl Compare<u16> for Value {
+    type Output = u16;
+    fn compare<M: Marker>(&self, rhs: &u16) -> u16 { *rhs }
+}
+struct DefaultValue;
+impl Compare for DefaultValue {
+    type Output = u16;
+    fn compare<M: Marker>(&self, rhs: &u16) -> u16 { *rhs }
+}
+fn main() {
+    let _value: u16 = Compare::compare::<Internal>(&Value, &7u16);
+    let _value: u16 = Compare::compare::<Internal>(&DefaultValue, &7u16);
+}
+"#;
+    let check = |input| Session::new(Options { jobs: 1, ..Options::default() }).check(input);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = source.replace("left.compare::<Internal>(&right);\n}\n", "left.compare::<Internal>(&true);\n}\n");
+    let diagnostics = check(&invalid);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("expected `&u16`, found `&bool`"), "{diagnostics:?}");
+}
+
+#[test]
+fn receiver_with_associated_argument_uses_its_declared_method_bound() {
+    let source = r#"
+trait Get<I> { type Output; fn get(&self, index: I) -> Self::Output; }
+trait Compare<R> { fn compare(&self, rhs: &R); }
+struct Input<A, B>(A, B);
+struct Empty;
+impl<A, B> Compare<Empty> for Input<A, B> { fn compare(&self, _: &Empty) {} }
+fn from_bound<A, B, D, I>(a: A, n: B, d: D, i: I)
+where
+    B: Get<I>,
+    Input<A, B::Output>: Compare<D>,
+{
+    let pair = Input(a, n.get(i));
+    pair.compare(&d);
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -4409,6 +4472,44 @@ fn trait_bounds_that_name_no_trait_in_scope() {
 }
 
 #[test]
+fn trait_names_on_projected_where_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let cases = [
+        ("trait Source { type Value; }\nfn f<T: Source>() where T::Value: Missing {}\nfn main() {}",
+            2, "cannot find trait `Missing` in this scope (E0405)"),
+        ("trait Source { type Value; }\nstruct S<T: Source> where T::Value: String { value: T }\nfn main() {}",
+            2, "expected trait, found struct `String` (E0404)"),
+        ("trait Source { type Value; }\ntype Value = u8;\nfn f<T: Source>() where T::Value: Value {}\nfn main() {}",
+            3, "expected trait, found type alias `Value` (E0404)"),
+        ("use std::io::Read;\nfn f<T: Read, Read>() {}\nfn main() {}",
+            2, "expected trait, found type parameter `Read` (E0404)"),
+    ];
+    for (source, line, message) in cases {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.first().map(|diagnostic| (diagnostic.line, diagnostic.msg.as_str())), Some((line, message)), "{diagnostics:?}");
+    }
+    let valid = "use std::fmt::Debug;\ntrait Source { type Value; }\nfn f<T: Source>() where T::Value: Debug {}\nstruct S<T>(T);\nimpl<T: Source> S<T> { fn f<Source>(_: Source) {} }\nfn main() {}";
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let prefix = "trait Source { type Value; }\n";
+    let positions = [
+        ("struct S<T: Source> where T::Value: u8 { value: T }\nfn main() {}", 2, 37, "expected trait, found builtin type `u8` (E0404)"),
+        ("fn main() {\n    struct Local<T: Source> where T::Value: Missing { value: T }\n}", 3, 45, "cannot find trait `Missing` in this scope (E0405)"),
+        ("struct Sé<T: Source> where T::Value: Missing { value: T }\nfn main() {}", 2, 38, "cannot find trait `Missing` in this scope (E0405)"),
+        ("fn f<T: Source, U>()\nwhere T::Value: Missing,\n      U: AlsoMissing,\n{}\nfn main() {}", 3, 17, "cannot find trait `Missing` in this scope (E0405)"),
+        ("fn f<T: Source>() /* { */ where T::Value: Missing {}\nfn main() {}", 2, 43, "cannot find trait `Missing` in this scope (E0405)"),
+    ];
+    for (source, line, column, message) in positions {
+        let diagnostics = check(&format!("{prefix}{source}"));
+        assert_eq!(diagnostics.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((line, column, message)), "{diagnostics:?}");
+    }
+    let source = format!("{prefix}struct S<T: Source> where T::Value: AsyncFn() + AsyncFnMut() + AsyncFnOnce() {{ value: T }}\nfn main() {{}}");
+    let diagnostics = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() }).check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn unstable_items_of_std() {
     // (E0658 of a `use` of an unstable item of std's; each expected line and column is rustc 1.100's on the same source)
     let first = |src: &str| {
@@ -4645,6 +4746,24 @@ fn elided_lifetimes_and_foreign_bodies() {
 }
 
 #[test]
+fn impl_method_arity_is_checked_on_the_implementation() {
+    let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let invalid = [
+        ("trait A { fn a(&self, x: u8); }\nimpl A for i32 {\n    fn a(\n        &self,\n    ) {}\n}\nfn main() {}", 4, "E0050"),
+        ("trait A { fn a(); }\nimpl A for i32 {\n    fn a(&self) {}\n}\nfn main() {}", 3, "E0185"),
+        ("trait A { fn a(&self); }\nimpl A for &i32 {\n    fn a() {}\n}\nfn main() {}", 3, "E0186"),
+        ("trait A { fn a(&self) -> impl Sized; }\nimpl A for i32 {\n    fn a<T>(&self) {}\n}\nfn main() {}", 3, "E0049"),
+        ("trait A { fn a<const N: usize>(); }\nimpl A for i32 {\n    fn a() {}\n}\nfn main() {}", 3, "E0049"),
+    ];
+    for (source, line, code) in invalid {
+        let diagnostics = check(source);
+        assert!(diagnostics.first().is_some_and(|d| d.line == line && d.msg.contains(code)), "{source}\n{diagnostics:?}");
+    }
+    let valid = "trait A { fn a<T, const N: usize>(&self, x: T); }\nimpl A for &i32 {\n    fn a<U, const M: usize>(&self, _: U) {}\n}\nfn main() {}";
+    assert!(check(valid).is_empty());
+}
+
+#[test]
 fn type_parameter_counts_against_the_trait() {
     // (E0049, at the impl's method as rustc 1.100)
     let first = |src: &str| {
@@ -4858,6 +4977,53 @@ fn trait_solver_checks_associated_bounds_of_object_type_arguments() {
     assert!(check(source).is_empty());
     let errors = check(&source.replace("dyn Object<u32", "dyn Object<u8"));
     assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("u16: Accept<u8>")), "{errors:?}");
+}
+
+#[test]
+fn impls_prove_the_written_supertrait_arguments_and_bindings() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let cases = [
+        ("trait Parent<T> {}\ntrait Child<T>: Parent<T> {}\nstruct S;\nimpl Parent<u8> for S {}\nimpl Child<u16> for S {}\nfn main() {}", 5, "S: Parent<u16>"),
+        ("trait Parent<T> {}\ntrait Child<T>: Parent<T> {}\nimpl<T> Child<u16> for T where T: Parent<u8> {}\nfn main() {}", 3, "T: Parent<u16>"),
+        ("trait Parent { type Item; }\ntrait Child: Parent<Item = u8> {}\nstruct S;\nimpl Parent for S { type Item = u16; }\nimpl Child for S {}\nfn main() {}", 5, "E0271"),
+        ("use std::vec::IntoIter;\ntrait Child: Iterator<Item = <Self as Child>::Key> { type Key; }\nimpl Child for IntoIter<i32> {\n    type Key = u32;\n}\nfn main() {}", 4, "E0271"),
+    ];
+    for (source, line, message) in cases {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{source}\n{diagnostics:?}");
+    }
+    for source in [
+        "trait Parent<T> { type Item; }
+         trait Child<T = u8>: Parent<T, Item = T> {}
+         struct S;
+         impl Parent<u8> for S { type Item = u8; }
+         impl Child for S {}
+         fn main() {}",
+        "trait Parent<T> { type Item; }
+         trait Child<T>: Parent<T, Item = T> {}
+         struct S<T>(T);
+         impl<T> Parent<T> for S<T> { type Item = T; }
+         impl<T> Child<T> for S<T> {}
+         fn main() {}",
+        "trait Parent<T> {}
+         trait Child<T>: Parent<T> {}
+         struct S<T>(T);
+         impl<T> Child<T> for S<T> where S<T>: Parent<T> {}
+         fn main() {}",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+
+    let mut many = String::from("trait Parent<T> {} trait Child<T>: Parent<T> {}\n");
+    for i in 0..20 {
+        many.push_str(&format!("struct Other{i}; impl Parent<u8> for Other{i} {{}}\n"));
+    }
+    many.push_str("struct S<T>(T); impl<T> Parent<T> for S<T> {}\n");
+    many.push_str("impl Child<u16> for S<u16> {}\nfn main() {}");
+    assert!(check(&many).is_empty());
+    let errors = check(&many.replace("Child<u16> for S<u16>", "Child<u8> for S<u16>"));
+    assert!(errors.iter().any(|d| d.line == 23 && d.msg.contains("Parent<u8>")), "{errors:?}");
 }
 
 #[test]
@@ -5239,6 +5405,38 @@ fn projections_are_goals() {
     // (an impl's associated type against its trait's bounds for it)
     bad("trait Bar {}\ntrait Tr { type A: Bar; }\nimpl Tr for u8 { type A = u16; }\nfn main() {}", "`u16: Bar`");
     ok("trait Bar {}\nimpl Bar for u16 {}\ntrait Tr { type A: Bar; }\nimpl Tr for u8 { type A = u16; }\nfn main() {}");
+}
+
+#[test]
+fn associated_equalities_infer_impl_parameters_in_source_types() {
+    let sample = "
+        trait Source { type Value; }
+        impl Source for () { type Value = bool; }
+        impl Source for bool { type Value = u8; }
+        trait Good {}
+        impl Good for u8 {}
+        trait Plain { type Item; }
+        impl<V: Good, U: Source<Value = V>, T: Source<Value = U>> Plain for [T; 1] {
+            type Item = V;
+        }
+        trait Select<K> { type Item; }
+        impl<T: Source<Value = U>, U> Select<()> for [T; 1] { type Item = U; }
+        impl<T: Source<Value = U>, U> Select<bool> for [T; 1] { type Item = (U,); }
+        trait Reject {}
+        impl<T: Source<Value = U>, U: Good> Reject for (T,) {}
+        fn needs<T: Reject>(_: T) {}
+    ";
+    let check = |main| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(&format!("{sample}{main}"));
+    let diagnostics = check("
+        fn main() {
+            let _: <[(); 1] as Plain>::Item = 42u8;
+            let _: <[(); 1] as Select<()>>::Item = true;
+            let _: <[(); 1] as Select<bool>>::Item = (false,);
+        }
+    ");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check("fn main() { needs(((),)); }");
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0277"), "{diagnostics:?}");
 }
 
 /// Sized (E0277) is not asked where rustc does not ask it: a `?Sized` parameter given `str` or a struct with an unsized
@@ -8623,6 +8821,41 @@ fn check_memo_sees_a_changed_impl_trait_result_bound() {
         }
         assert!(f(&s.check(&b)).iter().any(|d| d.0 == 5 && d.2.contains("lifetime may not live long enough")), "keep {keep}");
     }
+}
+
+#[test]
+fn patterns_and_attributes_are_validated_before_configuration() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let cases = [
+        ("#[cfg(any())]\nfn hidden((true) | false: bool) {}\nfn main() {}", 2, "function parameters require top-level or-patterns in parentheses"),
+        ("fn main() {\n    let | true = true;\n}", 2, "`let` bindings require top-level or-patterns in parentheses"),
+        ("fn main() {\n    match true { true |\n        if true => {}, _ => {} }\n}", 2, "a trailing `|` is not allowed in an or-pattern"),
+        ("struct S;\nfn main() {\n    let S { #[cfg(any())] .. } = S;\n}", 3, "expected identifier, found `..`"),
+        ("struct S { x: u8 }\nfn main() {\n    let _ = S { #[cfg(all())] ..S { x: 1 } };\n}", 3, "expected identifier, found `..`"),
+        ("fn main() {\n    let _ = [#[cfg(any())] ..];\n}", 2, "attributes are not allowed on range expressions starting with `..`"),
+        ("fn main() {\n    #[cfg(any())]\n}", 2, "expected statement after outer attribute"),
+        ("#[cfg(any())]\nfn hidden<T>() where <T>::Item: Copy {}\nfn main() {}", 2, "generic parameters on `where` clauses are reserved for future use"),
+    ];
+    for (source, line, message) in cases {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.first().map(|d| (d.line, d.msg.as_str())), Some((line, message)), "{source}\n{diagnostics:?}");
+    }
+
+    let valid = "
+        trait A { type Item; }
+        fn projection<T: A>() where <T as A>::Item: Copy {}
+        fn grouped((true | false): bool) {}
+        struct S { x: u8 }
+        fn main() {
+            let (true | false) = true;
+            for true | false in [true] {}
+            match true { | true | false => {} }
+            let S { #[cfg(any())] x, .. } = S { x: 1 };
+            grouped(false);
+        }
+    ";
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]

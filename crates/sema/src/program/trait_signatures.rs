@@ -61,6 +61,9 @@ impl Program {
             }) else { continue };
             let decl = &self.sigs[di as usize];
             let name = method_name(&self.names[di as usize]);
+            if let Some(error) = method_arity_mismatch(Some(line), tr, name, decl, method) {
+                return Err(error);
+            }
             let ntrait = self.trait_params.get(tr).map_or(0, Vec::len);
             let (Some(decl_own), Some(impl_own)) = (decl.generics.get(ntrait + 1..), method.generics.get(impl_params.len()..)) else { continue };
             if decl.generics.len().max(method.generics.len()) >= HOLE as usize {
@@ -70,12 +73,14 @@ impl Program {
             let declaration = self.item_of[di as usize].and_then(|i| sums.get(i as usize)).and_then(|s| s.fns.first()).map(|(_, sig)| sig);
             let decl_opaques = declaration.map_or(0, |sig| sig.argument_opaques as usize);
             if decl_own.len() != impl_own.len() {
-                let type_parameters = |generics: &[(String, Vec<String>)]| generics.iter().filter(|(_, bounds)| declared_const_param(bounds).is_none()).count();
-                if (decl_opaques != 0 || impl_opaques != 0) && method.has_body {
-                    let (expected, actual) = (type_parameters(decl_own), type_parameters(impl_own));
+                for (is_const, parameter_kind) in [(false, "type"), (true, "const")] {
+                    let count = |generics: &[(String, Vec<String>)]| {
+                        generics.iter().filter(|(_, bounds)| declared_const_param(bounds).is_some() == is_const).count()
+                    };
+                    let (expected, actual) = (count(decl_own), count(impl_own));
                     if expected != actual {
-                        let count = |n| if n == 1 { "type parameter" } else { "type parameters" };
-                        return Err(format!("{line}:1: \u{6}f\u{6}{kind} `{name}` has {actual} {} but its trait declaration has {expected} {} (E0049)", count(actual), count(expected)));
+                        let describe = |n| if n == 1 { "parameter" } else { "parameters" };
+                        return Err(format!("{line}:1: \u{6}f\u{6}{kind} `{name}` has {actual} {parameter_kind} {} but its trait declaration has {expected} {parameter_kind} {} (E0049)", describe(actual), describe(expected)));
                     }
                 }
                 continue;
@@ -90,7 +95,7 @@ impl Program {
             if mismatched_kind {
                 return Err(format!("{line}:1: \u{6}f\u{6}{kind} `{name}` has an incompatible generic parameter for trait `{tr}` (E0053)"));
             }
-            if decl.has_self != method.has_self || decl.params.len() != method.params.len() || !method.has_body {
+            if !method.has_body {
                 continue;
             }
             if impl_opaques != decl_opaques {
@@ -207,6 +212,19 @@ impl Program {
             _ => true,
         }
     }
+}
+
+pub(super) fn method_arity_mismatch(line: Option<usize>, tr: &str, method: &str, decl: &FnSig, implementation: &FnSig) -> Option<String> {
+    let position = |part| line.map_or_else(String::new, |line| format!("{line}:1: \u{6}{part}\u{6}"));
+    if decl.has_self != implementation.has_self {
+        let receiver = if implementation.has_self { implementation } else { decl };
+        return Some(super::receiver_mismatch(&position("f"), method, receiver, implementation.has_self));
+    }
+    let (expected, actual) = (decl.params.len(), implementation.params.len());
+    (expected != actual).then(|| {
+        let count = if actual == 1 { "parameter" } else { "parameters" };
+        format!("{}method `{method}` has {actual} {count} but the declaration in trait `{tr}::{method}` has {expected} (E0050)", position("parameters"))
+    })
 }
 
 fn trait_name(name: &str) -> &str {

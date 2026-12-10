@@ -4084,6 +4084,7 @@ check-pass	impl-trait/in-trait/early.rs
 compile-fail	impl-trait/in-trait/ensure-rpitits-are-created-before-freezing.rs
 check-pass	impl-trait/in-trait/expeced-refree-to-map-to-reearlybound-ice-108580.rs
 compile-fail	impl-trait/in-trait/gat-outlives.rs
+compile-fail	impl-trait/in-trait/generics-mismatch.rs
 check-pass	impl-trait/in-trait/issue-102301.rs
 check-pass	impl-trait/in-trait/late-bound-in-object-assocty.rs
 check-pass	impl-trait/in-trait/lifetime-in-associated-trait-bound.rs
@@ -6335,9 +6336,11 @@ check-pass	or-patterns/consistent-bindings.rs
 compile-fail	or-patterns/exhaustiveness-non-exhaustive.rs
 check-pass	or-patterns/exhaustiveness-pass.rs
 compile-fail	or-patterns/exhaustiveness-unreachable-pattern.rs
+compile-fail	or-patterns/fn-param-wrap-parens.rs
 run-pass	or-patterns/for-loop.rs
 run-pass	or-patterns/if-let-while-let.rs
 compile-fail	or-patterns/inconsistent-modes.rs
+compile-fail	or-patterns/issue-64879-trailing-before-guard.rs
 check-pass	or-patterns/issue-67514-irrefutable-param.rs
 check-pass	or-patterns/issue-68785-irrefutable-param-with-at.rs
 compile-fail	or-patterns/issue-69875-should-have-been-expanded-earlier-non-exhaustive.rs
@@ -6433,8 +6436,10 @@ compile-fail	parser/attribute/attr-bad-meta-3.rs
 compile-fail	parser/attribute/attr-bad-meta-4.rs
 compile-fail	parser/attribute/attr-bad-meta.rs
 compile-fail	parser/attribute/attr-before-eof.rs
+compile-fail	parser/attribute/attr-dangling-in-fn.rs
 compile-fail	parser/attribute/attr-dangling-in-mod.rs
 compile-fail	parser/attribute/attr-incomplete.rs
+compile-fail	parser/attribute/attr-pat-struct-rest.rs
 compile-fail	parser/attribute/attr-stmt-expr-attr-bad.rs
 compile-fail	parser/attribute/attr-with-a-semicolon.rs
 compile-fail	parser/attribute/attribute-with-no-generics-in-parameter-list.rs
@@ -6449,6 +6454,7 @@ compile-fail	parser/bad-match.rs
 compile-fail	parser/bad-name.rs
 compile-fail	parser/bad-pointer-type.rs
 compile-fail	parser/bad-recover-kw-after-impl.rs
+check-pass	parser/bad-recover-ty-after-impl.rs
 compile-fail	parser/bad-struct-following-where.rs
 compile-fail	parser/bad-value-ident-false.rs
 compile-fail	parser/bad-value-ident-true.rs
@@ -7204,6 +7210,7 @@ check-pass	parser/variadic-ffi-syntactic-pass.rs
 compile-fail	parser/virtual-structs.rs
 compile-fail	parser/visibility-before-close-brace-issue-160171.rs
 compile-fail	parser/where-clauses-no-bounds-or-predicates.rs
+compile-fail	parser/where_with_bound.rs
 compile-fail	parser/while-if-let-without-body.rs
 compile-fail	parser/wrong-escape-of-curly-braces.rs
 compile-fail	pattern/array-length-mismatch-13482.rs
@@ -7890,9 +7897,11 @@ compile-fail	resolve/issue-107563-ambiguous-glob-reexports.rs
 compile-fail	resolve/issue-109250.rs
 compile-fail	resolve/issue-111312.rs
 compile-fail	resolve/issue-111727.rs
+compile-fail	resolve/issue-112472-multi-generics-suggestion.rs
 check-pass	resolve/issue-114433-invalid-unused-qualifications-suggestion.rs
 compile-fail	resolve/issue-117920.rs
 compile-fail	resolve/issue-118295.rs
+compile-fail	resolve/issue-120559.rs
 compile-fail	resolve/issue-12796.rs
 compile-fail	resolve/issue-14254.rs
 compile-fail	resolve/issue-16058.rs
@@ -8398,6 +8407,7 @@ compile-fail	span/issue-29106.rs
 compile-fail	span/issue-29595.rs
 compile-fail	span/issue-33884.rs
 compile-fail	span/issue-34264.rs
+compile-fail	span/issue-35987.rs
 compile-fail	span/issue-36537.rs
 compile-fail	span/issue-39018.rs
 compile-fail	span/issue-39698.rs
@@ -9168,11 +9178,14 @@ compile-fail	traits/ambiguous-where-bounds-differ-by-lifetime.rs
 run-pass	traits/anon-static-method.rs
 compile-fail	traits/as-struct-constructor.rs
 run-pass	traits/assignability-trait.rs
+compile-fail	traits/assoc-type-in-superbad.rs
 run-pass	traits/assoc-type-in-supertrait.rs
 compile-fail	traits/associated-item-unsatisfied-trait-bounds.rs
 compile-fail	traits/associated_type_bound/116464-invalid-assoc-type-suggestion-in-trait-impl.rs
 compile-fail	traits/associated_type_bound/assoc-type-bounds-with-the-same-name-with-lacking-generic-arg-148121.rs
+compile-fail	traits/associated_type_bound/assoc-type-maybe-trait-147356.rs
 check-pass	traits/associated_type_bound/assoc-type-via-another-trait-issue-19479.rs
+compile-fail	traits/associated_type_bound/assoc_type_bound_with_struct.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-1.rs
 run-pass	traits/associated_type_bound/check-trait-object-bounds-2-ok.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-2.rs
@@ -9292,6 +9305,7 @@ compile-fail	traits/impl-1.rs
 run-pass	traits/impl-2.rs
 compile-fail	traits/impl-bounds-checking.rs
 compile-fail	traits/impl-can-not-have-untraitful-items.rs
+compile-fail	traits/impl-different-num-params.rs
 check-pass	traits/impl-evaluation-order.rs
 compile-fail	traits/impl-for-module.rs
 run-pass	traits/impl-implicit-trait.rs
@@ -9495,6 +9509,7 @@ check-pass	traits/stack-error-order-dependence.rs
 compile-fail	traits/static-method-generic-inference.rs
 run-pass	traits/static-method-overwriting.rs
 run-pass	traits/static-outlives-a-where-clause.rs
+compile-fail	traits/staticness-mismatch.rs
 compile-fail	traits/suggest-dereferences/deref-argument.rs
 compile-fail	traits/suggest-dereferences/invalid-suggest-deref-issue-127590.rs
 compile-fail	traits/suggest-dereferences/issue-39029.rs
@@ -9518,6 +9533,7 @@ run-pass	traits/trait-implementation-for-primitive-type-5280.rs
 run-pass	traits/trait-implementation-for-usize-5321.rs
 check-pass	traits/trait-implementation-generic-access-6898.rs
 run-pass	traits/trait-implementation-restriction-5988.rs
+compile-fail	traits/trait-method-signature-mismatch.rs
 compile-fail	traits/trait-object-destructure.rs
 check-pass	traits/trait-object-lifetime-bounds-57156.rs
 run-pass	traits/trait-object-lifetime-bounds-7563.rs

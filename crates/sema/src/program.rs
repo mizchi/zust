@@ -5275,18 +5275,10 @@ impl Program {
                 if !matches!(tr.as_str(), "Display" | "Debug") {
                     if let Some(mi) = p.method(*sid, m).filter(|&mi| p.sigs[mi as usize].impl_trait.as_deref() == Some(tr.as_str()) && mi != d) {
                         let (ds, ms) = (&p.sigs[d as usize], &p.sigs[mi as usize]);
-                        let line = || p.item_of[mi as usize].map_or(String::new(), |ii| format!("{}:1: ", items[ii as usize].line));
-                        // (E0185 / E0186: a receiver on one side only)
-                        if ds.has_self != ms.has_self {
-                            return Err(receiver_mismatch(&line(), m, if ms.has_self { ms } else { ds }, ms.has_self));
-                        }
-                        if ds.params.len() != ms.params.len() && ds.has_self == ms.has_self {
-                            return Err(format!(
-                                "{}method `{m}` has {} parameters but the declaration in trait `{tr}::{m}` has {} (E0050)",
-                                line(),
-                                ms.params.len(),
-                                ds.params.len()
-                            ));
+                        let item_line = p.item_of[mi as usize].map(|ii| items[ii as usize].line);
+                        let line = || item_line.map_or(String::new(), |line| format!("{line}:1: "));
+                        if let Some(error) = trait_signatures::method_arity_mismatch(item_line, tr, m, ds, ms) {
+                            return Err(error);
                         }
                         let kind = |prog: &Program, t: Ty| match t {
                             Ty::Ref(false, _) => 1,
@@ -14632,7 +14624,15 @@ impl Program {
             if !crate::traits::mtch(self, a.self_ty, t, &mut sol, false, 0) || !ta.iter().zip(args).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0)) {
                 continue;
             }
-            let full: Vec<Ty> = sol.iter().copied().collect::<Option<Vec<Ty>>>()?;
+            let Some(full) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
+                // Matching the trait reference can leave impl parameters to its where-clause equalities.
+                return if !unique {
+                    self.infer_open_associated_type(t, name, tr, Some(args))
+                        .filter(|&value| found.is_none_or(|earlier| earlier == value))
+                } else {
+                    None
+                };
+            };
             let v = self.subst(a.value, &full);
             if found.is_some_and(|f| unique || f != v) {
                 return None;
@@ -14798,8 +14798,18 @@ impl Program {
         if !self.assoc_iter_item_bounds.is_empty() {
             self.solve_iterator_item(a, &mut sol);
         }
-        let args = sol.iter().copied().collect::<Option<Vec<Ty>>>()?;
+        let Some(args) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
+            return self.infer_open_associated_type(t, name, tr, None);
+        };
         Some(self.subst(a.value, &args))
+    }
+
+    /// A matching impl's remaining parameters can be determined by associated type equalities.
+    fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
+        if !self.tdb.user.contains(tr) || self.tdb.lt_traits.contains(tr) {
+            return None;
+        }
+        self.tdb.normalize_with_args(self, t, name, Some(tr), args)
     }
 
     /// How many traits' impls give an associated type of the name
@@ -14943,7 +14953,7 @@ impl Program {
                 }
             }
         }
-        qualified.or_else(|| self.assoc_of0(t, name, std_impls)).or_else(|| {
+        qualified.or_else(|| self.assoc_of0(t, name, tr, std_impls)).or_else(|| {
             if tr.is_some_and(|tr| tr != "__Flat") {
                 return None;
             }
@@ -15005,7 +15015,7 @@ impl Program {
         found
     }
 
-    fn assoc_of0(&self, t: Ty, name: &str, std_impls: bool) -> Option<Ty> {
+    fn assoc_of0(&self, t: Ty, name: &str, tr: Option<&str>, std_impls: bool) -> Option<Ty> {
         // (`#targs:Tr#Assoc` of `(S, A..)`: the projection `<S as Tr<A..>>::Assoc` that kept its trait's arguments
         // (resolve_with), now known: the impl whose self type and arguments match)
         if let Some(rest) = name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
@@ -15111,6 +15121,11 @@ impl Program {
                     // name that parameter)
                     if let Some(v) = self.assoc_open_value(a, &sol) {
                         return Some(v);
+                    }
+                    if let Some(tr) = tr.and_then(|path| path.rsplit("::").next()).filter(|&tr| tr == a.trait_name)
+                        && let Some(value) = self.infer_open_associated_type(t, name, tr, None)
+                    {
+                        return Some(value);
                     }
                     continue;
                 };
