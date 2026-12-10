@@ -4178,6 +4178,12 @@ impl Cx<'_> {
                 (Proj::Index, Ty::Array(i, _) | Ty::Slice(i)) => *i,
                 // (an element of the prelude's `Vec` / `VecDeque`, which index to their element)
                 (Proj::Index, Ty::Struct(sid)) if matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "Vec" | "VecDeque") => *self.prog.structs[sid as usize].args.first()?,
+                // (a variant's field, `Some::0` of a pattern's binding (`if let Some(ref mut x) = t.o`))
+                (Proj::Field(f), Ty::Struct(sid)) if f.contains("::") => {
+                    let (v, name) = f.rsplit_once("::")?;
+                    let def = &self.prog.structs[sid as usize];
+                    def.variants.iter().find(|x| x.name == v)?.fields.iter().find(|x| x.0 == name)?.1
+                }
                 (Proj::Field(f), Ty::Struct(sid)) => self.prog.field(sid, f)?.0,
                 _ => return None,
             };

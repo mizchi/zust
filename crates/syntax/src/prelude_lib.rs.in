@@ -3769,6 +3769,10 @@ impl String {
     pub fn as_bytes(&self) -> &[u8] {
         self.vec.as_slice()
     }
+    /// (`str::as_ptr` through the deref: the first byte of the buffer)
+    pub fn as_ptr(&self) -> *const u8 {
+        self.vec.as_slice().as_ptr()
+    }
     pub fn insert<G>(&mut self, idx: usize, c: char) {
         let mut t = String::new();
         t.push(c);
@@ -6214,6 +6218,25 @@ impl DebugTuple {
     }
     pub fn finish(&mut self) -> Result<(), __FmtError> {
         __exr_dbg_end::<()>(unsafe { &mut *self.f }, self.n, self.kind, false);
+        Ok(())
+    }
+    pub fn finish_non_exhaustive(&mut self) -> Result<(), __FmtError> {
+        let f = unsafe { &mut *self.f };
+        // (std's: `Name(..)` with no fields, in `{:#?}` too; a pretty one's `..` has no comma after it)
+        if self.n == 0 {
+            if f.alt {
+                f.indent -= 1;
+                f.buf.pop_byte();
+            }
+            f.buf.push_str(if self.kind == 1 { "..)" } else if self.kind == 2 { "..]" } else { "..}" });
+            return Ok(());
+        }
+        __exr_dbg_item::<()>(f, self.n, "");
+        f.buf.push_str("..");
+        if f.alt {
+            f.buf.push('\n');
+        }
+        __exr_dbg_end::<()>(f, self.n + 1, self.kind, false);
         Ok(())
     }
 }
@@ -10794,6 +10817,10 @@ impl CStr {
             i += 1;
         }
         Err(FromBytesUntilNulError(()))
+    }
+    /// The bytes, whose only zero the caller says is the last byte
+    pub unsafe fn from_bytes_with_nul_unchecked(b: &[u8]) -> &CStr {
+        __exr_cstr_borrow(b)
     }
     /// Borrow the C string at p, through its terminating zero.
     pub unsafe fn from_ptr<'a>(p: *const i8) -> &'a CStr {

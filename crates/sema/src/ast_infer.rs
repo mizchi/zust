@@ -193,6 +193,11 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
     )
 }
 
+/// An operator trait's method by name, with its one operand (`Add::add` .. `Shr::shr`)
+fn op_trait_method(n: &str, args: usize) -> bool {
+    args == 1 && matches!(n, "add" | "sub" | "mul" | "div" | "rem" | "bitand" | "bitor" | "bitxor" | "shl" | "shr")
+}
+
 /// A raw pointer's inherent methods that the code generator lowers itself (p4_methods): they come before a trait's
 /// method of the name, as rustc's inherent methods do
 fn raw_ptr_method(n: &str) -> bool {
@@ -6272,7 +6277,7 @@ impl Inf<'_> {
                     }
                 }
             }
-            if self.resolve(rv).is_none() && !is_builtin_scalar_method(n) && !matches!(n, "min" | "max" | "len" | "is_empty") {
+            if self.resolve(rv).is_none() && !is_builtin_scalar_method(n) && !matches!(n, "min" | "max" | "len" | "is_empty") && !op_trait_method(n, avs.len()) {
                 return self.var();
             }
             return self.scalar_method(n, tf, args, r, rv, avs);
@@ -7111,6 +7116,15 @@ impl Inf<'_> {
                 self.option_of(rv)
             }
             "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => self.known(Ty::U32),
+            // (an operator trait's method on a number, which the code generator makes the operator: the number's own
+            // type, its operand too but a shift's, `h.bitxor(i).wrapping_mul(K)` (rustc-hash))
+            "shl" | "shr" if avs.len() == 1 => rv,
+            _ if op_trait_method(name, avs.len()) => {
+                for a in avs {
+                    self.unify(a, rv);
+                }
+                rv
+            }
             "abs_diff" => self.var(),
             // (受け手の型がまだ分からない `c.len()` (chunks の要素など) も usize)
             "len" => self.known(Ty::Usize),
