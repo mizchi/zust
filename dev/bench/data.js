@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796903502453,
+  "lastUpdate": 1796903510046,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -254836,6 +254836,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 255.52,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "778602a47c1cdb60b9a7d82ec6c8544c7cf5b65f",
+          "message": "Diagnose ambiguous and cyclic associated type projections (#1673)\n\n* Diagnose ambiguous and cyclic associated type projections\n\n* Avoid reparsing projections with a single known source\n\n* Keep trait arguments when probing shorthand projections\n\n* Keep projection candidate traversal compatible with the parser",
+          "timestamp": "2026-12-10T20:41:13+09:00",
+          "tree_id": "c54ec61cecb52b58d6bb181954a61a65ba36320e",
+          "url": "https://github.com/mizchi/zust/commit/778602a47c1cdb60b9a7d82ec6c8544c7cf5b65f"
+        },
+        "date": 1796903509001,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.071,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.66,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.924,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 33.789,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 9.71,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.86,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.163,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 470.691,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 263.254,
             "unit": "MiB"
           }
         ]
