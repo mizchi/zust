@@ -1012,6 +1012,10 @@ pub struct Program {
     pub future_imports: Vec<crate::lexer::UseScope>,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
+    /// The item indices of declared must-use types and function-level lint exemptions.
+    pub must_use_type_items: Vec<u32>,
+    pub allow_unused_must_use_items: Vec<u32>,
+    pub must_use_traits: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
     /// self) }`): a local that calls one is kept in memory, and the method gets its address
     pub prim_mut_methods: HashSet<String>,
@@ -2920,6 +2924,9 @@ impl Program {
             const_transmute_lints: vec![],
             future_imports: vec![],
             must_use_fns: vec![],
+            must_use_type_items: Default::default(),
+            allow_unused_must_use_items: Default::default(),
+            must_use_traits: vec![],
             prim_mut_methods: HashSet::default(),
             primitive_binary_operators: Vec::new(),
             opt: false,
