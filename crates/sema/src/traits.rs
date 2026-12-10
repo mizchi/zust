@@ -740,37 +740,51 @@ impl TraitDb {
                 _ => false,
             }
         };
-        let given: Vec<_> = p.structs[sid as usize].placeholder.as_ref()?.iter()
+        let bounds = p.structs[sid as usize].placeholder.as_ref()?;
+        let given: Vec<_> = bounds.iter()
             .filter(|text| !text.contains('\''))
             .filter_map(|text| pred_of(p, t, text, &caller_names))
             .filter(same_trait).collect();
-        if given.is_empty() || given.iter().any(|pred| !pred.eqs_read) {
-            return None;
-        }
-        for (name, wanted) in goal.eqs {
-            let want = p.subst(wanted, args);
+        let given_read = !given.is_empty() && given.iter().all(|pred| pred.eqs_read);
+        let inherited = self.user.contains(&goal.tr) && (self.assoc_supers.contains_key(&goal.tr)
+            || bounds.iter().any(|bound| self.assoc_supers.contains_key(trait_name(bound))));
+        let inherited_args = goal.args.as_ref().filter(|_| inherited)
+            .map(|args_of_goal| args_of_goal.iter().map(|&arg| p.subst(arg, args)).collect::<Vec<_>>());
+        let projection = |name| format!("<{} as {}>::{name}", display_ty(p, t), goal.tr);
+        for (name, wanted) in &goal.eqs {
+            let want = p.subst(*wanted, args);
             if p.has_param(want) || p.names_placeholder(want, 0) {
                 continue;
             }
-            let mut values = given.iter().flat_map(|pred| pred.eqs.iter())
-                .filter(|(member, _)| *member == name).map(|(_, ty)| p.subst(*ty, &caller_args));
-            let found = if let Some(ty) = values.next() {
-                if values.any(|other| other != ty) || p.has_param(ty) || p.names_placeholder(ty, 0) {
+            let mut values = given.iter().filter(|_| given_read).flat_map(|pred| pred.eqs.iter())
+                .filter(|(member, _)| member == name).map(|(_, ty)| p.subst(*ty, &caller_args));
+            if let Some(found) = values.next() {
+                if found != want && !p.has_param(found) && !p.names_placeholder(found, 0) && values.all(|other| other == found) {
+                    return Some((projection(name), found, want));
+                }
+                continue;
+            }
+            if let Some(args) = inherited_args.as_deref().filter(|_| ground(p, want, 0)) {
+                let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+                if let Some((owner, owner_args)) = cx.binding_trait(t, name, &goal.tr, args)
+                    && let Some(found) = cx.assumed_binding(t, name, (owner, &owner_args), bounds, (&caller_names, &caller_args))
+                {
+                    if found != want {
+                        let projection = BindingOwner::Inherited(owner, owner_args).projection(p, t, name);
+                        return Some((projection, found, want));
+                    }
                     continue;
                 }
-                ty
-            } else {
-                let Some(assoc) = p.assoc_placeholder(sid, &name).filter(|&id| p.assoc_placeholder_closed(id)) else {
-                    continue;
-                };
-                let Some((_, qualified, _)) = p.assoc_placeholder_of(assoc) else { continue };
-                if !pred_of(p, t, &qualified, &caller_names).is_some_and(|pred| same_trait(&pred)) {
-                    continue;
-                }
-                Ty::Struct(assoc)
+            }
+            if !given_read {
+                continue;
+            }
+            let Some(assoc) = p.assoc_placeholder(sid, name).filter(|&id| p.assoc_placeholder_closed(id)) else {
+                continue;
             };
-            if found != want {
-                return Some((format!("<{} as {}>::{name}", display_ty(p, t), goal.tr), found, want));
+            let Some((_, qualified, _)) = p.assoc_placeholder_of(assoc) else { continue };
+            if pred_of(p, t, &qualified, &caller_names).is_some_and(|pred| same_trait(&pred)) && Ty::Struct(assoc) != want {
+                return Some((projection(name), Ty::Struct(assoc), want));
             }
         }
         None
@@ -2494,17 +2508,80 @@ impl Cx<'_> {
         Some((value, BindingOwner::Inherited(owner, args)))
     }
 
+    fn declares_binding(&self, tr: &str, member: &str) -> bool {
+        let key = (tr.to_string(), member.to_string());
+        self.p.assoc_bounds.contains_key(&key) || self.db.default_assoc_types.contains(&key)
+    }
+
+    fn binding_trait<'a>(&'a self, subject: Ty, member: &str, tr: &'a str, args: &[Ty]) -> Option<(&'a str, Vec<Ty>)> {
+        if !self.declares_binding(tr, member) {
+            return self.inherited_binding_owner(subject, member, tr, Some(args));
+        }
+        let mut args = args.to_vec();
+        self.p.fill_trait_type_defaults(tr, subject, &mut args).ok()?;
+        (args.len() == self.p.trait_parameters(tr).len() && args.iter().all(|&arg| ground(self.p, arg, 0)))
+            .then_some((tr, args))
+    }
+
+    /// A projection equality supplied by the caller's parameter bounds, including equalities in
+    /// instantiated supertrait predicates. Compare the declaring trait and its full argument list.
+    fn assumed_binding(
+        &self, subject: Ty, member: &str, required: (&str, &[Ty]), bounds: &[String], caller: Substitution<'_>,
+    ) -> Option<Ty> {
+        let predicates = |bound: &str, (names, args): Substitution<'_>| {
+            if bound.contains('\'') || !self.db.user.contains(trait_name(bound)) {
+                return None;
+            }
+            let mut pred = pred_of(self.p, subject, bound, names)?;
+            let mut actual = pred.args.take()?;
+            for arg in &mut actual {
+                *arg = self.p.subst(*arg, args);
+            }
+            self.p.fill_trait_type_defaults(&pred.tr, subject, &mut actual).ok()?;
+            if actual.len() != self.p.trait_parameters(&pred.tr).len() || actual.iter().any(|&arg| !ground(self.p, arg, 0)) {
+                return None;
+            }
+            for (_, ty) in &mut pred.eqs {
+                *ty = self.p.subst(*ty, args);
+            }
+            Some((pred, actual))
+        };
+        let mut pending: Vec<_> = bounds.iter().filter_map(|bound| predicates(bound, caller)).collect();
+        let mut visited = FxSet::default();
+        let mut found = None;
+        while let Some((pred, args)) = pending.pop() {
+            if pending.len() + visited.len() >= 64 {
+                return None;
+            }
+            if pred.eqs_read && pred.eqs.iter().any(|(name, _)| name == member)
+                && self.binding_trait(subject, member, &pred.tr, &args).is_some_and(|(tr, args)| (tr, args.as_slice()) == required)
+            {
+                for (_, ty) in pred.eqs.into_iter().filter(|(name, _)| name == member) {
+                    if !ground(self.p, ty, 0) || self.p.names_placeholder(ty, 0) || found.is_some_and(|old| old != ty) {
+                        return None;
+                    }
+                    found = Some(ty);
+                }
+            }
+            if !visited.insert((pred.tr.clone(), args.clone())) {
+                continue;
+            }
+            let Some(supers) = self.db.assoc_supers.get(&pred.tr) else { continue };
+            let names: Vec<_> = self.p.trait_parameters(&pred.tr).iter().map(String::as_str).chain(["Self"]).collect();
+            let mut values = args;
+            values.push(subject);
+            pending.extend(supers.iter().filter_map(|bound| predicates(bound, (&names, &values))));
+        }
+        found
+    }
+
     fn inherited_binding_owner<'a>(
         &'a self, subject: Ty, member: &str, root: &'a str, args: Option<&[Ty]>,
     ) -> Option<(&'a str, Vec<Ty>)> {
         if self.norm_depth > 8 || !self.db.assoc_supers.contains_key(root) || !ground(self.p, subject, 0) {
             return None;
         }
-        let declares = |name: &str| {
-            let key = (name.to_string(), member.to_string());
-            self.p.assoc_bounds.contains_key(&key) || self.db.default_assoc_types.contains(&key)
-        };
-        if declares(root) {
+        if self.declares_binding(root, member) {
             return None;
         }
         let mut args = args.or_else(|| self.p.trait_parameters(root).is_empty().then_some(&[][..]))?.to_vec();
@@ -2521,7 +2598,7 @@ impl Cx<'_> {
             {
                 return None;
             }
-            if name != root && declares(name) {
+            if name != root && self.declares_binding(name, member) {
                 if owner.is_some() {
                     return None;
                 }
