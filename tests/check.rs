@@ -881,6 +881,39 @@ fn associated_type_of_an_unbounded_parameter_is_rejected() {
 }
 
 #[test]
+fn shorthand_projection_requires_a_unique_associated_type() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "trait A { type Item; }\ntrait B { type Item; }\n";
+    for source in [
+        format!("{declarations}fn f<T: A>(_: T::Item) where T: B {{}}\nfn main() {{}}"),
+        format!("{declarations}struct Wrap<T>(T);\nimpl<T: A> Wrap<T> {{\n    fn f(_: <T>::Item) where T: B {{}}\n}}\nfn main() {{}}"),
+        format!("{declarations}trait Both: A + B {{}}\nfn f<T: Both>(_: T::Item) {{}}\nfn main() {{}}"),
+        "trait A<P> { type Item; }\nfn f<T: A<u8> + A<u16>>(_: T::Item) {}\nfn main() {}".into(),
+    ] {
+        let errors = check(&source);
+        assert!(errors.iter().any(|d| d.msg.contains("ambiguous associated type `Item` in bounds of `T` (E0221)")), "{source}\n{errors:?}");
+    }
+    let qualified = format!("{declarations}fn f<T: A + B>(_: <T as A>::Item) {{}}\nfn main() {{}}");
+    let shared = "trait Base { type Item; }\ntrait Left: Base {}\ntrait Right: Base {}\nfn f<T: Left + Right>(_: T::Item) {}\nfn main() {}";
+    let equivalent_arguments = "type Byte = u8;\ntrait A<P> { type Item; }\nfn f<T: A<Byte> + A<u8>>(_: T::Item) {}\nfn main() {}";
+    for source in [qualified.as_str(), shared, equivalent_arguments] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn shorthand_projection_in_supertrait_arguments_reports_cycles() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Parent<T> { type Item; }\ntrait Child: Parent<Self::Item> {}\nfn main() {}";
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("cycle detected when computing the super traits of `Child` with associated type name `Item` (E0391)")), "{errors:?}");
+    let source = "trait Parent<T> { type Item; }\ntrait Child: Parent<<Self as Child>::Item> { type Item; }\nfn main() {}";
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn trait_object_alias_needs_indirection_in_a_return_type() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let errors = check("type Output = dyn std::fmt::Debug;\nfn f() ->\n    Output { loop {} }\nfn main() {}\n");

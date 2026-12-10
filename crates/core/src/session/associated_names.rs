@@ -30,7 +30,13 @@ fn unqualified(path: &Path) -> bool {
 }
 
 fn self_path(ty: &Ty) -> bool {
-    matches!(ty, Ty::Path(None, path) if unqualified(path) && path.segs[0].name == "Self")
+    parameter_name(ty) == Some("Self")
+}
+
+fn parameter_name(ty: &Ty) -> Option<&str> {
+    let Ty::Path(None, path) = ty else { return None };
+    let [seg] = path.segs.as_slice() else { return None };
+    (!path.global && seg.args.is_empty() && seg.fn_args.is_none()).then_some(&seg.name)
 }
 
 struct TraitDecl {
@@ -40,14 +46,32 @@ struct TraitDecl {
 }
 
 struct Check<'s> {
+    prog: &'s crate::program::Program,
     src: &'s str,
     items: &'s [SrcItem],
     sums: &'s [Summary],
     traits: FxMap<&'s str, Option<TraitDecl>>,
+    shadowing: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    owner: Option<&'a str>,
+    enclosing: &'a [(String, Vec<String>)],
+    generics: Option<&'a Generics>,
+    check_self: bool,
+    trait_header: bool,
+    supertrait: Option<(&'a Path, bool)>,
+}
+
+impl Scope<'_> {
+    fn without_self_diagnostic(self) -> Self {
+        Self { check_self: false, ..self }
+    }
 }
 
 impl<'s> Check<'s> {
-    fn from_items(src: &'s str, items: &'s [SrcItem], sums: &'s [Summary]) -> Self {
+    fn from_items(prog: &'s crate::program::Program, src: &'s str, items: &'s [SrcItem], sums: &'s [Summary], shadowing: bool) -> Self {
         let mut traits = FxMap::default();
         for (header, sm) in sums.iter().enumerate() {
             let Some(name) = sm.trait_decl.as_deref() else {
@@ -65,7 +89,7 @@ impl<'s> Check<'s> {
                 decl.members_at.push(i);
             }
         }
-        Self { src, items, sums, traits }
+        Self { prog, src, items, sums, traits, shadowing }
     }
 
     fn read_trait(&self, decl: &TraitDecl) -> Option<TraitMembers> {
@@ -200,7 +224,102 @@ impl<'s> Check<'s> {
             && self.has_member(&last.name, member, types_only, &mut FxSet::default()) == Some(false)
     }
 
-    fn bound(&self, bound: &Bound, owner: Option<&str>, check_self: bool) -> Found {
+    fn multiple_owners<'a>(
+        &'a self,
+        tr: &'a str,
+        standard: bool,
+        member: &str,
+        walked: &mut FxSet<(bool, &'a str)>,
+        found: &mut bool,
+    ) -> bool {
+        let local = (!standard).then(|| self.traits.get(tr)).flatten();
+        if !walked.insert((local.is_none(), tr)) {
+            return false;
+        }
+        let mut visit = |defines: bool, supers: &mut dyn Iterator<Item = &'a str>| {
+            if defines && std::mem::replace(found, true) {
+                return true;
+            }
+            for parent in supers {
+                let std_name = parent.strip_prefix("std::");
+                if self.multiple_owners(std_name.unwrap_or(parent), std_name.is_some(), member, walked, found) {
+                    return true;
+                }
+            }
+            false
+        };
+        if let Some(decl) = local {
+            let Some(decl) = decl else { return false };
+            let Some(members) = decl.members.get_or_init(|| self.read_trait(decl)) else { return false };
+            visit(members.types.iter().any(|name| name.trim_start_matches("r#") == member), &mut members.supers.iter().map(String::as_str))
+        } else if let Some((types, supers)) = standard_members(tr) {
+            visit(types.contains(&member), &mut supers.iter().copied())
+        } else {
+            false
+        }
+    }
+
+    fn ambiguous(&self, scope: Scope<'_>, parameter: &str, member: &str) -> bool {
+        if self.shadowing {
+            return false;
+        }
+        let member = member.trim_start_matches("r#");
+        let enclosing = scope.enclosing.iter().filter(|(name, _)| name == parameter);
+        let declared = scope.generics.into_iter().flat_map(|g| g.params.iter()).filter_map(|p| match p {
+            GParam::Ty(name, bounds, _) if name == parameter => Some(bounds),
+            _ => None,
+        });
+        let predicates = scope.generics.into_iter().flat_map(|g| &g.preds)
+            .filter_map(|(ty, bounds)| (parameter_name(ty) == Some(parameter)).then_some(bounds));
+        let direct_owner = scope.owner.filter(|_| parameter == "Self");
+        if direct_owner.is_none() && enclosing.clone().next().is_none() && declared.clone().next().is_none() {
+            return false;
+        }
+        let parsed = declared.chain(predicates).flatten().filter_map(|bound| {
+            let Bound::Trait(false, path) = bound else { return None };
+            let standard = standard_path(&path.segs);
+            if !standard && !unqualified(path) && !matches!(path.segs.as_slice(), [head, _] if head.name == "self" || head.name == "crate") {
+                return None;
+            }
+            let seg = path.segs.last()?;
+            Some((seg.name.as_str(), standard, seg.text.as_str()))
+        });
+        let inherited = enclosing.flat_map(|(_, bounds)| bounds).map(|bound| {
+            let tr = bound.split(['<', '(']).next().unwrap_or(bound).trim();
+            let standard = tr.strip_prefix("std::").or_else(|| tr.strip_prefix("core::"));
+            (standard.unwrap_or(tr), standard.is_some(), bound.as_str())
+        });
+        let roots = direct_owner.into_iter().map(|tr| (tr, false, tr)).chain(parsed).chain(inherited);
+        let mut walked = FxSet::default();
+        let mut found = false;
+        let mut generic_roots = FxMap::<(bool, &str), &str>::default();
+        for (tr, standard, written) in roots {
+            if self.multiple_owners(tr, standard, member, &mut walked, &mut found) {
+                return true;
+            }
+            if !written.contains('<') || !self.prog.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned())) {
+                continue;
+            }
+            let Some(earlier) = generic_roots.get(&(standard, tr)) else {
+                generic_roots.insert((standard, tr), written);
+                continue;
+            };
+            if *earlier == written {
+                continue;
+            }
+            // Compare resolved trait arguments so a type alias does not create a second candidate.
+            let args = |bound| {
+                let (_, types) = crate::ast_summary::bound_args(bound)?;
+                types.iter().map(|ty| self.prog.resolve_g(ty, &[]).ok().filter(|&ty| !self.prog.has_param(ty))).collect::<Option<Vec<_>>>()
+            };
+            if let (Some(a), Some(b)) = (args(earlier), args(written)) && a.len() == b.len() && a != b {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn bound(&self, bound: &Bound, scope: Scope<'_>) -> Found {
         let Bound::Trait(_, path) = bound else {
             return None;
         };
@@ -219,30 +338,60 @@ impl<'s> Check<'s> {
                 }
             }
         }
-        self.path_args(path, owner, check_self)
+        self.path_args(path, scope)
     }
 
-    fn path_args(&self, path: &Path, owner: Option<&str>, check_self: bool) -> Found {
+    fn supertrait_bound(&self, bound: &Bound, scope: Scope<'_>, header: bool) -> Found {
+        let Bound::Trait(false, path) = bound else { return self.bound(bound, scope) };
+        self.bound(bound, Scope { supertrait: Some((path, header)), ..scope })
+    }
+
+    fn path_args(&self, path: &Path, scope: Scope<'_>) -> Found {
         path.segs.iter().find_map(|seg| {
             seg.args
                 .iter()
                 .find_map(|arg| match arg {
-                    GArg::Ty(t) | GArg::Bind(_, t) => self.ty(t, owner, check_self),
+                    GArg::Ty(t) | GArg::Bind(_, t) => self.ty(t, scope),
                     _ => None,
                 })
                 .or_else(|| {
                     seg.fn_args.as_ref().and_then(|(args, ret)| {
                         args.iter()
                             .chain(ret.iter().map(Box::as_ref))
-                            .find_map(|t| self.ty(t, owner, check_self))
+                            .find_map(|t| self.ty(t, scope))
                     })
                 })
         })
     }
 
-    fn ty(&self, ty: &Ty, owner: Option<&str>, check_self: bool) -> Found {
+    fn ty(&self, ty: &Ty, scope: Scope<'_>) -> Found {
         match ty {
             Ty::Path(q, path) => {
+                let shorthand = match (q.as_deref(), path.segs.as_slice()) {
+                    (None, [base, member, ..]) if !path.global && base.args.is_empty() && base.fn_args.is_none() => Some((base.name.as_str(), member)),
+                    (Some(base), [member]) => parameter_name(base).map(|name| (name, member)),
+                    _ => None,
+                };
+                if let Some((base, member)) = shorthand {
+                    let name = display(&member.name);
+                    if base == "Self" && !self.shadowing
+                        && let Some((parent, header)) = scope.supertrait
+                        && let Some(owner) = scope.owner
+                        && let Some(last) = parent.segs.last()
+                        && (standard_path(&parent.segs) || unqualified(parent))
+                    {
+                        let tr = if standard_path(&parent.segs) { format!("std::{}", last.name) } else { last.name.clone() };
+                        if self.has_member(&tr, &member.name, true, &mut FxSet::default()) == Some(true) {
+                            if header {
+                                return Some(Error::new(Pos::default(), owner, format!("cycle detected when computing the super traits of `{}` with associated type name `{name}` (E0391)", display(owner))));
+                            }
+                            return Some(Error::new(path.pos, &member.name, "cycle detected when computing the bounds for type parameter `Self` (E0391)".to_owned()));
+                        }
+                    }
+                    if self.ambiguous(scope, base, &member.name) {
+                        return Some(Error::new(path.pos, &member.name, format!("ambiguous associated type `{name}` in bounds of `{base}` (E0221)")));
+                    }
+                }
                 if let Some(base) = q {
                     // The parser supplies token text for the trait path before `>`.
                     if let Some(index) =
@@ -260,11 +409,11 @@ impl<'s> Check<'s> {
                             ));
                         }
                     }
-                    if let Some(found) = self.ty(base, owner, check_self) {
+                    if let Some(found) = self.ty(base, scope) {
                         return Some(found);
                     }
                 } else if let (Some(tr), [head, last]) =
-                    (owner.filter(|_| check_self), path.segs.as_slice())
+                    (scope.owner.filter(|_| scope.check_self), path.segs.as_slice())
                     && q.is_none()
                     && !path.global
                     && head.name == "Self"
@@ -279,87 +428,106 @@ impl<'s> Check<'s> {
                     };
                     return Some(Error::new(path.pos, &last.name, message));
                 }
-                self.path_args(path, owner, check_self)
+                self.path_args(path, scope)
             }
             Ty::Dyn(bounds) | Ty::Impl(bounds) => {
-                bounds.iter().find_map(|bound| self.bound(bound, owner, check_self))
+                bounds.iter().find_map(|bound| self.bound(bound, scope))
             }
             Ty::Ref(_, _, inner) | Ty::Ptr(_, inner) | Ty::Slice(inner) | Ty::Array(inner, _) => {
-                self.ty(inner, owner, check_self)
+                self.ty(inner, scope)
             }
-            Ty::Tuple(types) => types.iter().find_map(|t| self.ty(t, owner, check_self)),
+            Ty::Tuple(types) => types.iter().find_map(|t| self.ty(t, scope)),
             Ty::Fn(args, ret) => {
-                args.iter().chain([ret.as_ref()]).find_map(|t| self.ty(t, owner, check_self))
+                args.iter().chain([ret.as_ref()]).find_map(|t| self.ty(t, scope))
             }
             _ => None,
         }
     }
 
-    fn generics(&self, generics: &Generics, owner: Option<&str>, check_self: bool) -> Found {
+    fn generics(&self, generics: &Generics, scope: Scope<'_>) -> Found {
         generics
             .params
             .iter()
             .find_map(|parameter| match parameter {
                 GParam::Ty(_, bounds, default) => bounds
                     .iter()
-                    .find_map(|b| self.bound(b, owner, check_self))
-                    .or_else(|| default.as_ref().and_then(|t| self.ty(t, owner, check_self))),
-                GParam::Const(_, ty, _) => self.ty(ty, owner, check_self),
+                    .find_map(|b| self.bound(b, scope))
+                    .or_else(|| default.as_ref().and_then(|t| self.ty(t, scope))),
+                GParam::Const(_, ty, _) => self.ty(ty, scope),
                 GParam::Lifetime(_) => None,
             })
             .or_else(|| {
                 generics.preds.iter().find_map(|(ty, bounds)| {
-                    self.ty(ty, owner, check_self)
-                        .or_else(|| bounds.iter().find_map(|b| self.bound(b, owner, check_self)))
+                    self.ty(ty, scope)
+                        .or_else(|| bounds.iter().find_map(|b| {
+                            if scope.trait_header && self_path(ty) {
+                                self.supertrait_bound(b, scope, false)
+                            } else {
+                                self.bound(b, scope)
+                            }
+                        }))
                 })
             })
     }
 
-    fn fields(&self, fields: &Fields) -> Found {
+    fn fields(&self, fields: &Fields, scope: Scope<'_>) -> Found {
         match fields {
             Fields::Unit => None,
-            Fields::Tuple(types) => types.iter().find_map(|t| self.ty(t, None, false)),
-            Fields::Named(fields) => fields.iter().find_map(|(_, t)| self.ty(t, None, false)),
+            Fields::Tuple(types) => types.iter().find_map(|t| self.ty(t, scope.without_self_diagnostic())),
+            Fields::Named(fields) => fields.iter().find_map(|(_, t)| self.ty(t, scope.without_self_diagnostic())),
         }
     }
 
-    fn block(&self, block: &Block) -> Found {
+    fn block(&self, block: &Block, scope: Scope<'_>) -> Found {
         block.stmts.iter().find_map(|stmt| match stmt {
             Stmt::Let(_, ty, init, otherwise, _) => ty
                 .as_ref()
-                .and_then(|t| self.ty(t, None, false))
-                .or_else(|| init.as_ref().and_then(|e| self.expr(e)))
-                .or_else(|| otherwise.as_ref().and_then(|b| self.block(b))),
-            Stmt::Expr(expr, _) => self.expr(expr),
+                .and_then(|t| self.ty(t, scope.without_self_diagnostic()))
+                .or_else(|| init.as_ref().and_then(|e| self.expr(e, scope)))
+                .or_else(|| otherwise.as_ref().and_then(|b| self.block(b, scope))),
+            Stmt::Expr(expr, _) => self.expr(expr, scope),
             Stmt::Item(_) => None,
         })
     }
 
-    fn expr(&self, expr: &Expr) -> Found {
+    fn expr(&self, expr: &Expr, scope: Scope<'_>) -> Found {
         match expr {
-            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return self.block(b),
+            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return self.block(b, scope),
             Expr::If(cond, yes, no) => {
                 return self
-                    .expr(cond)
-                    .or_else(|| self.block(yes))
-                    .or_else(|| no.as_deref().and_then(|e| self.expr(e)));
+                    .expr(cond, scope)
+                    .or_else(|| self.block(yes, scope))
+                    .or_else(|| no.as_deref().and_then(|e| self.expr(e, scope)));
             }
             Expr::While(_, cond, body) | Expr::For(_, _, cond, body) => {
-                return self.expr(cond).or_else(|| self.block(body));
+                return self.expr(cond, scope).or_else(|| self.block(body, scope));
             }
-            Expr::Cast(_, ty) if let Some(found) = self.ty(ty, None, false) => return Some(found),
+            Expr::Cast(_, ty) if let Some(found) = self.ty(ty, scope.without_self_diagnostic()) => return Some(found),
+            Expr::Path(base, path) => {
+                let scope = scope.without_self_diagnostic();
+                return base.as_ref().and_then(|ty| self.ty(ty, scope)).or_else(|| self.path_args(path, scope));
+            }
+            Expr::MethodCall(_, _, args, _, _) => {
+                let scope = scope.without_self_diagnostic();
+                if let Some(error) = args.iter().find_map(|arg| match arg {
+                    GArg::Ty(ty) | GArg::Bind(_, ty) => self.ty(ty, scope),
+                    _ => None,
+                }) {
+                    return Some(error);
+                }
+            }
             _ => {}
         }
         let mut found = None;
         crate::ast_closure::each_child_pub(expr, &mut |child| {
             if found.is_none() {
-                found = self.expr(child);
+                found = self.expr(child, scope);
             }
         });
         found
     }
 
-    fn item(&self, item: &ItemKind, trait_owner: Option<&str>) -> Found {
+    fn item(&self, item: &ItemKind, owner: Option<&str>, enclosing: &[(String, Vec<String>)]) -> Found {
         let generics = match item {
             ItemKind::Fn(sig, _) => Some(&sig.generics),
             ItemKind::Struct(_, g, _)
@@ -371,8 +539,13 @@ impl<'s> Check<'s> {
             _ => None,
         };
         // A member can give Self additional associated types through its own where clause.
-        let check_self = generics.is_none_or(|g| !g.preds.iter().any(|(ty, _)| self_path(ty)));
-        if let Some(found) = generics.and_then(|g| self.generics(g, trait_owner, check_self)) {
+        let check_self = owner.is_some() && generics.is_none_or(|g| !g.preds.iter().any(|(ty, _)| self_path(ty)));
+        let owner = match item {
+            ItemKind::Trait(name, ..) => Some(name.as_str()),
+            _ => owner,
+        };
+        let scope = Scope { owner, enclosing, generics, check_self, trait_header: matches!(item, ItemKind::Trait(..)), supertrait: None };
+        if let Some(found) = generics.and_then(|g| self.generics(g, scope)) {
             return Some(found);
         }
         match item {
@@ -382,21 +555,21 @@ impl<'s> Check<'s> {
                 .map(|(_, t)| t)
                 .chain(sig.recv_ty.iter())
                 .chain(sig.ret.iter())
-                .find_map(|t| self.ty(t, trait_owner, check_self))
-                .or_else(|| body.as_ref().and_then(|b| self.block(b))),
-            ItemKind::Struct(_, _, fields) | ItemKind::Union(_, _, fields) => self.fields(fields),
+                .find_map(|t| self.ty(t, scope))
+                .or_else(|| body.as_ref().and_then(|b| self.block(b, scope))),
+            ItemKind::Struct(_, _, fields) | ItemKind::Union(_, _, fields) => self.fields(fields, scope),
             ItemKind::Enum(_, _, variants) => {
-                variants.iter().find_map(|(_, fields, _)| self.fields(fields))
+                variants.iter().find_map(|(_, fields, _)| self.fields(fields, scope))
             }
             ItemKind::Trait(_, _, bounds, _) => {
-                bounds.iter().find_map(|b| self.bound(b, None, false))
+                bounds.iter().find_map(|b| self.supertrait_bound(b, scope.without_self_diagnostic(), true))
             }
-            ItemKind::Impl(_, _, ty, _) | ItemKind::Static(_, _, ty, _) => self.ty(ty, None, false),
+            ItemKind::Impl(_, _, ty, _) | ItemKind::Static(_, _, ty, _) => self.ty(ty, scope.without_self_diagnostic()),
             ItemKind::Type(_, _, bounds, ty) => bounds
                 .iter()
-                .find_map(|b| self.bound(b, trait_owner, check_self))
-                .or_else(|| ty.as_ref().and_then(|t| self.ty(t, trait_owner, check_self))),
-            ItemKind::Const(_, Some(ty), _) => self.ty(ty, trait_owner, check_self),
+                .find_map(|b| self.bound(b, scope))
+                .or_else(|| ty.as_ref().and_then(|t| self.ty(t, scope))),
+            ItemKind::Const(_, Some(ty), _) => self.ty(ty, scope),
             _ => None,
         }
     }
@@ -521,6 +694,16 @@ fn candidate<'a>(
             })
     })
 }
+
+fn projected_parameter(text: &str, parameter: impl Fn(&str) -> bool) -> bool {
+    memchr::memmem::find_iter(text.as_bytes(), b"::").any(|at| {
+        let prefix = text[..at].trim_end();
+        let prefix = prefix.strip_suffix('>').map_or(prefix, str::trim_end);
+        let name = prefix.rsplit(|ch: char| !identifier_char(ch)).next().unwrap_or("");
+        !name.is_empty() && parameter(name)
+    })
+}
+
 #[cold]
 pub(super) fn check(
     prog: &crate::program::Program,
@@ -532,19 +715,29 @@ pub(super) fn check(
     marks: &[(usize, usize)],
 ) -> Option<String> {
     let checker = OnceCell::new();
-    let check = || checker.get_or_init(|| Check::from_items(src, items, sums));
+    let check = || checker.get_or_init(|| {
+        let shadowing = original.contains("supertrait_item_shadowing")
+            && super::enabled_features(original).iter().any(|feature| feature == "supertrait_item_shadowing");
+        Check::from_items(prog, src, items, sums, shadowing)
+    });
     for (ii, item) in items.iter().enumerate() {
         if external.get(ii) == Some(&true) || matches!(item.kind, SourceKind::InnerAttr) {
             continue;
         }
         let text = &src[item.start..item.end];
-        let owner = match item.kind {
-            SourceKind::TraitMember(owner) => {
-                sums.get(owner as usize).and_then(|s| s.trait_decl.as_deref())
-            }
-            _ => None,
+        let (owner, enclosing) = match item.kind {
+            SourceKind::TraitMember(i) => (sums[i as usize].trait_decl.as_deref(), sums[i as usize].trait_generics.as_slice()),
+            SourceKind::ImplMember(i) => (None, sums[i as usize].impl_generics.as_slice()),
+            _ => (None, &[][..]),
         };
-        if !candidate(prog, text, owner, check) {
+        let sm = &sums[ii];
+        let parameters = || super::const_generic_parameters(ii, item, sums).map(|(name, _)| name.as_str())
+            .chain(sm.adt_generics.iter().map(String::as_str))
+            .chain(sm.aliases.iter().flat_map(|(_, names, _)| names.iter().map(String::as_str)));
+        let sees_self = owner.is_some() || sm.trait_decl.is_some();
+        let shorthand = || (sees_self || parameters().next().is_some())
+            && projected_parameter(text, |name| name == "Self" && sees_self || parameters().any(|parameter| parameter == name));
+        if !candidate(prog, text, owner, check) && !shorthand() {
             continue;
         }
         let file = match item.kind {
@@ -557,7 +750,7 @@ pub(super) fn check(
             _ => parse::parse_file(text),
         };
         let Ok(file) = file else { continue };
-        if let Some(error) = file.items.iter().find_map(|item| check().item(&item.kind, owner)) {
+        if let Some(error) = file.items.iter().find_map(|item| check().item(&item.kind, owner, enclosing)) {
             let (line, col) = super::item_pos(src, original, marks, item, error.offset(text));
             return Some(format!("{line}:{col}: {}", error.message));
         }
