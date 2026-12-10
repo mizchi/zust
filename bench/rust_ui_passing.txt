@@ -5144,6 +5144,7 @@ check-pass	lint/unused-visibilities.rs
 check-pass	lint/unused/break-label-with-parens-147542.rs
 compile-fail	lint/unused/closure-body-issue-136741.rs
 check-pass	lint/unused/concat-in-crate-deprecated-issue-137687.rs
+compile-fail	lint/unused/concat-in-crate-name-issue-137687.rs
 check-pass	lint/unused/const-local-var.rs
 run-pass	lint/unused/for-loop-no-spurious-unused-variable-lint.rs
 run-pass	lint/unused/ignored-allow-unused_variables.rs
@@ -5191,10 +5192,13 @@ check-pass	lint/unused/unused-attr-repr-packed-c-order.rs
 check-pass	lint/unused/unused-braces-attrs-issue-141549.rs
 compile-fail	lint/unused/unused-doc-comments-edge-cases.rs
 check-pass	lint/unused/unused-field-in-pat-field.rs
+compile-fail	lint/unused/unused-macro-rules-compile-error.rs
 compile-fail	lint/unused/unused-macro-rules-malformed-rule.rs
+compile-fail	lint/unused/unused-macro-rules.rs
 compile-fail	lint/unused/unused-macro-with-bad-frag-spec.rs
 compile-fail	lint/unused/unused-macro-with-follow-violation.rs
 compile-fail	lint/unused/unused-macros-malformed-rule.rs
+compile-fail	lint/unused/unused-macros.rs
 compile-fail	lint/unused/unused-mut-warning-captured-var.rs
 check-pass	lint/unused/unused-never-binding-issue-158783.rs
 compile-fail	lint/unused/unused-parens-assign-expr-in-ret-issue-131989.rs
