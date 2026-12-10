@@ -6450,6 +6450,7 @@ compile-fail	parser/bad-match.rs
 compile-fail	parser/bad-name.rs
 compile-fail	parser/bad-pointer-type.rs
 compile-fail	parser/bad-recover-kw-after-impl.rs
+check-pass	parser/bad-recover-ty-after-impl.rs
 compile-fail	parser/bad-struct-following-where.rs
 compile-fail	parser/bad-value-ident-false.rs
 compile-fail	parser/bad-value-ident-true.rs

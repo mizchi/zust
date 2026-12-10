@@ -3119,7 +3119,7 @@ impl Session {
         }
         // (E0405 / E0404 for trait bounds in a standalone file)
         if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() {
-            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user) {
+            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition()) {
                 return Err(e);
             }
             if let Some(e) = unknown_impl_type(&prog, &src, src0, &items, user) {
@@ -15625,6 +15625,22 @@ fn fn_body_start(t: &str) -> Option<usize> {
         match b[i] {
             // (not a bracket in a literal: `[u8; b'[' as usize]`)
             b'\'' | b'"' if quote_end(b, i).is_some() => i = quote_end(b, i).unwrap_or(i),
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i += b[i..].iter().position(|&byte| byte == b'\n')?;
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut depth = 1;
+                i += 2;
+                while depth > 0 {
+                    match b.get(i..i + 2)? {
+                        b"/*" => { depth += 1; i += 2; }
+                        b"*/" => { depth -= 1; i += 2; }
+                        _ => i += 1,
+                    }
+                }
+                continue;
+            }
             b'<' | b'(' | b'[' => d += 1,
             b'>' if i > 0 && b[i - 1] == b'-' => {}
             b'>' | b')' | b']' => d -= 1,
@@ -17057,7 +17073,7 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], u
 /// supply traits that the prelude did not load.
 #[cold]
 #[inline(never)]
-fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize) -> Option<String> {
+fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize, edition: u16) -> Option<String> {
     use crate::parse::{Bound, GParam, ItemKind as Parsed};
 
     fn generic_bounds(generics: &crate::parse::Generics) -> impl Iterator<Item = &Bound> {
@@ -17107,6 +17123,9 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         if prog.use_names.contains(name) || prog.user_traits.contains(name) {
             return None;
         }
+        if matches!(name, "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce") && edition >= 2024 {
+            return None;
+        }
         let known = prog.traits.contains_key(name) || STD_TRAITS.contains(&name);
         if known {
             return NON_PRELUDE_TRAITS.contains(&name).then_some(InvalidBound::Missing);
@@ -17119,9 +17138,13 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         if prog.aliases.contains_key(name) {
             return Some(InvalidBound::Type("type alias"));
         }
+        if Ty::prim(name).is_some() || name == "str" {
+            return Some(InvalidBound::Type("builtin type"));
+        }
         Some(InvalidBound::Missing)
     };
-    let mut diagnostic = |off: usize, name: &str, problem: InvalidBound| {
+    let hoist_marks = std::cell::OnceCell::new();
+    let mut diagnostic = |item: &SrcItem, off: usize, name: &str, problem: InvalidBound| {
         let message = match problem {
             InvalidBound::Missing if imported(name) => return None,
             InvalidBound::Missing => {
@@ -17130,9 +17153,9 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             }
             InvalidBound::Type(kind) => format!("expected trait, found {kind} `{name}` (E0404)"),
         };
-        let line = src[..off].matches('\n').count() + 1;
-        let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
-        Some((off, format!("{line}:{col}: {message}")))
+        let marks = hoist_marks.get_or_init(|| crate::prep::hoist_marks(src));
+        let (line, col) = item_pos(src, src0, marks, item, off);
+        Some((item.start + off, format!("{line}:{col}: {message}")))
     };
     // ADTs and empty impls have no function signature from which to read
     // predicates on projections. Visit their syntax only when a candidate exists.
@@ -17163,22 +17186,23 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             }
             let shadows = generics.params.iter().any(|p| matches!(p, GParam::Ty(name, ..) if name == &segment.name));
             let problem = classify(&segment.name, shadows)?;
-            Some((item.start + bound_offset(raw, path.pos)?, segment.name.clone(), problem))
+            Some((bound_offset(raw, path.pos)?, segment.name.clone(), problem))
         };
         if shadowed_impl && let Some((off, name, problem)) = implemented.and_then(check_path)
             && matches!(problem, InvalidBound::Type("type parameter"))
         {
-            return diagnostic(off, &name, problem);
+            return diagnostic(item, off, &name, problem);
         }
         generic_bounds(generics)
             .filter_map(|bound| match bound { Bound::Trait(false, path) => check_path(path), _ => None })
-            .find_map(|(off, name, problem)| diagnostic(off, &name, problem))
+            .find_map(|(off, name, problem)| diagnostic(item, off, &name, problem))
     });
     for (i, sg) in prog.sigs.iter().enumerate() {
         let Some(ii) = prog.item_of[i].filter(|&ii| (ii as usize) < user) else { continue };
         let item = &items[ii as usize];
         let raw = src.get(item.start..item.end).unwrap_or("");
         let mut parsed_signature = None;
+        let mut first_error: Option<(usize, String)> = None;
         let parameters = sg.generics.iter().flat_map(|(_, bounds)| bounds.iter().map(|bound| (bound, false)));
         let predicates = prog.fn_preds.get(&(i as u32)).into_iter().flatten()
             .flat_map(|(_, _, bounds)| bounds.iter().map(|bound| (bound, true)));
@@ -17207,9 +17231,10 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
                     _ => None,
                 });
                 if let Some(off) = path.and_then(|path| bound_offset(raw, path.pos))
-                    && let Some((off, message)) = diagnostic(item.start + off, name, problem)
+                    && let Some(error) = diagnostic(item, off, name, problem)
+                    && first_error.as_ref().is_none_or(|first| error.0 < first.0)
                 {
-                    return Some(header_error.filter(|(header_off, _)| *header_off < off).map_or(message, |(_, header)| header));
+                    first_error = Some(error);
                 }
                 continue;
             }
@@ -17229,9 +17254,14 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             }) else {
                 continue;
             };
-            if let Some((off, message)) = diagnostic(item.start + at, name, problem) {
-                return Some(header_error.filter(|(header_off, _)| *header_off < off).map_or(message, |(_, header)| header));
+            if let Some(error) = diagnostic(item, at, name, problem)
+                && first_error.as_ref().is_none_or(|first| error.0 < first.0)
+            {
+                first_error = Some(error);
             }
+        }
+        if let Some((off, message)) = first_error {
+            return Some(header_error.filter(|(header_off, _)| *header_off < off).map_or(message, |(_, header)| header));
         }
     }
     header_error.map(|(_, message)| message)

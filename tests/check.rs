@@ -4473,7 +4473,7 @@ fn trait_bounds_that_name_no_trait_in_scope() {
 
 #[test]
 fn trait_names_on_projected_where_bounds() {
-    let check = |src| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
     let cases = [
         ("trait Source { type Value; }\nfn f<T: Source>() where T::Value: Missing {}\nfn main() {}",
             2, "cannot find trait `Missing` in this scope (E0405)"),
@@ -4490,6 +4490,22 @@ fn trait_names_on_projected_where_bounds() {
     }
     let valid = "use std::fmt::Debug;\ntrait Source { type Value; }\nfn f<T: Source>() where T::Value: Debug {}\nstruct S<T>(T);\nimpl<T: Source> S<T> { fn f<Source>(_: Source) {} }\nfn main() {}";
     let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let prefix = "trait Source { type Value; }\n";
+    let positions = [
+        ("struct S<T: Source> where T::Value: u8 { value: T }\nfn main() {}", 2, 37, "expected trait, found builtin type `u8` (E0404)"),
+        ("fn main() {\n    struct Local<T: Source> where T::Value: Missing { value: T }\n}", 3, 45, "cannot find trait `Missing` in this scope (E0405)"),
+        ("struct Sé<T: Source> where T::Value: Missing { value: T }\nfn main() {}", 2, 38, "cannot find trait `Missing` in this scope (E0405)"),
+        ("fn f<T: Source, U>()\nwhere T::Value: Missing,\n      U: AlsoMissing,\n{}\nfn main() {}", 3, 17, "cannot find trait `Missing` in this scope (E0405)"),
+        ("fn f<T: Source>() /* { */ where T::Value: Missing {}\nfn main() {}", 2, 43, "cannot find trait `Missing` in this scope (E0405)"),
+    ];
+    for (source, line, column, message) in positions {
+        let diagnostics = check(&format!("{prefix}{source}"));
+        assert_eq!(diagnostics.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((line, column, message)), "{diagnostics:?}");
+    }
+    let source = format!("{prefix}struct S<T: Source> where T::Value: AsyncFn() + AsyncFnMut() + AsyncFnOnce() {{ value: T }}\nfn main() {{}}");
+    let diagnostics = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() }).check(&source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
