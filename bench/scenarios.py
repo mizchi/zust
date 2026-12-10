@@ -115,7 +115,8 @@ def clean_env():
     """No compiler wrapper (CI's kache), no shared store: each tool on its own"""
     env = dict(os.environ)
     # (and the target directory in the app's directory, where both tools put it without CARGO_TARGET_DIR)
-    for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "ZUST_STORE", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_TARGET_DIR"):
+    for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "ZUST_STORE", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_TARGET_DIR",
+              "CARGO_BUILD_TARGET_DIR"):
         env.pop(k, None)
     env.pop("CARGO_INCREMENTAL", None)  # cargo's default: incremental for path dependencies in the dev profile
     return env
