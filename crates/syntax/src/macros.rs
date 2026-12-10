@@ -14,6 +14,8 @@ use crate::macro_spans::{Context, MacroSpans, TokenOrigin};
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::str::FromStr;
 
+mod unused;
+
 /// パターン / 本体のトークン (区切りの付いた繰り返しは Rep)
 /// (a group keeps its span, and a variable its `$`'s: where a body's delimiters and `$x` are in its definition)
 #[derive(Clone, Debug)]
@@ -1289,7 +1291,7 @@ pub fn matching_rule(definition: &str, arguments: &str) -> Option<usize> {
 
 pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16) -> Option<usize> {
     let args: Vec<_> = macro_arguments(arguments).ok()?.into_iter().collect();
-    let rules = parse_rules(definition, edition, false).ok()?;
+    let rules = parse_rules(definition, edition, false, None).ok()?;
     FRAG_FATAL.with(|fatal| {
         let previous = fatal.take();
         let selected = rules.iter().position(|r| fatal.get().is_none() && match_pat(&r.pat, &args, &mut HashMap::default(), edition));
@@ -2783,7 +2785,7 @@ fn dollar_bracket(ts: TokenStream) -> bool {
     })
 }
 
-fn parse_rules(inner: &str, edition: u16, external: bool) -> Result<Vec<Rule>, String> {
+fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let body: Vec<TokenTree> = ts.into_iter().collect();
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
@@ -2819,6 +2821,9 @@ fn parse_rules(inner: &str, edition: u16, external: bool) -> Result<Vec<Rule>, S
         // (`$[..]` in the body: macro_def_err places rustc's error)
         if dollar_bracket(t.stream()) {
             BAD_DEF.with(|c| c.set(true));
+        }
+        if let Some(sites) = &mut lint_sites {
+            sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));
         }
         rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), edition, external, site: None });
         j += 4;
@@ -3243,6 +3248,7 @@ fn collect_defs(
     text: &mut String, macros: &mut MacroRules, mut first: Option<&mut HashMap<String, usize>>,
     crate_module: Option<&str>, may_have_std_aliases: bool, origin_at: &dyn Fn(usize) -> (u16, bool, Option<usize>),
     mut generated_exports: Option<&mut String>, site_at: Option<&dyn Fn(usize, usize) -> DefinitionSite>,
+    mut usage: Option<(&mut unused::Usage, &dyn Fn(usize) -> Option<(u32, u32)>)>,
 ) -> Result<Vec<String>, String> {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -3258,6 +3264,7 @@ fn collect_defs(
         let mut cut: Vec<(usize, usize)> = vec![];
         // (the `#[macro_export]` ones defined here: two of one name are E0428, as both are at the crate's root)
         let mut exported_here: Vec<String> = vec![];
+        let lint_scopes = usage.is_some().then(|| unused::Scope::all(b, &toks, &close));
         let mut i = 0;
         while i + 3 < toks.len() {
             let is_def = toks[i].0 == 0 && tk(i) == b"macro_rules" && sym(i + 1, b'!') && toks[i + 2].0 == 0 && close[i + 3] != usize::MAX;
@@ -3279,7 +3286,11 @@ fn collect_defs(
             let ge = close[i + 3];
             let name = String::from_utf8_lossy(tk(i + 2)).into_owned();
             let (edition, external, dependency) = origin_at(toks[i].1);
-            let mut rules = parse_rules(&text[toks[i + 3].2..toks[ge].1], edition, external)?;
+            let body_start = toks[i + 3].2;
+            let (deny_macro, deny_rules) = lint_scopes.as_ref().filter(|_| !external && dependency.is_none())
+                .map_or((false, false), |scopes| unused::Scope::denied(scopes, i));
+            let mut lint_sites = Vec::new();
+            let mut rules = parse_rules(&text[body_start..toks[ge].1], edition, external, deny_rules.then_some(&mut lint_sites))?;
             // (a dependency's macro is reported at its calls, as rustc reports an external macro)
             if let Some(site_at) = site_at.filter(|_| !external) {
                 let site = std::rc::Rc::new(site_at(toks[i + 3].2, toks[ge].1));
@@ -3291,7 +3302,6 @@ fn collect_defs(
             if let Some(start) = dependency {
                 macros.insert(dependency_macro_key(start, &name), rules.clone());
             }
-            macros.insert(name.clone(), rules);
             // `#[macro_export]` などの属性も消す (all of them: `#[macro_export] #[doc(hidden)] macro_rules! m`)
             let mut st = toks[i].1;
             let mut at = i;
@@ -3307,7 +3317,8 @@ fn collect_defs(
                     break;
                 }
             }
-            if st != toks[i].1 && text[st..toks[i].1].contains("macro_export") {
+            let exported = st != toks[i].1 && text[st..toks[i].1].contains("macro_export");
+            if exported {
                 if exported_here.contains(&name) {
                     dup_export(&name);
                 }
@@ -3318,8 +3329,12 @@ fn collect_defs(
                     defs.push('\n');
                 }
             }
+            if !exported && (deny_macro || deny_rules) && let Some((usage, location)) = &mut usage {
+                usage.add(&rules, &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
+                    lint_sites.into_iter().map(|site| site.and_then(|site| location(body_start + site))).collect());
+            }
+            macros.insert(name.clone(), rules);
             if let Some(f) = first.as_deref_mut() {
-                let exported = st != toks[i].1 && text[st..toks[i].1].contains("macro_export");
                 let at = if exported { usize::MAX } else { toks[i].1 };
                 f.entry(name.clone()).and_modify(|o| *o = (*o).min(at)).or_insert(at);
             }
@@ -3400,7 +3415,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             if builtin(&b[a..e]).is_some() { twice = true; break; }
             let body = def_text(e);
             match names.iter().find(|(n, _)| *n == &b[a..e]) {
-                Some((_, t)) if *t == body => {}
+                Some((_, t)) if *t == body && !origins.track_macro_usage => {}
                 Some(_) => {
                     twice = true;
                     break;
@@ -4497,6 +4512,11 @@ fn expand_joined(
     };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
+    let mut usage = (module_discovery_marker.is_none() && unused::Usage::enabled(src)).then(unused::Usage::default);
+    if usage.is_some() {
+        origins.track_macro_usage = true;
+        origins.spans = Some(origins.spans.take().unwrap_or_else(|| MacroSpans::new(edition)).with_locations());
+    }
     origins.track_file = !source_files.is_empty();
     origins.track_module_path = track_module_path;
     let resolve_columns = resolve_columns && (src.contains("column") || !pms.is_empty());
@@ -4525,8 +4545,15 @@ fn expand_joined(
         source: origins.original_range(start, end),
         expanded: origins.spans.as_ref().map_or_else(Vec::new, |spans| spans.locations_in(start, end)),
     };
+    let lint_at = |origins: &ExpansionOrigins, at| {
+        origins.spans.as_ref().and_then(|spans| spans.proc_location(at)).or_else(|| {
+            lines.as_ref()?.at(origins.source_offset(at))
+        })
+    };
+    let lint_location = |at| lint_at(&origins, at);
     collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| definition_at(&origins, at), None,
-        track_locations.then_some(&|start, end| site_at(&origins, start, end)))?;
+        track_locations.then_some(&|start, end| site_at(&origins, start, end)),
+        usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)))?;
     let mut exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
@@ -4580,9 +4607,11 @@ fn expand_joined(
                 return Ok((None, may_have_std_aliases));
             }
             origins.rename_forwarded(&mut text, src, crate_module);
+            let lint_location = |at| lint_at(&origins, at);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
                 &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
-                track_locations.then_some(&|start, end| site_at(&origins, start, end)))?);
+                track_locations.then_some(&|start, end| site_at(&origins, start, end)),
+                usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)))?);
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
@@ -4592,9 +4621,11 @@ fn expand_joined(
         }
         if pm_done && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
+            let lint_location = |at| lint_at(&origins, at);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
                 &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
-                track_locations.then_some(&|start, end| site_at(&origins, start, end)))?);
+                track_locations.then_some(&|start, end| site_at(&origins, start, end)),
+                usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)))?);
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -4858,9 +4889,12 @@ fn expand_joined(
                     let args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
                     FRAG_FATAL.with(|c| c.set(None));
-                    for r in rules.iter() {
+                    for (index, r) in rules.iter().enumerate() {
                         let mut binds = HashMap::default();
                         if match_pat(&r.pat, &args, &mut binds, r.edition) {
+                            if let Some(usage) = &mut usage {
+                                usage.mark(rules, index);
+                            }
                             if may_name_keyword_lifetime(arguments) {
                                 if let Some((lc, label)) = keyword_lifetime_fragment(&r.pat, &binds) {
                                     let base = crate::parse::pos_at(&text, args_start, crate::parse::Pos { line: 1, col: 0 });
@@ -5038,6 +5072,9 @@ fn expand_joined(
             i = ge + 1;
         }
         if reps.is_empty() && !pm_done {
+            if let Some(usage) = &usage {
+                usage.check()?;
+            }
             if let Some(out) = out_spans {
                 origins.finish_spans(out, src);
             }
@@ -5161,6 +5198,9 @@ fn expand_joined(
             }
         }
         if !again {
+            if let Some(usage) = &usage {
+                usage.check()?;
+            }
             if let Some(out) = out_spans {
                 origins.finish_spans(out, src);
             }
@@ -5329,6 +5369,7 @@ struct ExpansionOrigins {
     scoped_bindings: Vec<(usize, usize, usize, String, String)>,
     track_file: bool,
     track_module_path: bool,
+    track_macro_usage: bool,
     edits: Vec<(usize, usize, usize)>,
     // The edit and the offsets and editions of the `macro_rules` keywords it inserted.
     definition_editions: Vec<(usize, OriginMarks)>,
@@ -5616,13 +5657,7 @@ fn too_deep(src: &str, deep: Option<(String, usize)>, limit: usize) -> String {
         return format!("1:1: macro expansion is too deep (recursion limit {limit})");
     };
     // (`m__zm1`, rename_shadowed_macros's name for one of two `macro_rules! m`, is `m`)
-    let shown = |n: &str| -> String {
-        match n.rfind("__zm") {
-            Some(k) if k > 0 && n.len() > k + 4 && n[k + 4..].bytes().all(|c| c.is_ascii_digit()) => n[..k].to_string(),
-            _ => n.to_string(),
-        }
-    };
-    let deep_name = shown(&name);
+    let deep_name = display_macro_name(&name);
     let before = src.get(..at).unwrap_or("");
     let line = before.bytes().filter(|&c| c == b'\n').count() + 1;
     let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
@@ -5631,6 +5666,13 @@ fn too_deep(src: &str, deep: Option<(String, usize)>, limit: usize) -> String {
         format!("{line}:{col}: recursion limit reached while expanding `{deep_name}!` (recursion limit {limit})")
     } else {
         format!("{line}:{col}: recursion limit reached while expanding `{deep_name}!` (recursion limit {limit}), in the expansion of this call of `{first}!`")
+    }
+}
+
+fn display_macro_name(name: &str) -> &str {
+    match name.rfind("__zm") {
+        Some(k) if k > 0 && name.len() > k + 4 && name[k + 4..].bytes().all(|c| c.is_ascii_digit()) => &name[..k],
+        _ => name,
     }
 }
 
@@ -5739,7 +5781,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
-            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None, None)?);
+            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None, None, None)?);
         }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
@@ -7067,6 +7109,30 @@ const VALUE: V = include!("value.rs");
         assert!(out.is_ok(), "{out:?}");
         let norm = out.unwrap().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(!norm.contains("foo!"), "{norm}");
+    }
+
+    #[test]
+    fn unused_rules_follow_selected_expansions_and_lint_scopes() {
+        let source = "#![deny(unused_macro_rules, unused_macros)]\n\
+            macro_rules! count { (used) => { 1 }; (reject) => { compile_error!(\"invalid\"); }; }\n\
+            macro_rules! outer { () => { count!(used) }; }\n\
+            #[allow(unused)]\n\
+            mod exempt { macro_rules! ignore { () => {}; } }\n\
+            fn main() { let _ = outer!(); }\n";
+        assert!(expand(source).is_ok());
+        let source = source.replace("(reject) => { compile_error!(\"invalid\"); };", "(unused) => { 2 };");
+        let error = expand(&source).unwrap_err();
+        assert!(error.starts_with("2:") && error.contains("rule #2 of macro `count` is never used"), "{error}");
+
+        let source = "#![deny(unused_macros)]\nmacro_rules! make { () => {\n    macro_rules! idle { () => {}; }\n}; }\nmake!();\n";
+        let error = expand(source).unwrap_err();
+        assert!(error.starts_with("3:") && error.contains("unused macro definition: `idle`"), "{error}");
+
+        let source = "#![deny(unused_macros)]\n\
+            macro_rules! same { () => {} }\n\
+            mod inner { macro_rules! same { () => {} } fn call() { same!(); } }\n\
+            fn main() { same!(); }\n";
+        assert!(expand(source).is_ok());
     }
 
     /// A definition goes with all its attributes: `#[macro_export] #[doc(hidden)] macro_rules! m { .. }` (bitflags
