@@ -17,15 +17,15 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-09 23:57 UTC on `42f3314`: 232 of 273 crates build (86.2% of their downloads); 355 errors in 32 packages.
+Survey of 2026-12-10 00:32 UTC on `c85e5c9`: 232 of 273 crates build (86.2% of their downloads); 368 errors in 33 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 1 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.7% | 1 |
 | 2 | cannot subtract `…` from `…` (E0369) | none yet | 2.4% | 0 |
 | 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.9% | 1 |
-| 4 | macro `…` is not supported | none yet | 0.6% | 0 |
-| 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.5% | 1 |
+| 4 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
+| 5 | macro `…` is not supported | none yet | 0.6% | 0 |
 | 6 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
 | 7 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
 | 8 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.7% | 1 | mismatched types (to sort by cause) |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.9% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
@@ -50,7 +50,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.0% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
-No issue yet, the next to file: cannot subtract `…` from `…` (E0369) (2.4%); macro `…` is not supported (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.5%); use of moved value: `…` (moved at N:N) (0.4%); cannot infer the return type of this closure; annotate it (`… (0.4%).
+No issue yet, the next to file: cannot subtract `…` from `…` (E0369) (2.4%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.6%); use of moved value: `…` (moved at N:N) (0.4%); cannot infer the return type of this closure; annotate it (`… (0.4%).
 
 <!-- /crate-priorities -->
 
