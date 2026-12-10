@@ -5551,6 +5551,7 @@ compile-fail	match/match-const-tuple-type-mismatch.rs
 run-pass	match/match-field-reassign.rs
 compile-fail	match/match-fn-call.rs
 compile-fail	match/match-ill-type2.rs
+compile-fail	match/match-incompat-type-semi.rs
 compile-fail	match/match-join.rs
 run-pass	match/match-large-array.rs
 run-pass	match/match-nested-enum-box-3121.rs

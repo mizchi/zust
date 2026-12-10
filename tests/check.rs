@@ -5559,6 +5559,20 @@ fn literal_patterns_wrap_to_the_scrutinee_type() {
 }
 
 #[test]
+fn match_arms_preserve_the_type_of_pattern_bound_numbers() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let bad = "fn main() {\n    let _ = match Some(42) {\n        Some(value) => value,\n        None => { 0; },\n    };\n}";
+    let diagnostics = check(bad);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 4, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("expected `i32`, found `()`"), "{diagnostics:?}");
+
+    let good = "fn main() { let value: i16 = match Some(42) { Some(value) => value, None => 0 }; assert_eq!(value, 42); }";
+    let diagnostics = check(good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn no_rules_expected_at_the_furthest_token_a_rule_reaches() {
     // (rustc 1.100: "no rules expected `!`" at the `//!` a `(#[$m:meta])` rule cannot take, not at the call)
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
