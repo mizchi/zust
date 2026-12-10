@@ -8439,3 +8439,51 @@ fn const_parameters_cannot_appear_in_patterns() {
     assert!(check("fn f<const N: i32>() { let n = N; match n { 0..=2 => (), _ => () } }\nfn main() { f::<1>(); }").is_empty());
     assert!(check("mod m { pub const N: i32 = 1; }\nfn f<const N: i32>() { use crate::m::N; let N = 1 else { return }; }\nfn main() { f::<2>(); }").is_empty());
 }
+
+/// itertools 0.15's `impl Clone for MergeBy<I, J, F> where PutBack<Fuse<I>>: Clone` (and Diff's, `where PutBack<I>:
+/// Clone`) checked with placeholders: `self.left.clone()` is the where clause's `<PutBack<..> as Clone>::clone(&..)`,
+/// which is not lowered back as the method call it came from (a cycle that overflowed the stack)
+#[test]
+fn where_clause_clone_of_a_structured_type_ends() {
+    let source = r#"
+use std::iter::Fuse;
+macro_rules! clone_fields {
+    ($($field:ident),*) => {
+        fn clone(&self) -> Self {
+            Self { $($field: self.$field.clone(),)* }
+        }
+    };
+}
+macro_rules! clone_variants {
+    () => {
+        fn clone(&self) -> Self {
+            match self {
+                Self::FirstMismatch(idx, i, j) => Self::FirstMismatch(*idx, i.clone(), j.clone()),
+                Self::Shorter(idx, i) => Self::Shorter(*idx, i.clone()),
+            }
+        }
+    };
+}
+#[derive(Clone, Debug)]
+pub struct PutBack<I> where I: Iterator { top: Option<I::Item>, iter: I }
+pub struct MergeBy<I: Iterator, J: Iterator, F> { left: PutBack<Fuse<I>>, right: PutBack<Fuse<J>>, cmp_fn: F }
+impl<I, J, F> Clone for MergeBy<I, J, F>
+where I: Iterator, J: Iterator, PutBack<Fuse<I>>: Clone, PutBack<Fuse<J>>: Clone, F: Clone
+{
+    clone_fields!(left, right, cmp_fn);
+}
+pub enum Diff<I: Iterator, J: Iterator> { FirstMismatch(usize, PutBack<I>, PutBack<J>), Shorter(usize, PutBack<I>) }
+impl<I, J> Clone for Diff<I, J> where I: Iterator, J: Iterator, PutBack<I>: Clone, PutBack<J>: Clone {
+    clone_variants!();
+}
+fn main() {}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (the bodies are checked: an error in one is reported)
+    let broken = source.replace("Self { $($field", "let _z: u8 = \"x\"; Self { $($field");
+    let diagnostics = check(&broken);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("mismatched types"), "{diagnostics:?}");
+}
