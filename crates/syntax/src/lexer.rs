@@ -4553,6 +4553,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     let mut pending_fn = false;
     // (the depth of `<..>` in a pending fn's signature)
     let mut fn_angle = 0i32;
+    // (the bracket nesting at the signature's start: `<` inside a grouped expression, `[u8; (1 < 2) as usize]`, is not a generic bracket)
+    let mut fn_nest = 0i32;
     // (the bodies of `const _: () = { .. };`, what derives and `#[wasm_bindgen]` wrap impls in: their items but their
     // consts and statics go out, as a fn body's do. Each one's `{` (token), and the types it defines, which stay in it:
     // an impl for one stays too)
@@ -4620,6 +4622,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             if !stmt_start {
                 if t == b"fn" && k + 1 < toks.len() && toks[k + 1].0 == 0 {
                     pending_fn = true;
+                    fn_angle = 0;
+                    fn_nest = nest;
                 }
                 k += 1;
                 continue;
@@ -4908,13 +4912,14 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             if t == b"fn" && ik + 1 < toks.len() && toks[ik + 1].0 == 0 {
                 pending_fn = true;
                 fn_angle = 0;
+                fn_nest = nest;
             }
         } else if toks[k].0 == 1 {
             match t {
                 b"{" => {
                     // (a braced const argument in the signature, `fn h() -> A<u8, { 4 }> { .. }` (naga), or one in a
                     // parameter's type, is not the body)
-                    let const_arg = nest > 0 || fn_angle > 0;
+                    let const_arg = nest > fn_nest || fn_angle > 0;
                     if pending_fn && !const_arg {
                         fn_bodies.push((depth, k));
                         pending_fn = false;
@@ -4980,8 +4985,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 b"(" | b"[" => nest += 1,
                 b")" | b"]" => nest = (nest - 1).max(0),
                 // (the signature's generic brackets, not `->`'s nor `=>`'s `>`)
-                b"<" if pending_fn => fn_angle += 1,
-                b">" if pending_fn && !(is_sym(k - 1, b"-") || is_sym(k - 1, b"=")) => fn_angle = (fn_angle - 1).max(0),
+                b"<" if pending_fn && nest == fn_nest => fn_angle += 1,
+                b">" if pending_fn && nest == fn_nest && !(is_sym(k - 1, b"-") || is_sym(k - 1, b"=")) => fn_angle = (fn_angle - 1).max(0),
                 // `fn f();` (宣言だけ) は本体なし
                 b";" if nest == 0 => {
                     pending_fn = false;

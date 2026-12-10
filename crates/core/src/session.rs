@@ -1116,6 +1116,8 @@ pub struct Session {
     pub opts: Options,
     cid: Key,
     disk: crate::build_cache::BuildCache,
+    /// (zago check) the marks of the functions an earlier check checked: `<name>.check-cache`, read after `disk`
+    disk_check: crate::build_cache::BuildCache,
     mem: FxMap<Key, Vec<u8>>,
     used: FxSet<Key>,
     /// put したキー (ワークスペースの子プロセスが、作ったエントリを親に返す)
@@ -1213,7 +1215,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1274,6 +1276,42 @@ impl Session {
         Ok(n)
     }
 
+    /// A check's marks (`<name>.check-cache`): the entries it used that are not the build's (self.disk), which it
+    /// reads but leaves as they are. The build keeps in its own file only what it used, and a check's marks are not
+    /// among them
+    /// `all`: the earlier marks it did not use as well (a check that stopped at an error used few of them, and the
+    /// edit that fixes it wants them back)
+    fn save_check_cache(&mut self, path: &std::path::Path, all: bool) -> Result<usize, String> {
+        if self.opts.no_cache {
+            return Ok(0);
+        }
+        if all {
+            for k in self.disk_check.keys() {
+                self.used.insert(k);
+            }
+        }
+        let mut keys: Vec<Key> = self.used.iter().copied().collect();
+        keys.sort_unstable();
+        let mut entries: Vec<(Key, Vec<u8>)> = vec![];
+        for k in keys {
+            if self.disk.get(k).is_some() {
+                continue;
+            }
+            let v = match self.mem.get(&k) {
+                Some(v) => v.clone(),
+                None => match self.disk_check.get(k) {
+                    Some(v) => v.to_vec(),
+                    None => continue,
+                },
+            };
+            entries.push((k, v));
+        }
+        let refs: Vec<(Key, &[u8])> = entries.iter().map(|(k, v)| (*k, &v[..])).collect();
+        let n = crate::build_cache::BuildCache::save(path, &refs)?;
+        self.used.clear();
+        Ok(n)
+    }
+
     fn get(&mut self, k: Key) -> Option<Vec<u8>> {
         if self.opts.no_cache {
             return None;
@@ -1281,7 +1319,7 @@ impl Session {
         self.used.insert(k);
         match self.mem.get(&k) {
             Some(v) => Some(v.clone()),
-            None => self.disk.get(k).map(|v| v.to_vec()),
+            None => self.disk.get(k).or_else(|| self.disk_check.get(k)).map(|v| v.to_vec()),
         }
     }
 
@@ -1516,7 +1554,13 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         let modules = src0.contains("mod ") || self.edition() < 2018 && src0.contains("use ") || src0.contains("::*");
-        let src0_toks = (self.ctx.map.inputs.is_empty() && (modules && src0.contains("::") || has_restricted_visibility(src0)))
+        let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
+        let aliased_modules = standalone && !modules && src0.contains("use") && src0.match_indices("self").any(|(at, name)| {
+            crate::cfg::trim_trivia(&src0[at + name.len()..]).strip_prefix("as").is_some_and(|tail| {
+                !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        });
+        let src0_toks = (self.ctx.map.inputs.is_empty() && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
             .then(|| crate::lexer::tokenize(src0.as_bytes()));
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)
@@ -1801,7 +1845,7 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err, None, import_lint) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint) {
                 return Err(e);
             }
         }
@@ -8537,7 +8581,7 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
         }
     };
     let mut ambiguous = false;
-    let _ = private_path(src, tokens, externs, edition < 2018, &mut None, &mut None, Some(&mut ambiguous), None);
+    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None);
     ambiguous
 }
 
@@ -8557,6 +8601,7 @@ fn private_path(
     toks: &[(u8, usize, usize)],
     externs: &[(usize, String)],
     injected: bool,
+    standalone: bool,
     fpriv: &mut Option<Box<crate::program::FieldPriv>>,
     late: &mut Option<String>,
     entry: Option<&mut bool>,
@@ -8699,10 +8744,10 @@ fn private_path(
                     }
                     let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, None);
                     imp_at.insert(k, im.len());
-                    for UseLeaf { segs: l, glob: g, .. } in leaves {
+                    for UseLeaf { segs: l, glob: g, end, .. } in leaves {
                         let name = match (g, l.last()) {
                             (2, _) | (_, None) => &b""[..],
-                            (_, Some(&x)) if t(x + 1) == b"as" => t(raw(x + 2)),
+                            (_, Some(_)) if t(end - 2) == b"as" => t(raw(end - 1)),
                             (_, Some(&x)) => t(x),
                         };
                         if let Some(&last) = l.last() {
@@ -9005,8 +9050,15 @@ fn private_path(
     };
     // (E0432 of an import cycle or a glob of a module into itself: a `pub use` of a path through the program's modules,
     // or a glob of `self` / `super` / `crate`)
-    let cycle_on = !unknown_mods && imps.iter().flatten().any(|x| x.glob == 0 && x.segs.len() >= 2 && !matches!(x.vis, PVis::Priv))
-        || !unknown_mods && imps.iter().flatten().any(|x| x.glob == 2 && x.segs.first().is_some_and(|&f| matches!(t(f), b"self" | b"super" | b"crate")));
+    let local_cycle = |imp: &PImport<'_>| imp.segs.first().is_some_and(|&at| {
+        matches!(t(at), b"crate" | b"self" | b"super") || mod_names.contains_key(t(at))
+    });
+    let cycle_on = !unknown_mods && imps.iter().flatten().any(|imp| match imp.glob {
+        0 if imp.segs.len() >= 2 => !matches!(imp.vis, PVis::Priv) || local_cycle(imp),
+        1 => standalone && !injected && imp.segs.first().is_some_and(|&at| !matches!(t(at), b"std" | b"core" | b"alloc")),
+        2 => imp.segs.first().is_some_and(|&at| matches!(t(at), b"crate" | b"self" | b"super")),
+        _ => false,
+    });
     // Only a deny or forbid can turn an unused import into an error.
     let import_levels = if unused.is_some() && !unknown_mods && !imp_at.is_empty() && src.contains('#')
         && (src.contains("unused") || src.contains("warnings"))
@@ -9319,8 +9371,14 @@ fn private_path(
                         if reexp_on && g == 0 && !matches!(imp.vis, PVis::Priv) {
                             keep(a.reexport(m, l, imp.root, &imp.vis));
                         }
-                        if cycle_on && g == 0 && !matches!(imp.vis, PVis::Priv) {
-                            keep(a.import_cycle(m, j0 + li, l, imp.root));
+                        if cycle_on && g == 0 && l.len() >= 2 && (!matches!(imp.vis, PVis::Priv) || local_cycle(imp)) {
+                            keep(a.import_cycle(m, j0 + li, false));
+                        }
+                        if cycle_on && g == 1 && standalone && !injected && !imp.root && imp.name != t(l[0])
+                            && !matches!(t(l[0]), b"crate" | b"self" | b"super" | b"std" | b"core" | b"alloc")
+                            && !extern_names(externs).any(|name| name.as_bytes() == t(l[0]))
+                        {
+                            keep(a.import_cycle(m, j0 + li, true));
                         }
                         // (a glob of the module into itself: `use self::*;`)
                         if g == 2 && a.glob_target(m, j0 + li) == Some((m, None)) {
@@ -10377,15 +10435,17 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
     /// E0432 of an import of module m (import j) that names itself through other imports and nothing else
     /// (`pub use crate::y::x;` in y, `mod a { pub use crate::b::foo; } mod b { pub use crate::a::foo; }`): its path, as
     /// written, is unresolved. Only a path through the program's own modules, where nothing it meets is unknown
-    fn import_cycle(&mut self, m: usize, j: usize, segs: &[usize], root: bool) -> Option<(usize, String)> {
-        if segs.len() < 2 {
-            return None;
-        }
+    fn import_cycle(&mut self, m: usize, j: usize, through_prefix: bool) -> Option<(usize, String)> {
+        let imp = &self.imps[m][j];
+        let segs = &imp.segs;
         self.cycles.clear();
         self.unknown = false;
-        let r = self.path(m, segs, root, 3);
-        let APath::Defs(d) = r else { return None };
-        if !d.is_empty() || self.unknown || !self.cycles.contains(&(m, j)) {
+        let unresolved = match self.path(m, segs, imp.root, if imp.glob == 1 { 1 } else { 3 }) {
+            APath::Defs(defs) => defs.is_empty(),
+            APath::Unknown => through_prefix,
+            APath::Amb(_) => false,
+        };
+        if !unresolved || self.unknown || !self.cycles.contains(&(m, j)) {
             return None;
         }
         let p: Vec<String> = segs.iter().map(|&x| String::from_utf8_lossy(self.t(x)).into_owned()).collect();

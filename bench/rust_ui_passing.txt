@@ -57,6 +57,7 @@ compile-fail	argument-suggestions/issue-101097.rs
 compile-fail	argument-suggestions/issue-109425.rs
 compile-fail	argument-suggestions/issue-109831.rs
 compile-fail	argument-suggestions/issue-112507.rs
+compile-fail	argument-suggestions/issue-96638.rs
 compile-fail	argument-suggestions/issue-97197.rs
 compile-fail	argument-suggestions/issue-97484.rs
 compile-fail	argument-suggestions/issue-98894.rs
@@ -741,6 +742,7 @@ check-pass	attributes/positions/link-section.rs
 compile-fail	attributes/positions/used.rs
 compile-fail	attributes/repr-align-in-trait-issue-132391.rs
 run-pass	attributes/repr-on-single-variant-Enum.rs
+compile-fail	attributes/rustc_confusables_std_cases.rs
 run-pass	attributes/tool_attributes.rs
 check-pass	attributes/unnamed-field-attributes-dup.rs
 check-pass	attributes/unnamed-field-attributes-vis.rs
@@ -4275,6 +4277,8 @@ compile-fail	imports/bad-import-in-nested.rs
 compile-fail	imports/bad-import-with-rename.rs
 check-pass	imports/cycle-import-in-diff-module-0.rs
 check-pass	imports/cycle-import-in-diff-module-1.rs
+compile-fail	imports/cycle-import-in-std-1.rs
+compile-fail	imports/cycle-import-in-std-2.rs
 compile-fail	imports/double-import.rs
 check-pass	imports/duplicate-empty-imports.rs
 compile-fail	imports/duplicate-use-bindings.rs
@@ -5532,6 +5536,7 @@ run-pass	match/issue-113012.rs
 compile-fail	match/issue-11319.rs
 run-pass	match/issue-114691.rs
 run-pass	match/issue-11940.rs
+compile-fail	match/issue-12552.rs
 run-pass	match/issue-18060.rs
 run-pass	match/issue-26251.rs
 run-pass	match/issue-26996.rs
@@ -5802,6 +5807,7 @@ compile-fail	mismatched_types/suggest-removing-tuple-struct-field.rs
 compile-fail	mismatched_types/trait-bounds-cant-coerce.rs
 compile-fail	mismatched_types/trait-impl-fn-incompatibility.rs
 compile-fail	mismatched_types/transforming-option-ref-issue-127545.rs
+compile-fail	mismatched_types/vec-hashset-type-mismatch.rs
 compile-fail	mismatched_types/wrap-suggestion-privacy.rs
 compile-fail	missing/missing-block-hint.rs
 compile-fail	missing/missing-comma-in-match.rs
@@ -9686,6 +9692,8 @@ compile-fail	typeck/attempted-access-non-fatal.rs
 compile-fail	typeck/autoderef-with-param-env-error.rs
 compile-fail	typeck/bad-index-modulo-higher-ranked-regions.rs
 compile-fail	typeck/bad-recursive-type-sig-infer.rs
+compile-fail	typeck/bad-type-in-vec-contains.rs
+compile-fail	typeck/bad-type-in-vec-push.rs
 compile-fail	typeck/call-block.rs
 compile-fail	typeck/call-unit-struct-as-fn.rs
 compile-fail	typeck/check-args-on-fn-err-2.rs
@@ -9766,6 +9774,8 @@ compile-fail	typeck/issue-82772.rs
 compile-fail	typeck/issue-83621-placeholder-static-in-extern.rs
 compile-fail	typeck/issue-84160.rs
 compile-fail	typeck/issue-84831.rs
+compile-fail	typeck/issue-87181/tuple-field.rs
+compile-fail	typeck/issue-87181/tuple-method.rs
 compile-fail	typeck/issue-87771-ice-assign-assign-to-bool.rs
 compile-fail	typeck/issue-87872-missing-inaccessible-field-literal.rs
 compile-fail	typeck/issue-87872-missing-inaccessible-field-pattern.rs

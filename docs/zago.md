@@ -347,7 +347,11 @@ error: 3 errors in 2 crates
   with. zago says so (``warning: crate `app` not checked: its dependency `util` could not be read or expanded``),
   and checks the other crates. So is a crate whose build script fails, a proc-macro crate that does not build, and,
   without the proc-macro server, a crate that uses a stub's macro.
-- It writes no objects and no fingerprints, and every crate is checked, even one a build would take as fresh. The
+- It writes no objects, and a build's objects do not make a crate fresh for it. A crate it found no error in keeps
+  what was checked: the fingerprint (`<name>.chk`, the crate's source, settings and dependencies' interfaces, as a
+  build's `<name>.fp`) and a mark for each function checked (`<name>.check-cache`; the build's `<name>.cache` is
+  read, not written). The next check skips a crate whose fingerprint is the same (`fresh (checked)` with `--time`),
+  and in the others checks only the functions that changed. A crate with an error is checked again each time. The
   crates are checked one after another (a build compiles stale crates at once).
 
 ### From an editor
