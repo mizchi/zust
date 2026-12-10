@@ -11233,6 +11233,9 @@ fn part127_clone_through_deref() {
         ("use std::ops::Deref;\nstruct W(String);\nimpl Deref for W { type Target = String; fn deref(&self) -> &String { &self.0 } }\nfn f(w: W) -> String { w.clone() }\n", None, None),
         ("use std::sync::LazyLock;\nstatic V: LazyLock<Vec<String>> = LazyLock::new(|| vec![String::new()]);\nfn f() -> Vec<String> { V.clone() }\n", None, None),
         ("use std::ops::Deref;\nstruct N;\nstruct W(N);\nimpl Deref for W { type Target = N; fn deref(&self) -> &N { &self.0 } }\nfn f(w: W) { let _ = w.clone(); }\n", Some((5, "no method named `clone`")), Some((5, "no method named `clone`"))),
+        // (through two Deref steps, to the first that has a clone: `(**w).clone()`; with none, E0599 at the call)
+        ("use std::ops::Deref;\nstruct U(String);\nimpl Deref for U { type Target = String; fn deref(&self) -> &String { &self.0 } }\nstruct W(U);\nimpl Deref for W { type Target = U; fn deref(&self) -> &U { &self.0 } }\nfn f(w: W) -> String { w.clone() }\n", None, None),
+        ("use std::ops::Deref;\nstruct N;\nstruct U(N);\nimpl Deref for U { type Target = N; fn deref(&self) -> &N { &self.0 } }\nstruct W(U);\nimpl Deref for W { type Target = U; fn deref(&self) -> &U { &self.0 } }\nfn f(w: W) {\n    let _ = w.clone();\n}\n", Some((8, "no method named `clone`")), Some((8, "no method named `clone`"))),
     ]);
 }
 
@@ -11300,6 +11303,27 @@ fn part127_errors_in_local_macro_expansions() {
         ("macro_rules! q {\n    ($v:ident) => {\n        $v.push(1)\n    };\n}\npub fn f(v: &Vec<u8>) {\n    q!(v);\n}\n", Some((3, "cannot borrow")), Some((3, "cannot borrow"))),
         ("macro_rules! m {\n    ($e:expr) => {{\n        let a = $e;\n        (a, $e.len())\n    }};\n}\npub fn f(s: String) {\n    let _ = m!(s);\n}\n", Some((8, "moved value")), Some((8, "moved value"))),
         ("macro_rules! m {\n    ($e:ident) => {{\n        let a = $e;\n        (a, $e.len())\n    }};\n}\npub fn f(s: String) {\n    let _ = m!(s);\n}\n", Some((4, "moved value")), Some((4, "moved value"))),
+    ]);
+}
+
+#[test]
+fn part127_review_cases() {
+    // (the review's cases of part 127, each as rustc 1.97: a LazyLock is Sync when its closure is Send (a moved `Cell`);
+    // a non-ASCII name before a `for` over a map, or in a comment, is no place to scan by byte; a trait whose name
+    // starts with `Iterator` is not Iterator; `x.into()` compared with a String in a generic fn is the body's
+    // `T: Into<String>`; a `for` over a shadowing local of a captured name moves the local, not the capture; the
+    // `_` of a fn parameter's type is at its own line; a hoisted fn's first borrow is at its line in the macro, and a
+    // `$v:expr` in a comment of the rule is not its matcher)
+    part118_cases(&[
+        ("use std::{cell::Cell, sync::LazyLock};\nfn needs_sync<T: Sync>(_: &T) {}\nfn f() {\n    let cell = Cell::new(7u32);\n    let lazy = LazyLock::new(move || cell.get());\n    needs_sync(&lazy);\n}\n", None, None),
+        ("use std::collections::HashMap;\nfn f() {\n    let mut café: HashMap<u8, u8> = HashMap::new();\n    café.insert(1, 2);\n    for (k, v) in café {\n        let _ = (k, v);\n    }\n}\n", None, None),
+        ("use std::collections::HashMap;\nfn f(m: HashMap<u8, u8>) {\n    if m.len() > 0 // café\n    {\n        let _ = m.len();\n    }\n}\n", None, None),
+        ("trait IteratorLike { type Item; fn get(&mut self) -> Option<Self::Item>; }\nstruct S(u8);\nimpl Iterator for S { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\nimpl IteratorLike for S { type Item = &'static u8; fn get(&mut self) -> Option<&'static u8> { None } }\nfn take<I: IteratorLike<Item = &'static u8>>(mut i: I) -> Option<&'static u8> { i.get() }\nfn f() { let _ = take(S(0)); }\n", None, None),
+        ("fn cmp<T: Into<String>>(s: String, x: T) -> bool { s == x.into() }\nfn f() -> bool { cmp(String::new(), String::new()) }\n", None, None),
+        ("fn call<F: Fn()>(f: F) { f() }\nfn f() {\n    let v = vec![1];\n    call(move || {\n        {\n            let v = vec![2];\n            for _ in v {}\n        }\n        for _ in v {}\n    });\n}\n", Some((9, "cannot move out of `v`")), Some((9, "cannot move out of `v`"))),
+        ("fn g(x: Vec<\n_>) {}\n", Some((2, "the placeholder `_` is not allowed")), Some((2, "the placeholder `_` is not allowed"))),
+        ("macro_rules! m {\n    () => {\n        fn helper() {\n            let mut v = vec![1];\n            let a = &mut v;\n            let b = &mut v;\n            a.push(1);\n            b.push(2);\n        }\n    };\n}\nfn g() {\n    m!();\n    helper();\n}\n", Some((6, "mutably borrowed (at 5:")), Some((6, "mutably borrowed (at 5:"))),
+        ("macro_rules! q {\n    ($v:ident) => {\n        // $v:expr\n        $v.push(1)\n    };\n}\npub fn f(v: &Vec<u8>) {\n    q!(v);\n}\n", Some((4, "cannot borrow")), Some((4, "cannot borrow"))),
     ]);
 }
 

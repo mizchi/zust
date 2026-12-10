@@ -1391,6 +1391,11 @@ impl Session {
                 && let Some((line, col)) = place_in_expansion(src0, &text, &spans, d.line, d.col, &d.msg)
                 && self.file_segs.iter().rfind(|&&(first, ..)| first as usize <= line).is_none_or(|&(_, file, _)| file == 0)
             {
+                // (an item moved out of a fn body: the places its message names, `(at 17:62)` of the first borrow,
+                // past the source's lines too, placed so as well)
+                if d.line > user_lines {
+                    d.msg = msg_places(&d.msg, user_lines, |l, c| place_in_expansion(src0, &text, &spans, l, c, &d.msg));
+                }
                 d.line = line;
                 d.col = col;
                 *placed = true;
@@ -2977,7 +2982,15 @@ impl Session {
                             [] => self.root_file.as_ref(),
                             _ => None,
                         };
-                        match root.and_then(|p| std::fs::read_to_string(p).ok()) {
+                        // (an editor's unsaved text of it, check_workspace_with's overlay, in place of the saved file's)
+                        #[cfg(feature = "build")]
+                        let unsaved = root.and_then(|p| {
+                            let key = std::fs::canonicalize(p).ok();
+                            self.ws_overlay.iter().find(|(q, _)| q == p || (key.is_some() && std::fs::canonicalize(q).ok() == key)).map(|(_, t)| t.clone())
+                        });
+                        #[cfg(not(feature = "build"))]
+                        let unsaved: Option<String> = None;
+                        match unsaved.or_else(|| root.and_then(|p| std::fs::read_to_string(p).ok())) {
                             Some(root) => no_main_at(&root, 0, &e),
                             None => no_main_at(as_written, self.ctx.own_lines as usize, &e),
                         }
@@ -8466,7 +8479,8 @@ fn no_main_at(src0: &str, own_lines: usize, e: &str) -> String {
     let own = if own_lines == 0 { src0 } else { src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(end, _)| &src0[..end]) };
     let Some(&(_, _, end)) = crate::lexer::tokenize(own.as_bytes()).last() else { return e.to_owned() };
     let line = own[..end].matches('\n').count() + 1;
-    let col = end - own[..end].rfind('\n').map_or(0, |p| p + 1) + 1;
+    // (in chars, as rustc: `const é: u8 = 0;` 1:17)
+    let col = own[own[..end].rfind('\n').map_or(0, |p| p + 1)..end].chars().count() + 1;
     format!("{line}:{col}: {e}")
 }
 
@@ -17099,7 +17113,8 @@ fn fragment_spec_at(src: &str, line: u32, col: u32) -> Option<&str> {
     }
     src[..at].rmatch_indices(name).find_map(|(k, _)| {
         let rest = &src[k + name.len()..];
-        if rest.starts_with(ident) {
+        // (not one in a line comment, `// $v:expr` in the rule's body)
+        if rest.starts_with(ident) || src[src[..k].rfind('\n').map_or(0, |p| p + 1)..k].contains("//") {
             return None;
         }
         let rest = rest.trim_start().strip_prefix(':')?.trim_start();
@@ -17532,12 +17547,17 @@ impl Session {
         // and region checks' errors are at the lines it was moved from, and the type errors that hold wherever it is
         // (hoisted_check_err_holds). Not its other errors: typeck does not know all such an item may name where it was
         // (`Self` of the impl around it), so they are left out as before)
+        // (and a place its message names that placement left past them (`(at 17:62)` of a token placement could not
+        // find), at the line it was moved from, its error placed or not)
         let holds = |m: &str| acg::borrow_check_error(m) || hoisted_check_err_holds(m);
-        if d.iter().any(|x| x.line > user_lines && holds(&x.msg)) {
+        let past = |x: &Diagnostic| holds(&x.msg) && (x.line > user_lines || msg_places_past(&x.msg, user_lines));
+        if d.iter().any(past) {
             if let Some(moved) = self.moved_lines(src) {
                 for x in &mut d {
-                    if x.line > user_lines && holds(&x.msg) {
-                        if let Some(l) = moved_line(&moved, user_lines, x.line) {
+                    if past(x) {
+                        if x.line <= user_lines {
+                            x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
+                        } else if let Some(l) = moved_line(&moved, user_lines, x.line) {
                             x.line = l;
                             x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
                         }
@@ -18369,6 +18389,37 @@ fn moved_line(moved: &[(usize, usize)], user_lines: usize, line: usize) -> Optio
 
 /// The positions `at L:C` a message names (`(first borrow at 14:22)`) on lines moved out of fn bodies: at the lines
 /// they were moved from (moved_line)
+/// msg with each place `at L:C` it names past the source's user_lines lines at f's place for it, where f has one
+#[cold]
+fn msg_places(msg: &str, user_lines: usize, f: impl Fn(usize, usize) -> Option<(usize, usize)>) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(i) = rest.find("at ") {
+        out.push_str(&rest[..i + 3]);
+        rest = &rest[i + 3..];
+        let n = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let m = rest.get(n + 1..).map_or(0, |r| r.bytes().take_while(|b| b.is_ascii_digit()).count());
+        if n > 0 && m > 0 && rest[n..].starts_with(':') {
+            let (l, c) = (rest[..n].parse::<usize>().unwrap_or(0), rest[n + 1..n + 1 + m].parse::<usize>().unwrap_or(0));
+            if let Some((l, c)) = (l > user_lines).then(|| f(l, c)).flatten() {
+                out.push_str(&format!("{l}:{c}"));
+                rest = &rest[n + 1 + m..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// msg names a place `at L:C` past the source's user_lines lines
+fn msg_places_past(msg: &str, user_lines: usize) -> bool {
+    msg.match_indices("at ").any(|(i, _)| {
+        let r = &msg[i + 3..];
+        let n = r.bytes().take_while(|b| b.is_ascii_digit()).count();
+        n > 0 && r[n..].starts_with(':') && r[..n].parse::<usize>().is_ok_and(|l| l > user_lines)
+    })
+}
+
 fn moved_msg_lines(msg: &str, moved: &[(usize, usize)], user_lines: usize) -> String {
     let mut out = String::with_capacity(msg.len());
     let mut rest = msg;

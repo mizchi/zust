@@ -7861,8 +7861,9 @@ impl Cx<'_> {
     fn ref_item_mismatch(&self, sig: &FnSig, sol: &[Option<Ty>]) -> Option<String> {
         // (it runs at every generic call: the bound's text first, `Iterator<Item = &..>`, then the solution)
         let ref_item = |b: &&String| {
+            // (the trait `Iterator` itself, not one whose name it begins, `IteratorLike<Item = &u8>`)
             let b = b.trim_start();
-            b.starts_with("Iterator") && b.contains("Item") && b.contains('&')
+            b.strip_prefix("Iterator").is_some_and(|r| r.trim_start().starts_with('<')) && b.contains("Item") && b.contains('&')
         };
         for (g, (_, bounds)) in sig.generics.iter().enumerate() {
             for b in bounds.iter().filter(ref_item) {
@@ -13239,6 +13240,9 @@ fn auto_trait_fails(prog: &Program, t: Ty, sync: bool, seen: &mut Vec<(u32, bool
                     ("Cell" | "RefCell" | "UnsafeCell" | "LazyCell" | "OnceCell" | "__Rcvr__", true) => true,
                     ("Mutex", true) => args.iter().any(|&a| send(a, seen)),
                     ("Arc" | "__ArcWeak" | "RwLock" | "OnceLock", true) | ("Arc" | "__ArcWeak", false) => args.iter().any(|&a| send(a, seen) || sync_(a, seen)),
+                    // (std's `impl<T: Sync + Send, F: Send> Sync for LazyLock<T, F>`: the closure, run by one thread
+                    // only, Send, a `Cell` it moved in too)
+                    ("LazyLock", true) => args.first().is_some_and(|&a| send(a, seen) || sync_(a, seen)) || args.iter().skip(1).any(|&a| send(a, seen)),
                     // (an iterator that holds only its closure, its item type an argument for the inference alone: as
                     // std's `RepeatWith<F>` / `FromFn<F>`, the closure decides)
                     ("__IterRepeatWith" | "__IterFromFn", _) => args.iter().skip(1).any(|&a| auto_trait_fails(prog, a, sync, seen, d + 1)),
@@ -13547,15 +13551,83 @@ fn receiver_move_site(e: &Expr, caps: &[(String, Ty)], takes_self: &dyn Fn(Ty, &
                 return;
             }
         }
-        Expr::For(_, _, it, _) => {
+        Expr::For(_, p, it, body) => {
             if let Some((n, _, at)) = cap(it).filter(|(_, t, _)| matches!(t, Ty::Struct(_) | Ty::Box(_))) {
                 *site = Some((n, at));
                 return;
             }
+            receiver_move_site(it, caps, takes_self, site);
+            return block_move_site(body, &unshadowed(caps, p), takes_self, site);
+        }
+        // (a name a pattern binds is no longer the capture: `{ let v = vec![2]; for _ in v {} }` moves the block's
+        // own `v`, in the scope the pattern binds it)
+        Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::Const(b) => return block_move_site(b, caps, takes_self, site),
+        Expr::Match(scrut, arms) => {
+            receiver_move_site(scrut, caps, takes_self, site);
+            for a in arms {
+                let caps = unshadowed(caps, &a.pat);
+                if let Some(g) = &a.guard {
+                    receiver_move_site(g, &caps, takes_self, site);
+                }
+                receiver_move_site(&a.body, &caps, takes_self, site);
+            }
+            return;
+        }
+        Expr::If(cond, then, _) | Expr::While(_, cond, then) if let_pats(cond).next().is_some() => {
+            receiver_move_site(cond, caps, takes_self, site);
+            let inner = let_pats(cond).fold(caps.to_vec(), |c, p| unshadowed(&c, p));
+            block_move_site(then, &inner, takes_self, site);
+            if let Expr::If(_, _, Some(els)) = e {
+                receiver_move_site(els, caps, takes_self, site);
+            }
+            return;
         }
         _ => {}
     }
     crate::ast_closure::each_child_pub(e, &mut |x| receiver_move_site(x, caps, takes_self, site));
+}
+
+/// receiver_move_site in a block's statements, each `let` taking the names it binds out of caps for the statements
+/// after it
+fn block_move_site(b: &crate::parse::Block, caps: &[(String, Ty)], takes_self: &dyn Fn(Ty, &str) -> bool, site: &mut Option<(String, crate::parse::Pos)>) {
+    let mut caps = caps.to_vec();
+    for st in &b.stmts {
+        if site.is_some() {
+            return;
+        }
+        match st {
+            crate::parse::Stmt::Let(p, _, init, els, _) => {
+                if let Some(i) = init {
+                    receiver_move_site(i, &caps, takes_self, site);
+                }
+                if let Some(els) = els {
+                    block_move_site(els, &caps, takes_self, site);
+                }
+                caps = unshadowed(&caps, p);
+            }
+            crate::parse::Stmt::Expr(x, _) => receiver_move_site(x, &caps, takes_self, site),
+            crate::parse::Stmt::Item(_) => {}
+        }
+    }
+}
+
+/// caps without the names the pattern p binds
+fn unshadowed(caps: &[(String, Ty)], p: &crate::parse::Pat) -> Vec<(String, Ty)> {
+    caps.iter().filter(|(n, _)| !crate::ast_closure::pat_binds_name_pub(p, n)).cloned().collect()
+}
+
+/// The patterns of the `let`s of a condition (`if let Some(v) = o && let Ok(w) = r`)
+fn let_pats(cond: &Expr) -> impl Iterator<Item = &crate::parse::Pat> {
+    let mut out = vec![];
+    let mut stack = vec![cond];
+    while let Some(c) = stack.pop() {
+        match strip_paren(c) {
+            Expr::Let(p, _) => out.push(&**p),
+            Expr::Binary(op, l, r, _) if op == "&&" => stack.extend([&**r, &**l]),
+            _ => {}
+        }
+    }
+    out.into_iter()
 }
 
 /// t names the type parameter 0 (a trait's `Self`, or a blanket impl's `T`)

@@ -1582,6 +1582,8 @@ fn no_main_at_the_end_of_the_file_as_written() {
         ("macro_rules! m {\n    () => {\n        fn g() {}\n        fn h() {}\n    };\n}\nm!();\n", ":7:6: no `main` function"),
         ("fn g() {}\n#[cfg(any())]\nfn h() {\n}\n", ":4:2: no `main` function"),
         ("macro_rules! m {\n    ($i:ident) => {\n        fn $i() {}\n    };\n}\nm!(g);\nm!(h);\n// trailing\n", ":7:7: no `main` function"),
+        // (in characters, a non-ASCII name before it)
+        ("const é: u8 = 0;\n", ":1:17: no `main` function"),
     ];
     for (i, (src, want)) in cases.iter().enumerate() {
         let f = dir.join(format!("c{i}.rs"));

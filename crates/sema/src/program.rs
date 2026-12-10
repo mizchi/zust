@@ -7213,6 +7213,10 @@ impl Program {
                     "Arc" | "__ArcWeak" | "RwLock" | "OnceLock" if ours && (sync || matches!(name, "Arc" | "__ArcWeak")) => {
                         return args.iter().all(|&a| self.auto_trait(a, false, d + 1) && self.auto_trait(a, true, d + 1));
                     }
+                    // (std's `impl<T: Sync + Send, F: Send> Sync for LazyLock<T, F>`: its closure is run by one thread)
+                    "LazyLock" if sync && ours => {
+                        return args.first().is_none_or(|&a| self.auto_trait(a, false, d + 1) && self.auto_trait(a, true, d + 1)) && args.iter().skip(1).all(|&a| self.auto_trait(a, false, d + 1));
+                    }
                     // (the prelude's own types hold raw pointers: what they hold decides)
                     _ => {}
                 }

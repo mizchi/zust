@@ -59,21 +59,39 @@ struct DefinitionSite {
     expanded: Vec<(usize, u32, u32)>,
 }
 
-/// The line and zero-based character column of a byte offset of a text
+/// The line and zero-based character column of a byte offset of a text. Not by counting a line's characters again for
+/// each offset (the tokens of a long one-line macro call): in bytes when the text is ASCII, else from the last offset
+/// asked for on the line, when this one is past it
 struct LineIndex<'a> {
     text: &'a str,
     starts: Vec<usize>,
+    ascii: bool,
+    /// (offset, its column) of the last one asked for
+    last: std::cell::Cell<(usize, u32)>,
 }
 
 impl<'a> LineIndex<'a> {
     fn new(text: &'a str) -> Self {
-        Self { text, starts: std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect() }
+        let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+        Self { text, starts, ascii: text.is_ascii(), last: std::cell::Cell::new((0, 0)) }
     }
 
     fn at(&self, offset: usize) -> Option<(u32, u32)> {
         let line = self.starts.partition_point(|&start| start <= offset);
-        let column = self.text.get(self.starts[line - 1]..offset)?.chars().count();
-        Some((line as u32, column as u32))
+        let start = self.starts[line - 1];
+        let prefix = self.text.get(start..offset)?;
+        let column = if self.ascii {
+            prefix.len() as u32
+        } else {
+            let (at, col) = self.last.get();
+            let column = match self.text.get(at..offset) {
+                Some(between) if at >= start && at <= offset => col + between.chars().count() as u32,
+                _ => prefix.chars().count() as u32,
+            };
+            self.last.set((offset, column));
+            column
+        };
+        Some((line as u32, column))
     }
 }
 
@@ -6618,6 +6636,23 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn 
 
 #[cfg(test)]
 mod env_tests {
+    /// LineIndex: columns in characters, an offset before the last one asked for on its line as well as one after it
+    /// (its memo), and in bytes for an ASCII text
+    #[test]
+    fn line_index_columns() {
+        let text = "ab\nκλmn op\nxyz";
+        let lines = super::LineIndex::new(text);
+        let want = |offset: usize| {
+            let start = text[..offset].rfind('\n').map_or(0, |p| p + 1);
+            (text[..offset].matches('\n').count() as u32 + 1, text[start..offset].chars().count() as u32)
+        };
+        for offset in [7, 9, 5, 3, 10, 12, 1, 14, 9] {
+            assert_eq!(lines.at(offset), Some(want(offset)), "{offset}");
+        }
+        let ascii = super::LineIndex::new("abc\ndef");
+        assert_eq!((ascii.at(6), ascii.at(2)), (Some((2, 2)), Some((1, 2))));
+    }
+
     #[test]
     fn batched_proc_locations_match_nested_input_lookup() {
         let source = "abcdefghij\nκλmnopqrstu\nvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";

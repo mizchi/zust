@@ -50,7 +50,9 @@ fn for_over_place(src: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     for (brace, _) in src.match_indices('{') {
         let before = src[..brace].trim_end();
-        let at = before.rfind(|c: char| !(word(c) || c == '.')).map_or(0, |p| p + 1);
+        // (by bytes, a non-ASCII one as part of a word (`café`): the place then starts after an ASCII byte, on a
+        // char boundary, also after a comment's `// café`)
+        let at = before.bytes().rposition(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c >= 0x80)).map_or(0, |p| p + 1);
         // (the `in` first: most `{`s open an item or a block, with no `in` before them; and the place's `..` by its
         // bytes, not a substring search for each `{`)
         let pre = before[..at].trim_end();
@@ -2600,9 +2602,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("vec") {
         need.extend(["Vec", "with_capacity", "push", "__exr_memset"]);
     }
-    // (`"a".try_into()` into a String is the str's `to_owned`, which no word of the source names)
+    // (`"a".try_into()` into a String is `String::from("a")`, which no word of the source names)
     if need.contains("String") && sc.has("try_into") {
-        need.insert("to_owned");
+        need.insert("from");
     }
     if need.contains("to_string") || need.contains("to_owned") {
         need.extend(["String", "from"]);

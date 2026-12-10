@@ -955,7 +955,11 @@ impl Cx<'_> {
         }
         let Some(result) = self.result_of(string, "Infallible") else { return Ok(None) };
         self.try_into_hint = None;
-        let owned = mcall(Expr::Paren(mc_recv.clone()), "to_owned", vec![]);
+        // (`String::from(s)`, a path no impl of the program's can take: a method call `s.to_owned()` would find a
+        // trait of the program's with a `to_owned` for str first)
+        let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+        let from = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg("String"), seg("from")], pos: Default::default() });
+        let owned = Expr::Call(Box::new(from), vec![Expr::Paren(mc_recv.clone())]);
         let ok: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![owned]));
         self.expr(ok, Some(result)).map(Some)
     }

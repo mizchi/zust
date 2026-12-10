@@ -573,12 +573,22 @@ impl Cx<'_> {
                     && !user_clone(sid)
                     && (lazy || self.not_clone(pt, 0))
                 {
-                    // (a target with no Clone either: none of the probe's steps has a clone, E0599 at the type)
-                    if self.not_clone(target, 0) {
+                    // (a target with no Clone either: the probe goes on through the target's own Deref, `W: Deref<Target
+                    // = U>`, `U: Deref<Target = String>`, to the first step that has a clone, `(**w).clone()`; with none,
+                    // E0599 at the type)
+                    let (mut step, mut derefs) = (target, 1);
+                    while self.not_clone(step, 0) && derefs < 8 {
+                        let Ty::Struct(t) = step else { break };
+                        let Some(next) = self.deref_target(t).or_else(|| self.deref_target(self.prog.base_of(t))) else { break };
+                        step = next;
+                        derefs += 1;
+                    }
+                    if self.not_clone(step, 0) {
                         let what = if self.prog.structs[b as usize].is_enum { "enum" } else { "struct" };
                         return err(SP, format!("no method named `clone` found for {what} `{}` in the current scope (E0599)", self.prog.tn(pt)));
                     }
-                    let d = self.keep_expr(mcall(Expr::Paren(Box::new(Expr::Unary("*".into(), receiver.clone(), Default::default()))), "clone", vec![]));
+                    let place = (0..derefs).fold(receiver.clone(), |r, _| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), r, Default::default())))));
+                    let d = self.keep_expr(mcall(*place, "clone", vec![]));
                     return self.expr(d, None).map(Some);
                 }
             }

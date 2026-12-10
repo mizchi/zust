@@ -259,8 +259,9 @@ impl Cx<'_> {
             return err(pos, format!("binary operation `{op}` cannot be applied to a fn item (cast it to a fn pointer)"));
         }
         // (`s == x.try_into().unwrap()` / `s == x.into()` with s a String: its PartialEq impls are several (`str`,
-        // `&str`, `String`, `Path`, ..), so nothing chooses the conversion's target (E0283 at the conversion))
-        if !assign && matches!(op, "==" | "!=") && self.user_code
+        // `&str`, `String`, `Path`, ..), so nothing chooses the conversion's target (E0283 at the conversion). Not in
+        // a concrete instance of a generic fn: there `x: T` is a String, but the body's `T: Into<String>` chose it)
+        if !assign && matches!(op, "==" | "!=") && self.user_code && !self.concrete_generic_inst
             && let Some(Ty::Struct(ls)) = self.peek(left)
             && self.prog.structs[self.prog.base_of(ls) as usize].name == "String"
             && self.prog.struct_item.get(self.prog.base_of(ls) as usize).is_some_and(|&ii| ii >= self.prog.prelude_from)
