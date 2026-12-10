@@ -2191,8 +2191,11 @@ impl Session {
         deps: &[usize],
         out_dir: &std::path::Path,
     ) -> Vec<String> {
+        // (zago check, once per process: the marks of an earlier check too. Not for an editor, whose Session keeps them)
+        let marks = (!self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty()).then(|| out_dir.join(format!("{}.check-cache", crates[i].name).as_str()));
         if !self.opts.no_cache {
             self.disk = crate::build_cache::BuildCache::open(out_dir.join(format!("{}.cache", crates[i].name).as_str()).as_path());
+            self.disk_check = marks.as_ref().map(|p| crate::build_cache::BuildCache::open(p.as_path())).unwrap_or_else(crate::build_cache::BuildCache::empty);
         }
         let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
         // (record_types: this crate's records, not another's of the same fns' names)
@@ -2201,6 +2204,10 @@ impl Session {
             self.rec = self.ws_types.remove(name).unwrap_or_default();
         }
         let diags = self.check(&src);
+        if let Some(p) = &marks {
+            let _ = self.save_check_cache(p.as_path(), !diags.is_empty());
+        }
+        self.disk_check = crate::build_cache::BuildCache::empty();
         // (a program's type renamed against the prelude's: its own name, as zustc shows it; in the message only, not
         // in the file's path)
         let out = diags.iter().map(|d| self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")), &src)).collect();
@@ -2663,6 +2670,7 @@ impl Session {
             .collect();
         // Stale crates: (index, fingerprint)
         let mut stale: Vec<(usize, String)> = vec![];
+        let checked_before = checking && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty();
         for &i in &order {
             let c = &crates[i];
             let deps = all_deps(i);
@@ -2704,6 +2712,14 @@ impl Session {
             let fp = key_hex(h.finish());
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
+            // (a check: a crate an earlier check found no error in, with this same fingerprint, has none now. Its
+            //  fingerprint is in <name>.chk. Not for an editor: it wants the types of every crate it checks)
+            if checked_before && std::fs::read_to_string(out_dir.join(format!("{}.chk", c.name).as_str()).as_path()).is_ok_and(|old| old == fp) {
+                if self.opts.time {
+                    eprintln!("  {:<12} fresh (checked)", c.name);
+                }
+                continue;
+            }
             if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(fp_path.as_path()).is_ok_and(|old| old == fp) {
                 if self.opts.time {
                     eprintln!("  {:<12} fresh", c.name);
@@ -3161,8 +3177,10 @@ impl Session {
         if checking {
             let mut seen: FxSet<String> = FxSet::default();
             let mut is_stale = vec![false; crates.len()];
-            for &(i, _) in &stale {
-                is_stale[i] = true;
+            let mut fp_of: Vec<Option<&str>> = vec![None; crates.len()];
+            for (i, fp) in &stale {
+                is_stale[*i] = true;
+                fp_of[*i] = Some(fp);
             }
             let failed: Vec<bool> = prep_err.iter().map(Option::is_some).collect();
             for &i in &order {
@@ -3176,10 +3194,15 @@ impl Session {
                     CrateCheck { name, errors: vec![], blocked_by: Some(crates[j].name.clone()) }
                 } else if is_stale[i] {
                     let mut d = self.check_one(crates, &own_v, &dep_v, (&dep_items_all, match &reach_of[i] { Some(v) => Some(v.as_slice()), None => None }), i, &all_deps(i), out_dir);
+                    // (an error leaves the .chk as it was: it names a source with none, and an edit undone finds it)
+                    if let Some(fp) = fp_of[i].filter(|_| d.is_empty() && checked_before) {
+                        let _ = std::fs::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()).as_path(), fp);
+                    }
                     d.retain(|e| seen.insert(e.clone()));
                     CrateCheck { name, errors: d, blocked_by: None }
                 } else {
-                    continue;
+                    // (fresh from an earlier check that found no error in it: <name>.chk)
+                    CrateCheck { name, errors: vec![], blocked_by: None }
                 };
                 if let Some(w) = self.ws_diags.as_mut() {
                     w.push(r);

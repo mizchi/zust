@@ -1115,6 +1115,8 @@ pub struct Session {
     pub opts: Options,
     cid: Key,
     disk: crate::build_cache::BuildCache,
+    /// (zago check) the marks of the functions an earlier check checked: `<name>.check-cache`, read after `disk`
+    disk_check: crate::build_cache::BuildCache,
     mem: FxMap<Key, Vec<u8>>,
     used: FxSet<Key>,
     /// put したキー (ワークスペースの子プロセスが、作ったエントリを親に返す)
@@ -1202,7 +1204,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1263,6 +1265,42 @@ impl Session {
         Ok(n)
     }
 
+    /// A check's marks (`<name>.check-cache`): the entries it used that are not the build's (self.disk), which it
+    /// reads but leaves as they are. The build keeps in its own file only what it used, and a check's marks are not
+    /// among them
+    /// `all`: the earlier marks it did not use as well (a check that stopped at an error used few of them, and the
+    /// edit that fixes it wants them back)
+    fn save_check_cache(&mut self, path: &std::path::Path, all: bool) -> Result<usize, String> {
+        if self.opts.no_cache {
+            return Ok(0);
+        }
+        if all {
+            for k in self.disk_check.keys() {
+                self.used.insert(k);
+            }
+        }
+        let mut keys: Vec<Key> = self.used.iter().copied().collect();
+        keys.sort_unstable();
+        let mut entries: Vec<(Key, Vec<u8>)> = vec![];
+        for k in keys {
+            if self.disk.get(k).is_some() {
+                continue;
+            }
+            let v = match self.mem.get(&k) {
+                Some(v) => v.clone(),
+                None => match self.disk_check.get(k) {
+                    Some(v) => v.to_vec(),
+                    None => continue,
+                },
+            };
+            entries.push((k, v));
+        }
+        let refs: Vec<(Key, &[u8])> = entries.iter().map(|(k, v)| (*k, &v[..])).collect();
+        let n = crate::build_cache::BuildCache::save(path, &refs)?;
+        self.used.clear();
+        Ok(n)
+    }
+
     fn get(&mut self, k: Key) -> Option<Vec<u8>> {
         if self.opts.no_cache {
             return None;
@@ -1270,7 +1308,7 @@ impl Session {
         self.used.insert(k);
         match self.mem.get(&k) {
             Some(v) => Some(v.clone()),
-            None => self.disk.get(k).map(|v| v.to_vec()),
+            None => self.disk.get(k).or_else(|| self.disk_check.get(k)).map(|v| v.to_vec()),
         }
     }
 
