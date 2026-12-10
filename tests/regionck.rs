@@ -11476,3 +11476,65 @@ fn part129_qualified_constant_patterns_and_null_pointer_pointees() {
     ]);
 }
 
+
+#[test]
+fn part130_impl_trait_in_fn_generic_bounds() {
+    // (`impl Trait` as a type argument of a fn's generic parameter's bound (`T: S<impl Copy>`) is a parameter of its own,
+    // which a call infers and checks, not "`impl Trait` is not allowed in generics" (still E0562 in a struct's). As rustc
+    // 1.97)
+    part118_cases(&[
+        ("use std::fmt::Debug;\nfn f<T: Iterator<Item = impl Debug>>(t: T) {\n    for x in t {\n        println!(\"{:?}\", x);\n    }\n}\nfn g() {\n    f(vec![1u8].into_iter());\n}\n", None, None),
+        ("use std::fmt::Debug;\nfn f<T: IntoIterator<Item = impl Debug>>(t: T) -> usize {\n    t.into_iter().count()\n}\nfn g() -> usize {\n    f([1, 2])\n}\n", None, None),
+        ("struct S<T: Iterator<Item = impl Copy>>(T);\n", Some((1, "`impl Trait` is not allowed in generics")), Some((1, "`impl Trait` is not allowed in generics"))),
+        ("trait S<T> {}\nimpl S<u8> for u16 {}\nfn f<T: S<impl Copy>>(_: T) {}\nfn g() {\n    f(1u16);\n}\n", None, None),
+        ("trait S<T> {}\nimpl S<String> for u16 {}\nfn f<T: S<impl Copy>>(_: T) {}\nfn g() {\n    f(1u16);\n}\n", Some((5, "the trait bound `String: Copy` is not satisfied")), Some((5, "the trait bound `String: Copy` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn part130_type_arguments_on_an_alias_of_an_enum_and_on_modules() {
+    // (`A::<u8>::None` / `A::<u8>::Some(1)` and their patterns, A an alias that renames an enum: its variants with the
+    // arguments, not "unsupported path". `A::None::<u8>` and `m::<i32>::F` are E0109. As rustc 1.97)
+    part118_cases(&[
+        ("type A<T> = Option<T>;\nfn f() -> Option<u8> {\n    let x = A::<u8>::None;\n    x\n}\n", None, None),
+        ("type A<T> = Option<T>;\nfn f() -> Option<u8> {\n    A::<u8>::Some(1)\n}\n", None, None),
+        ("type A<T> = Option<T>;\nfn f(x: Option<u8>) -> u8 {\n    match x {\n        A::<u8>::Some(v) => v,\n        A::<u8>::None => 0,\n    }\n}\n", None, None),
+        ("type A<T> = Option<T>;\nfn f() -> Option<u8> {\n    A::None::<u8>\n}\n", Some((3, "type arguments are not allowed on this type (E0109)")), Some((3, "type arguments are not allowed on this type (E0109)"))),
+        ("mod m {\n    pub const F: u8 = 1;\n}\nfn g() -> u8 {\n    m::<i32>::F\n}\n", Some((5, "type arguments are not allowed on module `m` (E0109)")), Some((5, "type arguments are not allowed on module `m` (E0109)"))),
+    ]);
+}
+
+#[test]
+fn part130_from_iter_of_std_collections() {
+    // (`HashMap::from_iter(..)` and the other collections' (`FromIterator::from_iter` by the type's path), not "unsupported
+    // path"; the borrows the items hold are checked. As rustc 1.97)
+    part118_cases(&[
+        ("use std::collections::{HashMap, HashSet, BTreeMap, BTreeSet, VecDeque};\nfn f() -> usize {\n    let a: HashMap<u8, u8> = HashMap::from_iter([(1u8, 2u8)]);\n    let b: HashSet<u8> = HashSet::from_iter(vec![1u8]);\n    let c = BTreeMap::from_iter(vec![(1u8, 'a')]);\n    let d: BTreeSet<u8> = BTreeSet::from_iter([3u8, 1]);\n    let e = VecDeque::from_iter(0..3u8);\n    a.len() + b.len() + c.len() + d.len() + e.len()\n}\n", None, None),
+        ("use std::collections::BTreeMap;\nfn f() {\n    let s = String::new();\n    let m = BTreeMap::from_iter([(1u8, &s)]);\n    drop(s);\n    let _ = m.len();\n}\n", Some((5, "cannot move out of `s` because it is borrowed")), Some((5, "cannot move out of `s` because it is borrowed"))),
+    ]);
+}
+
+#[test]
+fn part130_destructuring_lets_without_an_initializer() {
+    // (`let (a, b): (u8, u8);` / `let [b, c];` / `let A(c);` / `let B { d };`: each binding declared without a value, as
+    // `let x: T;` is, not "`let` without initializer is not supported": a use before an assignment is E0381, a second
+    // assignment E0384, an array's elements one type. As rustc 1.97)
+    part118_cases(&[
+        ("struct A(u8);\nstruct B { d: u8 }\nfn f() -> u8 {\n    let (a, b): (u8, u8);\n    let [c, _]: [u8; 2];\n    let A(e);\n    let B { d };\n    a = 1; b = 2; c = 3; e = 4; d = 5;\n    a + b + c + e + d\n}\n", None, None),
+        ("struct A(u8);\nfn f() -> u8 {\n    let A(c);\n    c\n}\n", Some((4, "used binding `c` isn't initialized")), Some((4, "used binding `c` isn't initialized"))),
+        ("fn f() -> u8 {\n    let [b, c];\n    b = 1u8;\n    c = 2u16;\n    b\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("fn f() -> u8 {\n    let [b, c];\n    b = 1;\n    b + c\n}\n", Some((4, "used binding `c` isn't initialized")), Some((4, "used binding `c` isn't initialized"))),
+        ("fn f() {\n    let (m, n): (u8, u8);\n    m = 1;\n    n = 2;\n    n = 3;\n    let _ = (m, n);\n}\n", Some((5, "cannot assign twice to immutable variable `n`")), Some((5, "cannot assign twice to immutable variable `n`"))),
+    ]);
+}
+
+#[test]
+fn part130_associated_constants_a_primitive_does_not_have() {
+    // (`i32::ID` / `<i32>::ID` of a trait no impl for i32 implements: E0599 at the path (in a constant, at its line), not
+    // "unsupported path" at the file's start. As rustc 1.97)
+    part118_cases(&[
+        ("trait Foo { const ID: i32; }\nconst X: i32 = <i32>::ID;\nfn f() -> i32 {\n    X\n}\n", Some((2, "no associated function or constant named `ID` found for type `i32`")), Some((2, "no associated function or constant named `ID` found for type `i32`"))),
+        ("trait Foo { const ID: i32; }\nfn f() -> i32 {\n    i32::ID\n}\n", Some((3, "no associated function or constant named `ID` found for type `i32`")), Some((3, "no associated function or constant named `ID` found for type `i32`"))),
+        ("trait Foo { const ID: i32 = 3; }\nimpl Foo for i32 {}\ntrait Bar { const B: u8; }\nimpl<T> Bar for T { const B: u8 = 1; }\nfn f() -> i32 {\n    i32::ID + u8::B as i32 + i32::BITS as i32 + f64::EPSILON as i32\n}\n", None, None),
+    ]);
+}

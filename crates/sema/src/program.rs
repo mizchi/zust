@@ -19199,8 +19199,13 @@ impl Program {
             return None;
         }
         let tn = segs[0].name.as_str();
-        // (`E2::A` of `type E2 = E;`; an alias with arguments, `Lt::<'static>::None`, is not looked through yet)
-        let sid = if tn == "Self" { self_sid? } else { self.struct_index.get(tn).copied().or_else(|| self.alias_adt(tn).filter(|_| !segs[0].args))? };
+        // (`E2::A` of `type E2 = E;`; an alias with arguments only when it renames the enum, `Alias::<u8>::None` of
+        // `type Alias<T> = Option<T>;`, whose arguments are the enum's: not `Lt::<'static>::None`)
+        let sid = if tn == "Self" {
+            self_sid?
+        } else {
+            self.struct_index.get(tn).copied().or_else(|| if segs[0].args { self.alias_renames_adt(tn) } else { self.alias_adt(tn) })?
+        };
         let sd = &self.structs[sid as usize];
         if !sd.is_enum {
             return None;
@@ -19313,6 +19318,14 @@ impl Program {
             Some(_) => self.early_prim_ty(&TySyn::Named(name.to_string())),
             None => crate::ast_types::ffi_alias(name),
         }
+    }
+
+    /// The ADT a generic type alias only renames, its parameters the ADT's arguments in order (`type A<T> = E<T>;`)
+    pub fn alias_renames_adt(&self, name: &str) -> Option<u32> {
+        let (ps, TySyn::App(n, args)) = self.aliases.get(name)? else { return None };
+        let sid = *self.struct_index.get(n.as_str())?;
+        let renames = !ps.is_empty() && ps.len() == args.len() && ps.iter().zip(args).all(|(p, a)| matches!(a, TySyn::Named(x) if x == p));
+        (renames && self.structs[sid as usize].generics.len() == ps.len()).then_some(sid)
     }
 
     /// `type E2 = E;` / `type Opt<T> = Option<T>;`: the struct / enum (its base) an alias names directly

@@ -1944,6 +1944,7 @@ impl Cx<'_> {
                 if self.prog.structs[sid as usize].variants[vi].kind != crate::types::VariantKind::Unit {
                     return err(SP, "this variant has fields: use `E::V(..)` or `E::V { .. }`");
                 }
+                self.variant_targs_allowed(p, "unit variant")?;
                 // `None::<u32>`: a variant with written type arguments
                 let expected = expected.or_else(|| {
                     let args = p.segs.iter().rev().find_map(|s| if s.args.is_empty() { None } else { Some(&s.args) })?;

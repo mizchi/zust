@@ -1,1 +1,1 @@
-5:18: cannot find value `u32::NOPE` (unsupported path)
+5:18: no associated function or constant named `NOPE` found for type `u32` in the current scope (E0599)

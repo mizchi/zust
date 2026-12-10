@@ -243,10 +243,7 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced
                 if let Bound::Trait(_, bp) = b {
                     // (one written `impl`: an associated type bound, `Iterator<Item: Copy>`, is parsed as `Item = impl Copy`
                     // and is allowed there)
-                    if bp.segs.iter().any(|s| {
-                        s.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(_, PTy::Impl(_)) | crate::parse::GArg::Ty(PTy::Impl(_))))
-                            && impl_keyword_in(&s.text)
-                    }) {
+                    if bp.segs.iter().any(seg_writes_impl) {
                         return err("`impl Trait` is not allowed in generics");
                     }
                 }
@@ -869,7 +866,88 @@ fn check_impl_ret(sig: &PSig, owner: Option<&Owner>) -> R<()> {
     Ok(())
 }
 
+/// Whether a bound's segment writes `impl Trait` as a type argument or an associated type's value (`S<impl Debug>`,
+/// `IntoIterator<Item = impl Iterator>`; not the associated type bound `Item: Copy`, parsed as `Item = impl Copy`)
+fn seg_writes_impl(s: &crate::parse::Seg) -> bool {
+    use crate::parse::GArg;
+    s.args.iter().any(|a| matches!(a, GArg::Bind(_, PTy::Impl(_)) | GArg::Ty(PTy::Impl(_)))) && impl_keyword_in(&s.text)
+}
+
+/// A fn's generics with each `impl Trait` its parameters' bounds write as a type argument (`T: S<impl Debug>`) or
+/// an associated type's value (`U: IntoIterator<Item = impl Iterator>`) lifted to a type parameter of its own
+/// (`T: S<__implb0>, __implb0: Debug`, `U: IntoIterator<Item = __implb1>, __implb1: Iterator`), as rustc lowers them in
+/// a fn's generics (in a struct's, trait's or impl's they are E0562 / E0207). None when no bound writes one, or one
+/// has a const argument
+fn lift_bound_impls(g: &Generics) -> Option<Generics> {
+    use crate::parse::{GArg, Seg};
+    let writes = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(seg_writes_impl)));
+    if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if writes(bs))) {
+        return None;
+    }
+    // (a type argument / binding as text; None for a const argument)
+    fn arg_text(a: &GArg) -> Option<String> {
+        Some(match a {
+            // (not an array type's: ty_text leaves its length out)
+            GArg::Ty(t) => Some(crate::parse::ty_text(t)).filter(|t| !t.contains("; N]"))?,
+            GArg::Lifetime(l) => l.clone(),
+            GArg::Bind(n, t) => format!("{n} = {}", Some(crate::parse::ty_text(t)).filter(|t| !t.contains("; N]"))?),
+            GArg::Const(_) => return None,
+        })
+    }
+    let mut g = g.clone();
+    let mut k = 0;
+    let mut i = 0;
+    while i < g.params.len() {
+        let mut lifted: Vec<GParam> = vec![];
+        let names: Vec<String> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect();
+        if let GParam::Ty(_, bs, _) = &mut g.params[i] {
+            for b in bs.iter_mut() {
+                let Bound::Trait(_, bp) = b else { continue };
+                for s in bp.segs.iter_mut().filter(|s| seg_writes_impl(s)) {
+                    let mut text = format!("{}<", s.name);
+                    for (j, a) in s.args.iter_mut().enumerate() {
+                        if j > 0 {
+                            text.push_str(", ");
+                        }
+                        // (`S<impl Debug>` / `Iterator<Item = impl Debug>`: a parameter of its own, `S<__implb0>` /
+                        // `Iterator<Item = __implb0>` with `__implb0: Debug`, which a call infers and checks)
+                        if let GArg::Ty(PTy::Impl(ibs)) | GArg::Bind(_, PTy::Impl(ibs)) = a {
+                            let n = loop {
+                                let n = format!("__implb{k}");
+                                k += 1;
+                                if !names.contains(&n) {
+                                    break n;
+                                }
+                            };
+                            lifted.push(GParam::Ty(n.clone(), std::mem::take(ibs), None));
+                            let t = PTy::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.clone(), args: vec![], fn_args: None, text: n }], pos: Default::default() });
+                            *a = match a {
+                                GArg::Bind(b, _) => GArg::Bind(b.clone(), t),
+                                _ => GArg::Ty(t),
+                            };
+                        }
+                        text.push_str(&arg_text(a)?);
+                    }
+                    text.push('>');
+                    s.text = text;
+                }
+            }
+        }
+        g.params.extend(lifted);
+        i += 1;
+    }
+    Some(g)
+}
+
 fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) -> R<SigSyn> {
+    let lifted_sig;
+    let sig = match lift_bound_impls(&sig.generics) {
+        Some(generics) => {
+            lifted_sig = PSig { generics, ..sig.clone() };
+            &lifted_sig
+        }
+        None => sig,
+    };
     let is_const = sig.quals.iter().any(|q| q == "const");
     if is_const && let Some(owner) = owner {
         if owner.is_trait {
