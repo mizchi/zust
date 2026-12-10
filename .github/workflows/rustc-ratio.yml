@@ -24,6 +24,10 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: write
+    # (bash with pipefail: a measurement that fails under `| tee` fails its step, not the next one)
+    defaults:
+      run:
+        shell: bash
     steps:
       # (bench/deps_bench.py builds the crates in the cratebench/vendor submodules)
       - uses: actions/checkout@v4
@@ -43,7 +47,6 @@ jobs:
         run: |
           echo >> "$GITHUB_STEP_SUMMARY"
           python3 bench/rustc_ratio.py check bench/rustc_ratio.txt --head out/rustc_ratio.json | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "${PIPESTATUS[0]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

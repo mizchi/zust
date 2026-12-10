@@ -5581,7 +5581,11 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         }
     }
     let initializer = if owner.is_none() {
-        initializer_callbacks(&name, &item.init_text, sm)
+        // (an unnamed one's by its initializer, as the item is summarized from its own text (and kept by it): a
+        // derive's `const _: fn() = || { .. };` assertions, several on one item (bytemuck's Zeroable and Pod), each
+        // its own callback)
+        let unnamed = format!("_{:x}", item.init_text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
+        initializer_callbacks(if name == "_" { &unnamed } else { &name }, &item.init_text, sm)
     } else {
         item.init_text.clone()
     };
@@ -6269,6 +6273,9 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
                 }
                 tr.name.clone()
             }
+            // (`(): PrivateDiv<N, D, ..>` (typenum's `impl Rem for UInt<..>`): the bound on `()` that chooses among the
+            // impls of one trait for `()` at a member's `().m(..)` (the type checker's unit_trait_method)
+            PTy::Tuple(v) if v.is_empty() => String::new(),
             _ => continue,
         };
         let Ok(names) = bound_names(bs) else { continue };

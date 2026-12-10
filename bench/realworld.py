@@ -117,8 +117,12 @@ def clean_env(extra=None):
     """No compiler wrapper, no shared store: zago on its own"""
     env = dict(os.environ)
     # (and the target directory in the app's directory, where zago puts it without CARGO_TARGET_DIR)
-    for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "ZUST_STORE", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_TARGET_DIR"):
+    for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "ZUST_STORE", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_TARGET_DIR",
+              "CARGO_BUILD_TARGET_DIR"):
         env.pop(k, None)
+    # (cargo's default, incremental in the dev profile: CI's rust-cache exports CARGO_INCREMENTAL=0, which would time
+    # cargo's edit builds without its incremental cache)
+    env.pop("CARGO_INCREMENTAL", None)
     env.update(extra or {})
     return env
 
