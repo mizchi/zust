@@ -231,6 +231,11 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        if crate::acg::infer_fallback()
+            && let Expr::MethodCall(r, ..) = e
+        {
+            self.fallback_never_use(r)?;
+        }
         // (E0261: a method call's lifetime arguments are the function's)
         if let Expr::MethodCall(_, _, targs, ..) = e
             && targs.iter().any(|a| matches!(a, crate::parse::GArg::Lifetime(_)))
@@ -7899,6 +7904,11 @@ impl Cx<'_> {
                 if let (Ty::Ptr(true, b), Ty::Ptr(false, a)) = (at, self.prog.partial_subst(pt, &sol)) && a == b {
                     continue;
                 }
+                // (the parameter's type with what the arguments before it decided (`i32` of `v.push(x)` with `v:
+                // Vec<i32>`), `_` for what they did not, as rustc prints it; not a placeholder's (a generic body's
+                // instance), whose error names the parameter as it is)
+                let known: Vec<Option<Ty>> = sol.iter().map(|s| Some(s.unwrap_or(Ty::Param(crate::program::HOLE)))).collect();
+                let pt = Some(self.prog.partial_subst(pt, &known)).filter(|&t| !self.prog.holds_placeholder(t, 0)).unwrap_or(pt);
                 return err(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(pt), self.prog.tn(at)));
             }
         }
@@ -7973,9 +7983,15 @@ impl Cx<'_> {
         if let Some(e) = self.ref_item_mismatch(&sig, &sol) {
             return err(span, e);
         }
-        let Some(args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
-            let i = sol.iter().position(|s| s.is_none()).unwrap();
-            return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
+        let args = match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
+            Some(args) => args,
+            // (the check again of a fn whose first stopped here (compile): `!` for what nothing decides, to find an
+            // error of the rest of the body, which rustc reports instead of this one)
+            None if crate::acg::infer_fallback() => sol.iter().map(|s| s.unwrap_or(Ty::Never)).collect(),
+            None => {
+                let i = sol.iter().position(|s| s.is_none()).unwrap();
+                return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
+            }
         };
         // A generic caller can use a conditional Debug impl through its where bound.
         // During checking the bound supplies the method even when the impl's own

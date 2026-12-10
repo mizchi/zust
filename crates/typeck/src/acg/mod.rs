@@ -504,7 +504,135 @@ pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin
         }
         return compile_once(prog, insts, id, f, origin, inl, true, &mut rerun);
     }
+    if let Err(e) = &r {
+        if infer_failure(e) {
+            return Err(error_after_infer_failure(prog, insts, id, f, origin, inl).unwrap_or_else(|| e.clone()));
+        }
+    }
     r
+}
+
+pub(crate) use crate::program::infer_fallback;
+
+/// A fn's error that is a type parameter nothing decides (rustc's E0282)
+fn infer_failure(e: &str) -> bool {
+    let m = e.split_once(": ").filter(|(at, _)| at.bytes().all(|b| b.is_ascii_digit() || b == b':')).map_or(e, |(_, m)| m);
+    (m.starts_with("cannot infer type parameter `") && (!m.contains(';') || m.contains("; use turbofish")))
+        || (m.starts_with("type annotations needed for `") && m.ends_with("<..>`"))
+}
+
+/// rustc reports a type it cannot infer only where the body has no other error (it is "tainted by errors"). The fn
+/// again, with `!` for what nothing decides: an error of the rest of it, which is the one to report. Not one about
+/// the `!` itself (a bound on it, a method of it): rustc's `_` there is no error either. In its types, `_`, as rustc
+/// prints an inference variable (`expected `&_`, found `i32``)
+#[cold]
+#[inline(never)]
+fn error_after_infer_failure(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline) -> Option<String> {
+    if inl.record.is_some() {
+        return None;
+    }
+    crate::program::set_infer_fallback(true);
+    let mut rerun = false;
+    let r = compile_once(prog, insts, id, f, origin, inl, false, &mut rerun);
+    let closure = crate::program::fallback_skipped_closure();
+    crate::program::set_infer_fallback(false);
+    let e = r.err().filter(|_| !closure)?;
+    if infer_failure(&e) || e.split('`').skip(1).step_by(2).any(|t| t.starts_with('!')) {
+        return None;
+    }
+    // (and only an error of the kinds rustc's type check reports, which zustc's is sure of: not a name it does not
+    // find nor a form it does not support, which is zustc's gap more often than the program's. Not a borrow check's
+    // either: rustc does not borrow-check a body its type check failed in)
+    let m = e.split_once(": ").filter(|(at, _)| at.bytes().all(|b| b.is_ascii_digit() || b == b':')).map_or(e.as_str(), |(_, m)| m);
+    let kind = ["mismatched types", "expected ", "this function takes ", "no method named "];
+    if !kind.iter().any(|k| m.starts_with(k)) || unsupported(m) || borrow_error(m) {
+        return None;
+    }
+    // (nor a literal's default type, `i32` or `f64`, where another number's is expected: inference, which stopped,
+    // would have taken the literal's type from what it is given to (`x(&a, ..)` of `let a = 22;`, x's type of the `!`))
+    // Nor two types that are one where the `!`s are taken for any type (`Option<(!, !)>` and the `Option<!>` of a
+    // `None` given to it): an inference variable each, which inference would have made one
+    let num = |t: &str| t.trim_start_matches('&').trim_start_matches("mut ").to_string();
+    let is_num = |t: &str| matches!(t, "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64");
+    if let Some((want, got)) = m.strip_prefix("mismatched types: expected `").and_then(|r| r.split_once("`, found `")) {
+        let got = got.split('`').next().unwrap_or("");
+        if same_but_never(want, got) {
+            return None;
+        }
+        let (want, got) = (num(want), num(got));
+        if is_num(&want) && matches!(got.as_str(), "i32" | "f64") {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(e.len());
+    for (k, part) in e.split('`').enumerate() {
+        if k > 0 {
+            out.push('`');
+        }
+        if k % 2 == 1 { out.push_str(&part.replace('!', "_")) } else { out.push_str(part) }
+    }
+    Some(out)
+}
+
+/// Whether the printed types a and b are one where each `!` in either stands for any one type (of a's or b's)
+fn same_but_never(a: &str, b: &str) -> bool {
+    fn toks(s: &str) -> Vec<&str> {
+        let mut v = vec![];
+        let mut i = 0;
+        let b = s.as_bytes();
+        while i < b.len() {
+            let c = b[i];
+            if c == b' ' {
+                i += 1;
+            } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'\'' {
+                let j = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\'') {
+                    i += 1;
+                }
+                v.push(&s[j..i]);
+            } else if s[i..].starts_with("->") || s[i..].starts_with("::") {
+                v.push(&s[i..i + 2]);
+                i += 2;
+            } else {
+                let n = s[i..].chars().next().map_or(1, char::len_utf8);
+                v.push(&s[i..i + n]);
+                i += n;
+            }
+        }
+        v
+    }
+    // (past one type from i: to a `,` or a closing bracket outside brackets of its own)
+    fn skip(t: &[&str], mut i: usize) -> usize {
+        let mut d = 0i32;
+        while i < t.len() {
+            match t[i] {
+                "<" | "(" | "[" => d += 1,
+                ">" | ")" | "]" if d == 0 => break,
+                ">" | ")" | "]" => d -= 1,
+                "," if d == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        i
+    }
+    let (a, b) = (toks(a), toks(b));
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == "!" {
+            i += 1;
+            j = skip(&b, j);
+        } else if b[j] == "!" {
+            j += 1;
+            i = skip(&a, i);
+        } else if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    i == a.len() && j == b.len()
 }
 
 /// An instance made only for the editor's table of types (Insts::record_only): its types are recorded, nothing of
@@ -3334,6 +3462,21 @@ impl Cx<'_> {
             self.owned_binds += 1;
             self.own_local(loc, ty, initialized);
         }
+    }
+
+    /// Under the rerun after an inference failure: a local whose type the fallback left `!`, called, or a method or field
+    /// of it read, where rustc must know the type first and reports E0282 there, before a later mismatch (fallback of
+    /// `let mut closure0 = None;` and `match closure0.take() { Some(c) => c(), .. }`): an error the rerun does not take.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fallback_never_use(&self, e: &Expr) -> R<()> {
+        if let Expr::Path(None, p) = strip_paren(e)
+            && let Some((_, t)) = ident_of(p).and_then(|n| self.lookup(n))
+            && self.strip_refs(t) == Ty::Never
+        {
+            return Err(self.at(err_pos(e), "type annotations needed".into()));
+        }
+        Ok(())
     }
 
     pub fn lookup(&self, name: &str) -> Option<(Loc, Ty)> {
