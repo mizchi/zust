@@ -9413,6 +9413,7 @@ compile-fail	traits/no-fallback-multiple-impls.rs
 check-pass	traits/non_lifetime_binders/disqualifying-object-candidates.rs
 check-pass	traits/normalize/assoc-type-hrtb-normalization-30472.rs
 compile-fail	traits/normalize/copy-impl-cannot-normalize.rs
+compile-fail	traits/normalize/deep-norm-pending.rs
 run-pass	traits/normalize/normalize-associated-type-in-where-clause.rs
 compile-fail	traits/normalize/normalize-conflicting-impls.rs
 compile-fail	traits/normalize/self-referential-param-env-normalization.rs
@@ -9480,6 +9481,7 @@ compile-fail	traits/send-trait-objects-basic.rs
 compile-fail	traits/similarly_named_trait.rs
 check-pass	traits/solver-cycles/100347-recursive-enum-cow-slice.rs
 check-pass	traits/solver-cycles/107481-self-referential-struct-cow-as-last-field.rs
+compile-fail	traits/solver-cycles/assoc-equality-cycle.rs
 compile-fail	traits/solver-cycles/self-item-cycle.rs
 compile-fail	traits/span-bug-issue-121414.rs
 check-pass	traits/stack-error-order-dependence-2.rs

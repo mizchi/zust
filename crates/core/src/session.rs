@@ -20881,6 +20881,20 @@ fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
 fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{Block, Expr, GArg, Pos, Seg, Stmt, Ty as PTy};
     type Found<'f> = &'f mut dyn FnMut(&PTy, &Seg, Pos);
+    fn in_path(p: &crate::parse::Path, f: Found) {
+        for segment in &p.segs {
+            for arg in &segment.args {
+                if let GArg::Ty(ty) | GArg::Bind(_, ty) = arg {
+                    in_ty(ty, f);
+                }
+            }
+            if let Some((args, ret)) = &segment.fn_args {
+                for ty in args.iter().chain(ret.as_deref()) {
+                    in_ty(ty, f);
+                }
+            }
+        }
+    }
     fn in_ty(t: &PTy, f: Found) {
         match t {
             PTy::Path(q, p) => {
@@ -20891,11 +20905,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                     }
                     in_ty(q, f);
                 }
-                for a in p.segs.iter().flat_map(|s| s.args.iter()) {
-                    if let GArg::Ty(x) | GArg::Bind(_, x) = a {
-                        in_ty(x, f);
-                    }
-                }
+                in_path(p, f);
             }
             PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => in_ty(x, f),
             PTy::Tuple(v) => v.iter().for_each(|x| in_ty(x, f)),
@@ -20907,7 +20917,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             PTy::Dyn(bs) | PTy::Impl(bs) => {
                 for b in bs {
                     if let crate::parse::Bound::Trait(_, p) = b {
-                        in_ty(&PTy::Path(None, p.clone()), f);
+                        in_path(p, f);
                     }
                 }
             }
@@ -21070,8 +21080,13 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 Some(r) => r.split_once('>').map_or(r, |x| x.1).trim(),
                 None => b,
             };
-            let head = b.split('<').next().unwrap_or(b).trim();
+            let head = b.split(['<', '(']).next().unwrap_or(b).trim();
             let hname = head.rsplit("::").next().unwrap_or(head);
+            if matches!(hname, "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce")
+                && !prog.user_traits.contains(hname)
+            {
+                return false;
+            }
             let inner = inner_of(b);
             if hname == tr.name.as_str() {
                 return same(crate::program::written_type_args(&inner).iter().map(|a| bare(a)).collect());
@@ -21247,7 +21262,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             let aliased = !qpath && head.contains('<') && !alias_names.is_empty() && alias_names.iter().any(|n| names_word(head, n)) && !proj_aliases().is_empty();
             if (qpath || aliased) && !text.contains("#[cfg") {
                 let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
-                let Some(crate::parse::ItemKind::Impl(_, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
+                let Some(crate::parse::ItemKind::Impl(generics, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
                 let mut tys: Vec<&PTy> = vec![st];
                 if let Some((_, tp)) = tr {
                     for a in tp.segs.iter().flat_map(|s| s.args.iter()) {
@@ -21289,6 +21304,25 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 }
                 if let Some((pos, m)) = found {
                     return Some(format!("{}:{}: {m}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                }
+                if qpath {
+                    let mut missing = None;
+                    for (subject, bounds) in &generics.preds {
+                        let mut check_projection = |q: &PTy, tr: &Seg, _: Pos| {
+                            if missing.is_none() {
+                                missing = check(prog, &sm.impl_generics, &where_traits, &defaults, q, tr);
+                            }
+                        };
+                        in_ty(subject, &mut check_projection);
+                        for bound in bounds {
+                            if let crate::parse::Bound::Trait(false, path) = bound {
+                                in_path(path, &mut check_projection);
+                            }
+                        }
+                        if let Some(message) = missing {
+                            return Some(format!("{}:1: {message}", it.line));
+                        }
+                    }
                 }
             }
             continue;
