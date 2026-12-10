@@ -8652,22 +8652,37 @@ impl Program {
         }
         if let Some(&id) = base.and_then(|g| self.index.get(&format!("{g}::{name}"))) {
             // (`impl Tr for [u8; 1]`, `.. for [u8; 2]` ..: among impls of one name, the one whose self type fits)
-            if let Some(ids) = self.overloads.get(&self.names[id as usize]) {
-                let fit = |i: u32| match self.sigs[i as usize].self_ty {
-                    Some(st) => {
-                        let mut sol = vec![None; self.sigs[i as usize].generics.len()];
-                        let fits = if matches!(t, Ty::Box(_)) {
-                            self.match_ty_exact(st, t, &mut sol)
-                        } else {
-                            self.match_ty(st, t, &mut sol)
-                        };
-                        fits && self.impl_sized_args_fit(i, &sol)
-                    }
-                    None => false,
-                };
-                if let Some(&i) = ids.iter().find(|&&i| fit(i)) {
-                    return Some(i);
+            let fit = |i: u32| match self.sigs[i as usize].self_ty {
+                Some(st) => {
+                    let mut sol = vec![None; self.sigs[i as usize].generics.len()];
+                    let fits = if matches!(t, Ty::Box(_)) {
+                        self.match_ty_exact(st, t, &mut sol)
+                    } else {
+                        self.match_ty(st, t, &mut sol)
+                    };
+                    fits && self.impl_sized_args_fit(i, &sol)
                 }
+                None => false,
+            };
+            if let Some(ids) = self.overloads.get(&self.names[id as usize])
+                && let Some(&i) = ids.iter().find(|&&i| fit(i))
+            {
+                return Some(i);
+            }
+            // `Box<B>` may override a method while `Box<A>` uses the trait's default.
+            if matches!(t, Ty::Box(_))
+                && let Some(tr) = self.sigs[id as usize].impl_trait.as_ref()
+                && self.tdb.user.contains(tr)
+                && self.trait_parameters(tr).is_empty()
+                && self.prim_impls.contains(&(t, tr.clone()))
+                && !fit(id)
+                && let Some(&default) = self.traits.get(tr).into_iter().flatten().find(|&&method| {
+                    let sig = &self.sigs[method as usize];
+                    sig.has_body && sig.has_self && self.names[method as usize].rsplit("::").next() == Some(name)
+                })
+                && self.tdb.select(self, t, tr, None).is_some()
+            {
+                return Some(default);
             }
             return Some(id);
         }
