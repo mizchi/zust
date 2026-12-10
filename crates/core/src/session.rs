@@ -18816,6 +18816,35 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         .collect();
     static_fns.sort_unstable();
     static_fns.dedup();
+    let mut unsized_results: FxMap<&str, Vec<&str>> = FxMap::default();
+    let user_unsized_assoc = p.assoc_bounds.iter().any(|((tr, _), bounds)| {
+        p.tdb.user.contains(tr) && p.tdb.assoc_may_be_unsized(bounds)
+    });
+    if user_unsized_assoc {
+        for (tr, methods) in &p.traits {
+            if !p.tdb.user.contains(tr) {
+                continue;
+            }
+            for &method in methods {
+                let sig = &p.sigs[method as usize];
+                let Ty::Assoc(assoc) = sig.ret else { continue };
+                let (member, owner, base) = if let Some(qualified) = assoc.name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+                    let Some((owner, member)) = qualified.split_once('#') else { continue };
+                    let Ty::Struct(args) = assoc.base else { continue };
+                    let Some(&base) = p.structs[args as usize].args.first() else { continue };
+                    (member, owner, base)
+                } else {
+                    let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+                    (member, owner.unwrap_or(tr), assoc.base)
+                };
+                let member = member.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+                if sig.has_self && base == Ty::Param(0) && p.assoc_bounds_of(owner, member).is_some_and(|bounds| p.tdb.assoc_may_be_unsized(bounds)) {
+                    let name = p.names[method as usize].rsplit("::").next().unwrap_or("");
+                    unsized_results.entry(tr).or_default().push(name);
+                }
+            }
+        }
+    }
     for id in 0..p.names.len() {
         let sig = &p.sigs[id];
         // (one that zustc check leaves out, made only for the table: one of a file the table is wanted of, by its line)
@@ -18853,6 +18882,25 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                     }))
         };
+        let checks_unsized_result = !unsized_results.is_empty() && p.item_of[id]
+            .and_then(|ii| a.items.get(ii as usize))
+            .is_some_and(|item| {
+                sig.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
+                    let tr = bound.split('<').next().unwrap_or(bound).trim();
+                    unsized_results.get(tr).is_some_and(|methods| methods.iter().any(|method| {
+                        item.idents.iter().any(|&(start, end)| {
+                            let (start, end) = (start as usize, end as usize);
+                            if &a.src[start..end] != *method {
+                                return false;
+                            }
+                            let before = a.src[item.start..start].trim_end();
+                            let after = a.src[end..item.end].trim_start();
+                            (before.ends_with("::") || before.ends_with('.') && !before.ends_with(".."))
+                                && (after.starts_with('(') || after.starts_with("::"))
+                        })
+                    }))
+                })
+            });
         let (recheck, mut recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
@@ -18865,7 +18913,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 let env = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
-                if !moves && !statics && !env {
+                if !moves && !statics && !env && !checks_unsized_result {
                     if !wanted() {
                         continue;
                     }
@@ -19006,7 +19054,64 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 }))
             })
         });
-        if calls_bound && (skipped || !statics() && !calls_local_trait()) {
+        let checks_projection_return = || {
+            let Ty::Param(result) = sig.ret else { return false };
+            if !calls_bound || sig.impl_of.is_some() || sig.trait_of.is_some() || sig.impl_trait.is_some()
+                || made.contains_key(&(id as u32))
+                || !body.contains("return") && !body.trim_end().trim_end_matches('}').trim_end().ends_with(')')
+            {
+                return false;
+            }
+            let Some((result, _)) = sig.generics.get(result as usize) else { return false };
+            let mut methods = Vec::new();
+            for bound in sig.generics.iter().flat_map(|(_, bounds)| bounds) {
+                let tr = bound.split('<').next().unwrap_or(bound).trim();
+                if !p.tdb.user.contains(tr) {
+                    continue;
+                }
+                for &method in p.traits.get(tr).into_iter().flatten() {
+                    let sig = &p.sigs[method as usize];
+                    let Ty::Assoc(assoc) = sig.ret else { continue };
+                    let Some(name) = p.names[method as usize].rsplit("::").next() else { continue };
+                    if !sig.has_self || !calls_spaced_method(name) {
+                        continue;
+                    }
+                    let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+                    if owner.is_none_or(|owner| owner == tr) && bound.contains('=')
+                        && crate::ast_summary::assoc_bindings(bound).iter().any(|(name, ty)| {
+                            name == member && matches!(ty, crate::types::TySyn::Named(ty) if ty == result)
+                        })
+                    {
+                        continue;
+                    }
+                    methods.push(name);
+                }
+            }
+            if methods.is_empty() {
+                return false;
+            }
+            let Ok(function) = fn_ast(a, id as u32) else { return false };
+            fn method_name(expr: &Expr) -> Option<&str> {
+                match expr {
+                    Expr::Paren(value) => method_name(value),
+                    Expr::MethodCall(_, name, ..) => Some(name),
+                    Expr::Call(callee, _) if let Expr::Path(_, path) = &**callee && path.segs.len() > 1 => {
+                        path.segs.last().map(|seg| seg.name.as_str())
+                    }
+                    _ => None,
+                }
+            }
+            let stmts = &function.block.stmts;
+            stmts.iter().enumerate().any(|(i, stmt)| {
+                let expr = match stmt {
+                    Stmt::Expr(Expr::Return(Some(expr), _), _) => &**expr,
+                    Stmt::Expr(expr, false) if i + 1 == stmts.len() => expr,
+                    _ => return false,
+                };
+                method_name(expr).is_some_and(|name| methods.contains(&name))
+            })
+        };
+        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_projection_return()) {
             if !skipped && !wanted() {
                 continue;
             }
@@ -19015,7 +19120,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
         // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
         // "expected PotentialCodePoint, found T" in icu_collections))
-        if calls_bound && !skipped {
+        if (calls_bound || checks_unsized_result) && !skipped {
             recheck_static = true;
         }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
@@ -20833,6 +20938,20 @@ fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
 fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{Block, Expr, GArg, Pos, Seg, Stmt, Ty as PTy};
     type Found<'f> = &'f mut dyn FnMut(&PTy, &Seg, Pos);
+    fn in_path(p: &crate::parse::Path, f: Found) {
+        for segment in &p.segs {
+            for arg in &segment.args {
+                if let GArg::Ty(ty) | GArg::Bind(_, ty) = arg {
+                    in_ty(ty, f);
+                }
+            }
+            if let Some((args, ret)) = &segment.fn_args {
+                for ty in args.iter().chain(ret.as_deref()) {
+                    in_ty(ty, f);
+                }
+            }
+        }
+    }
     fn in_ty(t: &PTy, f: Found) {
         match t {
             PTy::Path(q, p) => {
@@ -20843,11 +20962,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                     }
                     in_ty(q, f);
                 }
-                for a in p.segs.iter().flat_map(|s| s.args.iter()) {
-                    if let GArg::Ty(x) | GArg::Bind(_, x) = a {
-                        in_ty(x, f);
-                    }
-                }
+                in_path(p, f);
             }
             PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => in_ty(x, f),
             PTy::Tuple(v) => v.iter().for_each(|x| in_ty(x, f)),
@@ -20859,7 +20974,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             PTy::Dyn(bs) | PTy::Impl(bs) => {
                 for b in bs {
                     if let crate::parse::Bound::Trait(_, p) = b {
-                        in_ty(&PTy::Path(None, p.clone()), f);
+                        in_path(p, f);
                     }
                 }
             }
@@ -21022,8 +21137,13 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 Some(r) => r.split_once('>').map_or(r, |x| x.1).trim(),
                 None => b,
             };
-            let head = b.split('<').next().unwrap_or(b).trim();
+            let head = b.split(['<', '(']).next().unwrap_or(b).trim();
             let hname = head.rsplit("::").next().unwrap_or(head);
+            if matches!(hname, "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce")
+                && !prog.user_traits.contains(hname)
+            {
+                return false;
+            }
             let inner = inner_of(b);
             if hname == tr.name.as_str() {
                 return same(crate::program::written_type_args(&inner).iter().map(|a| bare(a)).collect());
@@ -21199,7 +21319,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             let aliased = !qpath && head.contains('<') && !alias_names.is_empty() && alias_names.iter().any(|n| names_word(head, n)) && !proj_aliases().is_empty();
             if (qpath || aliased) && !text.contains("#[cfg") {
                 let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
-                let Some(crate::parse::ItemKind::Impl(_, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
+                let Some(crate::parse::ItemKind::Impl(generics, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
                 let mut tys: Vec<&PTy> = vec![st];
                 if let Some((_, tp)) = tr {
                     for a in tp.segs.iter().flat_map(|s| s.args.iter()) {
@@ -21241,6 +21361,25 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 }
                 if let Some((pos, m)) = found {
                     return Some(format!("{}:{}: {m}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                }
+                if qpath {
+                    let mut missing = None;
+                    for (subject, bounds) in &generics.preds {
+                        let mut check_projection = |q: &PTy, tr: &Seg, _: Pos| {
+                            if missing.is_none() {
+                                missing = check(prog, &sm.impl_generics, &where_traits, &defaults, q, tr);
+                            }
+                        };
+                        in_ty(subject, &mut check_projection);
+                        for bound in bounds {
+                            if let crate::parse::Bound::Trait(false, path) = bound {
+                                in_path(path, &mut check_projection);
+                            }
+                        }
+                        if let Some(message) = missing {
+                            return Some(format!("{}:1: {message}", it.line));
+                        }
+                    }
                 }
             }
             continue;

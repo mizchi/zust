@@ -17,22 +17,22 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-10 12:24 UTC on `42e5c52`: 223 of 273 crates build (81.5% of their downloads); 358 errors in 38 packages.
+Survey of 2026-12-10 13:47 UTC on `09531b8`: 218 of 273 crates build (79.6% of their downloads); 359 errors in 39 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.7% | 16 |
 | 2 | zago panicked: index out of bounds: the len is N but the index is N | none yet | 4.1% | 9 |
-| 3 | macro `…` is not supported | none yet | 0.6% | 0 |
-| 4 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
-| 5 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 0 |
-| 6 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
-| 7 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
-| 8 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
-| 9 | unsupported expression in constant | none yet | 0.3% | 1 |
-| 10 | not an integer constant | none yet | 0.3% | 0 |
-| 11 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.3% | 0 |
-| 12 | method `…` has an incompatible type for trait `…` (E0053) | none yet | 0.3% | 0 |
+| 3 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 2.0% | 5 |
+| 4 | macro `…` is not supported | none yet | 0.6% | 0 |
+| 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
+| 6 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 0 |
+| 7 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
+| 8 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
+| 9 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
+| 10 | unsupported expression in constant | none yet | 0.3% | 1 |
+| 11 | not an integer constant | none yet | 0.3% | 0 |
+| 12 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.3% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -50,7 +50,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
-No issue yet, the next to file: zago panicked: index out of bounds: the len is N but the ind… (4.1%); macro `…` is not supported (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); use of moved value: `…` (moved at N:N) (0.4%); unsupported expression in constant (0.3%).
+No issue yet, the next to file: zago panicked: index out of bounds: the len is N but the ind… (4.1%); the size for values of type `…` cannot be known at compilati… (2.0%); macro `…` is not supported (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); use of moved value: `…` (moved at N:N) (0.4%).
 
 <!-- /crate-priorities -->
 

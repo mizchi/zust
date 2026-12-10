@@ -921,6 +921,49 @@ fn shorthand_projection_in_supertrait_arguments_reports_cycles() {
 }
 
 #[test]
+fn shorthand_projection_in_a_parameters_own_bound_reports_cycles() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "trait Family<X = ()> { type A; type B; }\ntrait Other { type C; }\n";
+    for signature in [
+        "fn f<T: Family<A = T::B>>()",
+        "fn f<T>() where T: Family<A = T::B>",
+        "fn f<T: Family<Option<T::B>>>()",
+        "fn f<T: crate::Family<A = T::B>>()",
+    ] {
+        let source = format!("{prefix}{signature} {{}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("computing the bounds for type parameter `T` (E0391)")), "{source}\n{diagnostics:?}");
+    }
+    for signature in ["fn f<T: Family<A = <T as Family>::B>>()", "fn f<T: Family<A = T::C> + Other>()", "fn f<T: Family<A = U::B>, U: Family>()"] {
+        let source = format!("{prefix}{signature} {{}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn impl_where_projections_require_a_bound_on_their_subject() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "trait Family { type Item; }\ntrait Child: Family {}\ntrait Marker {}\ntrait Other<X: ?Sized> {}\n";
+    for predicate in [
+        "<T as Family>::Item: Sized",
+        "T: Other<<T as Family>::Item>",
+        "T: FnOnce(<T as Family>::Item)",
+        "T: FnOnce() -> <T as Family>::Item",
+        "T: Other<dyn Fn() -> <T as Family>::Item>",
+    ] {
+        let source = format!("{prefix}impl<T> Marker for T\nwhere {predicate} {{}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("the trait bound `T: Family` is not satisfied (E0277)")), "{source}\n{diagnostics:?}");
+        for given in ["Family", "Child"] {
+            let source = source.replace("impl<T>", &format!("impl<T: {given}>"));
+            let diagnostics = check(&source);
+            assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn trait_object_alias_needs_indirection_in_a_return_type() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let errors = check("type Output = dyn std::fmt::Debug;\nfn f() ->\n    Output { loop {} }\nfn main() {}\n");
@@ -1898,6 +1941,20 @@ fn opaque_arguments_keep_their_relaxed_sized_bound() {
 }
 
 #[test]
+fn generic_returns_compare_a_bound_methods_associated_result() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "trait Output { type Value; fn get(self) -> Self::Value; }\n";
+    for expr in ["t.get()", "Output::get(t)"] {
+        let source = format!("{prefix}fn f<T: Output, R>(t: T) -> R {{\n    return {expr};\n}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("<T as Output>::Value") && d.msg.ends_with("(E0308)")), "{source}\n{diagnostics:?}");
+        let source = source.replace("T: Output, R", "T: Output<Value = R>, R");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn associated_types_are_sized_unless_relaxed() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     for value in ["[u8]", "dyn Marker", "Wrapper<[u8]>"] {
@@ -1908,6 +1965,29 @@ fn associated_types_are_sized_unless_relaxed() {
     for (bound, value) in [("", "&'static [u8]"), (": ?Sized", "[u8]"), (": ?Sized", "dyn Marker")] {
         let source = format!("trait Marker {{}} trait Tr {{ type Output{bound}; }} impl Tr for () {{ type Output = {value}; }} fn main() {{}}");
         assert!(session.check(&source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn associated_type_locals_require_a_sized_result() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = "trait Get { type Value: ?Sized; fn get(&self) -> Self::Value; }\nfn use_value<T: Get>(t: T) {\n    let _value = t.get();\n}\nfn main() {}";
+    let instantiated = source.replace("fn main() {}", "struct Value;\nimpl Get for Value { type Value = u8; fn get(&self) -> u8 { 0 } }\nfn main() { use_value(Value); }");
+    let uninitialized = source.replace("let _value = t.get();", "let _value: T::Value;");
+    for source in [source, &instantiated, &uninitialized] {
+        let diagnostics = session.check(source);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("<T as Get>::Value") && d.msg.ends_with("(E0277)")), "{diagnostics:?}");
+    }
+    for source in [
+        source.replace("(t: T) {", "(t: T) where T::Value: Sized {"),
+        source.replace("T: Get>", "T: Get<Value = u8>>"),
+        source.replace("-> Self::Value", "-> &Self::Value"),
+        source.replace("?Sized", "?Sized + Clone"),
+        format!("trait Cap: Sized {{}}\n{}", source.replace("?Sized", "?Sized + Cap")),
+        format!("trait Cap where Self: Sized {{}}\n{}", source.replace("?Sized", "?Sized + Cap")),
+    ] {
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
     }
 }
 
@@ -8701,6 +8781,42 @@ fn requires<T: Child<Item = u16>>(_: T) {}
 fn main() { requires(Value); }
 "#;
     assert!(check(own).is_empty(), "{own}");
+}
+
+#[test]
+fn generic_calls_compare_inherited_associated_equalities() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let invalid = [
+        ("trait Family { type Output; }\ntrait Child: Family {}", "Family<Output = bool>", "Child<Output = char>"),
+        ("trait Family { type Output; }\ntrait Child: Family {}", "Child<Output = bool>", "Child + Family<Output = char>"),
+        ("trait Family<A> { type Output; }\ntrait Child<A> where Self: Family<A, Output = A> {}", "Family<char, Output = bool>", "Child<char>"),
+    ];
+    for (traits, required, given) in invalid {
+        let source = format!("{traits}\nfn require<T: {required}>(_: &T) {{}}\nfn caller<T: {given}>(t: &T) {{ require(t); }}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 4, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("as Family") && diagnostics[0].msg.ends_with("(E0271)"), "{diagnostics:?}");
+        let source = source.replace("Output = bool", "Output = char");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    for source in [r#"
+trait Family<A = u8> { type Output; }
+trait Child: Family {}
+fn require<T: Family<u16, Output = bool>>(_: &T) {}
+fn caller<T: Child<Output = char> + Family<u16, Output = bool>>(t: &T) { require(t); }
+fn main() {}
+"#, r#"
+trait Family<A> { type Output; }
+trait Child<A> where Self: Family<A, Output = A> {}
+fn require<T: Family<char, Output = char>>(_: &T) {}
+fn caller<T: Child<char> + Family<char>>(t: &T) { require(t); }
+fn main() {}
+"#] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
 }
 
 #[test]

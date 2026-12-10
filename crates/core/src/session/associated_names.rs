@@ -74,7 +74,7 @@ struct Scope<'a> {
     generics: Option<&'a Generics>,
     check_self: bool,
     trait_header: bool,
-    supertrait: Option<(&'a Path, bool)>,
+    subject_bound: Option<(&'a Path, &'a str, bool)>,
 }
 
 impl Scope<'_> {
@@ -330,6 +330,9 @@ impl<'s> Check<'s> {
             return true;
         }
         let Some(root) = first.or(from_owner) else { return false };
+        if projected_parameter(root, |base, name| base == parameter && name == member) {
+            return true;
+        }
         let tr = root.split(['<', '(']).next().unwrap_or(root).trim();
         let Some(Some(decl)) = self.traits.get(tr) else { return false };
         let Some(members) = decl.members.get_or_init(|| self.read_trait(decl)) else { return false };
@@ -398,9 +401,9 @@ impl<'s> Check<'s> {
         self.path_args(path, scope)
     }
 
-    fn supertrait_bound(&self, bound: &Bound, scope: Scope<'_>, header: bool) -> Found {
+    fn subject_bound(&self, bound: &Bound, scope: Scope<'_>, parameter: &str, trait_header: bool) -> Found {
         let Bound::Trait(false, path) = bound else { return self.bound(bound, scope) };
-        self.bound(bound, Scope { supertrait: Some((path, header)), ..scope })
+        self.bound(bound, Scope { subject_bound: Some((path, parameter, trait_header)), ..scope })
     }
 
     fn path_args(&self, path: &Path, scope: Scope<'_>) -> Found {
@@ -431,18 +434,20 @@ impl<'s> Check<'s> {
                 };
                 if let Some((base, member)) = shorthand {
                     let name = display(&member.name);
-                    if base == "Self" && !self.shadowing
-                        && let Some((parent, header)) = scope.supertrait
-                        && let Some(owner) = scope.owner
+                    // Finding T::Item re-enters this bound if it can supply Item.
+                    if !self.shadowing
+                        && let Some((parent, parameter, trait_header)) = scope.subject_bound
+                        && base == parameter
                         && let Some(last) = parent.segs.last()
-                        && (standard_path(&parent.segs) || unqualified(parent))
+                        && (standard_path(&parent.segs) || unqualified(parent)
+                            || matches!(parent.segs.as_slice(), [head, _] if head.name == "self" || head.name == "crate"))
                     {
                         let tr = if standard_path(&parent.segs) { format!("std::{}", last.name) } else { last.name.clone() };
                         if self.has_member(&tr, &member.name, true, &mut FxSet::default()) == Some(true) {
-                            if header {
+                            if trait_header && let Some(owner) = scope.owner {
                                 return Some(Error::new(Pos::default(), owner, format!("cycle detected when computing the super traits of `{}` with associated type name `{name}` (E0391)", display(owner))));
                             }
-                            return Some(Error::new(path.pos, &member.name, "cycle detected when computing the bounds for type parameter `Self` (E0391)".to_owned()));
+                            return Some(Error::new(path.pos, &member.name, format!("cycle detected when computing the bounds for type parameter `{base}` (E0391)")));
                         }
                     }
                     if self.ambiguous(scope, base, &member.name) {
@@ -506,9 +511,9 @@ impl<'s> Check<'s> {
             .params
             .iter()
             .find_map(|parameter| match parameter {
-                GParam::Ty(_, bounds, default) => bounds
+                GParam::Ty(parameter, bounds, default) => bounds
                     .iter()
-                    .find_map(|b| self.bound(b, scope))
+                    .find_map(|b| self.subject_bound(b, scope, parameter, false))
                     .or_else(|| default.as_ref().and_then(|t| self.ty(t, scope))),
                 GParam::Const(_, ty, _) => self.ty(ty, scope),
                 GParam::Lifetime(_) => None,
@@ -517,8 +522,12 @@ impl<'s> Check<'s> {
                 generics.preds.iter().find_map(|(ty, bounds)| {
                     self.ty(ty, scope)
                         .or_else(|| bounds.iter().find_map(|b| {
-                            if scope.trait_header && self_path(ty) {
-                                self.supertrait_bound(b, scope, false)
+                            if let Some(parameter) = parameter_name(ty).filter(|&name| {
+                                name == "Self" && scope.trait_header
+                                    || generics.params.iter().any(|p| matches!(p, GParam::Ty(param, ..) if param == name))
+                                    || scope.enclosing.iter().any(|(param, _)| param == name)
+                            }) {
+                                self.subject_bound(b, scope, parameter, false)
                             } else {
                                 self.bound(b, scope)
                             }
@@ -601,7 +610,7 @@ impl<'s> Check<'s> {
             ItemKind::Trait(name, ..) => Some(name.as_str()),
             _ => owner,
         };
-        let scope = Scope { owner, enclosing, generics, check_self, trait_header: matches!(item, ItemKind::Trait(..)), supertrait: None };
+        let scope = Scope { owner, enclosing, generics, check_self, trait_header: matches!(item, ItemKind::Trait(..)), subject_bound: None };
         if let Some(found) = generics.and_then(|g| self.generics(g, scope)) {
             return Some(found);
         }
@@ -619,7 +628,7 @@ impl<'s> Check<'s> {
                 variants.iter().find_map(|(_, fields, _)| self.fields(fields, scope))
             }
             ItemKind::Trait(_, _, bounds, _) => {
-                bounds.iter().find_map(|b| self.supertrait_bound(b, scope.without_self_diagnostic(), true))
+                bounds.iter().find_map(|b| self.subject_bound(b, scope.without_self_diagnostic(), "Self", true))
             }
             ItemKind::Impl(_, _, ty, _) | ItemKind::Static(_, _, ty, _) => self.ty(ty, scope.without_self_diagnostic()),
             ItemKind::Type(_, _, bounds, ty) => bounds
