@@ -1585,6 +1585,41 @@ fn macro_written_impl_bounds_by_the_trait_they_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// E0601 of a binary crate of one file with an unsaved document (the overlay): at the end of the unsaved text, not of
+/// the saved file's
+#[test]
+fn check_workspace_with_overlay_no_main_at_unsaved_end() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_overlay_main_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("solo")).unwrap();
+    std::fs::write(dir.join("solo/main.rs"), "fn main() {}\n").unwrap();
+    let spec = zustc::session::CrateSpec {
+        name: "solo".to_string(),
+        root: dir.join("solo/main.rs"),
+        display: "solo/main.rs".to_string(),
+        lib: false,
+        edition: None,
+        deps: vec![],
+        aliases: vec![],
+        features: vec![],
+        exe: Some("solo".to_string()),
+        cfgs: vec![],
+        env: vec![],
+        proc_macro: None,
+        proc_macro_key: None,
+        shared: false,
+        test: false,
+    };
+    let crates = [spec];
+    let out = dir.join("t");
+    let only = ["solo".to_string()];
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    let ov = [(dir.join("solo/main.rs"), "\n\nfn helper() {}\n".to_string())];
+    let r = s.check_workspace_with(&crates, &out, vec![], Some(&only), &ov).unwrap();
+    assert!(r[0].errors.len() == 1 && r[0].errors[0].contains("3:15: no `main` function"), "{:?}", r[0].errors);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// check_workspace_with, as an editor uses it: an unsaved document (the overlay) is read in place of its file, a
 /// module's too; only the crates named are checked and reported (a dependency with an error in a fn body is read for
 /// its interface, and its error is not reported); and the same Session checks again after another edit

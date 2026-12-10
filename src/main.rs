@@ -189,6 +189,11 @@ fn main() {
             s.externs = std::mem::take(&mut map.externs);
             // (the file as written was looked at for that: Session::cfg_checked)
             s.cfg_checked = true;
+            s.root_file = Some(input.clone());
+        }
+        // (where the other files are: an error in a macro's body there stays at the call)
+        if map.files.len() > 1 {
+            s.file_segs = map.segs.clone();
         }
         let diags = s.check(&src);
         for d in &diags {

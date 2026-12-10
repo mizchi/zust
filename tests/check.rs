@@ -1572,6 +1572,31 @@ fn a_doc_comment_a_crate_file_ends_in() {
     assert!(err.contains(":2:1: expected item after doc comment"), "{err}");
 }
 
+#[test]
+fn no_main_at_the_end_of_the_file_as_written() {
+    // (E0601 is at the end of the crate's last item as written (rustc 1.97), for `zustc check` and a build: one a
+    // macro expands to items, one `cfg` takes away, and before a comment after it)
+    let dir = std::env::temp_dir().join(format!("zust-no-main-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        ("macro_rules! m {\n    () => {\n        fn g() {}\n        fn h() {}\n    };\n}\nm!();\n", ":7:6: no `main` function"),
+        ("fn g() {}\n#[cfg(any())]\nfn h() {\n}\n", ":4:2: no `main` function"),
+        ("macro_rules! m {\n    ($i:ident) => {\n        fn $i() {}\n    };\n}\nm!(g);\nm!(h);\n// trailing\n", ":7:7: no `main` function"),
+        // (in characters, a non-ASCII name before it)
+        ("const é: u8 = 0;\n", ":1:17: no `main` function"),
+    ];
+    for (i, (src, want)) in cases.iter().enumerate() {
+        let f = dir.join(format!("c{i}.rs"));
+        std::fs::write(&f, src).unwrap();
+        for args in [vec!["check".into(), f.clone().into_os_string()], vec![f.clone().into_os_string(), "-o".into(), dir.join(format!("c{i}")).into_os_string()]] {
+            let o = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).args(&args).output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr).replace(": ", ":").replace(":no", ": no");
+            assert!(err.contains(want), "{args:?}\n{src}\n{err}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `#![deny(unreachable_code)]` inside expressions: an argument after one that diverges, a call whose last argument
 /// diverges, an operation whose operand diverges, and the statement after a `match` on an empty enum or an
 /// `if`/`else` whose branches both diverge; not the right of `||`, which may not run
@@ -5478,9 +5503,9 @@ fn a_name_a_macro_argument_writes_is_reported_at_the_argument() {
     // (by tokens: a `)` in a string argument closes nothing)
     let d = s.check("macro_rules! m { ($s:literal, $id:ident) => { $id } }\nfn main() {\n    m!(\")\",\n        x\n    );\n}\n");
     assert_eq!(d.first().map(|d| (d.line, d.col)), Some((4, 9)), "{d:?}");
-    // (a name the definition writes itself may come from its body: it stays at the call)
+    // (a name the definition writes itself: in its body, as rustc reports it)
     let d = s.check("macro_rules! m {\n    ($unused:ident) => { x };\n}\nfn main() {\n    m!(\n        x\n    );\n}\n");
-    assert_eq!(d.first().map(|d| (d.line, d.col)), Some((5, 5)), "{d:?}");
+    assert_eq!(d.first().map(|d| (d.line, d.col)), Some((2, 26)), "{d:?}");
 }
 
 #[test]

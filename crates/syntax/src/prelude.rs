@@ -43,6 +43,32 @@ fn items() -> &'static [(PItem, Option<&'static str>, bool)] {
     PRELUDE_ITEMS
 }
 
+/// Whether a `for` loop iterates a place by value, `for (k, v) in dict {` / `for x in self.items {`: an expression
+/// of identifiers and fields only (not a call, a reference, a range or a block). By each `{` (a memchr) and the text
+/// before it, read backwards: a search for `for ` would read the whole source
+fn for_over_place(src: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (brace, _) in src.match_indices('{') {
+        let before = src[..brace].trim_end();
+        // (by bytes, a non-ASCII one as part of a word (`café`): the place then starts after an ASCII byte, on a
+        // char boundary, also after a comment's `// café`)
+        let at = before.bytes().rposition(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c >= 0x80)).map_or(0, |p| p + 1);
+        // (the `in` first: most `{`s open an item or a block, with no `in` before them; and the place's `..` by its
+        // bytes, not a substring search for each `{`)
+        let pre = before[..at].trim_end();
+        let Some(stem) = pre.strip_suffix("in").filter(|_| pre.len() < at) else { continue };
+        let place = before[at..].as_bytes();
+        if place.first().is_none_or(|&b| b == b'.' || b.is_ascii_digit()) || place.windows(2).any(|w| w == b"..") || stem.ends_with(word) {
+            continue;
+        }
+        let head = &stem[stem.rfind([';', '{', '}']).map_or(0, |p| p + 1)..];
+        if head.split(|c: char| !word(c)).any(|w| w == "for") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a call that makes an iterator (`.iter()` / `.into_iter()` / `(a..b)`) is followed by a method
 /// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`
 fn iter_chain(src: &str) -> bool {
@@ -76,7 +102,8 @@ fn iter_chain(src: &str) -> bool {
             }
             if j < b.len() && b[j] == b';' {
                 let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
-                if src[st..i + k].trim_start().starts_with("let ") {
+                // (but `v.into_iter();` is one: the code generator makes its IntoIter only with the iterators)
+                if src[st..i + k].trim_start().starts_with("let ") || s == "into_iter" {
                     return true;
                 }
             }
@@ -84,9 +111,38 @@ fn iter_chain(src: &str) -> bool {
             i = end;
         }
     }
+    // (`for x in &mut v.iter()`: the loop's iterator is the reference, std's `impl Iterator for &mut I`, which the
+    // code generator has only with the iterators)
+    // (an item's, run for each: only one with an iterator made, and by its `&`s (a memchr) with an `in` before them,
+    // not by a search for `in ` over it)
+    if !found.is_empty() {
+        for (amp, _) in src.match_indices('&') {
+            let before = src[..amp].trim_end();
+            let Some(stem) = before.strip_suffix("in").filter(|_| before.len() < amp) else { continue };
+            if stem.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let head = &src[amp..amp + src[amp..].find(['{', ';']).unwrap_or(src.len() - amp)];
+            if found.iter().any(|&end| end > amp && end <= amp + head.len()) {
+                return true;
+            }
+        }
+    }
     // After the `)` of `(a..b).`
+    // (each `..` by its first `.` (a memchr) and the byte after it: a substring search, set up for each item, costs
+    // more than the item's few `.`s)
+    let dots = |from: usize| {
+        let mut p = from;
+        while let Some(k) = src[p..].find('.') {
+            if b.get(p + k + 1) == Some(&b'.') {
+                return Some(p + k - from);
+            }
+            p += k + 1;
+        }
+        None
+    };
     let mut i = 0;
-    while let Some(k) = src[i..].find("..") {
+    while let Some(k) = dots(i) {
         let mut j = i + k + 2;
         // (`(0..v.len())`: calls inside the range's end are skipped over)
         let mut depth = 0u32;
@@ -2546,6 +2602,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("vec") {
         need.extend(["Vec", "with_capacity", "push", "__exr_memset"]);
     }
+    // (`"a".try_into()` into a String is `String::from("a")`, which no word of the source names)
+    if need.contains("String") && sc.has("try_into") {
+        need.insert("from");
+    }
     if need.contains("to_string") || need.contains("to_owned") {
         need.extend(["String", "from"]);
     }
@@ -2957,7 +3017,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_deque_into_vec");
         }
     }
-    if need.contains("BTreeSet") && sc.has("for") && sc.has("in") {
+    // (`for x in d` of a collection by value: the loop calls its `into_iter`, which no word of the source names. Of
+    // a map, a VecDeque or a BinaryHeap only where a loop iterates a place: `for r in m.iter().filter(..)` does not,
+    // and the into_iter methods are a cost to every program with a map and a loop, bench/gen_traits.py's)
+    if need.contains("BTreeSet") && sc.has("for") && sc.has("in")
+        || ["HashMap", "BTreeMap", "VecDeque", "BinaryHeap"].iter().any(|n| need.contains(n)) && for_over_place(user_src)
+    {
         need.insert("into_iter");
     }
     // (`for (k, v) in m` with m: `&mut HashMap<K, V>`, or `for (k, v) in &mut m`: the loop calls the map's
@@ -3593,6 +3658,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("BufReader") && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
+    // (`use std::io::prelude::*`: Read, Write, BufRead and Seek, which no word of the source names. The word first:
+    // a path that is not there reads the whole source for a spaced one, `io  ::  prelude`)
+    if sc.has_text("prelude") && sc.has("io::prelude") {
+        need.extend(["Read", "Write", "BufRead", "Seek"]);
+    }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
@@ -3604,7 +3674,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if (need.contains("Iterator") || need.contains("next")) && sc.has("FusedIterator") {
         need.insert("__fused_mark");
     }
-    if sc.has("ManuallyDrop") || sc.has("AssertUnwindSafe") || sc.has("LazyCell") {
+    if sc.has("ManuallyDrop") || sc.has("AssertUnwindSafe") || sc.has("LazyCell") || sc.has("LazyLock") {
         need.extend(["Deref", "deref", "deref_mut"]);
     }
     if sc.has("Pin") || need.contains("Pin") {
@@ -3848,6 +3918,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || (producer && need.contains("next"))
         // (a slice iterator's type named: `xs: &mut std::slice::Iter<'a, T>`, iterated with no `iter()` of its own)
         || ["Iter", "IterMut"].iter().any(|n| need.contains(n))
+        // (or another iterator's, with an adapter called on it: `fn f(it: &mut IntoIter<u8>) { it.take_while(..) }`)
+        || (["IntoIter", "Chars", "CharIndices", "Peekable"].iter().any(|n| need.contains(n)) || sc.has_text("Range<"))
+            && ITER_NAMES.iter().any(|n| *n != "Iterator" && need.contains(n))
         // (and that one, whose `iter.into_iter()` of a `&[T]` is the slice's Iter; or `I::IntoIter: ExactSizeIterator`)
         || into_iter_bound
         || need.contains("ExactSizeIterator")
