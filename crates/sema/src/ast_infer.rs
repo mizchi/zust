@@ -396,6 +396,10 @@ struct Inf<'p> {
     /// Receivers of a program's generic struct with parameters left open, and the result variables of their Into calls
     /// (finish_adt_into_conversions)
     adt_into_conversions: Vec<(u32, u32)>,
+    /// Method calls of one trait's impls for one Self that differ only in the trait's arguments and the result
+    /// (`x.as_()` of num-traits' `AsPrimitive<u8> for u32`, `AsPrimitive<f32> for u32`, ..): the candidates and the
+    /// result variable, which a later use decides (finish_result_overloads)
+    result_overloads: Vec<(Vec<u32>, u32)>,
     extend_map_items: Vec<(u32, u32)>,
     /// A Result's operand error and the surrounding function's error.
     try_errs: Vec<(u32, u32)>,
@@ -617,6 +621,7 @@ fn infer_block(
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
         adt_into_conversions: vec![],
+        result_overloads: vec![],
         extend_map_items: vec![],
         try_errs: vec![],
         try_ret_defaults: vec![],
@@ -743,6 +748,7 @@ fn infer_block(
     s.finish_assocs();
     s.finish_int_into_conversions();
     s.finish_adt_into_conversions();
+    s.finish_result_overloads();
     for (item, element) in std::mem::take(&mut s.extend_map_items) {
         s.extend_map_item(item, element);
     }
@@ -1674,6 +1680,19 @@ impl Inf<'_> {
                 let known = self.known(input);
                 self.unify(receiver, known);
             }
+        }
+    }
+
+    /// A result that no later use decided takes the first candidate's, as the call would have without a later use
+    fn finish_result_overloads(&mut self) {
+        for (cands, result) in std::mem::take(&mut self.result_overloads) {
+            let root = self.find(result) as usize;
+            if self.shape[root].is_some() {
+                continue;
+            }
+            let first = self.prog.sigs[cands[0] as usize].ret;
+            let known = self.known(first);
+            self.unify(result, known);
         }
     }
 
@@ -4792,6 +4811,45 @@ impl Inf<'_> {
         }
     }
 
+    /// apply_recv of id, or of the impls result_overloads_of gives, whose result a later use decides
+    fn apply_recv_overloaded(&mut self, id: u32, avs: Vec<u32>, rv: u32) -> u32 {
+        let Some(cands) = self.turbofish.is_none().then(|| self.result_overloads_of(id)).flatten() else {
+            return self.apply_recv(Some(id), avs, rv);
+        };
+        // (the receiver and the arguments, which are the same for each)
+        self.apply_recv(Some(id), avs, rv);
+        let result = self.var();
+        self.result_overloads.push((cands, result));
+        result
+    }
+
+    /// The impls of id's trait for id's Self whose methods of id's name differ only in the trait's arguments and the
+    /// result, none generic and each result a type of its own (`AsPrimitive<u8> for u32`, `AsPrimitive<f32> for u32`):
+    /// which of them a call is, only the use of its result tells
+    fn result_overloads_of(&self, id: u32) -> Option<Vec<u32>> {
+        let prog = self.prog;
+        let s0 = &prog.sigs[id as usize];
+        let tr = s0.impl_trait.as_deref()?;
+        if !s0.has_self || !s0.generics.is_empty() || prog.has_param(s0.ret) {
+            return None;
+        }
+        let group = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or(""));
+        let group = group?;
+        let base = |t: &str| t.split('<').next().unwrap_or(t).trim().to_string();
+        let cands: Vec<u32> = group
+            .iter()
+            .copied()
+            .filter(|&c| {
+                let s = &prog.sigs[c as usize];
+                s.has_self && s.generics.is_empty() && s.self_ty == s0.self_ty && s.params == s0.params
+                    && s.impl_trait.as_deref().is_some_and(|t| base(t) == base(tr)) && !prog.has_param(s.ret)
+            })
+            .collect();
+        let ret = |k: usize| prog.sigs[cands[k] as usize].ret;
+        let distinct = (0..cands.len()).all(|i| (0..i).all(|j| ret(i) != ret(j)));
+        (cands.len() > 1 && distinct && cands.contains(&id)).then_some(cands)
+    }
+
     /// Of the inherent methods with `self` overloading `id` (Program's overloads: impls for other instances of the
     /// type), the one whose self type the receiver `rv` fits; `id` when it has none, None when the receiver does not
     /// tell them apart yet
@@ -6106,7 +6164,7 @@ impl Inf<'_> {
                 // `(*ptr).as_mut_ptr().write(value)` beside tokio's `impl<W: AsyncWrite + ?Sized> AsyncWriteExt for W`)
                 let ptr_own = matches!(t, Ty::Ptr(..)) && raw_ptr_method(n);
                 if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !ptr_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
-                    return self.apply_recv(Some(id), avs, rv);
+                    return self.apply_recv_overloaded(id, avs, rv);
                 }
                 // (a method of an impl for the reference the receiver is, `impl Tr for &str`'s `"x".m()`: Self is the
                 // reference, as the lowering calls `str::__ref_m`)
@@ -6240,6 +6298,9 @@ impl Inf<'_> {
             }
         }
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 1));
+        if tf.is_empty() && let Some(id) = callee && self.result_overloads_of(id).is_some() {
+            return self.apply_recv_overloaded(id, avs, rv);
+        }
         let callee = callee.map(|id| self.pick_cmp_rhs_impl(id, n, &avs));
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         let r = self.apply_recv(callee, avs, rv);
