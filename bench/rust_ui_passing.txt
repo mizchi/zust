@@ -276,6 +276,7 @@ run-pass	associated-types/associated-types-basic.rs
 run-pass	associated-types/associated-types-binding-in-trait.rs
 run-pass	associated-types/associated-types-binding-in-where-clause.rs
 check-pass	associated-types/associated-types-bound-ambiguity.rs
+compile-fail	associated-types/associated-types-bound-failure.rs
 run-pass	associated-types/associated-types-bound.rs
 run-pass	associated-types/associated-types-conditional-dispatch.rs
 run-pass	associated-types/associated-types-constant-type.rs
@@ -8703,6 +8704,7 @@ compile-fail	suggestions/const-in-struct-pat.rs
 compile-fail	suggestions/const-no-type.rs
 compile-fail	suggestions/const-pat-non-exaustive-let-new-var.rs
 compile-fail	suggestions/constrain-suggest-ice.rs
+compile-fail	suggestions/constrain-trait.rs
 compile-fail	suggestions/copied-and-cloned.rs
 compile-fail	suggestions/correct-binder-for-arbitrary-bound-sugg.rs
 compile-fail	suggestions/count2len.rs
@@ -8827,6 +8829,7 @@ compile-fail	suggestions/issue-94171.rs
 compile-fail	suggestions/issue-96555.rs
 compile-fail	suggestions/issue-97704.rs
 compile-fail	suggestions/issue-99240-2.rs
+compile-fail	suggestions/issue-99597.rs
 compile-fail	suggestions/js-style-comparison-op-separate-eq-token.rs
 compile-fail	suggestions/js-style-comparison-op.rs
 compile-fail	suggestions/late-bound-in-borrow-closure-sugg.rs
@@ -9349,6 +9352,7 @@ build-pass	traits/issue-56202.rs
 check-pass	traits/issue-58344.rs
 run-pass	traits/issue-6128.rs
 run-pass	traits/issue-6334.rs
+compile-fail	traits/issue-65284-suggest-generic-trait-bound.rs
 check-pass	traits/issue-66768.rs
 compile-fail	traits/issue-7013.rs
 check-pass	traits/issue-70944.rs
@@ -9374,7 +9378,9 @@ check-pass	traits/make-sure-to-filter-projections-by-def-id.rs
 compile-fail	traits/map-types.rs
 compile-fail	traits/method-argument-mismatch-variance-ice-119867.rs
 run-pass	traits/method-on-deeply-nested-struct-perf.rs
+compile-fail	traits/method-on-unbounded-type-param.rs
 compile-fail	traits/missing-trait-bounds/missing-trait-bound-for-op.rs
+compile-fail	traits/missing-trait-bounds/missing-trait-bounds-for-method-call.rs
 run-pass	traits/monad.rs
 run-pass	traits/multidispatch-conditional-impl-not-considered.rs
 compile-fail	traits/multidispatch-convert-ambig-dest.rs
