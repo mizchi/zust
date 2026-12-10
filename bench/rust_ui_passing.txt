@@ -6336,9 +6336,11 @@ check-pass	or-patterns/consistent-bindings.rs
 compile-fail	or-patterns/exhaustiveness-non-exhaustive.rs
 check-pass	or-patterns/exhaustiveness-pass.rs
 compile-fail	or-patterns/exhaustiveness-unreachable-pattern.rs
+compile-fail	or-patterns/fn-param-wrap-parens.rs
 run-pass	or-patterns/for-loop.rs
 run-pass	or-patterns/if-let-while-let.rs
 compile-fail	or-patterns/inconsistent-modes.rs
+compile-fail	or-patterns/issue-64879-trailing-before-guard.rs
 check-pass	or-patterns/issue-67514-irrefutable-param.rs
 check-pass	or-patterns/issue-68785-irrefutable-param-with-at.rs
 compile-fail	or-patterns/issue-69875-should-have-been-expanded-earlier-non-exhaustive.rs
@@ -6434,8 +6436,10 @@ compile-fail	parser/attribute/attr-bad-meta-3.rs
 compile-fail	parser/attribute/attr-bad-meta-4.rs
 compile-fail	parser/attribute/attr-bad-meta.rs
 compile-fail	parser/attribute/attr-before-eof.rs
+compile-fail	parser/attribute/attr-dangling-in-fn.rs
 compile-fail	parser/attribute/attr-dangling-in-mod.rs
 compile-fail	parser/attribute/attr-incomplete.rs
+compile-fail	parser/attribute/attr-pat-struct-rest.rs
 compile-fail	parser/attribute/attr-stmt-expr-attr-bad.rs
 compile-fail	parser/attribute/attr-with-a-semicolon.rs
 compile-fail	parser/attribute/attribute-with-no-generics-in-parameter-list.rs
@@ -7206,6 +7210,7 @@ check-pass	parser/variadic-ffi-syntactic-pass.rs
 compile-fail	parser/virtual-structs.rs
 compile-fail	parser/visibility-before-close-brace-issue-160171.rs
 compile-fail	parser/where-clauses-no-bounds-or-predicates.rs
+compile-fail	parser/where_with_bound.rs
 compile-fail	parser/while-if-let-without-body.rs
 compile-fail	parser/wrong-escape-of-curly-braces.rs
 compile-fail	pattern/array-length-mismatch-13482.rs
