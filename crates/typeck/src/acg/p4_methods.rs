@@ -1570,10 +1570,12 @@ impl Cx<'_> {
                 }
                 let (n, nt) = self.expr(args[1], Some(Ty::Usize))?;
                 self.same(SP, nt, Ty::Usize)?;
+                // (a diverging argument, `dst.copy_from(&src, return)`: nothing to copy)
+                let (Some(q), Some(n)) = (q, n) else { return Ok(Some((None, Ty::Never))) };
                 let (size, _) = self.prog.size_align(elem);
                 let sz = self.b.ins().iconst(PTR, size as i64);
-                let bytes = self.b.ins().imul(n.unwrap(), sz);
-                let (dst, src) = if name.starts_with("copy_to") { (q.unwrap(), p) } else { (p, q.unwrap()) };
+                let bytes = self.b.ins().imul(n, sz);
+                let (dst, src) = if name.starts_with("copy_to") { (q, p) } else { (p, q) };
                 let f = if name.ends_with("_nonoverlapping") { "memcpy" } else { "memmove" };
                 self.libc_call(f, &[dst, src, bytes]);
                 (None, Ty::Unit)

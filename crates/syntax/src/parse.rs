@@ -297,8 +297,9 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
             }
         } else if c.is_ascii_digit() {
             let hex = src[i..].starts_with("0x") || src[i..].starts_with("0b") || src[i..].starts_with("0o");
-            let before = src[..i].trim_end().as_bytes();
-            let after_dot = before.last() == Some(&b'.') && before.len() >= 2 && before[before.len() - 2] != b'.';
+            // (by the tokens already out, not the raw text: a comment ending in `.` before the literal is not a dot)
+            let is_dot = |t: Option<&Tok>| t.is_some_and(|t| t.kind == TokKind::Punct && t.text == ".");
+            let after_dot = is_dot(out.last()) && !(out.len() >= 2 && is_dot(out.get(out.len() - 2)) && out[out.len() - 2].joint);
             while i < b.len() {
                 let d = b[i];
                 if d.is_ascii_alphanumeric() || d == b'_' {
