@@ -15,7 +15,11 @@ counts as 10 ms (a no-op build takes 2: there the runner's noise would be most o
 
   gen1000 *            one file of 1000 generated functions (bench/gen.py): zustc against rustc -Cincremental
   deps *               56 crates, 6 of them real (bench/deps_bench.py --mids 50): zustc build against cargo
-  <project> *          real crates (bench/scenarios.py): zago build against cargo build
+  <project> *          real crates (bench/scenarios.py): zago build (check, test) against cargo's
+  rw <app> *           real apps on crates.io (bench/realworld.py): zago build (check, test) against cargo's
+
+Every edit of the development loop has a metric: an edit to a function's body, its signature, a struct's fields, a
+comment, a type error and its fix, `check` and `test`. The summary line counts the paths where zustc is ahead.
 
 `check` fails when a ratio is below its floor. `raise` lifts each floor to 80% of what was measured when that is
 higher (the 20% is room for the noise of wall-clock times on a shared runner); a floor never goes down. A ratio below
@@ -42,7 +46,9 @@ MARGIN = 0.8
 # ratio by half)
 MIN_MS = 10.0
 SCENARIO_PROJECTS = ["base64", "hashbrown", "rand", "syn"]
-SCENARIO_METRICS = ["cold", "no-op", "body", "generic", "app"]
+SCENARIO_METRICS = ["cold", "no-op", "body", "generic", "add-fn", "comment", "sig", "field", "app", "error", "fix",
+                    "check", "test", "revert"]
+REALWORLD_APPS = ["async", "derive", "errors", "service"]
 
 
 def environment():
@@ -136,6 +142,19 @@ def scenarios(reps, projects):
     return raw
 
 
+def realworld(reps, apps):
+    import realworld as rw
+    raw = {}
+    for app in apps:
+        z = rw.measure(app, reps, False)
+        c = rw.measure_tool(app, reps, "cargo")
+        for side, r in (("zago", z), ("cargo", c)):
+            if r["run"] != "pass":
+                raise RuntimeError(f"{app}: {side}'s program: {r['run']}")
+        raw[app] = {"zago": dict(z["times"], cold=z["cold_ms"]), "cargo": dict(c["times"], cold=c["cold_ms"])}
+    return raw
+
+
 def ratios_of(raw):
     """rustc's side over zustc's, per metric (times: zustc's side at least MIN_MS)"""
     t = lambda rustc, zustc: rustc / max(zustc, MIN_MS)
@@ -149,6 +168,9 @@ def ratios_of(raw):
     for project, r in raw.get("scenarios", {}).items():
         for m in SCENARIO_METRICS:
             out[f"{project} {m}"] = t(r["times"]["cargo"][m], r["times"]["zago"][m])
+    for app, r in raw.get("realworld", {}).items():
+        for m in sorted(r["zago"].keys() & r["cargo"].keys()):
+            out[f"rw {app} {m}"] = t(r["cargo"][m], r["zago"][m])
     return {k: round(v, 3) for k, v in out.items()}
 
 
@@ -157,6 +179,7 @@ def measure(a):
     if not a.quick:
         raw["deps"] = deps(a.reps)
         raw["scenarios"] = scenarios(a.reps, SCENARIO_PROJECTS)
+        raw["realworld"] = realworld(a.reps, REALWORLD_APPS)
     res = {"env": environment(), "ratios": ratios_of(raw), "raw": raw}
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
@@ -165,6 +188,19 @@ def measure(a):
     print("|---|---:|")
     for k, v in res["ratios"].items():
         print(f"| {k} | {v:.2f}x |")
+    print()
+    print(summary(res["ratios"]))
+
+
+def summary(ratios):
+    """zustc ahead (a ratio above 1) on how many of the time metrics (sizes and memory left out)"""
+    times = {k: v for k, v in ratios.items() if not k.endswith((" disk", " peak RSS"))}
+    ahead = sum(1 for v in times.values() if v > 1)
+    behind = sorted((v, k) for k, v in times.items() if v <= 1)
+    out = f"zustc ahead on {ahead} of {len(times)} paths"
+    if behind:
+        out += "; behind on: " + ", ".join(f"{k} ({v:.2f}x)" for v, k in behind)
+    return out
 
 
 def read_floors(path):

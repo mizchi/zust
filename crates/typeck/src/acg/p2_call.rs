@@ -5926,11 +5926,19 @@ impl Cx<'_> {
             self.prog.item_crate.get(item as usize).copied().filter(|&id| id < u32::MAX - 1)
         };
         let caller_dependency = dependency(self.root);
-        let several = self.prog.overloads.contains_key(&format!("#tuple0::{method}"));
+        let group = self.prog.overloads.get(&format!("#tuple0::{method}"));
+        let several = group.is_some();
+        // (several impls of one trait for `()`, `impl PrivateDiv<N, D, Q, U0, I> for ()` beside `impl<..>
+        // PrivateDiv<N, D, Q, UInt<Ur, Br>, I> for ()` (typenum): the method's name does not choose among them; the
+        // method call does, by the caller's bound (`(): PrivateDiv<N, D, Q, R, Sub1<I>>`))
+        // (only in a generic caller, whose bound it is: in another one the call's arguments, of types the program
+        // names, choose the impl, `().m(1u8)` beside `impl Tr<u8> for ()` and `impl Tr<u16> for ()`)
+        let one_impl = |tr: &str| !group.is_some_and(|g| g.iter().filter(|&&c| trait_name(c) == Some(tr)).nth(1).is_some());
+        let generic_caller = !self.prog.sigs[self.root as usize].generics.is_empty();
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
             || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
             || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)
-                && !(several && self.prog.unit_trait_hidden(tr))));
+                && !(several && (self.prog.unit_trait_hidden(tr) || (!one_impl(tr) && generic_caller)))));
         let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
         let scoped = enclosing_trait.and_then(|_| {
             let key = format!("#tuple0::{method}");
@@ -12920,21 +12928,26 @@ impl Cx<'_> {
             return None;
         }
         let ms = p.segs[1].name.as_str();
-        if self_prim && !crate::acg::p8_misc::prim_builtin(t, ms) {
+        // (`Self::from(x)` goes on to the number's own From below: a number x is the widening cast)
+        if self_prim && ms != "from" && !crate::acg::p8_misc::prim_builtin(t, ms) {
             return None;
         }
         let pp = PPath::of(p);
         // `i64::from(7u32)` / `u32::from('a')`: 数値への変換はキャスト (広げる変換だけが書ける)
         // (also beside the program's `impl From<J> for f64`, for a number: a program cannot implement From of a
-        // number for a number, E0117)
+        // number for a number, E0117; and `Self::from(block_size)` in an impl for a number, by the number's own From
+        // impls: cipher's `impl SeekNum for i32`, beside the prelude's `From<NonZero<i32>>`)
         let num_arg = || {
             cargs.len() == 1
                 && self.peek(&cargs[0]).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
-                && self.trait_candidate(&format!("{ty}::from"), "From").is_some()
+                && self.trait_candidate(&format!("{}::from", if self_prim { self.prog.tn(t) } else { ty.to_string() }), "From").is_some()
         };
-        if ms == "from" && cargs.len() == 1 && (self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg() || !self_prim && self.prog.prim_from_is_std(ty)) {
+        if ms == "from" && cargs.len() == 1 && if self_prim { num_arg() } else { self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg() || self.prog.prim_from_is_std(ty) } {
             let a0 = &cargs[0];
-            return Some(paren(Expr::Cast(Box::new(paren(a0.clone())), ty_named(ty))));
+            return Some(paren(Expr::Cast(Box::new(paren(a0.clone())), ty_named(&self.prog.tn(t)))));
+        }
+        if self_prim && ms == "from" {
+            return None;
         }
         if ms.starts_with("from") || ms.starts_with("try_from") || ms == "default" || ms == "new" {
             return None;
