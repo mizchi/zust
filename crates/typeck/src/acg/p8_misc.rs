@@ -564,6 +564,34 @@ impl Cx<'_> {
                     });
                 }
             }
+            // (`w.clone()` of a type with no Clone that derefs, `W: Deref<Target = String>` or std's LazyLock: rustc's
+            // probe goes on to the target, whose clone it is (a `String`), `(*w).clone()`)
+            if let (Ty::Struct(sid), true, None) = (pt, self.user_code, &self.explicit_trait) {
+                let b = self.prog.base_of(sid);
+                let lazy = matches!(self.prog.structs[b as usize].name.as_str(), "LazyLock" | "LazyCell") && self.prog.struct_item.get(b as usize).is_some_and(|&ii| ii >= self.prog.prelude_from);
+                if let Some(target) = self.deref_target(sid).or_else(|| self.deref_target(b))
+                    && !user_clone(sid)
+                    && (lazy || self.not_clone(pt, 0))
+                {
+                    // (a target with no Clone either: the probe goes on through the target's own Deref, `W: Deref<Target
+                    // = U>`, `U: Deref<Target = String>`, to the first step that has a clone, `(**w).clone()`; with none,
+                    // E0599 at the type)
+                    let (mut step, mut derefs) = (target, 1);
+                    while self.not_clone(step, 0) && derefs < 8 {
+                        let Ty::Struct(t) = step else { break };
+                        let Some(next) = self.deref_target(t).or_else(|| self.deref_target(self.prog.base_of(t))) else { break };
+                        step = next;
+                        derefs += 1;
+                    }
+                    if self.not_clone(step, 0) {
+                        let what = if self.prog.structs[b as usize].is_enum { "enum" } else { "struct" };
+                        return err(SP, format!("no method named `clone` found for {what} `{}` in the current scope (E0599)", self.prog.tn(pt)));
+                    }
+                    let place = (0..derefs).fold(receiver.clone(), |r, _| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), r, Default::default())))));
+                    let d = self.keep_expr(mcall(*place, "clone", vec![]));
+                    return self.expr(d, None).map(Some);
+                }
+            }
             let mut t = pt;
             while let Ty::Ref(_, i) = t {
                 if t.is_fat() {
@@ -1064,7 +1092,13 @@ impl Cx<'_> {
             _ => None,
         };
         let decl = prog.const_generics.get(&ci)?;
-        let written = use_ty(self);
+        // (a type with defaults written bare, `Style::DEFAULT` of `struct Style<S = String>` where a `Style<S>` is
+        // expected (taffy's `impl<S> Default for Style<S>`): its arguments are inferred, as rustc does in an expression,
+        // not the defaults)
+        let bare_defaults = matches!(p, Expr::Path(None, path) if path.segs.len() >= 2
+            && path.segs[path.segs.len() - 2].args.is_empty()
+            && prog.bare_by_defaults(&path.segs[path.segs.len() - 2].name));
+        let written = if bare_defaults && hint.is_some_and(|ty| !prog.has_param(ty)) { None } else { use_ty(self) };
         let mut sol = vec![None; decl.params.len()];
         let from_written = written.filter(|&ty| !prog.has_param(ty));
         let self_ty = if let Some(ty) = from_written {

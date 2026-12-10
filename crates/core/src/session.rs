@@ -1139,8 +1139,18 @@ pub struct Session {
     /// Whether the caller looked for that in the whole crate as written (a crate of one file, SrcMap::cfg_err), so the
     /// next analyze need not look again in what it is given, the same file configured (cfg_err None: none found)
     pub cfg_checked: bool,
+    /// The file of a crate of one file `zustc check` read: E0601 is at the end of its last item as written, before
+    /// `cfg` and the macros' expansion took items away or added them (read again for that error only)
+    pub root_file: Option<std::path::PathBuf>,
     /// In a `check`: its analysis adds const_check_item
     checking: bool,
+    /// In a check of a source with `macro_rules!` macros of its own: the key of the text its analysis read, for the
+    /// places of errors in their expansions (expansion_locations)
+    front_key: Option<Key>,
+    /// In a check of a crate of several files: the files' lines in the combined source (SrcMap::segs). An error in a
+    /// macro's body in another file than the root is not placed there (main reports a line of another file as it is in
+    /// the combined source)
+    pub file_segs: Vec<(u32, u32, u32)>,
     /// The lines of the constants that the check's const_check_item reads, in its order
     const_lines: Vec<usize>,
     /// and where their initializers are (ConstPlace), for an error's place in one
@@ -1204,7 +1214,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1345,8 +1355,96 @@ impl Session {
         crate::prep::moved_lines(renamed.as_deref().unwrap_or(src0), &crates, Some(&cfg))
     }
 
+    /// The crates and the configuration analyze prepares src0 (configured) with
+    fn front_config(&self, src0: &str) -> (Vec<String>, crate::cfg::CfgSet) {
+        let mut crates = self.ctx.deps.clone();
+        crates.extend(self.ctx.lib.iter().cloned());
+        crates.extend(self.ctx.externs.iter().cloned());
+        let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        cfg.edition = self.edition();
+        cfg.test_harness |= self.ctx.test_harness;
+        if self.ctx.standalone_path && crate::macros::may_use_file_macro(src0) {
+            cfg.source_files = Some(self.ctx.map.source_files(true).into_boxed_slice());
+        }
+        if src0.contains("module_path") && self.ctx.own_lines == 0 {
+            let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
+            cfg.crate_name = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
+                .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
+        }
+        (crates, cfg)
+    }
+
+    /// The text the last check's analysis read, prepared again with the places in the source of the tokens the
+    /// expansions of the program's own `macro_rules!` macros emit (MacroSpans::with_locations). Only for a check's
+    /// errors, so a check without any pays nothing; None when the text is not the one the analysis read
+    #[cold]
+    fn expansion_locations(&self, src0: &str) -> Option<(String, crate::macro_spans::MacroSpans)> {
+        let key = self.front_key?;
+        let stripped;
+        let src0 = if self.ctx.map.inputs.is_empty() {
+            match crate::cfg::strip_configured(src0, &self.opts.cfg_with(&self.opts.features), &mut vec![]) {
+                Some(t) => {
+                    stripped = t;
+                    stripped.as_str()
+                }
+                None => src0,
+            }
+        } else {
+            src0
+        };
+        let (crates, cfg) = self.front_config(src0);
+        let mut spans = expansion_contexts(&self.ctx.map).map_or_else(|| crate::macro_spans::MacroSpans::new(self.edition()), crate::macro_spans::MacroSpans::contexts_only)
+            .with_locations();
+        let (text, ..) = with_prelude_with_spans(src0, &crates, &mut vec![], Some(&cfg), &mut FrontMemo::default(), Some(&mut spans)).ok()?;
+        let mut h = KeyHasher::new();
+        h.add(text.as_str());
+        (h.finish() == key && spans.has_proc_locations()).then_some((text, spans))
+    }
+
+    /// The check's diagnostics at tokens of the program's own macros' expansions, at those tokens' places in the source
+    /// (place_in_expansion): whether each one was placed so. One in an item moved out of a fn body (past the program's
+    /// lines) only when `hoisted` says it holds there; none in a line of another file than the root (file_segs)
+    #[cold]
+    fn place_in_expansions(&self, src0: &str, diags: &mut [Diagnostic], hoisted: &dyn Fn(&str) -> bool) -> Vec<bool> {
+        let mut placed = vec![false; diags.len()];
+        if diags.is_empty() || self.front_key.is_none() {
+            return placed;
+        }
+        let user_lines = src0.bytes().filter(|&c| c == b'\n').count() + 1;
+        // (an expansion is on the line of its call: none is on a line without a `!`, nor where an item moved out of a
+        // fn body does not hold. No expansion again for those)
+        let candidate = |d: &Diagnostic| {
+            if d.line > user_lines {
+                hoisted(&d.msg)
+            } else {
+                src0.split('\n').nth(d.line.wrapping_sub(1)).is_some_and(|row| row.contains('!'))
+            }
+        };
+        if !diags.iter().any(candidate) {
+            return placed;
+        }
+        let Some((text, spans)) = self.expansion_locations(src0) else { return placed };
+        for (d, placed) in diags.iter_mut().zip(&mut placed) {
+            if candidate(d)
+                && let Some((line, col)) = place_in_expansion(src0, &text, &spans, d.line, d.col, &d.msg)
+                && self.file_segs.iter().rfind(|&&(first, ..)| first as usize <= line).is_none_or(|&(_, file, _)| file == 0)
+            {
+                // (an item moved out of a fn body: the places its message names, `(at 17:62)` of the first borrow,
+                // past the source's lines too, placed so as well)
+                if d.line > user_lines {
+                    d.msg = msg_places(&d.msg, user_lines, |l, c| place_in_expansion(src0, &text, &spans, l, c, &d.msg));
+                }
+                d.line = line;
+                d.col = col;
+                *placed = true;
+            }
+        }
+        placed
+    }
+
     /// 要約はアイテムのハッシュで引く
     pub fn analyze(&mut self, src0: &str) -> R<Analysis> {
+        self.front_key = None;
         // (closures' captures by edition: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(self.edition() >= 2021));
         let mut externs = std::mem::take(&mut self.externs);
@@ -1356,6 +1454,8 @@ impl Session {
         let cfg_checked = std::mem::take(&mut self.cfg_checked);
         // (ファイルから読んだもの (load_crate) は読むときに cfg を評価してある)
         let stripped;
+        // (as written, before `cfg` takes items away: E0601's position is the end of the last item, even one taken away)
+        let as_written = src0;
         let src0 = if self.ctx.map.inputs.is_empty() {
             if let Some(error) = crate::lexer::raw_string_delimiter_error(src0, self.edition()) {
                 return Err(error);
@@ -1385,21 +1485,8 @@ impl Session {
         };
         let archive = !self.checking && !self.opts.test && self.opts.module_writer.is_none()
             && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && native_archive(src0);
-        let mut crates = self.ctx.deps.clone();
-        crates.extend(self.ctx.lib.iter().cloned());
-        crates.extend(self.ctx.externs.iter().cloned());
+        let (crates, cfg) = self.front_config(src0);
         let mut fix = vec![];
-        let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
-        cfg.edition = self.edition();
-        cfg.test_harness |= self.ctx.test_harness;
-        if self.ctx.standalone_path && crate::macros::may_use_file_macro(src0) {
-            cfg.source_files = Some(self.ctx.map.source_files(true).into_boxed_slice());
-        }
-        if src0.contains("module_path") && self.ctx.own_lines == 0 {
-            let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
-            cfg.crate_name = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
-                .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
-        }
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));
         crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take());
@@ -1409,6 +1496,11 @@ impl Session {
         let mut macro_spans = expansion_contexts(&self.ctx.map).map(crate::macro_spans::MacroSpans::contexts_only);
         let (mut src, mut items, mut user, prelude_line0) =
             with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut())?;
+        if self.checking && src0.contains("macro_rules") {
+            let mut h = KeyHasher::new();
+            h.add(src.as_str());
+            self.front_key = Some(h.finish());
+        }
         let macro_spans_key = macro_spans.as_ref().map_or(0, |spans| {
             let mut h = KeyHasher::new();
             h.add(spans);
@@ -2710,10 +2802,14 @@ impl Session {
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
         let attrs_deny = has_attrs && attr_denies(own_src0);
+        let mut scoped_dead_code = false;
         if attrs_deny {
-            let ol = self.ctx.own_lines as usize;
+            let ol = own_lines;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
+            scoped_dead_code = self.ctx.lib.is_none() && !deny_dead_code
+                && memchr::memmem::find(own0.as_bytes(), b"dead_code").is_some()
+                && attr_denies_matching(own0, |a| a.contains("dead_code"));
             let offset = src0.len() - own_src0.len();
             if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
                 if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens::crate_levels(own0), &around) {
@@ -2724,12 +2820,14 @@ impl Session {
         // (dead_code, in a binary: the first fn / struct / enum / const / static / trait of the program's whose name
         // appears nowhere but in its own definition and in `impl` headers)
         let check_public = deny_dead_pub && !lib_attr;
-        if (deny_dead_code || check_public) && self.ctx.lib.is_none() {
-            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], deny_dead_code, check_public, warn_denied) {
+        if self.ctx.lib.is_none() && (deny_dead_code || check_public) {
+            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], &sums[..user_src], deny_dead_code, check_public, warn_denied) {
                 return Err(format!("{line}:1: {msg}"));
             }
-            // (a field nothing reads, a variant nothing constructs, an inherent impl's const or fn nothing names)
-            if deny_dead_code && let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], warn_denied) {
+        }
+        // Fields, variants and inherent members can set their own lint level.
+        if self.ctx.lib.is_none() && (deny_dead_code || scoped_dead_code) {
+            if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
@@ -2920,6 +3018,26 @@ impl Session {
                 .map_err(|e| {
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
+                    } else if e == "no `main` function" {
+                        // (a crate of one file is configured, and its macros expanded, before it gets here: the file
+                        // as written)
+                        let root = match self.ctx.map.inputs.as_slice() {
+                            [one] => Some(one),
+                            [] => self.root_file.as_ref(),
+                            _ => None,
+                        };
+                        // (an editor's unsaved text of it, check_workspace_with's overlay, in place of the saved file's)
+                        #[cfg(feature = "build")]
+                        let unsaved = root.and_then(|p| {
+                            let key = std::fs::canonicalize(p).ok();
+                            self.ws_overlay.iter().find(|(q, _)| q == p || (key.is_some() && std::fs::canonicalize(q).ok() == key)).map(|(_, t)| t.clone())
+                        });
+                        #[cfg(not(feature = "build"))]
+                        let unsaved: Option<String> = None;
+                        match unsaved.or_else(|| root.and_then(|p| std::fs::read_to_string(p).ok())) {
+                            Some(root) => no_main_at(&root, 0, &e),
+                            None => no_main_at(as_written, self.ctx.own_lines as usize, &e),
+                        }
                     } else {
                         name_line(&e, &src, &items)
                     }
@@ -8398,6 +8516,18 @@ fn has_restricted_visibility(src: &str) -> bool {
     })
 }
 
+/// E0601 at the end of the crate's last item, as rustc: just past the last token of the program's own source (not a
+/// comment after it)
+#[cold]
+fn no_main_at(src0: &str, own_lines: usize, e: &str) -> String {
+    let own = if own_lines == 0 { src0 } else { src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(end, _)| &src0[..end]) };
+    let Some(&(_, _, end)) = crate::lexer::tokenize(own.as_bytes()).last() else { return e.to_owned() };
+    let line = own[..end].matches('\n').count() + 1;
+    // (in chars, as rustc: `const é: u8 = 0;` 1:17)
+    let col = own[own[..end].rfind('\n').map_or(0, |p| p + 1)..end].chars().count() + 1;
+    format!("{line}:{col}: {e}")
+}
+
 /// Resolve the implicit reference to `main` in the root's value namespace.
 #[cold]
 fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], edition: u16) -> bool {
@@ -11934,7 +12064,7 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
 }
 
 /// `#![deny(dead_code)]`: the first top-level item of the program that nothing uses (see the caller)
-fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub: bool, warn_denied: bool) -> Option<(usize, String)> {
+fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private: bool, check_pub: bool, warn_denied: bool) -> Option<(usize, String)> {
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let region = &src[first.start..last.end];
     let b = region.as_bytes();
@@ -11945,30 +12075,105 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub:
     let mut uses: crate::fxhash::FxMap<&str, usize> = Default::default();
     let mut impl_uses: crate::fxhash::FxMap<&str, usize> = Default::default();
     let mut public_refs = Vec::new();
-    let mut in_impl_header = false;
+    let mut local_adts: crate::fxhash::FxSet<&str> = Default::default();
+    let mut public_adts: crate::fxhash::FxSet<&str> = Default::default();
+    let mut unchecked_traits: crate::fxhash::FxSet<&str> = Default::default();
+    let allowed = |text: &str| matches!(item_lint_level(text, "dead_code").or_else(|| item_lint_level(text, "unused")), Some("allow" | "expect"));
+    for (it, sum) in items.iter().zip(sums) {
+        let text = &src[it.start..it.end];
+        let public = after_word(after_attrs(text).0, "pub").is_some();
+        for name in sum.structs.iter().map(|s| s.0.as_str()).chain(sum.enums.iter().map(|e| e.0.as_str())) {
+            local_adts.insert(name);
+            if public {
+                public_adts.insert(name);
+            }
+        }
+        if let Some(name) = sum.trait_decl.as_deref().filter(|_| allowed(text)) {
+            unchecked_traits.insert(name);
+        }
+    }
+    // A trait impl's references do not make its own receiver type reachable.
+    // Follow them once another reachable item refers to that type. Keep
+    // blanket and foreign impls as roots because their receivers can escape
+    // the set of local declarations examined here.
+    let impl_roots: Vec<_> = items.iter().zip(sums).map(|(it, sum)| {
+        let trait_name = sum.impl_trait.as_deref()?;
+        let crate::types::TySyn::Named(receiver) = sum.impl_self_ty.as_ref()? else { return None };
+        if sum.impl_self_path || !sum.impl_trait_args.is_empty() || !sum.impl_generics.is_empty()
+            || !local_adts.contains(receiver.as_str()) || public_adts.contains(receiver.as_str())
+            || unchecked_traits.contains(trait_name) || allowed(&src[it.start..it.end])
+        {
+            return None;
+        }
+        Some(receiver.as_str())
+    }).collect();
+    let mut deferred: crate::fxhash::FxMap<&str, Vec<&str>> = Default::default();
+    let mut next_item = 0;
+    let mut member_root = None;
+    let mut impl_header = false;
     for k in 0..toks.len() {
+        let at = first.start + toks[k].1;
+        while next_item < items.len() && items[next_item].start <= at {
+            let item = &items[next_item];
+            member_root = match item.kind {
+                ItemKind::ImplMember(header) if !allowed(&src[item.start..item.end]) => impl_roots[header as usize],
+                _ => None,
+            };
+            impl_header = matches!(item.kind, ItemKind::ImplHeader);
+            next_item += 1;
+        }
         let w = word(k);
-        if w == "impl" {
-            in_impl_header = true;
-        }
-        if in_impl_header && sym(k, b'{') {
-            in_impl_header = false;
-        }
         if toks[k].0 != 0 {
             continue;
         }
         // (not a raw pointer's `*const T`)
         let defn = k > 0 && matches!(word(k - 1), "fn" | "struct" | "enum" | "const" | "static" | "trait" | "union" | "type") && !(k > 1 && sym(k - 2, b'*'));
-        let impl_self = in_impl_header && k > 0 && (word(k - 1) == "impl" || word(k - 1) == "for" || sym(k - 1, b'>'));
+        let impl_self = impl_header && k > 0 && (word(k - 1) == "impl" || word(k - 1) == "for" || sym(k - 1, b'>'));
         if !defn && !impl_self {
-            *uses.entry(w).or_default() += 1;
-            if check_pub {
-                public_refs.push((toks[k].1, w));
+            if let Some(owner) = member_root {
+                if owner != w {
+                    deferred.entry(owner).or_default().push(w);
+                }
+            } else {
+                *uses.entry(w).or_default() += 1;
+                if check_pub {
+                    public_refs.push((toks[k].1, w));
+                }
             }
         }
         // (a type alias an impl header names is used: `impl Tr for Alias`)
         if impl_self {
             *impl_uses.entry(w).or_default() += 1;
+        }
+    }
+    let mut live: Vec<_> = deferred.keys().copied().filter(|name| uses.contains_key(name)).collect();
+    while let Some(owner) = live.pop() {
+        if let Some(names) = deferred.remove(owner) {
+            for name in names {
+                let count = uses.entry(name).or_default();
+                if *count == 0 && deferred.contains_key(name) {
+                    live.push(name);
+                }
+                *count += 1;
+            }
+        }
+    }
+    let mut used_traits: crate::fxhash::FxSet<&str> = sums.iter().zip(impl_roots).filter_map(|(sum, owner)| {
+        // Calls through an alias or an operator need not name the trait or
+        // its member. Keep traits whose impls may be reachable that way.
+        sum.impl_trait.as_deref().filter(|_| owner.is_none_or(|name| uses.contains_key(name)))
+    }).collect();
+    for (it, sum) in items.iter().zip(sums) {
+        let ItemKind::TraitMember(header) = it.kind else { continue };
+        let Some(trait_name) = sums[header as usize].trait_decl.as_deref() else { continue };
+        let member_names = sum.fns.iter().map(|f| f.0.as_str())
+            .chain(sum.assoc_const_decl.iter().map(|c| c.0.as_str()))
+            .chain(sum.self_consts.iter().map(String::as_str));
+        // Method and associated constant syntax can use a trait without
+        // naming the trait in a path. The member's name may belong to more
+        // than one trait, so keep each possible declaration.
+        if member_names.filter_map(|name| name.rsplit("::").next()).any(|name| uses.contains_key(name)) {
+            used_traits.insert(trait_name);
         }
     }
     // Public dead code in a binary is checked from its entry points. References in an uncalled
@@ -11998,8 +12203,8 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub:
         }
     }
     for it in items {
-        // (top-level items only: impl and trait members are a type's, not free items)
-        if !matches!(it.kind, crate::lexer::ItemKind::Normal) {
+        // Impl and trait members are checked separately from their owners.
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::TraitHeader) {
             continue;
         }
         let text = &src[it.start..it.end];
@@ -12047,6 +12252,9 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub:
             continue;
         }
         let (kw, name) = (tw(k), tw(k + 1));
+        if kw == "trait" && used_traits.contains(name) {
+            continue;
+        }
         let is_public = (0..k).any(|j| tw(j) == "pub");
         if is_public {
             if !check_pub || match item_lint_level(text, "dead_code_pub_in_binary") {
@@ -16954,6 +17162,89 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str, edition: u16) -> O
     None
 }
 
+/// A diagnostic at line:col (one-based, in characters) of the text a check read, when a local macro's expansion emitted
+/// the token there: where rustc reports it. A token of the macro's body is at its place in the definition, one of the
+/// call's arguments at its place in the call; but an error that does not name an unresolved name begins at the `$x`
+/// the argument was substituted for when rustc's span begins there (MacroSpans::occurrence: an ident or path
+/// fragment, or the start of an expression the body goes on with).
+/// None (the diagnostic stays at the call) for a place zustc does not know as rustc's: a line's (column 1), a parse
+/// error's at the token it stopped at (`.. (found `x`)`: rustc parses an argument's fragment where the macro is
+/// called, zustc the text the expansion gives), a type zustc could not infer, and an unused `#[must_use]` value (rustc
+/// reports that at the call)
+/// A borrow check error at a receiver or a place (a borrow, a move out of a reference, a use of a moved value) is at
+/// the fragment itself in rustc, not at an expression it begins: at the `$x` for an ident or path fragment (src, the
+/// program as the check read it, has the macro's matcher), at the argument for an expression
+fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSpans, line: usize, col: usize, msg: &str) -> Option<(usize, usize)> {
+    // (E0601 is at the end of the crate as written already: no_main_at)
+    if col <= 1 || msg.contains(" (found `") || msg.starts_with("cannot infer ") || msg.contains("that must be used") || msg.starts_with("no `main` function") {
+        return None;
+    }
+    let start = match line {
+        0 => return None,
+        1 => 0,
+        _ => text.match_indices('\n').nth(line - 2)?.0 + 1,
+    };
+    let row = &text[start..];
+    let row = &row[..row.find('\n').unwrap_or(row.len())];
+    let (mut byte, _) = row.char_indices().nth(col - 1)?;
+    // (a by-value method's receiver moved out of a reference (E0507): zustc reports it at the method's name, rustc at
+    // the receiver, which ends with the token before the `.`)
+    if msg.contains("takes `self` by value") {
+        let tokens = crate::lexer::tokenize(row.as_bytes());
+        if let Some(k) = tokens.iter().position(|&(_, token_start, _)| token_start == byte)
+            && k >= 2
+            && &row[tokens[k - 1].1..tokens[k - 1].2] == "."
+        {
+            byte = tokens[k - 2].1;
+        }
+    }
+    let offset = start + byte;
+    let unresolved = ["cannot find ", "failed to resolve", "unresolved ", "use of undeclared "].iter().any(|m| msg.starts_with(m));
+    let at_place = ["cannot borrow", "cannot move out", "use of moved", "borrow of moved"].iter().any(|m| msg.starts_with(m));
+    let occurrence = spans
+        .occurrence(offset)
+        .filter(|_| !unresolved)
+        .filter(|&(line, col)| !at_place || fragment_spec_at(src, line, col).is_none_or(|spec| matches!(spec, "ident" | "path")));
+    if let Some((line, col)) = occurrence.or_else(|| spans.proc_location(offset)) {
+        return Some((line as usize, col as usize + 1));
+    }
+    // (a place in a token or just past it, `const A = ..` missing its type after `A`: as far into the token's place,
+    // which the expansion copied as written)
+    let tokens = crate::lexer::tokenize(row.as_bytes());
+    let k = tokens.partition_point(|&(_, token_start, _)| token_start <= byte).checked_sub(1)?;
+    let (_, token_start, token_end) = tokens[k];
+    if byte > token_end {
+        return None;
+    }
+    let (line, col) = spans.proc_location(start + token_start)?;
+    Some((line as usize, col as usize + 1 + row[token_start..byte].chars().count()))
+}
+
+/// The fragment specifier of the metavariable at line:col (one-based line, zero-based column in characters) of src,
+/// a `$x` of a macro's body: that of the nearest `$x:spec` before it, its rule's matcher. None when no `$x` is there
+#[cold]
+fn fragment_spec_at(src: &str, line: u32, col: u32) -> Option<&str> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let start = if line <= 1 { 0 } else { src.match_indices('\n').nth(line as usize - 2)?.0 + 1 };
+    let (byte, _) = src[start..].char_indices().nth(col as usize)?;
+    let at = start + byte;
+    let len = src[at..].strip_prefix('$')?.find(|c: char| !ident(c)).unwrap_or(src.len() - at - 1);
+    let name = &src[at..at + 1 + len];
+    if len == 0 {
+        return None;
+    }
+    src[..at].rmatch_indices(name).find_map(|(k, _)| {
+        let rest = &src[k + name.len()..];
+        // (not one in a line comment, `// $v:expr` in the rule's body)
+        if rest.starts_with(ident) || src[src[..k].rfind('\n').map_or(0, |p| p + 1)..k].contains("//") {
+            return None;
+        }
+        let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+        let end = rest.find(|c: char| !ident(c)).unwrap_or(rest.len());
+        (end > 0).then(|| &rest[..end])
+    })
+}
+
 /// When (line, col) of src is a macro call (`name!(..)`), the place of the name n in its arguments. Read by tokens, so
 /// a delimiter or the name inside a literal or a comment does not count. None when the program's definition of the
 /// macro writes n itself (`($unused:ident) => { x }`): the name may come from its body, and stays at the call
@@ -17058,7 +17349,13 @@ impl Session {
         let mut a = match r {
             Ok(a) => a,
             Err(e) => {
-                let d = Diagnostic::parse(&self.analysis_error_location(src, diff_marker_first(src, e)));
+                let e = diff_marker_first(src, e);
+                let mut placed = Diagnostic::parse(&e);
+                let d = if self.place_in_expansions(src, std::slice::from_mut(&mut placed), &hoisted_err_holds)[0] {
+                    placed
+                } else {
+                    Diagnostic::parse(&self.analysis_error_location(src, e))
+                };
                 // (a std collection named with no `use` of it, at an earlier line: rustc reports it first)
                 if let Some(u) = undeclared_std_collection(src).map(|u| Diagnostic::parse(&u)).filter(|u| (u.line, u.col) < (d.line, d.col)) {
                     return vec![u, d];
@@ -17357,9 +17654,10 @@ impl Session {
             errs.extend(a.late_err.clone());
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
+        let placed = self.place_in_expansions(src, &mut d, &|m| acg::borrow_check_error(m) || hoisted_check_err_holds(m));
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
         // at the argument, as rustc)
-        for x in d.iter_mut() {
+        for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
             if let Some(n) = x.msg.strip_prefix("cannot find value `").and_then(|r| r.split('`').next()) {
                 if let Some((l, c)) = macro_arg_at(src, x.line, x.col, n) {
                     x.line = l;
@@ -17371,12 +17669,17 @@ impl Session {
         // and region checks' errors are at the lines it was moved from, and the type errors that hold wherever it is
         // (hoisted_check_err_holds). Not its other errors: typeck does not know all such an item may name where it was
         // (`Self` of the impl around it), so they are left out as before)
+        // (and a place its message names that placement left past them (`(at 17:62)` of a token placement could not
+        // find), at the line it was moved from, its error placed or not)
         let holds = |m: &str| acg::borrow_check_error(m) || hoisted_check_err_holds(m);
-        if d.iter().any(|x| x.line > user_lines && holds(&x.msg)) {
+        let past = |x: &Diagnostic| holds(&x.msg) && (x.line > user_lines || msg_places_past(&x.msg, user_lines));
+        if d.iter().any(past) {
             if let Some(moved) = self.moved_lines(src) {
                 for x in &mut d {
-                    if x.line > user_lines && holds(&x.msg) {
-                        if let Some(l) = moved_line(&moved, user_lines, x.line) {
+                    if past(x) {
+                        if x.line <= user_lines {
+                            x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
+                        } else if let Some(l) = moved_line(&moved, user_lines, x.line) {
                             x.line = l;
                             x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
                         }
@@ -18208,6 +18511,37 @@ fn moved_line(moved: &[(usize, usize)], user_lines: usize, line: usize) -> Optio
 
 /// The positions `at L:C` a message names (`(first borrow at 14:22)`) on lines moved out of fn bodies: at the lines
 /// they were moved from (moved_line)
+/// msg with each place `at L:C` it names past the source's user_lines lines at f's place for it, where f has one
+#[cold]
+fn msg_places(msg: &str, user_lines: usize, f: impl Fn(usize, usize) -> Option<(usize, usize)>) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(i) = rest.find("at ") {
+        out.push_str(&rest[..i + 3]);
+        rest = &rest[i + 3..];
+        let n = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let m = rest.get(n + 1..).map_or(0, |r| r.bytes().take_while(|b| b.is_ascii_digit()).count());
+        if n > 0 && m > 0 && rest[n..].starts_with(':') {
+            let (l, c) = (rest[..n].parse::<usize>().unwrap_or(0), rest[n + 1..n + 1 + m].parse::<usize>().unwrap_or(0));
+            if let Some((l, c)) = (l > user_lines).then(|| f(l, c)).flatten() {
+                out.push_str(&format!("{l}:{c}"));
+                rest = &rest[n + 1 + m..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// msg names a place `at L:C` past the source's user_lines lines
+fn msg_places_past(msg: &str, user_lines: usize) -> bool {
+    msg.match_indices("at ").any(|(i, _)| {
+        let r = &msg[i + 3..];
+        let n = r.bytes().take_while(|b| b.is_ascii_digit()).count();
+        n > 0 && r[n..].starts_with(':') && r[..n].parse::<usize>().is_ok_and(|l| l > user_lines)
+    })
+}
+
 fn moved_msg_lines(msg: &str, moved: &[(usize, usize)], user_lines: usize) -> String {
     let mut out = String::with_capacity(msg.len());
     let mut rest = msg;
@@ -23829,14 +24163,15 @@ fn field_pos(text: &str, is_enum: bool, vi: usize, fi: usize) -> Option<(usize, 
     };
     // (the body: past the item's attributes (`#[doc = "struct "]`), the name and its generics (`<T: Fn(u8) -> u8>`),
     // the first `{` or `(`)
-    let kw = if is_enum { "enum " } else { "struct " };
+    // (a union's fields as a struct's: `union U { .. }`)
+    let kws: &[&str] = if is_enum { &["enum "] } else { &["struct ", "union "] };
     let mut from = text.len() - text.trim_start().len();
     while text[from..].starts_with("#[") {
         from += 2 + attr_end(&text[from + 2..]);
         from += text[from.min(text.len())..].len() - text[from.min(text.len())..].trim_start().len();
         from = from.min(text.len());
     }
-    let mut i = from + text[from..].find(kw)? + kw.len();
+    let mut i = kws.iter().filter_map(|kw| text[from..].find(kw).map(|k| from + k + kw.len())).min()?;
     let mut angle = 0i32;
     while i < b.len() {
         match b[i] {

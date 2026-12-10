@@ -1046,7 +1046,12 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         // (E0277: a parameter's value needs a size; a trait's declaration without a body does not)
         if !owner.is_some_and(|o| o.is_trait) && !is_extern {
             if let Some(u) = unsized_value(t) {
-                return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
+                // (at the parameter's type, as rustc)
+                let m = format!("the size for values of type `{u}` cannot be known at compilation time (E0277)");
+                return Err(match crate::wf::pos_of(t) {
+                    Some(p) => format!("{}:{}: {m}", p.line, p.col + 1),
+                    None => m,
+                });
             }
         }
         // An `impl Trait` in argument position is an unnamed type parameter
@@ -4818,7 +4823,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             let ps: Vec<PTy> = fs.params.iter().map(|(_, t)| t.clone()).collect();
             let (n, complete) = input_lifetimes(&ps);
             if n > 1 || n == 0 && complete {
-                sm.adt_err = Some(match crate::wf::pos_of(r) {
+                // (at the elided reference, as a free fn's: an `async fn`'s result is `__AsyncFut<T>` at its body)
+                sm.adt_err = Some(match elided_pos(r).or_else(|| crate::wf::pos_of(r)) {
                     Some(p) => format!("\u{3}{}\u{3}missing lifetime specifier (E0106)", p.line),
                     None => "missing lifetime specifier (E0106)".to_string(),
                 });
@@ -5575,7 +5581,11 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         }
     }
     let initializer = if owner.is_none() {
-        initializer_callbacks(&name, &item.init_text, sm)
+        // (an unnamed one's by its initializer, as the item is summarized from its own text (and kept by it): a
+        // derive's `const _: fn() = || { .. };` assertions, several on one item (bytemuck's Zeroable and Pod), each
+        // its own callback)
+        let unnamed = format!("_{:x}", item.init_text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
+        initializer_callbacks(if name == "_" { &unnamed } else { &name }, &item.init_text, sm)
     } else {
         item.init_text.clone()
     };
@@ -6263,6 +6273,9 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
                 }
                 tr.name.clone()
             }
+            // (`(): PrivateDiv<N, D, ..>` (typenum's `impl Rem for UInt<..>`): the bound on `()` that chooses among the
+            // impls of one trait for `()` at a member's `().m(..)` (the type checker's unit_trait_method)
+            PTy::Tuple(v) if v.is_empty() => String::new(),
             _ => continue,
         };
         let Ok(names) = bound_names(bs) else { continue };

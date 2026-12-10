@@ -3121,10 +3121,17 @@ impl Cx<'_> {
                     }
                     _ => None,
                 });
+                // (or the unwrap's, `let s: String = s0.try_into().unwrap()`, left in try_into_hint; an inferred
+                // `Result<String, _>` there may guess another error type)
+                let hinted = self.try_into_hint == Some(source) && target.is_none_or(|t| matches!(t, Ty::Struct(rs)
+                    if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result" && self.prog.structs[rs as usize].args.first() == Some(&source)));
                 if self.prog.std_reflexive_try_error(source, "TryInto", &[source]).is_some()
                     && let Some(result) = self.result_of(source, "Infallible")
-                    && (target == Some(result) || destination == Some(source))
+                    && (target == Some(result) || destination == Some(source) || hinted)
                 {
+                    if hinted {
+                        self.try_into_hint = None;
+                    }
                     let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![recv.clone()]));
                     return self.expr(ok, Some(result));
                 }
@@ -3401,7 +3408,9 @@ impl Cx<'_> {
                         let ne: &Expr = self.keep_expr(mcall(Expr::Paren(Box::new(recv.clone())), m, vec![]));
                         return self.expr(ne, expected);
                     }
-                    if !mt {
+                    // (a Copy one is copied out, by the method lookup below: `array.into_iter()` with `ref array` of a
+                    // `LazyArray16<'a, StringId>` (ttf-parser's cff charset.rs))
+                    if !mt && !self.prog.implements(Ty::Struct(sid), "Copy") {
                         return err(SP, "cannot move out of a shared reference (E0507): `into_iter` takes the collection by value");
                     }
                 }
@@ -4930,7 +4939,7 @@ impl Cx<'_> {
             "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "sort_unstable_by" | "sort_unstable_by_key" | "sort_by_cached_key"
                 | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right"
                 | "as_mut_ptr" | "as_mut_slice" | "as_mut_str" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut"
-                | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "as_chunks_mut" | "as_rchunks_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
+                | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "as_chunks_mut" | "as_rchunks_mut" | "first_chunk_mut" | "last_chunk_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
         )
     }
 
@@ -5929,14 +5938,19 @@ impl Cx<'_> {
         // (several impls of one trait for `()`, `impl PrivateDiv<N, D, Q, U0, I> for ()` beside `impl<..>
         // PrivateDiv<N, D, Q, UInt<Ur, Br>, I> for ()` (typenum): the method's name does not choose among them; the
         // method call does, by the caller's bound (`(): PrivateDiv<N, D, Q, R, Sub1<I>>`))
-        // (only in a generic caller, whose bound it is: in another one the call's arguments, of types the program
-        // names, choose the impl, `().m(1u8)` beside `impl Tr<u8> for ()` and `impl Tr<u16> for ()`)
+        // (only where the caller has that bound, its own or its impl header's: elsewhere the call's arguments choose
+        // the impl, `().m(1u8)` beside `impl Tr<u8> for ()` and `impl Tr<u16> for ()`, in a generic fn too)
         let one_impl = |tr: &str| !group.is_some_and(|g| g.iter().filter(|&&c| trait_name(c) == Some(tr)).nth(1).is_some());
-        let generic_caller = !self.prog.sigs[self.root as usize].generics.is_empty();
+        let bound_on_unit = |tr: &str| {
+            let short = tr.rsplit("::").next().unwrap_or(tr);
+            self.prog.fn_preds.get(&self.root).is_some_and(|ps| {
+                ps.iter().any(|(t, _, bs)| matches!(t, crate::types::TySyn::Prim(Ty::Unit)) && bs.iter().any(|b| super::regionck::bound_trait(b) == short))
+            })
+        };
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
             || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
             || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)
-                && !(several && (self.prog.unit_trait_hidden(tr) || (!one_impl(tr) && generic_caller)))));
+                && !(several && (self.prog.unit_trait_hidden(tr) || (!one_impl(tr) && bound_on_unit(tr))))));
         let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
         let scoped = enclosing_trait.and_then(|_| {
             let key = format!("#tuple0::{method}");
@@ -7847,6 +7861,37 @@ impl Cx<'_> {
         }
     }
 
+    /// A bound `X: Iterator<Item = &T>` whose X yields no reference (`it.cloned()` of an iterator of u8): rustc's
+    /// E0271 (the projection's type differs), where the T it leaves unsolved would be an inference failure
+    fn ref_item_mismatch(&self, sig: &FnSig, sol: &[Option<Ty>]) -> Option<String> {
+        // (it runs at every generic call: the bound's text first, `Iterator<Item = &..>`, then the solution)
+        let ref_item = |b: &&String| {
+            // (the trait `Iterator` itself, not one whose name it begins, `IteratorLike<Item = &u8>`)
+            let b = b.trim_start();
+            b.strip_prefix("Iterator").is_some_and(|r| r.trim_start().starts_with('<')) && b.contains("Item") && b.contains('&')
+        };
+        for (g, (_, bounds)) in sig.generics.iter().enumerate() {
+            for b in bounds.iter().filter(ref_item) {
+                let Some(gt) = sol[g].filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) else { break };
+                let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+                for (name, want) in assoc_constraints(b) {
+                    if name != "Item" || !matches!(self.prog.resolve_g(&want, &names), Ok(Ty::Ref(..))) {
+                        continue;
+                    }
+                    let Some(item) = self.prog.assoc_of(gt, "Item").filter(|t| !matches!(t, Ty::Ref(..))) else { continue };
+                    // (the Iterator impl's Item, where another trait's impl gives the type an Item too: looked for
+                    // only for an Item that is no reference, as it walks every impl's Item)
+                    let item = self.prog.assoc_of_trait(gt, "Item", "Iterator").unwrap_or(item);
+                    if !matches!(item, Ty::Ref(..)) && !self.prog.has_param(item) && !has_hole(self.prog, item) {
+                        let (x, i) = (self.prog.tn(gt), self.prog.tn(item));
+                        return Some(format!("expected `{x}` to be an iterator that yields `&_`, but it yields `{i}` (E0271)"));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn resolve_call(&mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp) -> R<(u32, FnSig)> {
         let sig = self.prog.sigs[id as usize].clone();
         if !sig.is_generic() {
@@ -7929,6 +7974,9 @@ impl Cx<'_> {
             if let Some(i) = sol.iter().position(|s| s.is_some_and(|t| has_hole(self.prog, t))) {
                 return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[i].0));
             }
+        }
+        if let Some(e) = self.ref_item_mismatch(&sig, &sol) {
+            return err(span, e);
         }
         let Some(args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
             let i = sol.iter().position(|s| s.is_none()).unwrap();
@@ -8617,7 +8665,14 @@ impl Cx<'_> {
             let sig = &self.prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
             sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol))
-                && sig.params.iter().skip(1).zip(rest).all(|(&pt, a)| self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol)))
+                && sig.params.iter().skip(1).zip(rest).all(|(&pt, a)| {
+                    // (an unsuffixed literal by its kind, not the type it defaulted to: `o.maybe_max(0.0)` with
+                    // `MaybeMath<f32, _>` beside `MaybeMath<Option<f32>, _>` for `Option<f32>` (taffy's) is the f32 one)
+                    if is_float_lit(a) && !self.prog.has_param(pt) {
+                        return pt.is_float();
+                    }
+                    self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol))
+                })
         };
         // (`a::M::m(&x)`: the impl of the trait the call named, also through the deref coercion; never an inherent
         // method of the same name)
@@ -11016,6 +11071,9 @@ impl Cx<'_> {
             // (a trait object type that names the callee's own lifetimes (`fn g<'a>(x: &dyn Bar<'a>)`): a value of
             // the same type but in them (`&dyn Bar<'b>`) is of the call's instance of it)
             let t = if has_dyn_lifetimes && self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp, args, k, skip) { pt } else { t };
+            // (a trait object's lifetime arguments the parameter leaves out or writes `'_` (`fn v0(p: &mut dyn P)`
+            // with `trait P<'a>`, ttf-parser's colr.rs): fresh lifetimes of the call, any argument's)
+            let t = if t != pt && super::elided_dyn_lifetimes_fit(self.prog, pt, t) { pt } else { t };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
@@ -12413,6 +12471,20 @@ impl Cx<'_> {
         // (`<[u8]>::get_unchecked(s, ..mid)` / `<str>::len(s)`: an inherent method of a slice, array or `str` by its
         // path, which no impl of the program's gives: the method call on the first argument as a `&Q`, as above
         // (zerocopy's `SplitByteSlice for &[u8]`))
+        // (`<*const T>::cast(next)` / `<*mut u8>::add(p, 1)`: a raw pointer's own method by the pointer type, which no
+        // impl of the program's gives: `{ let __q: *const T = next; __q.cast() }`, so a reference coerces to the
+        // pointer as rustc's call coerces it (ash's `push_next`))
+        if let (crate::parse::Ty::Ptr(..), [m]) = (q, &p.segs[..]) {
+            if self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
+                return None;
+            }
+            let text = format!("{first:?}{rest:?}");
+            let qn = (0..).map(|i| format!("__ufcs_p{i}")).find(|n| !text.contains(n.as_str())).unwrap_or_default();
+            let bind = crate::parse::Stmt::Let(crate::parse::Pat::Ident(false, false, qn.clone(), None), Some(q.clone()), Some(first.clone()), None, Default::default());
+            let span = crate::parse::Span { start: p.pos, at: p.pos };
+            let call = Expr::MethodCall(Box::new(crate::acg::path_expr(&qn)), m.name.clone(), m.args.clone(), rest.to_vec(), span);
+            return Some(Expr::Block(None, false, crate::parse::Block { stmts: vec![bind, crate::parse::Stmt::Expr(call, false)], spos: Default::default() }));
+        }
         // (only a slice, array or `str` written as such: no other `<T>::m` is resolved here)
         let builtin = match q {
             crate::parse::Ty::Slice(_) | crate::parse::Ty::Array(..) => true,
@@ -13190,6 +13262,9 @@ fn auto_trait_fails(prog: &Program, t: Ty, sync: bool, seen: &mut Vec<(u32, bool
                     ("Cell" | "RefCell" | "UnsafeCell" | "LazyCell" | "OnceCell" | "__Rcvr__", true) => true,
                     ("Mutex", true) => args.iter().any(|&a| send(a, seen)),
                     ("Arc" | "__ArcWeak" | "RwLock" | "OnceLock", true) | ("Arc" | "__ArcWeak", false) => args.iter().any(|&a| send(a, seen) || sync_(a, seen)),
+                    // (std's `impl<T: Sync + Send, F: Send> Sync for LazyLock<T, F>`: the closure, run by one thread
+                    // only, Send, a `Cell` it moved in too)
+                    ("LazyLock", true) => args.first().is_some_and(|&a| send(a, seen) || sync_(a, seen)) || args.iter().skip(1).any(|&a| send(a, seen)),
                     // (an iterator that holds only its closure, its item type an argument for the inference alone: as
                     // std's `RepeatWith<F>` / `FromFn<F>`, the closure decides)
                     ("__IterRepeatWith" | "__IterFromFn", _) => args.iter().skip(1).any(|&a| auto_trait_fails(prog, a, sync, seen, d + 1)),
@@ -13481,6 +13556,102 @@ impl Cx<'_> {
     }
 }
 
+/// The first capture (of caps, with its type) that e gives away as a method's receiver by value (`y.into_iter()`) or
+/// as a `for` loop's iterable, with where it is written (not in a nested closure)
+fn receiver_move_site(e: &Expr, caps: &[(String, Ty)], takes_self: &dyn Fn(Ty, &str) -> bool, site: &mut Option<(String, crate::parse::Pos)>) {
+    if site.is_some() || matches!(e, Expr::Closure(..)) {
+        return;
+    }
+    let cap = |x: &Expr| match strip_paren(x) {
+        Expr::Path(None, p) if p.segs.len() == 1 => caps.iter().find(|(n, _)| *n == p.segs[0].name).map(|(n, t)| (n.clone(), *t, p.pos)),
+        _ => None,
+    };
+    match e {
+        Expr::MethodCall(recv, m, _, _, _) => {
+            if let Some((n, _, at)) = cap(recv).filter(|&(_, t, _)| takes_self(t, m)) {
+                *site = Some((n, at));
+                return;
+            }
+        }
+        Expr::For(_, p, it, body) => {
+            if let Some((n, _, at)) = cap(it).filter(|(_, t, _)| matches!(t, Ty::Struct(_) | Ty::Box(_))) {
+                *site = Some((n, at));
+                return;
+            }
+            receiver_move_site(it, caps, takes_self, site);
+            return block_move_site(body, &unshadowed(caps, p), takes_self, site);
+        }
+        // (a name a pattern binds is no longer the capture: `{ let v = vec![2]; for _ in v {} }` moves the block's
+        // own `v`, in the scope the pattern binds it)
+        Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::Const(b) => return block_move_site(b, caps, takes_self, site),
+        Expr::Match(scrut, arms) => {
+            receiver_move_site(scrut, caps, takes_self, site);
+            for a in arms {
+                let caps = unshadowed(caps, &a.pat);
+                if let Some(g) = &a.guard {
+                    receiver_move_site(g, &caps, takes_self, site);
+                }
+                receiver_move_site(&a.body, &caps, takes_self, site);
+            }
+            return;
+        }
+        Expr::If(cond, then, _) | Expr::While(_, cond, then) if let_pats(cond).next().is_some() => {
+            receiver_move_site(cond, caps, takes_self, site);
+            let inner = let_pats(cond).fold(caps.to_vec(), |c, p| unshadowed(&c, p));
+            block_move_site(then, &inner, takes_self, site);
+            if let Expr::If(_, _, Some(els)) = e {
+                receiver_move_site(els, caps, takes_self, site);
+            }
+            return;
+        }
+        _ => {}
+    }
+    crate::ast_closure::each_child_pub(e, &mut |x| receiver_move_site(x, caps, takes_self, site));
+}
+
+/// receiver_move_site in a block's statements, each `let` taking the names it binds out of caps for the statements
+/// after it
+fn block_move_site(b: &crate::parse::Block, caps: &[(String, Ty)], takes_self: &dyn Fn(Ty, &str) -> bool, site: &mut Option<(String, crate::parse::Pos)>) {
+    let mut caps = caps.to_vec();
+    for st in &b.stmts {
+        if site.is_some() {
+            return;
+        }
+        match st {
+            crate::parse::Stmt::Let(p, _, init, els, _) => {
+                if let Some(i) = init {
+                    receiver_move_site(i, &caps, takes_self, site);
+                }
+                if let Some(els) = els {
+                    block_move_site(els, &caps, takes_self, site);
+                }
+                caps = unshadowed(&caps, p);
+            }
+            crate::parse::Stmt::Expr(x, _) => receiver_move_site(x, &caps, takes_self, site),
+            crate::parse::Stmt::Item(_) => {}
+        }
+    }
+}
+
+/// caps without the names the pattern p binds
+fn unshadowed(caps: &[(String, Ty)], p: &crate::parse::Pat) -> Vec<(String, Ty)> {
+    caps.iter().filter(|(n, _)| !crate::ast_closure::pat_binds_name_pub(p, n)).cloned().collect()
+}
+
+/// The patterns of the `let`s of a condition (`if let Some(v) = o && let Ok(w) = r`)
+fn let_pats(cond: &Expr) -> impl Iterator<Item = &crate::parse::Pat> {
+    let mut out = vec![];
+    let mut stack = vec![cond];
+    while let Some(c) = stack.pop() {
+        match strip_paren(c) {
+            Expr::Let(p, _) => out.push(&**p),
+            Expr::Binary(op, l, r, _) if op == "&&" => stack.extend([&**r, &**l]),
+            _ => {}
+        }
+    }
+    out.into_iter()
+}
+
 /// t names the type parameter 0 (a trait's `Self`, or a blanket impl's `T`)
 fn mentions_param0(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
     match t {
@@ -13518,7 +13689,14 @@ impl Cx<'_> {
             let prog = self.prog;
             let types: Vec<(String, Ty)> = caps.iter().filter_map(|n| self.lookup(n).map(|(_, t)| (n.clone(), t))).collect();
             let by = |p: &crate::parse::Pat, n: &str| types.iter().find(|x| x.0 == n).is_none_or(|x| borrowck::pat_moves(prog, p, x.1, 0));
-            if let Some((n, at)) = crate::ast_closure::move_site_by(c, &caps, &by) {
+            // (or a method that takes the capture by value, `y.into_iter()`, or a `for` loop over it: at the capture)
+            let site = crate::ast_closure::move_site_by(c, &caps, &by).or_else(|| {
+                let Expr::Closure(_, _, _, body, _) = c else { return None };
+                let mut site = None;
+                receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m), &mut site);
+                site
+            });
+            if let Some((n, at)) = site {
                 let w = if kind("Fn") { "Fn" } else { "FnMut" };
                 return Err(self.at(at, format!("cannot move out of `{n}`, a captured variable in an `{w}` closure (E0507)")));
             }

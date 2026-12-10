@@ -892,6 +892,18 @@ impl Cx<'_> {
                     return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
                 }
             }
+            // (`for x in &it` of an iterator, `&v.iter().enumerate()`: a shared reference is none, std's blanket impl
+            // being for `&mut I` (E0277 at the expression))
+            if let (Expr::Ref(false, inner), Some(Ty::Struct(s))) = (strip_paren(fexpr), bt)
+                && borrowed_iter.is_none()
+                && self.prog.method(s, "next").is_some()
+                && self.prog.method(s, "into_iter").is_none()
+                && let Some(it @ Ty::Ref(..)) = self.peek(inner).map(|t| Ty::Ref(false, intern(t)))
+                && self.strip_refs(it) == Ty::Struct(s)
+            {
+                let n = self.prog.tn(it).replace('#', "");
+                return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
+            }
             let paren = |x: &Expr| Expr::Paren(Box::new(x.clone()));
             let via: Option<Expr> = if has_next {
                 None
@@ -4394,6 +4406,18 @@ impl Cx<'_> {
                 return self.fn_value(ne, id, _expected);
             }
         }
+        // (`Default::default` as a value of an expected `fn() -> R` (`get_or_insert_with(Default::default)`, taffy's
+        // layout.rs): R's, as `R::default` above)
+        if q.is_none() && matches!(segs.as_slice(), [d, m] if d == "Default" && m == "default") && p.segs.iter().all(|s| s.args.is_empty()) && self.lookup("Default").is_none() {
+            if let (Some(Ty::Fn(f)), Some(&id)) = (_expected, self.prog.index.get("__exr_default")) {
+                if f.params.is_empty() && !self.prog.has_param(f.ret) && self.prog.implements(f.ret, "Default") {
+                    if let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("__exr_default::<{}>", self.prog.tn(f.ret))) {
+                        let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                        return self.fn_value(ne, id, _expected);
+                    }
+                }
+            }
+        }
         // (`<S as Tr>::m` as a value: the impl's method, as for a call; asked only here, past every other reading)
         if let Some(q) = q {
             if let Some((id, owner)) = self.projected_fn_value(q, p) {
@@ -4962,6 +4986,16 @@ impl Cx<'_> {
         let rest: Vec<String> = p.segs[2..].iter().map(|s| s.text.clone()).collect();
         let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("{}::{}", self.prog.tn(a), rest.join("::"))) else { return None };
         Some(Path { call_origin: None, pos: p.pos, ..np })
+    }
+
+    /// Adds anonymous data and returns its address (the same contents give the same data)
+    /// `Self::Assoc::V` where the associated type is an enum with the variant V: the path from that type (assoc_type_path)
+    pub(crate) fn assoc_variant_path(&self, p: &Path) -> Option<Path> {
+        if p.segs.len() != 3 || p.segs[0].name != "Self" {
+            return None;
+        }
+        let np = self.assoc_type_path(p)?;
+        self.prog.variant_by_p(&PPath::of(&np), self.self_sid).is_some().then_some(np)
     }
 
     /// Adds anonymous data and returns its address (the same contents give the same data)

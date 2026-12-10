@@ -11,7 +11,12 @@ fn paren(e: &Expr) -> Expr {
 impl Cx<'_> {
     /// The place an operator's error is reported at: the binary expression's start
     fn op_pos(&self, e: &Expr) -> Sp {
-        if let Expr::Binary(_, _, _, sp) | Expr::AssignOp(_, _, _, sp) = e { sp.start } else { SP }
+        // (E0369 at the operator, as rustc (`x = ()` then `*y` on the next line); E0368 at the whole `a += b`)
+        match e {
+            Expr::Binary(_, _, _, sp) => sp.at,
+            Expr::AssignOp(_, _, _, sp) => sp.start,
+            _ => SP,
+        }
     }
 
     /// E0277 for arithmetic of a float and an unsuffixed integer literal (`x + 100` with `x: f32`), where the literal
@@ -253,6 +258,28 @@ impl Cx<'_> {
             let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
             return err(pos, format!("binary operation `{op}` cannot be applied to a fn item (cast it to a fn pointer)"));
         }
+        // (`s == x.try_into().unwrap()` / `s == x.into()` with s a String: its PartialEq impls are several (`str`,
+        // `&str`, `String`, `Path`, ..), so nothing chooses the conversion's target (E0283 at the conversion). Not in
+        // a concrete instance of a generic fn: there `x: T` is a String, but the body's `T: Into<String>` chose it)
+        if !assign && matches!(op, "==" | "!=") && self.user_code && !self.concrete_generic_inst
+            && let Some(Ty::Struct(ls)) = self.peek(left)
+            && self.prog.structs[self.prog.base_of(ls) as usize].name == "String"
+            && self.prog.struct_item.get(self.prog.base_of(ls) as usize).is_some_and(|&ii| ii >= self.prog.prelude_from)
+        {
+            let conv = match strip_paren(right) {
+                Expr::MethodCall(r, m, g, a, _) if matches!(m.as_str(), "unwrap" | "expect") && g.is_empty() => match strip_paren(r) {
+                    c @ Expr::MethodCall(_, m2, g2, a2, _) if m2 == "try_into" && g2.is_empty() && a2.is_empty() && a.len() <= 1 => Some(c),
+                    _ => None,
+                },
+                c @ Expr::MethodCall(_, m, g, a, _) if m == "into" && g.is_empty() && a.is_empty() => Some(c),
+                _ => None,
+            };
+            if let Some(Expr::MethodCall(recv, _, _, _, sp)) = conv
+                && self.peek(recv).is_some_and(|t| matches!(t, Ty::Ref(_, Ty::Str)) || matches!(t, Ty::Struct(s) if self.prog.structs[self.prog.base_of(s) as usize].name == "String"))
+            {
+                return Err(self.at(sp.at, "type annotations needed (E0283)".to_string()));
+            }
+        }
         // (`()` compares equal to itself and orders as equal: there are no bits to compare; `&()` too. The operands
         // are still evaluated, for what they do)
         if !assign && is_cmp(op) {
@@ -336,7 +363,7 @@ impl Cx<'_> {
             // placeholder_mismatch tells)
             if let (Some(Ty::Struct(_)), "+" | "-" | "*" | "/" | "%", false) = (self.peek(right), op, assign) {
                 if self.prog.structs[*sid as usize].placeholder.is_some() {
-                    return err(self.op_pos(e), self.cannot_op(op, lt, right));
+                    return Err(self.at(self.op_pos(e), self.cannot_op(op, lt, right)));
                 }
             }
         }
@@ -368,7 +395,7 @@ impl Cx<'_> {
                     } else {
                         self.cannot_op(op, lt, right)
                     };
-                    return err(self.op_pos(e), m);
+                    return Err(self.at(self.op_pos(e), m));
                 }
                 // (a bound with the operator's right side, `A: Add<B>` / where `Ul: Add<Ur>` (typenum): as its method,
                 // `a.add(b)`, whose Rhs is the bound's, not the numeric path's `A + A`)
@@ -396,7 +423,7 @@ impl Cx<'_> {
         {
             let (value, ty) = self.expr(left, Some(lhs))?;
             let Some(value) = value else { return Ok((None, Ty::Never)) };
-            return self.call_fn(id, Some((value, ty)), &[right], None, expected, self.op_pos(e));
+            return self.call_fn(id, Some((value, ty)), &[right], None, expected, expr_start(e));
         }
         // (a number's compound assignment by the program's impl, `impl RemAssign<&BigUint> for u32` (num-bigint):
         // `x %= &b` as its method, `x.rem_assign(&b)`)
@@ -508,7 +535,7 @@ impl Cx<'_> {
                     } else {
                         self.cannot_op(op, lt, right)
                     };
-                    return err(self.op_pos(e), msg);
+                    return Err(self.at(self.op_pos(e), msg));
                 }
             }
         }
@@ -682,7 +709,7 @@ impl Cx<'_> {
         let Some(mut l) = l else {
             // (a `()` has no value either, but it does not diverge: `() + 1` has no `Add` (E0369))
             if lt == Ty::Unit && self.user_code && !cmp {
-                return err(self.op_pos(e), self.cannot_op(op, lt, right));
+                return Err(self.at(self.op_pos(e), self.cannot_op(op, lt, right)));
             }
             return Ok((None, Ty::Never));
         };
@@ -730,7 +757,7 @@ impl Cx<'_> {
                 if cmp {
                     return err(self.op_pos(e), format!("mismatched types: expected `{}`, found `()`", self.prog.tn(lt)));
                 }
-                return err(self.op_pos(e), self.cannot_op(op, lt, right).replace("(E0369)", "(E0277)"));
+                return Err(self.at(self.op_pos(e), self.cannot_op(op, lt, right).replace("(E0369)", "(E0277)")));
             }
             return Ok((None, Ty::Never));
         };
@@ -766,7 +793,7 @@ impl Cx<'_> {
                 _ => false,
             };
             if one_ref {
-                return err(self.op_pos(e), format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(lt), self.prog.tn(rt)));
+                return Err(self.at(self.op_pos(e), format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(lt), self.prog.tn(rt))));
             }
         }
         if !matches!(op, "==" | "!=") || !lt.is_agg() {

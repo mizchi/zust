@@ -722,7 +722,7 @@ pub const MUT_SLICE_METHODS: &[&str] = &[
     "sort", "sort_unstable", "sort_by", "sort_by_key", "sort_unstable_by", "sort_unstable_by_key", "sort_by_cached_key", "swap", "reverse",
     "fill", "fill_with", "rotate_left", "rotate_right", "copy_from_slice", "clone_from_slice", "copy_within", "swap_with_slice", "iter_mut",
     "as_mut_slice", "as_mut_ptr", "as_mut_ptr_range", "get_mut", "get_unchecked_mut", "first_mut", "last_mut", "split_at_mut", "split_at_mut_checked", "split_at_mut_unchecked",
-    "split_first_mut", "split_last_mut", "as_chunks_mut", "as_rchunks_mut", "chunks_mut", "chunks_exact_mut", "rchunks_mut", "rchunks_exact_mut", "split_mut", "splitn_mut",
+    "split_first_mut", "split_last_mut", "first_chunk_mut", "last_chunk_mut", "as_chunks_mut", "as_rchunks_mut", "chunks_mut", "chunks_exact_mut", "rchunks_mut", "rchunks_exact_mut", "split_mut", "splitn_mut",
     "rsplit_mut", "rsplitn_mut", "select_nth_unstable", "select_nth_unstable_by", "select_nth_unstable_by_key", "each_mut",
     "make_ascii_uppercase", "make_ascii_lowercase", "partition_dedup", "as_bytes_mut",
 ];
@@ -7213,6 +7213,10 @@ impl Program {
                     "Arc" | "__ArcWeak" | "RwLock" | "OnceLock" if ours && (sync || matches!(name, "Arc" | "__ArcWeak")) => {
                         return args.iter().all(|&a| self.auto_trait(a, false, d + 1) && self.auto_trait(a, true, d + 1));
                     }
+                    // (std's `impl<T: Sync + Send, F: Send> Sync for LazyLock<T, F>`: its closure is run by one thread)
+                    "LazyLock" if sync && ours => {
+                        return args.first().is_none_or(|&a| self.auto_trait(a, false, d + 1) && self.auto_trait(a, true, d + 1)) && args.iter().skip(1).all(|&a| self.auto_trait(a, false, d + 1));
+                    }
                     // (the prelude's own types hold raw pointers: what they hold decides)
                     _ => {}
                 }
@@ -8277,6 +8281,21 @@ impl Program {
             .find_map(|n| self.const_index.get(n).copied().filter(|&i| self.consts[i as usize].item >= self.prelude_from))
     }
 
+    /// The type of `a::b::T::C` by its modules (`a__b__T` in a crate, `T` of a module in one file, `T` itself for
+    /// `crate::T::C`), where it has the associated const C
+    fn module_type_name(&self, p: &crate::parse::Path) -> Option<String> {
+        let rooted = p.segs.first().is_some_and(|s| s.name == "crate");
+        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).skip_while(|s| matches!(*s, "crate" | "self" | "super")).collect();
+        let [modules @ .., owner, member] = segs.as_slice() else { return None };
+        if (modules.is_empty() && !rooted) || !owner.starts_with(|c: char| c.is_ascii_uppercase())
+            || modules.iter().any(|s| !s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || matches!(*s, "std" | "core" | "alloc"))
+        {
+            return None;
+        }
+        let flat = if modules.is_empty() { owner.to_string() } else { format!("{}__{owner}", modules.join("__")) };
+        [flat, owner.to_string()].into_iter().find(|n| self.const_index.contains_key(&format!("{n}::{member}")))
+    }
+
     /// The const a module path names (`ffi::MZ_NO_FLUSH`, `crate::ffi::MZ_NO_FLUSH`): its flattened name in
     /// const_index (`ffi__MZ_NO_FLUSH`), a key that ends with it (a module nested in another), or its own name (a
     /// module of the same file). None unless the modules are lowercase names, as a type's path is not
@@ -8333,7 +8352,7 @@ impl Program {
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
                     | "clone_from_slice" | "copy_from_slice" | "copy_within" | "swap_with_slice" | "to_vec" | "into_vec" | "repeat"
-                    | "concat" | "join" | "first_chunk" | "last_chunk" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
+                    | "concat" | "join" | "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
             ),
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
@@ -8396,7 +8415,7 @@ impl Program {
         matches!(
             name,
             "first_mut" | "last_mut" | "split_first_mut" | "split_last_mut" | "get_mut" | "get_unchecked_mut" | "as_mut_ptr" | "swap"
-                | "reverse" | "iter_mut" | "as_chunks_mut" | "as_rchunks_mut" | "chunks_mut" | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_at_mut_unchecked" | "split_mut" | "sort" | "sort_by"
+                | "reverse" | "iter_mut" | "first_chunk_mut" | "last_chunk_mut" | "as_chunks_mut" | "as_rchunks_mut" | "chunks_mut" | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_at_mut_unchecked" | "split_mut" | "sort" | "sort_by"
                 | "sort_by_key" | "sort_by_cached_key" | "sort_unstable" | "sort_unstable_by" | "sort_unstable_by_key"
                 | "rotate_left" | "rotate_right" | "fill" | "fill_with" | "clone_from_slice" | "copy_from_slice" | "copy_within"
                 | "swap_with_slice"
@@ -11840,6 +11859,15 @@ impl Program {
             Expr::Path(None, p) if p.segs.len() > 2 && self.module_const(p).is_some() => {
                 let k = self.module_const(p).unwrap();
                 self.const_int_t(&k, depth)
+            }
+            // (a type's associated const through its modules, `crate::VectorSize::MAX` / `m::V::MAX` (naga's
+            // `ArrayVec<F, { crate::VectorSize::MAX }>`): the type by its flattened name, or its own in one file)
+            Expr::Path(None, p) if p.segs.len() > 2 && let Some(owner) = self.module_type_name(p) => {
+                let mut short = p.clone();
+                short.global = false;
+                short.segs = vec![p.segs[p.segs.len() - 2].clone(), p.segs[p.segs.len() - 1].clone()];
+                short.segs[0].name = owner;
+                self.eval_t_in(&Expr::Path(None, short), depth + 1, want, env)
             }
             Expr::MethodCall(recv, name, types, args, _)
                 if matches!(name.as_str(), "len" | "is_empty")

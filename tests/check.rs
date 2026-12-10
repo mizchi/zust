@@ -1547,6 +1547,8 @@ fn dead_code_fields_variants_members_aliases() {
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.msg.clone()));
     let field = "#![allow(unused_variables)]\n#![deny(dead_code)]\n#[derive(Debug, Clone)]\nstruct A {\n    x: u8,\n    f: u8,\n}\nfn main() {\n    let a = A { x: 1, f: 2 };\n    let _ = a.x;\n}\n";
     assert_eq!(first(field), Some((6, "field `f` is never read".to_string())));
+    let scoped = "struct A {\n    warning: u8,\n    #[deny(dead_code)]\n    error: u8,\n}\nfn main() { let _ = A { warning: 1, error: 2 }; }\n";
+    assert_eq!(first(scoped), Some((4, "field `error` is never read".to_string())));
     let tuple = "#![deny(dead_code)]\nstruct T(u8, u8);\nstruct U(u8, u8);\nfn main() {\n    let t = T(1, 2);\n    let u = U(1, 2);\n    let _ = (t.0, u.0, u.1);\n}\n";
     assert_eq!(first(tuple), Some((2, "field `1` is never read".to_string())));
     let variant = "#![deny(dead_code)]\nenum E {\n    A,\n    B,\n}\nfn main() {\n    match E::A {\n        E::A => {}\n        E::B => {}\n    }\n}\n";
@@ -1570,6 +1572,31 @@ fn a_doc_comment_a_crate_file_ends_in() {
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
     std::fs::remove_dir_all(&dir).ok();
     assert!(err.contains(":2:1: expected item after doc comment"), "{err}");
+}
+
+#[test]
+fn no_main_at_the_end_of_the_file_as_written() {
+    // (E0601 is at the end of the crate's last item as written (rustc 1.97), for `zustc check` and a build: one a
+    // macro expands to items, one `cfg` takes away, and before a comment after it)
+    let dir = std::env::temp_dir().join(format!("zust-no-main-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        ("macro_rules! m {\n    () => {\n        fn g() {}\n        fn h() {}\n    };\n}\nm!();\n", ":7:6: no `main` function"),
+        ("fn g() {}\n#[cfg(any())]\nfn h() {\n}\n", ":4:2: no `main` function"),
+        ("macro_rules! m {\n    ($i:ident) => {\n        fn $i() {}\n    };\n}\nm!(g);\nm!(h);\n// trailing\n", ":7:7: no `main` function"),
+        // (in characters, a non-ASCII name before it)
+        ("const é: u8 = 0;\n", ":1:17: no `main` function"),
+    ];
+    for (i, (src, want)) in cases.iter().enumerate() {
+        let f = dir.join(format!("c{i}.rs"));
+        std::fs::write(&f, src).unwrap();
+        for args in [vec!["check".into(), f.clone().into_os_string()], vec![f.clone().into_os_string(), "-o".into(), dir.join(format!("c{i}")).into_os_string()]] {
+            let o = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).args(&args).output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr).replace(": ", ":").replace(":no", ": no");
+            assert!(err.contains(want), "{args:?}\n{src}\n{err}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// `#![deny(unreachable_code)]` inside expressions: an argument after one that diverges, a call whose last argument
@@ -1633,6 +1660,27 @@ fn unused_variables_in_arms_closures_and_loops() {
     assert_eq!(first(closure), Some((3, "unused variable: `x`".to_string())));
     let ok = "#![deny(unused_variables)]\nfn main() {\n    let v = [1u8, 2];\n    for x in v.iter() {\n        let _ = x;\n    }\n    let n = match 3u8 {\n        k if k > 2 => 1,\n        _ => 0,\n    };\n    let g = |y: u8| y + n;\n    let _ = g(1);\n}\n";
     assert_eq!(first(ok), None);
+}
+
+#[test]
+fn dead_code_follows_trait_impls_when_their_receiver_is_used() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let prefix = "#![deny(dead_code)]\npub trait Action { fn act(&self); }\nstruct Receiver;\nimpl Action for Receiver { fn act(&self) { let _ = Receiver; helper(); } }\nfn helper() {}\n";
+    let diagnostics = check(&format!("{prefix}fn main() {{}}"));
+    assert_eq!(diagnostics[0].line, 3, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].msg, "struct `Receiver` is never constructed");
+    let diagnostics = check(&format!("{prefix}fn main() {{ Receiver.act(); }}"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let allowed = prefix.replace("struct Receiver;", "#[allow(dead_code)] struct Receiver;");
+    let diagnostics = check(&format!("{allowed}fn main() {{}}"));
+    assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].msg, "function `helper` is never used");
+
+    let unused_trait = "#![deny(dead_code)]\ntrait Tr { const VALUE: Self; }\nstruct Value;\nimpl Tr for Value { const VALUE: Self = Value; }\nfn main() {}";
+    let diagnostics = check(unused_trait);
+    assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].msg, "trait `Tr` is never used");
 }
 
 /// Review of #72: a variant in a `match` arm's body (`true => E::A, false => E::B`) is constructed; a value a fn
@@ -5478,9 +5526,9 @@ fn a_name_a_macro_argument_writes_is_reported_at_the_argument() {
     // (by tokens: a `)` in a string argument closes nothing)
     let d = s.check("macro_rules! m { ($s:literal, $id:ident) => { $id } }\nfn main() {\n    m!(\")\",\n        x\n    );\n}\n");
     assert_eq!(d.first().map(|d| (d.line, d.col)), Some((4, 9)), "{d:?}");
-    // (a name the definition writes itself may come from its body: it stays at the call)
+    // (a name the definition writes itself: in its body, as rustc reports it)
     let d = s.check("macro_rules! m {\n    ($unused:ident) => { x };\n}\nfn main() {\n    m!(\n        x\n    );\n}\n");
-    assert_eq!(d.first().map(|d| (d.line, d.col)), Some((5, 5)), "{d:?}");
+    assert_eq!(d.first().map(|d| (d.line, d.col)), Some((2, 26)), "{d:?}");
 }
 
 #[test]
@@ -5508,6 +5556,20 @@ fn literal_patterns_wrap_to_the_scrutinee_type() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let d = s.check("#![allow(overflowing_literals)]\n#![deny(unreachable_patterns)]\nfn t(v: u8) {\n    match v {\n        256 => {}\n        512 => {}\n        _ => {}\n    }\n}\nfn main() { t(1); }\n");
     assert_eq!(d.first().map(|d| (d.line, d.msg.as_str())), Some((6, "unreachable pattern")), "{d:?}");
+}
+
+#[test]
+fn match_arms_preserve_the_type_of_pattern_bound_numbers() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let bad = "fn main() {\n    let _ = match Some(42) {\n        Some(value) => value,\n        None => { 0; },\n    };\n}";
+    let diagnostics = check(bad);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 4, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("expected `i32`, found `()`"), "{diagnostics:?}");
+
+    let good = "fn main() { let value: i16 = match Some(42) { Some(value) => value, None => 0 }; assert_eq!(value, 42); }";
+    let diagnostics = check(good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -8609,4 +8671,63 @@ fn main() {
     assert!(diagnostics[0].msg.contains("the trait bound `NoClone: Clone` is not satisfied"), "{diagnostics:?}");
     let diagnostics = check(&source.replace("struct NoClone;", "#[derive(Clone)]\nstruct NoClone;"));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// A str method's pattern that is a reference to a type parameter bounded by a function of a char (rayon's
+/// `impl<FN: Sync + Send + Fn(char) -> bool> Pattern for FN`, its `chars.matches(self)`), in a generic body no call
+/// instantiates
+#[test]
+fn str_pattern_of_fn_bounded_parameter() {
+    let source = r#"
+pub trait Pattern { fn count(&self, s: &str) -> usize; fn first(&self, s: &str) -> Option<usize>; }
+impl<FN: Sync + Send + Fn(char) -> bool> Pattern for FN {
+    fn count(&self, s: &str) -> usize { s.matches(self).count() + s.split_inclusive(self).count() + s.match_indices(self).count() }
+    fn first(&self, s: &str) -> Option<usize> { s.find(self) }
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// A type with a default parameter written bare where its instance is expected: `St::DEFAULT` of `struct St<S =
+/// String>` in `impl<S> Default for St<S>` is `St<S>`'s, inferred as rustc does, not `St<String>`'s (taffy's Style)
+#[test]
+fn bare_defaulted_type_in_generic_const_use() {
+    let source = r#"
+pub trait Cs: AsRef<str> + Clone + Default + 'static {}
+impl<T> Cs for T where T: AsRef<str> + Clone + Default + 'static {}
+pub struct St<S: Cs = String> { dummy: std::marker::PhantomData<S>, w: f32 }
+impl<S: Cs> St<S> { pub const DEFAULT: St<S> = St { dummy: std::marker::PhantomData, w: 1.5 }; }
+impl<S: Cs> Default for St<S> { fn default() -> Self { St::DEFAULT } }
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn edition_2018_closure_copies_a_field_of_a_whole_capture() {
+    // Before edition 2021 `record` is captured whole; a closure whose result only copies its fields does not hold the
+    // borrow of `record` (ttf-parser's svg.rs). A result that borrows a field still does (E0373, as rustc).
+    let source = r#"
+#[derive(Clone, Copy, Debug)] struct G(u16);
+#[derive(Clone, Copy)] struct R { off: usize, id: G }
+#[derive(Debug)] struct Doc<'a> { data: &'a [u8], id: G }
+fn get<'a>(data: &'a [u8], i: u8) -> Option<Doc<'a>> {
+    let record = R { off: i as usize, id: G(7) };
+    data.get(record.off..).map(|data| Doc { data, id: record.id })
+}
+fn field<'a>(data: &'a [u8]) -> Option<&'a usize> {
+    let record = R { off: 0, id: G(7) };
+    data.get(0).map(|_| BODY)
+}
+fn main() { let _ = (get(&[1], 0), field(&[1])); }
+"#;
+    let check = |body| Session::new(Options { edition: 2018, jobs: 1, ..Options::default() }).check(&source.replace("BODY", body));
+    let accepted = check("&0");
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let rejected = check("&record.off");
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(rejected[0].msg.contains("E0373") && rejected[0].line == 11, "{rejected:?}");
 }

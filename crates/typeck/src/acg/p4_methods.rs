@@ -158,6 +158,8 @@ impl Cx<'_> {
             "split_first_chunk" => Some(("__exr_slice_split_first_chunk", false)),
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
             "last_chunk" => Some(("__exr_slice_last_chunk", false)),
+            "first_chunk_mut" => Some(("__exr_slice_first_chunk_mut", true)),
+            "last_chunk_mut" => Some(("__exr_slice_last_chunk_mut", true)),
             "split_last_chunk" => Some(("__exr_slice_split_last_chunk", false)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
@@ -519,7 +521,7 @@ impl Cx<'_> {
                 // Chunk and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
-                        | "__exr_slice_last_chunk" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
+                        | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
@@ -535,7 +537,7 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                let result = if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
+                let result = if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
                     expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
                 } else if tf.is_none()
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
@@ -551,6 +553,12 @@ impl Cx<'_> {
             Ty::Array(t, _) => *t,
             Ty::Ref(_, Ty::Slice(t)) => **t,
             // &str has the same representation as [u8]
+            Ty::Ref(false, Ty::Str) if matches!(mc, Expr::MethodCall(_, m, ..) if m == "try_into") => {
+                if let Some(v) = self.str_try_into(mc, expected)? {
+                    return Ok(Some(v));
+                }
+                return self.str_method(mc);
+            }
             Ty::Ref(_, Ty::Str) => return self.str_method(mc),
             Ty::Ptr(_, t) => return self.ptr_method(mc, rt, *t),
             t if t.is_float() => {
@@ -927,6 +935,35 @@ impl Cx<'_> {
     }
 
     /// &str: len / is_empty / as_bytes / as_ptr (the representation is the same as &[u8])
+    /// `"a".try_into()` into a String: std's blanket TryFrom over its `From<&str>`, which cannot fail (Infallible).
+    /// The target is the expected or inferred Result's, or the unwrap's (try_into_hint)
+    fn str_try_into(&mut self, mc: &Expr, expected: Option<Ty>) -> R<Option<V>> {
+        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { return Ok(None) };
+        if mc_name != "try_into" || !mc_args.is_empty() || !mc_tf.is_empty()
+            || !(self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
+            || !self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr.rsplit("::").next() == Some("TryInto"))
+        {
+            return Ok(None);
+        }
+        let Some(&string) = self.prog.struct_index.get("String") else { return Ok(None) };
+        let string = Ty::Struct(string);
+        let to_string = |t: Ty| matches!(t, Ty::Struct(rs) if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result"
+            && self.prog.structs[rs as usize].args.first() == Some(&string));
+        let target = expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied());
+        if !(target.is_some_and(to_string) || target.is_none() && self.try_into_hint == Some(string)) {
+            return Ok(None);
+        }
+        let Some(result) = self.result_of(string, "Infallible") else { return Ok(None) };
+        self.try_into_hint = None;
+        // (`String::from(s)`, a path no impl of the program's can take: a method call `s.to_owned()` would find a
+        // trait of the program's with a `to_owned` for str first)
+        let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+        let from = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg("String"), seg("from")], pos: Default::default() });
+        let owned = Expr::Call(Box::new(from), vec![Expr::Paren(mc_recv.clone())]);
+        let ok: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![owned]));
+        self.expr(ok, Some(result)).map(Some)
+    }
+
     pub(crate) fn str_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
@@ -1034,6 +1071,7 @@ impl Cx<'_> {
             "split" | "split_whitespace" | "lines" | "trim" | "starts_with" | "ends_with" | "contains" | "find"
                 if !(mc_name.to_string() == "split" && mc_args.first().is_some_and(|a| self.peek(a) != Some(Ty::Char)))
                     && !self.fn_pattern(mc_args.first())
+                    && !self.chars_pattern(mc_name, mc_args.first())
                     && self.prog.index.contains_key(match mc_name.to_string().as_str() {
                     "split" => "__exr_str_split",
                     "split_whitespace" => "__exr_str_split_ws",
@@ -1134,6 +1172,7 @@ impl Cx<'_> {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
                 // (if the pattern is a closure, `__exr_str_<m>_fn`)
                 let fname = format!("{m}_fn");
+                let chars_name = format!("{m}_chars");
                 // (splitn's pattern is its second argument)
                 let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
                 let mut empty_pattern_types = None;
@@ -1162,6 +1201,8 @@ impl Cx<'_> {
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
                     fname.as_str()
+                } else if self.chars_pattern(mc_name, mc_args.first()) {
+                    chars_name.as_str()
                 } else if m == "split_terminator"
                     && mc_args.first().and_then(|a| self.peek(a)).is_some_and(|t| t != Ty::Char)
                     && self.prog.index.contains_key("__exr_str_split_terminator_str")
@@ -1185,6 +1226,13 @@ impl Cx<'_> {
                 return err(SP, format!("no method `{mc_name}` on `&str`"));
             }
         }))
+    }
+
+    /// Whether a str method's pattern is a set of chars (`&[char]`, `[char; N]`, `&[char; N]`) that the prelude's
+    /// `__exr_str_<m>_chars` takes (`s.find(&['a', 'b'][..])`, rayon's `chars.matches(*self)`)
+    pub(crate) fn chars_pattern(&self, m: &str, a: Option<&Expr>) -> bool {
+        a.and_then(|a| self.peek(a)).is_some_and(crate::program::is_split_chars_pattern)
+            && self.prog.index.contains_key(&format!("__exr_str_{}_chars", crate::prelude::str_method_name(m)))
     }
 
     /// Whether a str method's pattern is a function of a char, for the prelude's `__exr_str_<m>_fn`: a closure, or a
@@ -1211,6 +1259,14 @@ impl Cx<'_> {
         };
         while let Ty::Ref(_, i) = t {
             t = *i;
+        }
+        // (or a placeholder bounded by a function of one argument, `FN: Sync + Send + Fn(char) -> bool` (rayon's
+        // Pattern for FN): zustc check of the generic body)
+        if let Ty::Struct(sid) = t
+            && self.prog.is_placeholder(sid)
+            && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some_and(|(_, ps, _)| ps.len() == 1)))
+        {
+            return true;
         }
         self.closure_sig(t).is_some_and(|(ps, _)| ps.len() == 1)
     }
@@ -1505,7 +1561,11 @@ impl Cx<'_> {
             //  `_nonoverlapping`, as `ptr::copy_nonoverlapping` (memcpy). hashbrown's `self.ctrl(0).copy_to(..)`)
             "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping" if args.len() == 2 => {
                 let (q, qt) = self.expr(args[0], Some(pt))?;
-                if !matches!(qt, Ty::Ptr(_, i) if *i == elem) {
+                // (a reference coerces to the pointer the method takes: `*const T` of `copy_from`'s source,
+                // `p.copy_from_nonoverlapping(&self.table, 1)` (hashbrown), and `*mut T` of `copy_to`'s destination from a
+                // `&mut T`)
+                let coerces = matches!(qt, Ty::Ref(m, i) if *i == elem && (m || name.starts_with("copy_from")));
+                if !matches!(qt, Ty::Ptr(_, i) if *i == elem) && !coerces {
                     self.same(SP, qt, pt)?;
                 }
                 let (n, nt) = self.expr(args[1], Some(Ty::Usize))?;

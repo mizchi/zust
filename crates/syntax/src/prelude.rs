@@ -43,6 +43,32 @@ fn items() -> &'static [(PItem, Option<&'static str>, bool)] {
     PRELUDE_ITEMS
 }
 
+/// Whether a `for` loop iterates a place by value, `for (k, v) in dict {` / `for x in self.items {`: an expression
+/// of identifiers and fields only (not a call, a reference, a range or a block). By each `{` (a memchr) and the text
+/// before it, read backwards: a search for `for ` would read the whole source
+fn for_over_place(src: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (brace, _) in src.match_indices('{') {
+        let before = src[..brace].trim_end();
+        // (by bytes, a non-ASCII one as part of a word (`café`): the place then starts after an ASCII byte, on a
+        // char boundary, also after a comment's `// café`)
+        let at = before.bytes().rposition(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c >= 0x80)).map_or(0, |p| p + 1);
+        // (the `in` first: most `{`s open an item or a block, with no `in` before them; and the place's `..` by its
+        // bytes, not a substring search for each `{`)
+        let pre = before[..at].trim_end();
+        let Some(stem) = pre.strip_suffix("in").filter(|_| pre.len() < at) else { continue };
+        let place = before[at..].as_bytes();
+        if place.first().is_none_or(|&b| b == b'.' || b.is_ascii_digit()) || place.windows(2).any(|w| w == b"..") || stem.ends_with(word) {
+            continue;
+        }
+        let head = &stem[stem.rfind([';', '{', '}']).map_or(0, |p| p + 1)..];
+        if head.split(|c: char| !word(c)).any(|w| w == "for") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a call that makes an iterator (`.iter()` / `.into_iter()` / `(a..b)`) is followed by a method
 /// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`
 fn iter_chain(src: &str) -> bool {
@@ -76,7 +102,8 @@ fn iter_chain(src: &str) -> bool {
             }
             if j < b.len() && b[j] == b';' {
                 let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
-                if src[st..i + k].trim_start().starts_with("let ") {
+                // (but `v.into_iter();` is one: the code generator makes its IntoIter only with the iterators)
+                if src[st..i + k].trim_start().starts_with("let ") || s == "into_iter" {
                     return true;
                 }
             }
@@ -84,9 +111,38 @@ fn iter_chain(src: &str) -> bool {
             i = end;
         }
     }
+    // (`for x in &mut v.iter()`: the loop's iterator is the reference, std's `impl Iterator for &mut I`, which the
+    // code generator has only with the iterators)
+    // (an item's, run for each: only one with an iterator made, and by its `&`s (a memchr) with an `in` before them,
+    // not by a search for `in ` over it)
+    if !found.is_empty() {
+        for (amp, _) in src.match_indices('&') {
+            let before = src[..amp].trim_end();
+            let Some(stem) = before.strip_suffix("in").filter(|_| before.len() < amp) else { continue };
+            if stem.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let head = &src[amp..amp + src[amp..].find(['{', ';']).unwrap_or(src.len() - amp)];
+            if found.iter().any(|&end| end > amp && end <= amp + head.len()) {
+                return true;
+            }
+        }
+    }
     // After the `)` of `(a..b).`
+    // (each `..` by its first `.` (a memchr) and the byte after it: a substring search, set up for each item, costs
+    // more than the item's few `.`s)
+    let dots = |from: usize| {
+        let mut p = from;
+        while let Some(k) = src[p..].find('.') {
+            if b.get(p + k + 1) == Some(&b'.') {
+                return Some(p + k - from);
+            }
+            p += k + 1;
+        }
+        None
+    };
     let mut i = 0;
-    while let Some(k) = src[i..].find("..") {
+    while let Some(k) = dots(i) {
         let mut j = i + k + 2;
         // (`(0..v.len())`: calls inside the range's end are skipped over)
         let mut depth = 0u32;
@@ -238,29 +294,127 @@ fn may_split_by_str(src: &str) -> bool {
 
 /// Whether an argument to a text method could be a collection of characters.
 fn may_use_char_set(src: &str, method: &str) -> bool {
+    may_use_char_set_by(src, method, true)
+}
+
+/// As may_use_char_set; without `by_ref`, not where the argument is a reference other than of an array or a number
+/// (`xs.contains(&3)` / `v.iter().find(&x)` of a slice or an iterator, which `find` and `contains` share with `str`)
+fn may_use_char_set_by(src: &str, method: &str, by_ref: bool) -> bool {
+    let (mut char_names, mut own_consts) = (None, None);
     src.match_indices(method).any(|(i, name)| {
-        if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
-            return false;
-        }
-        let after = src[i + name.len()..].trim_start();
-        let Some(arg) = after.strip_prefix('(').map(str::trim_start) else {
-            return after.starts_with("::") || after.starts_with("/*") || after.starts_with("//");
-        };
-        if arg.starts_with('|') {
-            return false;
-        }
-        if let Some(&quote @ (b'\'' | b'"')) = arg.as_bytes().first() {
-            let mut end = 1;
-            while let Some(&byte) = arg.as_bytes().get(end) {
-                if byte == quote {
-                    let after = arg[end + 1..].trim_start();
-                    return !after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')');
-                }
-                end += if byte == b'\\' { 2 } else { 1 };
+        (i == 0 || !matches!(src.as_bytes()[i - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+            && char_set_call(src, &src[i + name.len()..], by_ref, &mut char_names, &mut own_consts)
+    })
+}
+
+/// The names the source declares `name: ty` (`stop: char`), ty a word
+fn names_declared_as<'a>(src: &'a str, ty: &str) -> Vec<&'a str> {
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    src.match_indices(ty)
+        .filter_map(|(j, _)| {
+            if src.as_bytes().get(j + ty.len()).is_some_and(|&c| is_ident(c)) {
+                return None;
+            }
+            let before = src[..j].trim_end().strip_suffix(':')?;
+            if before.ends_with(':') {
+                return None;
+            }
+            let before = before.trim_end();
+            let start = before.len() - before.bytes().rev().take_while(|&c| is_ident(c)).count();
+            (start < before.len()).then(|| &before[start..])
+        })
+        .collect()
+}
+
+/// Whether the call whose method's name ends where `after` starts may take a set of chars (as may_use_char_set_by);
+/// char_names / own_consts: the source's `name: char` (with whether it is only ever a `char`, once asked) and
+/// `const Name: Type` (made the first time an argument needs them)
+fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mut Option<Vec<(&'a str, Option<bool>)>>, own_consts: &mut Option<Vec<(&'a str, &'a str)>>) -> bool {
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let after = after.trim_start();
+    let Some(arg) = after.strip_prefix('(').map(str::trim_start) else {
+        return after.starts_with("::") || after.starts_with("/*") || after.starts_with("//");
+    };
+    if arg.starts_with('|') {
+        return false;
+    }
+    // (a whole-slice borrow of a name is a set too, `s.trim_matches(&ends[..])`)
+    let sliced = |rest: &str| {
+        let rest = rest.trim_start();
+        let n = rest.bytes().take_while(|&c| is_ident(c)).count();
+        n > 0 && rest[n..].trim_start().strip_prefix("[..]").is_some_and(|r| r.trim_start().starts_with(')'))
+    };
+    if !by_ref && (arg.strip_prefix('&').is_some_and(|rest| !rest.trim_start().starts_with('[') && !sliced(rest)) || arg.starts_with(|c: char| c.is_ascii_digit())) {
+        return false;
+    }
+    // (nor a macro's fragment (`self.contains($name::$flag)` of a bitflags-like macro), nor a name the source
+    // declares a `char` (`rest.find(stop)` with `stop: char`))
+    if !by_ref && arg.starts_with('$') {
+        return false;
+    }
+    let ident_len = arg.bytes().take_while(|&c| is_ident(c)).count();
+    // (nor an associated const of its own type, `self.contains(Perm::Read)` with `const Read: Perm` (a flag set))
+    if !by_ref && ident_len > 0 && let Some(rest) = arg[ident_len..].trim_start().strip_prefix("::").map(str::trim_start) {
+        let member_len = rest.bytes().take_while(|&c| is_ident(c)).count();
+        let (owner, member) = (&arg[..ident_len], &rest[..member_len]);
+        if member_len > 0 && rest[member_len..].trim_start().starts_with(')') {
+            let consts = own_consts.get_or_insert_with(|| {
+                src.match_indices("const")
+                    .filter(|&(j, _)| j == 0 || !is_ident(src.as_bytes()[j - 1]))
+                    .filter_map(|(j, _)| {
+                        let decl = src[j + 5..].trim_start();
+                        let name_len = decl.bytes().take_while(|&c| is_ident(c)).count();
+                        let ty = decl[name_len..].trim_start().strip_prefix(':')?.trim_start();
+                        let ty_len = ty.bytes().take_while(|&c| is_ident(c)).count();
+                        (name_len > 0 && ty_len > 0).then(|| (&decl[..name_len], &ty[..ty_len]))
+                    })
+                    .collect()
+            });
+            if consts.iter().any(|&(n, t)| n == member && t == owner) {
+                return false;
             }
         }
-        true
-    })
+    }
+    if !by_ref && ident_len > 0 && arg[ident_len..].trim_start().starts_with(')') {
+        let ident = &arg[..ident_len];
+        // (declared a `char` and never with another type: the other declarations are looked for only then, once a name)
+        let names = char_names.get_or_insert_with(|| names_declared_as(src, "char").into_iter().map(|n| (n, None)).collect());
+        if let Some(k) = names.iter().position(|&(n, _)| n == ident) {
+            let only_char = *names[k].1.get_or_insert_with(|| {
+                !src.match_indices(ident).any(|(j, _)| {
+                    (j == 0 || !is_ident(src.as_bytes()[j - 1]))
+                        && src[j + ident_len..].trim_start().strip_prefix(':').is_some_and(|t| {
+                            let t = t.trim_start();
+                            !t.starts_with(':') && !t.strip_prefix("char").is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+                        })
+                })
+            });
+            if only_char {
+                return false;
+            }
+        }
+    }
+    if let Some(&quote @ (b'\'' | b'"')) = arg.as_bytes().first() {
+        let mut end = 1;
+        while let Some(&byte) = arg.as_bytes().get(end) {
+            if byte == quote {
+                let after = arg[end + 1..].trim_start();
+                return !after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')');
+            }
+            end += if byte == b'\\' { 2 } else { 1 };
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn whole_slice_borrows_of_a_name_are_char_sets() {
+    let src = "fn f(s: &str, ends: [char; 2], x: u8) { s.trim_matches(&ends[..]); xs.contains(&x); }";
+    assert!(char_set_call(src, "(&ends[..])", false, &mut None, &mut None));
+    assert!(char_set_call(src, "( & ends [..] )", false, &mut None, &mut None));
+    assert!(!char_set_call(src, "(&x)", false, &mut None, &mut None));
+    assert!(!char_set_call(src, "(&ends[1..])", false, &mut None, &mut None));
 }
 
 #[cfg(test)]
@@ -2464,6 +2618,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("vec") {
         need.extend(["Vec", "with_capacity", "push", "__exr_memset"]);
     }
+    // (`"a".try_into()` into a String is `String::from("a")`, which no word of the source names)
+    if need.contains("String") && sc.has("try_into") {
+        need.insert("from");
+    }
     if need.contains("to_string") || need.contains("to_owned") {
         need.extend(["String", "from"]);
     }
@@ -2625,6 +2783,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && box_fn_value(sc.src) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
+    }
+    if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&sc, "BinaryHeap", "from_iter") {
+        need.extend(["Vec", "IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
     if need.contains("Vec") && need.contains("from_iter") && type_function_path(&sc, "Vec", "from_iter") {
         need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
@@ -2798,9 +2959,34 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     for (method, helper) in [
         ("starts_with", "__exr_str_starts_with_chars"),
         ("ends_with", "__exr_str_ends_with_chars"),
+        ("find", "__exr_str_find_chars"),
+        ("rfind", "__exr_str_rfind_chars"),
+        ("contains", "__exr_str_contains_chars"),
+        ("matches", "__exr_str_matches_chars"),
+        ("match_indices", "__exr_str_match_indices_chars"),
+        ("split_inclusive", "__exr_str_split_inclusive_chars"),
+        ("trim_start_matches", "__exr_str_trim_start_matches_chars"),
+        ("trim_end_matches", "__exr_str_trim_end_matches_chars"),
+        ("trim_matches", "__exr_str_trim_matches_chars"),
     ] {
-        if need.contains(method) && sc.any_pre(helper, &[method], &|src| may_use_char_set(src, method)) {
+        // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
+        let by_ref = method == "starts_with" || method == "ends_with";
+        // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
+        // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
+        // the index too)
+        if need.contains(method) && sc.has(method) && if sc.idx.is_some() {
+            let (src, (mut char_names, mut own_consts)) = (sc.src, (None, None));
+            sc.any_text_match(method, |at| {
+                (at == 0 || !matches!(src.as_bytes()[at - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+                    && char_set_call(src, &src[at + method.len()..], by_ref, &mut char_names, &mut own_consts)
+            })
+        } else {
+            sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref))
+        } {
             need.insert(helper);
+            if method != "starts_with" && method != "ends_with" {
+                need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
+            }
         }
     }
     if sc.has("Hash") {
@@ -2850,7 +3036,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_deque_into_vec");
         }
     }
-    if need.contains("BTreeSet") && sc.has("for") && sc.has("in") {
+    // (`for x in d` of a collection by value: the loop calls its `into_iter`, which no word of the source names. Of
+    // a map, a VecDeque or a BinaryHeap only where a loop iterates a place: `for r in m.iter().filter(..)` does not,
+    // and the into_iter methods are a cost to every program with a map and a loop, bench/gen_traits.py's)
+    if need.contains("BTreeSet") && sc.has("for") && sc.has("in")
+        || ["HashMap", "BTreeMap", "VecDeque", "BinaryHeap"].iter().any(|n| need.contains(n)) && for_over_place(user_src)
+    {
         need.insert("into_iter");
     }
     // (`for (k, v) in m` with m: `&mut HashMap<K, V>`, or `for (k, v) in &mut m`: the loop calls the map's
@@ -3023,13 +3214,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
-        need.extend(["__exr_str_rsplit", "Iterator", "next"]);
+        need.extend(["__exr_str_rsplit", "__exr_str_rsplit_fn", "__RSplitFn", "Iterator", "next"]);
+    }
+    if need.contains("rsplit_once") {
+        need.extend(["__exr_str_rsplit_once_fn", "__exr_str_rfind_fn"]);
     }
     if str_matches {
-        need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "Iterator", "next"]);
+        need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "__exr_str_matches_fn", "__MatchesFn", "__MatchIndicesFn", "__exr_str_match_indices_fn", "Iterator", "next"]);
     }
     if need.contains("match_indices") {
-        need.extend(["__exr_str_match_indices", "Iterator", "next"]);
+        need.extend(["__exr_str_match_indices", "__exr_str_match_indices_fn", "__MatchIndicesFn", "Iterator", "next"]);
+    }
+    if need.contains("split_inclusive") {
+        need.extend(["__exr_str_split_inclusive", "__exr_str_split_inclusive_char", "__exr_str_split_inclusive_fn", "__SplitInclusiveStr", "__SplitInclusiveFn", "Iterator", "next"]);
     }
     if need.contains("from") && need.contains("char") {
         need.insert("__exr_char_from_u8");
@@ -3167,6 +3364,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first_chunk", "__exr_slice_split_first_chunk"),
         ("first_chunk", "__exr_slice_first_chunk"),
         ("last_chunk", "__exr_slice_last_chunk"),
+        ("first_chunk_mut", "__exr_slice_first_chunk_mut"),
+        ("last_chunk_mut", "__exr_slice_last_chunk_mut"),
         ("split_last_chunk", "__exr_slice_split_last_chunk"),
         ("to_vec", "__exr_slice_to_vec"),
         ("copy_from_slice", "__exr_slice_copy_from"),
@@ -3478,6 +3677,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("BufReader") && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
+    // (`use std::io::prelude::*`: Read, Write, BufRead and Seek, which no word of the source names. The word first:
+    // a path that is not there reads the whole source for a spaced one, `io  ::  prelude`)
+    if sc.has_text("prelude") && sc.has("io::prelude") {
+        need.extend(["Read", "Write", "BufRead", "Seek"]);
+    }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
@@ -3489,7 +3693,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if (need.contains("Iterator") || need.contains("next")) && sc.has("FusedIterator") {
         need.insert("__fused_mark");
     }
-    if sc.has("ManuallyDrop") || sc.has("AssertUnwindSafe") || sc.has("LazyCell") {
+    if sc.has("ManuallyDrop") || sc.has("AssertUnwindSafe") || sc.has("LazyCell") || sc.has("LazyLock") {
         need.extend(["Deref", "deref", "deref_mut"]);
     }
     if sc.has("Pin") || need.contains("Pin") {
@@ -3733,6 +3937,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || (producer && need.contains("next"))
         // (a slice iterator's type named: `xs: &mut std::slice::Iter<'a, T>`, iterated with no `iter()` of its own)
         || ["Iter", "IterMut"].iter().any(|n| need.contains(n))
+        // (or another iterator's, with an adapter called on it: `fn f(it: &mut IntoIter<u8>) { it.take_while(..) }`)
+        || (["IntoIter", "Chars", "CharIndices", "Peekable"].iter().any(|n| need.contains(n)) || sc.has_text("Range<"))
+            && ITER_NAMES.iter().any(|n| *n != "Iterator" && need.contains(n))
         // (and that one, whose `iter.into_iter()` of a `&[T]` is the slice's Iter; or `I::IntoIter: ExactSizeIterator`)
         || into_iter_bound
         || need.contains("ExactSizeIterator")
@@ -5066,3 +5273,16 @@ fn is_prim_num(n: &str) -> bool {
     matches!(n, "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
 }
 
+
+#[cfg(test)]
+#[test]
+fn char_variables_and_own_flag_consts_skip_character_collection_helpers() {
+    assert!(!may_use_char_set_by("fn f(rest: &str, stop: char) { rest.find(stop); }", "find", false));
+    assert!(!may_use_char_set_by("fn f(rest: &str, stop : char) { rest . find ( stop ) ; }", "find", false));
+    assert!(may_use_char_set_by("fn f(rest: &str, stop: char, g: &[char]) { let stop: &[char] = g; rest.find(stop); }", "find", false));
+    assert!(may_use_char_set_by("fn f(rest: &str, stop: &[char]) { rest.find(stop); }", "find", false));
+    assert!(!may_use_char_set_by("impl Perm { const Read: Perm = Perm(1); fn r(&self) -> bool { self.contains(Perm::Read) } }", "contains", false));
+    assert!(!may_use_char_set_by("impl Perm { const Read : Perm = Perm(1); } fn r(p: Perm) { p.contains(Perm  ::  Read ) }", "contains", false));
+    assert!(may_use_char_set_by("const Read: [char; 2] = ['a', 'b']; fn r(s: &str) { s.contains(Perm::Read) }", "contains", false));
+    assert!(!may_use_char_set_by("macro_rules! m { ($n:ident, $f:ident) => { self.contains($n::$f) } }", "contains", false));
+}

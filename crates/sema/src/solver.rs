@@ -441,13 +441,19 @@ impl Solver<'_> {
             // (an integer literal's type and a float literal's: no one type, `let mut x = 2; x = 5.0;` is a mismatch
             // at the assignment)
             (None, None) if (self.int_lit[a as usize] && self.float_lit[b as usize]) || (self.float_lit[a as usize] && self.int_lit[b as usize]) => {}
-            (None, _) => {
-                if !self.occurs(a, b, 0) {
+            // A unit-valued branch cannot settle the type of a numeric literal
+            // in another branch, including a literal flowing through a pattern.
+            (None, other) => {
+                if !(matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[a as usize] || self.float_lit[a as usize]))
+                    && !self.occurs(a, b, 0)
+                {
                     self.link(a, b)
                 }
             }
-            (_, None) => {
-                if !self.occurs(b, a, 0) {
+            (other, None) => {
+                if !(matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[b as usize] || self.float_lit[b as usize]))
+                    && !self.occurs(b, a, 0)
+                {
                     self.link(b, a)
                 }
             }
@@ -1180,6 +1186,22 @@ impl Solver<'_> {
                             }
                         }
                     }
+                }
+                // (a number's own arithmetic, `T: Add<Output = U>` given f32: its Output is the number, which the
+                // program writes no impl of (taffy's `Rect::horizontal_axis_sum`))
+                if b.split('<').next().is_some_and(|tr| matches!(tr.trim().rsplit("::").next(), Some("Add" | "Sub" | "Mul" | "Div" | "Rem")))
+                    && crate::ast_summary::bound_args(b).is_some_and(|(tr, args)| args.is_empty() && !self.prog.user_traits.contains(&tr))
+                    && self.resolve(v).is_some_and(|t| t.is_int() || t.is_float())
+                {
+                    for (an, ts) in crate::ast_summary::assoc_bindings(b) {
+                        if an != "Output" {
+                            continue;
+                        }
+                        let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
+                        let w = self.known_g(want, pv);
+                        self.unify(v, w);
+                    }
+                    continue;
                 }
                 let tuple_trait = if b.contains("Item") || future {
                     None

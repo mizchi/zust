@@ -8420,9 +8420,9 @@ fn part98_iterator_methods_of_mut_references_to_type_parameters_in_macros() {
     // (a by-value method of `Iterator` called on `&mut L` with `L: Iterator`, written by a macro: the impl for `&mut I`
     // takes the reference (either's `wrap_either!(&mut self.inner => .all(f))`, rustc 1.97 accepts each))
     errors_at("pub enum Either<L, R> {\n    Left(L),\n    Right(R),\n}\nuse Either::*;\nmacro_rules! wrap_either {\n    ($value:expr => $( $tail:tt )*) => {\n        match $value {\n            Left(inner) => inner.map(Left) $($tail)*,\n            Right(inner) => inner.map(Right) $($tail)*,\n        }\n    };\n}\npub struct IterEither<L, R> {\n    inner: Either<L, R>,\n}\nimpl<L, R> Iterator for IterEither<L, R>\nwhere\n    L: Iterator,\n    R: Iterator,\n{\n    type Item = Either<L::Item, R::Item>;\n    fn next(&mut self) -> Option<Self::Item> {\n        None\n    }\n    fn all<F>(&mut self, f: F) -> bool\n    where\n        F: FnMut(Self::Item) -> bool,\n    {\n        wrap_either!(&mut self.inner => .all(f))\n    }\n}\nmacro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn g<L: Iterator>(r: &mut L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[], "&mut L");
-    // (through a shared reference, the method still moves L out (E0507; rustc reports it in the macro, at line 3, from
-    // the call at line 7))
-    errors_at("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[(7, "cannot move out of a shared reference")], "&L");
+    // (through a shared reference, the method still moves L out (E0507; rustc 1.97 reports it in the macro, at the
+    // `$v` of line 3, from the call at line 7, and zustc does too since part 127))
+    errors_at("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[(3, "cannot move out of a shared reference")], "&L");
     // (nor through a `&` above the `&mut`, among the receiver's references or in its place: the `&mut` cannot be
     // reborrowed from behind it (rustc 1.97's E0596 at lines 7, 14 and 21; `&mut self` at line 17 is accepted))
     errors_at("macro_rules! w0 {\n    ($v:expr) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &&mut L) -> usize {\n    w0!(r)\n}\npub struct S<'a, L> {\n    it: &'a mut L,\n}\nimpl<'a, L: Iterator> S<'a, L> {\n    pub fn k(&self) -> usize {\n        w0!(self.it)\n    }\n    pub fn m(&mut self) -> usize {\n        w0!(self.it)\n    }\n}\npub fn c(r: &&mut std::slice::Iter<'_, u8>) -> usize {\n    r.count()\n}\nfn main() {}\n", &[(7, "cannot move out of a shared reference"), (14, "cannot move out of a shared reference"), (21, "cannot move out of a shared reference")], "& &mut L");
@@ -11223,4 +11223,119 @@ fn part126_mut_ref_destinations_held_for_the_arguments() {
     ];
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);
+}
+
+#[test]
+fn part127_clone_through_deref() {
+    // (`w.clone()` on a type that is not Clone but derefs to one (an own Deref impl, a LazyLock / LazyCell) is the
+    // target's clone through autoderef; with a target that is not Clone either it is E0599 at the call. As rustc 1.97)
+    part118_cases(&[
+        ("use std::ops::Deref;\nstruct W(String);\nimpl Deref for W { type Target = String; fn deref(&self) -> &String { &self.0 } }\nfn f(w: W) -> String { w.clone() }\n", None, None),
+        ("use std::sync::LazyLock;\nstatic V: LazyLock<Vec<String>> = LazyLock::new(|| vec![String::new()]);\nfn f() -> Vec<String> { V.clone() }\n", None, None),
+        ("use std::ops::Deref;\nstruct N;\nstruct W(N);\nimpl Deref for W { type Target = N; fn deref(&self) -> &N { &self.0 } }\nfn f(w: W) { let _ = w.clone(); }\n", Some((5, "no method named `clone`")), Some((5, "no method named `clone`"))),
+        // (through two Deref steps, to the first that has a clone: `(**w).clone()`; with none, E0599 at the call)
+        ("use std::ops::Deref;\nstruct U(String);\nimpl Deref for U { type Target = String; fn deref(&self) -> &String { &self.0 } }\nstruct W(U);\nimpl Deref for W { type Target = U; fn deref(&self) -> &U { &self.0 } }\nfn f(w: W) -> String { w.clone() }\n", None, None),
+        ("use std::ops::Deref;\nstruct N;\nstruct U(N);\nimpl Deref for U { type Target = N; fn deref(&self) -> &N { &self.0 } }\nstruct W(U);\nimpl Deref for W { type Target = U; fn deref(&self) -> &U { &self.0 } }\nfn f(w: W) {\n    let _ = w.clone();\n}\n", Some((8, "no method named `clone`")), Some((8, "no method named `clone`"))),
+    ]);
+}
+
+#[test]
+fn part127_for_loops_over_iterator_references() {
+    // (`for x in &mut it` loops over the iterator itself; `for x in &it` is E0277 (`&I` is not an iterator); a map
+    // is looped over by value, and a `for` over a captured Vec moves it out of an `Fn` closure (E0507). As rustc 1.97)
+    part118_cases(&[
+        ("fn f(v: Vec<u8>) -> u32 { let mut n = 0; for x in &mut v.iter() { n += *x as u32; } n }\n", None, None),
+        ("fn f(v: Vec<u8>) {\n    for _ in &v.iter().enumerate() {}\n}\n", Some((2, "is not an iterator")), Some((2, "is not an iterator"))),
+        ("use std::collections::HashMap;\nfn f(m: HashMap<u8, u8>) -> u32 { let mut n = 0; for (k, v) in m { n += (k + v) as u32; } n }\n", None, None),
+        ("fn f(v: Vec<u8>) { v.into_iter(); }\n", None, None),
+        ("fn call<F: Fn()>(f: F) { f() }\nfn f(v: Vec<u8>) {\n    call(move || for _ in v {});\n}\n", Some((3, "cannot move out of `v`")), Some((3, "cannot move out of `v`"))),
+    ]);
+}
+
+#[test]
+fn part127_adapters_on_iterator_typed_values_and_io_prelude() {
+    // (an adapter on a value typed as an iterator (vec::IntoIter, Chars, Range) without an `.iter()` in the source, and
+    // the traits that `use std::io::prelude::*` brings. Each accepted by rustc 1.97)
+    part118_cases(&[
+        ("use std::vec::IntoIter;\nfn f(it: &mut IntoIter<u8>) -> Vec<u8> { it.take_while(|&x| x < 3).collect() }\n", None, None),
+        ("fn f(it: std::str::Chars) -> usize { it.skip(1).count() }\n", None, None),
+        ("fn f(it: std::ops::Range<u8>) -> u32 { it.map(|x| x as u32).sum() }\n", None, None),
+        ("use std::io::prelude::*;\nfn f(mut r: std::fs::File) -> String { let mut s = String::new(); r.read_to_string(&mut s).unwrap(); s }\n", None, None),
+        ("use std::io::prelude::*;\nfn f(w: &mut Vec<u8>) { w.write_all(b\"x\").unwrap(); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part127_try_into_strings() {
+    // (`x.try_into()` into its own type is the reflexive `Ok(x)`, `"a".try_into()` into a String is
+    // `Ok("a".to_owned())`; compared with a String, the target is ambiguous (E0283). As rustc 1.97)
+    part118_cases(&[
+        ("use std::convert::TryInto;\nfn f(s: String) -> String { s.try_into().unwrap() }\n", None, None),
+        ("use std::convert::TryInto;\nfn f() -> String { \"a\".try_into().unwrap() }\n", None, None),
+        ("use std::convert::TryInto;\nfn f() -> Result<String, std::convert::Infallible> { let r: Result<String, _> = \"b\".try_into(); r }\n", None, None),
+        ("use std::convert::TryInto;\nfn f() -> String {\n    match \"_\".try_into() { Ok(a) => a, Err(_) => \"\".into() }\n}\n", None, None),
+        ("use std::convert::TryInto;\nfn f(s: String) {\n    if s == \"a\".try_into().unwrap() {}\n}\n", Some((3, "type annotations needed")), Some((3, "type annotations needed"))),
+        ("fn f(s: String) {\n    if s == \"a\".into() {}\n}\n", Some((2, "type annotations needed")), Some((2, "type annotations needed"))),
+    ]);
+}
+
+#[test]
+fn part127_errors_in_local_macro_expansions() {
+    // (an error on a token of a local `macro_rules!` body is at the body; on an argument's token (an `expr`
+    // fragment, an unresolved name, a method's name) at the call. A moved `ident` fragment is at the body's use,
+    // a moved `expr` fragment at the argument. Each as rustc 1.97)
+    part118_cases(&[
+        ("macro_rules! m {\n    ($e:expr) => { let _x: u8 = $e.len(); };\n}\nfn f(s: &str) {\n    m!(s);\n}\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("macro_rules! m {\n    ($e:expr) => { let _x = $e; };\n}\nfn f() {\n    m!(nope);\n}\n", Some((5, "cannot find value `nope`")), Some((5, "cannot find value `nope`"))),
+        ("macro_rules! m {\n    () => { let _x = nope; };\n}\nfn f() {\n    m!();\n}\n", Some((2, "cannot find value `nope`")), Some((2, "cannot find value `nope`"))),
+        ("struct S;\nmacro_rules! m {\n    ($a:expr) => { let _ = $a + 1; };\n}\nfn f(s: S) {\n    m!(s);\n}\n", Some((3, "cannot add")), Some((3, "cannot add"))),
+        ("macro_rules! m {\n    ($e:expr) => {{ let a = $e; let b = $e; (a, b) }};\n}\nfn f(s: String) {\n    let _ = m!(s);\n}\n", Some((5, "use of moved value")), Some((5, "use of moved value"))),
+        ("macro_rules! m {\n    ($e:expr, $id:ident) => { $e.$id() };\n}\nfn f(s: u8) {\n    m!(s, nope);\n}\n", Some((5, "`nope`")), Some((5, "`nope`"))),
+        ("macro_rules! m {\n    ($e:ident) => { drop($e); drop($e); };\n}\nfn f(s: String) {\n    m!(s);\n}\n", Some((2, "use of moved value")), Some((2, "use of moved value"))),
+        ("macro_rules! m {\n    ($e:expr) => { let _x: usize = $e.len(); };\n}\nfn f(s: &str) {\n    m!(s);\n}\n", None, None),
+        ("macro_rules! m {\n    ($e:expr) => { let _x: u8 = $e; };\n}\nfn f() {\n    m!(\"a\");\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        // (a receiver's or a place's borrow check error is at the fragment itself: an `ident` fragment's at the `$x`
+        // in the body, an `expr` fragment's at the argument; a by-value method's E0507 at its receiver, not its name)
+        ("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\n", Some((3, "cannot move out of")), Some((3, "cannot move out of"))),
+        ("macro_rules! w0 {\n    ($v:expr) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\n", Some((7, "cannot move out of")), Some((7, "cannot move out of"))),
+        ("macro_rules! w0 {\n    ($v:expr) => {\n        $v.count()\n    };\n}\npub struct S<'a, L> {\n    it: &'a mut L,\n}\nimpl<'a, L: Iterator> S<'a, L> {\n    pub fn k(&self) -> usize {\n        w0!(self.it)\n    }\n}\n", Some((11, "cannot ")), Some((11, "cannot "))),
+        ("macro_rules! p {\n    ($v:expr) => {\n        $v.push(1)\n    };\n}\npub fn f(v: &Vec<u8>) {\n    p!(v);\n}\n", Some((7, "cannot borrow")), Some((7, "cannot borrow"))),
+        ("macro_rules! q {\n    ($v:ident) => {\n        $v.push(1)\n    };\n}\npub fn f(v: &Vec<u8>) {\n    q!(v);\n}\n", Some((3, "cannot borrow")), Some((3, "cannot borrow"))),
+        ("macro_rules! m {\n    ($e:expr) => {{\n        let a = $e;\n        (a, $e.len())\n    }};\n}\npub fn f(s: String) {\n    let _ = m!(s);\n}\n", Some((8, "moved value")), Some((8, "moved value"))),
+        ("macro_rules! m {\n    ($e:ident) => {{\n        let a = $e;\n        (a, $e.len())\n    }};\n}\npub fn f(s: String) {\n    let _ = m!(s);\n}\n", Some((4, "moved value")), Some((4, "moved value"))),
+    ]);
+}
+
+#[test]
+fn part127_review_cases() {
+    // (the review's cases of part 127, each as rustc 1.97: a LazyLock is Sync when its closure is Send (a moved `Cell`);
+    // a non-ASCII name before a `for` over a map, or in a comment, is no place to scan by byte; a trait whose name
+    // starts with `Iterator` is not Iterator; `x.into()` compared with a String in a generic fn is the body's
+    // `T: Into<String>`; a `for` over a shadowing local of a captured name moves the local, not the capture; the
+    // `_` of a fn parameter's type is at its own line; a hoisted fn's first borrow is at its line in the macro, and a
+    // `$v:expr` in a comment of the rule is not its matcher)
+    part118_cases(&[
+        ("use std::{cell::Cell, sync::LazyLock};\nfn needs_sync<T: Sync>(_: &T) {}\nfn f() {\n    let cell = Cell::new(7u32);\n    let lazy = LazyLock::new(move || cell.get());\n    needs_sync(&lazy);\n}\n", None, None),
+        ("use std::collections::HashMap;\nfn f() {\n    let mut café: HashMap<u8, u8> = HashMap::new();\n    café.insert(1, 2);\n    for (k, v) in café {\n        let _ = (k, v);\n    }\n}\n", None, None),
+        ("use std::collections::HashMap;\nfn f(m: HashMap<u8, u8>) {\n    if m.len() > 0 // café\n    {\n        let _ = m.len();\n    }\n}\n", None, None),
+        ("trait IteratorLike { type Item; fn get(&mut self) -> Option<Self::Item>; }\nstruct S(u8);\nimpl Iterator for S { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\nimpl IteratorLike for S { type Item = &'static u8; fn get(&mut self) -> Option<&'static u8> { None } }\nfn take<I: IteratorLike<Item = &'static u8>>(mut i: I) -> Option<&'static u8> { i.get() }\nfn f() { let _ = take(S(0)); }\n", None, None),
+        ("fn cmp<T: Into<String>>(s: String, x: T) -> bool { s == x.into() }\nfn f() -> bool { cmp(String::new(), String::new()) }\n", None, None),
+        ("fn call<F: Fn()>(f: F) { f() }\nfn f() {\n    let v = vec![1];\n    call(move || {\n        {\n            let v = vec![2];\n            for _ in v {}\n        }\n        for _ in v {}\n    });\n}\n", Some((9, "cannot move out of `v`")), Some((9, "cannot move out of `v`"))),
+        ("fn g(x: Vec<\n_>) {}\n", Some((2, "the placeholder `_` is not allowed")), Some((2, "the placeholder `_` is not allowed"))),
+        ("macro_rules! m {\n    () => {\n        fn helper() {\n            let mut v = vec![1];\n            let a = &mut v;\n            let b = &mut v;\n            a.push(1);\n            b.push(2);\n        }\n    };\n}\nfn g() {\n    m!();\n    helper();\n}\n", Some((6, "mutably borrowed (at 5:")), Some((6, "mutably borrowed (at 5:"))),
+        ("macro_rules! q {\n    ($v:ident) => {\n        // $v:expr\n        $v.push(1)\n    };\n}\npub fn f(v: &Vec<u8>) {\n    q!(v);\n}\n", Some((4, "cannot borrow")), Some((4, "cannot borrow"))),
+    ]);
+}
+
+#[test]
+fn part127_ref_item_bounds_of_iterators_yielding_values() {
+    // (`it.cloned()` / `it.copied()` need `Item = &T`: of an iterator that yields values (a Vec's into_iter, a
+    // range) it is E0271 at the call; on main the first two were accepted and the third "cannot infer". As rustc 1.97)
+    part118_cases(&[
+        ("fn f(v: Vec<u8>) -> Vec<u8> {\n    v.into_iter()\n        .cloned()\n        .collect()\n}\n", Some((3, "to be an iterator that yields `&_`, but it yields `u8`")), Some((3, "to be an iterator that yields `&_`, but it yields `u8`"))),
+        ("fn f(v: Vec<u32>) -> u32 {\n    v.into_iter().copied().sum()\n}\n", Some((2, "to be an iterator that yields `&_`, but it yields `u32`")), Some((2, "to be an iterator that yields `&_`, but it yields `u32`"))),
+        ("fn f() -> Vec<i32> {\n    (0..3).cloned().collect()\n}\n", Some((2, "to be an iterator that yields `&_`")), Some((2, "to be an iterator that yields `&_`"))),
+        ("fn f(v: &[u8]) -> Vec<u8> { v.iter().cloned().collect() }\n", None, None),
+        ("fn f(v: &[u32]) -> u32 { v.iter().copied().sum() }\n", None, None),
+    ]);
 }

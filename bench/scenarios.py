@@ -14,12 +14,23 @@ library it is about copied out of the registry next to it and used as a path dep
   generic       an edit in the body of a generic function the app instantiates
   add-fn        a new public function at the end of the library's root module
   comment       a comment line at the top of a library module (no code changes)
+  sig           a new first parameter of a free function of the library, and its callers in the library passing it
+                (a signature change and the bodies that follow it)
+  field         a new field of a struct of the library, and the places that build the struct setting it (the type's
+                layout changes)
   app           an edit in the app's main
+  error         an edit that is a type error (`let _: u32 = "zust";` in the plain function of `body`): the time until
+                the build fails with it
+  fix           the error taken out again: the build after it
+  check         `zago check` / `cargo check` after an edit of the plain function (what an editor runs on save)
+  test          `zago test` / `cargo test` after an edit of the plain function, the app with a `#[test]` of its own
+                (the build of the test program and its run)
   revert        the library and the app back as they were (what switching back to a branch does)
 
 An edit inserts `let _ = core::hint::black_box(<n>u32);` at the start of the function, with a new n each repetition, so every
-build sees a real change. Times are the median of --reps builds. After each scenario both programs run, and their
-outputs must be the same ("same output").
+build sees a real change (sig and field put n in the argument and the field). Times are the median of --reps builds.
+After each scenario both programs run, and their outputs must be the same ("same output"); after error, both builds
+must have failed.
 
 Nothing here is checked by CI: the table is for reading. bench/rustc_ratio.py turns some of it into floors.
 """
@@ -40,29 +51,55 @@ WORK = os.path.join(ROOT, "out/scenarios")
 
 # project -> (library, {scenario: (file in the library, the text that starts the function)})
 # (a const fn cannot call black_box; the functions are ones the app's program reaches)
+# (sig: a free function of the library, called by name only; field: the struct's file, the text after which the
+# field goes, and the places that build the struct, each a text and what it becomes, {n} the repetition's number)
 PROJECTS = {
     "base64": ("base64", {
         "body": ("src/engine/general_purpose/mod.rs", "fn encode_scalar_tail("),
         "generic": ("src/engine/mod.rs", "fn encode<T: AsRef<[u8]>>(&self, input: T) -> String {"),
         "comment": ("src/engine/mod.rs", None),
+        "sig": "decode_chunk_4",
+        "field": ("src/engine/general_purpose/mod.rs", "pub struct GeneralPurposeConfig {\n", [
+            ("            // RFC states that padding must be applied by default\n",
+             "            zust_bench: {n},\n            // RFC states that padding must be applied by default\n"),
+        ]),
     }),
     "hashbrown": ("hashbrown", {
         "body": ("src/raw.rs", "fn capacity_to_buckets(cap: usize, table_layout: TableLayout)"),
         "generic": ("src/map.rs", "pub fn insert(&mut self, k: K, v: V) -> Option<V> {"),
         "comment": ("src/map.rs", None),
+        "sig": "maximum_buckets_in",
+        "field": ("src/raw.rs", "struct ProbeSeq {\n", [
+            ("    fn probe_seq(&self, hash: u64) -> ProbeSeq {\n        ProbeSeq {\n",
+             "    fn probe_seq(&self, hash: u64) -> ProbeSeq {\n        ProbeSeq {\n            zust_bench: {n},\n"),
+        ]),
     }),
     "rand": ("rand", {
         "body": ("src/distr/bernoulli.rs", "pub fn new(p: f64) -> Result<Bernoulli, BernoulliError> {"),
         "generic": ("src/seq/slice.rs", "impl<T> SliceRandom for [T] {\n    fn shuffle<R>(&mut self, rng: &mut R)"),
         "comment": ("src/rng.rs", None),
+        "sig": "calculate_bound_u32",
+        "field": ("src/distr/bernoulli.rs", "pub struct Bernoulli {\n", [
+            ("Bernoulli { p_int: ALWAYS_TRUE }", "Bernoulli { p_int: ALWAYS_TRUE, zust_bench: {n} }"),
+            ("Ok(Bernoulli { p_int })", "Ok(Bernoulli { p_int, zust_bench: {n} })"),
+            ("Ok(Bernoulli {\n", "Ok(Bernoulli {\n            zust_bench: {n},\n"),
+        ]),
     }),
     "syn": ("syn", {
         "body": ("src/lit.rs", "pub(crate) fn parse_lit_str(s: &str) -> Option<(Box<str>, Box<str>)> {"),
         "generic": ("src/lib.rs", "pub fn parse_str<T: parse::Parse>(s: &str) -> Result<T> {"),
         "comment": ("src/expr.rs", None),
+        "sig": "err_unexpected_token",
+        "field": ("src/buffer.rs", "pub struct TokenBuffer {\n", [
+            ("        Self {\n            entries: entries.into_boxed_slice(),\n",
+             "        Self {\n            zust_bench: {n},\n            entries: entries.into_boxed_slice(),\n"),
+        ]),
     }),
 }
-SCENARIOS = ["cold", "no-op", "body", "generic", "add-fn", "comment", "app", "revert"]
+SCENARIOS = ["cold", "no-op", "body", "generic", "add-fn", "comment", "sig", "field", "app", "error", "fix", "check",
+             "test", "revert"]
+# (the app's test, put in its main.rs for the test scenario)
+APP_TEST = "\n#[cfg(test)]\nmod zust_bench_tests {\n    #[test]\n    fn adds() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n"
 
 
 def sh(cmd, cwd, env=None, check=True):
@@ -77,7 +114,9 @@ def sh(cmd, cwd, env=None, check=True):
 def clean_env():
     """No compiler wrapper (CI's kache), no shared store: each tool on its own"""
     env = dict(os.environ)
-    for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "ZUST_STORE", "CARGO_BUILD_RUSTC_WRAPPER"):
+    # (and the target directory in the app's directory, where both tools put it without CARGO_TARGET_DIR)
+    for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "ZUST_STORE", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_TARGET_DIR",
+              "CARGO_BUILD_TARGET_DIR"):
         env.pop(k, None)
     env.pop("CARGO_INCREMENTAL", None)  # cargo's default: incremental for path dependencies in the dev profile
     return env
@@ -170,6 +209,43 @@ class Edits:
             text = self.keep(p)
             at = fn_start(text, "fn main() {")
             open(p, "w").write(text[:at] + f"    let _ = core::hint::black_box({n}u32);\n" + text[at:])
+        elif scenario == "error":
+            rel, anchor = self.spec["body"]
+            p = self.path(rel)
+            text = self.keep(p)
+            at = fn_start(text, anchor) if anchor else first_plain_fn(text)
+            open(p, "w").write(text[:at] + f"    let _: u32 = \"zust {n}\";\n" + text[at:])
+        elif scenario == "sig":
+            name = self.spec["sig"]
+            found = 0
+            for p in self.lib_files():
+                text = self.keep(p)
+                t = re.sub(rf"\bfn {name}\(", f"fn {name}(_zust_bench: u32, ", text)
+                t = re.sub(rf"(?<!fn )(?<![\w.:]){name}\(", f"{name}({n}u32, ", t)
+                found += t != text
+                if t != text:
+                    open(p, "w").write(t)
+            if not found:
+                raise RuntimeError(f"sig: no fn {name}")
+        elif scenario == "field":
+            rel, after, sites = self.spec["field"]
+            p = self.path(rel)
+            text = self.keep(p)
+            if after not in text:
+                raise RuntimeError(f"field: no {after!r} in {rel}")
+            text = text.replace(after, after + "    zust_bench: u32,\n", 1)
+            for old, new in sites:
+                if old not in text:
+                    raise RuntimeError(f"field: no {old!r} in {rel}")
+                text = text.replace(old, new.replace("{n}", str(n)))
+            open(p, "w").write(text)
+        elif scenario == "app-test":
+            p = os.path.join(self.d, "src/main.rs")
+            open(p, "w").write(self.keep(p) + APP_TEST)
+
+    def lib_files(self):
+        root = self.path("src")
+        return sorted(os.path.join(r, f) for r, _, fs in os.walk(root) for f in fs if f.endswith(".rs"))
 
     def revert(self):
         for p, text in self.saved.items():
@@ -180,19 +256,31 @@ class Tool:
     def __init__(self, name, d, env):
         self.name, self.d, self.env = name, d, env
         bin_name = re.search(r'^name = "([^"]+)"', open(os.path.join(d, "Cargo.toml")).read(), re.M).group(1)
+        prog = ["cargo"] if name == "cargo" else [ZAGO]
+        self.build_cmd = prog + ["build", "--offline"] + (["-q"] if name == "cargo" else [])
+        self.check_cmd = prog + ["check", "--offline"] + (["-q"] if name == "cargo" else [])
+        self.test_cmd = prog + ["test", "--offline"] + (["-q"] if name == "cargo" else [])
         if name == "cargo":
-            self.build_cmd = ["cargo", "build", "--offline", "-q"]
             self.exe = os.path.join(d, "target/debug", bin_name)
             self.target = os.path.join(d, "target/debug")
         else:
-            self.build_cmd = [ZAGO, "build", "--offline"]
             self.exe = os.path.join(d, "target/zust/debug", bin_name)
             self.target = os.path.join(d, "target/zust")
 
-    def build(self):
+    def run(self, cmd, check=True):
         # (mtimes have a granularity: a change within it can look like no change)
         time.sleep(0.02)
-        dt, _ = sh(self.build_cmd, self.d, self.env)
+        dt, p = sh(cmd, self.d, self.env, check=check)
+        return dt, p
+
+    def build(self):
+        return self.run(self.build_cmd)[0]
+
+    def failed_build(self):
+        """the time of a build that must fail (an edit with a type error)"""
+        dt, p = self.run(self.build_cmd, check=False)
+        if p.returncode == 0:
+            raise RuntimeError(f"{self.name}: the build with a type error succeeded")
         return dt
 
     def output(self):
@@ -212,7 +300,7 @@ def measure(project, reps, env):
         rows[t.name]["cold"] = t.build()
         rows[t.name]["no-op"] = statistics.median(t.build() for _ in range(reps))
     n = 0
-    for sc in ["body", "generic", "add-fn", "comment", "app"]:
+    for sc in ["body", "generic", "add-fn", "comment", "sig", "field", "app"]:
         times = {t.name: [] for t in tools}
         for _ in range(reps):
             n += 1
@@ -226,6 +314,52 @@ def measure(project, reps, env):
         edits.revert()
         for t in tools:
             t.build()
+    # (error, then fix: the type error in, the build fails; taken out, the build after it)
+    times = {t.name: {"error": [], "fix": []} for t in tools}
+    for _ in range(reps):
+        n += 1
+        edits.apply("error", n)
+        for t in tools:
+            times[t.name]["error"].append(t.failed_build())
+        edits.revert()
+        for t in tools:
+            times[t.name]["fix"].append(t.build())
+    for t in tools:
+        for sc in ("error", "fix"):
+            rows[t.name][sc] = statistics.median(times[t.name][sc])
+    outs = [t.output() for t in tools]
+    same["fix"] = outs[0] == outs[1]
+    # (check: after one check of the unedited code, each an edit of the plain function, then `check`)
+    for t in tools:
+        t.run(t.check_cmd)
+    times = {t.name: [] for t in tools}
+    for _ in range(reps):
+        n += 1
+        edits.apply("body", n)
+        for t in tools:
+            times[t.name].append(t.run(t.check_cmd)[0])
+    for t in tools:
+        rows[t.name]["check"] = statistics.median(times[t.name])
+    edits.revert()
+    # (test: the app with a test of its own; after one `test`, each an edit of the plain function, then `test`, whose
+    # output must say the test passed)
+    edits.apply("app-test", 0)
+    for t in tools:
+        t.run(t.test_cmd)
+    times = {t.name: [] for t in tools}
+    for _ in range(reps):
+        n += 1
+        edits.apply("body", n)
+        for t in tools:
+            dt, p = t.run(t.test_cmd)
+            if "zust_bench_tests::adds" not in p.stdout + p.stderr and "1 passed" not in p.stdout + p.stderr:
+                raise RuntimeError(f"{t.name} test: the app's test did not run:\n{(p.stdout + p.stderr)[-1500:]}")
+            times[t.name].append(dt)
+    for t in tools:
+        rows[t.name]["test"] = statistics.median(times[t.name])
+    edits.revert()
+    for t in tools:
+        t.build()
     # (revert: from an edited state back to the original, timed)
     edits.apply("body", n + 1)
     edits.apply("app", n + 1)

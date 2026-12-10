@@ -1,7 +1,8 @@
 name: rustc ratio
 
 # Once a week (and by hand): how many times faster zustc is than rustc / cargo on the same runner, on generated code
-# and on real crates (bench/rustc_ratio.py: gen1000, bench/deps_bench.py, bench/scenarios.py). A ratio below its floor
+# and on real crates and apps (bench/rustc_ratio.py: gen1000, bench/deps_bench.py, bench/scenarios.py,
+# bench/realworld.py), each edit of the development loop. A ratio below its floor
 # in bench/rustc_ratio.txt fails the run. Then each floor goes up to 80% of what was measured when that is higher, in a
 # commit on main that skips CI: a floor never goes down, so the lead zustc has is kept, and where it is behind (a
 # ratio below 1) it does not fall further. The KPI workflow holds zustc to its own past; this holds it to rustc.
@@ -20,11 +21,18 @@ env:
 jobs:
   ratio:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 150
     permissions:
       contents: write
+    # (bash with pipefail: a measurement that fails under `| tee` fails its step, not the next one)
+    defaults:
+      run:
+        shell: bash
     steps:
+      # (bench/deps_bench.py builds the crates in the cratebench/vendor submodules)
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-src
@@ -39,7 +47,6 @@ jobs:
         run: |
           echo >> "$GITHUB_STEP_SUMMARY"
           python3 bench/rustc_ratio.py check bench/rustc_ratio.txt --head out/rustc_ratio.json | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "${PIPESTATUS[0]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
