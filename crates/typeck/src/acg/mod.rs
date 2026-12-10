@@ -129,6 +129,7 @@ const RIGID_ASSOC_MISMATCH: &str = "(E0308, solved)";
 const RIGID_OPERATOR: &str = "(E0369, solved)";
 const RIGID_METHOD_BOUND: &str = "(E0599, solved)";
 const RIGID_METHOD_AMBIGUITY: &str = "(E0034, solved)";
+const RIGID_CALLABLE: &str = "(E0618, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
 const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, solved)";
 
@@ -1146,6 +1147,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_METHOD_BOUND)
                 || e.contains(RIGID_METHOD_AMBIGUITY)
                 || e.contains(RIGID_OPERATOR)
+                || e.contains(RIGID_CALLABLE)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
                 || e.ends_with("(E0512)")
         };
@@ -1171,7 +1173,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 return Err(e.replace(crate::traits::SOLVED_NO, "(E0277)"));
             }
             return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
-                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)"));
+                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
         }
         let b = cx.b;
         return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
@@ -1274,6 +1276,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
         || e.contains(RIGID_ASSOC_MISMATCH)
         || e.contains(RIGID_OPERATOR)
+        || e.contains(RIGID_CALLABLE)
         || e.contains(RIGID_METHOD_BOUND)
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.contains(RIGID_UFCS_BOUND);
@@ -1292,6 +1295,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             .replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)")
             .replace(RIGID_ASSOC_MISMATCH, "(E0308)")
             .replace(RIGID_OPERATOR, "(E0369)")
+            .replace(RIGID_CALLABLE, "(E0618)")
             .replace(RIGID_METHOD_BOUND, "(E0599)")
             .replace(RIGID_METHOD_AMBIGUITY, "(E0034)")
             .replace(RIGID_UFCS_BOUND, "(E0277)")

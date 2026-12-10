@@ -7008,6 +7008,9 @@ impl Cx<'_> {
         // (a callee behind std's Rc / Arc, `action(info)` with `action: &Arc<dyn Fn(&Info) + Send + Sync>`
         // (signal-hook-registry's): the call derefs to what is called, as rustc's does)
         if let Expr::Call(func, cargs) = c {
+            if let Some(parameter) = self.non_callable_param(func) {
+                return err(err_pos(func), format!("expected function, found `{parameter}` {}", super::RIGID_CALLABLE));
+            }
             if let Some(f) = self.rc_callee(func) {
                 let call = self.keep_expr(Expr::Call(Box::new(f), cargs.clone()));
                 return self.call_value(call, expected);
@@ -7017,6 +7020,20 @@ impl Cx<'_> {
         let r = self.call_value_inner(c, expected);
         self.bk_call_temps_end(t0);
         r
+    }
+
+    /// Check the callee's declared type before a concrete instance can make it callable.
+    fn non_callable_param(&self, func: &Expr) -> Option<&str> {
+        if !self.user_code || !self.env_rigid || self.inline_depth != 0 || self.closure_body || self.gen_params.is_empty() {
+            return None;
+        }
+        let mut declared = self.gen_ty(func, 0)?;
+        while let Ty::Ref(_, inner) | Ty::Box(inner) = declared {
+            declared = *inner;
+        }
+        let Ty::Param(index) = declared else { return None };
+        let (name, bounds) = self.prog.sigs[self.root as usize].generics.get(index as usize)?;
+        self.prog.tdb.non_callable_bounds(bounds).then_some(name.as_str())
     }
 
     /// The callee of a call through std's Rc / Arc (behind references too) with the derefs written: `(&**f)` for a
@@ -7378,6 +7395,11 @@ impl Cx<'_> {
                         let from = if matches!(ret, Ty::Ref(..)) || self.bk_ty(ret).1 { crate::ast_summary::fn_bound_ret_from(&b) } else { vec![] };
                         self.bk_frame_end_call_from(&args, &from);
                         return Ok(r);
+                    }
+                    if self.user_code && self.env_rigid && self.inline_depth == 0 && !self.closure_body
+                        && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| self.prog.tdb.non_callable_bounds(bounds))
+                    {
+                        return err(err_pos(func), format!("expected function, found `{}` {}", self.prog.tn(t), super::RIGID_CALLABLE));
                     }
                     return err(SP, format!("expected a function, found `{}`", self.prog.tn(t)));
                 };
@@ -8926,6 +8948,16 @@ impl Cx<'_> {
             let (pp, targs) = self.turbofish_split(p);
             if let Some(sid) = self.prog.struct_by_p(&pp, self.self_sid) {
                 if self.lookup(&p.segs[0].name).is_none() && self.prog.fn_by_p(&pp, self.self_sid).is_none() {
+                    if self.user_code && p.pos.line != 0 && self.prog.unit_structs.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
+                        let ty = Ty::Struct(sid);
+                        if self.prog.implements(ty, "Deref") {
+                            let span = crate::parse::Span { start: p.pos, at: p.pos };
+                            let callee = Expr::Unary("*".to_string(), func.clone(), span);
+                            let call = self.keep_expr(Expr::Call(Box::new(callee), cargs.clone()));
+                            return self.call_value(call, expected);
+                        }
+                        return err(p.pos, format!("expected function, found unit struct `{}` {}", self.prog.tn(ty), super::RIGID_CALLABLE));
+                    }
                     let n = self.prog.structs[sid as usize].fields.len();
                     if n != cargs.len() {
                         return err(SP, format!("this struct takes {n} fields"));

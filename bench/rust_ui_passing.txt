@@ -9784,6 +9784,7 @@ compile-fail	typeck/bad-recursive-type-sig-infer.rs
 compile-fail	typeck/bad-type-in-vec-contains.rs
 compile-fail	typeck/bad-type-in-vec-push.rs
 compile-fail	typeck/call-block.rs
+compile-fail	typeck/call-non-fn-type-param.rs
 compile-fail	typeck/call-unit-struct-as-fn.rs
 compile-fail	typeck/check-args-on-fn-err-2.rs
 compile-fail	typeck/check-args-on-fn-err.rs

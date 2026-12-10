@@ -1068,11 +1068,10 @@ impl TraitDb {
         let caller_names: Vec<_> = caller.generics.iter().map(|(name, _)| name.as_str()).collect();
         let mut saw_callable = false;
         for bound in given {
-            let bound = bound.trim();
-            let marker = matches!(bound, "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || STD_EXACT.contains(&bound);
-            if bound.starts_with('\'') || marker && !self.user.contains(bound) {
+            if self.non_callable_bounds(std::slice::from_ref(bound)) {
                 continue;
             }
+            let bound = bound.trim();
             let Some((kind, params, ret)) = crate::ast_summary::parse_fn_bound(bound) else { return false };
             if bound.contains('\'') {
                 return false;
@@ -1085,6 +1084,15 @@ impl TraitDb {
             }
         }
         saw_callable
+    }
+
+    /// Known standard bounds with neither a callable nor a dereference supertrait.
+    pub fn non_callable_bounds(&self, bounds: &[String]) -> bool {
+        bounds.iter().all(|bound| {
+            let bound = bound.trim();
+            bound.starts_with('\'') || !self.user.contains(bound)
+                && (matches!(bound, "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || STD_EXACT.contains(&bound))
+        })
     }
 
     /// A type parameter's placeholder t surely lacks std's trait tr (one of STD_EXACT): its bounds are all traits zustc
