@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796875478980,
+  "lastUpdate": 1796877805915,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -174581,6 +174581,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 34.299,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2ca698780f7669de68c6b4d4ba7cdd143ce375d0",
+          "message": "Bench every edit of the development loop against cargo (#1652)\n\n* Bench every edit of the development loop against cargo\n\nscenarios.py and realworld.py measure more of what one does while\ndeveloping: a signature change (with its callers), a new struct field, a\nbuild with a type error and the build that fixes it, `check` against\n`cargo check` and `test` against `cargo test` (plus add-fn, comment and\nrevert in the ratio floors). rustc_ratio.py puts every one of them, and\nthe four real-world apps, under a floor, and prints on how many paths\nzustc is ahead.\n\nThe rustc-ratio workflow checks out the cratebench/vendor submodules,\nwhich deps_bench.py builds: without them it has never passed. Its\ntimeout grows for the new scenarios. scenarios.py no longer follows an\nexported CARGO_TARGET_DIR (zago and cargo shared one target directory).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Report the development loop against cargo: ahead on 45 of 100 paths\n\nA measurement of every new scenario (3 reps): zustc is ahead on\ngenerated code, base64 and every no-op build, and behind on most edits\nof syn and of the larger apps. The weakest path is `zago check`, which\ncaches only in a Session's memory and so checks every crate again\n(service: 15.9 s against cargo check's 0.12 s); a build with a type\nerror comes next. PERFORMANCE.md gets the new scoreboard.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T04:32:55Z",
+          "tree_id": "f8b14c0a07223d6419eb31099eceeae2377664ae",
+          "url": "https://github.com/mizchi/zust/commit/2ca698780f7669de68c6b4d4ba7cdd143ce375d0"
+        },
+        "date": 1796877805151,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 136.156,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.678,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 16.98,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.705,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 31.293,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.385,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 144.938,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 808.394,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 625.992,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.651,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 67.4,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 200.187,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 63.906,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.01,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 627.797,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3989.864,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.418,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 89.8,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.1,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.671,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.606,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 139.218,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 34.367,
             "unit": "ms"
           }
         ]
