@@ -1140,6 +1140,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || (recheck_static.is_some() && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
                 || concrete_mismatch
+                || recheck_static == Some(false) && e.ends_with(RIGID_ASSOC_MISMATCH)
                 || e.contains(RIGID_UFCS_BOUND)
                 || e.contains(RIGID_METHOD_BOUND)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
@@ -1160,6 +1161,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             }
         }
         if let Some(e) = e.filter(kept) {
+            if e.ends_with(RIGID_ASSOC_MISMATCH) {
+                return Err(e.replace("#`", "`").replace(RIGID_ASSOC_MISMATCH, "(E0308)"));
+            }
             if e.ends_with(UNSIZED_ASSOC_LOCAL) {
                 return Err(e.replace(crate::traits::SOLVED_NO, "(E0277)"));
             }
