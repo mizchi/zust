@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796908488179,
+  "lastUpdate": 1796908495421,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -415280,6 +415280,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/990ad60e4ae47187fd087d4960b8bc575269a585"
         },
         "date": 1796907620821,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6327,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a113c4c2d6349afce1a7ac72dc31c18eb3bb5c0a",
+          "message": "Compare inherited associated equalities in caller bounds (#1679)",
+          "timestamp": "2026-12-10T22:02:24+09:00",
+          "tree_id": "32e955b774bc9bf1bc9c24d2e56fbc0c438f0e6a",
+          "url": "https://github.com/mizchi/zust/commit/a113c4c2d6349afce1a7ac72dc31c18eb3bb5c0a"
+        },
+        "date": 1796908494643,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
