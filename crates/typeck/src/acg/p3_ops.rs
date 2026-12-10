@@ -218,7 +218,9 @@ impl Cx<'_> {
                 // plain one is missing)
                 // (an impl of the trait (derived or written), not an inherent `eq` / `partial_cmp`, which
                 // Program::implements also counts)
-                user && b == sid && !self.prog.impls.contains(&(b, tr.to_string())) && !self.prog.blanket_traits.contains(tr)
+                let known = b == sid || self.env_rigid && self.prog.item_crate.is_empty() && !self.prog.has_mods
+                    && self.prog.holds_placeholder(t, 0);
+                user && known && !self.prog.impls.contains(&(b, tr.to_string())) && !self.prog.blanket_traits.contains(tr)
                     && !{
                         // (`impl PartialEq<i32> for S`: the functions `S::<PartialEq<i32>>::eq`, which `==` picks directly)
                         let fs = if tr == "PartialEq" { &self.prog.peq } else { &self.prog.pord };
@@ -348,14 +350,25 @@ impl Cx<'_> {
             return Ok((Some(res), Ty::Bool));
         }
 
-        // (E0369 / E0368: an operator on a type parameter whose bounds have not the operator's trait (`a * b` with
-        // `T: MyMul<f64>`: a method of that name is not the operator). Not one behind a reference, which a where
-        // clause may give it (`for<'x> &'x T: Add<&'x T>`)
-        // (behind a reference: no check, and none of the mismatches the numeric path would make: the placeholder's
-        // instance is left unchecked)
-        // (only where placeholders are: zustc check's last round)
-        let placeholders = matches!(op, "+" | "-" | "*" | "/" | "%") && self.prog.any_placeholder();
-        if let Some(lt @ Ty::Ref(_, Ty::Struct(sid))) = if placeholders { self.peek(left) } else { None } {
+        // Check arithmetic in the generic body's placeholder environment. A reference can have its own
+        // operator impl or where bound, independently of the referent's bounds.
+        let arithmetic = match op {
+            "+" => Some("Add"),
+            "-" => Some("Sub"),
+            "*" => Some("Mul"),
+            "/" => Some("Div"),
+            "%" => Some("Rem"),
+            _ => None,
+        };
+        let placeholder_lhs = arithmetic.filter(|_| self.prog.any_placeholder()).and_then(|tr| self.peek(left).map(|lhs| (lhs, tr)));
+        if let Some((lt @ Ty::Ref(_, Ty::Struct(sid)), tr)) = placeholder_lhs {
+            if !assign && self.user_code && self.env_rigid && self.prog.is_placeholder(*sid)
+                && self.prog.item_crate.is_empty() && !self.prog.user_traits.contains(tr)
+                && !self.prog.ref_impls_trait(tr) && !self.prog.blanket_traits.contains(tr)
+            {
+                let message = self.cannot_op(op, lt, right).replace("(E0369)", RIGID_OPERATOR);
+                return Err(self.at(self.op_pos(e), message));
+            }
             if self.prog.structs[*sid as usize].placeholder.is_some() && self.peek(right).is_some_and(|r| !matches!(r, Ty::Ref(..) | Ty::Struct(_))) {
                 return err(SP, "an operator on a reference to a type parameter and a value of another type");
             }
@@ -367,16 +380,8 @@ impl Cx<'_> {
                 }
             }
         }
-        if let Some(lt @ Ty::Struct(sid)) = if placeholders { self.peek(left) } else { None } {
-            let tr = match op {
-                "+" => "Add",
-                "-" => "Sub",
-                "*" => "Mul",
-                "/" => "Div",
-                "%" => "Rem",
-                _ => "",
-            };
-            if let (Some(bs), false) = (&self.prog.structs[sid as usize].placeholder, tr.is_empty()) {
+        if let Some((lt @ Ty::Struct(sid), tr)) = placeholder_lhs {
+            if let Some(bs) = &self.prog.structs[sid as usize].placeholder {
                 // (the trait of the operator's form, `AddAssign` for `+=`; a bound's supertraits give it too
                 // (`trait Sum: Add<Output = Self>`); a bound zustc does not know may)
                 let want = if assign { format!("{tr}Assign") } else { tr.to_string() };
@@ -393,7 +398,8 @@ impl Cx<'_> {
                     let m = if assign {
                         format!("binary assignment operation `{op}=` cannot be applied to type `{}` (E0368)", self.prog.tn(lt).replace('#', ""))
                     } else {
-                        self.cannot_op(op, lt, right)
+                        let message = self.cannot_op(op, lt, right);
+                        if self.env_rigid { message.replace("(E0369)", RIGID_OPERATOR) } else { message }
                     };
                     return Err(self.at(self.op_pos(e), m));
                 }
@@ -719,7 +725,7 @@ impl Cx<'_> {
             let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
             let message = format!("binary operation `{op}` cannot be applied to type `{}`", self.prog.tn(lt));
             if self.prog.holds_placeholder(lt, 0) {
-                return Err(self.at(pos, format!("{message} {RIGID_COMPARISON}")));
+                return Err(self.at(pos, format!("{message} {RIGID_OPERATOR}")));
             }
             return err(pos, format!("{message} (E0369)"));
         }

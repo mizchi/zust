@@ -126,7 +126,7 @@ pub fn borrow_error(e: &str) -> bool {
 }
 
 const RIGID_ASSOC_MISMATCH: &str = "(E0308, solved)";
-const RIGID_COMPARISON: &str = "(E0369, solved)";
+const RIGID_OPERATOR: &str = "(E0369, solved)";
 const RIGID_METHOD_BOUND: &str = "(E0599, solved)";
 const RIGID_METHOD_AMBIGUITY: &str = "(E0034, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
@@ -1145,6 +1145,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_UFCS_BOUND)
                 || e.contains(RIGID_METHOD_BOUND)
                 || e.contains(RIGID_METHOD_AMBIGUITY)
+                || e.contains(RIGID_OPERATOR)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
                 || e.ends_with("(E0512)")
         };
@@ -1170,7 +1171,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 return Err(e.replace(crate::traits::SOLVED_NO, "(E0277)"));
             }
             return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
-                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)"));
+                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)"));
         }
         let b = cx.b;
         return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
@@ -1272,7 +1273,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let solved = |e: &str| e.contains(crate::traits::SOLVED_NO)
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
         || e.contains(RIGID_ASSOC_MISMATCH)
-        || e.contains(RIGID_COMPARISON)
+        || e.contains(RIGID_OPERATOR)
         || e.contains(RIGID_METHOD_BOUND)
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.contains(RIGID_UFCS_BOUND);
@@ -1290,7 +1291,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         e.replace(crate::traits::SOLVED_NO, "(E0277)")
             .replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)")
             .replace(RIGID_ASSOC_MISMATCH, "(E0308)")
-            .replace(RIGID_COMPARISON, "(E0369)")
+            .replace(RIGID_OPERATOR, "(E0369)")
             .replace(RIGID_METHOD_BOUND, "(E0599)")
             .replace(RIGID_METHOD_AMBIGUITY, "(E0034)")
             .replace(RIGID_UFCS_BOUND, "(E0277)")

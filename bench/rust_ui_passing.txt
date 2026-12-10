@@ -8818,6 +8818,7 @@ compile-fail	suggestions/inner_type2.rs
 compile-fail	suggestions/into-convert-range-issue-148344.rs
 compile-fail	suggestions/into-convert.rs
 compile-fail	suggestions/into-str.rs
+compile-fail	suggestions/invalid-bin-op.rs
 compile-fail	suggestions/issue-101421.rs
 compile-fail	suggestions/issue-101623.rs
 compile-fail	suggestions/issue-101984.rs
@@ -8881,6 +8882,7 @@ compile-fail	suggestions/issue-89640.rs
 compile-fail	suggestions/issue-90213-expected-boxfuture-self-ice.rs
 compile-fail	suggestions/issue-94171.rs
 compile-fail	suggestions/issue-96555.rs
+compile-fail	suggestions/issue-97677.rs
 compile-fail	suggestions/issue-97704.rs
 compile-fail	suggestions/issue-99240-2.rs
 compile-fail	suggestions/issue-99597.rs
@@ -9514,6 +9516,7 @@ compile-fail	traits/projection-no-progress-cycle-issue-159750.rs
 compile-fail	traits/question-mark-span-144304.rs
 compile-fail	traits/rc-not-send.rs
 run-pass	traits/region-pointer-simple.rs
+compile-fail	traits/resolution-in-overloaded-op.rs
 compile-fail	traits/resolve-impl-before-constrain-check.rs
 compile-fail	traits/safety-fn-body.rs
 compile-fail	traits/safety-inherent-impl.rs

@@ -231,6 +231,28 @@ fn main() {}"#;
 }
 
 #[test]
+fn generic_operators_require_bounds_even_when_a_concrete_call_works() {
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    for source in [
+        "fn add<T>(value: T) -> T { value + 1 }\nfn main() { add(0i32); }",
+        "fn multiply<T>(value: &T) -> f64 { value * 2.0 }\nfn main() { multiply(&1.0f64); }",
+        "struct Pair<T>(T);\nfn compare<T>(a: Pair<T>, b: Pair<T>) -> bool { a == b }\nfn main() {}",
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|error| error.msg.ends_with("(E0369)")), "{source}\n{errors:?}");
+    }
+    for source in [
+        "fn add<T: std::ops::Add<i32, Output = T>>(value: T) -> T { value + 1 }\nfn main() { add(0i32); }",
+        "fn multiply<T>(value: &T) -> f64 where for<'a> &'a T: std::ops::Mul<f64, Output = f64> { value * 2.0 }\nfn main() { multiply(&1.0f64); }",
+        "#[derive(PartialEq)] struct Pair<T>(T);\nfn compare<T: PartialEq>(a: Pair<T>, b: Pair<T>) -> bool { a == b }\nfn main() {}",
+        "struct Pair<T>(T);\nfn compare<T>(a: Pair<T>, b: Pair<T>) -> bool where Pair<T>: PartialEq { a == b }\nfn main() {}",
+    ] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
+
+#[test]
 fn generic_ordering_uses_the_rhs_from_its_bound() {
     let source = r#"use std::cmp::Ordering;
 struct Score(i32);
