@@ -252,6 +252,31 @@ fn main() {}
 }
 
 #[test]
+fn standard_operator_impl_requires_a_local_type() {
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let nonlocal = r#"struct Local;
+impl std::ops::AddAssign<[Local; 1]> for &[u8] {
+    fn add_assign(&mut self, _rhs: [Local; 1]) {}
+}
+fn main() {}"#;
+    let errors = check(nonlocal);
+    assert!(errors.iter().any(|error| error.line == 2 && error.msg.contains("E0117")), "{errors:?}");
+
+    let local = r#"struct Local;
+impl std::ops::Add<Local> for u8 {
+    type Output = u8;
+    fn add(self, _rhs: Local) -> Self::Output { self }
+}
+impl std::ops::Neg for &Local {
+    type Output = i32;
+    fn neg(self) -> Self::Output { 0 }
+}
+fn main() {}"#;
+    let errors = check(local);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn concrete_impl_projection_requires_its_trait_arguments() {
     let source = r#"trait Project<A = u8> { type Item; }
 trait Uses<T> {}

@@ -3163,6 +3163,12 @@ impl Session {
                 (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
             })
         };
+        if !has_mod_word && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() && externs.is_empty()
+            && src0.contains("ops") && !src0.contains("no_std")
+            && let Some(error) = invalid_builtin_operator_impl(&prog, &src, &items[..user], &sums, self.edition())
+        {
+            return Err(error);
+        }
         // The numeric From preference assumes that std's From is imported. Preserve the existing lookup for
         // inputs that disable the implicit prelude until its visibility is tracked per item.
         let competing_traits = prog.competing_number_from_traits();
@@ -17142,6 +17148,60 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], u
                 return Some(format!("{line}:{col}: cannot find type `{n}` in this scope (E0412)"));
             }
             k += 1;
+        }
+    }
+    None
+}
+
+/// The self type and each explicit operand of a standard operator are foreign built-in types.
+#[cold]
+fn invalid_builtin_operator_impl(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summary], edition: u16) -> Option<String> {
+    use crate::parse::{GArg, GParam, ItemKind, Ty as WrittenTy};
+
+    fn foreign(prog: &Program, generics: &crate::parse::Generics, ty: &WrittenTy) -> bool {
+        match ty {
+            WrittenTy::Array(..) | WrittenTy::Slice(_) | WrittenTy::Tuple(_) | WrittenTy::Ptr(..)
+            | WrittenTy::Fn(..) | WrittenTy::Never => true,
+            WrittenTy::Ref(_, _, inner) => foreign(prog, generics, inner),
+            WrittenTy::Path(None, path) if !path.global => {
+                let [segment] = path.segs.as_slice() else { return false };
+                let name = &segment.name;
+                (Ty::prim(name).is_some() || name == "str") && segment.args.is_empty()
+                    && !prog.use_names.contains(name) && !prog.struct_index.contains_key(name) && !prog.aliases.contains_key(name)
+                    && !generics.params.iter().any(|parameter| matches!(parameter, GParam::Ty(param, ..) if param == name))
+            }
+            _ => false,
+        }
+    }
+
+    for (item, summary) in items.iter().zip(sums) {
+        let Some(name) = summary.impl_trait.as_deref() else { continue };
+        if !matches!(name, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
+            | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign" | "BitAndAssign" | "BitOrAssign"
+            | "BitXorAssign" | "ShlAssign" | "ShrAssign" | "Neg" | "Not" | "Index" | "IndexMut")
+        {
+            continue;
+        }
+        let raw = src.get(item.start..item.end)?;
+        if !raw.contains("ops") {
+            continue;
+        }
+        let Ok(parsed) = crate::parse::parse_file(&format!("{raw}}}")) else { continue };
+        let Some(ItemKind::Impl(generics, Some((false, path)), subject, _)) = parsed.items.first().map(|item| &item.kind) else { continue };
+        let [root, ops, operator] = path.segs.as_slice() else { continue };
+        let arity = operator.args.len();
+        let valid_arity = match name { "Index" | "IndexMut" => arity == 1, "Neg" | "Not" => arity == 0, _ => arity <= 1 };
+        if !matches!(root.name.as_str(), "std" | "core") || ops.name != "ops" || operator.name != name
+            || (root.name == "core" && edition < 2018) || !valid_arity
+            || !root.args.is_empty() || !ops.args.is_empty() || operator.fn_args.is_some()
+            || prog.use_names.contains(&root.name) || prog.struct_index.contains_key(&root.name) || prog.aliases.contains_key(&root.name)
+        {
+            continue;
+        }
+        if foreign(prog, generics, subject)
+            && operator.args.iter().all(|arg| matches!(arg, GArg::Ty(ty) if foreign(prog, generics, ty)))
+        {
+            return Some(format!("{}:1: only traits defined in the current crate can be implemented for arbitrary types (E0117)", item.line));
         }
     }
     None
