@@ -6241,6 +6241,22 @@ impl Cx<'_> {
             }
             return err(SP, format!("no method named `{name}` found for `dyn {tr}`"));
         };
+        // The index alone cannot establish an inherent method's visibility across modules.
+        if self.user_code && named.is_none() && !self.prog.has_mods && self.prog.item_crate.is_empty()
+            && self.prog.user_traits.contains(tr)
+            && let Some(Ty::Ref(mutable, _)) = self.prog.sigs[decls[idx] as usize].params.first()
+        {
+            let base = tr.rsplit("::").next().unwrap_or(tr);
+            let key = format!("__dyn_{base}::{name}");
+            let candidates = self.prog.index.get(&key).into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten());
+            if candidates.copied().any(|id| {
+                let signature = &self.prog.sigs[id as usize];
+                signature.has_self && signature.impl_trait.is_none()
+                    && matches!(signature.params.first(), Some(Ty::Ref(m, Ty::Dyn(owner))) if m == mutable && **owner == *tr_full)
+            }) {
+                return err(span.at, "multiple applicable items in scope (E0034)");
+            }
+        }
         let ds = &self.prog.sigs[decls[idx] as usize];
         if let (Some(rt), true) = (recv_ty, self.user_code) {
             // (a method `where Self: Sized` is not in the vtable)
@@ -8018,6 +8034,12 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        if self.user_code && self.env.params.is_empty() && !self.prog.ambiguous_methods.is_empty()
+            && let Expr::Path(None, path) = strip_paren(func)
+            && self.ambiguous_associated_call(path)
+        {
+            return err(path.pos, "multiple applicable items in scope (E0034)");
+        }
         if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
             return Ok(result);
         }
@@ -9199,6 +9221,39 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         r
+    }
+
+    /// An unqualified associated call can name functions from multiple traits at once.
+    #[cold]
+    fn ambiguous_associated_call(&self, path: &crate::parse::Path) -> bool {
+        // Module and dependency traits require a separate scope check.
+        if self.prog.has_mods || !self.prog.item_crate.is_empty() {
+            return false;
+        }
+        let [owner, function] = path.segs.as_slice() else { return false };
+        let Some(&sid) = self.prog.struct_index.get(&owner.name) else { return false };
+        if !owner.args.is_empty() || !self.prog.structs[sid as usize].generics.is_empty()
+            || !self.prog.ambiguous_methods.get(&function.name).is_some_and(|types| types.contains(&Ty::Struct(sid)))
+        {
+            return false;
+        }
+        let key = format!("{}::{}", owner.name, function.name);
+        let candidates = self.prog.index.get(&key).into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten());
+        let mut first_trait = None;
+        let mut ambiguous = false;
+        for &id in candidates {
+            let sig = &self.prog.sigs[id as usize];
+            if sig.self_ty != Some(Ty::Struct(sid)) {
+                continue;
+            }
+            let Some(trait_name) = sig.impl_trait.as_deref() else { return false };
+            let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim();
+            if self.prog.user_traits.contains(trait_name) && sig.generics.is_empty() {
+                ambiguous |= first_trait.is_some_and(|first| first != trait_name);
+                first_trait = Some(trait_name);
+            }
+        }
+        ambiguous
     }
 
     #[cold]

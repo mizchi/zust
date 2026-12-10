@@ -19309,7 +19309,25 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 method_name(expr).is_some_and(|name| methods.contains(&name))
             })
         };
-        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_projection_return()) {
+        let checks_bound_ambiguity = || !p.multi_trait_methods.is_empty() && item.is_some_and(|it| {
+            it.idents.iter().any(|&(start, end)| {
+                let (start, end) = (start as usize, end as usize);
+                let method = &a.src[start..end];
+                if !p.multi_trait_methods.contains(method)
+                    || p.multi_blanket_methods.contains(method) || p.ref_dispatch.contains_key(method)
+                    || !a.src[it.start..start].trim_end().ends_with('.') || !a.src[end..it.end].trim_start().starts_with('(')
+                {
+                    return false;
+                }
+                sig.generics.iter().any(|(_, bounds)| {
+                    let mut candidates = acg::bound_method_candidates(p, bounds, method);
+                    candidates.next().is_some_and(|(_, first)| candidates.any(|(_, owner)| owner != first))
+                })
+            })
+        });
+        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result
+            && !checks_projection_return() && !checks_bound_ambiguity())
+        {
             if !skipped && !wanted() {
                 continue;
             }

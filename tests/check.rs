@@ -152,6 +152,67 @@ fn extern_block_safety_respects_edition_and_lint_scope() {
 }
 
 #[test]
+fn associated_calls_report_ambiguity_between_trait_impls() {
+    let source = r#"struct S;
+trait A { fn get(); }
+trait B { fn get(); }
+impl A for S { fn get() {} }
+impl B for S { fn get() {} }
+fn main() { S::get(); }"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 6 && d.msg.contains("E0034")), "{errors:?}");
+    for call in ["<S as A>::get()", "<S as B>::get()"] {
+        let errors = check(&source.replace("S::get()", call));
+        assert!(errors.is_empty(), "{call}: {errors:?}");
+    }
+    let inherent = source.replace("fn main()", "impl S { fn get() {} } fn main()");
+    assert!(check(&inherent).is_empty());
+}
+
+#[test]
+fn trait_object_calls_report_ambiguity_with_an_inherent_method() {
+    let source = r#"trait T { fn get(&self); }
+impl dyn T + '_ { fn get(&self) {} }
+impl T for i32 { fn get(&self) {} }
+fn main() { let x: &dyn T = &0; x.get(); }"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 4 && d.msg.contains("E0034")), "{errors:?}");
+    let errors = check(&source.replace("x.get()", "T::get(x)"));
+    assert!(errors.is_empty(), "{errors:?}");
+    let private = r#"mod api {
+    pub trait T { fn get(&self); }
+    impl dyn T { fn get(&self) {} }
+}
+fn call(x: &dyn api::T) { x.get(); }
+fn main() {}"#;
+    let errors = check(private);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn generic_receiver_reports_ambiguity_from_its_supertraits() {
+    let source = r#"trait A { fn get(&self); }
+trait B: A { fn get(&self); }
+fn call<T: B>(value: &T) { value.get(); }
+fn main() {}"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("E0034")), "{errors:?}");
+    let concrete = source.replace("fn main() {}", "impl A for u8 { fn get(&self) {} } impl B for u8 { fn get(&self) {} } fn main() { call(&0u8); }");
+    let errors = check(&concrete);
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("E0034")), "{errors:?}");
+    let inherited = source.replace("trait B: A { fn get(&self); }", "trait B: A {} trait C: A {}")
+        .replace("T: B>", "T: B + C>");
+    assert!(check(&inherited).is_empty());
+    let errors = check(&source.replace("value.get()", "B::get(value)"));
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replacen("get(&self)", "get(&mut self)", 1));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn generic_ordering_uses_the_rhs_from_its_bound() {
     let source = r#"use std::cmp::Ordering;
 struct Score(i32);

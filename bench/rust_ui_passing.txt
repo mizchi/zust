@@ -3049,6 +3049,7 @@ compile-fail	error-codes/E0027.rs
 compile-fail	error-codes/E0029.rs
 compile-fail	error-codes/E0030.rs
 compile-fail	error-codes/E0033.rs
+compile-fail	error-codes/E0034.rs
 compile-fail	error-codes/E0038.rs
 compile-fail	error-codes/E0040.rs
 compile-fail	error-codes/E0044.rs
@@ -5642,11 +5643,13 @@ compile-fail	methods/assc-func-issue-149038.rs
 compile-fail	methods/assign-to-method.rs
 compile-fail	methods/associated-fn-turbofish-issue-159813.rs
 run-pass	methods/by-value-self-method-on-int.rs
+compile-fail	methods/call-ambig-trait-object-method.rs
 compile-fail	methods/call_method_unknown_pointee.rs
 check-pass	methods/calling-conventions-with-where-clause-ref-bound.rs
 compile-fail	methods/clone-missing.rs
 run-pass	methods/destructure-and-call-self-method.rs
 compile-fail	methods/disambiguate-associated-function-first-arg.rs
+compile-fail	methods/disambiguate-multiple-impl.rs
 compile-fail	methods/dont-ice-on-object-lookup-w-error-region.rs
 compile-fail	methods/dont-suggest-import-on-deref-err.rs
 compile-fail	methods/duplicate-method-call-on-self.rs
@@ -5666,7 +5669,9 @@ compile-fail	methods/issues/issue-84495.rs
 compile-fail	methods/issues/issue-90315.rs
 compile-fail	methods/issues/issue-94581.rs
 compile-fail	methods/method-ambig-one-trait-unknown-int-type.rs
+compile-fail	methods/method-ambig-two-traits-from-bounds.rs
 compile-fail	methods/method-ambig-two-traits-from-impls.rs
+compile-fail	methods/method-ambig-two-traits-from-impls2.rs
 compile-fail	methods/method-ambig-two-traits-with-default-method.rs
 compile-fail	methods/method-ambiguity-no-rcvr.rs
 run-pass	methods/method-argument-inference-associated-type.rs
@@ -8423,6 +8428,7 @@ compile-fail	span/issue-33884.rs
 compile-fail	span/issue-34264.rs
 compile-fail	span/issue-35987.rs
 compile-fail	span/issue-36537.rs
+compile-fail	span/issue-37767.rs
 compile-fail	span/issue-39018.rs
 compile-fail	span/issue-39698.rs
 compile-fail	span/issue-40157.rs
