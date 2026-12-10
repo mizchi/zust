@@ -8721,7 +8721,7 @@ impl Program {
 
     /// When struct sid has no method named name, the default method of a trait it implements
     pub fn default_method(&self, sid: u32, name: &str) -> Option<u32> {
-        let r = self.default_method_inner(sid, name, false);
+        let r = self.default_method_inner(sid, name, false, |_| true);
         // (or else a blanket impl's method)
         r.or_else(|| self.blanket_method(name))
     }
@@ -8729,23 +8729,29 @@ impl Program {
     /// default_method for a method call: one with `self`, as self_method. A trait's default associated function
     /// without it (`fn val() -> i32 { 5 }`) is no method candidate: `w.val()` goes on to what w derefs to
     pub fn self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
-        self.default_method_inner(sid, name, true).or_else(|| {
+        self.self_default_method_matching(sid, name, |_| true)
+    }
+
+    /// Select a default or blanket method whose obligations can hold at the receiver.
+    pub fn self_default_method_matching(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.default_method_inner(sid, name, true, &mut allowed).or_else(|| {
             let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
             let receiver = Ty::Struct(sid);
             // (a type parameter's placeholder: only a blanket impl whose bounds its own bounds give, as rustc's probe
             // of a `R: ReadRef` passes over object's `impl<T: Read + Seek> ReadCacheOps for T`)
             let placeholder = self.is_placeholder(sid);
             let Some(group) = self.blanket_all.get(name) else {
-                return (!placeholder || self.blanket_applies(preferred, receiver)).then_some(preferred);
+                return (allowed(preferred) && (!placeholder || self.blanket_applies(preferred, receiver))).then_some(preferred);
             };
             let applies = |id: u32| self.blanket_applies(id, receiver);
-            if applies(preferred) {
+            let preferred_allowed = allowed(preferred);
+            if preferred_allowed && applies(preferred) {
                 return Some(preferred);
             }
-            let mut applicable = group.iter().copied().filter(|&id| id != preferred && applies(id));
+            let mut applicable = group.iter().copied().filter(|&id| id != preferred && allowed(id) && applies(id));
             match (applicable.next(), applicable.next()) {
                 (Some(id), None) => Some(id),
-                _ => Some(preferred),
+                _ => preferred_allowed.then_some(preferred),
             }
         })
     }
@@ -8763,7 +8769,7 @@ impl Program {
 
     /// self_default_method without the blanket impls' methods: a default method of a trait sid has an impl of
     pub fn impl_default_method(&self, sid: u32, name: &str) -> Option<u32> {
-        self.default_method_inner(sid, name, true)
+        self.default_method_inner(sid, name, true, |_| true)
     }
 
     /// A trait's default constructor through an owner whose generic arguments are inferred.
@@ -8786,7 +8792,7 @@ impl Program {
         candidates.all(|other| other == id).then_some((base, id))
     }
 
-    fn default_method_inner(&self, sid: u32, name: &str, self_only: bool) -> Option<u32> {
+    fn default_method_inner(&self, sid: u32, name: &str, self_only: bool, mut allowed: impl FnMut(u32) -> bool) -> Option<u32> {
         let sid = self.base_of(sid);
         let mut found = None;
         for (s, tr) in &self.impls {
@@ -8800,6 +8806,7 @@ impl Program {
                 if self.sigs[d as usize].has_body
                     && (!self_only || self.sigs[d as usize].has_self)
                     && self.names[d as usize].rsplit("::").next() == Some(name)
+                    && allowed(d)
                 {
                     found = Some(d);
                 }
