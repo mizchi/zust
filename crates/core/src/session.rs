@@ -84,6 +84,7 @@ pub struct Analysis {
     item_cols: Vec<u32>,
     pub prog: Program,
     numeric_from_scope_key: Option<Key>,
+    must_use_key: Option<Key>,
     /// Bare variants whose resolution depends on an import, keyed by their resolved enum and layout.
     imported_variant_keys: FxMap<String, Key>,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
@@ -2606,6 +2607,7 @@ impl Session {
         let mut imports_denied = false;
         let mut deny_unreachable_code = false;
         let mut deny_must_use = false;
+        let mut forbid_must_use = false;
         let mut deny_unused_alloc = false;
         let mut deny_bare = false;
         let mut deny_unused_mut = false;
@@ -2649,7 +2651,6 @@ impl Session {
             deny_unused_vars = forbid_unused_vars || (levels.iter().any(|l| matches!(*l, "unused_variables" | "unused" | "warnings")) && !c.contains("#![allow(unused"));
             deny_unused_imports = levels.iter().any(|l| matches!(*l, "unused_imports" | "unused" | "warnings")) && !c.contains("#![allow(unused");
             deny_unreachable_code = levels.iter().any(|l| matches!(*l, "unreachable_code" | "unused" | "warnings")) && !c.contains("#![allow(unreachable_code");
-            deny_must_use = levels.iter().any(|l| matches!(*l, "unused_must_use" | "unused" | "warnings")) && !c.contains("#![allow(unused_must_use");
             // (an `#![allow(..)]` of the lint undoes a deny, as the levels apply in order; forbid cannot be undone)
             // (the last of them wins: `#![allow(x)]` then `#![deny(x)]` denies)
             let lint = |n: &str| {
@@ -2699,6 +2700,10 @@ impl Session {
                 }
             };
             deny_dead_code = grouped("dead_code", "unused");
+            if levels.iter().any(|l| matches!(*l, "unused_must_use" | "unused" | "warnings")) {
+                deny_must_use = grouped("unused_must_use", "unused");
+                forbid_must_use = last_of("forbid", &["unused_must_use"]).is_some();
+            }
             warn_denied = last_of("deny", &["warnings"]).is_some() || last_of("forbid", &["warnings"]).is_some();
             imports_denied = last_of("forbid", &["unused_imports", "unused"]).is_some() || {
                 let own = ["unused_imports", "unused"];
@@ -3359,16 +3364,34 @@ impl Session {
             }
         }
         if deny_must_use {
-            for it in &items[..user] {
+            for (i, (it, sum)) in items[..user].iter().zip(&sums).enumerate() {
                 let text = src.get(it.start..it.end).unwrap_or("");
-                if let Some(k) = text.find("#[must_use") {
-                    let after = &text[k..];
-                    if let Some(f) = after.find("fn ") {
-                        let name: String = after[f + 3..].trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-                        if !name.is_empty() {
-                            prog.must_use_fns.push(name);
+                let outer = leading_attrs(text.trim_start());
+                if !forbid_must_use && !sum.fns.is_empty()
+                    && matches!(item_lint_level(text, "unused_must_use").or_else(|| item_lint_level(text, "unused")), Some("allow" | "expect"))
+                {
+                    prog.allow_unused_must_use_items.push(i as u32);
+                }
+                if !outer.contains("must_use") {
+                    continue;
+                }
+                let mut cursor = 0;
+                while let Some((open, false)) = attribute_open(outer.as_bytes(), cursor) {
+                    let Some(close) = attr_close(outer.as_bytes(), open) else { break };
+                    let attr = crate::cfg::trim_trivia(&outer[open + 1..close]);
+                    let attr = attr.strip_prefix("r#").unwrap_or(attr);
+                    if attr.strip_prefix("must_use").is_some_and(|rest| {
+                        let rest = crate::cfg::trim_trivia(rest);
+                        rest.is_empty() || rest.starts_with('=')
+                    }) {
+                        prog.must_use_fns.extend(sum.fns.iter().map(|(name, _)| name.clone()));
+                        if !sum.structs.is_empty() || !sum.enums.is_empty() {
+                            prog.must_use_type_items.push(i as u32);
                         }
+                        prog.must_use_traits.extend(sum.trait_decl.iter().cloned());
+                        break;
                     }
+                    cursor = skip_space(outer.as_bytes(), close + 1);
                 }
             }
         }
@@ -4277,7 +4300,16 @@ impl Session {
             hash.add(&prog.numeric_from_hoists);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        // A lint attribute may change while the interfaces of callers stay the same.
+        let must_use_key = deny_must_use.then(|| {
+            let mut hash = KeyHasher::new();
+            hash.add(&prog.must_use_fns);
+            hash.add(&prog.must_use_type_items);
+            hash.add(&prog.must_use_traits);
+            hash.add(&prog.allow_unused_must_use_items);
+            hash.finish()
+        });
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -13129,6 +13161,9 @@ impl Session {
             if ii < pf && !a.prog.const_transmute_lints.is_empty() {
                 h.add(&a.prog.const_transmute_lints);
             }
+            if ii < pf && let Some(key) = a.must_use_key {
+                h.add(&key);
+            }
             if let Some(source) = &a.prog.panic_source {
                 h.add(&source.cache_key);
                 h.add(&a.items[ii].line);
@@ -17340,13 +17375,14 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.numeric_from_scope_key.is_none() {
+        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.numeric_from_scope_key.is_none() && a.must_use_key.is_none() {
             a.iface_fp
         } else {
             let mut h = KeyHasher::new();
             h.add(&a.iface_fp);
             h.add(&a.prog.const_transmute_lints);
             h.add(&a.numeric_from_scope_key);
+            h.add(&a.must_use_key);
             h.finish() as u64
         };
         let mut old = match self.chk.take() {
