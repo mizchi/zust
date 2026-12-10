@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796897301012,
+  "lastUpdate": 1796897309346,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -340639,6 +340639,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/93d4b63a1e2a78ad528a2e7f8a5a3288114d2419"
         },
         "date": 1796896555709,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 88.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.429,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.879,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 76.19,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.543,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "921fb7d5fbd44cc0a7b9635b83e7f612b72b7e04",
+          "message": "Reuse trait proofs and normalize qualified associated types (#1668)\n\n* Reuse trait proofs and normalize with trait arguments\n\n* Normalize qualified projections inside solver obligations\n\n* Check associated bounds of trait object arguments",
+          "timestamp": "2026-12-10T18:50:02+09:00",
+          "tree_id": "4bfd0c64868d6f8341afa861bd438c9212e3a8a3",
+          "url": "https://github.com/mizchi/zust/commit/921fb7d5fbd44cc0a7b9635b83e7f612b72b7e04"
+        },
+        "date": 1796897308327,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
