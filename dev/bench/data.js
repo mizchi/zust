@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796864551788,
+  "lastUpdate": 1796864560197,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -249592,6 +249592,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 269.934,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ea67f3d6a96f34da1c0141eea6451f6bfdb3f802",
+          "message": "Call the program's fns directly: call rel32 (PLT32), not a load from the GOT and an indirect call (#1644)\n\nEvery call Cranelift emitted was `mov reg, [rip + GOT]; call reg` (colocated: false, an R_X86_64_GOTPCREL the\nlinker does not relax). A direct call binds to the fn of the program, or to a PLT entry for a shared library's.\nbench/rt with zustc -O, min of 15 interleaved runs: fib 1.15x, matmul 1.11x, hashmap 1.06x, strings 1.05x faster,\nthe others unchanged.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T00:46:51Z",
+          "tree_id": "ae2c903ff7252985aead96b103b8399a563df710",
+          "url": "https://github.com/mizchi/zust/commit/ea67f3d6a96f34da1c0141eea6451f6bfdb3f802"
+        },
+        "date": 1796864559071,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.122,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.54,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.821,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.583,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.108,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.539,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.845,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 539.724,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 268.531,
             "unit": "MiB"
           }
         ]
