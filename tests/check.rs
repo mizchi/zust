@@ -5322,6 +5322,38 @@ fn projections_are_goals() {
     ok("trait Bar {}\nimpl Bar for u16 {}\ntrait Tr { type A: Bar; }\nimpl Tr for u8 { type A = u16; }\nfn main() {}");
 }
 
+#[test]
+fn associated_equalities_infer_impl_parameters_in_source_types() {
+    let sample = "
+        trait Source { type Value; }
+        impl Source for () { type Value = bool; }
+        impl Source for bool { type Value = u8; }
+        trait Good {}
+        impl Good for u8 {}
+        trait Plain { type Item; }
+        impl<V: Good, U: Source<Value = V>, T: Source<Value = U>> Plain for [T; 1] {
+            type Item = V;
+        }
+        trait Select<K> { type Item; }
+        impl<T: Source<Value = U>, U> Select<()> for [T; 1] { type Item = U; }
+        impl<T: Source<Value = U>, U> Select<bool> for [T; 1] { type Item = (U,); }
+        trait Reject {}
+        impl<T: Source<Value = U>, U: Good> Reject for (T,) {}
+        fn needs<T: Reject>(_: T) {}
+    ";
+    let check = |main| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(&format!("{sample}{main}"));
+    let diagnostics = check("
+        fn main() {
+            let _: <[(); 1] as Plain>::Item = 42u8;
+            let _: <[(); 1] as Select<()>>::Item = true;
+            let _: <[(); 1] as Select<bool>>::Item = (false,);
+        }
+    ");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check("fn main() { needs(((),)); }");
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0277"), "{diagnostics:?}");
+}
+
 /// Sized (E0277) is not asked where rustc does not ask it: a `?Sized` parameter given `str` or a struct with an unsized
 /// tail, `Box<X>` of a `X: ?Sized`, `T: Clone + ?Sized` in a slice (Clone implies Sized), an unsized last tuple
 /// element behind a reference, `size_of_val` of a str (checked against rustc)

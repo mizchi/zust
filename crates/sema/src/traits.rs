@@ -579,8 +579,12 @@ impl TraitDb {
     /// The associated type `name` of the ground type t, by trait tr (None: any trait of the program's that defines
     /// it, when no other impl does): `normalize` of Normalize.lean
     pub fn normalize(&self, p: &Program, t: Ty, name: &str, tr: Option<&str>) -> Option<Ty> {
+        self.normalize_with_args(p, t, name, tr, None)
+    }
+
+    pub(crate) fn normalize_with_args(&self, p: &Program, t: Ty, name: &str, tr: Option<&str>, args: Option<&[Ty]>) -> Option<Ty> {
         let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
-        cx.normalize(t, name, tr, None)
+        cx.normalize(t, name, tr, args)
     }
 
     fn nominal_projection_indexes(&self, p: &Program) -> &FxMap<String, NominalProjections> {
@@ -1264,6 +1268,7 @@ impl TraitDb {
                 (Some(ha), None) if ha.is_empty() => {}
                 _ => return None,
             }
+            cx.infer_projection_parameters(c, &mut sol);
             if cx.body(FUEL, c, &sol) != Ans::Yes {
                 continue;
             }
@@ -1295,6 +1300,7 @@ impl TraitDb {
             if found.is_some() || !c.exact || !c.where_ok || c.args.is_none() {
                 return None;
             }
+            cx.infer_projection_parameters(c, &mut sol);
             if cx.body(FUEL, c, &sol) != Ans::Yes {
                 return None;
             }
@@ -2419,6 +2425,7 @@ impl Cx<'_> {
             (Some(ha), None) if ha.is_empty() => {}
             _ => weak = true,
         }
+        self.infer_projection_parameters(c, &mut sol);
         let r = self.body(fuel, c, &sol);
         if self.strict && weak && r == Ans::Yes {
             return Ans::Overflow;
@@ -2788,14 +2795,10 @@ impl Cx<'_> {
             let rigid_parameters = self.search.rigid_parameters;
             let search = Search { rigid_parameters, ..Search::default() };
             let mut sub = Cx { db: self.db, p: self.p, search, steps: 0, strict: true, rigid_env: rigid_parameters.is_some(), norm_depth: self.norm_depth + 1 };
-            if rigid_parameters.is_some() {
-                if c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some()) {
-                    return None;
-                }
-                if sol.contains(&None) {
-                    sub.infer_projection_parameters(c, &mut sol);
-                }
+            if rigid_parameters.is_some() && (c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some())) {
+                return None;
             }
+            sub.infer_projection_parameters(c, &mut sol);
             match sub.body(FUEL, c, &sol) {
                 Ans::Yes => {}
                 Ans::No => continue,
@@ -2812,10 +2815,15 @@ impl Cx<'_> {
 
     /// A where-clause projection can determine parameters that the impl head left open.
     fn infer_projection_parameters(&self, clause: &Clause, sol: &mut [Option<Ty>]) {
+        if !clause.exact || !clause.where_ok || !sol.contains(&None) {
+            return;
+        }
         let mut open = sol.iter().filter(|slot| slot.is_none()).count();
         while open > 0 {
             for pred in &clause.body {
-                if !pred.eqs_read || pred.eqs.is_empty() {
+                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'')
+                    || self.search.rigid_parameters.is_none() && self.db.lt_traits.contains(&pred.tr)
+                {
                     continue;
                 }
                 let Some(subject) = self.isubst(pred.ty, sol, 0) else { continue };
@@ -2823,7 +2831,7 @@ impl Cx<'_> {
                     args.iter().map(|&arg| self.isubst(arg, sol, 0)).collect::<Option<Vec<_>>>()
                 }) else { continue };
                 for (name, formal) in &pred.eqs {
-                    if !self.p.has_param(*formal) || self.p.mentions_assoc(*formal) {
+                    if !self.p.has_param(*formal) || self.p.mentions_assoc(*formal) || self.isubst(*formal, sol, 0).is_some() {
                         continue;
                     }
                     if let Some((actual, _)) = self.normalize_binding(subject, name, &pred.tr, Some(&args)) {
@@ -3335,6 +3343,27 @@ mod tests {
         let array = Ty::Array(crate::types::intern(Ty::Unit), 1);
         assert_eq!(p.tdb.holds(&p, array, "Outer<Output = u16>"), Ans::Yes, "{:?}", p.tdb.clauses["Outer"]);
         assert_eq!(p.tdb.holds(&p, array, "Outer<Output = u8>"), Ans::No);
+    }
+
+    #[test]
+    fn associated_equalities_determine_impl_parameters() {
+        let p = program("trait Source { type Value; }
+            impl Source for () { type Value = bool; }
+            impl Source for bool { type Value = u8; }
+            trait Good {} impl Good for u8 {}
+            trait Output { type Value; }
+            impl<T: Source<Value = U>, U: Source<Value = V>, V: Good> Output for [T; 1] { type Value = V; }
+            trait Reversed { type Value; }
+            impl<V: Good, U: Source<Value = V>, T: Source<Value = U>> Reversed for [T; 1] { type Value = V; }
+            trait Reject {}
+            impl<T: Source<Value = U>, U: Good> Reject for [T; 1] {}");
+        let array = Ty::Array(crate::types::intern(Ty::Unit), 1);
+        assert_eq!(p.tdb.holds(&p, array, "Reject"), Ans::No);
+        assert_eq!(p.tdb.holds(&p, array, "Output<Value = u8>"), Ans::Yes);
+        assert_eq!(p.tdb.holds(&p, array, "Reversed<Value = u8>"), Ans::Yes);
+        assert_eq!(p.tdb.holds(&p, array, "Output<Value = bool>"), Ans::No);
+        assert!(p.tdb.select(&p, array, "Reject", None).is_none());
+        assert!(p.tdb.select(&p, array, "Output", None).is_some());
     }
 
     #[test]
