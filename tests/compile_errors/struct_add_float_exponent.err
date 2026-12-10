@@ -1,1 +1,1 @@
-3:13: cannot add `{float}` to `W` (E0369)
+3:18: cannot add `{float}` to `W` (E0369)

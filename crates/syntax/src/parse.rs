@@ -4601,8 +4601,13 @@ impl Parser<'_> {
                 self.i += 3;
                 Ty::Infer
             } else {
+                let ty_at = self.i;
                 let t = self.ty()?;
                 if !self.fragment && ty_has_infer(&t) {
+                    // (at the type's `_`, as rustc, `Vec<\n_>` on the `_`'s line; a macro's `$t`, with no `_` of the
+                    // source's, at the type: where the macro is called)
+                    let end = self.i;
+                    self.i = (ty_at..end).find(|&k| self.toks.get(k).is_some_and(|t| t.kind == TokKind::Ident && t.text == "_")).unwrap_or(ty_at);
                     return Err(self.err_plain(PLACEHOLDER_FN));
                 }
                 t

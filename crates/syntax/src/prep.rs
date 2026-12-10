@@ -201,12 +201,20 @@ fn file_start(src: &str) -> Option<String> {
     if !s.starts_with("#!") {
         return bom.then(|| s.to_string());
     }
-    // (`#!` then whitespace / comments then `[` is an inner attribute)
+    // (`#!` then whitespace / comments then `[` is an inner attribute; a doc comment, `///` / `//!` / `/**` / `/*!`,
+    // is a token, as rustc's lexer reads it: `#!///bin/bash` is a shebang)
     let r = s[2..].as_bytes();
     let mut i = 0;
     loop {
         while i < r.len() && r[i].is_ascii_whitespace() {
             i += 1;
+        }
+        let doc = |at: &[u8]| {
+            (at.starts_with(b"///") && !at.starts_with(b"////")) || at.starts_with(b"//!")
+                || (at.starts_with(b"/**") && !at.starts_with(b"/***") && !at.starts_with(b"/**/")) || at.starts_with(b"/*!")
+        };
+        if doc(&r[i..]) {
+            break;
         }
         if r[i..].starts_with(b"//") {
             while i < r.len() && r[i] != b'\n' {

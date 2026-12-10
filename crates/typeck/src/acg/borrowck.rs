@@ -5297,6 +5297,8 @@ impl Cx<'_> {
                     Expr::Call(..) => return self.call_moves_capture(e, n),
                     Expr::MethodCall(recv, m, ..) => (&**recv, Some(m)),
                     place @ (Expr::Path(..) | Expr::Field(..)) => (place, None),
+                    // (`for x in v`: the loop's `into_iter(v)` takes the iterable by value)
+                    Expr::For(_, _, it, _) if matches!(strip_paren(it), Expr::Path(..) | Expr::Field(..)) => (strip_paren(it), None),
                     _ => return false,
                 };
                 let Some((p, Some(pt))) = self.bk_rooted_at(place, n) else { return false };

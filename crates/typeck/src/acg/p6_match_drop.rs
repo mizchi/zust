@@ -346,6 +346,17 @@ impl Cx<'_> {
             // (`match get() { x if x.method() => .., &S => .. }` with `fn get<T>() -> T`: the type inference read the
             // arms' patterns and guards, which the call's own arguments do not give; a method's too, `match
             // js.try_decode() { Ok(d) => d, .. }` with `fn try_decode<T>(self) -> Result<Box<[T]>, &str>`)
+            // (`let s: String = match "_".try_into() { Ok(a) => a, .. }`: the arm's binding gives the conversion's
+            // target, the match's, through std's `From<&str>` (Infallible))
+            Expr::MethodCall(r, m, g, a, _) if m == "try_into" && g.is_empty() && a.is_empty()
+                && matches!(self.peek(r), Some(Ty::Ref(false, Ty::Str)))
+                && let Some(t @ Ty::Struct(s)) = expected
+                && self.prog.structs[self.prog.base_of(s) as usize].name == "String"
+                && arms.iter().any(|arm| matches!((&arm.pat, strip_paren(&arm.body)), (Pat::TupleStruct(p, ps), Expr::Path(None, b))
+                    if ident_of(p) == Some("Ok") && matches!(ps.as_slice(), [Pat::Ident(false, false, x, None)] if ident_of(b) == Some(x.as_str())))) =>
+            {
+                self.result_of(t, "Infallible")
+            }
             e @ (Expr::Call(..) | Expr::MethodCall(..)) if self.lets.contains_key(&(e as *const Expr as usize)) => {
                 let t = self.lets[&(e as *const Expr as usize)];
                 (!self.prog.has_param(t) && !has_hole(self.prog, t)).then_some(t)

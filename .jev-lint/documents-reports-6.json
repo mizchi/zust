@@ -216,6 +216,14 @@
     "docs_reports_2026-12-10-01-dev-loop-bench.ja": {
       "path": "docs/ja/reports/2026-12-10-01-dev-loop-bench.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-10-02-region-check-127.en": {
+      "path": "docs/reports/2026-12-10-02-region-check-127.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-10-02-region-check-127.ja": {
+      "path": "docs/ja/reports/2026-12-10-02-region-check-127.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -514,6 +522,17 @@
       },
       "target": {
         "source": "docs_reports_2026-12-10-01-dev-loop-bench.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-10-02-region-check-127",
+      "topic": "The Japanese file docs/ja/reports/2026-12-10-02-region-check-127.md is a faithful translation of docs/reports/2026-12-10-02-region-check-127.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-10-02-region-check-127.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-10-02-region-check-127.ja"
       }
     }
   ]

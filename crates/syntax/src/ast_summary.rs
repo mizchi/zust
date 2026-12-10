@@ -1046,7 +1046,12 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         // (E0277: a parameter's value needs a size; a trait's declaration without a body does not)
         if !owner.is_some_and(|o| o.is_trait) && !is_extern {
             if let Some(u) = unsized_value(t) {
-                return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
+                // (at the parameter's type, as rustc)
+                let m = format!("the size for values of type `{u}` cannot be known at compilation time (E0277)");
+                return Err(match crate::wf::pos_of(t) {
+                    Some(p) => format!("{}:{}: {m}", p.line, p.col + 1),
+                    None => m,
+                });
             }
         }
         // An `impl Trait` in argument position is an unnamed type parameter
@@ -4818,7 +4823,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             let ps: Vec<PTy> = fs.params.iter().map(|(_, t)| t.clone()).collect();
             let (n, complete) = input_lifetimes(&ps);
             if n > 1 || n == 0 && complete {
-                sm.adt_err = Some(match crate::wf::pos_of(r) {
+                // (at the elided reference, as a free fn's: an `async fn`'s result is `__AsyncFut<T>` at its body)
+                sm.adt_err = Some(match elided_pos(r).or_else(|| crate::wf::pos_of(r)) {
                     Some(p) => format!("\u{3}{}\u{3}missing lifetime specifier (E0106)", p.line),
                     None => "missing lifetime specifier (E0106)".to_string(),
                 });

@@ -892,6 +892,18 @@ impl Cx<'_> {
                     return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
                 }
             }
+            // (`for x in &it` of an iterator, `&v.iter().enumerate()`: a shared reference is none, std's blanket impl
+            // being for `&mut I` (E0277 at the expression))
+            if let (Expr::Ref(false, inner), Some(Ty::Struct(s))) = (strip_paren(fexpr), bt)
+                && borrowed_iter.is_none()
+                && self.prog.method(s, "next").is_some()
+                && self.prog.method(s, "into_iter").is_none()
+                && let Some(it @ Ty::Ref(..)) = self.peek(inner).map(|t| Ty::Ref(false, intern(t)))
+                && self.strip_refs(it) == Ty::Struct(s)
+            {
+                let n = self.prog.tn(it).replace('#', "");
+                return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
+            }
             let paren = |x: &Expr| Expr::Paren(Box::new(x.clone()));
             let via: Option<Expr> = if has_next {
                 None
