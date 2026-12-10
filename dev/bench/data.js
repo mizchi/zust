@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796903517878,
+  "lastUpdate": 1796903525643,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -414207,6 +414207,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 6318,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "778602a47c1cdb60b9a7d82ec6c8544c7cf5b65f",
+          "message": "Diagnose ambiguous and cyclic associated type projections (#1673)\n\n* Diagnose ambiguous and cyclic associated type projections\n\n* Avoid reparsing projections with a single known source\n\n* Keep trait arguments when probing shorthand projections\n\n* Keep projection candidate traversal compatible with the parser",
+          "timestamp": "2026-12-10T20:41:13+09:00",
+          "tree_id": "c54ec61cecb52b58d6bb181954a61a65ba36320e",
+          "url": "https://github.com/mizchi/zust/commit/778602a47c1cdb60b9a7d82ec6c8544c7cf5b65f"
+        },
+        "date": 1796903524506,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6324,
             "unit": "tests"
           }
         ]
