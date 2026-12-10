@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796914948649,
+  "lastUpdate": 1796914956863,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -256660,6 +256660,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 269.961,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "49eef9e9875ba6792deaf6151f8a9cfc13404748",
+          "message": "Keep trait arguments out of method turbofish slots (#1683)\n\n* Keep trait arguments out of method turbofish slots\n\n* Forward only method arguments to concrete trait impls\n\n* Preserve method arguments when the trait uses a default",
+          "timestamp": "2026-12-10T23:51:14+09:00",
+          "tree_id": "d84c3166e8bda741bac835139503b7f2219033e2",
+          "url": "https://github.com/mizchi/zust/commit/49eef9e9875ba6792deaf6151f8a9cfc13404748"
+        },
+        "date": 1796914955404,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.927,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.659,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.877,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 40.398,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 14.91,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.606,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.603,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 472.329,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 270.266,
             "unit": "MiB"
           }
         ]
