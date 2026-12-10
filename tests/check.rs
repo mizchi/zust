@@ -2028,7 +2028,14 @@ fn abstract_right<L: Compare<R>, R>(left: L, right: R) {
 fn fixed_right<L: Compare<u16>>(left: L, right: u16) {
     let _value = left.compare::<Internal>(&right);
 }
-fn main() {}
+struct Value;
+impl Compare<u16> for Value {
+    type Output = u16;
+    fn compare<M: Marker>(&self, rhs: &u16) -> u16 { *rhs }
+}
+fn main() {
+    let _value: u16 = Compare::compare::<Internal>(&Value, &7u16);
+}
 "#;
     let check = |input| Session::new(Options { jobs: 1, ..Options::default() }).check(input);
     let diagnostics = check(source);

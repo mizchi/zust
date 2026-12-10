@@ -8247,8 +8247,10 @@ impl Cx<'_> {
                         (1 + ntargs, isol.len())
                     }
                     None => {
-                        let own = args.len() - 1;
-                        (1, s2.len().saturating_sub(own))
+                        // A concrete trait argument in this impl's header cannot fill a method parameter.
+                        let own_from = 1 + self.prog.impl_fn_targs.get(&imp).map_or(0, Vec::len);
+                        let own = args.len().saturating_sub(own_from);
+                        (own_from, s2.len().saturating_sub(own))
                     }
                 };
                 for (j, &a) in args.get(own_from..).unwrap_or(&[]).iter().enumerate() {
