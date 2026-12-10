@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796903510046,
+  "lastUpdate": 1796903517878,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -343095,6 +343095,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a588c201f169af87b2d92efe420e3c7c16cfd663"
         },
         "date": 1796902481946,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80.645,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.871,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.66,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "778602a47c1cdb60b9a7d82ec6c8544c7cf5b65f",
+          "message": "Diagnose ambiguous and cyclic associated type projections (#1673)\n\n* Diagnose ambiguous and cyclic associated type projections\n\n* Avoid reparsing projections with a single known source\n\n* Keep trait arguments when probing shorthand projections\n\n* Keep projection candidate traversal compatible with the parser",
+          "timestamp": "2026-12-10T20:41:13+09:00",
+          "tree_id": "c54ec61cecb52b58d6bb181954a61a65ba36320e",
+          "url": "https://github.com/mizchi/zust/commit/778602a47c1cdb60b9a7d82ec6c8544c7cf5b65f"
+        },
+        "date": 1796903516832,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
