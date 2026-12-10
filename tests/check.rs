@@ -5715,6 +5715,19 @@ fn integer_ranges_in_exhaustiveness_and_usefulness() {
 }
 
 #[test]
+fn structural_constant_patterns_cover_their_values() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "#[derive(PartialEq)] enum Kind { A, B }\n#[derive(PartialEq)] struct Key(Kind, i8);\nimpl Key { const FIRST: Key = Key(Kind::A, -1); }\n";
+    let source = format!("{declarations}fn examine(key: Key) {{\n    match key {{ Key::FIRST => {{}} }}\n}}\nfn main() {{}}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("non-exhaustive patterns")), "{diagnostics:?}");
+
+    let source = format!("{declarations}fn examine(key: Key) {{\n    match key {{ Key::FIRST => {{}}, Key(Kind::A, ..=-2 | 0..) => {{}}, Key(Kind::B, _) => {{}} }}\n}}\nfn main() {{}}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn byte_literals_participate_in_integer_pattern_checks() {
     let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let errors = check("fn main() { match 0u8 { b'a' => {} } }");
