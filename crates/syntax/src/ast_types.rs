@@ -66,6 +66,8 @@ pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
             Some(n) => Ok(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(n as u64))),
             None => Err("bad const argument".to_string()),
         },
+        Expr::Block(None, false, b) if b.stmts.is_empty() => Ok(TySyn::ConstExpr("()".to_string())),
+        Expr::Tuple(items) if items.is_empty() => Ok(TySyn::ConstExpr("()".to_string())),
         Expr::Block(None, false, b) if b.stmts.len() == 1 => match &b.stmts[0] {
             Stmt::Expr(e, false) => const_arg_syn(e),
             _ => Err("unsupported const argument".to_string()),

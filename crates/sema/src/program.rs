@@ -9423,11 +9423,17 @@ impl Program {
         if is_parameter(name) {
             return Ok(());
         }
-        let Some(&constant) = self.const_index.get(name) else { return Ok(()) };
+        let constant = self.const_index.get(name).copied();
+        if constant.is_none() && name != "()" {
+            return Ok(());
+        }
         let Some(expected) = self.const_decl_ty(declared).filter(|ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char)) else {
             return Ok(());
         };
-        self.check_const_type(constant, expected)
+        match constant {
+            Some(constant) => self.check_const_type(constant, expected),
+            None => Err(format!("mismatched types: expected `{}`, found `()`", self.tn(expected))),
+        }
     }
 
     fn check_const_type(&self, constant: u32, expected: Ty) -> R<()> {
