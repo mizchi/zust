@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796877805915,
+  "lastUpdate": 1796877813281,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -250504,6 +250504,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 263.285,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2ca698780f7669de68c6b4d4ba7cdd143ce375d0",
+          "message": "Bench every edit of the development loop against cargo (#1652)\n\n* Bench every edit of the development loop against cargo\n\nscenarios.py and realworld.py measure more of what one does while\ndeveloping: a signature change (with its callers), a new struct field, a\nbuild with a type error and the build that fixes it, `check` against\n`cargo check` and `test` against `cargo test` (plus add-fn, comment and\nrevert in the ratio floors). rustc_ratio.py puts every one of them, and\nthe four real-world apps, under a floor, and prints on how many paths\nzustc is ahead.\n\nThe rustc-ratio workflow checks out the cratebench/vendor submodules,\nwhich deps_bench.py builds: without them it has never passed. Its\ntimeout grows for the new scenarios. scenarios.py no longer follows an\nexported CARGO_TARGET_DIR (zago and cargo shared one target directory).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Report the development loop against cargo: ahead on 45 of 100 paths\n\nA measurement of every new scenario (3 reps): zustc is ahead on\ngenerated code, base64 and every no-op build, and behind on most edits\nof syn and of the larger apps. The weakest path is `zago check`, which\ncaches only in a Session's memory and so checks every crate again\n(service: 15.9 s against cargo check's 0.12 s); a build with a type\nerror comes next. PERFORMANCE.md gets the new scoreboard.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T04:32:55Z",
+          "tree_id": "f8b14c0a07223d6419eb31099eceeae2377664ae",
+          "url": "https://github.com/mizchi/zust/commit/2ca698780f7669de68c6b4d4ba7cdd143ce375d0"
+        },
+        "date": 1796877812512,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.741,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.409,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.121,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 19.684,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.726,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.46,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.033,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 449.029,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 268.793,
             "unit": "MiB"
           }
         ]
