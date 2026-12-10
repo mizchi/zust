@@ -5,13 +5,26 @@ use crate::lexer::{ItemKind as SourceKind, SrcItem};
 use crate::parse::{
     self, Block, Bound, Expr, Fields, GArg, GParam, Generics, ItemKind, Path, Pos, Seg, Stmt, Ty,
 };
-use crate::types::Summary;
+use crate::types::{Summary, Ty as ResolvedTy};
 
 #[derive(Default)]
 struct TraitMembers {
     types: Vec<String>,
     constants: Vec<String>,
-    supers: Vec<String>,
+    supers: Vec<(String, Option<String>)>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ProjectionCandidate<'a> {
+    name: &'a str,
+    standard: bool,
+    args: Option<Vec<ResolvedTy>>,
+}
+
+#[derive(Default)]
+struct ProjectionCandidates<'a> {
+    visited: FxSet<ProjectionCandidate<'a>>,
+    found: Option<ProjectionCandidate<'a>>,
 }
 
 fn standard_members(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
@@ -111,12 +124,17 @@ impl<'s> Check<'s> {
             ) {
                 if let Bound::Trait(_, path) = bound {
                     // An unresolved supertrait cannot prove an item is absent.
-                    let parent = match path.segs.last() {
-                        Some(seg) if standard_path(&path.segs) => format!("std::{}", seg.name),
-                        Some(seg) if unqualified(path) => seg.name.clone(),
-                        _ => String::new(),
-                    };
-                    members.supers.push(parent);
+                    let parent = path.segs.last().and_then(|seg| {
+                        let name = if standard_path(&path.segs) {
+                            format!("std::{}", seg.name)
+                        } else if unqualified(path) || matches!(path.segs.as_slice(), [head, _] if head.name == "self" || head.name == "crate") {
+                            seg.name.clone()
+                        } else {
+                            return None;
+                        };
+                        Some((name, (!seg.args.is_empty()).then(|| seg.text.clone())))
+                    });
+                    members.supers.push(parent.unwrap_or_default());
                 }
             }
         }
@@ -167,7 +185,7 @@ impl<'s> Check<'s> {
                 return Some(false);
             }
             return self.has_super_member(
-                entry.supers.iter().map(String::as_str),
+                entry.supers.iter().map(|(name, _)| name.as_str()),
                 member,
                 types_only,
                 seen,
@@ -224,39 +242,81 @@ impl<'s> Check<'s> {
             && self.has_member(&last.name, member, types_only, &mut FxSet::default()) == Some(false)
     }
 
+    fn candidate_args(
+        &self, tr: &str, written: &str, parent: Option<&ProjectionCandidate<'_>>,
+    ) -> Option<Vec<ResolvedTy>> {
+        let arity = self.prog.trait_parameters(tr).len();
+        if arity == 0 {
+            return Some(vec![]);
+        }
+        let (_, args) = crate::ast_summary::bound_args(written)?;
+        let names: Vec<_> = parent.into_iter()
+            .flat_map(|parent| self.prog.trait_parameters(parent.name))
+            .map(String::as_str)
+            .collect();
+        let values = parent.and_then(|parent| parent.args.as_deref());
+        let mut args = args.iter()
+            .map(|arg| {
+                let ty = self.prog.resolve_g(arg, &names).ok()?;
+                Some(values.map_or(ty, |values| self.prog.subst(ty, values)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        self.prog.fill_trait_type_defaults(tr, ResolvedTy::Param(crate::program::HOLE), &mut args).ok()?;
+        (args.len() == arity && args.iter().all(|&arg| !self.prog.has_param(arg))).then_some(args)
+    }
+
     fn multiple_owners<'a>(
-        &'a self,
-        tr: &'a str,
-        standard: bool,
-        member: &str,
-        walked: &mut FxSet<(bool, &'a str)>,
-        found: &mut bool,
+        &'a self, name: &'a str, standard: bool, written: &str, parent: Option<&ProjectionCandidate<'_>>,
+        member: &str, candidates: &mut ProjectionCandidates<'a>, depth: u32,
     ) -> bool {
-        let local = (!standard).then(|| self.traits.get(tr)).flatten();
-        if !walked.insert((local.is_none(), tr)) {
+        if depth >= 16 || candidates.visited.len() >= 128 {
             return false;
         }
-        let mut visit = |defines: bool, supers: &mut dyn Iterator<Item = &'a str>| {
-            if defines && std::mem::replace(found, true) {
-                return true;
-            }
-            for parent in supers {
-                let std_name = parent.strip_prefix("std::");
-                if self.multiple_owners(std_name.unwrap_or(parent), std_name.is_some(), member, walked, found) {
-                    return true;
-                }
-            }
-            false
+        let local = (!standard).then(|| self.traits.get(name)).flatten();
+        let candidate = ProjectionCandidate {
+            name,
+            standard: local.is_none(),
+            args: if local.is_some() { self.candidate_args(name, written, parent) } else { Some(vec![]) },
         };
+        if !candidates.visited.insert(candidate.clone()) {
+            return false;
+        }
+        let (defines, supers): (_, &mut dyn Iterator<Item = (&str, &str)>);
+        let mut local_supers;
+        let mut std_supers;
         if let Some(decl) = local {
             let Some(decl) = decl else { return false };
             let Some(members) = decl.members.get_or_init(|| self.read_trait(decl)) else { return false };
-            visit(members.types.iter().any(|name| name.trim_start_matches("r#") == member), &mut members.supers.iter().map(String::as_str))
-        } else if let Some((types, supers)) = standard_members(tr) {
-            visit(types.contains(&member), &mut supers.iter().copied())
+            local_supers = members.supers.iter().map(|(name, written)| (name.as_str(), written.as_deref().unwrap_or(name)));
+            defines = members.types.iter().any(|name| name.trim_start_matches("r#") == member);
+            supers = &mut local_supers;
+        } else if let Some((types, parents)) = standard_members(name) {
+            std_supers = parents.iter().map(|&name| (name, name));
+            defines = types.contains(&member);
+            supers = &mut std_supers;
         } else {
-            false
+            return false;
         }
+        if defines {
+            if let Some(earlier) = &candidates.found
+                && (earlier.name != candidate.name || earlier.standard != candidate.standard
+                    || earlier.args.as_ref().zip(candidate.args.as_ref()).is_some_and(|(a, b)| a != b))
+            {
+                return true;
+            }
+            if candidates.found.as_ref().is_none_or(|earlier| earlier.args.is_none()) {
+                candidates.found = Some(candidate.clone());
+            }
+        }
+        for (parent_name, written) in supers {
+            let standard_name = parent_name.strip_prefix("std::");
+            if self.multiple_owners(standard_name.unwrap_or(parent_name), standard_name.is_some(), written,
+                Some(&candidate), member, candidates, depth + 1)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn shorthand_needs_check<'a>(
@@ -277,9 +337,9 @@ impl<'s> Check<'s> {
         let tr = root.split(['<', '(']).next().unwrap_or(root).trim();
         let Some(Some(decl)) = self.traits.get(tr) else { return false };
         let Some(members) = decl.members.get_or_init(|| self.read_trait(decl)) else { return false };
-        // Declarations with no supertraits cannot supply two candidates for a single bound.
+        // A single bound is ambiguous only if its supertraits contribute more than one candidate.
         !members.supers.is_empty() && self.multiple_owners(
-            tr, false, member.trim_start_matches("r#"), &mut FxSet::default(), &mut false,
+            tr, false, root, None, member.trim_start_matches("r#"), &mut ProjectionCandidates::default(), 0,
         )
     }
 
@@ -314,33 +374,10 @@ impl<'s> Check<'s> {
             (standard.unwrap_or(tr), standard.is_some(), bound.as_str())
         });
         let roots = direct_owner.into_iter().map(|tr| (tr, false, tr)).chain(parsed).chain(inherited);
-        let mut walked = FxSet::default();
-        let mut found = false;
-        let mut generic_roots = FxMap::<(bool, &str), &str>::default();
-        for (tr, standard, written) in roots {
-            if self.multiple_owners(tr, standard, member, &mut walked, &mut found) {
-                return true;
-            }
-            if !written.contains('<') || !self.prog.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned())) {
-                continue;
-            }
-            let Some(earlier) = generic_roots.get(&(standard, tr)) else {
-                generic_roots.insert((standard, tr), written);
-                continue;
-            };
-            if *earlier == written {
-                continue;
-            }
-            // Compare resolved trait arguments so a type alias does not create a second candidate.
-            let args = |bound| {
-                let (_, types) = crate::ast_summary::bound_args(bound)?;
-                types.iter().map(|ty| self.prog.resolve_g(ty, &[]).ok().filter(|&ty| !self.prog.has_param(ty))).collect::<Option<Vec<_>>>()
-            };
-            if let (Some(a), Some(b)) = (args(earlier), args(written)) && a.len() == b.len() && a != b {
-                return true;
-            }
-        }
-        false
+        let mut candidates = ProjectionCandidates::default();
+        roots.into_iter().any(|(tr, standard, written)| {
+            self.multiple_owners(tr, standard, written, None, member, &mut candidates, 0)
+        })
     }
 
     fn bound(&self, bound: &Bound, scope: Scope<'_>) -> Found {
@@ -760,8 +797,11 @@ pub(super) fn check(
             .chain(sm.adt_generics.iter().map(String::as_str))
             .chain(sm.aliases.iter().flat_map(|(_, names, _)| names.iter().map(String::as_str)));
         let sees_self = owner.is_some() || sm.trait_decl.is_some();
-        let shorthand = || (sees_self || parameters().next().is_some())
-            && projected_parameter(text, |name, member| {
+        let shorthand = || {
+            if !sees_self && parameters().next().is_none() {
+                return false;
+            }
+            let relevant = |name: &str, member: &str| {
                 if !(name == "Self" && sees_self || parameters().any(|parameter| parameter == name)) {
                     return false;
                 }
@@ -771,7 +811,11 @@ pub(super) fn check(
                     [(_, sig)] => check().shorthand_needs_check(name, member, owner, &sig.generics),
                     _ => true,
                 }
-            });
+            };
+            projected_parameter(text, relevant)
+                || text.contains("::") && (text.contains("/*") || text.contains("//"))
+                    && projected_parameter(&super::blank_comments(text), relevant)
+        };
         if !candidate(prog, text, owner, check) && !shorthand() {
             continue;
         }

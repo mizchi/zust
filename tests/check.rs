@@ -886,9 +886,14 @@ fn shorthand_projection_requires_a_unique_associated_type() {
     let declarations = "trait A { type Item; }\ntrait B { type Item; }\n";
     for source in [
         format!("{declarations}fn f<T: A>(_: T::Item) where T: B {{}}\nfn main() {{}}"),
+        format!("{declarations}fn f<T: A + B>(_: T /* comment */ :: /* comment */ Item) {{}}\nfn main() {{}}"),
+        format!("{declarations}fn f<T: A + B>(_: T // comment\n    ::Item) {{}}\nfn main() {{}}"),
         format!("{declarations}struct Wrap<T>(T);\nimpl<T: A> Wrap<T> {{\n    fn f(_: <T>::Item) where T: B {{}}\n}}\nfn main() {{}}"),
         format!("{declarations}trait Both: A + B {{}}\nfn f<T: Both>(_: T::Item) {{}}\nfn main() {{}}"),
         "trait A<P> { type Item; }\nfn f<T: A<u8> + A<u16>>(_: T::Item) {}\nfn main() {}".into(),
+        "trait A<P = u8> { type Item; }\nfn f<T: A + A<u16>>(_: T::Item) {}\nfn main() {}".into(),
+        "trait A<P, Q = u8> { type Item; }\nfn f<T: A<u8> + A<u16, u8>>(_: T::Item) {}\nfn main() {}".into(),
+        "trait A<P> { type Item; }\ntrait L<T>: A<T> {}\ntrait R: A<u16> {}\ntrait Both: L<u8> + R {}\nfn f<T: Both>(_: T::Item) {}\nfn main() {}".into(),
     ] {
         let errors = check(&source);
         assert!(errors.iter().any(|d| d.msg.contains("ambiguous associated type `Item` in bounds of `T` (E0221)")), "{source}\n{errors:?}");
@@ -896,7 +901,9 @@ fn shorthand_projection_requires_a_unique_associated_type() {
     let qualified = format!("{declarations}fn f<T: A + B>(_: <T as A>::Item) {{}}\nfn main() {{}}");
     let shared = "trait Base { type Item; }\ntrait Left: Base {}\ntrait Right: Base {}\nfn f<T: Left + Right>(_: T::Item) {}\nfn main() {}";
     let equivalent_arguments = "type Byte = u8;\ntrait A<P> { type Item; }\nfn f<T: A<Byte> + A<u8>>(_: T::Item) {}\nfn main() {}";
-    for source in [qualified.as_str(), shared, equivalent_arguments] {
+    let same_default = "trait A<P = u8> { type Item; }\nfn f<T: A + A<u8>>(_: T::Item) {}\nfn main() {}";
+    let shared_generic = "trait A<P> { type Item; }\ntrait L<T>: A<T> {}\ntrait R: A<u8> {}\nfn f<T: L<u8> + R>(_: T::Item) {}\nfn main() {}";
+    for source in [qualified.as_str(), shared, equivalent_arguments, same_default, shared_generic] {
         let errors = check(source);
         assert!(errors.is_empty(), "{source}\n{errors:?}");
     }
