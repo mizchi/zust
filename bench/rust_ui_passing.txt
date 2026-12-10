@@ -2740,6 +2740,7 @@ compile-fail	did_you_mean/replace-impl-infer-ty-from-trait.rs
 compile-fail	did_you_mean/trait-object-reference-without-parens-suggestion.rs
 compile-fail	did_you_mean/typo-suggestion-improvement-46332.rs
 compile-fail	did_you_mean/use_instead_of_import.rs
+compile-fail	directory_ownership/file-mod-restriction.rs
 compile-fail	disallowed-deconstructing/disallowed-deconstructing-destructing-struct-let.rs
 compile-fail	disallowed-deconstructing/disallowed-deconstructing-destructing-struct-match.rs
 run-pass	drop-bounds/drop-bounds-impl-drop.rs
@@ -5833,6 +5834,8 @@ run-pass	modules/module-use-nested-groups.rs
 compile-fail	modules/module_suggestion_when_module_not_found/suggestion.rs
 run-pass	modules/nested-modules-basic.rs
 check-pass	modules/path-attr-inner-attr-nested-mod-rs/path-attr-inner-attr-nested-mod-rs.rs
+compile-fail	modules/path-invalid-form.rs
+compile-fail	modules/path-macro.rs
 run-pass	modules/primitive-type-module-deprecated-paths.rs
 check-pass	modules/pub-use-handling-in-modules-56128.rs
 check-pass	modules/pub-use-module-alias-5950.rs
@@ -7826,6 +7829,7 @@ run-pass	resolve/global-scope-resolution.rs
 check-pass	resolve/hidden_glob_reexports.rs
 compile-fail	resolve/ice-inconsistent-resolution-151213.rs
 compile-fail	resolve/ice-inconsistent-resolution-with-import-separators-issue-147208.rs
+compile-fail	resolve/ice-inconsistent-resolution-with-mod-issue-147208.rs
 compile-fail	resolve/ice-on-shadowing-std-with-attr.rs
 compile-fail	resolve/impl-method-cant-capture-env.rs
 compile-fail	resolve/impl-on-non-type.rs
