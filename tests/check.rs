@@ -317,6 +317,32 @@ fn main() {}
 }
 
 #[test]
+fn dyn_associated_type_requires_its_lifetime_to_constrain_the_impl() {
+    let source = r#"trait Out { type Item: ?Sized; }
+struct Subject;
+impl<'a> Out for Subject { type Item = dyn std::fmt::Debug + 'a; }
+fn main() {}
+"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|error| error.line == 3 && error.msg.contains("E0207")), "{errors:?}");
+
+    let constrained = source.replace("struct Subject;", "struct Subject<'a>(&'a u8);")
+        .replace("Out for Subject", "Out for Subject<'a>");
+    let errors = check(&constrained);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let higher_ranked = source.replace("dyn std::fmt::Debug + 'a", "dyn for<'b> Fn(&'b u8)");
+    let errors = check(&higher_ranked);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let erased = source.replace("struct Subject;", "type Ignore<'a> = (); struct Subject;")
+        .replace("dyn std::fmt::Debug + 'a", "dyn Fn(Ignore<'a>)");
+    let errors = check(&erased);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn trait_where_self_outlives_bounds_apply_to_generic_callers() {
     let source = r#"
 trait Layer<S> where Self: 'static {}

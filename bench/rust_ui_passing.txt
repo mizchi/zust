@@ -473,6 +473,7 @@ compile-fail	associated-types/trait-with-supertraits-needing-sized-self.rs
 compile-fail	associated-types/unconstrained-lifetime-assoc-type.rs
 compile-fail	associated-types/unconstrained-lifetime-in-projection.rs
 check-pass	associated-types/unioned-keys-with-associated-type-23442.rs
+compile-fail	associated-types/unconstrained-dyn-assoc-type-lifetime.rs
 compile-fail	associated-types/unspecified-assoc-type-in-trait-object.rs
 check-pass	associated-types/wf-cycle-2.rs
 check-pass	associated-types/wf-cycle.rs
