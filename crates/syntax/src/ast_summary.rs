@@ -6273,6 +6273,9 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
                 }
                 tr.name.clone()
             }
+            // (`(): PrivateDiv<N, D, ..>` (typenum's `impl Rem for UInt<..>`): the bound on `()` that chooses among the
+            // impls of one trait for `()` at a member's `().m(..)` (the type checker's unit_trait_method)
+            PTy::Tuple(v) if v.is_empty() => String::new(),
             _ => continue,
         };
         let Ok(names) = bound_names(bs) else { continue };
