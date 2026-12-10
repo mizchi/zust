@@ -252,6 +252,25 @@ fn main() {}
 }
 
 #[test]
+fn concrete_impl_projection_requires_its_trait_arguments() {
+    let source = r#"trait Project<A = u8> { type Item; }
+trait Uses<T> {}
+struct Subject;
+struct Owner;
+impl Project for Subject { type Item = bool; }
+impl Uses<<Subject as Project<u16>>::Item> for Owner {}
+fn main() {}"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 6 && d.msg.contains("Subject: Project<u16>")
+        && d.msg.contains("E0277")), "{errors:?}");
+    for projection in ["Project<u8>", "Project"] {
+        let errors = check(&source.replace("Project<u16>", projection));
+        assert!(errors.is_empty(), "{projection}: {errors:?}");
+    }
+}
+
+#[test]
 fn callable_output_constrains_impl_parameter_when_input_is_a_projection() {
     let source = r#"
 trait Source { type Error; }

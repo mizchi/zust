@@ -4304,6 +4304,9 @@ impl Session {
                 }
             }
         }
+        if let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
+            return Err(format!("{}:1: {message} (E0277)", items[item].line));
+        }
         if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)
