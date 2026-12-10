@@ -1388,10 +1388,11 @@ impl Session {
         let Some((text, spans)) = self.expansion_locations(src0) else { return placed };
         for (d, placed) in diags.iter_mut().zip(&mut placed) {
             if candidate(d)
-                && let Some((line, col)) = place_in_expansion(&text, &spans, d.line, d.col, &d.msg)
+                && let Some((line, col)) = place_in_expansion(src0, &text, &spans, d.line, d.col, &d.msg)
                 && self.file_segs.iter().rfind(|&&(first, ..)| first as usize <= line).is_none_or(|&(_, file, _)| file == 0)
             {
-                (d.line, d.col) = (line, col);
+                d.line = line;
+                d.col = col;
                 *placed = true;
             }
         }
@@ -17034,7 +17035,10 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str, edition: u16) -> O
 /// error's at the token it stopped at (`.. (found `x`)`: rustc parses an argument's fragment where the macro is
 /// called, zustc the text the expansion gives), a type zustc could not infer, and an unused `#[must_use]` value (rustc
 /// reports that at the call)
-fn place_in_expansion(text: &str, spans: &crate::macro_spans::MacroSpans, line: usize, col: usize, msg: &str) -> Option<(usize, usize)> {
+/// A borrow check error at a receiver or a place (a borrow, a move out of a reference, a use of a moved value) is at
+/// the fragment itself in rustc, not at an expression it begins: at the `$x` for an ident or path fragment (src, the
+/// program as the check read it, has the macro's matcher), at the argument for an expression
+fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSpans, line: usize, col: usize, msg: &str) -> Option<(usize, usize)> {
     // (E0601 is at the end of the crate as written already: no_main_at)
     if col <= 1 || msg.contains(" (found `") || msg.starts_with("cannot infer ") || msg.contains("that must be used") || msg.starts_with("no `main` function") {
         return None;
@@ -17046,10 +17050,26 @@ fn place_in_expansion(text: &str, spans: &crate::macro_spans::MacroSpans, line: 
     };
     let row = &text[start..];
     let row = &row[..row.find('\n').unwrap_or(row.len())];
-    let (byte, _) = row.char_indices().nth(col - 1)?;
+    let (mut byte, _) = row.char_indices().nth(col - 1)?;
+    // (a by-value method's receiver moved out of a reference (E0507): zustc reports it at the method's name, rustc at
+    // the receiver, which ends with the token before the `.`)
+    if msg.contains("takes `self` by value") {
+        let tokens = crate::lexer::tokenize(row.as_bytes());
+        if let Some(k) = tokens.iter().position(|&(_, token_start, _)| token_start == byte)
+            && k >= 2
+            && &row[tokens[k - 1].1..tokens[k - 1].2] == "."
+        {
+            byte = tokens[k - 2].1;
+        }
+    }
     let offset = start + byte;
     let unresolved = ["cannot find ", "failed to resolve", "unresolved ", "use of undeclared "].iter().any(|m| msg.starts_with(m));
-    if let Some((line, col)) = spans.occurrence(offset).filter(|_| !unresolved).or_else(|| spans.proc_location(offset)) {
+    let at_place = ["cannot borrow", "cannot move out", "use of moved", "borrow of moved"].iter().any(|m| msg.starts_with(m));
+    let occurrence = spans
+        .occurrence(offset)
+        .filter(|_| !unresolved)
+        .filter(|&(line, col)| !at_place || fragment_spec_at(src, line, col).is_none_or(|spec| matches!(spec, "ident" | "path")));
+    if let Some((line, col)) = occurrence.or_else(|| spans.proc_location(offset)) {
         return Some((line as usize, col as usize + 1));
     }
     // (a place in a token or just past it, `const A = ..` missing its type after `A`: as far into the token's place,
@@ -17062,6 +17082,30 @@ fn place_in_expansion(text: &str, spans: &crate::macro_spans::MacroSpans, line: 
     }
     let (line, col) = spans.proc_location(start + token_start)?;
     Some((line as usize, col as usize + 1 + row[token_start..byte].chars().count()))
+}
+
+/// The fragment specifier of the metavariable at line:col (one-based line, zero-based column in characters) of src,
+/// a `$x` of a macro's body: that of the nearest `$x:spec` before it, its rule's matcher. None when no `$x` is there
+#[cold]
+fn fragment_spec_at(src: &str, line: u32, col: u32) -> Option<&str> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let start = if line <= 1 { 0 } else { src.match_indices('\n').nth(line as usize - 2)?.0 + 1 };
+    let (byte, _) = src[start..].char_indices().nth(col as usize)?;
+    let at = start + byte;
+    let len = src[at..].strip_prefix('$')?.find(|c: char| !ident(c)).unwrap_or(src.len() - at - 1);
+    let name = &src[at..at + 1 + len];
+    if len == 0 {
+        return None;
+    }
+    src[..at].rmatch_indices(name).find_map(|(k, _)| {
+        let rest = &src[k + name.len()..];
+        if rest.starts_with(ident) {
+            return None;
+        }
+        let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+        let end = rest.find(|c: char| !ident(c)).unwrap_or(rest.len());
+        (end > 0).then(|| &rest[..end])
+    })
 }
 
 /// When (line, col) of src is a macro call (`name!(..)`), the place of the name n in its arguments. Read by tokens, so

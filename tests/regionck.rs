@@ -8420,9 +8420,9 @@ fn part98_iterator_methods_of_mut_references_to_type_parameters_in_macros() {
     // (a by-value method of `Iterator` called on `&mut L` with `L: Iterator`, written by a macro: the impl for `&mut I`
     // takes the reference (either's `wrap_either!(&mut self.inner => .all(f))`, rustc 1.97 accepts each))
     errors_at("pub enum Either<L, R> {\n    Left(L),\n    Right(R),\n}\nuse Either::*;\nmacro_rules! wrap_either {\n    ($value:expr => $( $tail:tt )*) => {\n        match $value {\n            Left(inner) => inner.map(Left) $($tail)*,\n            Right(inner) => inner.map(Right) $($tail)*,\n        }\n    };\n}\npub struct IterEither<L, R> {\n    inner: Either<L, R>,\n}\nimpl<L, R> Iterator for IterEither<L, R>\nwhere\n    L: Iterator,\n    R: Iterator,\n{\n    type Item = Either<L::Item, R::Item>;\n    fn next(&mut self) -> Option<Self::Item> {\n        None\n    }\n    fn all<F>(&mut self, f: F) -> bool\n    where\n        F: FnMut(Self::Item) -> bool,\n    {\n        wrap_either!(&mut self.inner => .all(f))\n    }\n}\nmacro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn g<L: Iterator>(r: &mut L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[], "&mut L");
-    // (through a shared reference, the method still moves L out (E0507; rustc reports it in the macro, at line 3, from
-    // the call at line 7))
-    errors_at("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[(7, "cannot move out of a shared reference")], "&L");
+    // (through a shared reference, the method still moves L out (E0507; rustc 1.97 reports it in the macro, at the
+    // `$v` of line 3, from the call at line 7, and zustc does too since part 127))
+    errors_at("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[(3, "cannot move out of a shared reference")], "&L");
     // (nor through a `&` above the `&mut`, among the receiver's references or in its place: the `&mut` cannot be
     // reborrowed from behind it (rustc 1.97's E0596 at lines 7, 14 and 21; `&mut self` at line 17 is accepted))
     errors_at("macro_rules! w0 {\n    ($v:expr) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &&mut L) -> usize {\n    w0!(r)\n}\npub struct S<'a, L> {\n    it: &'a mut L,\n}\nimpl<'a, L: Iterator> S<'a, L> {\n    pub fn k(&self) -> usize {\n        w0!(self.it)\n    }\n    pub fn m(&mut self) -> usize {\n        w0!(self.it)\n    }\n}\npub fn c(r: &&mut std::slice::Iter<'_, u8>) -> usize {\n    r.count()\n}\nfn main() {}\n", &[(7, "cannot move out of a shared reference"), (14, "cannot move out of a shared reference"), (21, "cannot move out of a shared reference")], "& &mut L");
@@ -11291,6 +11291,15 @@ fn part127_errors_in_local_macro_expansions() {
         ("macro_rules! m {\n    ($e:ident) => { drop($e); drop($e); };\n}\nfn f(s: String) {\n    m!(s);\n}\n", Some((2, "use of moved value")), Some((2, "use of moved value"))),
         ("macro_rules! m {\n    ($e:expr) => { let _x: usize = $e.len(); };\n}\nfn f(s: &str) {\n    m!(s);\n}\n", None, None),
         ("macro_rules! m {\n    ($e:expr) => { let _x: u8 = $e; };\n}\nfn f() {\n    m!(\"a\");\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        // (a receiver's or a place's borrow check error is at the fragment itself: an `ident` fragment's at the `$x`
+        // in the body, an `expr` fragment's at the argument; a by-value method's E0507 at its receiver, not its name)
+        ("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\n", Some((3, "cannot move out of")), Some((3, "cannot move out of"))),
+        ("macro_rules! w0 {\n    ($v:expr) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\n", Some((7, "cannot move out of")), Some((7, "cannot move out of"))),
+        ("macro_rules! w0 {\n    ($v:expr) => {\n        $v.count()\n    };\n}\npub struct S<'a, L> {\n    it: &'a mut L,\n}\nimpl<'a, L: Iterator> S<'a, L> {\n    pub fn k(&self) -> usize {\n        w0!(self.it)\n    }\n}\n", Some((11, "cannot ")), Some((11, "cannot "))),
+        ("macro_rules! p {\n    ($v:expr) => {\n        $v.push(1)\n    };\n}\npub fn f(v: &Vec<u8>) {\n    p!(v);\n}\n", Some((7, "cannot borrow")), Some((7, "cannot borrow"))),
+        ("macro_rules! q {\n    ($v:ident) => {\n        $v.push(1)\n    };\n}\npub fn f(v: &Vec<u8>) {\n    q!(v);\n}\n", Some((3, "cannot borrow")), Some((3, "cannot borrow"))),
+        ("macro_rules! m {\n    ($e:expr) => {{\n        let a = $e;\n        (a, $e.len())\n    }};\n}\npub fn f(s: String) {\n    let _ = m!(s);\n}\n", Some((8, "moved value")), Some((8, "moved value"))),
+        ("macro_rules! m {\n    ($e:ident) => {{\n        let a = $e;\n        (a, $e.len())\n    }};\n}\npub fn f(s: String) {\n    let _ = m!(s);\n}\n", Some((4, "moved value")), Some((4, "moved value"))),
     ]);
 }
 

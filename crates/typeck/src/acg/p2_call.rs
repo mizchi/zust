@@ -7865,7 +7865,8 @@ impl Cx<'_> {
                     if name != "Item" || !matches!(self.prog.resolve_g(&want, &names), Ok(Ty::Ref(..))) {
                         continue;
                     }
-                    let Some(item) = self.prog.assoc_of(gt, "Item") else { continue };
+                    // (the Iterator impl's Item, where another trait's impl gives the type an Item too)
+                    let Some(item) = self.prog.assoc_of_trait(gt, "Item", "Iterator").or_else(|| self.prog.assoc_of(gt, "Item")) else { continue };
                     if !matches!(item, Ty::Ref(..)) && !self.prog.has_param(item) && !has_hole(self.prog, item) {
                         let (x, i) = (self.prog.tn(gt), self.prog.tn(item));
                         return Some(format!("expected `{x}` to be an iterator that yields `&_`, but it yields `{i}` (E0271)"));
@@ -13525,7 +13526,7 @@ fn receiver_move_site(e: &Expr, caps: &[(String, Ty)], takes_self: &dyn Fn(Ty, &
     };
     match e {
         Expr::MethodCall(recv, m, _, _, _) => {
-            if let Some((n, t, at)) = cap(recv).filter(|&(_, t, _)| takes_self(t, m)) {
+            if let Some((n, _, at)) = cap(recv).filter(|&(_, t, _)| takes_self(t, m)) {
                 *site = Some((n, at));
                 return;
             }
