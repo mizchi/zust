@@ -2189,6 +2189,11 @@ impl Inf<'_> {
                             array
                         }
                         Some(init) => self.expr_expected(init, ann),
+                        // (`let [b, c];`: an array of as many elements, which the bindings' uses decide)
+                        None if ann_len.is_none() && ann.is_none() && let Pat::Slice(ps) = pat && !ps.iter().any(|p| matches!(p, Pat::Rest) || matches!(p, Pat::Ident(_, _, _, Some(_)))) => {
+                            let el = self.var();
+                            self.with(Shape::Arr(el, ps.len() as u32))
+                        }
                         None => ann_len.unwrap_or_else(|| self.var()),
                     };
                     // (a fn pointer type with holes, `let x: fn(u32) -> _ = make();`: its parameters and result

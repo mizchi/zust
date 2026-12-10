@@ -18453,7 +18453,7 @@ fn const_err_line(e: String, src: &str, a: &Analysis) -> String {
     let Some((full, tail)) = rest.split_once("`: ") else { return e };
     // (what rustc reports at the constant: an overflow, a transmute of sizes, mismatched types, a value made a `dyn
     // Tr + Send` / `+ Sync` whose type is not (E0277); not what zustc does not evaluate)
-    let placed = ["overflow in constant", "cannot transmute between types of different sizes", "mismatched types", "cannot be sent between threads safely", "cannot be shared between threads safely"];
+    let placed = ["overflow in constant", "cannot transmute between types of different sizes", "mismatched types", "cannot be sent between threads safely", "cannot be shared between threads safely", "no associated function or constant named"];
     if !placed.iter().any(|m| tail.contains(m)) && !tail.ends_with("(E0080)") {
         return e;
     }

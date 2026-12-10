@@ -3957,6 +3957,57 @@ impl Cx<'_> {
         Some((Some(self.int_const(it, v as i128)), it))
     }
 
+    /// `Alias::<A>::V` with `Alias` a generic type alias of an enum and V a unit variant: the variant's path through
+    /// the alias's instance, `E::<u8, A>::V` (variant_by_p looks through an alias with arguments only when it renames
+    /// the enum, `type Alias<T> = E<T>;`)
+    fn alias_variant_path(&self, p: &Path) -> Option<Expr> {
+        let [a, v] = p.segs.as_slice() else { return None };
+        if a.args.is_empty() || !v.args.is_empty() || v.fn_args.is_some() || self.prog.struct_index.contains_key(&a.name) {
+            return None;
+        }
+        let sid = self.prog.alias_adt(&a.name)?;
+        let sd = &self.prog.structs[sid as usize];
+        if !sd.is_enum || !sd.variants.iter().any(|x| x.kind == crate::types::VariantKind::Unit && crate::program::names_variant(&v.name, &x.name)) {
+            return None;
+        }
+        let t = self.parse_ty(&crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![a.clone()], pos: p.pos })).ok()?;
+        let Ty::Struct(x) = t else { return None };
+        if self.prog.base_of(x) != self.prog.base_of(sid) {
+            return None;
+        }
+        let tn = self.prog.tn(t);
+        let src = match tn.find('<') {
+            Some(i) => format!("{}::{}::{}", &tn[..i], &tn[i..], v.name),
+            None => format!("{tn}::{}", v.name),
+        };
+        let Ok(Expr::Path(None, mut np)) = crate::parse::parse_expr(&src) else { return None };
+        np.pos = p.pos;
+        np.call_origin = p.call_origin;
+        Some(Expr::Path(None, np))
+    }
+
+    /// E0109 of a value path's type arguments on a module (`m::<i32>::F`: a lowercase name no type, alias, trait, fn
+    /// or local has, before the last segment)
+    #[cold]
+    fn args_not_allowed(&self, p: &Path) -> Option<String> {
+        let n = p.segs.len();
+        if let Some(m) = p.segs[..n.saturating_sub(1)].iter().find(|s| !s.args.is_empty()) {
+            let s = m.name.as_str();
+            let module = s.starts_with(|c: char| c.is_ascii_lowercase())
+                && !matches!(s, "std" | "core" | "alloc" | "crate" | "self" | "super" | "str" | "char" | "bool")
+                && Ty::prim(s).is_none()
+                && !self.prog.struct_index.contains_key(s)
+                && !self.prog.aliases.contains_key(s)
+                && !self.prog.traits.contains_key(s)
+                && self.lookup(s).is_none()
+                && !self.prog.index.contains_key(s);
+            if module {
+                return Some(format!("type arguments are not allowed on module `{s}` (E0109)"));
+            }
+        }
+        None
+    }
+
     pub(crate) fn path_value(&mut self, e: &Expr, _expected: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
         if q.is_none() && matches!(p.segs.as_slice(), [.., _, member] if member.name == "from")
@@ -3982,6 +4033,17 @@ impl Cx<'_> {
         }
         if q.is_none() && let Some(ci) = self.prog.root_const(p) {
             return self.const_value(e, ci, _expected);
+        }
+        // (`Alias::<u8>::None` of `type Alias<T> = Option<T>;`: the variant of the alias's instance, read as
+        // `Option::<u8>::None`)
+        if q.is_none() && p.segs.iter().any(|s| !s.args.is_empty()) {
+            if let Some(msg) = self.args_not_allowed(p) {
+                return err(SP, msg);
+            }
+            if let Some(ne) = self.alias_variant_path(p) {
+                let ne: &Expr = self.keep_expr(ne);
+                return self.expr(ne, _expected);
+            }
         }
         // Preserve the bound's conversion when `T::Assoc::from` is passed as a callback.
         if q.is_none() && matches!(p.segs.as_slice(), [_, _, member] if member.name == "from")
@@ -4509,7 +4571,39 @@ impl Cx<'_> {
                 }
             }
         }
+        if q.is_none() && let [prim, name] = segs.as_slice() && let Some(msg) = self.no_prim_assoc_const(prim, name, p) {
+            return err(SP, msg);
+        }
         unsupported_path(q.as_deref(), p)
+    }
+
+    /// `i32::ID` / `<i32>::ID` (E0599): a constant's name (`SCREAMING_CASE`) that std's primitive does not have
+    /// and no constant of the program (an impl's, a trait's default) is named, of a primitive type the program does
+    /// not shadow. Not a method's name: zustc's prelude does not have each of std's
+    #[cold]
+    fn no_prim_assoc_const(&self, prim: &str, name: &str, p: &Path) -> Option<String> {
+        let t = crate::types::Ty::prim(prim)?;
+        if p.segs.iter().any(|s| !s.args.is_empty())
+            || !name.starts_with(|c: char| c.is_ascii_uppercase())
+            || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || self.prog.const_by_last.get(name).is_some_and(|v| !v.is_empty())
+            || self.prog.struct_index.contains_key(prim)
+            || self.prog.aliases.contains_key(prim)
+            || self.prog.traits.contains_key(prim)
+        {
+            return None;
+        }
+        let std_has = match t {
+            Ty::F32 | Ty::F64 => matches!(
+                name,
+                "RADIX" | "MANTISSA_DIGITS" | "DIGITS" | "EPSILON" | "MIN" | "MIN_POSITIVE" | "MAX" | "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP" | "NAN" | "INFINITY" | "NEG_INFINITY"
+            ),
+            Ty::Char => matches!(name, "MIN" | "MAX" | "REPLACEMENT_CHARACTER" | "UNICODE_VERSION"),
+            t if t.is_int() => matches!(name, "MIN" | "MAX" | "BITS"),
+            Ty::Bool | Ty::Str => false,
+            _ => return None,
+        };
+        (!std_has).then(|| format!("no associated function or constant named `{name}` found for type `{prim}` in the current scope (E0599)"))
     }
 
     /// The integer type the first two segments of a three-segment path name as an associated type (`Self::Value`

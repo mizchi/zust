@@ -20591,6 +20591,10 @@ impl<K: Clone, V: Clone, S: Clone> HashMap<K, V, S> {
 }
 
 impl<K, V> HashMap<K, V> {
+    // (`HashMap::from_iter(xs)` as written: the map of the Vec of them, as BinaryHeap's)
+    pub fn from_iter<I: IntoIterator<Item = (K, V)>>(source: I) -> HashMap<K, V> {
+        HashMap::from(Vec::from_iter(source))
+    }
     // `HashMap::from([(k, v), ..])` (codegen が配列を vec![..] にして渡す)
     pub fn from(v: Vec<(K, V)>) -> HashMap<K, V> {
         let mut m = HashMap::new();
@@ -21368,6 +21372,9 @@ impl<T> HashSet<T> {
     pub fn new() -> HashSet<T> {
         HashSet { m: HashMap::new() }
     }
+    pub fn from_iter<I: IntoIterator<Item = T>>(source: I) -> HashSet<T> {
+        HashSet::from(Vec::from_iter(source))
+    }
     pub fn from(v: Vec<T>) -> HashSet<T> {
         let mut s = HashSet::new();
         let mut v = v;
@@ -21561,6 +21568,9 @@ impl<K, V> BTreeMap<K, V> {
         while let Some((k, v)) = it.next() {
             self.insert(k, v);
         }
+    }
+    pub fn from_iter<I: IntoIterator<Item = (K, V)>>(source: I) -> BTreeMap<K, V> {
+        BTreeMap::from(Vec::from_iter(source))
     }
     pub fn from(v: Vec<(K, V)>) -> BTreeMap<K, V> {
         let mut m = BTreeMap::new();
@@ -22265,6 +22275,9 @@ impl<T> BTreeSet<T> {
             self.insert(x);
         }
     }
+    pub fn from_iter<I: IntoIterator<Item = T>>(source: I) -> BTreeSet<T> {
+        BTreeSet::from(Vec::from_iter(source))
+    }
     pub fn from(v: Vec<T>) -> BTreeSet<T> {
         let mut s = BTreeSet::new();
         let mut v = v;
@@ -22429,6 +22442,9 @@ impl<T> VecDeque<T> {
     }
     pub fn new() -> VecDeque<T> {
         VecDeque { ptr: core::ptr::null_mut(), cap: 0, head: 0, len: 0 }
+    }
+    pub fn from_iter<I: IntoIterator<Item = T>>(source: I) -> VecDeque<T> {
+        VecDeque::from(Vec::from_iter(source))
     }
     pub fn from(v: Vec<T>) -> VecDeque<T> {
         let mut d = VecDeque::with_capacity(v.len());

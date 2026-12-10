@@ -235,3 +235,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-10 | [Region (lifetime) checking, part 127: compile-fail tests rejected at another line, error positions, and the false errors before them](2026-12-10-02-region-check-127.md) |
 | 2026-12-10 | [Region (lifetime) checking, part 128: inference failures behind other errors, and tuple-struct constructors as field values](2026-12-10-03-region-check-128.md) |
 | 2026-12-10 | [Region (lifetime) checking, part 129: false errors before the reported line, `?` operands with no output type, and projections of traits nothing implements](2026-12-10-04-region-check-129.md) |
+| 2026-12-10 | [Region (lifetime) checking, part 130: `impl Trait` in a fn's bounds, variants through generic aliases, and destructuring `let`s without an initializer](2026-12-10-05-region-check-130.md) |

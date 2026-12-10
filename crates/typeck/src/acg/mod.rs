@@ -4417,6 +4417,78 @@ impl Cx<'_> {
         }
     }
 
+    /// The bindings of a `let` pattern without an initializer, each with its part of the pattern's type t: of plain
+    /// names only, through tuples, arrays and the fields of a struct (not an enum's variant, not `..` in a tuple or
+    /// an array, not `ref` / `@`). False when the pattern has another form
+    fn uninit_parts(&self, pat: &Pat, t: Ty, out: &mut Vec<(String, Option<bool>, Ty)>) -> bool {
+        let prog = self.prog;
+        match pat {
+            Pat::Wild => true,
+            Pat::Ident(false, m, n, None) => {
+                out.push((n.clone(), Some(*m), t));
+                true
+            }
+            Pat::Tuple(ps) => match t {
+                Ty::Struct(sid) if prog.is_tuple(sid) && prog.structs[sid as usize].fields.len() == ps.len() => {
+                    let fs: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).collect();
+                    ps.iter().zip(fs).all(|(p, ft)| self.uninit_parts(p, ft, out))
+                }
+                Ty::Unit => ps.is_empty(),
+                _ => false,
+            },
+            Pat::Slice(ps) => match t {
+                Ty::Array(e, n) if n as usize == ps.len() => ps.iter().all(|p| self.uninit_parts(p, *e, out)),
+                _ => false,
+            },
+            Pat::TupleStruct(path, ps) => {
+                let Ty::Struct(sid) = t else { return false };
+                let sd = &prog.structs[sid as usize];
+                let named = prog.struct_by_p(&PPath::of(path), self.self_sid).is_some_and(|s| prog.base_of(s) == prog.base_of(sid));
+                if sd.is_enum || prog.is_tuple(sid) || !named || sd.fields.len() != ps.len() || prog.unions.contains(&prog.structs[prog.base_of(sid) as usize].name) {
+                    return false;
+                }
+                let fs: Vec<Ty> = sd.fields.iter().map(|f| f.1).collect();
+                ps.iter().zip(fs).all(|(p, ft)| self.uninit_parts(p, ft, out))
+            }
+            Pat::Struct(path, fields, rest) => {
+                let Ty::Struct(sid) = t else { return false };
+                let sd = &prog.structs[sid as usize];
+                let named = prog.struct_by_p(&PPath::of(path), self.self_sid).is_some_and(|s| prog.base_of(s) == prog.base_of(sid));
+                if sd.is_enum || prog.is_tuple(sid) || !named || (!*rest && fields.len() != sd.fields.len()) || prog.unions.contains(&prog.structs[prog.base_of(sid) as usize].name) {
+                    return false;
+                }
+                fields.iter().enumerate().all(|(k, (f, p))| {
+                    !fields[..k].iter().any(|(g, _)| g == f)
+                        && sd.fields.iter().find(|x| x.0 == *f).is_some_and(|x| self.uninit_parts(p, x.1, out))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// A binding declared without a value (`let x: T;` / a part of `let [x, ];`): its storage, zeroed, and its drop
+    /// flag clear until an assignment
+    fn declare_uninit(&mut self, name: String, ty: Ty, is_mut: Option<bool>, let_at: crate::parse::Pos) {
+        let v = if ty.is_agg() {
+            let a = self.temp(ty);
+            self.zero(a, ty);
+            Some(a)
+        } else {
+            match clif_ty(ty) {
+                None => None,
+                Some(ct) if ct == types::F64 => Some(self.b.ins().f64const(0.0)),
+                Some(ct) if ct == types::F32 => Some(self.b.ins().f32const(0.0)),
+                Some(ct) if ct == types::I128 => Some(self.int_const(Ty::I128, 0)),
+                Some(ct) => Some(self.b.ins().iconst(ct, 0)),
+            }
+        };
+        self.bk.uninit_next = true;
+        self.bk.mut_next = is_mut;
+        let let_sp0 = std::mem::replace(&mut self.rg.let_sp, let_at);
+        self.bind(name, ty, v);
+        self.rg.let_sp = let_sp0;
+    }
+
     fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
         fn breaks_value(e: &Expr, depth: u32) -> bool {
             if depth > 64 || matches!(e, Expr::Closure(..)) {
@@ -4519,6 +4591,22 @@ impl Cx<'_> {
                                 if is_box {
                                     self.check_box_pattern_fields(path, fields)?;
                                 }
+                            }
+                            continue;
+                        }
+                        // (`let [b, ];` / `let A(c);` / `let B { d };`: each binding declared without a value, of its
+                        // part of the pattern's type (written, or what inference found), as `let x: T;` is: the borrow
+                        // check reports a use before an assignment (E0381))
+                        let whole = match ann_ty.as_ref() {
+                            Some(t) => self.parse_let_ty(t, st).ok(),
+                            None => self.lets.get(&crate::ast_infer::stmt_key(st)).copied(),
+                        };
+                        let mut parts = vec![];
+                        if let Some(t) = whole.filter(|&t| !has_hole(self.prog, t) && !self.prog.has_param(t))
+                            && self.uninit_parts(pat, t, &mut parts)
+                        {
+                            for (name, is_mut, ty) in parts {
+                                self.declare_uninit(name, ty, is_mut, *let_at);
                             }
                             continue;
                         }

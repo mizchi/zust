@@ -2791,6 +2791,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&sc, "BinaryHeap", "from_iter") {
         need.extend(["Vec", "IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
+    // (`BTreeMap::from_iter(xs)` as written: the Vec of them, as the collection's `from` takes it)
+    if need.contains("from_iter") {
+        for c in ["HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque"] {
+            if need.contains(c) && type_function_path(&sc, c, "from_iter") {
+                need.extend(["Vec", "from", "reverse", "pop", "insert", "push_back", "with_capacity", "len"]);
+                need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
+            }
+        }
+    }
     if need.contains("Vec") && need.contains("from_iter") && type_function_path(&sc, "Vec", "from_iter") {
         need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
