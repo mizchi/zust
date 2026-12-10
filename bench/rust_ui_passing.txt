@@ -4879,6 +4879,7 @@ check-pass	lint/dead-code-pub-in-binary/interaction-deny-dead-code-only.rs
 compile-fail	lint/dead-code-pub-in-binary/library.rs
 compile-fail	lint/dead-code-pub-in-binary/no-mangle-items.rs
 check-pass	lint/dead-code/alias-type-used-as-generic-arg-in-impl.rs
+compile-fail	lint/dead-code/allow-adt-propagation-to-impls.rs
 check-pass	lint/dead-code/allow-dead-code-propagation-to-impls.rs
 check-pass	lint/dead-code/allow-or-expect-dead_code-114557-2.rs
 check-pass	lint/dead-code/allow-or-expect-dead_code-114557-3.rs
@@ -4918,6 +4919,8 @@ compile-fail	lint/dead-code/lint-dead-code-1.rs
 compile-fail	lint/dead-code/lint-dead-code-4.rs
 compile-fail	lint/dead-code/lint-dead-code-5.rs
 compile-fail	lint/dead-code/lint-dead-code-6.rs
+compile-fail	lint/dead-code/lint-unused-adt-appeared-in-pattern.rs
+compile-fail	lint/dead-code/multiple-dead-codes-in-the-same-struct.rs
 compile-fail	lint/dead-code/newline-span.rs
 check-pass	lint/dead-code/no-dead-code-for-static-trait-impl.rs
 check-pass	lint/dead-code/not-lint-adt-appeared-in-pattern-issue-120770.rs
@@ -4931,9 +4934,12 @@ compile-fail	lint/dead-code/type-alias.rs
 check-pass	lint/dead-code/type-in-foreign.rs
 check-pass	lint/dead-code/type-in-transparent.rs
 compile-fail	lint/dead-code/unused-adt-impl-pub-trait-with-assoc-const.rs
+compile-fail	lint/dead-code/unused-adt-impls-pub-trait.rs
+compile-fail	lint/dead-code/unused-adt-impls-trait.rs
 compile-fail	lint/dead-code/unused-enum.rs
 compile-fail	lint/dead-code/unused-struct-derive-default.rs
 compile-fail	lint/dead-code/unused-struct-variant.rs
+compile-fail	lint/dead-code/unused-trait-with-assoc-const.rs
 compile-fail	lint/dead-code/unused-trait-with-assoc-ty.rs
 build-pass	lint/dead-code/unused-variant-pub.rs
 compile-fail	lint/dead-code/unused-variant.rs

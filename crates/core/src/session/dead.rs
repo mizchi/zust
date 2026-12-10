@@ -10,7 +10,7 @@ use crate::fxhash::{FxMap, FxSet};
 use crate::lexer::{ItemKind, SrcItem};
 
 /// The first dead part of the program's items, as `(line, message)`
-pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -> Option<(usize, String)> {
+pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, warn_denied: bool) -> Option<(usize, String)> {
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let base = first.start;
     let region = src.get(base..last.end)?;
@@ -100,11 +100,19 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
             None => &src[it.start..it.end],
         }
     };
-    // (a lint level of its own (allow / expect, or warn but under the crate's `deny(warnings)`; spaced or not), a cfg,
-    // a repr, an export: left alone)
+    let lint = |attrs: &str, inherited: Option<&'static str>| {
+        match super::item_lint_level(attrs, "dead_code").or_else(|| super::item_lint_level(attrs, "unused")) {
+            Some("allow" | "expect") => None,
+            Some("warn") => warn_denied.then_some("warn"),
+            level @ Some("deny" | "forbid") => level,
+            _ => inherited,
+        }
+    };
+    let crate_level = crate_denied.then_some("deny");
+    // A cfg, representation or export attribute can affect reachability.
     let skip_attr = |a: &str| {
         let a: String = a.chars().filter(|c| !c.is_whitespace()).collect();
-        (!warn_denied && a.contains("warn(")) || ["allow(", "expect(", "#[cfg", "repr(", "no_mangle", "export_name", "#[test]"].iter().any(|x| a.contains(x))
+        ["#[cfg", "repr(", "no_mangle", "export_name", "#[test]"].iter().any(|x| a.contains(x))
     };
     // (the derives of the attributes, spaced or not: `#[derive (PartialEq)]`)
     let derives = |a: &str| -> Vec<String> {
@@ -421,16 +429,18 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
             return None;
         }
         // (the self type's dead_code level reaches its impls)
-        let allowed = (0..items.len()).any(|jj| {
-            matches!(items[jj].kind, ItemKind::Normal) && head(jj).is_some_and(|k| matches!(word(k), "struct" | "enum" | "union") && word(k + 1) == sn) && skip_attr(attrs_of(jj))
-        });
-        if allowed {
+        let owner_attrs = (0..items.len()).find(|&jj| {
+            matches!(items[jj].kind, ItemKind::Normal) && head(jj).is_some_and(|k| matches!(word(k), "struct" | "enum" | "union") && word(k + 1) == sn)
+        }).map_or("", attrs_of);
+        if skip_attr(owner_attrs) {
             return None;
         }
         let k = head(ii)?;
         let kw = word(k);
         let name = word(k + 1);
-        if !matches!(kw, "fn" | "const") || name.is_empty() || name.starts_with('_') || skip_attr(attrs_of(ii)) {
+        let member_attrs = attrs_of(ii);
+        let inherited = lint(attrs_of(h), lint(owner_attrs, crate_level));
+        if !matches!(kw, "fn" | "const") || name.is_empty() || name.starts_with('_') || skip_attr(member_attrs) || lint(member_attrs, inherited).is_none() {
             return None;
         }
         if (first_tok[ii]..k).any(|j| word(j) == "pub") || uses.get(name).copied().unwrap_or(0) > 0 {
@@ -504,6 +514,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
             continue;
         }
         let ds = derives(a);
+        let inherited = lint(a, crate_level);
         // (the body: past the generics and a where clause)
         let mut j = k + 2;
         if sym(j, b'<') {
@@ -610,7 +621,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
             if uses.get(name).copied().unwrap_or(0) == 0 {
                 continue;
             }
-            let mut dead: Vec<(String, usize)> = vec![];
+            let mut dead: Vec<(String, usize, &str)> = vec![];
             for &(s, e) in &parts {
                 let mut v = s;
                 let mut default = false;
@@ -626,6 +637,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
                 if v >= e || toks[v].0 != 0 {
                     continue;
                 }
+                let Some(level) = lint(&region[toks[s].1..toks[v].1], inherited) else { continue };
                 let vn = word(v);
                 if vn.starts_with('_') || default {
                     continue;
@@ -646,11 +658,11 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
                     !pattern_like(path_start(q), e)
                 });
                 if !made {
-                    dead.push((vn.to_string(), v));
+                    dead.push((vn.to_string(), v, level));
                 }
             }
-            if let Some(&(_, v)) = dead.first() {
-                let names: Vec<String> = dead.into_iter().map(|d| d.0).collect();
+            if let Some(&(_, v, level)) = dead.first() {
+                let names: Vec<String> = dead.into_iter().filter(|d| d.2 == level).map(|d| d.0).collect();
                 return Some((line_of(v), list(&names, "variant", "constructed")));
             }
             continue;
@@ -658,7 +670,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
         if !built || unclear || ds.iter().any(|d| !matches!(d.as_str(), "Clone" | "Copy" | "Debug")) {
             continue;
         }
-        let mut dead: Vec<(String, usize)> = vec![];
+        let mut dead: Vec<(String, usize, &str)> = vec![];
         for (idx, &(s, e)) in parts.iter().enumerate() {
             let mut f = s;
             let mut skip = false;
@@ -670,6 +682,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
             if skip || word(f) == "pub" || f >= e {
                 continue;
             }
+            let Some(level) = lint(&region[toks[s].1..toks[f].1], inherited) else { continue };
             if tuple {
                 // (a field of a 1-ZST: `()`, PhantomData, a unit struct of the program's)
                 let ty = region[toks[f].1..toks[e - 1].2].replace(' ', "");
@@ -679,7 +692,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
                 }
                 let num = idx.to_string();
                 if !is_read(name, &num) {
-                    dead.push((num, f));
+                    dead.push((num, f, level));
                 }
             } else {
                 let fname = word(f);
@@ -687,12 +700,12 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], warn_denied: bool) -
                     continue;
                 }
                 if !is_read(name, fname) && !written.contains(fname) {
-                    dead.push((fname.to_string(), f));
+                    dead.push((fname.to_string(), f, level));
                 }
             }
         }
-        if let Some(&(_, f)) = dead.first() {
-            let names: Vec<String> = dead.into_iter().map(|d| d.0).collect();
+        if let Some(&(_, f, level)) = dead.first() {
+            let names: Vec<String> = dead.into_iter().filter(|d| d.2 == level).map(|d| d.0).collect();
             return Some((line_of(f), list(&names, "field", "read")));
         }
     }
