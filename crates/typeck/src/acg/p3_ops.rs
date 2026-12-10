@@ -378,7 +378,12 @@ impl Cx<'_> {
                 if bs.iter().any(rhs_arg) && (!assign || self.peek(right).is_some_and(|r| r != lt)) {
                     let m = if assign { format!("{}_assign", tr.to_ascii_lowercase()) } else { tr.to_ascii_lowercase() };
                     let ne = self.keep_expr(mcall(paren(left), &m, vec![right.clone()]));
-                    self.bk.op_call = ne as *const Expr as usize;
+                    // (a compound assignment reserves its mutable borrow while the right side is evaluated)
+                    if assign {
+                        self.bk.op_assign_call = ne as *const Expr as usize;
+                    } else {
+                        self.bk.op_call = ne as *const Expr as usize;
+                    }
                     return self.expr(ne, expected);
                 }
             }

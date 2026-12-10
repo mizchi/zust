@@ -1349,6 +1349,10 @@ impl Cx<'_> {
             // (half-way cases to the even neighbour: libm's round unless that moved the value by exactly a half, then twice
             // the rounding of its half, which is even; NaN and the infinities come back from round)
             "round_ties_even" => {
+                if !margs.is_empty() {
+                    let at = if let Expr::MethodCall(.., sp) = mc { sp.at } else { SP };
+                    return err(at, format!("this method takes 0 arguments but {} arguments were supplied (E0061)", margs.len()));
+                }
                 let r = libm(self, "round", vec![a])?;
                 let d = self.b.ins().fsub(r, a);
                 let ad = self.b.ins().fabs(d);

@@ -558,6 +558,14 @@ impl Cx<'_> {
                 // (`x.sin_cos()`: the prelude's `__exr_f64_<m>`)
                 let pre = if t == Ty::F32 { "__exr_f32_" } else { "__exr_f64_" };
                 if r.is_none() && name == "sin_cos" && self.prog.index.contains_key(&format!("{pre}{name}")) {
+                    if let Expr::MethodCall(_, _, tf, margs, sp) = mc {
+                        if !tf.is_empty() {
+                            return err(sp.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", tf.len()));
+                        }
+                        if !margs.is_empty() {
+                            return err(sp.at, format!("this method takes 0 arguments but {} arguments were supplied (E0061)", margs.len()));
+                        }
+                    }
                     let (v, vt) = self.expr(&*mc_recv, None)?;
                     let Some(mut v) = v else { return Ok(Some((None, Ty::Never))) };
                     let mut vt = vt;

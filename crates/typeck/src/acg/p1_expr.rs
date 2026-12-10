@@ -1136,6 +1136,35 @@ impl Cx<'_> {
         }
         // (the base is evaluated before the range, as rustc does: a base with effects is bound first where it is a
         // reference; an owned one with effects, whose temporary the result would borrow, is left as written)
+        // (a place whose own index the range call takes mutably, `a[i][rg(&mut i)]`, is not taken over: the call may
+        // change what it selects, which the rewrite, evaluating the call first, would not see)
+        fn index_names(e: &Expr, out: &mut Vec<String>) {
+            match e {
+                Expr::Index(b, k, _) => {
+                    index_names(b, out);
+                    out.extend(crate::ast_closure::free_vars(k));
+                }
+                Expr::Field(b, _, _) | Expr::Paren(b) | Expr::Unary(_, b, _) => index_names(b, out),
+                _ => {}
+            }
+        }
+        let mut names = vec![];
+        index_names(b, &mut names);
+        fn mut_ref_of(e: &Expr, names: &[String]) -> bool {
+            if let Expr::Ref(true, x) | Expr::RawRef(true, x) = e
+                && let Expr::Path(None, p) = strip_paren(x)
+                && p.segs.len() == 1
+                && names.contains(&p.segs[0].name)
+            {
+                return true;
+            }
+            let mut found = false;
+            crate::ast_closure::each_child_pub(e, &mut |c| found = found || mut_ref_of(c, names));
+            found
+        }
+        if !names.is_empty() && mut_ref_of(k, &names) {
+            return None;
+        }
         let mut stmts = vec![];
         let b = if self.pure_place(b) {
             b.clone()

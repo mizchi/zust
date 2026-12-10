@@ -8561,6 +8561,35 @@ fn main() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+/// An integer's own shift by another integer gives the shifted integer: `T: Shl<u8, Output = u8>` with `u32` is E0271
+/// even beside a program's `impl Shl<Scale> for u32`, and `Output = u32` holds; `sin_cos` takes no generic arguments
+/// and `round_ties_even` no arguments
+#[test]
+fn shift_output_and_float_method_arity() {
+    let source = r#"
+use std::ops::Shl;
+struct Scale;
+impl Shl<Scale> for u32 {
+    type Output = u32;
+    fn shl(self, _: Scale) -> u32 { self }
+}
+fn need<T: Shl<u8, Output = u8>>(_: T) {}
+fn main() { need(1u32); }
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("E0271"), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("Output = u8>", "Output = u32>"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check("fn main() { let _ = 0f32.sin_cos::<u8>(); }");
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0107")), "{diagnostics:?}");
+    let diagnostics = check("fn main() { let _ = 2.5f64.round_ties_even(1); }");
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0061")), "{diagnostics:?}");
+    let diagnostics = check("fn main() { let _ = 0f32.sin_cos(); let _ = 2.5f64.round_ties_even(); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 /// A struct literal through an alias to an instance whose arguments do not meet the struct's bounds is E0277 at the
 /// path, as rustc says (structs/struct-path-alias-bounds.rs)
 #[test]

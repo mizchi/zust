@@ -1683,34 +1683,58 @@ impl Inf<'_> {
         }
     }
 
-    /// A result that no later use decided takes the candidate whose result is an argument of a bound of the generic
-    /// fn's of the candidates' trait, as rustc's body sees it (`T: AsPrimitive<usize>`, the instance's `src[0].as_() as
-    /// f32` (moxcms)); else the first one's, as the call would have without a later use
+    /// A result that no later use decided takes the candidate whose result a bound of the generic fn's on the
+    /// receiver's type parameter names, as rustc's body sees it: the bound's trait argument where the trait declares
+    /// the method to return it (`T: AsPrimitive<usize>` with `fn as_(self) -> T`, the instance's `src[0].as_() as f32`
+    /// (moxcms)), or its binding of the associated type the trait declares it to return (`T: Conv<u8, Output = i32>`);
+    /// else the first one's, as the call would have without a later use
     fn finish_result_overloads(&mut self) {
         let prog = self.prog;
-        // (the generic fn's bounds as (trait, its arguments), read once)
-        let mut bounds: Option<Vec<(String, Vec<Ty>)>> = None;
+        // (the generic fn's bounds as (the instance's type of their parameter, trait, its arguments, its bindings),
+        // read once)
+        type Bound = (Ty, String, Vec<Option<Ty>>, Vec<(String, Option<Ty>)>);
+        let mut bounds: Option<Vec<Bound>> = None;
         for (cands, result) in std::mem::take(&mut self.result_overloads) {
             let root = self.find(result) as usize;
             if self.shape[root].is_some() {
                 continue;
             }
+            let env = self.env;
             let bounds = bounds.get_or_insert_with(|| {
                 let Some(sig) = self.gen_root.and_then(|r| prog.sigs.get(r as usize)) else { return vec![] };
                 let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+                let ty = |syn: &crate::types::TySyn| prog.resolve_g(syn, &names).ok().filter(|t| !prog.has_param(*t));
                 sig.generics
                     .iter()
-                    .flat_map(|(_, bs)| bs.iter())
-                    .filter_map(|b| {
+                    .filter_map(|(g, bs)| Some((env.params.iter().find(|(n, _)| n == g)?.1, bs)))
+                    .flat_map(|(subject, bs)| bs.iter().map(move |b| (subject, b)))
+                    .filter_map(|(subject, b)| {
                         let (tr, syns) = crate::ast_summary::bound_args(b)?;
-                        let args = syns.iter().map(|syn| prog.resolve_g(syn, &names).ok().filter(|t| !prog.has_param(*t))).collect::<Option<Vec<Ty>>>()?;
-                        Some((tr, args))
+                        let binds = crate::ast_summary::assoc_bindings(b).iter().map(|(n, syn)| (n.clone(), ty(syn))).collect();
+                        Some((subject, tr, syns.iter().map(ty).collect(), binds))
                     })
                     .collect()
             });
+            // (what the trait declares the method to return: its k-th type argument, or an associated type of Self)
+            let declared = |c: u32| -> Option<Ty> {
+                let sig = &prog.sigs[c as usize];
+                let tr = sig.impl_trait.as_deref()?;
+                let method = prog.names[c as usize].rsplit("::").next()?.split('#').next()?;
+                let decl = prog.traits.get(tr)?.iter().find(|&&d| prog.names[d as usize].rsplit("::").next() == Some(method))?;
+                Some(prog.sigs[*decl as usize].ret)
+            };
             let named = |c: &u32| {
                 let sig = &prog.sigs[*c as usize];
-                sig.impl_trait.as_deref().is_some_and(|t| bounds.iter().any(|(tr, args)| tr.rsplit("::").next() == t.rsplit("::").next() && args.contains(&sig.ret)))
+                let Some(t) = sig.impl_trait.as_deref() else { return false };
+                let Some(decl) = declared(*c) else { return false };
+                bounds.iter().any(|(subject, tr, args, binds)| {
+                    Some(*subject) == sig.self_ty && tr.rsplit("::").next() == t.rsplit("::").next() && match decl {
+                        // (the trait's parameters follow Self)
+                        Ty::Param(k) if k >= 1 => args.get(k as usize - 1).copied().flatten() == Some(sig.ret),
+                        Ty::Assoc(a) if a.base == Ty::Param(0) => binds.iter().any(|(n, b)| *n == a.name && *b == Some(sig.ret)),
+                        _ => false,
+                    }
+                })
             };
             let mut by_bound = cands.iter().filter(|c| named(c));
             let pick = match (by_bound.next(), by_bound.next()) {

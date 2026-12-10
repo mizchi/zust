@@ -14363,6 +14363,9 @@ impl Program {
                     // (a number's own operator, `u32: Mul<u32>`: its Output is the number)
                     None if name == "Output" && (t.is_int() || t.is_float()) && ta.as_slice() == [t]
                         && matches!(tr.rsplit("::").next().unwrap_or(tr), "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor") => Some(t),
+                    // (an integer's own shift by any integer, `u32: Shl<u8>`: its Output is the shifted integer)
+                    None if name == "Output" && t.is_int() && matches!(ta.as_slice(), [x] if x.is_int())
+                        && matches!(tr.rsplit("::").next().unwrap_or(tr), "Shl" | "Shr") => Some(t),
                     // (no impl written for these arguments, but one for others: a std type's own (`u32: Mul<u32>`),
                     // which zustc does not write out; not the other's)
                     None if self.assocs.iter().any(|a| a.name == name && a.trait_name == tr.rsplit("::").next().unwrap_or(tr)
