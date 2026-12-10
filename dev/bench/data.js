@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796937495610,
+  "lastUpdate": 1796937503184,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -423442,6 +423442,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/4b69763716df1ea49830b8e077424f5856e00621"
         },
         "date": 1796936483291,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6379,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "973645db01ecf8fbb14dc1d1479492d5af8177f6",
+          "message": "Support qualified Ord comparisons as function values (#1702)\n\n* Support qualified Ord comparisons as function values\n\n* Prove the comparison trait with the existing solver\n\n* Record the qualified comparison fixture output",
+          "timestamp": "2026-12-11T06:06:51+09:00",
+          "tree_id": "95432ad5436b6d5eaf548459a06f212f3f2c14da",
+          "url": "https://github.com/mizchi/zust/commit/973645db01ecf8fbb14dc1d1479492d5af8177f6"
+        },
+        "date": 1796937502352,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
