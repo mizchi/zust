@@ -11378,3 +11378,101 @@ fn part128_tuple_struct_constructors_as_struct_literal_fields() {
         ("enum E { V { f: fn(u8) -> Foo } }\nstruct Foo(u8);\nfn g() -> E { E::V { f: Foo } }\nfn h() -> u8 { let E::V { f } = g(); f(3).0 }\n", None, None),
     ]);
 }
+
+#[test]
+fn part129_panic_family_format_arguments_at_their_place() {
+    // (the arguments of `panic!` / `unreachable!` / `todo!` / `assert!`'s message are checked as `format!`'s, at their own
+    // place: on main a method or name error in them was at the file's start (1:4, 1:2). As rustc 1.97)
+    part118_cases(&[
+        ("struct S;\nfn f() {\n    panic!(\"{}\", S);\n}\n", Some((3, "doesn't implement `Display`")), Some((3, "doesn't implement `Display`"))),
+        ("fn f(x: u8) {\n    if x > 1 {\n        unreachable!(\"{}\", x.foo());\n    }\n}\n", Some((3, "no method `foo` on type `u8`")), Some((3, "no method `foo` on type `u8`"))),
+        ("fn f() {\n    let v = 1;\n    assert!(v == 1, \"{}\", undefined_name);\n}\n", Some((3, "cannot find value `undefined_name`")), Some((3, "cannot find value `undefined_name`"))),
+        ("fn f(x: u8) {\n    todo!(\"{} {}\", x, x);\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part129_try_operands_without_an_output_type_and_borrows_returned_through_them() {
+    // (`Err(e)?` / `None?` give no type to what the `?` produces: `()` where nothing else does, as rustc's fallback, not
+    // "type annotations needed". And the error a `?` returns is checked as a returned value: a borrow of a local is
+    // E0515 at the `?`. As rustc 1.97)
+    part118_cases(&[
+        ("fn f() {\n    let _c = || -> Result<(), ()> { Err(())?; Ok(()) };\n}\n", None, None),
+        ("fn f() -> Option<u8> {\n    None?;\n    Some(1)\n}\n", None, None),
+        ("fn f() -> Option<u8> {\n    let v: u8 = None?;\n    Some(v)\n}\n", None, None),
+        ("fn f(s: String) -> Result<(), &'static str> {\n    let b = s.as_str();\n    Err(b)?;\n    Ok(())\n}\n", Some((3, "(E0515)")), Some((3, "(E0515)"))),
+        ("fn f<'a>(r: Result<u8, &'a str>) -> Result<u8, &'a str> {\n    let v = r?;\n    Ok(v)\n}\n", None, None),
+        ("fn f() -> Result<(), &'static String> {\n    let s = String::new();\n    Err(&s)?;\n    Ok(())\n}\n", Some((3, "(E0515)")), Some((3, "(E0515)"))),
+    ]);
+}
+
+#[test]
+fn part129_projections_of_traits_nothing_implements_and_earliest_import_errors() {
+    // (`<u8 as Tr>::A` of a trait of the program's that no impl implements: E0277 at the projection, not "cannot find
+    // associated type". And of two unresolved imports the earlier one is reported. As rustc 1.97)
+    part118_cases(&[
+        ("trait Tr { type A; }\nfn f(_: <u8 as Tr>::A) {}\n", Some((2, "the trait bound `u8: Tr` is not satisfied (E0277)")), Some((2, "the trait bound `u8: Tr` is not satisfied (E0277)"))),
+        ("trait Tr { type A; }\nimpl Tr for u8 { type A = u16; }\nfn f(x: <u8 as Tr>::A) -> u16 { x }\n", None, None),
+        ("use bar::Foo;\nmod bar {\n    use Foo;\n}\n", Some((1, "unresolved import `bar::Foo` (E0432)")), Some((1, "unresolved import `bar::Foo` (E0432)"))),
+    ]);
+}
+
+#[test]
+fn part129_hash_map_iterators_and_string_parse_error_through_imports() {
+    // (`use std::collections::hash_map::Keys;` and its siblings, and `std::string::ParseError` (Infallible): std's types
+    // by those paths and through imports, not "cannot find type". As rustc 1.97)
+    part118_cases(&[
+        ("use std::collections::hash_map::{Values, ValuesMut, IterMut, Drain};\nuse std::collections::HashMap;\nfn a<'a>(m: &'a HashMap<u8, i32>) -> Values<'a, u8, i32> { m.values() }\nfn b<'a>(m: &'a mut HashMap<u8, i32>) -> ValuesMut<'a, u8, i32> { m.values_mut() }\nfn c<'a>(m: &'a mut HashMap<u8, i32>) -> IterMut<'a, u8, i32> { m.iter_mut() }\nfn d<'a>(m: &'a mut HashMap<u8, i32>) -> Drain<'a, u8, i32> { m.drain() }\n", None, None),
+        ("use std::collections::hash_map::Keys;\nuse std::collections::HashMap;\nfn f(m: &HashMap<u8, u8>) -> u32 {\n    let k: Keys<u8, u8> = m.keys();\n    k\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("use std::string::ParseError;\nfn f() -> Result<(), ParseError> { Ok(()) }\nfn g() -> Result<(), std::string::ParseError> { f() }\n", None, None),
+        ("use std::collections::hash_map::Iter;\nuse std::collections::HashMap;\nfn g<'a>(m: &'a HashMap<u8, u8>) -> Iter<'a, u8, u8> { m.iter() }\nfn h<'a>(v: &'a [u8]) -> std::slice::Iter<'a, u8> { v.iter() }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part129_non_exhaustive_matches_after_the_body_type_check() {
+    // (rustc checks a match's patterns only in a body without type errors, and does not borrow-check a body whose
+    // patterns are not exhaustive: an arm's E0308 comes before the E0004, the E0004 before a borrow error. As rustc 1.97)
+    part118_cases(&[
+        ("fn f(x: i32) {\n    match x {\n        1 => { let _v: &bool = &42; }\n    };\n}\n", Some((3, "expected `&bool`, found `&i32`")), Some((3, "expected `&bool`, found `&i32`"))),
+        ("fn f(x: Option<u8>) -> u8 {\n    match x {\n        Some(v) => v,\n    }\n}\n", Some((2, "`Option::None` not covered (E0004)")), Some((2, "`Option::None` not covered (E0004)"))),
+        ("fn f(v: &mut Vec<u8>) {\n    let r = &v[0];\n    match v.len() { 0 => {} }\n    v.push(*r);\n}\n", Some((3, "not covered (E0004)")), Some((3, "not covered (E0004)"))),
+    ]);
+}
+
+#[test]
+fn part129_dyn_sized_is_not_dyn_compatible() {
+    // (`dyn Sized` in a fn's signature, written or through an alias: E0038 at the fn. As rustc 1.97)
+    part118_cases(&[
+        ("fn f(_: &dyn Sized) {}\n", Some((1, "the trait `Sized` is not dyn compatible (E0038)")), Some((1, "the trait `Sized` is not dyn compatible (E0038)"))),
+        ("type A = dyn Sized;\nfn g(_: Box<A>) {}\n", Some((2, "the trait `Sized` is not dyn compatible (E0038)")), Some((2, "the trait `Sized` is not dyn compatible (E0038)"))),
+    ]);
+}
+
+#[test]
+fn part129_blanket_mut_self_methods_through_mut_references_to_references() {
+    // (`z.use_mut()` with `z: &mut &str` of `impl<T> Fake for T { fn use_mut(&mut self) }`: Self is the `&str`, the
+    // receiver z itself, as rustc's probe matches `&mut Self` with the receiver's type; on main Self was the str behind
+    // it ("expected `&mut str`, found `&str`", or E0596 behind `&`). As rustc 1.97)
+    part118_cases(&[
+        ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T> Fake for T {}\nfn f() {\n    let mut x = \"foo\";\n    let z = &mut x;\n    z.use_mut();\n}\n", None, None),
+        ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T> Fake for T {}\nfn f() {\n    let mut x = \"foo\";\n    let y = &mut x;\n    let z = &mut x;\n    z.use_mut();\n    y.use_mut();\n}\n", Some((6, "cannot use `x` because it was mutably borrowed")), Some((6, "cannot use `x` because it was mutably borrowed"))),
+        ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T> Fake for T {}\nfn f(v: Vec<u8>) {\n    let mut w: &Vec<u8> = &v;\n    let q = &mut w;\n    q.use_mut();\n}\n", None, None),
+        ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T: ?Sized> Fake for T {}\nfn f() {\n    let mut x: &[u8] = &[1];\n    let z = &mut x;\n    z.use_mut();\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part129_qualified_constant_patterns_and_null_pointer_pointees() {
+    // (`<() as Foo>::C` as a pattern: the constant's type for the scrutinee's inference, of any type a constant pattern
+    // can have (on main a literal `3` matched with it was an i32, and an `Option` one "literal patterns need an
+    // integer"). And `ptr::null()` without a turbofish: the pointee from its use. As rustc 1.97)
+    part118_cases(&[
+        ("trait Foo { const C: Option<u8>; }\nimpl Foo for () { const C: Option<u8> = Some(3); }\nfn f() -> bool {\n    let a = Some(3);\n    match a { <() as Foo>::C => true, _ => false }\n}\n", None, None),
+        ("trait Foo { const C: u64; }\nimpl Foo for () { const C: u64 = 3; }\nfn f() {\n    let a = 3;\n    match a { <() as Foo>::C => {}, _ => {} }\n    let _: u32 = a;\n}\n", Some((6, "expected `u32`, found `u64`")), Some((6, "expected `u32`, found `u64`"))),
+        ("#[derive(Clone, Copy)]\nstruct Zst;\nfn f() -> Zst {\n    unsafe { *std::ptr::null() }\n}\n", None, None),
+        ("fn f() {\n    let q = std::ptr::null();\n    let _: *const u32 = q;\n}\n", None, None),
+        ("fn f() -> u8 {\n    let p = std::ptr::null_mut();\n    let _: *mut u8 = p;\n    0\n}\n", None, None),
+    ]);
+}
+

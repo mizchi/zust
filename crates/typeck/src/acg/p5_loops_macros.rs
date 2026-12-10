@@ -1998,7 +1998,7 @@ impl Cx<'_> {
                     };
                     if !args.is_empty() && lit.is_none() {
                         if self.prog.index.contains_key("__exr_panic_fmt") {
-                            let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span::default()));
+                            let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
                             let (s, st) = self.expr(e, None)?;
                             if let Some(s) = s {
                                 let pre = if head.is_empty() { String::new() } else { format!("{head}: ") };
@@ -2619,6 +2619,32 @@ impl Cx<'_> {
         self.prog.instantiate(base, args).ok().map(Ty::Struct)
     }
 
+    /// `None?` / `Err(e)?` whose output nothing decides: rustc's `?` is a `match` whose other arm returns, so the output
+    /// is a diverging variable that falls back to `()` (cannot-infer-closure's `Err(a)?;`). `None` gets an `Option` of
+    /// the expected type, what inference found, or `()`; `Err(..)` has adt_value fill only the output it left open
+    fn try_fallback_hint(&mut self, operand: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        let operand = strip_paren(operand);
+        match operand {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "None" && p.segs[0].args.is_empty() && self.lookup("None").is_none() => {
+                let base = *self.prog.struct_index.get("Option")?;
+                let known = |t: Ty| !self.prog.has_param(t) && !has_hole(self.prog, t);
+                if let Some(&t @ Ty::Struct(id)) = self.lets.get(&(operand as *const Expr as usize))
+                    && self.prog.base_of(id) == base
+                    && known(t)
+                {
+                    return Some(t);
+                }
+                let out = expected.filter(|&t| known(t)).unwrap_or(Ty::Unit);
+                self.prog.instantiate(base, vec![out]).ok().map(Ty::Struct)
+            }
+            Expr::Call(f, args) if args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "Err" && s.args.is_empty())) => {
+                self.try_ok_fallback = true;
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// `e?`: returns None for an Option, or converts a Result's error to the enclosing return type.
     pub(crate) fn try_(&mut self, t: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
@@ -2644,8 +2670,13 @@ impl Cx<'_> {
             let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
             return self.expr(expression, Some(output));
         }
-        let operand_hint = self.try_operand_hint(texpr, expected);
-        let Some(place) = self.scrutinee_as(texpr, operand_hint)? else {
+        let operand_hint = match self.try_operand_hint(texpr, expected) {
+            None => self.try_fallback_hint(texpr, expected),
+            h => h,
+        };
+        let place = self.scrutinee_as(texpr, operand_hint);
+        self.try_ok_fallback = false;
+        let Some(place) = place? else {
             return Ok((None, Ty::Never));
         };
         // `?` moves the contents out (Ok / Some value or Err value), so the temporary (or variable) is no longer dropped
@@ -2799,6 +2830,14 @@ impl Cx<'_> {
             inner = Ty::Struct(w);
         }
         let _ = inner;
+        // (the error goes back: what it borrows is returned, E0515 of `Err(&s[..])?` (issue-67765-async-diagnostic).
+        // Only when the `Ok` side holds no reference, so that each loan of the operand is the error's)
+        if family == "Result" && self.bk_on() {
+            let (_, ety, _) = self.prog.structs[inst as usize].variants[err_vi].fields[0];
+            if !super::borrowck::has_refs(self.prog, oty, 0) && super::borrowck::has_refs(self.prog, ety, 0) {
+                self.bk_ret(texpr);
+            }
+        }
         self.bk_cap_escape();
         self.drop_for_exit(0, 0);
         self.emit_return(Some(a));

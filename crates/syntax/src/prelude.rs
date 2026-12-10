@@ -2765,6 +2765,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
     }
+    // (`string::ParseError` as a type: std's alias of Infallible, what `String::from_str` fails with)
+    if sc.has("string::") && sc.has("ParseError") {
+        need.insert("Infallible");
+    }
     // (`string::Drain<'a>` as a type: the prelude's StrDrain, what `String::drain` gives)
     if sc.has("string::") && sc.has("Drain") {
         need.extend(["StrDrain", "String", "drain", "Iterator", "next"]);

@@ -2838,7 +2838,10 @@ impl Cx<'_> {
             let str_self = matches!(bsig.params.first(), Some(Ty::Ref(m, Ty::Param(k)))
                 if (!m || matches!(pt, Some(Ty::Ref(true, _))))
                     && prog.fn_maybe_unsized.get(&bid).is_some_and(|gs| gs.contains(&(*k as usize))));
-            let extra = |t: Ty| (scalar(t) || matches!(t, Ty::Unit | Ty::Box(_)) || (t == Ty::Str && str_self)) && holds(t);
+            // (a `&mut self` method through a `&mut` of a reference, `z.use_mut()` with `z: &mut &str`: rustc's probe
+            // matches `&mut Self` with the receiver's type as it is, Self the reference (not the str behind it))
+            let ref_self = matches!(bsig.params.first(), Some(Ty::Ref(true, Ty::Param(_)))) && matches!(pt, Some(Ty::Ref(true, Ty::Ref(..))));
+            let extra = |t: Ty| (scalar(t) || matches!(t, Ty::Unit | Ty::Box(_)) || (t == Ty::Str && str_self) || (ref_self && matches!(t, Ty::Ref(..)))) && holds(t);
             let to_prim = matches!(pt, Some(Ty::Ref(_, i)) if extra(*i));
             // (not a `&str` / `&mut str` the impl's bounds do not hold of when str has an impl of its own, zeroize's
             // `impl Zeroize for str` beside `impl<Z: DefaultIsZeroes> Zeroize for Z`: rustc's probe goes on to the str)

@@ -8210,6 +8210,12 @@ fn dyn_in_signature(prog: &Program, src: &str, items: &[SrcItem]) -> Option<Stri
             // (the principal trait: `dyn Tr<u8> + Send`'s `Tr`)
             let tr = d.split('+').map(str::trim).find(|b| !matches!(*b, "Send" | "Sync" | "Unpin") && !b.starts_with('\'')).unwrap_or("");
             let tr = tr.split('<').next().unwrap_or("").trim();
+            // (`dyn Sized`: Sized itself, never dyn compatible)
+            if matches!(tr, "Sized" | "std::marker::Sized" | "core::marker::Sized") && !prog.traits.contains_key(tr) {
+                let it = &items[ii as usize];
+                let past = src[it.start..it.end].lines().take_while(|l| { let l = l.trim_start(); l.starts_with('#') || l.starts_with("//") }).count();
+                return Some(format!("{}:1: the trait `Sized` is not dyn compatible (E0038)", it.line + past));
+            }
             // (a trait the program knows; dyn_incompatible reads the methods of the program's own ones)
             if !prog.traits.contains_key(tr) || crate::ast_summary::parse_fn_bound(tr).is_some() {
                 continue;
@@ -11850,11 +11856,15 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String])
             .nth(1)
             .is_some()
     };
-    if let Some((line, f)) = firsts.into_iter().find(|(_, f)| !defined.contains(f) && !(globbed && elsewhere(f))) {
-        return Some(format!("{line}:1: unresolved import `{f}` (E0432)"));
-    }
+    // (the earlier of the two kinds: `use bar::Foo;` at the top and, in `mod bar`, a 2015 `use Foo;` of it, a cycle
+    // rustc reports at the first, issue-32833)
+    let first_err = firsts.into_iter().find(|(_, f)| !defined.contains(f) && !(globbed && elsewhere(f)));
+    let first_msg = |(line, f): (usize, String)| format!("{line}:1: unresolved import `{f}` (E0432)");
     // (`use m::f` with an inline `mod m { .. }` that defines no `f`)
     for (line, m, f) in seconds {
+        if first_err.as_ref().is_some_and(|(l, _)| *l <= line) {
+            continue;
+        }
         let pat = format!("mod {m} {{");
         let Some(at) = src.match_indices(pat.as_str()).map(|(i, _)| i).find(|&i| i == 0 || !is_id(b[i - 1])) else { continue };
         let open = at + pat.len();
@@ -11892,7 +11902,7 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String])
             return Some(format!("{line}:1: unresolved import `{m}::{f}` (E0432)"));
         }
     }
-    None
+    first_err.map(first_msg)
 }
 
 /// std's items behind a library feature (rustc 1.100): the path as `std::..` (`core::..` reads the same), the feature, and
