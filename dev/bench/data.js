@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796894650102,
+  "lastUpdate": 1796894658211,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -339466,6 +339466,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.857,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "07b9e79160ddaa23dfd9410d5cc45d8f069ee90e",
+          "message": "zago check: keep what a check found clean for the next check (#1659)\n\nzago check checked every crate, the dependencies included, each time: its\nonly memory of earlier checks was in a Session's memory, which a process\nof its own loses. Now a crate the check found no error in keeps the\nfingerprint it was checked at (<name>.chk, the same fingerprint as a\nbuild's <name>.fp) and the marks of the functions it checked\n(<name>.check-cache, beside the build's <name>.cache, which a check reads\nbut does not write: a build keeps only the entries it used, so one shared\nfile would lose each other's). The next check skips a crate whose\nfingerprint is the same, and checks only the changed functions of the\nothers. A check that stops at an error keeps the marks it did not use, so\nthe edit that fixes it finds them. An editor's check (types recorded,\nonly some crates, unsaved texts) is as before.\n\nOn the derive app (serde, 8 crates): a check with nothing edited takes\n0.04 s instead of 13 s, one after an edit of main 1.3 s instead of 5 s,\nand one after the error is fixed 0.04 s.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T18:00:48+09:00",
+          "tree_id": "8211a808dd3c66cfbd765fc10994ea24ea31c23c",
+          "url": "https://github.com/mizchi/zust/commit/07b9e79160ddaa23dfd9410d5cc45d8f069ee90e"
+        },
+        "date": 1796894656962,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 77.419,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88.889,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.105,
             "unit": "%"
           }
         ]
