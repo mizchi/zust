@@ -4210,6 +4210,22 @@ impl Session {
                 let Ok(st) = prog.resolve_g(st, &gn) else { continue };
                 let rigid: Vec<Ty> = sm.impl_generics.iter().enumerate().map(|(k, (g, bs))| Ty::Struct(prog.placeholder(u32::MAX - ii as u32, k as u32, g, bs))).collect();
                 let (st, v) = (prog.subst(st, &rigid), prog.subst(v, &rigid));
+                let parameters = prog.trait_parameters(&tr);
+                let declaration = if parameters.is_empty() {
+                    None
+                } else {
+                    let Some(mut args) = sm.impl_trait_args.iter().map(|syn| {
+                        prog.resolve_g(syn, &gn).ok().map(|ty| prog.subst(ty, &rigid))
+                    }).collect::<Option<Vec<_>>>() else { continue };
+                    if prog.fill_trait_type_defaults(&tr, st, &mut args).is_err() || args.len() != parameters.len() {
+                        continue;
+                    }
+                    args.push(st);
+                    let mut names: Vec<_> = parameters.iter().map(String::as_str).collect();
+                    names.push("Self");
+                    Some((names, args))
+                };
+                let (names, args) = declaration.as_ref().map_or((&["Self"][..], std::slice::from_ref(&st)), |(n, a)| (n.as_slice(), a.as_slice()));
                 // (the definition's line: the member item that defines it. Looked for only for an error: a search of
                 // every item for each definition was quadratic in a program of many impls)
                 let line = || {
@@ -4228,13 +4244,14 @@ impl Session {
                     {
                         continue;
                     }
-                    match prog.tdb.assoc_bound(&prog, v, b, st) {
+                    match prog.tdb.assoc_bound(&prog, v, b, (names, args), (&gn, &rigid)) {
                         (_, Some((proj, got, want))) => {
                             return Err(format!("{}:1: type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", line(), prog.tn(want).replace('#', ""), prog.tn(got).replace('#', "")));
                         }
                         (crate::traits::Ans::No, None) => {
                             let tn = crate::traits::display_ty(&prog, v);
-                            return Err(format!("{}:1: {} (E0277)", line(), crate::traits::not_held(&tn, b)));
+                            let bound = declaration.as_ref().and_then(|_| crate::traits::instantiate_bound(&prog, b, names, args));
+                            return Err(format!("{}:1: {} (E0277)", line(), crate::traits::not_held(&tn, bound.as_deref().unwrap_or(b))));
                         }
                         _ => {}
                     }

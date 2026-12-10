@@ -7425,6 +7425,10 @@ impl Program {
         Ok(())
     }
 
+    pub fn trait_parameters(&self, name: &str) -> &[String] {
+        self.trait_params.get(name).map_or(&[], Vec::as_slice)
+    }
+
     /// Whether alias n's type parameters from the k-th on all have defaults (a use may give only the first k)
     pub fn alias_fills(&self, n: &str, k: usize) -> bool {
         self.alias_defaults.get(n).is_some_and(|ds| k < ds.len() && ds[k..].iter().all(Option::is_some))

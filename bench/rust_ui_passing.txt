@@ -1932,6 +1932,7 @@ compile-fail	const-generics/associated-const-bindings/const-bound-to-assoc-ty-99
 compile-fail	const-generics/associated-const-bindings/issue-105330.rs
 compile-fail	const-generics/associated-const-bindings/mismatched-types-with-generic-in-ace-no-feature-gate.rs
 compile-fail	const-generics/associated-const-bindings/unconstrained_impl_param.rs
+compile-fail	const-generics/associated-type-bound-fail.rs
 check-pass	const-generics/associated-type-bound.rs
 check-pass	const-generics/backcompat/unevaluated-consts.rs
 compile-fail	const-generics/bad-const-generic-exprs.rs
