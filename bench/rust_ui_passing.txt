@@ -4084,6 +4084,7 @@ check-pass	impl-trait/in-trait/early.rs
 compile-fail	impl-trait/in-trait/ensure-rpitits-are-created-before-freezing.rs
 check-pass	impl-trait/in-trait/expeced-refree-to-map-to-reearlybound-ice-108580.rs
 compile-fail	impl-trait/in-trait/gat-outlives.rs
+compile-fail	impl-trait/in-trait/generics-mismatch.rs
 check-pass	impl-trait/in-trait/issue-102301.rs
 check-pass	impl-trait/in-trait/late-bound-in-object-assocty.rs
 check-pass	impl-trait/in-trait/lifetime-in-associated-trait-bound.rs
@@ -9292,6 +9293,7 @@ compile-fail	traits/impl-1.rs
 run-pass	traits/impl-2.rs
 compile-fail	traits/impl-bounds-checking.rs
 compile-fail	traits/impl-can-not-have-untraitful-items.rs
+compile-fail	traits/impl-different-num-params.rs
 check-pass	traits/impl-evaluation-order.rs
 compile-fail	traits/impl-for-module.rs
 run-pass	traits/impl-implicit-trait.rs
@@ -9495,6 +9497,7 @@ check-pass	traits/stack-error-order-dependence.rs
 compile-fail	traits/static-method-generic-inference.rs
 run-pass	traits/static-method-overwriting.rs
 run-pass	traits/static-outlives-a-where-clause.rs
+compile-fail	traits/staticness-mismatch.rs
 compile-fail	traits/suggest-dereferences/deref-argument.rs
 compile-fail	traits/suggest-dereferences/invalid-suggest-deref-issue-127590.rs
 compile-fail	traits/suggest-dereferences/issue-39029.rs
@@ -9518,6 +9521,7 @@ run-pass	traits/trait-implementation-for-primitive-type-5280.rs
 run-pass	traits/trait-implementation-for-usize-5321.rs
 check-pass	traits/trait-implementation-generic-access-6898.rs
 run-pass	traits/trait-implementation-restriction-5988.rs
+compile-fail	traits/trait-method-signature-mismatch.rs
 compile-fail	traits/trait-object-destructure.rs
 check-pass	traits/trait-object-lifetime-bounds-57156.rs
 run-pass	traits/trait-object-lifetime-bounds-7563.rs

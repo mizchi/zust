@@ -4708,6 +4708,24 @@ fn elided_lifetimes_and_foreign_bodies() {
 }
 
 #[test]
+fn impl_method_arity_is_checked_on_the_implementation() {
+    let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let invalid = [
+        ("trait A { fn a(&self, x: u8); }\nimpl A for i32 {\n    fn a(\n        &self,\n    ) {}\n}\nfn main() {}", 4, "E0050"),
+        ("trait A { fn a(); }\nimpl A for i32 {\n    fn a(&self) {}\n}\nfn main() {}", 3, "E0185"),
+        ("trait A { fn a(&self); }\nimpl A for &i32 {\n    fn a() {}\n}\nfn main() {}", 3, "E0186"),
+        ("trait A { fn a(&self) -> impl Sized; }\nimpl A for i32 {\n    fn a<T>(&self) {}\n}\nfn main() {}", 3, "E0049"),
+        ("trait A { fn a<const N: usize>(); }\nimpl A for i32 {\n    fn a() {}\n}\nfn main() {}", 3, "E0049"),
+    ];
+    for (source, line, code) in invalid {
+        let diagnostics = check(source);
+        assert!(diagnostics.first().is_some_and(|d| d.line == line && d.msg.contains(code)), "{source}\n{diagnostics:?}");
+    }
+    let valid = "trait A { fn a<T, const N: usize>(&self, x: T); }\nimpl A for &i32 {\n    fn a<U, const M: usize>(&self, _: U) {}\n}\nfn main() {}";
+    assert!(check(valid).is_empty());
+}
+
+#[test]
 fn type_parameter_counts_against_the_trait() {
     // (E0049, at the impl's method as rustc 1.100)
     let first = |src: &str| {

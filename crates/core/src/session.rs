@@ -14088,6 +14088,9 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
         j += 1;
     }
     let close = close?;
+    if part == "parameters" {
+        return toks.get(params.first().map_or(k, |&(start, _)| start)).map(|t| t.1);
+    }
     if part == "r" {
         let a = (close + 2 < toks.len() && tk(close + 1) == "-" && tk(close + 2) == ">").then_some(close + 3)?;
         return toks.get(a).map(|t| t.1);
