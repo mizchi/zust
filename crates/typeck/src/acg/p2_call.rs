@@ -7846,6 +7846,28 @@ impl Cx<'_> {
         }
     }
 
+    /// A bound `X: Iterator<Item = &T>` whose X yields no reference (`it.cloned()` of an iterator of u8): rustc's
+    /// E0271 (the projection's type differs), where the T it leaves unsolved would be an inference failure
+    fn ref_item_mismatch(&self, sig: &FnSig, sol: &[Option<Ty>]) -> Option<String> {
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        for (g, (_, bounds)) in sig.generics.iter().enumerate() {
+            let Some(gt) = sol[g].filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) else { continue };
+            for b in bounds.iter().filter(|b| b.trim_start().starts_with("Iterator")) {
+                for (name, want) in assoc_constraints(b) {
+                    if name != "Item" || !matches!(self.prog.resolve_g(&want, &names), Ok(Ty::Ref(..))) {
+                        continue;
+                    }
+                    let Some(item) = self.prog.assoc_of(gt, "Item") else { continue };
+                    if !matches!(item, Ty::Ref(..)) && !self.prog.has_param(item) && !has_hole(self.prog, item) {
+                        let (x, i) = (self.prog.tn(gt), self.prog.tn(item));
+                        return Some(format!("expected `{x}` to be an iterator that yields `&_`, but it yields `{i}` (E0271)"));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn resolve_call(&mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp) -> R<(u32, FnSig)> {
         let sig = self.prog.sigs[id as usize].clone();
         if !sig.is_generic() {
@@ -7928,6 +7950,9 @@ impl Cx<'_> {
             if let Some(i) = sol.iter().position(|s| s.is_some_and(|t| has_hole(self.prog, t))) {
                 return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[i].0));
             }
+        }
+        if let Some(e) = self.ref_item_mismatch(&sig, &sol) {
+            return err(span, e);
         }
         let Some(args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
             let i = sol.iter().position(|s| s.is_none()).unwrap();

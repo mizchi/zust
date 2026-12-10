@@ -11275,3 +11275,34 @@ fn part127_try_into_strings() {
         ("fn f(s: String) {\n    if s == \"a\".into() {}\n}\n", Some((2, "type annotations needed")), Some((2, "type annotations needed"))),
     ]);
 }
+
+#[test]
+fn part127_errors_in_local_macro_expansions() {
+    // (an error on a token of a local `macro_rules!` body is at the body; on an argument's token (an `expr`
+    // fragment, an unresolved name, a method's name) at the call. A moved `ident` fragment is at the body's use,
+    // a moved `expr` fragment at the argument. Each as rustc 1.97)
+    part118_cases(&[
+        ("macro_rules! m {\n    ($e:expr) => { let _x: u8 = $e.len(); };\n}\nfn f(s: &str) {\n    m!(s);\n}\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("macro_rules! m {\n    ($e:expr) => { let _x = $e; };\n}\nfn f() {\n    m!(nope);\n}\n", Some((5, "cannot find value `nope`")), Some((5, "cannot find value `nope`"))),
+        ("macro_rules! m {\n    () => { let _x = nope; };\n}\nfn f() {\n    m!();\n}\n", Some((2, "cannot find value `nope`")), Some((2, "cannot find value `nope`"))),
+        ("struct S;\nmacro_rules! m {\n    ($a:expr) => { let _ = $a + 1; };\n}\nfn f(s: S) {\n    m!(s);\n}\n", Some((3, "cannot add")), Some((3, "cannot add"))),
+        ("macro_rules! m {\n    ($e:expr) => {{ let a = $e; let b = $e; (a, b) }};\n}\nfn f(s: String) {\n    let _ = m!(s);\n}\n", Some((5, "use of moved value")), Some((5, "use of moved value"))),
+        ("macro_rules! m {\n    ($e:expr, $id:ident) => { $e.$id() };\n}\nfn f(s: u8) {\n    m!(s, nope);\n}\n", Some((5, "`nope`")), Some((5, "`nope`"))),
+        ("macro_rules! m {\n    ($e:ident) => { drop($e); drop($e); };\n}\nfn f(s: String) {\n    m!(s);\n}\n", Some((2, "use of moved value")), Some((2, "use of moved value"))),
+        ("macro_rules! m {\n    ($e:expr) => { let _x: usize = $e.len(); };\n}\nfn f(s: &str) {\n    m!(s);\n}\n", None, None),
+        ("macro_rules! m {\n    ($e:expr) => { let _x: u8 = $e; };\n}\nfn f() {\n    m!(\"a\");\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+    ]);
+}
+
+#[test]
+fn part127_ref_item_bounds_of_iterators_yielding_values() {
+    // (`it.cloned()` / `it.copied()` need `Item = &T`: of an iterator that yields values (a Vec's into_iter, a
+    // range) it is E0271 at the call; on main the first two were accepted and the third "cannot infer". As rustc 1.97)
+    part118_cases(&[
+        ("fn f(v: Vec<u8>) -> Vec<u8> {\n    v.into_iter()\n        .cloned()\n        .collect()\n}\n", Some((3, "to be an iterator that yields `&_`, but it yields `u8`")), Some((3, "to be an iterator that yields `&_`, but it yields `u8`"))),
+        ("fn f(v: Vec<u32>) -> u32 {\n    v.into_iter().copied().sum()\n}\n", Some((2, "to be an iterator that yields `&_`, but it yields `u32`")), Some((2, "to be an iterator that yields `&_`, but it yields `u32`"))),
+        ("fn f() -> Vec<i32> {\n    (0..3).cloned().collect()\n}\n", Some((2, "to be an iterator that yields `&_`")), Some((2, "to be an iterator that yields `&_`"))),
+        ("fn f(v: &[u8]) -> Vec<u8> { v.iter().cloned().collect() }\n", None, None),
+        ("fn f(v: &[u32]) -> u32 { v.iter().copied().sum() }\n", None, None),
+    ]);
+}

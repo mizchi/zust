@@ -1137,6 +1137,9 @@ pub struct Session {
     /// Whether the caller looked for that in the whole crate as written (a crate of one file, SrcMap::cfg_err), so the
     /// next analyze need not look again in what it is given, the same file configured (cfg_err None: none found)
     pub cfg_checked: bool,
+    /// The file of a crate of one file `zustc check` read: E0601 is at the end of its last item as written, before
+    /// `cfg` and the macros' expansion took items away or added them (read again for that error only)
+    pub root_file: Option<std::path::PathBuf>,
     /// In a `check`: its analysis adds const_check_item
     checking: bool,
     /// In a check of a source with `macro_rules!` macros of its own: the key of the text its analysis read, for the
@@ -1209,7 +1212,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1408,7 +1411,7 @@ impl Session {
         // (ファイルから読んだもの (load_crate) は読むときに cfg を評価してある)
         let stripped;
         // (as written, before `cfg` takes items away: E0601's position is the end of the last item, even one taken away)
-        let written = src0;
+        let as_written = src0;
         let src0 = if self.ctx.map.inputs.is_empty() {
             if let Some(error) = crate::lexer::raw_string_delimiter_error(src0, self.edition()) {
                 return Err(error);
@@ -2966,7 +2969,17 @@ impl Session {
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
                     } else if e == "no `main` function" {
-                        no_main_at(written, self.ctx.own_lines as usize, &e)
+                        // (a crate of one file is configured, and its macros expanded, before it gets here: the file
+                        // as written)
+                        let root = match self.ctx.map.inputs.as_slice() {
+                            [one] => Some(one),
+                            [] => self.root_file.as_ref(),
+                            _ => None,
+                        };
+                        match root.and_then(|p| std::fs::read_to_string(p).ok()) {
+                            Some(root) => no_main_at(&root, 0, &e),
+                            None => no_main_at(as_written, self.ctx.own_lines as usize, &e),
+                        }
                     } else {
                         name_line(&e, &src, &items)
                     }
@@ -8445,10 +8458,9 @@ fn has_restricted_visibility(src: &str) -> bool {
     })
 }
 
-/// Resolve the implicit reference to `main` in the root's value namespace.
-#[cold]
 /// E0601 at the end of the crate's last item, as rustc: just past the last token of the program's own source (not a
 /// comment after it)
+#[cold]
 fn no_main_at(src0: &str, own_lines: usize, e: &str) -> String {
     let own = if own_lines == 0 { src0 } else { src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(end, _)| &src0[..end]) };
     let Some(&(_, _, end)) = crate::lexer::tokenize(own.as_bytes()).last() else { return e.to_owned() };
@@ -8457,6 +8469,8 @@ fn no_main_at(src0: &str, own_lines: usize, e: &str) -> String {
     format!("{line}:{col}: {e}")
 }
 
+/// Resolve the implicit reference to `main` in the root's value namespace.
+#[cold]
 fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], edition: u16) -> bool {
     if !src.contains("main") || !src.contains("::") {
         return false;
@@ -17021,7 +17035,8 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str, edition: u16) -> O
 /// called, zustc the text the expansion gives), a type zustc could not infer, and an unused `#[must_use]` value (rustc
 /// reports that at the call)
 fn place_in_expansion(text: &str, spans: &crate::macro_spans::MacroSpans, line: usize, col: usize, msg: &str) -> Option<(usize, usize)> {
-    if col <= 1 || msg.contains(" (found `") || msg.starts_with("cannot infer ") || msg.contains("that must be used") {
+    // (E0601 is at the end of the crate as written already: no_main_at)
+    if col <= 1 || msg.contains(" (found `") || msg.starts_with("cannot infer ") || msg.contains("that must be used") || msg.starts_with("no `main` function") {
         return None;
     }
     let start = match line {
