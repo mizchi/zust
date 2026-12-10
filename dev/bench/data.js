@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796893905018,
+  "lastUpdate": 1796894641995,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -175694,6 +175694,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 73.925,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "07b9e79160ddaa23dfd9410d5cc45d8f069ee90e",
+          "message": "zago check: keep what a check found clean for the next check (#1659)\n\nzago check checked every crate, the dependencies included, each time: its\nonly memory of earlier checks was in a Session's memory, which a process\nof its own loses. Now a crate the check found no error in keeps the\nfingerprint it was checked at (<name>.chk, the same fingerprint as a\nbuild's <name>.fp) and the marks of the functions it checked\n(<name>.check-cache, beside the build's <name>.cache, which a check reads\nbut does not write: a build keeps only the entries it used, so one shared\nfile would lose each other's). The next check skips a crate whose\nfingerprint is the same, and checks only the changed functions of the\nothers. A check that stops at an error keeps the marks it did not use, so\nthe edit that fixes it finds them. An editor's check (types recorded,\nonly some crates, unsaved texts) is as before.\n\nOn the derive app (serde, 8 crates): a check with nothing edited takes\n0.04 s instead of 13 s, one after an edit of main 1.3 s instead of 5 s,\nand one after the error is fixed 0.04 s.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T18:00:48+09:00",
+          "tree_id": "8211a808dd3c66cfbd765fc10994ea24ea31c23c",
+          "url": "https://github.com/mizchi/zust/commit/07b9e79160ddaa23dfd9410d5cc45d8f069ee90e"
+        },
+        "date": 1796894640342,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 141.881,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.727,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.68,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 45.41,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 31.309,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.385,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.094,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 810.851,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 643.43,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.664,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 69.541,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 207.968,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 63.812,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.01,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 628.128,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3998.894,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.891,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 97.397,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.359,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.825,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 98.026,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 154.284,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 34.693,
             "unit": "ms"
           }
         ]
