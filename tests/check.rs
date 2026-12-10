@@ -292,6 +292,28 @@ fn main() {}"#;
 }
 
 #[test]
+fn coherence_distinguishes_projected_arguments_on_the_same_nominal_type() {
+    let source = r#"trait Map<R> { type Output; }
+trait Target<R, V> {}
+struct S;
+struct Wrapper<T>(T);
+impl Map<u8> for S { type Output = u16; }
+impl Map<u16> for S { type Output = u32; }
+impl Target<u8, u16> for Wrapper<S> {}
+impl<T: Map<R>, R> Target<R, PROJECTED> for Wrapper<T> {}
+fn main() {}"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    for projection in ["T::Output", "<T as Map<R>>::Output"] {
+        let source = source.replace("PROJECTED", projection);
+        let errors = check(&source);
+        assert!(errors.iter().any(|d| d.line == 8 && d.msg.contains("E0119")), "{projection}: {errors:?}");
+        let disjoint = source.replace("impl Target<u8, u16>", "impl Target<u16, u16>");
+        let errors = check(&disjoint);
+        assert!(errors.is_empty(), "{projection}: {errors:?}");
+    }
+}
+
+#[test]
 fn callable_output_constrains_impl_parameter_when_input_is_a_projection() {
     let source = r#"
 trait Source { type Error; }

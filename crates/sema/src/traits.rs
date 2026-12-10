@@ -1734,6 +1734,20 @@ fn merge_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
     v
 }
 
+enum ProjectedOverlap {
+    Shared(Ty),
+    Disjoint,
+}
+
+impl ProjectedOverlap {
+    fn shared(self) -> Option<Ty> {
+        match self {
+            Self::Shared(ty) => Some(ty),
+            Self::Disjoint => None,
+        }
+    }
+}
+
 /// Two impls of one trait that surely conflict (E0119): (the later impl's item, the earlier's, the trait, the
 /// common instance of their self types when it is ground). `conflict_sound` of Coherence.lean: substitutions that
 /// make the heads equal (found by unification, and checked equal) under which the solver proves both impls' where
@@ -1781,8 +1795,8 @@ impl TraitDb {
                     }
                     let shared = match (a.exact, b.exact) {
                         (true, true) => self.both_apply(p, a, b),
-                        (true, false) => self.projected_overlap(p, b, a).map(Some),
-                        (false, true) => self.projected_overlap(p, a, b).map(Some),
+                        (true, false) => self.projected_overlap(p, b, a).and_then(ProjectedOverlap::shared).map(Some),
+                        (false, true) => self.projected_overlap(p, a, b).and_then(ProjectedOverlap::shared).map(Some),
                         (false, false) => None,
                     };
                     if let Some(g) = shared.filter(|_| read_all(a.item) && read_all(b.item)) {
@@ -1795,9 +1809,28 @@ impl TraitDb {
         None
     }
 
+    /// Can the solver disprove a syntactic overlap involving a projected trait argument?
+    pub fn projected_impls_are_disjoint(&self, p: &Program, tr: &str, earlier: usize, later: usize) -> bool {
+        if p.has_mods || !p.item_crate.is_empty() || self.overlap_projections.is_empty() {
+            return false;
+        }
+        let Some(clauses) = self.clauses.get(tr) else { return false };
+        let clause = |item| clauses.binary_search_by_key(&item, |c| c.item).ok().map(|index| &clauses[index]);
+        let (Some(a), Some(b)) = (clause(earlier), clause(later)) else { return false };
+        if unknowable_head(p, a) || unknowable_head(p, b) {
+            return false;
+        }
+        let result = match (a.exact, b.exact) {
+            (true, false) => self.projected_overlap(p, b, a),
+            (false, true) => self.projected_overlap(p, a, b),
+            _ => None,
+        };
+        matches!(result, Some(ProjectedOverlap::Disjoint))
+    }
+
     /// Use an exact concrete impl as a witness. Match its ordinary arguments before normalizing projections.
     #[cold]
-    fn projected_overlap(&self, p: &Program, projected: &Clause, concrete: &Clause) -> Option<Ty> {
+    fn projected_overlap(&self, p: &Program, projected: &Clause, concrete: &Clause) -> Option<ProjectedOverlap> {
         if concrete.n != 0 || !concrete.where_ok || !projected.where_ok || concrete.alias.is_some()
             || projected.alias.is_some() || concrete.head.is_some() || projected.head.is_some()
         {
@@ -1840,10 +1873,13 @@ impl TraitDb {
                 cx.isubst(pattern, &sol, 0)?
             };
             if value != actual {
+                if ground(p, value, 0) && matches!((head(p, value), head(p, actual)), (Some(a), Some(b)) if a != b) {
+                    return Some(ProjectedOverlap::Disjoint);
+                }
                 return None;
             }
         }
-        Some(subject)
+        Some(ProjectedOverlap::Shared(subject))
     }
 
     /// Some(common self type, when ground) when both impls surely apply to one goal (both `exact`, neither of an
