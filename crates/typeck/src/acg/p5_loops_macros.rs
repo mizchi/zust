@@ -3918,11 +3918,13 @@ impl Cx<'_> {
     #[cold]
     fn qualified_ord_value(&mut self, qualifier: &crate::parse::Ty, path: &Path, expected: Option<Ty>) -> Option<R<V>> {
         let [modules @ .., trait_name, member] = path.segs.as_slice() else { return None };
-        if trait_name.name != "Ord" || member.name != "cmp" || path.segs.iter().any(|segment| !segment.args.is_empty()) {
+        if trait_name.name != "Ord" || member.name != "cmp" || self.prog.user_traits.contains("Ord")
+            || path.segs.iter().any(|segment| !segment.args.is_empty())
+        {
             return None;
         }
         match modules {
-            [] if !self.prog.user_traits.contains("Ord") => {}
+            [] => {}
             [root, module] if matches!(root.name.as_str(), "std" | "core") && module.name == "cmp" => {}
             _ => return None,
         }
@@ -3943,7 +3945,7 @@ impl Cx<'_> {
                 return None;
             }
         }
-        if self.prog.maybe_unsized(ty) || !self.prog.implements(ty, "Ord") {
+        if self.prog.maybe_unsized(ty) || self.prog.tdb.holds(self.prog, ty, "Ord") != crate::traits::Ans::Yes {
             return None;
         }
         let mut helper = path_of("__exr_cmp_m");

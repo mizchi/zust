@@ -29,4 +29,6 @@ fn main() {
 
     let cmp: fn(&u8, &u8) -> Ordering = <u8 as std::cmp::Ord>::cmp;
     assert_eq!(cmp(&1, &2), Ordering::Less);
+    let cmp_unit: fn(&(), &()) -> Ordering = <() as Ord>::cmp;
+    assert_eq!(cmp_unit(&(), &()), Ordering::Equal);
 }
