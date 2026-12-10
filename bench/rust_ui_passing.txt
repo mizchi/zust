@@ -9552,6 +9552,7 @@ compile-fail	traits/trait-bound-mismatch-14853.rs
 compile-fail	traits/trait-impl-missing-method.rs
 compile-fail	traits/trait-impl-overflow-with-where-clause-20413.rs
 compile-fail	traits/trait-implementation-ambiguity-69602.rs
+compile-fail	traits/trait-implementation-for-non-local-types-67535.rs
 run-pass	traits/trait-implementation-for-primitive-type-5280.rs
 run-pass	traits/trait-implementation-for-usize-5321.rs
 check-pass	traits/trait-implementation-generic-access-6898.rs
