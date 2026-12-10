@@ -1971,6 +1971,8 @@ impl Cx<'_> {
         if !self.rg.on && !self.prog.adt_regions.is_empty() {
             self.rg_adt_on(self.prog.base_of(base));
         }
+        // (the `Err(..)` of `Err(..)?`, not a literal in its fields)
+        let try_fallback = std::mem::take(&mut self.try_ok_fallback);
         // (an unannotated `let`'s initializer (`let p = P(v);`): its expected type is only what inference found)
         let let_hint = std::mem::take(&mut self.bk.exp_hint);
         let hint_ann = if let_hint { self.bk.hint_ann_next.take() } else { None };
@@ -2097,6 +2099,15 @@ impl Cx<'_> {
                 // (the check again of a fn whose first stopped here: `!` for what nothing decides, see acg's compile)
                 None if crate::acg::infer_fallback() => {
                     let targs = sol.iter().map(|t| t.unwrap_or(Ty::Never)).collect();
+                    self.prog.instantiate(self.prog.base_of(base), targs).or_else(|e| err(span, e))?
+                }
+                // (`Err(e)?` whose output nothing decides: `()`, see try_fallback_hint)
+                None if try_fallback
+                    && sol.len() == 2
+                    && sol[1].is_some()
+                    && self.prog.struct_index.get("Result") == Some(&self.prog.base_of(base)) =>
+                {
+                    let targs = vec![sol[0].unwrap_or(Ty::Unit), sol[1].unwrap()];
                     self.prog.instantiate(self.prog.base_of(base), targs).or_else(|e| err(span, e))?
                 }
                 None => {

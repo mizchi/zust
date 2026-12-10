@@ -1219,6 +1219,8 @@ pub struct Program {
     pub impl_selfs: FxMap<(u32, String), Vec<(Ty, usize, Vec<(usize, String)>)>>,
     /// the traits the program declares (not the prelude's): a bound of one is checked by its impls
     pub user_traits: FxSet<String>,
+    /// the traits any impl implements, by name without arguments (`impl Tr for S {}`, also one zustc does not register)
+    pub impld_traits: FxSet<String>,
     /// The traits with an impl whose associated type is of a parameter that only the trait's arguments give, `impl<R>
     /// Acc<R> for Z { type Output = R; }` (typenum's PrivateInvert): `<T as Acc<X>>::Output` of a parameter T keeps X
     /// until T is known (resolve_with), and is never another trait's `Output` of the type (assoc_of_qualified)
@@ -3064,6 +3066,7 @@ impl Program {
             borrow_imported: false,
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
+            impld_traits: FxSet::default(),
             targ_traits: FxSet::default(),
             targ_traits_key: 0,
             tdb: Default::default(),
@@ -3638,6 +3641,9 @@ impl Program {
         for sm in &sums[..user.min(sums.len())] {
             if let Some(tr) = &sm.trait_decl {
                 p.user_traits.insert(tr.clone());
+            }
+            if let Some(tr) = &sm.impl_trait {
+                p.impld_traits.insert(tr.split('<').next().unwrap_or(tr).trim().to_string());
             }
         }
         // (and those with an associated type that the trait's arguments alone give, also known before: a projection
@@ -8986,6 +8992,15 @@ impl Program {
                 } else {
                     match self.assoc_of_qualified(bt, n, tr, std_impls) {
                         Some(t) => t,
+                        // (of a trait of the program's that nothing implements: E0277 at the trait's name in the item,
+                        // where rustc points at the projection (projection-as-union-type-error). Not when an impl is
+                        // there, which may lack the type (E0046) or have a self type zustc does not read)
+                        None if let Some(tr) = tr.filter(|tr| self.user_traits.contains(*tr) && !tr.contains('<'))
+                            && !self.impld_traits.contains(tr) =>
+                        {
+                            let short = tr.rsplit("::").next().unwrap_or(tr);
+                            return Err(format!("\u{5}{short}\u{5}the trait bound `{}: {short}` is not satisfied (E0277)", self.tn(bt)));
+                        }
                         None => {
                             return Err(format!(
                                 "cannot find associated type `{n}` for `{}`",
