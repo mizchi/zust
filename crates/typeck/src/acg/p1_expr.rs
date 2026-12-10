@@ -2715,6 +2715,14 @@ impl Cx<'_> {
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
                 let to = self.parse_ty(ty)?;
+                // An array can supply a slice's metadata but cannot become the tail of an unrelated struct.
+                if let Ty::Ptr(_, pointee) = to && pointee.is_dst_struct()
+                    && let Expr::Ref(mutable, value) = strip_paren(x)
+                    && matches!(strip_paren(value), Expr::Array(elements) if elements.is_empty())
+                {
+                    let reference = if *mutable { "&mut" } else { "&" };
+                    return err(expr_start(x), format!("casting `{reference}[_; 0]` as `{}` is invalid (E0606)", self.prog.tn(to)));
+                }
                 // (`&my_fn as &fn(&Event<'_>)`, or `as _` where one is expected: a reference to a fn item is no reference
                 // to a fn pointer, and no coercion makes it one (E0605, cast/func-pointer-issue-140491.rs))
                 if let Expr::Ref(_, inner) = strip_paren(x) {
@@ -2948,6 +2956,12 @@ impl Cx<'_> {
                     && (m || !pm) && let Some(fat) = self.dyn_upcast(value, g, w)
                 {
                     return Ok((Some(fat), to));
+                }
+                if let (Ty::Ptr(_, source), Ty::Ptr(_, target)) = (from, to)
+                    && (source.is_dst_struct() || target.is_dst_struct())
+                    && self.incompatible_wrapped_metadata(*source, *target)
+                {
+                    return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
                 }
                 match (from, to) {
                     (Ty::Ref(false, _), Ty::Ptr(true, _)) => {
@@ -5426,6 +5440,46 @@ impl Cx<'_> {
     #[inline(never)]
     fn invalid_reference_cast(&self, source: &Expr, from: Ty, to: Ty) -> R<V> {
         err(expr_start(source), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)))
+    }
+
+    /// A cast that reinterprets a wrapper keeps the original metadata word.
+    #[cold]
+    fn incompatible_wrapped_metadata(&self, mut source: Ty, mut target: Ty) -> bool {
+        fn principal<'a>(p: &Program, object: &'a str) -> Option<Option<&'a str>> {
+            let head = object.split('+').next()?.trim();
+            if head.is_empty() || !head.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return None;
+            }
+            Some((!crate::ast_types::is_auto_trait(head) || p.user_traits.contains(head)).then_some(head))
+        }
+        let mut reinterprets = false;
+        let wrapper = |ty: Ty| match ty {
+            Ty::Struct(sid) if ty.is_dst_struct() => Some(self.prog.base_of(sid)),
+            _ => None,
+        };
+        for _ in 0..16 {
+            let (from, to) = (wrapper(source), wrapper(target));
+            if from.is_none() && to.is_none() {
+                // Matching wrappers can use an unsizing coercion which changes the tail's metadata.
+                return reinterprets && match (source, target) {
+                    (Ty::Dyn(from), Ty::Dyn(to)) => {
+                        matches!((principal(self.prog, from), principal(self.prog, to)), (Some(from), Some(to)) if from != to)
+                    }
+                    (Ty::Dyn(_), Ty::Slice(_) | Ty::Str) | (Ty::Slice(_) | Ty::Str, Ty::Dyn(_)) => true,
+                    _ => false,
+                };
+            }
+            reinterprets |= from != to;
+            if from.is_some() {
+                let Some(tail) = self.struct_tail_of(source) else { return false };
+                source = tail;
+            }
+            if to.is_some() {
+                let Some(tail) = self.struct_tail_of(target) else { return false };
+                target = tail;
+            }
+        }
+        false
     }
 
     /// Change the metadata to the selected supertrait table, preserving the data pointer.
