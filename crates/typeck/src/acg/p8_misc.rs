@@ -1064,7 +1064,13 @@ impl Cx<'_> {
             _ => None,
         };
         let decl = prog.const_generics.get(&ci)?;
-        let written = use_ty(self);
+        // (a type with defaults written bare, `Style::DEFAULT` of `struct Style<S = String>` where a `Style<S>` is
+        // expected (taffy's `impl<S> Default for Style<S>`): its arguments are inferred, as rustc does in an expression,
+        // not the defaults)
+        let bare_defaults = matches!(p, Expr::Path(None, path) if path.segs.len() >= 2
+            && path.segs[path.segs.len() - 2].args.is_empty()
+            && prog.bare_by_defaults(&path.segs[path.segs.len() - 2].name));
+        let written = if bare_defaults && hint.is_some_and(|ty| !prog.has_param(ty)) { None } else { use_ty(self) };
         let mut sol = vec![None; decl.params.len()];
         let from_written = written.filter(|&ty| !prog.has_param(ty));
         let self_ty = if let Some(ty) = from_written {

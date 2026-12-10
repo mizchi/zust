@@ -238,6 +238,12 @@ fn may_split_by_str(src: &str) -> bool {
 
 /// Whether an argument to a text method could be a collection of characters.
 fn may_use_char_set(src: &str, method: &str) -> bool {
+    may_use_char_set_by(src, method, true)
+}
+
+/// As may_use_char_set; without `by_ref`, not where the argument is a reference other than of an array or a number
+/// (`xs.contains(&3)` / `v.iter().find(&x)` of a slice or an iterator, which `find` and `contains` share with `str`)
+fn may_use_char_set_by(src: &str, method: &str, by_ref: bool) -> bool {
     src.match_indices(method).any(|(i, name)| {
         if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
             return false;
@@ -247,6 +253,9 @@ fn may_use_char_set(src: &str, method: &str) -> bool {
             return after.starts_with("::") || after.starts_with("/*") || after.starts_with("//");
         };
         if arg.starts_with('|') {
+            return false;
+        }
+        if !by_ref && (arg.strip_prefix('&').is_some_and(|rest| !rest.trim_start().starts_with('[')) || arg.starts_with(|c: char| c.is_ascii_digit())) {
             return false;
         }
         if let Some(&quote @ (b'\'' | b'"')) = arg.as_bytes().first() {
@@ -2626,6 +2635,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Box::") && box_fn_value(sc.src) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
     }
+    if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&sc, "BinaryHeap", "from_iter") {
+        need.extend(["Vec", "IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
+    }
     if need.contains("Vec") && need.contains("from_iter") && type_function_path(&sc, "Vec", "from_iter") {
         need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
@@ -2798,9 +2810,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     for (method, helper) in [
         ("starts_with", "__exr_str_starts_with_chars"),
         ("ends_with", "__exr_str_ends_with_chars"),
+        ("find", "__exr_str_find_chars"),
+        ("rfind", "__exr_str_rfind_chars"),
+        ("contains", "__exr_str_contains_chars"),
+        ("matches", "__exr_str_matches_chars"),
+        ("match_indices", "__exr_str_match_indices_chars"),
+        ("split_inclusive", "__exr_str_split_inclusive_chars"),
     ] {
-        if need.contains(method) && sc.any_pre(helper, &[method], &|src| may_use_char_set(src, method)) {
+        // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
+        let by_ref = method == "starts_with" || method == "ends_with";
+        if need.contains(method) && sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref)) {
             need.insert(helper);
+            if method != "starts_with" && method != "ends_with" {
+                need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
+            }
         }
     }
     if sc.has("Hash") {
@@ -3023,13 +3046,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
-        need.extend(["__exr_str_rsplit", "Iterator", "next"]);
+        need.extend(["__exr_str_rsplit", "__exr_str_rsplit_fn", "__RSplitFn", "Iterator", "next"]);
+    }
+    if need.contains("rsplit_once") {
+        need.extend(["__exr_str_rsplit_once_fn", "__exr_str_rfind_fn"]);
     }
     if str_matches {
-        need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "Iterator", "next"]);
+        need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "__exr_str_matches_fn", "__MatchesFn", "__MatchIndicesFn", "__exr_str_match_indices_fn", "Iterator", "next"]);
     }
     if need.contains("match_indices") {
-        need.extend(["__exr_str_match_indices", "Iterator", "next"]);
+        need.extend(["__exr_str_match_indices", "__exr_str_match_indices_fn", "__MatchIndicesFn", "Iterator", "next"]);
+    }
+    if need.contains("split_inclusive") {
+        need.extend(["__exr_str_split_inclusive", "__exr_str_split_inclusive_char", "__exr_str_split_inclusive_fn", "__SplitInclusiveStr", "__SplitInclusiveFn", "Iterator", "next"]);
     }
     if need.contains("from") && need.contains("char") {
         need.insert("__exr_char_from_u8");
@@ -3167,6 +3196,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first_chunk", "__exr_slice_split_first_chunk"),
         ("first_chunk", "__exr_slice_first_chunk"),
         ("last_chunk", "__exr_slice_last_chunk"),
+        ("first_chunk_mut", "__exr_slice_first_chunk_mut"),
+        ("last_chunk_mut", "__exr_slice_last_chunk_mut"),
         ("split_last_chunk", "__exr_slice_split_last_chunk"),
         ("to_vec", "__exr_slice_to_vec"),
         ("copy_from_slice", "__exr_slice_copy_from"),
