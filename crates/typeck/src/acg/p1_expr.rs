@@ -969,6 +969,26 @@ impl Cx<'_> {
         seq && base.is_some_and(|t| self.prog.index_method(t, kt, "index").is_some())
     }
 
+    /// The reference local a field read reaches its struct through, by one auto-deref (`sp.0`, `sp.a.b` with
+    /// `sp: &mut S`), and the struct type it points to
+    fn ref_field_root(&self, e: &Expr) -> Option<(u32, Ty)> {
+        let Expr::Field(b, _, _) = strip_paren(e) else { return None };
+        let mut b: &Expr = b;
+        loop {
+            match strip_paren(b) {
+                Expr::Field(x, _, _) if matches!(self.peek(b), Some(Ty::Struct(_))) => b = x,
+                Expr::Path(None, p) => {
+                    let l = ident_of(p).and_then(|n| self.bk_local_of(n))?;
+                    return match self.bk.locals[l as usize].ty {
+                        Ty::Ref(_, u @ Ty::Struct(_)) => Some((l, *u)),
+                        _ => None,
+                    };
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// A field reached through an overloaded dereference of an owned place.
     fn deref_field_root(&self, e: &Expr) -> Option<u32> {
         let Expr::Field(base, field, _) = strip_paren(e) else { return None };
@@ -1336,6 +1356,21 @@ impl Cx<'_> {
                     f.truncate(k);
                     if refs {
                         f.push(borrowck::Src::Local(l));
+                    }
+                }
+            } else if self.bk.frames.len() == n && self.bk_on() && self.bk.level >= 2 && self.bk_ty(*t) == (true, true)
+                && let Some((l, u)) = self.ref_field_root(e)
+                && self.bk.frames.last().is_some_and(|f| f[k..].contains(&borrowck::Src::Local(l)))
+            {
+                // (a Copy field holding references read through a reference local (`sp.0` with `sp: &mut Pts<'a>` and
+                // `0: &'a [u8]`, ttf-parser's gvar.rs): it holds what the referent holds, not the loan the local is
+                // (bk_copy_out_of))
+                let c = self.bk_copy_out_of(l, u);
+                if let Some(f) = self.bk.frames.last_mut() {
+                    for s in f[k..].iter_mut() {
+                        if *s == borrowck::Src::Local(l) {
+                            *s = borrowck::Src::Local(c);
+                        }
                     }
                 }
             } else if self.bk.frames.len() == n && self.bk_on() {

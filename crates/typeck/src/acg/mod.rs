@@ -5525,6 +5525,10 @@ impl Cx<'_> {
                         | "powi" | "powf" | "exp" | "ln" | "sin" | "cos" | "tan" | "clamp" => Some(t),
                         // (a float's own only: an integer's is a user trait's, whose result its signature says)
                         "round_ties_even" if t.is_float() => Some(t),
+                        // (an operator trait's method, the operator itself where no trait of the program gives the
+                        // number that method (as the call's rewrite takes it): `h.bitxor(i).wrapping_mul(K)` (rustc-hash))
+                        "add" | "sub" | "mul" | "div" | "rem" | "bitand" | "bitor" | "bitxor" | "shl" | "shr"
+                            if args.len() == 1 && tf.is_empty() && self.prog.prim_self_method(t, name).is_none() => Some(t),
                         _ => None,
                     };
                 }
@@ -6570,6 +6574,31 @@ fn dyn_argument_regions<'a, 'b>(formal: &[&'a str], actual: &[&'b str]) -> Vec<(
         position += lifetime_positions(formal, true).count();
     }
     regions
+}
+
+/// `want`, a parameter's trait object type whose lifetime arguments are all left out or `'_`, and `value` the same
+/// trait object with lifetime arguments of its own, through the same owners (`&mut dyn P` for `&mut dyn P<'a>`)
+pub(crate) fn elided_dyn_lifetimes_fit(prog: &crate::program::Program, mut want: Ty, mut value: Ty) -> bool {
+    loop {
+        match (want, value) {
+            (Ty::Dyn(w), Ty::Dyn(v)) => {
+                let (w, ws, wy) = crate::types::dyn_autos(w);
+                let (v, vs, vy) = crate::types::dyn_autos(v);
+                if (ws, wy) != (vs, vy) { return false; }
+                let (Some((wn, wa)), Some((vn, va))) = (dyn_type_arguments(w), dyn_type_arguments(v)) else { return false };
+                let is_lt = |a: &&str| a.starts_with('\'');
+                let (wl, wt): (Vec<&str>, Vec<&str>) = wa.into_iter().partition(is_lt);
+                let (vl, vt): (Vec<&str>, Vec<&str>) = va.into_iter().partition(is_lt);
+                return wn == vn && wt == vt && !vl.is_empty() && (wl.is_empty() || wl.len() == vl.len() && wl.iter().all(|l| *l == "'_"));
+            }
+            (a, b) if same_dyn_owner(prog, a, b) => {
+                let (Some(a), Some(b)) = (dyn_owner_inner(prog, a), dyn_owner_inner(prog, b)) else { return false };
+                want = a;
+                value = b;
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// The outer trait arguments. Groups and nested angle brackets keep their commas.

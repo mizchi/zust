@@ -11025,6 +11025,9 @@ impl Cx<'_> {
             // (a trait object type that names the callee's own lifetimes (`fn g<'a>(x: &dyn Bar<'a>)`): a value of
             // the same type but in them (`&dyn Bar<'b>`) is of the call's instance of it)
             let t = if has_dyn_lifetimes && self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp, args, k, skip) { pt } else { t };
+            // (a trait object's lifetime arguments the parameter leaves out or writes `'_` (`fn v0(p: &mut dyn P)`
+            // with `trait P<'a>`, ttf-parser's colr.rs): fresh lifetimes of the call, any argument's)
+            let t = if t != pt && super::elided_dyn_lifetimes_fit(self.prog, pt, t) { pt } else { t };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
@@ -12422,6 +12425,20 @@ impl Cx<'_> {
         // (`<[u8]>::get_unchecked(s, ..mid)` / `<str>::len(s)`: an inherent method of a slice, array or `str` by its
         // path, which no impl of the program's gives: the method call on the first argument as a `&Q`, as above
         // (zerocopy's `SplitByteSlice for &[u8]`))
+        // (`<*const T>::cast(next)` / `<*mut u8>::add(p, 1)`: a raw pointer's own method by the pointer type, which no
+        // impl of the program's gives: `{ let __q: *const T = next; __q.cast() }`, so a reference coerces to the
+        // pointer as rustc's call coerces it (ash's `push_next`))
+        if let (crate::parse::Ty::Ptr(..), [m]) = (q, &p.segs[..]) {
+            if self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
+                return None;
+            }
+            let text = format!("{first:?}{rest:?}");
+            let qn = (0..).map(|i| format!("__ufcs_p{i}")).find(|n| !text.contains(n.as_str())).unwrap_or_default();
+            let bind = crate::parse::Stmt::Let(crate::parse::Pat::Ident(false, false, qn.clone(), None), Some(q.clone()), Some(first.clone()), None, Default::default());
+            let span = crate::parse::Span { start: p.pos, at: p.pos };
+            let call = Expr::MethodCall(Box::new(crate::acg::path_expr(&qn)), m.name.clone(), m.args.clone(), rest.to_vec(), span);
+            return Some(Expr::Block(None, false, crate::parse::Block { stmts: vec![bind, crate::parse::Stmt::Expr(call, false)], spos: Default::default() }));
+        }
         // (only a slice, array or `str` written as such: no other `<T>::m` is resolved here)
         let builtin = match q {
             crate::parse::Ty::Slice(_) | crate::parse::Ty::Array(..) => true,
