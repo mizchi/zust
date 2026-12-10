@@ -155,6 +155,7 @@ run-pass	associated-consts/associated-const-in-global-const.rs
 compile-fail	associated-consts/associated-const-in-trait.rs
 run-pass	associated-consts/associated-const-inherent-impl.rs
 run-pass	associated-consts/associated-const-marks-live-code.rs
+compile-fail	associated-consts/associated-const-no-item.rs
 check-pass	associated-consts/associated-const-outer-ty-refs.rs
 run-pass	associated-consts/associated-const-overwrite-default.rs
 compile-fail	associated-consts/associated-const-private-impl.rs
@@ -1143,6 +1144,7 @@ compile-fail	borrowck/borrowck-uninit-after-item.rs
 compile-fail	borrowck/borrowck-uninit-field-access.rs
 compile-fail	borrowck/borrowck-uninit-in-assignop.rs
 compile-fail	borrowck/borrowck-uninit-ref-chain.rs
+compile-fail	borrowck/borrowck-uninit.rs
 compile-fail	borrowck/borrowck-union-borrow-nested.rs
 compile-fail	borrowck/borrowck-union-borrow.rs
 compile-fail	borrowck/borrowck-union-move-assign.rs
@@ -1881,6 +1883,7 @@ check-pass	coherence/super-traits/super-trait-knowable-3.rs
 check-pass	coherence/trait-implementation-coherence-check-57162.rs
 compile-fail	collections/btreemap/btreemap-index-mut-2.rs
 compile-fail	collections/btreemap/btreemap-index-mut.rs
+compile-fail	collections/btreemap/btreemap_dropck.rs
 check-pass	collections/btreemap/btreemap_into_iterator_lifetime.rs
 run-pass	collections/hashmap/hashmap-debug-format.rs
 compile-fail	collections/hashmap/hashmap-index-mut.rs
@@ -4053,6 +4056,7 @@ compile-fail	impl-trait/impl-generic-mismatch.rs
 check-pass	impl-trait/impl-subtyper.rs
 check-pass	impl-trait/impl-subtyper2.rs
 compile-fail	impl-trait/impl-trait-in-generic-param.rs
+compile-fail	impl-trait/impl-trait-in-macro.rs
 compile-fail	impl-trait/impl_trait_projections.rs
 check-pass	impl-trait/in-ctfe/fully_monomorphic_const_eval.rs
 check-pass	impl-trait/in-ctfe/match-arm-exhaustive.rs
@@ -4215,7 +4219,6 @@ run-pass	impl-trait/region-escape-via-bound-contravariant.rs
 compile-fail	impl-trait/region-escape-via-bound.rs
 compile-fail	impl-trait/rpit-not-sized.rs
 check-pass	impl-trait/rpit/inherits-lifetime.rs
-compile-fail	impl-trait/rpit/non-defining-use-lifetimes.rs
 check-pass	impl-trait/rpit/unit-impl-default-36379.rs
 compile-fail	impl-trait/stashed-diag-issue-121504.rs
 compile-fail	impl-trait/static-return-lifetime-infered.rs
@@ -4229,6 +4232,7 @@ check-pass	impl-trait/transmute/outside-of-defining-scope.rs
 compile-fail	impl-trait/type-arg-mismatch-due-to-impl-trait.rs
 compile-fail	impl-trait/type_parameters_captured.rs
 compile-fail	impl-trait/universal-mismatched-type.rs
+compile-fail	impl-trait/universal-two-impl-traits.rs
 run-pass	impl-trait/universal_hrtb_anon.rs
 run-pass	impl-trait/universal_hrtb_named.rs
 run-pass	impl-trait/universal_in_adt_in_parameters.rs
@@ -9611,12 +9615,14 @@ compile-fail	tuple/wrong_argument_ice-2.rs
 compile-fail	tuple/wrong_argument_ice-3.rs
 compile-fail	tuple/wrong_argument_ice-4.rs
 compile-fail	tuple/wrong_argument_ice.rs
+run-pass	type-alias-enum-variants/enum-variant-generic-args-pass.rs
 compile-fail	type-alias-enum-variants/enum-variant-generic-args.rs
 compile-fail	type-alias-enum-variants/enum-variant-priority-higher-than-other-inherent.rs
 compile-fail	type-alias-enum-variants/incorrect-variant-form-through-Self-issue-58006.rs
 compile-fail	type-alias-enum-variants/incorrect-variant-form-through-alias-caught.rs
 check-pass	type-alias-enum-variants/issue-57866.rs
 check-pass	type-alias-enum-variants/issue-63151-dead-code-lint-fields-in-patterns.rs
+compile-fail	type-alias-enum-variants/no-type-application-on-aliased-enum-variant.rs
 compile-fail	type-alias-enum-variants/resolve-to-enum-variant-in-type-namespace-and-error.rs
 compile-fail	type-alias-enum-variants/self-in-enum-definition.rs
 compile-fail	type-alias-impl-trait/coherence/orphanck-tait-with-projection-arg.rs
