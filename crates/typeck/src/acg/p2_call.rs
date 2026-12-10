@@ -7137,12 +7137,11 @@ impl Cx<'_> {
                 }
             }
         }
-        // trait メソッドは先頭が Self なので、turbofish はその後ろの型パラメータに当たる
-        // (the turbofish names the fn's own parameters, the last ones: an impl's come first, `impl<const N: usize>
-        // T<N> for S { fn l<const M: bool>() }` with `<S as T<123>>::l::<true>()`; a hidden `__impl0` of an
-        // `impl Trait` argument is not named)
-        let first = sig.trait_of.is_some() as usize;
         if let Some(tf) = turbofish {
+            // A trait declaration's method parameters follow Self and the trait's parameters.
+            // The method turbofish cannot overwrite the arguments supplied by the trait bound or path.
+            let first = sig.trait_of.as_ref().map_or(0, |tr| self.prog.trait_ngen.get(tr).copied().unwrap_or(1));
+            // An impl's parameters also come first. A hidden parameter of an `impl Trait` argument cannot be named.
             // (the summary names an `impl Trait` argument's parameter `__impl` and its index: a user's `__implT` is not one)
             // (an impl's member only: a free fn's parameters are all its own, the prelude's `__exr_*` put the named
             // ones first; the many calls to those skip the list)
@@ -8248,8 +8247,18 @@ impl Cx<'_> {
                         (1 + ntargs, isol.len())
                     }
                     None => {
-                        let own = args.len() - 1;
-                        (1, s2.len().saturating_sub(own))
+                        let own_from = tr0.and_then(|tr| self.prog.trait_ngen.get(tr).copied()).unwrap_or(1).min(args.len());
+                        let method_start = s2.len().saturating_sub(args.len() - own_from);
+                        if !self.prog.impl_fn_targs.contains_key(&imp) {
+                            // Preserve inference from trait arguments for slots belonging to the impl header.
+                            let impl_start = s2.len().saturating_sub(args.len() - 1);
+                            for (slot, &arg) in s2[impl_start..method_start].iter_mut().zip(&args[1..own_from]) {
+                                if slot.is_none() {
+                                    *slot = Some(arg);
+                                }
+                            }
+                        }
+                        (own_from, method_start)
                     }
                 };
                 for (j, &a) in args.get(own_from..).unwrap_or(&[]).iter().enumerate() {
