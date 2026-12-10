@@ -792,6 +792,25 @@ fn well_formed_trait_bounds_check_type_arguments() {
 }
 
 #[test]
+fn trait_method_types_check_their_type_argument_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "struct NeedsEq<T: Eq + ?Sized>(Box<T>);\n\
+                  trait Key: Eq {}\n\
+                  trait Caller OWNER_BOUND {\n\
+                      fn call(&self, _: &NeedsEq<Self>) METHOD_BOUND {}\n\
+                  }\n\
+                  fn main() {}\n";
+    let signature = |owner, method| source.replace("OWNER_BOUND", owner).replace("METHOD_BOUND", method);
+    for valid in [signature("where Self: Key", ""), signature(": Eq", ""), signature("", "where Self: Eq")] {
+        let errors = check(&valid);
+        assert!(errors.is_empty(), "{valid}\n{errors:?}");
+    }
+    let invalid = signature("", "");
+    let errors = check(&invalid);
+    assert!(errors.iter().any(|error| error.line == 4 && error.msg.contains("Self: Eq") && error.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
 fn well_formed_types_use_blanket_impls_for_parameters() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"

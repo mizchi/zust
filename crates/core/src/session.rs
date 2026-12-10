@@ -24609,7 +24609,21 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             _ => false,
         }
     }
-    // The signatures of free functions and the bounds written on trait methods.
+    fn trait_self_where_bounds(text: &str) -> Option<Vec<String>> {
+        if !text.contains("where") {
+            return None;
+        }
+        let parsed = crate::parse::parse_file(&format!("{text}}}")).ok()?;
+        let crate::parse::ItemKind::Trait(_, generics, _, _) = &parsed.items.first()?.kind else { return None };
+        let mut bounds = Vec::new();
+        for (subject, predicates) in &generics.preds {
+            if matches!(subject, crate::parse::Ty::Path(None, path) if path.segs.len() == 1 && path.segs[0].name == "Self" && path.segs[0].args.is_empty()) {
+                bounds.extend(crate::ast_summary::bound_names(predicates).ok()?);
+            }
+        }
+        Some(bounds)
+    }
+    // The signatures and bounds of free functions and trait methods.
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let item = &items[ii];
         if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) {
@@ -24621,7 +24635,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             }
             let gn: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
             let mut ns = vec![];
-            if sig.trait_of.is_none() {
+            if sig.trait_of.is_none() || !bounded_names.is_empty() {
                 for t in sig.params.iter().chain([&sig.ret]) {
                     if let Ok(t) = prog.resolve_g(t, &gn) {
                         needs(prog, sums, user, t, &mut ns, 0);
@@ -24638,7 +24652,17 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             let text = blank_comments(src.get(item.start..item.end).unwrap_or(""));
             let head = text.split('{').next().unwrap_or("");
             let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
-            let bounds = |n: &str| sig.generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
+            let owner_bounds = std::cell::OnceCell::new();
+            let bounds = |n: &str| {
+                let mut bounds = sig.generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
+                if n == "Self" && let ItemKind::TraitMember(owner) = item.kind {
+                    bounds.extend(owner_bounds.get_or_init(|| {
+                        let header = &items[owner as usize];
+                        trait_self_where_bounds(&src[header.start..header.end]).unwrap_or_default()
+                    }).iter().cloned());
+                }
+                bounds
+            };
             // (and the types the fn's bounds write, `F: FnOnce(NeedsBound<T>)`, `F: Tr<NeedsBound<T>>`, where the
             // head names a bounded struct: those under no binder, as rustc checks them at the fn; a bound that
             // declares a lifetime, `for<'a>` or an elided one of `Fn(&X)`, is left to its uses)

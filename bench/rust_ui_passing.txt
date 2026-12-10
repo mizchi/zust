@@ -10257,6 +10257,7 @@ compile-fail	wf/wf-in-foreign-fn-decls-issue-80468.rs
 compile-fail	wf/wf-in-obj-type-static.rs
 compile-fail	wf/wf-packed-on-proj-of-type-as-unimpl-trait.rs
 compile-fail	wf/wf-static-method.rs
+compile-fail	wf/wf-trait-default-fn-arg.rs
 compile-fail	wf/wf-trait-default-fn-where-clause.rs
 compile-fail	wf/wf-where-clauses-pre-normalization.rs
 compile-fail	where-clauses/ignore-err-clauses.rs
