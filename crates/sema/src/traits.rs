@@ -380,7 +380,7 @@ struct Search<'a> {
     // Entries are local to this solver invocation, so they share its environment and matching mode.
     completed: FxMap<Key<'a>, (u32, Ans)>,
     cycle_cuts: u32,
-    rigid_parameters: Option<Substitution<'a>>,
+    rigid_parameters: Option<&'a Substitution<'a>>,
 }
 
 // Shallow one-off goals keep the stack used for cycle detection, without allocating a table.
@@ -568,7 +568,7 @@ impl TraitDb {
         }
         let (names, args) = declaration;
         let Some(pr) = pred_of(p, t, b, names) else { return (Ans::Overflow, None) };
-        let search = Search { rigid_parameters: (!implementation.0.is_empty()).then_some(implementation), ..Search::default() };
+        let search = Search { rigid_parameters: (!implementation.0.is_empty()).then_some(&implementation), ..Search::default() };
         let cx = Cx { db: self, p, search, steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
         let singleton = [args.first().copied()];
         let slots = (args.len() > 1).then(|| args.iter().copied().map(Some).collect::<Vec<_>>());
@@ -2500,7 +2500,7 @@ impl Cx<'_> {
 
     /// Match the trait arguments of an impl's in-scope bounds against an exact goal.
     fn assumed_trait_arguments(&self, subject: Ty, tr: &str, args: Option<&[Ty]>, bounds: &[String]) -> Option<(bool, bool)> {
-        let (names, parameters) = self.search.rigid_parameters?;
+        let &(names, parameters) = self.search.rigid_parameters?;
         let args = args.filter(|args| !args.is_empty())?;
         if !parameters.contains(&subject) {
             return None;
