@@ -13455,6 +13455,34 @@ impl Cx<'_> {
     }
 }
 
+/// The first capture (of caps, with its type) that e gives away as a method's receiver by value (`y.into_iter()`) or
+/// as a `for` loop's iterable, with where it is written (not in a nested closure)
+fn receiver_move_site(e: &Expr, caps: &[(String, Ty)], takes_self: &dyn Fn(Ty, &str) -> bool, site: &mut Option<(String, crate::parse::Pos)>) {
+    if site.is_some() || matches!(e, Expr::Closure(..)) {
+        return;
+    }
+    let cap = |x: &Expr| match strip_paren(x) {
+        Expr::Path(None, p) if p.segs.len() == 1 => caps.iter().find(|(n, _)| *n == p.segs[0].name).map(|(n, t)| (n.clone(), *t, p.pos)),
+        _ => None,
+    };
+    match e {
+        Expr::MethodCall(recv, m, _, _, _) => {
+            if let Some((n, t, at)) = cap(recv).filter(|&(_, t, _)| takes_self(t, m)) {
+                *site = Some((n, at));
+                return;
+            }
+        }
+        Expr::For(_, _, it, _) => {
+            if let Some((n, _, at)) = cap(it).filter(|(_, t, _)| matches!(t, Ty::Struct(_) | Ty::Box(_))) {
+                *site = Some((n, at));
+                return;
+            }
+        }
+        _ => {}
+    }
+    crate::ast_closure::each_child_pub(e, &mut |x| receiver_move_site(x, caps, takes_self, site));
+}
+
 /// t names the type parameter 0 (a trait's `Self`, or a blanket impl's `T`)
 fn mentions_param0(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
     match t {
@@ -13492,7 +13520,14 @@ impl Cx<'_> {
             let prog = self.prog;
             let types: Vec<(String, Ty)> = caps.iter().filter_map(|n| self.lookup(n).map(|(_, t)| (n.clone(), t))).collect();
             let by = |p: &crate::parse::Pat, n: &str| types.iter().find(|x| x.0 == n).is_none_or(|x| borrowck::pat_moves(prog, p, x.1, 0));
-            if let Some((n, at)) = crate::ast_closure::move_site_by(c, &caps, &by) {
+            // (or a method that takes the capture by value, `y.into_iter()`, or a `for` loop over it: at the capture)
+            let site = crate::ast_closure::move_site_by(c, &caps, &by).or_else(|| {
+                let Expr::Closure(_, _, _, body, _) = c else { return None };
+                let mut site = None;
+                receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m), &mut site);
+                site
+            });
+            if let Some((n, at)) = site {
                 let w = if kind("Fn") { "Fn" } else { "FnMut" };
                 return Err(self.at(at, format!("cannot move out of `{n}`, a captured variable in an `{w}` closure (E0507)")));
             }

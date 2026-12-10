@@ -1399,10 +1399,21 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     if let Some(vi) = vi {
                         put_int(v, off, tag_bytes, sd.variants[vi].discr as i128);
                     }
-                    for ((_, ft, fo), x) in fields_of(vi).iter().zip(args) {
-                        write(prog, x, *ft, v, off + fo, depth + 1)?;
+                    // (a prelude const fn whose arguments are not its type's fields in order (`LazyLock::new(f)`): its
+                    // body, inlined, when they cannot be its fields)
+                    let body = (vi.is_none() && args.len() != sd.fields.len())
+                        .then(|| prog.fn_by_p(&crate::program::PPath::of(p), None)).flatten()
+                        .filter(|&id| prog.item_of[id as usize].is_some_and(|item| item >= prog.prelude_from))
+                        .and_then(|id| prog.const_fns.get(prog.names[id as usize].as_str()));
+                    let before = body.map(|_| (v.bytes.clone(), v.relocs.len()));
+                    let shim = fields_of(vi).iter().zip(args).try_for_each(|((_, ft, fo), x)| write(prog, x, *ft, v, off + fo, depth + 1));
+                    if let (Err(error), Some((ps, body)), Some((bytes, relocs))) = (&shim, body, before) {
+                        v.bytes = bytes;
+                        v.relocs.truncate(relocs);
+                        let tail = inline_const_fn(prog, ps, body, args).map_err(|_| error.clone())?;
+                        return write(prog, &tail, ty, v, off, depth + 1);
                     }
-                    Ok(())
+                    shim
                 }
                 Expr::Path(None, p) if sd.is_enum => {
                     let vi = vi_of(p)?;

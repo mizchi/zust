@@ -19106,6 +19106,33 @@ impl<T> OnceLock<T> {
     }
 }
 
+/// `std::sync::LazyLock`: a OnceLock, and the function that makes its value on the first deref / `force` (on one
+/// thread; the others wait for it)
+pub struct LazyLock<T, F = fn() -> T> {
+    __ll_once: OnceLock<T>,
+    __ll_init: Option<F>,
+}
+
+impl<T, F: FnOnce() -> T> LazyLock<T, F> {
+    pub const fn new(f: F) -> LazyLock<T, F> {
+        LazyLock { __ll_once: OnceLock::new(), __ll_init: Some(f) }
+    }
+    pub fn force(this: &LazyLock<T, F>) -> &T {
+        this.__ll_once.get_or_init(|| {
+            let pi = &this.__ll_init as *const Option<F> as *mut Option<F>;
+            let f = unsafe { (*pi).take() }.expect("LazyLock instance has previously been poisoned");
+            f()
+        })
+    }
+}
+
+impl<T, F: FnOnce() -> T> Deref for LazyLock<T, F> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        LazyLock::force(self)
+    }
+}
+
 // A Cell has the same layout as its value, including the metadata for unsized values.
 impl<T: ?Sized> Cell<T> {
     pub const fn as_ptr(&self) -> *mut T {

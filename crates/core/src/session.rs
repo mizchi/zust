@@ -1318,6 +1318,8 @@ impl Session {
         let cfg_checked = std::mem::take(&mut self.cfg_checked);
         // (ファイルから読んだもの (load_crate) は読むときに cfg を評価してある)
         let stripped;
+        // (as written, before `cfg` takes items away: E0601's position is the end of the last item, even one taken away)
+        let written = src0;
         let src0 = if self.ctx.map.inputs.is_empty() {
             if let Some(error) = crate::lexer::raw_string_delimiter_error(src0, self.edition()) {
                 return Err(error);
@@ -2882,6 +2884,8 @@ impl Session {
                 .map_err(|e| {
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
+                    } else if e == "no `main` function" {
+                        no_main_at(written, self.ctx.own_lines as usize, &e)
                     } else {
                         name_line(&e, &src, &items)
                     }
@@ -8362,6 +8366,16 @@ fn has_restricted_visibility(src: &str) -> bool {
 
 /// Resolve the implicit reference to `main` in the root's value namespace.
 #[cold]
+/// E0601 at the end of the crate's last item, as rustc: just past the last token of the program's own source (not a
+/// comment after it)
+fn no_main_at(src0: &str, own_lines: usize, e: &str) -> String {
+    let own = if own_lines == 0 { src0 } else { src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(end, _)| &src0[..end]) };
+    let Some(&(_, _, end)) = crate::lexer::tokenize(own.as_bytes()).last() else { return e.to_owned() };
+    let line = own[..end].matches('\n').count() + 1;
+    let col = end - own[..end].rfind('\n').map_or(0, |p| p + 1) + 1;
+    format!("{line}:{col}: {e}")
+}
+
 fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], edition: u16) -> bool {
     if !src.contains("main") || !src.contains("::") {
         return false;

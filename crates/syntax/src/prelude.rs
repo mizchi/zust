@@ -76,7 +76,8 @@ fn iter_chain(src: &str) -> bool {
             }
             if j < b.len() && b[j] == b';' {
                 let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
-                if src[st..i + k].trim_start().starts_with("let ") {
+                // (but `v.into_iter();` is one: the code generator makes its IntoIter only with the iterators)
+                if src[st..i + k].trim_start().starts_with("let ") || s == "into_iter" {
                     return true;
                 }
             }
@@ -2850,7 +2851,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_deque_into_vec");
         }
     }
-    if need.contains("BTreeSet") && sc.has("for") && sc.has("in") {
+    // (`for x in d` of a collection by value: the loop calls its `into_iter`, which no word of the source names)
+    if ["BTreeSet", "HashMap", "BTreeMap", "VecDeque", "BinaryHeap"].iter().any(|n| need.contains(n)) && sc.has("for") && sc.has("in") {
         need.insert("into_iter");
     }
     // (`for (k, v) in m` with m: `&mut HashMap<K, V>`, or `for (k, v) in &mut m`: the loop calls the map's
@@ -3489,7 +3491,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if (need.contains("Iterator") || need.contains("next")) && sc.has("FusedIterator") {
         need.insert("__fused_mark");
     }
-    if sc.has("ManuallyDrop") || sc.has("AssertUnwindSafe") || sc.has("LazyCell") {
+    if sc.has("ManuallyDrop") || sc.has("AssertUnwindSafe") || sc.has("LazyCell") || sc.has("LazyLock") {
         need.extend(["Deref", "deref", "deref_mut"]);
     }
     if sc.has("Pin") || need.contains("Pin") {
