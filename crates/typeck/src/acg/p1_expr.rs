@@ -619,6 +619,9 @@ impl Cx<'_> {
                 }
             }
             Expr::Field(base, fname, fsp) => {
+                if crate::acg::infer_fallback() {
+                    self.fallback_never_use(base)?;
+                }
                 // (a type without the field that implements Deref (`self.prog` with self: &Inf): `(*self.deref()).prog`)
                 if let Some(Ty::Struct(sid)) = self.peek(base).map(|t| self.strip_refs(t)) {
                     if self.prog.field(sid, fname).is_none() {
@@ -7746,6 +7749,11 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        if crate::acg::infer_fallback()
+            && let Expr::Call(f, _) = c
+        {
+            self.fallback_never_use(f)?;
+        }
         // (`Self::Item::Format1(value)` in `impl Iterator for S { type Item = Sub<'a>; .. }` (ttf-parser's stat.rs): the
         // variant of the instance's associated type, `Sub::Format1(value)`)
         if let Expr::Call(f, args) = c

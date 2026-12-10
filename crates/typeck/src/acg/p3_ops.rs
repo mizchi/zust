@@ -2094,6 +2094,11 @@ impl Cx<'_> {
             Some(i) => i,
             None => match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
                 Some(targs) => self.prog.instantiate(self.prog.base_of(base), targs).or_else(|e| err(span, e))?,
+                // (the check again of a fn whose first stopped here: `!` for what nothing decides, see acg's compile)
+                None if crate::acg::infer_fallback() => {
+                    let targs = sol.iter().map(|t| t.unwrap_or(Ty::Never)).collect();
+                    self.prog.instantiate(self.prog.base_of(base), targs).or_else(|e| err(span, e))?
+                }
                 None => {
                     let n = &self.prog.structs[base as usize].name;
                     return err(span, format!("type annotations needed for `{n}<..>`"));

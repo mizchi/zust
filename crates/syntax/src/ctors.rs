@@ -136,6 +136,37 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut defs = vec![];
     let ar = arities(s, &toks, &mut defs);
+    // (the braces around token p open a struct literal: `Bar {`, `Self {`, `m::Bar {`, `E::V {` after what begins
+    // an expression, outside an enum's body)
+    let literal_brace = |p: usize, defs: &[(usize, usize)]| -> bool {
+        let mut depth = 0i32;
+        let mut b = p;
+        while b > 0 {
+            b -= 1;
+            if is_sym(b, b')') || is_sym(b, b']') || is_sym(b, b'}') {
+                depth += 1;
+            } else if is_sym(b, b'(') || is_sym(b, b'[') {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            } else if is_sym(b, b'{') {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+        }
+        if b < 2 || !is_sym(b, b'{') || toks[b - 1].0 != 0 || !tok(b - 1).first().is_some_and(|c| c.is_ascii_uppercase()) {
+            return false;
+        }
+        let q = b - 2;
+        let starts = is_sym(q, b'=') || is_sym(q, b'(') || is_sym(q, b',') || is_sym(q, b'{') || is_sym(q, b';') || is_sym(q, b'}') || is_sym(q, b'[')
+            || (is_sym(q, b':') && q >= 1 && is_sym(q - 1, b':'))
+            || (is_sym(q, b'>') && q >= 1 && is_sym(q - 1, b'='))
+            || (toks[q].0 == 0 && matches!(tok(q), b"return" | b"break" | b"in"));
+        starts && !defs.iter().any(|&(j, e)| j < b && b < e)
+    };
     // (whether the `=` at p is a type alias's or an associated type's, `type A where W: Sized = W;`: a `type` from
     // the statement's start)
     let alias_value = |p: usize| {
@@ -197,7 +228,14 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let eq = is_sym(p, b'=') && !(p >= 1 && matches!(s[toks[p].1 - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'|' | b'&' | b'^' | b'%')) && !is_sym(k, b'=');
         // (not a type alias's right side: `type Ok = Ok;` names a type (a parameter `Ok`), not the variant)
         let alias = eq && p >= 2 && toks[p - 1].0 == 0 && toks[p - 2].0 == 0 && tok(p - 2) == b"type";
-        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq) && !alias;
+        // (or a struct literal's field value, `Bar { bar: Foo }`: after a `:` (not a path's `::`) in braces a path opens,
+        // not a definition's (`struct Bar { bar: Foo }`, an enum's variant, a where clause's `T: X { .. }`))
+        let field = is_sym(p, b':')
+            && !(p >= 1 && is_sym(p - 1, b':'))
+            && (is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
+            && ar.iter().any(|a| a.0.is_empty() && a.2 != 0 && a.1.as_bytes() == tok(k))
+            && literal_brace(p, &defs);
+        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field) && !alias;
         if !prev_ok {
             k += 1;
             continue;
@@ -244,7 +282,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             }
         }
         // After: `)` / `,` / `;` (not a continuation of `::`)
-        let next_ok = last + 1 < toks.len() && (is_sym(last + 1, b')') || is_sym(last + 1, b',') || is_sym(last + 1, b';')) && !(is_sym(last + 1, b':'));
+        let next_ok = last + 1 < toks.len() && (is_sym(last + 1, b')') || is_sym(last + 1, b',') || is_sym(last + 1, b';') || (field && is_sym(last + 1, b'}'))) && !(is_sym(last + 1, b':'));
         // (a std trait's method or a number's conversion as a value, `.map(From::from)` / `.map(u64::from)` /
         // `.map(ToString::to_string)` (untrusted, #316): a closure of one argument calling the path, which the impls
         // the types choose then answer as a call does)
@@ -356,7 +394,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 // (or the value of a `let` / `const` / assignment: `let f: fn(isize) -> Foo = Foo;`, not `type A = Foo;`)
                 // Type positions include fn pointers, Fn bounds, and the tuple type in `impl Trait for (Foo,)`.
                 .filter(|_| (is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"for" | b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
-                    || (eq && is_sym(last + 1, b';') && !alias_value(p) && !(p >= 1 && is_sym(p - 1, b'>'))))
+                    || (eq && is_sym(last + 1, b';') && !alias_value(p) && !(p >= 1 && is_sym(p - 1, b'>')))
+                    || field)
                 .map(|a| a.2)
                 // (std's tuple structs, `.map(Wrapping)` (num-traits): one field, where the program has none of the name
                 // and the name is a call's argument)

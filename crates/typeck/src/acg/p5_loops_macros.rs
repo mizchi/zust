@@ -3747,7 +3747,13 @@ impl Cx<'_> {
                         return err(SP, format!("implementation of `{k}` is not general enough (the fn's type parameter is one type for one lifetime; the trait object's parameter is of every lifetime)"));
                     }
                 }
-                return err(SP, format!("cannot infer type parameter `{}`; use turbofish (`f::<T>`) or annotate the fn pointer type", sig0.generics[i].0));
+                if !crate::acg::infer_fallback() {
+                    return err(SP, format!("cannot infer type parameter `{}`; use turbofish (`f::<T>`) or annotate the fn pointer type", sig0.generics[i].0));
+                }
+                // (the check again of a fn whose first stopped here: `!` for it, see compile)
+                for s in sol.iter_mut().filter(|s| s.is_none()) {
+                    *s = Some(Ty::Never);
+                }
             }
             let ats: Vec<Ty> = sig0.params.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
             self.resolve_call(id, &ats, sol, None, SP)?
