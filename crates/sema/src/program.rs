@@ -1911,6 +1911,12 @@ impl Insts {
                             return Err(format!("implementation of `{tn}` is not general enough: the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
                         }
                     }
+                    if tr.contains('=') && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
+                        && let Some((projection, got, want)) = prog.tdb.caller_projection_mismatch(prog, t, tr, &gn, &args)
+                    {
+                        return Err(format!("type mismatch resolving `{projection} == {}`: it is `{}` {}",
+                            prog.tn(want), prog.tn(got), crate::traits::SOLVED_NO.replace("E0277", "E0271")));
+                    }
                     continue;
                 }
                 // (a trait of the program's: by the trait solver, so an impl's where clauses count (`impl<T: Bar> Foo
