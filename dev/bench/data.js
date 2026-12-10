@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796925052609,
+  "lastUpdate": 1796925061711,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -258484,6 +258484,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 270.242,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f89ee5ff98110c9ac731e532002f082354cda8b0",
+          "message": "Region check part 131: prelude-named types, arrays, ranges and struct patterns (#1692)\n\n* Region check part 128: inference failures behind other errors, tuple-struct constructors as field values\n\nrustc reports E0282/E0283 only in a body with no other type error. When a fn's\nfirst error is an inference failure, acg checks it again with `!` for what\nnothing decides, and reports that check's error when it is one rustc's type\ncheck gives there (mismatched types, argument count, no method), with `!`\nprinted `_`. Errors about the `!` itself, of two types one up to the `!`s, of a\nliteral's default, of a borrow check, after a call/method/field of a `!` local\n(rustc's eager E0282) or after a closure instance the `!` reached are not taken.\n\nA call parameter's mismatch now names its type with what the arguments decided\n(\"expected `i32`\", \"expected `&_`\"), outside placeholder instances.\n\n`Bar { bar: Foo }` with a tuple struct Foo: the constructor as a struct\nliteral's field value is rewritten as a call argument's is.\n\ncompile-fail 6266 -> 6274 (+8), 0 regressions; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 128 report: results with main ae77167 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 129: false errors before the reported line, `?` operands with no output type, projections of traits nothing implements\n\nFalse errors that came before rustc's first error in wrong-line compile-fail\ntests, each checked against rustc 1.97 in editions 2021 and 2024:\n\n- panic!/unreachable!/assert!/todo! format arguments keep the macro's position\n  (they were at the file's start);\n- `Err(e)?` / `None?` whose output nothing decides fall back to `()` (rustc's\n  diverging fallback), and the error of `Err(b)?` is returned for the borrow\n  check when only it holds references (E0515, issue-67765);\n- `<u8 as Tr>::A` of a program trait no impl implements is E0277, not \"cannot\n  find associated type\"; unresolved_import reports the earlier line;\n- hash_map's Keys/Values/ValuesMut/Iter/IterMut/IntoIter/Drain and\n  string::ParseError (Infallible) through `use`;\n- E0004 \"not covered\" is reported after the body's type check, as rustc\n  checks patterns only of bodies without type errors;\n- `dyn Sized` is E0038;\n- a blanket `&mut self` method through `&mut &X` takes Self = &X, and the\n  receiver's reborrow stops at that reference;\n- `<() as Foo>::C` gets its constants' type in inference and is a constant\n  pattern of any type; `*ptr::null()` takes its pointee from the use without a\n  turbofish.\n\ncompile-fail 6289 -> 6299 (+9 real, 1 accidental), wrong line 314 -> 300,\n0 regressions; README rows for parts 128 and 129; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 129 report: results with main 3adf3f9 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 130: false errors of impl Trait in fn bounds, alias variants, from_iter, uninitialized destructuring lets\n\n- `impl Trait` as a type argument of a fn's generic parameter's bound (`T: S<impl Debug>`) is a parameter of its own\n  (`__implbN`), not \"`impl Trait` is not allowed in generics\" (still E0562 for structs, traits and impls).\n- `Alias::<u8>::None` / `Alias::<u8>::Some(1)` and their patterns, with an alias that renames an enum, are the enum's\n  variants. `Alias::None::<u8>` and `m::<i32>::F` are E0109.\n- `HashMap::from_iter(..)` and HashSet's, BTreeMap's, BTreeSet's and VecDeque's are in the prelude.\n- `let (a, b): (u8, u8);`, `let [b, c];`, `let A(c);` and `let B { d };` declare each binding without a value, as\n  `let x: T;` does (E0381 for a use before an assignment, E0384 for a second one).\n- `i32::ID` of a constant that i32 does not have is E0599, at its line in a constant.\n- tests/regionck.rs: five part130_ tests (20 cases, editions 2021 and 2024).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 130: report (en/ja), rust_ui baseline and ratchet\n\nThe report of part 130: `impl Trait` in a fn's bounds, variants through\ngeneric aliases, `from_iter` of std's collections, destructuring `let`s\nwithout an initializer, and associated constants a primitive does not\nhave. bench/rust_ui_passing.txt and bench/rust_ui_ratchet.txt are written\nwith the run of the merged state (compile-fail 6236 -> 6272, run-pass\n2179 -> 2180); impl-trait/rpit/non-defining-use-lifetimes, an accidental\npass on main, is out of the baseline.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 130 report: rust_ui numbers with main 0987aa0 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 131: false errors before the reported line\n\n- Program types and type aliases named like the prelude's types (Option,\n  Ordering, Range, ...) are renamed apart from the prelude's: build.rs lists\n  every prelude type, past attributes of any length\n- Ranges as values (`let r = 0..1; r.start`) select the prelude's Range\n- `[T; _]` in a let's annotation takes the initializer's length; in a const\n  or static it is E0121\n- A primitive's constant that does not exist in an array length is E0599\n- Struct patterns: a field named twice is E0025, a field the struct or\n  variant lacks is E0026 at the field\n- A struct update base of another type is E0308 at the base\n- `let ref x;`, `let x @ _y;` without an initializer declare their bindings\n- Float range patterns; NaN constants in patterns are rejected; an integer\n  range against another type is E0308\n- A range at a block's tail holds its ends' loans\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 131: report (en/ja), rust_ui baseline and ratchet\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T02:33:21+09:00",
+          "tree_id": "736119da25213d0eae8d5d4664160d02a3cf9093",
+          "url": "https://github.com/mizchi/zust/commit/f89ee5ff98110c9ac731e532002f082354cda8b0"
+        },
+        "date": 1796925060665,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.855,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.385,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.786,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 29.673,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 10.802,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.491,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 12.87,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 447.139,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 254.91,
             "unit": "MiB"
           }
         ]
