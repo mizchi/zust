@@ -4276,6 +4276,8 @@ compile-fail	imports/bad-import-in-nested.rs
 compile-fail	imports/bad-import-with-rename.rs
 check-pass	imports/cycle-import-in-diff-module-0.rs
 check-pass	imports/cycle-import-in-diff-module-1.rs
+compile-fail	imports/cycle-import-in-std-1.rs
+compile-fail	imports/cycle-import-in-std-2.rs
 compile-fail	imports/double-import.rs
 check-pass	imports/duplicate-empty-imports.rs
 compile-fail	imports/duplicate-use-bindings.rs

@@ -3263,6 +3263,8 @@ fn import_cycles() {
         assert_eq!(check(edition, "mod y {\n    pub use crate::y::x;\n}\nfn main() {}\n"), at(2, 13, "unresolved import `crate::y::x` (E0432)"), "self");
         let src = "mod a { pub use crate::b::foo; }\nmod b { pub use crate::a::foo; }\nfn main() {}\n";
         assert_eq!(check(edition, src), at(1, 17, "unresolved import `crate::b::foo` (E0432)"), "two");
+        let src = "mod a { use crate::b::foo; }\nmod b { use crate::a::foo; }\nfn main() {}\n";
+        assert_eq!(check(edition, src), at(1, 13, "unresolved import `crate::b::foo` (E0432)"), "private");
         assert_eq!(check(edition, "use self::*;\nfn main() {}\n"), at(1, 5, "unresolved import `self::*` (E0432)"), "glob_self");
         // (a cycle of globs, an import of an item, one through another crate's)
         for src in [
@@ -3273,6 +3275,9 @@ fn import_cycles() {
             assert_eq!(check(edition, src), None, "{edition} {src}");
         }
     }
+    let src = "use ops::{self as std};\nuse std::collections::{self as ops};\nfn main() {}\n";
+    assert_eq!(check(2021, src), at(1, 5, "unresolved import `ops` (E0432)"));
+    assert_eq!(check(2021, "use std::path as std;\nfn main() {}\n"), None);
 }
 
 #[test]
