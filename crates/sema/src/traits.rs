@@ -1655,6 +1655,27 @@ impl TraitDb {
         cx.solve_pred(FUEL, &pr)
     }
 
+    /// A default method still requires an impl of the trait with its inferred arguments.
+    #[cold]
+    pub fn excludes_default_call(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> bool {
+        if p.has_mods || !p.item_crate.is_empty() || !ground(p, t, 0) || p.holds_placeholder(t, 0)
+            || args.iter().any(|&arg| !ground(p, arg, 0) || p.holds_placeholder(arg, 0))
+        {
+            return false;
+        }
+        let Some(clauses) = self.clauses.get(tr) else { return false };
+        if clauses.iter().any(|clause| {
+            !clause.exact || !clause.where_ok || unknowable_head(p, clause)
+                || clause.body.is_empty() && clause.self_ty == Some(t) && clause.args.as_deref() == Some(args)
+        }) {
+            return false;
+        }
+        // Preserve the solver's treatment of defaulted literals in a call.
+        let search = Search { expand_trait_defaults: true, ..Search::default() };
+        let mut cx = Cx { db: self, p, search, steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        cx.solve(FUEL, t, tr, tr, Some(args)) == Ans::No
+    }
+
     /// Fill holes in a trait bound by a unique impl whose predicates can be proved.
     /// A forwarding impl can determine its argument from a more specific predicate.
     pub fn infer_bound_args(&self, p: &Program, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {

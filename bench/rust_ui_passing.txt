@@ -2732,6 +2732,8 @@ compile-fail	did_you_mean/issue-103909.rs
 compile-fail	did_you_mean/issue-105225-named-args.rs
 compile-fail	did_you_mean/issue-105225.rs
 compile-fail	did_you_mean/issue-114112.rs
+compile-fail	did_you_mean/issue-21659-show-relevant-trait-impls-1.rs
+compile-fail	did_you_mean/issue-21659-show-relevant-trait-impls-2.rs
 compile-fail	did_you_mean/issue-31424.rs
 compile-fail	did_you_mean/issue-34126.rs
 compile-fail	did_you_mean/issue-34337.rs
