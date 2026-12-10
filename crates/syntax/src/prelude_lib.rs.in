@@ -10694,6 +10694,10 @@ impl Error for FromBytesWithNulError {
     fn __err_mark(&self) {}
 }
 
+impl Error for NulError {
+    fn __err_mark(&self) {}
+}
+
 impl Error for FromBytesUntilNulError {
     fn __err_mark(&self) {}
 }
@@ -23704,6 +23708,22 @@ fn __exr_str_trim_matches_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> &str {
     let mut f = f;
     let t = __exr_str_trim_start_matches_fn(s, |c| f(c));
     __exr_str_trim_end_matches_fn(t, |c| f(c))
+}
+
+// (a set of chars, `s.trim_end_matches(['\n', '\r'].as_ref())` (codespan-reporting))
+fn __exr_str_trim_start_matches_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> &str {
+    let chars = pattern.__split_chars();
+    __exr_str_trim_start_matches_fn(s, |c| chars.contains(&c))
+}
+
+fn __exr_str_trim_end_matches_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> &str {
+    let chars = pattern.__split_chars();
+    __exr_str_trim_end_matches_fn(s, |c| chars.contains(&c))
+}
+
+fn __exr_str_trim_matches_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> &str {
+    let chars = pattern.__split_chars();
+    __exr_str_trim_matches_fn(s, |c| chars.contains(&c))
 }
 
 fn __exr_str_starts_with_chars<P: __SplitCharsPattern>(s: &str, pattern: P) -> bool {

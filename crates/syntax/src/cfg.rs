@@ -269,6 +269,12 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
                 k = m + 1;
                 continue;
             }
+            // (an `if let` / `while let` struct pattern, `#[cfg(webgl)] if let T::A { raw, .. } = x { .. }` (wgpu-hal):
+            //  its `=` and value follow; a lone `=` after a block goes on nowhere else in a condition)
+            if b == b"{" && matches!(t(j), b"if" | b"while") && t(m + 1) == b"=" && !joint(s, toks, m + 1, b'=') && !joint(s, toks, m + 1, b'>') {
+                k = m + 2;
+                continue;
+            }
             // A match or block in the condition can be followed by an operator or the body.
             // After the complete statement, `&&x` or a block can be a separate expression.
             if b == b"{" && matches!(t(j), b"if" | b"while") && (t(m + 1) == b"{" || cond_goes_on(s, toks, m + 1))

@@ -297,6 +297,8 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
             }
         } else if c.is_ascii_digit() {
             let hex = src[i..].starts_with("0x") || src[i..].starts_with("0b") || src[i..].starts_with("0o");
+            let before = src[..i].trim_end().as_bytes();
+            let after_dot = before.last() == Some(&b'.') && before.len() >= 2 && before[before.len() - 2] != b'.';
             while i < b.len() {
                 let d = b[i];
                 if d.is_ascii_alphanumeric() || d == b'_' {
@@ -309,7 +311,9 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
                     let n = b.get(i + 1).copied().unwrap_or(0);
                     if n.is_ascii_digit() {
                         i += 1;
-                    } else if n != b'.' && !(n == b'_' || n.is_ascii_alphabetic()) {
+                    // (nor a tuple index's, `self . 0. add (..)` as a macro's `self.0.$method(..)` is written out
+                    // (ordered-float): the field, then the method)
+                    } else if n != b'.' && !(n == b'_' || n.is_ascii_alphabetic()) && !after_dot {
                         i += 1;
                         break;
                     } else {

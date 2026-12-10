@@ -1526,7 +1526,11 @@ impl Cx<'_> {
             //  `_nonoverlapping`, as `ptr::copy_nonoverlapping` (memcpy). hashbrown's `self.ctrl(0).copy_to(..)`)
             "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping" if args.len() == 2 => {
                 let (q, qt) = self.expr(args[0], Some(pt))?;
-                if !matches!(qt, Ty::Ptr(_, i) if *i == elem) {
+                // (a reference coerces to the pointer the method takes: `*const T` of `copy_from`'s source,
+                // `p.copy_from_nonoverlapping(&self.table, 1)` (hashbrown), and `*mut T` of `copy_to`'s destination from a
+                // `&mut T`)
+                let coerces = matches!(qt, Ty::Ref(m, i) if *i == elem && (m || name.starts_with("copy_from")));
+                if !matches!(qt, Ty::Ptr(_, i) if *i == elem) && !coerces {
                     self.same(SP, qt, pt)?;
                 }
                 let (n, nt) = self.expr(args[1], Some(Ty::Usize))?;

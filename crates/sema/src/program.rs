@@ -8277,6 +8277,21 @@ impl Program {
             .find_map(|n| self.const_index.get(n).copied().filter(|&i| self.consts[i as usize].item >= self.prelude_from))
     }
 
+    /// The type of `a::b::T::C` by its modules (`a__b__T` in a crate, `T` of a module in one file, `T` itself for
+    /// `crate::T::C`), where it has the associated const C
+    fn module_type_name(&self, p: &crate::parse::Path) -> Option<String> {
+        let rooted = p.segs.first().is_some_and(|s| s.name == "crate");
+        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).skip_while(|s| matches!(*s, "crate" | "self" | "super")).collect();
+        let [modules @ .., owner, member] = segs.as_slice() else { return None };
+        if (modules.is_empty() && !rooted) || !owner.starts_with(|c: char| c.is_ascii_uppercase())
+            || modules.iter().any(|s| !s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || matches!(*s, "std" | "core" | "alloc"))
+        {
+            return None;
+        }
+        let flat = if modules.is_empty() { owner.to_string() } else { format!("{}__{owner}", modules.join("__")) };
+        [flat, owner.to_string()].into_iter().find(|n| self.const_index.contains_key(&format!("{n}::{member}")))
+    }
+
     /// The const a module path names (`ffi::MZ_NO_FLUSH`, `crate::ffi::MZ_NO_FLUSH`): its flattened name in
     /// const_index (`ffi__MZ_NO_FLUSH`), a key that ends with it (a module nested in another), or its own name (a
     /// module of the same file). None unless the modules are lowercase names, as a type's path is not
@@ -11840,6 +11855,15 @@ impl Program {
             Expr::Path(None, p) if p.segs.len() > 2 && self.module_const(p).is_some() => {
                 let k = self.module_const(p).unwrap();
                 self.const_int_t(&k, depth)
+            }
+            // (a type's associated const through its modules, `crate::VectorSize::MAX` / `m::V::MAX` (naga's
+            // `ArrayVec<F, { crate::VectorSize::MAX }>`): the type by its flattened name, or its own in one file)
+            Expr::Path(None, p) if p.segs.len() > 2 && let Some(owner) = self.module_type_name(p) => {
+                let mut short = p.clone();
+                short.global = false;
+                short.segs = vec![p.segs[p.segs.len() - 2].clone(), p.segs[p.segs.len() - 1].clone()];
+                short.segs[0].name = owner;
+                self.eval_t_in(&Expr::Path(None, short), depth + 1, want, env)
             }
             Expr::MethodCall(recv, name, types, args, _)
                 if matches!(name.as_str(), "len" | "is_empty")

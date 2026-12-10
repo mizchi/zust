@@ -282,7 +282,13 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
     if arg.starts_with('|') {
         return false;
     }
-    if !by_ref && (arg.strip_prefix('&').is_some_and(|rest| !rest.trim_start().starts_with('[')) || arg.starts_with(|c: char| c.is_ascii_digit())) {
+    // (a whole-slice borrow of a name is a set too, `s.trim_matches(&ends[..])`)
+    let sliced = |rest: &str| {
+        let rest = rest.trim_start();
+        let n = rest.bytes().take_while(|&c| is_ident(c)).count();
+        n > 0 && rest[n..].trim_start().strip_prefix("[..]").is_some_and(|r| r.trim_start().starts_with(')'))
+    };
+    if !by_ref && (arg.strip_prefix('&').is_some_and(|rest| !rest.trim_start().starts_with('[') && !sliced(rest)) || arg.starts_with(|c: char| c.is_ascii_digit())) {
         return false;
     }
     // (nor a macro's fragment (`self.contains($name::$flag)` of a bitflags-like macro), nor a name the source
@@ -343,6 +349,16 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
         }
     }
     true
+}
+
+#[cfg(test)]
+#[test]
+fn whole_slice_borrows_of_a_name_are_char_sets() {
+    let src = "fn f(s: &str, ends: [char; 2], x: u8) { s.trim_matches(&ends[..]); xs.contains(&x); }";
+    assert!(char_set_call(src, "(&ends[..])", false, &mut None, &mut None));
+    assert!(char_set_call(src, "( & ends [..] )", false, &mut None, &mut None));
+    assert!(!char_set_call(src, "(&x)", false, &mut None, &mut None));
+    assert!(!char_set_call(src, "(&ends[1..])", false, &mut None, &mut None));
 }
 
 #[cfg(test)]
@@ -2889,6 +2905,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("matches", "__exr_str_matches_chars"),
         ("match_indices", "__exr_str_match_indices_chars"),
         ("split_inclusive", "__exr_str_split_inclusive_chars"),
+        ("trim_start_matches", "__exr_str_trim_start_matches_chars"),
+        ("trim_end_matches", "__exr_str_trim_end_matches_chars"),
+        ("trim_matches", "__exr_str_trim_matches_chars"),
     ] {
         // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
         let by_ref = method == "starts_with" || method == "ends_with";
