@@ -3242,10 +3242,12 @@ impl Session {
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
         prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
-        if let Some(&(first, _)) = marks.first() {
-            let user = user.min(items.len()).min(sums.len());
-            let first = items[..user].partition_point(|item| item.line < first);
-            prog.hoisted_trait_declarations.extend(sums[first..user].iter().filter_map(|s| s.trait_decl.clone()));
+        if standalone && !has_mod_word && !prog.ambiguous_methods.is_empty() {
+            let own = &items[..user.min(items.len())];
+            let root = marks.first().map_or(own, |&(line, _)| &own[..own.partition_point(|item| item.line < line)]);
+            if let Some(last) = root.last() {
+                prog.root_associated_traits = lexer::root_traits(&src[..last.end]);
+            }
         }
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))

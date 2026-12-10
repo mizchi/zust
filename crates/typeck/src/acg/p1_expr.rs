@@ -9226,8 +9226,7 @@ impl Cx<'_> {
     /// An unqualified associated call can name functions from multiple traits at once.
     #[cold]
     fn ambiguous_associated_call(&self, path: &crate::parse::Path) -> bool {
-        // Module and dependency traits require a separate scope check.
-        if self.prog.has_mods || !self.prog.item_crate.is_empty() {
+        if self.prog.root_associated_traits.is_empty() {
             return false;
         }
         let [owner, function] = path.segs.as_slice() else { return false };
@@ -9252,7 +9251,7 @@ impl Cx<'_> {
             }
             let Some(trait_name) = sig.impl_trait.as_deref() else { return false };
             let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim();
-            if sig.generics.is_empty() && self.prog.user_traits.contains(trait_name) && self.prog.associated_trait_in_scope(trait_name) {
+            if sig.generics.is_empty() && self.prog.root_associated_traits.iter().any(|tr| tr == trait_name) {
                 ambiguous |= first_trait.is_some_and(|first| first != trait_name);
                 first_trait = Some(trait_name);
             }

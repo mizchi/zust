@@ -1111,8 +1111,8 @@ pub struct Program {
     pub trait_scopes: Vec<(u32, u32, Vec<String>)>,
     /// Block-local traits and the lifted items where each is visible.
     hoisted_traits: FxMap<String, Vec<u32>>,
-    /// Trait declarations moved out of blocks, including ones without a recorded scope.
-    pub hoisted_trait_declarations: FxSet<String>,
+    /// Crate-root trait declarations available to an unqualified associated call.
+    pub root_associated_traits: Vec<String>,
     /// The program's own source, when it has modules or traits whose scopes traits_out_of_scope may need (empty
     /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
     pub own_src: String,
@@ -2468,12 +2468,6 @@ impl Program {
         })
     }
 
-    /// Whether an associated call can count this trait among its visible candidates.
-    pub fn associated_trait_in_scope(&self, name: &str) -> bool {
-        !self.hoisted_trait_declarations.contains(name)
-            || self.hoisted_traits.contains_key(name) && self.ref_trait_in_scope(name)
-    }
-
     /// The blanket impl's method of this name: where traits of two modules each give one, the one whose trait is in
     /// scope at the item being compiled (set_scope_item), else the first
     pub fn blanket_method(&self, name: &str) -> Option<u32> {
@@ -3030,7 +3024,7 @@ impl Program {
             fn_targs: FxMap::default(),
             trait_scopes: vec![],
             hoisted_traits: FxMap::default(),
-            hoisted_trait_declarations: FxSet::default(),
+            root_associated_traits: Vec::new(),
             own_src: String::new(),
             own_last_line: 0,
             disambiguate_numeric_from: true,
