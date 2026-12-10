@@ -2012,6 +2012,34 @@ fn associated_type_feature_gates() {
 }
 
 #[test]
+fn method_turbofish_preserves_the_trait_bound_arguments() {
+    let source = r#"
+trait Marker {}
+struct Internal;
+impl Marker for Internal {}
+trait Compare<R> {
+    type Output;
+    fn compare<M: Marker>(&self, rhs: &R) -> Self::Output;
+}
+fn abstract_right<L: Compare<R>, R>(left: L, right: R) {
+    let _value = left.compare::<Internal>(&right);
+    let _value = <L as Compare<R>>::compare::<Internal>(&left, &right);
+}
+fn fixed_right<L: Compare<u16>>(left: L, right: u16) {
+    let _value = left.compare::<Internal>(&right);
+}
+fn main() {}
+"#;
+    let check = |input| Session::new(Options { jobs: 1, ..Options::default() }).check(input);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = source.replace("left.compare::<Internal>(&right);\n}\n", "left.compare::<Internal>(&true);\n}\n");
+    let diagnostics = check(&invalid);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("expected `&u16`, found `&bool`"), "{diagnostics:?}");
+}
+
+#[test]
 fn receiver_types_follow_the_declared_self() {
     let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
     let valid = r#"use std::{pin::Pin, rc::Rc, sync::Arc};
