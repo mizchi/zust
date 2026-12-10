@@ -127,6 +127,8 @@ pub fn borrow_error(e: &str) -> bool {
 
 const RIGID_ASSOC_MISMATCH: &str = "(E0308, solved)";
 const RIGID_COMPARISON: &str = "(E0369, solved)";
+const RIGID_METHOD_BOUND: &str = "(E0599, solved)";
+const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
 
 /// borrow_error, and the borrow check's other errors: a use of what is not initialized (E0381), a temporary freed while
 /// borrowed (E0716), a match guard's change (E0510), a returned borrow (E0515, E0713), a closure that outlives what it
@@ -1135,6 +1137,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || (recheck_static.is_some() && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
                 || concrete_mismatch
+                || e.contains(RIGID_UFCS_BOUND)
+                || e.contains(RIGID_METHOD_BOUND)
                 || e.ends_with("(E0512)")
         };
         let ok = r.is_ok();
@@ -1152,7 +1156,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             }
         }
         if let Some(e) = e.filter(kept) {
-            return Err(e.replace("#`", "`"));
+            return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)"));
         }
         let b = cx.b;
         return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
@@ -1231,9 +1235,19 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let t = rest.strip_prefix('`')?.split('`').next()?;
         let n = t.strip_suffix('#')?;
         let marker = |b: &String| b.starts_with('\'') || matches!(b.as_str(), "Sized" | "?Sized" | "Send" | "Sync" | "Unpin");
-        let unbounded = cx.rg.inst_args.iter().any(|&a| matches!(a, Ty::Struct(s) if prog.structs[s as usize].name == t && prog.structs[s as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().all(marker))));
+        let receiver = cx.rg.inst_args.iter().copied().find(|&a| matches!(a, Ty::Struct(s) if prog.structs[s as usize].name == t && prog.is_placeholder(s)))?;
+        let Ty::Struct(sid) = receiver else { return None };
+        let unbounded = prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().all(marker));
         let blanket = prog.blanket.contains_key(m) || matches!(m, "into" | "try_into" | "borrow" | "borrow_mut" | "type_id");
-        (unbounded && !blanket).then(|| format!("{}no method named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]))
+        let mut declared = false;
+        let ruled_out = cx.env_rigid && prog.fns_named(m).into_iter().flatten().filter_map(|&id| {
+            let sig = &prog.sigs[id as usize];
+            sig.trait_of.as_deref().filter(|tr| sig.has_self && prog.tdb.user.contains(*tr))
+        }).all(|tr| {
+            declared = true;
+            !prog.targ_traits.contains(tr) && prog.tdb.excludes_rigid(prog, receiver, tr)
+        });
+        (!blanket && (unbounded || ruled_out && declared)).then(|| format!("{}no method named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]))
     };
     let r = match r {
         Err(e) if placeholder => Err(unbounded_method(&e).unwrap_or(e)),
@@ -1244,7 +1258,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let solved = |e: &str| e.contains(crate::traits::SOLVED_NO)
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
         || e.contains(RIGID_ASSOC_MISMATCH)
-        || e.contains(RIGID_COMPARISON);
+        || e.contains(RIGID_COMPARISON)
+        || e.contains(RIGID_METHOD_BOUND)
+        || e.contains(RIGID_UFCS_BOUND);
     if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
@@ -1260,6 +1276,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             .replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)")
             .replace(RIGID_ASSOC_MISMATCH, "(E0308)")
             .replace(RIGID_COMPARISON, "(E0369)")
+            .replace(RIGID_METHOD_BOUND, "(E0599)")
+            .replace(RIGID_UFCS_BOUND, "(E0277)")
     } else {
         e
     });

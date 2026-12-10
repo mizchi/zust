@@ -3611,6 +3611,40 @@ fn blanket_impls_must_prove_iterator_supertraits() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn generic_methods_require_the_receiver_traits() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    let pre = "trait Enabled { fn run(&self) {} }\nstruct Wrap<T>(T);\nimpl<T: Copy> Enabled for Wrap<T> {}\n";
+    let bad = format!("{pre}impl<T> Wrap<T> {{ fn call(&self) {{ self.run(); }} }}\nfn main() {{}}");
+    let errors = check(&bad);
+    assert!(errors.iter().any(|d| d.msg.contains("trait bounds were not satisfied") && d.msg.contains("Enabled") && d.msg.contains("E0599")), "{errors:?}");
+    let instantiated = bad.replace("fn main() {}", "fn main() { Wrap(0u8).call(); }");
+    let errors = check(&instantiated);
+    assert!(errors.iter().any(|d| d.msg.contains("trait bounds were not satisfied") && d.msg.contains("Enabled") && d.msg.contains("E0599")), "{errors:?}");
+    let good = bad.replace("impl<T> Wrap<T>", "impl<T: Copy> Wrap<T>");
+    assert!(check(&good).is_empty(), "{:?}", check(&good));
+    let deref = format!("{pre}struct Target;\nimpl Enabled for Target {{}}\nimpl<T> std::ops::Deref for Wrap<T> {{ type Target = Target; fn deref(&self) -> &Target {{ &Target }} }}\nimpl<T> Wrap<T> {{ fn call(&self) {{ self.run(); }} }}\nfn main() {{}}");
+    assert!(check(&deref).is_empty(), "{:?}", check(&deref));
+    let same_name = "trait Enabled { fn run(&self) {} }\nstruct Wrap<T: Enabled>(T);\nimpl<T: Enabled + Copy> Enabled for Wrap<T> {}\nimpl<T: Enabled> Wrap<T> { fn call(&self) { self.run(); } }\nfn main() {}";
+    let errors = check(same_name);
+    assert!(errors.iter().any(|d| d.msg.contains("trait bounds were not satisfied") && d.msg.contains("Enabled") && d.msg.contains("E0599")), "{errors:?}");
+
+    let missing = "trait Other {}\ntrait HasMethod { fn run(&self); }\nfn f<T: Other>(arg: T) { arg.run(); }\nfn main() {}";
+    let errors = check(missing);
+    assert!(errors.iter().any(|d| d.msg.contains("no method named `run` found for type parameter `T`")), "{errors:?}");
+    let comparison = "fn f<T>(a: &T, b: &T) -> std::cmp::Ordering { a.cmp(b) }\nfn main() {}";
+    let errors = check(comparison);
+    assert!(errors.iter().any(|d| d.msg.contains("no method named `cmp` found for type parameter `T`")), "{errors:?}");
+    let comparison = comparison.replace("fn f<T>", "fn f<T: Ord>");
+    assert!(check(&comparison).is_empty(), "{:?}", check(&comparison));
+
+    let ufcs = "trait ToNumber { fn number(&self) -> isize; }\ntrait Getter { type Value; fn get(&self) -> Self::Value; }\nfn f<T: Getter>(arg: T) -> isize { ToNumber::number(&arg.get()) }\nfn main() {}";
+    let errors = check(ufcs);
+    assert!(errors.iter().any(|d| d.msg.contains("Value: ToNumber") && d.msg.contains("E0277")), "{errors:?}");
+    let valid = ufcs.replace("T: Getter", "T: Getter<Value: ToNumber>");
+    assert!(check(&valid).is_empty(), "{:?}", check(&valid));
+}
+
 /// An impl is for a type only when the type meets the impl's bounds, its where clauses' too (issue #2): nested goals of
 /// traits of the program's. Also a trait's supertraits must be implemented by an impl's self type, and an impl for a
 /// reference is not for the type it refers to. Each was checked against rustc 1.97

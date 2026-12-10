@@ -3665,6 +3665,11 @@ impl Cx<'_> {
         // A method of Box<T> taking its pin uses the original Pin<&mut Box<T>>.
         // Dereferencing through the box would expose T without a pin.
         let forced = self.explicit_trait.as_ref().filter(|(member, _)| member == method).map(|(_, trait_name)| trait_name);
+        if let Some(tr) = forced
+            && let Some(error) = self.rigid_trait_receiver_error(p.ty(), tr)
+        {
+            return err(msp.at, error);
+        }
         if let Place::Mem(address, offset, receiver @ Ty::Struct(pin)) = p
             && let Some((mutable, boxed @ Ty::Box(_))) = self.prog.pinned_reference(receiver)
             // A by-value inherent method is at the same receiver candidate and takes precedence.
@@ -3860,6 +3865,8 @@ impl Cx<'_> {
                 _ => true,
             }
         };
+        let rigid = self.env_rigid && self.rg.inst_args.iter().any(|&ty| prog.is_placeholder_ty(ty));
+        let mut missing_bound = None;
         let (a, o, sid, id) = loop {
             let (a, o, sid) = loop {
                 wrap = match p.ty() {
@@ -4133,7 +4140,30 @@ impl Cx<'_> {
                 }
                 own => own,
             };
-            let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id, sid))).filter(|&id| {
+            let receiver = Ty::Struct(sid);
+            let check_bound = rigid && prog.holds_placeholder(receiver, 0);
+            let mut allowed = |id: u32| {
+                if !check_bound {
+                    return true;
+                }
+                let sig = &prog.sigs[id as usize];
+                let tr = sig.trait_of.as_deref().or(sig.impl_trait.as_deref());
+                if let Some(tr) = tr && prog.tdb.user.contains(tr) && !prog.targ_traits.contains(tr)
+                    && prog.tdb.excludes_rigid(prog, receiver, tr)
+                {
+                    missing_bound.get_or_insert((receiver, tr));
+                    return false;
+                }
+                true
+            };
+            let found = if check_bound {
+                own.filter(|&id| allowed(id)).or_else(|| {
+                    prog.self_default_method_matching(sid, &name, |id| fits_pin(id, sid) && allowed(id))
+                })
+            } else {
+                own.or_else(|| prog.self_default_method(sid, &name).filter(|&id| fits_pin(id, sid)))
+            };
+            let found = found.filter(|&id| {
                 if self.prog.blanket_method(&name).as_ref() != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;
                 }
@@ -4274,6 +4304,10 @@ impl Cx<'_> {
                 let result = self.to_string_value(&path_expr(temporary), SP);
                 self.scopes.pop();
                 return result;
+            }
+            if let Some((receiver, tr)) = missing_bound {
+                let receiver = crate::traits::display_ty(prog, receiver);
+                return err(SP, format!("the method `{name}` exists for `{receiver}`, but its trait bounds were not satisfied: `{receiver}: {tr}` {}", super::RIGID_METHOD_BOUND));
             }
             let sname = self.prog.structs[sid as usize].name.clone();
             // (only an associated function of the name, or a trait's default one: rustc's note)
@@ -4980,6 +5014,17 @@ impl Cx<'_> {
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
         self.method_in_bounds(bounds, name)
+    }
+
+    fn rigid_trait_receiver_error(&self, receiver: Ty, tr: &str) -> Option<String> {
+        if !self.env_rigid || !self.prog.is_placeholder_ty(receiver)
+            || !self.prog.tdb.user.contains(tr) || self.prog.targ_traits.contains(tr)
+            || !self.prog.tdb.excludes_rigid(self.prog, receiver, tr)
+        {
+            return None;
+        }
+        let message = crate::traits::not_held(&crate::traits::display_ty(self.prog, receiver), tr);
+        Some(format!("{message} {}", super::RIGID_UFCS_BOUND))
     }
 
     pub(crate) fn method_in_bounds(&self, bounds: &[String], name: &str) -> Option<u32> {
@@ -8017,6 +8062,11 @@ impl Cx<'_> {
         if sig.trait_of.is_some() {
             let m = self.prog.names[id as usize].rsplit("::").next().unwrap().to_string();
             let tr0 = sig.trait_of.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+            if sig.has_self && let Some(tr) = tr0
+                && let Some(error) = self.rigid_trait_receiver_error(args[0], tr)
+            {
+                return err(span, error);
+            }
             let held_debug = tr0 == Some("Debug")
                 && matches!(args.as_slice(), [receiver] if self.has_structured_bound("Debug", *receiver, &[]));
             let from_where = held_debug || (self.is_prelude_sub_declaration(id)
