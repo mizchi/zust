@@ -391,6 +391,7 @@ check-pass	associated-types/issue-24338.rs
 run-pass	associated-types/issue-25700-1.rs
 run-pass	associated-types/issue-25700-2.rs
 compile-fail	associated-types/issue-26262.rs
+compile-fail	associated-types/issue-27675-unchecked-bounds.rs
 run-pass	associated-types/issue-27901.rs
 check-pass	associated-types/issue-28871.rs
 check-pass	associated-types/issue-31597.rs
