@@ -437,6 +437,7 @@ check-pass	associated-types/object-normalization.rs
 check-pass	associated-types/param-env-normalize-cycle.rs
 compile-fail	associated-types/param-env-shadowing-false-positive.rs
 compile-fail	associated-types/param-env-shadowing-gat.rs
+compile-fail	associated-types/param-env-shadowing-issue-149910.rs
 compile-fail	associated-types/param-env-shadowing-suggestion-no-ice-on-missing-assoc-value.rs
 compile-fail	associated-types/point-at-type-on-obligation-failure-2.rs
 compile-fail	associated-types/point-at-type-on-obligation-failure.rs

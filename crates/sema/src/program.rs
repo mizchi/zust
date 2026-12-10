@@ -14970,18 +14970,19 @@ impl Program {
         if let Some(v) = self.dyn_binding(t, None, name) {
             return Some(v);
         }
-        // An abstract receiver's bounds identify the trait that declares this projection. An unrelated
-        // blanket impl can match its self type while requiring a bound the receiver does not have.
+        // A bound in the parameter environment identifies the trait that declares the projection.
         let declared = if let Ty::Struct(sid) = t && self.is_placeholder(sid) {
             if let Some(value) = self.placeholder_binding(sid, name) {
                 return Some(value);
             }
-            if self.assoc_placeholder_of(sid).is_none() {
-                self.assoc_placeholder(sid, name).and_then(|projection| {
-                    let (_, bound, _) = self.assoc_placeholder_of(projection)?;
-                    let tr = bound.split('<').next()?.trim().rsplit("::").next()?.to_string();
-                    Some((projection, tr))
-                })
+            if self.assoc_placeholder_of(sid).is_none()
+                && let Some(projection) = self.assoc_placeholder(sid, name)
+                && let Some((_, bound, _)) = self.assoc_placeholder_of(projection)
+            {
+                // An argument-free bound keeps the projection abstract. Comparing parameterized
+                // bounds also needs the projection's arguments, including its lifetimes.
+                let Some((tr, _)) = bound.split_once('<') else { return Some(Ty::Struct(projection)) };
+                Some((projection, tr.trim().rsplit("::").next().unwrap_or(tr).to_string()))
             } else {
                 None
             }
