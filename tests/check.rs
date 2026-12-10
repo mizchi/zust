@@ -8662,6 +8662,48 @@ fn requires_y<T: Properties<Y = i32>>(_: &T) {}
 }
 
 #[test]
+fn associated_bindings_use_the_declaring_supertrait() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = r#"
+trait Parent<P = u8> { type Item; }
+trait Left<T>: Parent<T> {}
+trait Right: Parent {}
+trait Both<T>: Left<T> + Right {}
+struct Value;
+impl Parent for Value { type Item = bool; }
+impl Parent<u16> for Value { type Item = char; }
+impl Left<u8> for Value {}
+impl Right for Value {}
+impl Both<u8> for Value {}
+fn requires<T: Both<u8, Item = bool>>(_: T) {}
+"#;
+    let valid = format!("{prefix}fn main() {{ requires(Value); }}");
+    assert!(check(&valid).is_empty(), "{valid}");
+    let invalid = valid.replace("Item = bool>>", "Item = char>>");
+    let through_where = invalid.replace("trait Left<T>: Parent<T>", "trait Left<T> where Self: Parent<T>");
+    for source in [invalid, through_where] {
+        let errors = check(&source);
+        assert!(errors.iter().any(|d| d.msg.contains("<Value as Parent<u8>>::Item") && d.msg.contains("E0271")), "{source}\n{errors:?}");
+    }
+    let via_impl = valid.replace("fn requires<T: Both<u8, Item = bool>>(_: T) {}", "trait Accepted {}\nimpl<T: Both<u8, Item = bool>> Accepted for T {}\nfn requires<T: Accepted>(_: T) {}");
+    assert!(check(&via_impl).is_empty(), "{via_impl}");
+    let invalid_impl = via_impl.replace("Item = bool>>", "Item = char>>");
+    let diagnostics = check(&invalid_impl);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Accepted") && d.msg.contains("E0277")), "{diagnostics:?}");
+
+    let own = r#"
+trait Parent { type Item; }
+trait Child: Parent { type Item; }
+struct Value;
+impl Parent for Value { type Item = u8; }
+impl Child for Value { type Item = u16; }
+fn requires<T: Child<Item = u16>>(_: T) {}
+fn main() { requires(Value); }
+"#;
+    assert!(check(own).is_empty(), "{own}");
+}
+
+#[test]
 fn const_arguments_keep_their_types_before_instantiation() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for (source, line, message) in [

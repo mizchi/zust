@@ -5135,10 +5135,14 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         let lts: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
         let all: Vec<Bound> = supers.iter().chain(self_where.iter().copied()).filter(|b| matches!(b, Bound::Trait(false, _))).cloned().collect();
         let texts = bound_names(&all)?;
-        if !texts.is_empty() && (!lts.is_empty() || !self_where.is_empty() || texts.iter().any(|t| t.contains('\''))) {
-            let mut v = vec![lts.join(",")];
-            v.extend(texts);
-            sm.trait_generics.push((crate::types::LT_SUPERS.to_string(), v));
+        if !texts.is_empty() {
+            if !lts.is_empty() || !self_where.is_empty() || texts.iter().any(|t| t.contains('\'')) {
+                let mut v = vec![lts.join(",")];
+                v.extend(texts);
+                sm.trait_generics.push((crate::types::LT_SUPERS.to_string(), v));
+            } else {
+                sm.trait_generics.push((crate::types::ASSOC_SUPER_REFS.to_string(), texts));
+            }
         }
     }
     sm.trait_decl = Some(n.clone());
@@ -6106,7 +6110,11 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 sm.assoc_bounds.push((ow.base.clone(), n.clone(), names));
                 return Ok(sm);
             }
-            ItemKind::Type(..) => return Ok(Summary::default()),
+            ItemKind::Type(name, ..) => {
+                let mut sm = Summary::default();
+                sm.trait_generics.push((crate::types::DEFAULT_ASSOC_TYPE.to_string(), vec![ow.base.clone(), name.clone()]));
+                return Ok(sm);
+            }
             // `const K: i32 = 3;` (with a default, a const named `Trait::K`)
             ItemKind::Const(n, t, e) => {
                 let mut sm = Summary::default();

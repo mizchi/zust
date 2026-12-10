@@ -644,6 +644,8 @@ pub const SELF_OUTLIVES: &str = "#outlives";
 /// lifetime parameters joined by commas, then each supertrait's text (those of a `where Self:` clause too). Made
 /// for a trait with lifetime parameters, a supertrait that names a lifetime, or a `where Self:` supertrait
 pub const LT_SUPERS: &str = "#lt_supers";
+pub const ASSOC_SUPER_REFS: &str = "#assoc_super_refs";
+pub const DEFAULT_ASSOC_TYPE: &str = "#default_assoc_type";
 
 /// A type that must outlive what a trait's declaration requires of Self: the self type of `impl Tr<'x> for S<'a, T>`,
 /// or a trait object `dyn Tr<'x> + 'r`

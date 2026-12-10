@@ -277,6 +277,7 @@ compile-fail	associated-types/associated-type-where-non-lifetime-type.rs
 run-pass	associated-types/associated-types-basic.rs
 run-pass	associated-types/associated-types-binding-in-trait.rs
 run-pass	associated-types/associated-types-binding-in-where-clause.rs
+compile-fail	associated-types/associated-types-binding-to-type-defined-in-supertrait.rs
 check-pass	associated-types/associated-types-bound-ambiguity.rs
 compile-fail	associated-types/associated-types-bound-failure.rs
 run-pass	associated-types/associated-types-bound.rs
@@ -365,6 +366,7 @@ compile-fail	associated-types/hr-associated-type-bound-param-5.rs
 compile-fail	associated-types/hr-associated-type-bound-param-6.rs
 compile-fail	associated-types/ident-from-macro-expansion.rs
 check-pass	associated-types/impl-trait-member-type-resolution-57399.rs
+compile-fail	associated-types/impl-trait-return-missing-constraint.rs
 compile-fail	associated-types/impl-wf-cycle-1.rs
 compile-fail	associated-types/impl-wf-cycle-2.rs
 compile-fail	associated-types/impl-wf-cycle-3.rs
