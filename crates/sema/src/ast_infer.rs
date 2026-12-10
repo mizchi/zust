@@ -1432,6 +1432,25 @@ impl Inf<'_> {
 
     /// Infer each supplied formatting argument once. A named width or precision constrains
     /// its supplied expression to usize, or the captured local when no expression was supplied.
+    /// The type of `write!(d, ..)` where d's type is known: what its writer's `write_fmt` (or `write_str`) returns, as
+    /// the code generator calls it (`io::Result<()>` of an `io::Write`), so that a closure whose value it is has a
+    /// return type (`(0..n).try_for_each(|_| write!(self, "{}", c))?` in codespan-reporting)
+    fn write_dest_result(&mut self, g: &crate::parse::MacroArguments) -> Option<Ty> {
+        let ki = self.macro_args_kept(g)?;
+        let dest = self.keep[ki].first()?.clone();
+        self.no_record += 1;
+        let v = self.expr(&dest);
+        self.no_record -= 1;
+        let mut t = self.resolve(v)?;
+        while let Ty::Ref(_, inner) = t {
+            t = *inner;
+        }
+        let Ty::Struct(sid) = t else { return None };
+        let id = self.prog.method(sid, "write_fmt").or_else(|| self.prog.method(sid, "write_str")).or_else(|| self.prog.trait_fn_for("Write", "write_fmt", t))?;
+        let ret = self.prog.sigs[id as usize].ret;
+        (!self.prog.has_param(ret)).then_some(ret)
+    }
+
     fn fmt_width_vars(&mut self, g: &crate::parse::MacroArguments) {
         let Some(ki) = self.macro_args_kept(g) else { return };
         let mut widths = Vec::new();
@@ -3591,6 +3610,9 @@ impl Inf<'_> {
         if is_fmt_macro(p) {
             self.fmt_width_vars(g);
             let unit = matches!(macro_name(p), "print" | "println" | "eprint" | "eprintln");
+            if !unit && matches!(macro_name(p), "write" | "writeln") && let Some(t) = self.write_dest_result(g) {
+                return self.known(t);
+            }
             return if unit { self.known(Ty::Unit) } else { self.var() };
         }
         // (`assert_eq!(6, (0..3).map(|i| x[i]).sum::<u64>())`: both sides are inferred (`i` is a usize from the index),

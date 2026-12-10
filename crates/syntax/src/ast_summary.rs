@@ -5581,7 +5581,11 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         }
     }
     let initializer = if owner.is_none() {
-        initializer_callbacks(&name, &item.init_text, sm)
+        // (an unnamed one's by its initializer, as the item is summarized from its own text (and kept by it): a
+        // derive's `const _: fn() = || { .. };` assertions, several on one item (bytemuck's Zeroable and Pod), each
+        // its own callback)
+        let unnamed = format!("_{:x}", item.init_text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
+        initializer_callbacks(if name == "_" { &unnamed } else { &name }, &item.init_text, sm)
     } else {
         item.init_text.clone()
     };

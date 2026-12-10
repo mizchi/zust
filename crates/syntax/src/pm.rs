@@ -728,7 +728,11 @@ impl<'a> Scope<'a> {
             if std_or_tool(segs[0]) && !self.renames.iter().any(|(_, a)| a == segs[0]) {
                 return None;
             }
-        } else if (kind == Kind::Attr && BUILTIN_ATTRS.contains(&last)) || (kind == Kind::Derive && BUILTIN_DERIVES.contains(&last) && !self.imported.iter().any(|x| x == last)) {
+        // (`derive` is a proc macro's where the crate imports one of the name: `use macro_rules_attribute::derive;`,
+        // whose `#[derive(Copy, ConstDefault!)]` calls a `macro_rules!` macro with the item (wgpu-types))
+        } else if (kind == Kind::Attr && BUILTIN_ATTRS.contains(&last) && !(last == "derive" && self.imported.iter().any(|x| x == last)))
+            || (kind == Kind::Derive && BUILTIN_DERIVES.contains(&last) && !self.imported.iter().any(|x| x == last))
+        {
             return None;
         }
         // (the name, and the names it renames, to their end)
@@ -941,7 +945,11 @@ pub(crate) fn expand_items_spanned(
             }
         }
         let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        let is_derive = seg_refs == ["derive"] && sym(j, b'(');
+        // (std's own by its path too, as a proc macro writes it back, `#[::core::prelude::v1::derive(Copy, Pod)]`
+        // (macro_rules_attribute): its derives are expanded as the plain one's are)
+        let std_derive = matches!(seg_refs.as_slice(), ["core" | "std", "prelude", "v1", "derive"]);
+        let is_derive = (std_derive || seg_refs == ["derive"] && scope.resolve(&seg_refs, Kind::Attr).is_none()) && sym(j, b'(');
+        let derive_path = if is_derive { &text[toks[k + 2].1..toks[j - 1].2] } else { "" };
         let found = if is_derive { None } else { scope.resolve(&seg_refs, Kind::Attr) };
         // (the derives of a `#[derive(..)]`: (start byte, end byte, path, the proc macro))
         let mut derives: Vec<(usize, usize, Option<(&Lib, String)>)> = vec![];
@@ -1058,7 +1066,7 @@ pub(crate) fn expand_items_spanned(
             let mut s = String::new();
             s.push_str(&text[start..a]);
             if !keep.is_empty() {
-                s.push_str(&format!("#[derive({})]", keep.join(", ")));
+                s.push_str(&format!("#[{derive_path}({})]", keep.join(", ")));
             }
             s.push_str(&text[e..iend]);
             // (on one line: comments in the item would comment out the rest of the line once its line breaks go, so
@@ -1479,6 +1487,14 @@ mod tests {
         let s7 = Scope::new(&pm, b"", &toks);
         assert_eq!(s7.resolve(&["re", "run"], Kind::Bang).map(|x| x.1).as_deref(), Some("make"));
         assert_eq!(s7.resolve(&["pm", "run"], Kind::Bang).map(|x| x.1).as_deref(), Some("run"));
+        // (`derive` is the language's, unless the crate imports one: macro_rules_attribute's, which wgpu-types uses
+        // for its `#[derive(Copy, ConstDefault!)]`)
+        let mra = vec![dylib_lib("mra", Path::new(""), vec![("derive".into(), Kind::Attr)])];
+        for (src, imported) in [("use mra::derive;\n", true), ("use mra::*;\n", false), ("", false)] {
+            let toks = crate::lexer::tokenize(src.as_bytes());
+            let s8 = Scope::new(&mra, src.as_bytes(), &toks);
+            assert_eq!(s8.resolve(&["derive"], Kind::Attr).is_some(), imported, "{src}");
+        }
     }
 
     #[test]
