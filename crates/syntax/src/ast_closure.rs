@@ -1768,20 +1768,26 @@ pub fn binds_name(e: &Expr, n: &str, d: u32) -> bool {
     binds_name_or_item(e, n, d, false)
 }
 
-fn binds_name_or_item(e: &Expr, n: &str, d: u32, items: bool) -> bool {
+/// Whether a block may introduce another binding for the given name.
+pub fn block_binds_name(b: &crate::parse::Block, n: &str) -> bool {
+    block_binds(b, n, 0, true)
+}
+
+fn block_binds(b: &crate::parse::Block, n: &str, d: u32, items: bool) -> bool {
     if d > 64 {
         return true;
     }
-    // (a `let .. else`'s block is a block too: its lets bind names, as any block's)
-    fn block_binds(b: &crate::parse::Block, n: &str, d: u32, items: bool) -> bool {
-        if d > 64 {
-            return true;
-        }
-        b.stmts.iter().any(|s| match s {
-            Stmt::Let(p, _, init, els, ..) => pat_binds_name(p, n) || init.as_ref().is_some_and(|x| binds_name_or_item(x, n, d + 1, items)) || els.as_ref().is_some_and(|b| block_binds(b, n, d + 1, items)),
-            Stmt::Expr(x, _) => binds_name_or_item(x, n, d + 1, items),
-            Stmt::Item(_) => items,
-        })
+    b.stmts.iter().any(|s| match s {
+        Stmt::Let(p, _, init, els, ..) => pat_binds_name(p, n) || init.as_ref().is_some_and(|x| binds_name_or_item(x, n, d + 1, items))
+            || els.as_ref().is_some_and(|b| block_binds(b, n, d + 1, items)),
+        Stmt::Expr(x, _) => binds_name_or_item(x, n, d + 1, items),
+        Stmt::Item(_) => items,
+    })
+}
+
+fn binds_name_or_item(e: &Expr, n: &str, d: u32, items: bool) -> bool {
+    if d > 64 {
+        return true;
     }
     let block = |b: &crate::parse::Block| block_binds(b, n, d, items);
     let binds = |x: &Expr| binds_name_or_item(x, n, d + 1, items);

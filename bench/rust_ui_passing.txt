@@ -2049,6 +2049,8 @@ compile-fail	const-generics/invalid-rustc_legacy_const_generics-issue-123077.rs
 compile-fail	const-generics/issues/index_array_bad_type.rs
 check-pass	const-generics/issues/issue-60818-struct-constructors.rs
 build-pass	const-generics/issues/issue-61336-1.rs
+compile-fail	const-generics/issues/issue-61336-2.rs
+compile-fail	const-generics/issues/issue-61336.rs
 check-pass	const-generics/issues/issue-61422.rs
 run-pass	const-generics/issues/issue-61432.rs
 run-pass	const-generics/issues/issue-62187-encountered-polymorphic-const.rs
@@ -7853,6 +7855,9 @@ run-pass	repeat-expr/repeat-expr-in-static.rs
 compile-fail	repeat-expr/repeat-to-run-dtor-twice.rs
 compile-fail	repeat-expr/repeat_count.rs
 compile-fail	repeat-expr/typo-in-repeat-expr-issue-80173.rs
+compile-fail	repeat-expr/zero_diverging_consts.rs
+compile-fail	repeat-expr/zero_diverging_type_relative_consts.rs
+compile-fail	repeat-expr/zero_infer_diverging_consts.rs
 run-pass	repr/align-with-extern-c-fn.rs
 run-pass	repr/aligned_enum_cast.rs
 compile-fail	repr/explicit-rust-repr-conflicts.rs

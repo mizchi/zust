@@ -1858,8 +1858,29 @@ fn repeat_needs_copy_and_marker_supertraits() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let src = "trait Num: Copy {}\nfn ok<T: Num>(x: T) -> [T; 3] { [x; 3] }\nfn ok2<T: Copy, const N: usize>(x: T) -> [T; N] { [x; N] }\nfn g<T, const N: usize>(x: T) -> [T; N] {\n    [x; N]\n}\nfn h<T>(x: T) -> [T; 3] {\n    [x; 3]\n}\nfn main() {}\ntrait Dup: Clone {}\nfn dup<T: Dup>(x: &T) -> T { x.clone() }\ntrait Cp: Copy {}\nfn dup2<T: Cp>(x: &T) -> T { x.clone() }\n";
     let d = s.check(src);
-    assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![8], "{d:?}");
+    assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![5], "{d:?}");
     assert!(d[0].msg.contains("the trait bound `T: Copy` is not satisfied"), "{d:?}");
+    let literal_length = "fn repeat<T>(x: T) -> [T; 3] {\n    [x; 3]\n}\nfn main() {}";
+    assert!(s.check(literal_length).iter().any(|d| d.line == 2 && d.msg.contains("`T: Copy`")), "{literal_length}");
+    let block_length = "fn repeat<T, const N: usize>(x: T) -> [T; N] {\n    [x; { N }]\n}\nfn main() {}";
+    assert!(s.check(block_length).iter().any(|d| d.line == 2 && d.msg.contains("`T: Copy`")), "{block_length}");
+}
+
+#[test]
+fn zero_repeat_of_never_constants_does_not_diverge() {
+    let cases = [
+        "fn f() -> u32 { [const { panic!() } as !; 0]; }",
+        "fn f() -> u32 { let _: [_; 0] = [const { panic!() } as !; _]; }",
+        "struct Error;\nimpl Error { const VALUE: ! = panic!(); }\nfn f() -> u32 { [Error::VALUE; 0]; }",
+    ];
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for body in cases {
+        let diagnostics = check(&format!("{body}\nfn main() {{}}"));
+        assert!(diagnostics.iter().any(|error| error.msg.contains("expected `u32`, found `()`")), "{body}\n{diagnostics:?}");
+    }
+    let invalid = "fn main() { let _ = [const { missing } as !; 0]; }";
+    let diagnostics = check(invalid);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("cannot find") && error.msg.contains("missing")), "{diagnostics:?}");
 }
 
 /// Review of #68: a supertrait chain gives no Copy it does not have, and its equation however deep it is (or in a

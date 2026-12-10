@@ -2957,6 +2957,17 @@ impl Cx<'_> {
 
     pub(crate) fn repeat_lit(&mut self, e: &Expr, expected: Option<Ty>, discard: bool) -> R<V> {
         let Expr::Repeat(x, len) = e else { unreachable!() };
+        let operand = strip_paren(x);
+        let constant_ty = match operand {
+            Expr::Path(owner, p) if owner.is_some() || ident_of(p).is_none_or(|n| self.lookup(n).is_none()) => {
+                self.const_of(operand).and_then(|id| {
+                    let item = &self.prog.consts[id as usize];
+                    item.stat.is_none().then_some(item.ty)
+                })
+            }
+            _ => None,
+        };
+        let constant = constant_ty.is_some() || matches!(operand, Expr::Const(_));
         // (`[0; _]`: the length the expected array type has)
         let (n, expected) = if crate::ast_types::infer_array_len(len) {
             let concrete_array = |ty: &Ty| matches!(ty, Ty::Array(_, n) if *n < crate::types::CONST_LEN_BASE);
@@ -2970,9 +2981,34 @@ impl Cx<'_> {
         // (the element's type: of an expected array, or of a slice, as `&[0; N]` where `&[u8]` is expected, behind a
         // reference that is not promoted to static data (a length that is not a literal))
         let exp = match expected {
-            Some(Ty::Array(t, _) | Ty::Slice(t)) => Some(*t),
+            Some(Ty::Array(t, _) | Ty::Slice(t)) => Some(*t).filter(|&t| !has_hole(self.prog, t)),
             _ => None,
         };
+        let inline_never = n == 0
+            && matches!(operand, Expr::Cast(inner, ty) if matches!(strip_paren(inner), Expr::Const(_)) && matches!(**ty, crate::parse::Ty::Never));
+        if inline_never {
+            // Check the inline operand without adding an execution path to it.
+            let done = self.b.create_block();
+            let check = self.b.create_block();
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(check);
+            let temps = self.temps.len();
+            let dead = self.dead_stmt;
+            self.expr(x, exp)?;
+            self.temps.truncate(temps);
+            if self.b.live_block().is_some() {
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+            }
+            self.b.switch_to_block(done);
+            self.dead_stmt = dead;
+        }
+        if n == 0 && (constant_ty == Some(Ty::Never) || inline_never) {
+            let t = Ty::Array(intern(exp.unwrap_or(Ty::Never)), 0);
+            return Ok(((!discard).then(|| self.temp(t)), t));
+        }
+        if self.user_code && let Some(t) = constant_ty.filter(|t| t.is_unsized()) {
+            return err(expr_start(x), format!("the size for values of type `{}` cannot be known at compilation time {}", self.prog.tn(t), super::RIGID_REPEAT_BOUND));
+        }
         let (v, elem) = self.expr(x, exp)?;
         if elem == Ty::Never {
             return Ok((None, Ty::Never));
@@ -2987,12 +3023,6 @@ impl Cx<'_> {
         };
         // (E0277: two or more copies of a value need it to be Copy; a constant (`[C; 4]`, `[const { .. }; 4]`) is
         // evaluated for each)
-        let constant = match strip_paren(x) {
-            // (the resolver's: `Self::C`, `m::C`, a local of the name shadows it)
-            e @ Expr::Path(None, p) => p.segs.len() >= 1 && (p.segs.len() >= 2 || self.lookup(&p.segs[0].name).is_none()) && self.const_of(e).is_some(),
-            Expr::Const(_) => true,
-            _ => false,
-        };
         // (Copy as a trait: `&mut T` is not, though the borrow check's is_copy counts it, as it is reborrowed)
         let is_copy = |p: &Program, t: Ty| super::borrowck::is_copy(p, t, 0) && !copy_mut_ref(p, t, 0);
         if n >= 2 && self.user_code && !constant && !is_copy(self.prog, elem) {
