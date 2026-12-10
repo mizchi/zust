@@ -24735,9 +24735,8 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
 }
 
 /// A derive of the program's whose field does not have the derived trait: `line:col: ..` of the first such field
-/// (`#[derive(Hash)] struct S { x: Error }`, `#[derive(Eq)]` of an f64). Only what is sure: a field of a struct or enum
-/// of the program's that neither derives nor implements the trait, and a float (inside an Option, an array, a tuple,
-/// a Box, a Vec or a reference too) for Eq, Ord and Hash
+/// (`#[derive(Hash)] struct S { x: Error }`, `#[derive(Eq)]` of an f64).
+/// Follow built-in containers whose implementation requires the trait of their contents.
 fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
     fn float_in(p: &Program, t: Ty, depth: u32) -> Option<&'static str> {
         match t {
@@ -24749,6 +24748,37 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                 let std_wrap = sd.base.is_some_and(|b| p.is_tuple(b) || matches!(p.structs[b as usize].name.as_str(), "Option" | "Vec"));
                 sd.args.iter().filter(|_| std_wrap).find_map(|&a| float_in(p, a, depth + 1))
             }
+            _ => None,
+        }
+    }
+    fn missing_in_field(p: &Program, t: Ty, tr: &str, user: usize, depth: u32) -> Option<Ty> {
+        if depth > 8 {
+            return None;
+        }
+        match t {
+            Ty::Struct(s) => {
+                let def = &p.structs[s as usize];
+                if let Some(base) = def.base {
+                    let builtin = p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from);
+                    let name = crate::prelude::unrenamed(&p.structs[base as usize].name);
+                    if p.is_tuple(base) || tr != "Default" && builtin && matches!(name, "Option" | "Vec" | "Result") {
+                        return def.args.iter().find_map(|&arg| missing_in_field(p, arg, tr, user, depth + 1));
+                    }
+                    if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") && p.is_prelude_rc(base) {
+                        return missing_in_field(p, *def.args.first()?, tr, user, depth + 1);
+                    }
+                } else if def.placeholder.is_none() && !p.is_tuple(s)
+                    && p.struct_item.get(s as usize).is_some_and(|&item| (item as usize) < user)
+                    && !p.implements(t, tr)
+                {
+                    return Some(t);
+                }
+                None
+            }
+            Ty::Array(element, _) if tr != "Default" => missing_in_field(p, *element, tr, user, depth + 1),
+            Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
+                && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
+                && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some(t),
             _ => None,
         }
     }
@@ -24794,13 +24824,15 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                 for d in derives {
                     let d = d.as_str();
                     let float = if matches!(d, "Eq" | "Ord" | "Hash") { float_in(prog, *ft, 0) } else { None };
-                    let own_missing = matches!(d, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Debug") && matches!(*ft, Ty::Struct(f) if {
-                        let fd = &prog.structs[f as usize];
-                        fd.base.is_none() && fd.placeholder.is_none() && !prog.is_tuple(f) && prog.struct_item.get(f as usize).is_some_and(|&fi| (fi as usize) < items.len()) && !prog.implements(*ft, d)
-                    });
-                    if float.is_some() || own_missing {
+                    let field = (matches!(d, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Debug") || d == "Default" && !sd.is_enum)
+                        .then(|| missing_in_field(prog, *ft, d, items.len(), 0)).flatten();
+                    if let Some(n) = float.map(str::to_string).or_else(|| {
+                        field.map(|field| {
+                            let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { field };
+                            prog.tn(ty).replace("__u_", "")
+                        })
+                    }) {
                         // (the name as written: not the renamer's `__u_Error`)
-                        let n = float.map_or_else(|| prog.tn(*ft).replace("__u_", ""), str::to_string);
                         let msg = match d {
                             "PartialEq" => format!("binary operation `==` cannot be applied to type `{n}` (E0369)"),
                             "PartialOrd" => format!("can't compare `{n}` with `{n}` (E0277)"),

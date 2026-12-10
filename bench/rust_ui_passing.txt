@@ -2638,6 +2638,7 @@ check-pass	derives/derive-on-drop-type.rs
 compile-fail	derives/derive-on-trait-item-or-impl-item.rs
 check-pass	derives/derive-static-str-field.rs
 run-pass	derives/derive-type-with-reference.rs
+compile-fail	derives/default/derives-span-Default.rs
 check-pass	derives/derive-with-where-bounds.rs
 compile-fail	derives/derived-trait-requires-field-impl.rs
 compile-fail	derives/derives-span-Hash.rs
@@ -2669,6 +2670,7 @@ run-pass	derives/eq-ord/deriving-cmp-generic-tuple-struct.rs
 run-pass	derives/eq-ord/deriving-cmp-shortcircuit.rs
 run-pass	derives/eq-ord/deriving-eq-ord-boxed-slice.rs
 run-pass	derives/eq-ord/deriving-self-lifetime-totalord-totaleq.rs
+compile-fail	derives/eq-ord/do-not-suggest-calling-fn-in-derive-macro.rs
 compile-fail	derives/eq-ord/internal_eq_trait_method_impls.rs
 compile-fail	derives/eq-ord/invalid-derive-comparison-34229.rs
 check-pass	derives/hash-on-compound-types.rs
@@ -9422,6 +9424,7 @@ compile-fail	traits/issue-65284-suggest-generic-trait-bound.rs
 check-pass	traits/issue-66768.rs
 compile-fail	traits/issue-7013.rs
 check-pass	traits/issue-70944.rs
+compile-fail	traits/issue-71136.rs
 compile-fail	traits/issue-72410.rs
 check-pass	traits/issue-72455.rs
 compile-fail	traits/issue-75627.rs
