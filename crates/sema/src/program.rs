@@ -68,6 +68,8 @@ pub struct FnSig {
     pub is_extern: bool,
     /// SigSyn::extern_rust
     pub extern_rust: bool,
+    /// A non-Rust ABI, including on functions defined in the program.
+    pub foreign_abi: bool,
     /// SigSyn::variadic
     pub variadic: bool,
     pub is_main: bool,
@@ -2128,6 +2130,7 @@ impl Insts {
             symbol: format!("{}<{}>", b.symbol, names.join(",")),
             is_extern: false,
             extern_rust: false,
+            foreign_abi: b.foreign_abi,
             variadic: false,
             is_main: false,
             impl_of,
@@ -4497,6 +4500,7 @@ impl Program {
                     symbol: format!("{}{sym_suffix}", if resolved_entry { "main" } else { ss.symbol.as_str() }),
                     is_extern: ss.is_extern,
                     extern_rust: ss.extern_rust,
+                    foreign_abi: ss.foreign_abi || ss.is_extern && !ss.extern_rust,
                     variadic: ss.variadic,
                     is_main: ss.is_main || resolved_entry,
                     impl_of,
@@ -17524,6 +17528,9 @@ impl Program {
         // (a C variadic fn takes more arguments than it names: a call's arity check depends on it)
         if s.variadic {
             h.add(&("variadic", true));
+        }
+        if s.foreign_abi {
+            h.add(&("foreign_abi", true));
         }
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !s.generics.is_empty() || s.trait_of.is_some() || !s.has_body || s.impl_trait.is_some() {

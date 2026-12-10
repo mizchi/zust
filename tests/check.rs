@@ -2,6 +2,31 @@
 use zustc::{Options, Session};
 
 #[test]
+fn fn_trait_bounds_check_function_item_signatures() {
+    let declarations = r#"
+extern "C" fn foreign() {}
+unsafe fn unchecked() {}
+extern "Rust" fn rust() {}
+fn by_value<F: FnOnce()>(_: F) {}
+fn by_reference<F: Fn()>(_: &F) {}
+fn by_mut_reference<F: FnMut()>(_: &mut F) {}
+"#;
+    for (expression, item) in [
+        ("by_value(foreign)", "foreign"),
+        ("by_reference(&foreign)", "foreign"),
+        ("by_mut_reference(&mut foreign)", "foreign"),
+        ("by_value(unchecked)", "unchecked"),
+    ] {
+        let source = format!("{declarations}fn main() {{\n    {expression};\n}}");
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+        assert!(diagnostics.iter().any(|error| error.line == 9 && error.msg.contains(item) && error.msg.contains("E0277")), "{diagnostics:?}");
+    }
+    let valid = format!("{declarations}fn main() {{ by_value(rust); by_value(|| unsafe {{ unchecked() }}); }}");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn calls_through_type_parameters_require_callable_bounds() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "fn invoke<F CALLABLE>(f: F) { f(); }\nfn main() { invoke(|| {}); }";
