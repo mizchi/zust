@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796898157699,
+  "lastUpdate": 1796898166687,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -340946,6 +340946,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/921fb7d5fbd44cc0a7b9635b83e7f612b72b7e04"
         },
         "date": 1796897308327,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 88.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.429,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.879,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 76.19,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.543,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "919fcc56eea990982c94109c1d8256331f263479",
+          "message": "Check exhaustiveness of structural constant patterns (#1662)",
+          "timestamp": "2026-12-10T19:01:24+09:00",
+          "tree_id": "c94ce984e4214daa60969e92fc0e11446e6dcb7d",
+          "url": "https://github.com/mizchi/zust/commit/919fcc56eea990982c94109c1d8256331f263479"
+        },
+        "date": 1796898165595,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
