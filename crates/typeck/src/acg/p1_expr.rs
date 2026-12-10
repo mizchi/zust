@@ -8186,7 +8186,11 @@ impl Cx<'_> {
         // clone too; x of another referent is mismatched types (`<u8 as Clone>::clone(&1u32)`))
         if let (Expr::Path(Some(qs), p), [x]) = (&**func, cargs.as_slice()) {
             let n = p.segs.len();
-            if n >= 2 && p.segs[n - 2].name == "Clone" && p.segs[n - 1].name == "clone" && p.segs[n - 2].args.is_empty() && self.lookup("Clone").is_none() {
+            // (not of a structured type holding placeholders (zustc check's last round): that is the call a where
+            // clause gives, `x.clone()` of `PutBack<Fuse<I>>: Clone` (method_from_where_bound), which the method call
+            // would make again, without end (itertools' MergeBy and Diff))
+            let where_bound = || self.prog.any_placeholder() && self.parse_ty(qs).is_ok_and(|st| matches!(st, Ty::Struct(sid) if !self.prog.is_placeholder(sid)) && self.prog.holds_placeholder(st, 0));
+            if n >= 2 && p.segs[n - 2].name == "Clone" && p.segs[n - 1].name == "clone" && p.segs[n - 2].args.is_empty() && self.lookup("Clone").is_none() && !where_bound() {
                 // (x is `&Self` after deref coercions (`&&1u8` for `<u8 as Clone>`); Self a reference: its clone is a copy of
                 // it, not its referent's clone (`<&Q as Clone>::clone(&&q)` is `&Q`))
                 let mut arg = x.clone();
