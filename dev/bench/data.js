@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796942088406,
+  "lastUpdate": 1796942095852,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -351998,6 +351998,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/82e2b73d7359bc05c1854801c2790aa5e80272d2"
         },
         "date": 1796941176014,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 85.185,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.429,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 82.759,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.858,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c3d9c6c7957a44e52f495ea21777281e002e5d17",
+          "message": "Infer associated bindings through the declared trait (#1707)\n\n* Infer associated bindings through the declared trait\n\n* Preserve callable blanket impl inference",
+          "timestamp": "2026-12-11T07:23:34+09:00",
+          "tree_id": "ce8bda6d0d3bb49cd7a1ea96ce48780f092f15cb",
+          "url": "https://github.com/mizchi/zust/commit/c3d9c6c7957a44e52f495ea21777281e002e5d17"
+        },
+        "date": 1796942095132,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
