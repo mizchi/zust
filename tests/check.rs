@@ -271,6 +271,27 @@ fn main() {}"#;
 }
 
 #[test]
+fn coherence_normalizes_projected_trait_arguments_after_matching() {
+    let source = r#"trait Map<R> { type Output; }
+trait Target<R, V> {}
+struct S;
+impl Map<u8> for S { type Output = u16; }
+impl Map<u16> for S { type Output = u32; }
+impl Target<u8, u16> for S {}
+impl<T: Map<R>, R> Target<R, PROJECTED> for T {}
+fn main() {}"#;
+    for projection in ["T::Output", "<T as Map<R>>::Output"] {
+        let source = source.replace("PROJECTED", projection);
+        let check = |s: &str| Session::new(Options::default()).check(s);
+        let errors = check(&source);
+        assert!(errors.iter().any(|d| d.line == 7 && d.msg.contains("E0119")), "{projection}: {errors:?}");
+        let disjoint = source.replace("impl Target<u8, u16>", "impl Target<u16, u16>");
+        let errors = check(&disjoint);
+        assert!(errors.is_empty(), "{projection}: {errors:?}");
+    }
+}
+
+#[test]
 fn callable_output_constrains_impl_parameter_when_input_is_a_projection() {
     let source = r#"
 trait Source { type Error; }
