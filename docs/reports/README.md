@@ -231,3 +231,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-09 | [Region (lifetime) checking, part 124: values reborrowed through reference locals, format arguments that hold references, and `write!`'s destination](2026-12-09-03-region-check-124.md) |
 | 2026-12-09 | [Region (lifetime) checking, part 125: reborrows through `&mut` locals, drains behind `&mut` references, str methods of Strings, and `write!` through `Deref`](2026-12-09-04-region-check-125.md) |
 | 2026-12-09 | [Region (lifetime) checking, part 126: `write!` into boxed trait objects, moves among a two-phase borrow's arguments, and str methods the prelude left out](2026-12-09-05-region-check-126.md) |
+| 2026-12-10 | [The development loop against cargo: every edit, on real crates and apps](2026-12-10-01-dev-loop-bench.md) |
