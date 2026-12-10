@@ -1191,6 +1191,7 @@ impl Solver<'_> {
                 if self.prog.tdb.user.contains(tr) && self.known_in_full(v, 0)
                     && let Some(subject) = self.resolve(v)
                     && !self.prog.holds_placeholder(subject, 0) && !matches!(subject, Ty::Dyn(_))
+                    && self.prog.callable_sig(subject).is_none()
                 {
                     let Some((_, arguments)) = crate::ast_summary::bound_args(b) else { continue };
                     let Some(args) = arguments.iter().map(|argument| {

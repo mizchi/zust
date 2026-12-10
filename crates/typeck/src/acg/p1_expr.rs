@@ -6825,7 +6825,10 @@ impl Cx<'_> {
                     for (name, want) in assoc_constraints(b) {
                         let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
                         let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
-                        if self.prog.tdb.user.contains(tr) && !self.prog.holds_placeholder(gt, 0) && !matches!(gt, Ty::Dyn(_)) {
+                        // Callable blanket impls can supply parameters from the call signature.
+                        if self.prog.tdb.user.contains(tr) && !self.prog.holds_placeholder(gt, 0) && !matches!(gt, Ty::Dyn(_))
+                            && self.prog.callable_sig(gt).is_none()
+                        {
                             let target = self.prog.partial_subst(want, sol);
                             if !self.prog.has_param(target) {
                                 continue;
