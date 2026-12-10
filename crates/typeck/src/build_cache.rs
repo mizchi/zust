@@ -126,6 +126,11 @@ impl BuildCache {
         self.index.len()
     }
 
+    /// The keys of every entry (the low 64 bits a key is written with: get finds each)
+    pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.index.keys().map(|&k| k as Key)
+    }
+
     pub fn get(&self, key: Key) -> Option<&[u8]> {
         let &(s, e) = self.index.get(&(key as u64))?;
         Some(&self.data[s..e])

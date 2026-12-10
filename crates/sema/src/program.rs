@@ -1012,6 +1012,10 @@ pub struct Program {
     pub future_imports: Vec<crate::lexer::UseScope>,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
+    /// The item indices of declared must-use types and function-level lint exemptions.
+    pub must_use_type_items: Vec<u32>,
+    pub allow_unused_must_use_items: Vec<u32>,
+    pub must_use_traits: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
     /// self) }`): a local that calls one is kept in memory, and the method gets its address
     pub prim_mut_methods: HashSet<String>,
@@ -2959,6 +2963,9 @@ impl Program {
             const_transmute_lints: vec![],
             future_imports: vec![],
             must_use_fns: vec![],
+            must_use_type_items: Default::default(),
+            allow_unused_must_use_items: Default::default(),
+            must_use_traits: vec![],
             prim_mut_methods: HashSet::default(),
             primitive_binary_operators: Vec::new(),
             opt: false,
@@ -11905,6 +11912,8 @@ impl Program {
                 let mut short = p.clone();
                 short.global = false;
                 short.segs = vec![p.segs[p.segs.len() - 2].clone(), p.segs[p.segs.len() - 1].clone()];
+                // (the owner is a real type: a generic parameter of the same name in the environment is not it)
+                let env = env.filter(|e| !e.params.iter().any(|(n, _)| *n == owner));
                 short.segs[0].name = owner;
                 self.eval_t_in(&Expr::Path(None, short), depth + 1, want, env)
             }
@@ -12300,6 +12309,19 @@ impl Program {
                 (Some(t), _) => It::of_ty(t),
                 _ => None,
             },
+            // (`crate::m::C` / `crate::S::BITS`, as eval_t_in: a module's const by its flattened name, or the
+            // type's own associated const)
+            Expr::Path(None, p) if p.segs.len() > 2 => {
+                if let Some(k) = self.module_const(p) {
+                    return self.const_index.get(k.as_str()).and_then(|&ci| It::of_ty(self.consts[ci as usize].ty));
+                }
+                let owner = self.module_type_name(p)?;
+                let mut short = p.clone();
+                short.global = false;
+                short.segs = vec![p.segs[p.segs.len() - 2].clone(), p.segs[p.segs.len() - 1].clone()];
+                short.segs[0].name = owner;
+                self.static_ty(&Expr::Path(None, short))
+            }
             Expr::MethodCall(recv, m, ..) => match m.as_str() {
                 "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" | "ilog2" | "ilog10" => Some(It::U32),
                 "cast_unsigned" => self.static_ty(recv).filter(|t| t.signed).map(|t| It { signed: false, ..t }),

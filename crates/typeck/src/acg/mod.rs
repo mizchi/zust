@@ -5255,12 +5255,21 @@ impl Cx<'_> {
                             };
                             return Err(self.at(at, m));
                         }
-                        if self.prog.deny_must_use && self.user_code {
+                        if self.prog.deny_must_use && self.user_code
+                            && !self.prog.item_of[self.root as usize].is_some_and(|item| self.prog.allow_unused_must_use_items.binary_search(&item).is_ok())
+                        {
                             // (`foo();` with `#[must_use] fn foo() -> T`)
                             if let Expr::Call(f, _) = strip_paren(e) {
                                 if let Expr::Path(None, p) = &**f {
                                     if let Some(n) = p.segs.last().map(|s| s.name.as_str()).filter(|n| self.prog.must_use_fns.iter().any(|m| m == n)) {
                                         return Err(self.at(expr_start(e), format!("unused return value of `{n}` that must be used")));
+                                    }
+                                    if !ident_of(p).is_some_and(|name| self.lookup(name).is_some())
+                                        && let Some(id) = self.prog.fn_by_p(&PPath::of(p), self.self_sid)
+                                        && let Some(bounds) = self.prog.opaque_return_bounds.get(&id)
+                                        && let Some(name) = bounds.iter().find_map(|bound| self.must_use_trait(bound))
+                                    {
+                                        return Err(self.at(expr_start(e), format!("unused implementer of `{name}` that must be used")));
                                     }
                                 }
                             }
@@ -5355,14 +5364,32 @@ impl Cx<'_> {
             }
             Ty::Struct(sid) => {
                 let base = self.prog.base_of(sid) as usize;
-                (self.prog.structs[base].name == "Result"
-                    && self.prog.struct_item.get(base).is_some_and(|&it| it >= self.prog.prelude_from))
-                    .then(|| (expr_start(expr), "`Result`".into()))
+                if self.prog.struct_item.get(base).is_some_and(|i| self.prog.must_use_type_items.binary_search(i).is_ok())
+                    || self.std_struct_name(sid) == "Result"
+                {
+                    return Some((expr_start(expr), format!("`{}`", self.prog.structs[base].name)));
+                }
+                if self.std_struct_name(sid) == "Pin"
+                    && let [pointee] = self.prog.structs[sid as usize].args.as_slice()
+                {
+                    return self.discarded_result(expr, *pointee).map(|(_, what)| (expr_start(expr), format!("pinned {what}")));
+                }
+                None
             }
+            Ty::Box(inner) => self.discarded_result(expr, *inner)
+                .map(|(_, what)| (expr_start(expr), format!("boxed {what}"))),
+            Ty::Dyn(bounds) => self.must_use_trait(crate::types::dyn_autos(bounds).0)
+                .map(|name| (expr_start(expr), format!("`{name}` trait object"))),
             Ty::Array(elem, n) if n != 0 => self.discarded_result(expr, *elem)
                 .map(|(_, what)| (expr_start(expr), format!("array of {what}"))),
             _ => None,
         }
+    }
+
+    fn must_use_trait(&self, bound: &str) -> Option<&str> {
+        ["Iterator", "Future"].into_iter().filter(|name| !self.prog.user_traits.contains(*name))
+            .chain(self.prog.must_use_traits.iter().map(String::as_str))
+            .find(|name| self.prog.bound_implies(bound, &[*name], false, 0))
     }
 
     /// コード生成せずに型だけ推測する (整数リテラルの型決定用)。

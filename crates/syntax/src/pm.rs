@@ -1001,7 +1001,8 @@ pub(crate) fn expand_items_spanned(
                         break;
                     }
                 }
-                if segs != ["derive"] && scope.resolve(&segs, Kind::Attr).is_some() {
+                // (a builtin `derive` resolves to none; an imported one is an attribute macro, and runs first too)
+                if scope.resolve(&segs, Kind::Attr).is_some() {
                     later = true;
                     break;
                 }

@@ -2969,23 +2969,31 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("trim_end_matches", "__exr_str_trim_end_matches_chars"),
         ("trim_matches", "__exr_str_trim_matches_chars"),
     ] {
-        // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
-        let by_ref = method == "starts_with" || method == "ends_with";
-        // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
-        // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
-        // the index too)
-        if need.contains(method) && sc.has(method) && if sc.idx.is_some() {
-            let (src, (mut char_names, mut own_consts)) = (sc.src, (None, None));
-            sc.any_text_match(method, |at| {
-                (at == 0 || !matches!(src.as_bytes()[at - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
-                    && char_set_call(src, &src[at + method.len()..], by_ref, &mut char_names, &mut own_consts)
-            })
-        } else {
-            sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref))
-        } {
-            need.insert(helper);
-            if method != "starts_with" && method != "ends_with" {
-                need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
+        // (and the deprecated alias, which lowers to the method's helper: `trim_left_matches(['x', 'y'])`)
+        let alias = match method {
+            "trim_start_matches" => Some("trim_left_matches"),
+            "trim_end_matches" => Some("trim_right_matches"),
+            _ => None,
+        };
+        for method in std::iter::once(method).chain(alias) {
+            // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
+            let by_ref = method == "starts_with" || method == "ends_with";
+            // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
+            // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
+            // the index too)
+            if need.contains(method) && sc.has(method) && if sc.idx.is_some() {
+                let (src, (mut char_names, mut own_consts)) = (sc.src, (None, None));
+                sc.any_text_match(method, |at| {
+                    (at == 0 || !matches!(src.as_bytes()[at - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+                        && char_set_call(src, &src[at + method.len()..], by_ref, &mut char_names, &mut own_consts)
+                })
+            } else {
+                sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref))
+            } {
+                need.insert(helper);
+                if method != "starts_with" && method != "ends_with" {
+                    need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
+                }
             }
         }
     }

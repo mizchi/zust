@@ -1696,6 +1696,12 @@ fn check_reports_every_error() {
     };
     let before = stamps(&t);
     assert!(!before.is_empty());
+    // (the check before the build found no error in them: they are fresh from it, not from the objects)
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(ok && err.matches(" fresh (checked)").count() == 3 && err.matches(" fresh").count() == 3, "{err}");
+    for p in files_with(&t, ".chk") {
+        std::fs::remove_file(p).unwrap();
+    }
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(ok && err.contains("Finished checking 3 crates") && !err.contains(" fresh"), "{err}");
     assert_eq!(stamps(&t), before, "a check wrote objects");
@@ -1718,6 +1724,50 @@ fn check_reports_every_error() {
     ] {
         assert!(!ok && err.contains(&want), "missing `{want}`:\n{err}");
     }
+}
+
+#[test]
+fn check_takes_crates_an_earlier_check_found_clean_as_fresh() {
+    // (zago check keeps, for each crate it found no error in, the fingerprint it checked (<name>.chk) and the marks of
+    // the functions it checked (<name>.check-cache): the next check checks only the crates whose sources, or whose
+    // dependencies' interfaces, changed, and in them the functions that did)
+    let sc = Scratch::new("check-memo");
+    let d = sc.0.clone();
+    sc.write(&[
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\nutil = { path = \"../util\" }\n"),
+        ("app/src/main.rs", "fn main() {\n    let x: u32 = util::one();\n    println!(\"{x}\");\n}\n"),
+        ("util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("util/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\nfn private() -> u8 {\n    2\n}\n"),
+    ]);
+    let m = d.join("app/Cargo.toml");
+    let t = d.join("t");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &m, &t);
+    assert!(ok, "{err}");
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(ok && err.contains("Finished checking 2 crates") && !err.contains(" fresh"), "{err}");
+    assert_eq!(files_with(&t, ".chk").len(), 2);
+    // (nothing changed: nothing checked)
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(ok && err.matches(" fresh (checked)").count() == 2 && err.contains("Finished checking 2 crates"), "{err}");
+    // (an error in a private fn of the library: the library is checked; the app, whose view of it is the same, is not)
+    let lib = d.join("util/src/lib.rs").display().to_string();
+    sc.write(&[("util/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\nfn private() -> u8 {\n    'c'\n}\n")]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")) && err.contains("1 error in 1 crate"), "{err}");
+    assert!(err.matches(" fresh (checked)").count() == 1 && err.contains("app          fresh (checked)"), "{err}");
+    // (and found again by the next check: a crate with an error is not kept as checked)
+    let (ok, _, err) = zago(&["check"], &m, &t);
+    assert!(!ok && err.contains("1 error in 1 crate"), "{err}");
+    // (fixed, and the library's interface changed: the app is checked again, and its error found)
+    sc.write(&[("util/src/lib.rs", "pub fn one() -> u64 {\n    1\n}\nfn private() -> u8 {\n    2\n}\n")]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains("error: crate `app`: src/main.rs:2:18: mismatched types") && err.contains("1 error in 1 crate"), "{err}");
+    // (back as it was: both are as the first check found them, with no error)
+    sc.write(&[("util/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\nfn private() -> u8 {\n    2\n}\n")]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(ok, "{err}");
+    let (ok, out, err) = zago(&["run"], &m, &t);
+    assert!(ok && out == "1\n", "{out}{err}");
 }
 
 #[test]
