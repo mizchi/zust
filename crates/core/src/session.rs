@@ -4307,6 +4307,13 @@ impl Session {
         if let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
             return Err(format!("{}:1: {message} (E0277)", items[item].line));
         }
+        for &(earlier, later) in &prog.deferred_projection_conflicts {
+            let header = &sums[later];
+            let (Some(tr), Some(subject)) = (&header.impl_trait, &header.impl_self) else { continue };
+            if !read_all(earlier) || !read_all(later) || !prog.tdb.projected_impls_are_disjoint(&prog, tr, earlier, later) {
+                return Err(format!("{}:1: conflicting implementations of trait `{tr}` for `{subject}` (E0119)", items[later].line));
+            }
+        }
         if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)

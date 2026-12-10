@@ -1232,6 +1232,8 @@ pub struct Program {
     pub targ_traits_key: u64,
     /// The program's impls of its own traits as clauses, for the trait solver (crate::traits)
     pub tdb: crate::traits::TraitDb,
+    /// Syntactic overlaps that a trait argument projection may make disjoint.
+    pub deferred_projection_conflicts: Vec<(usize, usize)>,
     /// Every trait the program and the prelude declare, known before the structs' fields are resolved (bare_dyn)
     pub trait_decls: FxSet<String>,
     /// The `bare_trait_objects` lint is denied: a trait object without `dyn` (bare_dyn) is an error
@@ -3085,6 +3087,7 @@ impl Program {
             targ_traits: FxSet::default(),
             targ_traits_key: 0,
             tdb: Default::default(),
+            deferred_projection_conflicts: vec![],
             trait_decls: FxSet::default(),
             lower_consts: false,
             const_by_last: FxMap::default(),
@@ -4088,6 +4091,7 @@ impl Program {
         let sums: &[Summary] = &*sums_mut;
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
+        let mut deferred_projection_conflicts = vec![];
         let trait_self = TySyn::Named("Self".into());
         // An implementation can also depend on the trait's arguments for an otherwise unique associated name.
         let bound_projection_names = {
@@ -4947,7 +4951,7 @@ impl Program {
                     p.prim_ref_only.remove(&(pt, tr.clone()));
                 }
                 let dup = !p.prim_impls.insert((pt, tr.clone()));
-                if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup) {
+                if impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup) {
                     return Err(format!(
                         "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
                         it.line
@@ -5088,12 +5092,12 @@ impl Program {
                 p.static_copy.insert(sid);
             }
 
-            if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup)
-                && !matches!(
+            if !matches!(
                     tr.as_str(),
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
                         | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "Extend" | "FromIterator" | "AsRef"
                 )
+                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup)
             {
                 return Err(format!(
                     "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
@@ -5101,6 +5105,7 @@ impl Program {
                 ));
             }
         }
+        p.deferred_projection_conflicts = deferred_projection_conflicts;
         if !p.ref_dispatch.is_empty() {
             p.note_ref_blankets();
         }
@@ -17882,7 +17887,7 @@ fn impl_unification_generics(summary: &Summary) -> Vec<String> {
 
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
-fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
+fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, deferred: &mut Vec<(usize, usize)>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
     let list = seen.entry((sn, tr)).or_default();
     // (only compared when the type already implements the trait: most impls are the first of their pair)
     let key = |sm: &Summary| {
@@ -17903,13 +17908,23 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
             let mut sub = vec![];
             // (not when a parameter meets a type its bound cannot hold for: `impl<T: Into<J>, E> Tr for Result<T, E>`
             // beside `impl<E> Tr for Result<(), E>`, with no `impl From<()> for J`)
-            syn_unify(&u, &g, &t, &gs, &mut sub)
+            let overlaps = syn_unify(&u, &g, &t, &gs, &mut sub)
                 && !sub.iter().any(|((side, n), (s2, c))| {
                     let vars = if *s2 { &gs } else { &g };
                     let concrete = !matches!(c, TySyn::Named(m) if vars.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m));
                     let sm = if *side { &sums[ii] } else { &sums[k] };
                     concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| bound_unmet_at(b, c, sums, user, 0, vars)))
-                })
+                });
+            if !overlaps || ii >= user || k >= user || !p.user_traits.contains(tr) {
+                return overlaps;
+            }
+            // Syntactic unification treats projections as wildcards. Give the solver a chance to prove disjointness.
+            let projected = if gs.is_empty() { &sums[k] } else if g.is_empty() { &sums[ii] } else { return true };
+            if projected.impl_trait_args.iter().any(|arg| matches!(arg, TySyn::Assoc(..))) {
+                deferred.push((k, ii));
+                return false;
+            }
+            true
         })
     };
     list.push(ii);
