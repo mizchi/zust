@@ -12901,6 +12901,7 @@ impl Program {
                 }
             }
         }
+        d.maybe_unsized = self.tdb.assoc_may_be_unsized(&bounds);
         d.placeholder = Some(bounds);
         let mut h = KeyHasher::new();
         h.add(&("assoc placeholder", self.structs[sid as usize].deep, name));

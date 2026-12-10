@@ -603,6 +603,35 @@ impl TraitDb {
         })
     }
 
+    /// Whether an associated type can be unsized given its declared bounds.
+    /// A supertrait we cannot inspect could still require Sized.
+    pub fn assoc_may_be_unsized(&self, bounds: &[String]) -> bool {
+        if bounds.iter().any(|bound| bound == "Sized") {
+            return false;
+        }
+        let mut pending: Vec<_> = bounds.iter().map(String::as_str).collect();
+        let mut seen = Vec::new();
+        while let Some(bound) = pending.pop() {
+            if bound.starts_with(['\'', '#']) {
+                continue;
+            }
+            let tr = trait_name(bound);
+            if seen.contains(&tr) {
+                continue;
+            }
+            seen.push(tr);
+            if self.user.contains(tr) {
+                pending.extend(self.assoc_supers.get(tr).into_iter().flatten().map(String::as_str));
+            } else if !matches!(tr, "Send" | "Sync" | "Unpin" | "Debug" | "Display" | "Error" | "Any"
+                | "Iterator" | "IntoIterator" | "Deref" | "DerefMut" | "AsRef" | "AsMut" | "Borrow" | "BorrowMut"
+                | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether a bound b that a trait puts on its associated type holds of the impl's definition t (`type Sibling:
     /// Bar2<Ok = Self::Ok>` with `type Sibling = Foo2`): `Self` in b is the impl's self type, and its associated types
     /// are normalized by the solver. Some((projection, it, asked)) when a binding is another type (E0271)

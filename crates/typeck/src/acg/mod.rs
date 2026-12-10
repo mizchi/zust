@@ -129,6 +129,7 @@ const RIGID_ASSOC_MISMATCH: &str = "(E0308, solved)";
 const RIGID_COMPARISON: &str = "(E0369, solved)";
 const RIGID_METHOD_BOUND: &str = "(E0599, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
+const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, solved)";
 
 /// borrow_error, and the borrow check's other errors: a use of what is not initialized (E0381), a temporary freed while
 /// borrowed (E0716), a match guard's change (E0510), a returned borrow (E0515, E0713), a closure that outlives what it
@@ -736,6 +737,7 @@ impl<'p> Cx<'p> {
             ret: Ty::Unit,
             is_main: false,
             user_code: true,
+            check_unsized_assoc_locals: false,
             int_as_float: 0,
             raw_ref: 0,
             unsafe_ok: 0,
@@ -1035,6 +1037,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.ret = sig.ret;
     cx.is_main = sig.is_main;
     cx.user_code = user_code;
+    cx.check_unsized_assoc_locals = placeholder && user_code;
     cx.const_fn = prog.sigs[body_id as usize].is_const;
     // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
     cx.unsafe_ok = (!user_code || sig.is_unsafe) as u32;
@@ -1139,6 +1142,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || concrete_mismatch
                 || e.contains(RIGID_UFCS_BOUND)
                 || e.contains(RIGID_METHOD_BOUND)
+                || e.ends_with(UNSIZED_ASSOC_LOCAL)
                 || e.ends_with("(E0512)")
         };
         let ok = r.is_ok();
@@ -1156,6 +1160,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             }
         }
         if let Some(e) = e.filter(kept) {
+            if e.ends_with(UNSIZED_ASSOC_LOCAL) {
+                return Err(e.replace(crate::traits::SOLVED_NO, "(E0277)"));
+            }
             return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)"));
         }
         let b = cx.b;
@@ -1864,6 +1871,7 @@ pub struct Cx<'p> {
     pub ret: Ty,
     pub is_main: bool,
     pub user_code: bool,
+    check_unsized_assoc_locals: bool,
     /// The text of the last integer literal reported where a float was expected (its address: the operator around
     /// it reports rustc's E0277 instead)
     pub int_as_float: usize,
@@ -3100,6 +3108,17 @@ impl Cx<'_> {
             return Ok(Ty::Array(intern(elem), n));
         }
         self.parse_ty(written)
+    }
+
+    #[cold]
+    fn check_assoc_local_sized(&self, ty: Ty, pos: Sp) -> R<()> {
+        if let Ty::Struct(sid) = ty
+            && self.prog.maybe_unsized(ty) && self.prog.assoc_placeholder_of(sid).is_some()
+        {
+            let name = crate::traits::display_ty(self.prog, ty);
+            return Err(self.at(pos, format!("the size for values of type `{name}` {UNSIZED_ASSOC_LOCAL}")));
+        }
+        Ok(())
     }
 
     pub fn parse_ty(&self, t: &crate::parse::Ty) -> R<Ty> {
@@ -4846,6 +4865,9 @@ impl Cx<'_> {
                         let Some(ty) = ann.filter(|&t| !self.prog.has_param(t)) else {
                             return err(SP, "cannot infer the type of this `let`; annotate it");
                         };
+                        if self.check_unsized_assoc_locals {
+                            self.check_assoc_local_sized(ty, *let_at)?;
+                        }
                         let v = if ty.is_agg() {
                             let a = self.temp(ty);
                             self.zero(a, ty);
@@ -5055,6 +5077,9 @@ impl Cx<'_> {
                     };
                     // (a block's value is its tail's: rustc points there, `let _: ! = { 'a: while break 'a {} };`)
                     self.same(SP, t, ty).map_err(|m| self.at(value_pos(init), m))?;
+                    if self.check_unsized_assoc_locals {
+                        self.check_assoc_local_sized(ty, value_pos(init))?;
+                    }
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
                     let opaque_once = ty.is_agg() && self.opaque_once_expr(init);

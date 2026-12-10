@@ -1912,6 +1912,29 @@ fn associated_types_are_sized_unless_relaxed() {
 }
 
 #[test]
+fn associated_type_locals_require_a_sized_result() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = "trait Get { type Value: ?Sized; fn get(&self) -> Self::Value; }\nfn use_value<T: Get>(t: T) {\n    let _value = t.get();\n}\nfn main() {}";
+    let instantiated = source.replace("fn main() {}", "struct Value;\nimpl Get for Value { type Value = u8; fn get(&self) -> u8 { 0 } }\nfn main() { use_value(Value); }");
+    let uninitialized = source.replace("let _value = t.get();", "let _value: T::Value;");
+    for source in [source, &instantiated, &uninitialized] {
+        let diagnostics = session.check(source);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("<T as Get>::Value") && d.msg.ends_with("(E0277)")), "{diagnostics:?}");
+    }
+    for source in [
+        source.replace("(t: T) {", "(t: T) where T::Value: Sized {"),
+        source.replace("T: Get>", "T: Get<Value = u8>>"),
+        source.replace("-> Self::Value", "-> &Self::Value"),
+        source.replace("?Sized", "?Sized + Clone"),
+        format!("trait Cap: Sized {{}}\n{}", source.replace("?Sized", "?Sized + Cap")),
+        format!("trait Cap where Self: Sized {{}}\n{}", source.replace("?Sized", "?Sized + Cap")),
+    ] {
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn associated_type_feature_gates() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     for (input, expected) in [

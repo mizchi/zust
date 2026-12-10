@@ -18816,6 +18816,35 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         .collect();
     static_fns.sort_unstable();
     static_fns.dedup();
+    let mut unsized_results: FxMap<&str, Vec<&str>> = FxMap::default();
+    let user_unsized_assoc = p.assoc_bounds.iter().any(|((tr, _), bounds)| {
+        p.tdb.user.contains(tr) && p.tdb.assoc_may_be_unsized(bounds)
+    });
+    if user_unsized_assoc {
+        for (tr, methods) in &p.traits {
+            if !p.tdb.user.contains(tr) {
+                continue;
+            }
+            for &method in methods {
+                let sig = &p.sigs[method as usize];
+                let Ty::Assoc(assoc) = sig.ret else { continue };
+                let (member, owner, base) = if let Some(qualified) = assoc.name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+                    let Some((owner, member)) = qualified.split_once('#') else { continue };
+                    let Ty::Struct(args) = assoc.base else { continue };
+                    let Some(&base) = p.structs[args as usize].args.first() else { continue };
+                    (member, owner, base)
+                } else {
+                    let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+                    (member, owner.unwrap_or(tr), assoc.base)
+                };
+                let member = member.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+                if sig.has_self && base == Ty::Param(0) && p.assoc_bounds_of(owner, member).is_some_and(|bounds| p.tdb.assoc_may_be_unsized(bounds)) {
+                    let name = p.names[method as usize].rsplit("::").next().unwrap_or("");
+                    unsized_results.entry(tr).or_default().push(name);
+                }
+            }
+        }
+    }
     for id in 0..p.names.len() {
         let sig = &p.sigs[id];
         // (one that zustc check leaves out, made only for the table: one of a file the table is wanted of, by its line)
@@ -18853,6 +18882,25 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                     }))
         };
+        let checks_unsized_result = !unsized_results.is_empty() && p.item_of[id]
+            .and_then(|ii| a.items.get(ii as usize))
+            .is_some_and(|item| {
+                sig.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
+                    let tr = bound.split('<').next().unwrap_or(bound).trim();
+                    unsized_results.get(tr).is_some_and(|methods| methods.iter().any(|method| {
+                        item.idents.iter().any(|&(start, end)| {
+                            let (start, end) = (start as usize, end as usize);
+                            if &a.src[start..end] != *method {
+                                return false;
+                            }
+                            let before = a.src[item.start..start].trim_end();
+                            let after = a.src[end..item.end].trim_start();
+                            (before.ends_with("::") || before.ends_with('.') && !before.ends_with(".."))
+                                && (after.starts_with('(') || after.starts_with("::"))
+                        })
+                    }))
+                })
+            });
         let (recheck, mut recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
@@ -18865,7 +18913,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 let env = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
-                if !moves && !statics && !env {
+                if !moves && !statics && !env && !checks_unsized_result {
                     if !wanted() {
                         continue;
                     }
@@ -19006,7 +19054,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 }))
             })
         });
-        if calls_bound && (skipped || !statics() && !calls_local_trait()) {
+        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result) {
             if !skipped && !wanted() {
                 continue;
             }
@@ -19015,7 +19063,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
         // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
         // "expected PotentialCodePoint, found T" in icu_collections))
-        if calls_bound && !skipped {
+        if (calls_bound || checks_unsized_result) && !skipped {
             recheck_static = true;
         }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
