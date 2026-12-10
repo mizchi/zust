@@ -305,6 +305,7 @@ compile-fail	associated-types/associated-types-incomplete-object.rs
 compile-fail	associated-types/associated-types-invalid-trait-ref-issue-18865.rs
 compile-fail	associated-types/associated-types-issue-17359.rs
 run-pass	associated-types/associated-types-issue-20220.rs
+compile-fail	associated-types/associated-types-issue-20346.rs
 check-pass	associated-types/associated-types-issue-20371.rs
 run-pass	associated-types/associated-types-issue-21212.rs
 run-pass	associated-types/associated-types-iterator-binding.rs
