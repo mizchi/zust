@@ -259,6 +259,30 @@ impl<'s> Check<'s> {
         }
     }
 
+    fn shorthand_needs_check<'a>(
+        &'a self,
+        parameter: &str,
+        member: &str,
+        owner: Option<&'a str>,
+        bounds: &'a [(String, Vec<String>)],
+    ) -> bool {
+        let mut roots = bounds.iter().filter(|(name, _)| name == parameter)
+            .flat_map(|(_, bounds)| bounds.iter().map(String::as_str));
+        let from_owner = owner.filter(|_| parameter == "Self");
+        let first = roots.next();
+        if roots.next().is_some() || (first.is_some() && from_owner.is_some() && first != from_owner) {
+            return true;
+        }
+        let Some(root) = first.or(from_owner) else { return false };
+        let tr = root.split(['<', '(']).next().unwrap_or(root).trim();
+        let Some(Some(decl)) = self.traits.get(tr) else { return false };
+        let Some(members) = decl.members.get_or_init(|| self.read_trait(decl)) else { return false };
+        // Declarations with no supertraits cannot supply two candidates for a single bound.
+        !members.supers.is_empty() && self.multiple_owners(
+            tr, false, member.trim_start_matches("r#"), &mut FxSet::default(), &mut false,
+        )
+    }
+
     fn ambiguous(&self, scope: Scope<'_>, parameter: &str, member: &str) -> bool {
         if self.shadowing {
             return false;
@@ -695,12 +719,13 @@ fn candidate<'a>(
     })
 }
 
-fn projected_parameter(text: &str, parameter: impl Fn(&str) -> bool) -> bool {
+fn projected_parameter(text: &str, parameter: impl Fn(&str, &str) -> bool) -> bool {
     memchr::memmem::find_iter(text.as_bytes(), b"::").any(|at| {
         let prefix = text[..at].trim_end();
         let prefix = prefix.strip_suffix('>').map_or(prefix, str::trim_end);
         let name = prefix.rsplit(|ch: char| !identifier_char(ch)).next().unwrap_or("");
-        !name.is_empty() && parameter(name)
+        let member = leading_identifier(&text[at + 2..]);
+        !name.is_empty() && !member.is_empty() && parameter(name, member)
     })
 }
 
@@ -736,7 +761,17 @@ pub(super) fn check(
             .chain(sm.aliases.iter().flat_map(|(_, names, _)| names.iter().map(String::as_str)));
         let sees_self = owner.is_some() || sm.trait_decl.is_some();
         let shorthand = || (sees_self || parameters().next().is_some())
-            && projected_parameter(text, |name| name == "Self" && sees_self || parameters().any(|parameter| parameter == name));
+            && projected_parameter(text, |name, member| {
+                if !(name == "Self" && sees_self || parameters().any(|parameter| parameter == name)) {
+                    return false;
+                }
+                // A function summary includes the enclosing parameters and named where-clause
+                // bounds. ADT and alias summaries can leave trait arguments out.
+                match sm.fns.as_slice() {
+                    [(_, sig)] => check().shorthand_needs_check(name, member, owner, &sig.generics),
+                    _ => true,
+                }
+            });
         if !candidate(prog, text, owner, check) && !shorthand() {
             continue;
         }
