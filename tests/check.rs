@@ -871,7 +871,7 @@ fn associated_type_of_an_unbounded_parameter_is_rejected() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for input in [
         "fn f<T>(\n    _: Option<T::Item>,\n) {}\nfn main() {}\n",
-        "fn f<'a, T: 'a>()\nwhere <T>::Item: Copy {}\nfn main() {}\n",
+        "fn f<'a, T: 'a>()\nwhere 'a: 'a, <T>::Item: Copy {}\nfn main() {}\n",
     ] {
         let errors = check(input);
         assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("associated type `Item` not found for `T` (E0220)")), "{errors:?}");
