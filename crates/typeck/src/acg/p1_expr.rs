@@ -8650,6 +8650,27 @@ impl Cx<'_> {
         // `&Q` (`let __q: &Q = a; __q.m(b)`), so it is Q's, not that of a type the argument derefs from (bytes' `Bytes`
         // calls `[u8]`'s in its own `partial_cmp`) (#265)
         if let (Expr::Path(Some(q), p), Some(first)) = (&**func, cargs.first()) {
+            // Use the canonical standard trait path when the caller's where clause supplies the shift RHS.
+            if let [tr, method] = p.segs.as_slice()
+                && tr.name == "Shl" && method.name == "shl" && method.args.is_empty()
+                && let [_, second] = cargs.as_slice()
+                && self.prog.fn_preds.contains_key(&self.root)
+                && !self.prog.user_traits.iter().any(|name| name.rsplit("::").next() == Some("Shl"))
+                && let [GArg::Ty(rhs_syntax)] = tr.args.as_slice()
+                && let (Ok(lhs), Ok(rhs)) = (self.parse_ty(q), self.parse_ty(rhs_syntax))
+                && self.has_structured_bound("Shl", lhs, &[rhs])
+            {
+                let names = ["__shift_lhs", "__shift_rhs"];
+                let pattern = Pat::Tuple(names.iter().map(|&name| Pat::Ident(false, false, name.into(), None)).collect());
+                let types = crate::parse::Ty::Tuple(vec![(**q).clone(), rhs_syntax.clone()]);
+                let values = Expr::Tuple(vec![first.clone(), second.clone()]);
+                let binding = Stmt::Let(pattern, Some(types), Some(values), None, Default::default());
+                let mut path = p.clone();
+                path.segs.splice(..0, path_of("core").segs.into_iter().chain(path_of("ops").segs));
+                let call = Expr::Call(Box::new(Expr::Path(Some(q.clone()), path)), names.into_iter().map(path_expr).collect());
+                let block = self.keep_expr(Expr::Block(None, false, Block { stmts: vec![binding, Stmt::Expr(call, false)], spos: Default::default() }));
+                return self.expr(block, expected);
+            }
             if let Some(e) = self.builtin_ufcs(q, p, first, &cargs[1..]) {
                 let e = self.keep_expr(e);
                 return self.expr(e, expected);
