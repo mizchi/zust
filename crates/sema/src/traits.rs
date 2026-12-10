@@ -712,6 +712,75 @@ impl TraitDb {
         None
     }
 
+    /// Check an associated equality for a nominal type containing caller parameters.
+    #[cold]
+    pub fn caller_projection_mismatch(
+        &self, p: &Program, t: Ty, bound: &str, names: &[&str], args: &[Ty],
+    ) -> Option<(String, Ty, Ty)> {
+        fn parameter(p: &Program, ty: Ty, depth: u32) -> Option<u32> {
+            if depth > 32 {
+                return None;
+            }
+            match ty {
+                Ty::Struct(sid) if p.is_placeholder(sid) => Some(sid),
+                Ty::Struct(sid) => p.structs[sid as usize].args.iter().find_map(|&arg| parameter(p, arg, depth + 1)),
+                Ty::Ref(_, ty) | Ty::Ptr(_, ty) | Ty::Array(ty, _) | Ty::Slice(ty) | Ty::Box(ty) => parameter(p, *ty, depth + 1),
+                _ => None,
+            }
+        }
+        fn in_environment(p: &Program, ty: Ty, args: &[Ty], depth: u32) -> bool {
+            if depth > 32 {
+                return false;
+            }
+            match ty {
+                Ty::Struct(sid) if p.is_placeholder(sid) => args.contains(&ty),
+                Ty::Struct(sid) => p.structs[sid as usize].args.iter().all(|&arg| in_environment(p, arg, args, depth + 1)),
+                Ty::Ref(_, ty) | Ty::Ptr(_, ty) | Ty::Slice(ty) | Ty::Box(ty) => in_environment(p, *ty, args, depth + 1),
+                Ty::Array(ty, len) => len < CONST_LEN_BASE && in_environment(p, *ty, args, depth + 1),
+                Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Fn(_) => false,
+                _ => true,
+            }
+        }
+        if !matches!(t, Ty::Struct(_)) || bound.contains('\'') || !self.user.contains(trait_name(bound)) {
+            return None;
+        }
+        let goal = pred_of(p, t, bound, names)?;
+        if !goal.eqs_read || goal.eqs.is_empty() {
+            return None;
+        }
+        let (owner, _) = p.placeholder_owner(parameter(p, t, 0)?)?;
+        let sig = p.sigs.get(owner as usize)?;
+        if sig.self_ty.is_some() || sig.impl_of.is_some() || sig.trait_of.is_some()
+            || p.fn_preds.contains_key(&owner) || p.closures.contains_key(&owner)
+        {
+            return None;
+        }
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let parameters: Vec<_> = sig.generics.iter().enumerate().map(|(index, (name, bounds))| {
+            Ty::Struct(p.placeholder(owner, index as u32, name, bounds))
+        }).collect();
+        if !in_environment(p, t, &parameters, 0) {
+            return None;
+        }
+        let caller: Substitution<'_> = (&names, &parameters);
+        let search = Search { rigid_parameters: Some(&caller), ..Search::default() };
+        let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        let inst: Vec<_> = args.iter().copied().map(Some).collect();
+        let goal_args = goal.args?.iter().map(|&ty| cx.isubst(ty, &inst, 0)).collect::<Option<Vec<_>>>()?;
+        if goal_args.iter().any(|&arg| !in_environment(p, arg, &parameters, 0)) {
+            return None;
+        }
+        for (name, wanted) in goal.eqs {
+            let Some(want) = cx.isubst(wanted, &inst, 0) else { continue };
+            if let Some((found, owner)) = cx.normalize_binding(t, &name, &goal.tr, Some(&goal_args))
+                && found != want && in_environment(p, want, &parameters, 0) && in_environment(p, found, &parameters, 0)
+            {
+                return Some((owner.projection(p, t, &name), found, want));
+            }
+        }
+        None
+    }
+
     /// Compare the associated type equalities required by a call with the
     /// bounds available for its caller's type parameter.
     #[cold]
@@ -769,7 +838,7 @@ impl TraitDb {
                 if let Some((owner, owner_args)) = cx.binding_trait(t, name, &goal.tr, args)
                     && let Some(found) = cx.assumed_binding(t, name, (owner, &owner_args), bounds, (&caller_names, &caller_args))
                 {
-                    if found != want {
+                    if found != want && !p.names_placeholder(found, 0) {
                         let projection = BindingOwner::Inherited(owner, owner_args).projection(p, t, name);
                         return Some((projection, found, want));
                     }
@@ -2471,18 +2540,27 @@ impl Cx<'_> {
         if !self.db.user.contains(&w.tr) || !w.eqs_read {
             return if self.strict && r == Ans::Yes { Ans::Overflow } else { r };
         }
+        let mut bindings = Ans::Yes;
         for (n, x) in &w.eqs {
             if !ground(self.p, *x, 0) {
-                r = r.and(Ans::Overflow);
+                bindings = Ans::Overflow;
                 continue;
             }
             match self.normalize_binding(w.ty, n, &w.tr, w.args.as_deref()) {
-                Some((u, _)) if u == *x => {}
+                Some((u, owner)) if u == *x => {
+                    // An equality for the trait's own item also proves its trait reference
+                    // when normalization used the rigid caller's assumptions.
+                    if matches!(owner, BindingOwner::Written(_)) && r == Ans::Overflow
+                        && self.search.rigid_parameters.is_some_and(|(_, args)| args.contains(&w.ty))
+                    {
+                        r = Ans::Yes;
+                    }
+                }
                 Some(_) => return Ans::No,
-                None => r = r.and(Ans::Overflow),
+                None => bindings = Ans::Overflow,
             }
         }
-        r
+        r.and(bindings)
     }
 
     /// A binding on a subtrait can name an inherited item. A qualified projection
@@ -2542,7 +2620,11 @@ impl Cx<'_> {
                 return None;
             }
             for (_, ty) in &mut pred.eqs {
-                *ty = self.p.subst(*ty, args);
+                if self.p.mentions_assoc(*ty) {
+                    pred.eqs_read = false;
+                } else {
+                    *ty = self.p.subst(*ty, args);
+                }
             }
             Some((pred, actual))
         };
@@ -2557,7 +2639,7 @@ impl Cx<'_> {
                 && self.binding_trait(subject, member, &pred.tr, &args).is_some_and(|(tr, args)| (tr, args.as_slice()) == required)
             {
                 for (_, ty) in pred.eqs.into_iter().filter(|(name, _)| name == member) {
-                    if !ground(self.p, ty, 0) || self.p.names_placeholder(ty, 0) || found.is_some_and(|old| old != ty) {
+                    if !ground(self.p, ty, 0) || found.is_some_and(|old| old != ty) {
                         return None;
                     }
                     found = Some(ty);
@@ -2647,6 +2729,13 @@ impl Cx<'_> {
         if tr.is_none() && self.db.other_assoc.contains(name) {
             return None;
         }
+        // A rigid caller parameter takes its associated type from its assumptions.
+        if let Some(&caller) = self.search.rigid_parameters && caller.1.contains(&t) {
+            let tr = tr?;
+            let args = args.or_else(|| self.p.trait_parameters(tr).is_empty().then_some(&[][..]))?;
+            let bounds = self.rigid_bounds(t)?;
+            return self.assumed_binding(t, name, (tr, args), bounds, caller);
+        }
         let qualified = tr.and_then(|name| self.db.clauses.get(name));
         if let (Some(clauses), Some(tr), Ty::Struct(sid)) = (qualified, tr, t)
             && clauses.len() > INDEX_PROJECTIONS_AFTER
@@ -2696,7 +2785,17 @@ impl Cx<'_> {
             if !c.exact || !c.where_ok {
                 return None;
             }
-            let mut sub = Cx { db: self.db, p: self.p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: self.norm_depth + 1 };
+            let rigid_parameters = self.search.rigid_parameters;
+            let search = Search { rigid_parameters, ..Search::default() };
+            let mut sub = Cx { db: self.db, p: self.p, search, steps: 0, strict: true, rigid_env: rigid_parameters.is_some(), norm_depth: self.norm_depth + 1 };
+            if rigid_parameters.is_some() {
+                if c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some()) {
+                    return None;
+                }
+                if sol.contains(&None) {
+                    sub.infer_projection_parameters(c, &mut sol);
+                }
+            }
             match sub.body(FUEL, c, &sol) {
                 Ans::Yes => {}
                 Ans::No => continue,
@@ -2709,6 +2808,40 @@ impl Cx<'_> {
             found = Some(u);
         }
         found
+    }
+
+    /// A where-clause projection can determine parameters that the impl head left open.
+    fn infer_projection_parameters(&self, clause: &Clause, sol: &mut [Option<Ty>]) {
+        let mut open = sol.iter().filter(|slot| slot.is_none()).count();
+        while open > 0 {
+            for pred in &clause.body {
+                if !pred.eqs_read || pred.eqs.is_empty() {
+                    continue;
+                }
+                let Some(subject) = self.isubst(pred.ty, sol, 0) else { continue };
+                let Some(args) = pred.args.as_ref().and_then(|args| {
+                    args.iter().map(|&arg| self.isubst(arg, sol, 0)).collect::<Option<Vec<_>>>()
+                }) else { continue };
+                for (name, formal) in &pred.eqs {
+                    if !self.p.has_param(*formal) || self.p.mentions_assoc(*formal) {
+                        continue;
+                    }
+                    if let Some((actual, _)) = self.normalize_binding(subject, name, &pred.tr, Some(&args)) {
+                        let mut inferred = sol.to_vec();
+                        if mtch(self.p, *formal, actual, &mut inferred, false, 0)
+                            && self.isubst(*formal, &inferred, 0) == Some(actual)
+                        {
+                            sol.copy_from_slice(&inferred);
+                        }
+                    }
+                }
+            }
+            let remaining = sol.iter().filter(|slot| slot.is_none()).count();
+            if remaining == open {
+                break;
+            }
+            open = remaining;
+        }
     }
 
     /// t under the impl's parameters' solution, its associated types normalized by the solver (not by

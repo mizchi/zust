@@ -8784,6 +8784,36 @@ fn main() { requires(Value); }
 }
 
 #[test]
+fn caller_bounds_normalize_an_impls_associated_type() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+trait Source<K> { type Item; }
+trait Child<K>: Source<K> {}
+trait Output { type Value; }
+struct Adapter<I>(I);
+impl<I, T> Output for Adapter<I> where I: Source<u8, Item = Option<T>> {
+    type Value = T;
+}
+fn need<R, A: Output<Value = R>>(_: &A) {}
+fn check<T, I: Source<u16, Item = Option<bool>> + Source<u8, Item = Option<T>>>(i: I) {
+    let value = Adapter(i);
+    need::<T, _>(&value);
+    need::<Option<T>, _>(&value);
+}
+fn main() {}
+"#;
+    for source in [source.to_owned(), source.replace(" + Source<u8", " + Child<u8")] {
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 13, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("as Output>::Value") && diagnostics[0].msg.ends_with("(E0271)"), "{diagnostics:?}");
+        let good = source.replace("    need::<Option<T>, _>(&value);", "");
+        let diagnostics = check(&good);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn generic_calls_compare_inherited_associated_equalities() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let invalid = [
