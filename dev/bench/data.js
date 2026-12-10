@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796915708933,
+  "lastUpdate": 1796915717529,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -417506,6 +417506,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/49eef9e9875ba6792deaf6151f8a9cfc13404748"
         },
         "date": 1796914974129,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2180,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6336,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "06b0513bd86bc004611813a99701c6e318fa6ed0",
+          "message": "Resolve method and shift calls through caller where bounds (#1685)\n\n* Use caller bounds for receivers with associated type arguments\n\n* Check shift operands against the caller trait bound",
+          "timestamp": "2026-12-11T00:05:44+09:00",
+          "tree_id": "0434634569046d055d376a1f80fb907318184ffd",
+          "url": "https://github.com/mizchi/zust/commit/06b0513bd86bc004611813a99701c6e318fa6ed0"
+        },
+        "date": 1796915716424,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
