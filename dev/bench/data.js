@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796901193302,
+  "lastUpdate": 1796901202052,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -342229,6 +342229,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.284,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c7ed92e8e79acc28dbd656038b28b77a433b1512",
+          "message": "Region check part 129: false errors before the reported line, `?` operands with no output type, projections of traits nothing implements (#1674)\n\n* Region check part 128: inference failures behind other errors, tuple-struct constructors as field values\n\nrustc reports E0282/E0283 only in a body with no other type error. When a fn's\nfirst error is an inference failure, acg checks it again with `!` for what\nnothing decides, and reports that check's error when it is one rustc's type\ncheck gives there (mismatched types, argument count, no method), with `!`\nprinted `_`. Errors about the `!` itself, of two types one up to the `!`s, of a\nliteral's default, of a borrow check, after a call/method/field of a `!` local\n(rustc's eager E0282) or after a closure instance the `!` reached are not taken.\n\nA call parameter's mismatch now names its type with what the arguments decided\n(\"expected `i32`\", \"expected `&_`\"), outside placeholder instances.\n\n`Bar { bar: Foo }` with a tuple struct Foo: the constructor as a struct\nliteral's field value is rewritten as a call argument's is.\n\ncompile-fail 6266 -> 6274 (+8), 0 regressions; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 128 report: results with main ae77167 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 129: false errors before the reported line, `?` operands with no output type, projections of traits nothing implements\n\nFalse errors that came before rustc's first error in wrong-line compile-fail\ntests, each checked against rustc 1.97 in editions 2021 and 2024:\n\n- panic!/unreachable!/assert!/todo! format arguments keep the macro's position\n  (they were at the file's start);\n- `Err(e)?` / `None?` whose output nothing decides fall back to `()` (rustc's\n  diverging fallback), and the error of `Err(b)?` is returned for the borrow\n  check when only it holds references (E0515, issue-67765);\n- `<u8 as Tr>::A` of a program trait no impl implements is E0277, not \"cannot\n  find associated type\"; unresolved_import reports the earlier line;\n- hash_map's Keys/Values/ValuesMut/Iter/IterMut/IntoIter/Drain and\n  string::ParseError (Infallible) through `use`;\n- E0004 \"not covered\" is reported after the body's type check, as rustc\n  checks patterns only of bodies without type errors;\n- `dyn Sized` is E0038;\n- a blanket `&mut self` method through `&mut &X` takes Self = &X, and the\n  receiver's reborrow stops at that reference;\n- `<() as Foo>::C` gets its constants' type in inference and is a constant\n  pattern of any type; `*ptr::null()` takes its pointee from the use without a\n  turbofish.\n\ncompile-fail 6289 -> 6299 (+9 real, 1 accidental), wrong line 314 -> 300,\n0 regressions; README rows for parts 128 and 129; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 129 report: results with main 3adf3f9 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T10:53:37Z",
+          "tree_id": "d0cc15a7a34324a5f9d06288c900dc4298596695",
+          "url": "https://github.com/mizchi/zust/commit/c7ed92e8e79acc28dbd656038b28b77a433b1512"
+        },
+        "date": 1796901200882,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 89.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 73.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.835,
             "unit": "%"
           }
         ]
