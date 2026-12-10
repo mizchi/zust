@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796864567985,
+  "lastUpdate": 1796864575903,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -405634,6 +405634,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a9a21e71b4d0b25d865b886342c1c8b111289be0"
         },
         "date": 1796863751683,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1668,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6224,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ea67f3d6a96f34da1c0141eea6451f6bfdb3f802",
+          "message": "Call the program's fns directly: call rel32 (PLT32), not a load from the GOT and an indirect call (#1644)\n\nEvery call Cranelift emitted was `mov reg, [rip + GOT]; call reg` (colocated: false, an R_X86_64_GOTPCREL the\nlinker does not relax). A direct call binds to the fn of the program, or to a PLT entry for a shared library's.\nbench/rt with zustc -O, min of 15 interleaved runs: fib 1.15x, matmul 1.11x, hashmap 1.06x, strings 1.05x faster,\nthe others unchanged.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T00:46:51Z",
+          "tree_id": "ae2c903ff7252985aead96b103b8399a563df710",
+          "url": "https://github.com/mizchi/zust/commit/ea67f3d6a96f34da1c0141eea6451f6bfdb3f802"
+        },
+        "date": 1796864574757,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
