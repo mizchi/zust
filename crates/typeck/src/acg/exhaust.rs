@@ -318,10 +318,16 @@ impl Cx<'_> {
                 N::Lit(None)
             }
             Pat::Ident(false, false, n, None) if self.prog.const_index.contains_key(n) || self.prog.const_by_last.contains_key(n) => {
+                if matches!(t, Ty::Struct(_)) {
+                    return self.norm_structural_const(&path_expr(n), t);
+                }
                 return self.norm_const_sequence(n, t, t0);
             }
             Pat::Ident(_, _, _, None) => N::Wild,
             Pat::Ident(_, _, _, Some(sub)) => return self.norm(sub, t, depth + 1),
+            Pat::Lit(e) if matches!(t, Ty::Struct(_)) && matches!(&**e, Expr::Path(..)) => {
+                return self.norm_structural_const(e, t);
+            }
             Pat::Lit(e) => return self.norm_literal(e, t, t0),
             Pat::Or(v, _) => {
                 let mut out = vec![];
@@ -358,8 +364,15 @@ impl Cx<'_> {
                 N::Ctor(ci, subs)
             }
             Pat::Path(path) => {
+                let variant = self.variant_index(path, t0);
+                if matches!(t, Ty::Struct(_)) && variant.is_none() {
+                    let expr = Expr::Path(None, path.clone());
+                    if self.const_of(&expr).is_some() {
+                        return self.norm_structural_const(&expr, t);
+                    }
+                }
                 let Some(cs) = self.ctors(t0) else { return Err(Unknown) };
-                match self.variant_index(path, t0) {
+                match variant {
                     Some(vi) if cs[vi].1.is_empty() => N::Ctor(vi, vec![]),
                     None if cs.len() == 1 && cs[0].1.is_empty() => N::Ctor(0, vec![]),
                     _ => return Err(Unknown),
@@ -385,6 +398,76 @@ impl Cx<'_> {
                 }
             }
             // (ranges, macros: not modelled)
+            _ => return Err(Unknown),
+        })
+    }
+
+    /// An evaluated constant contributes the same constructors as a written pattern.
+    fn norm_structural_const(&self, pattern: &Expr, ty: Ty) -> Result<N, Unknown> {
+        let ci = self.const_of(pattern).ok_or(Unknown)?;
+        let c = &self.prog.consts[ci as usize];
+        if c.ty != ty || c.stat.is_some() || self.prog.const_generics.contains_key(&ci)
+            || self.prog.const_group.contains_key(&ci) || self.prog.size_align(ty).0 > 4096
+            || self.non_structural(ty, 0).is_some()
+        {
+            return Err(Unknown);
+        }
+        let value = crate::ast_consteval::eval_src(self.prog, &c.expr, ty).map_err(|_| Unknown)?;
+        if !value.relocs.is_empty() {
+            return Err(Unknown);
+        }
+        let mut remaining = 256;
+        self.norm_const_bytes(ty, &value.bytes, 0, &mut remaining)
+    }
+
+    fn norm_const_bytes(&self, ty: Ty, bytes: &[u8], depth: u32, remaining: &mut u32) -> Result<N, Unknown> {
+        if depth > 32 || *remaining == 0 {
+            return Err(Unknown);
+        }
+        *remaining -= 1;
+        let bits = |ty: Ty| {
+            let size = self.prog.size_align(ty).0 as usize;
+            let raw = bytes.get(..size).filter(|raw| raw.len() <= 16).ok_or(Unknown)?;
+            let fill = if ty.signed() && raw.last().is_some_and(|byte| byte & 128 != 0) { 255 } else { 0 };
+            let mut word = [fill; 16];
+            word[..size].copy_from_slice(raw);
+            Ok(u128::from_le_bytes(word))
+        };
+        if let Some(domain) = int_domain(ty) {
+            return Ok(integer_point(domain.encode(bits(ty)?)));
+        }
+        Ok(match ty {
+            Ty::Unit => N::Ctor(0, vec![]),
+            Ty::Bool if matches!(bytes.first(), Some(0 | 1)) => N::Ctor(bytes[0] as usize, vec![]),
+            Ty::Array(element, len) if len <= 64 => {
+                let size = self.prog.size_align(*element).0 as usize;
+                let fields = (0..len as usize).map(|i| {
+                    self.norm_const_bytes(*element, bytes.get(i * size..).ok_or(Unknown)?, depth + 1, remaining)
+                }).collect::<Result<Vec<_>, _>>()?;
+                N::Ctor(0, fields)
+            }
+            Ty::Struct(sid) => {
+                let sd = &self.prog.structs[sid as usize];
+                let base = self.prog.base_of(sid);
+                if sd.symbolic || self.prog.unions.contains(&self.prog.structs[base as usize].name)
+                    || self.non_structural(ty, depth).is_some()
+                {
+                    return Err(Unknown);
+                }
+                let (index, fields) = match sd.variants.as_slice() {
+                    _ if !sd.is_enum => (0, &sd.fields),
+                    [variant] => (0, &variant.fields),
+                    variants => {
+                        let discr = bits(sd.tag)? as i64;
+                        let (index, variant) = variants.iter().enumerate().find(|(_, v)| v.discr == discr).ok_or(Unknown)?;
+                        (index, &variant.fields)
+                    }
+                };
+                let fields = fields.iter().map(|&(_, ty, offset)| {
+                    self.norm_const_bytes(ty, bytes.get(offset as usize..).ok_or(Unknown)?, depth + 1, remaining)
+                }).collect::<Result<Vec<_>, _>>()?;
+                N::Ctor(index, fields)
+            }
             _ => return Err(Unknown),
         })
     }

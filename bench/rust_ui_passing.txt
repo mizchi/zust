@@ -391,6 +391,7 @@ check-pass	associated-types/issue-24338.rs
 run-pass	associated-types/issue-25700-1.rs
 run-pass	associated-types/issue-25700-2.rs
 compile-fail	associated-types/issue-26262.rs
+compile-fail	associated-types/issue-27675-unchecked-bounds.rs
 run-pass	associated-types/issue-27901.rs
 check-pass	associated-types/issue-28871.rs
 check-pass	associated-types/issue-31597.rs
@@ -1538,6 +1539,7 @@ check-pass	closures/2229_closure_analysis/issue_88118.rs
 run-pass	closures/2229_closure_analysis/match/issue-87097.rs
 run-pass	closures/2229_closure_analysis/match/issue-87426.rs
 run-pass	closures/2229_closure_analysis/match/issue-87988.rs
+compile-fail	closures/2229_closure_analysis/match/issue-88331.rs
 run-pass	closures/2229_closure_analysis/match/match-edge-cases_1.rs
 compile-fail	closures/2229_closure_analysis/match/match-edge-cases_2.rs
 compile-fail	closures/2229_closure_analysis/match/pattern-matching-should-fail.rs
@@ -1932,6 +1934,7 @@ compile-fail	const-generics/associated-const-bindings/const-bound-to-assoc-ty-99
 compile-fail	const-generics/associated-const-bindings/issue-105330.rs
 compile-fail	const-generics/associated-const-bindings/mismatched-types-with-generic-in-ace-no-feature-gate.rs
 compile-fail	const-generics/associated-const-bindings/unconstrained_impl_param.rs
+compile-fail	const-generics/associated-type-bound-fail.rs
 check-pass	const-generics/associated-type-bound.rs
 check-pass	const-generics/backcompat/unevaluated-consts.rs
 compile-fail	const-generics/bad-const-generic-exprs.rs
@@ -3756,6 +3759,8 @@ compile-fail	generic-associated-types/mismatched-where-clause-regions.rs
 compile-fail	generic-associated-types/missing-bounds.rs
 compile-fail	generic-associated-types/missing_lifetime_args.rs
 compile-fail	generic-associated-types/missing_lifetime_const.rs
+compile-fail	generic-associated-types/multiple-type-params-with-unmet-bounds.rs
+compile-fail	generic-associated-types/own-bound-span.rs
 compile-fail	generic-associated-types/parse/trait-path-expected-token.rs
 compile-fail	generic-associated-types/parse/trait-path-expressions.rs
 compile-fail	generic-associated-types/parse/trait-path-missing-gen_arg.rs
@@ -4278,6 +4283,8 @@ compile-fail	imports/bad-import-in-nested.rs
 compile-fail	imports/bad-import-with-rename.rs
 check-pass	imports/cycle-import-in-diff-module-0.rs
 check-pass	imports/cycle-import-in-diff-module-1.rs
+compile-fail	imports/cycle-import-in-std-1.rs
+compile-fail	imports/cycle-import-in-std-2.rs
 compile-fail	imports/double-import.rs
 check-pass	imports/duplicate-empty-imports.rs
 compile-fail	imports/duplicate-use-bindings.rs
@@ -5146,6 +5153,7 @@ check-pass	lint/unused-visibilities.rs
 check-pass	lint/unused/break-label-with-parens-147542.rs
 compile-fail	lint/unused/closure-body-issue-136741.rs
 check-pass	lint/unused/concat-in-crate-deprecated-issue-137687.rs
+compile-fail	lint/unused/concat-in-crate-name-issue-137687.rs
 check-pass	lint/unused/const-local-var.rs
 run-pass	lint/unused/for-loop-no-spurious-unused-variable-lint.rs
 run-pass	lint/unused/ignored-allow-unused_variables.rs
@@ -5193,10 +5201,13 @@ check-pass	lint/unused/unused-attr-repr-packed-c-order.rs
 check-pass	lint/unused/unused-braces-attrs-issue-141549.rs
 compile-fail	lint/unused/unused-doc-comments-edge-cases.rs
 check-pass	lint/unused/unused-field-in-pat-field.rs
+compile-fail	lint/unused/unused-macro-rules-compile-error.rs
 compile-fail	lint/unused/unused-macro-rules-malformed-rule.rs
+compile-fail	lint/unused/unused-macro-rules.rs
 compile-fail	lint/unused/unused-macro-with-bad-frag-spec.rs
 compile-fail	lint/unused/unused-macro-with-follow-violation.rs
 compile-fail	lint/unused/unused-macros-malformed-rule.rs
+compile-fail	lint/unused/unused-macros.rs
 compile-fail	lint/unused/unused-mut-warning-captured-var.rs
 check-pass	lint/unused/unused-never-binding-issue-158783.rs
 compile-fail	lint/unused/unused-parens-assign-expr-in-ret-issue-131989.rs
@@ -7349,6 +7360,7 @@ compile-fail	pattern/usefulness/issue-35609.rs
 compile-fail	pattern/usefulness/issue-39362.rs
 compile-fail	pattern/usefulness/issue-40221.rs
 compile-fail	pattern/usefulness/issue-4321.rs
+compile-fail	pattern/usefulness/issue-50900.rs
 check-pass	pattern/usefulness/issue-53820-slice-pattern-large-array.rs
 compile-fail	pattern/usefulness/issue-56379.rs
 compile-fail	pattern/usefulness/issue-57472.rs

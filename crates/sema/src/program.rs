@@ -1871,6 +1871,11 @@ impl Insts {
         }
         let gn: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
         for ((pn, bounds), &t) in b.generics.iter().zip(&args) {
+            if let Ty::Dyn(object) = t && object.contains('=')
+                && let Some(message) = prog.dyn_binding_obligation_failure(t, object)
+            {
+                return Err(message);
+            }
             for tr in bounds {
                 // (`!` has core's impls of these: `impl Ord for !`, ..)
                 if t == Ty::Never && matches!(tr.as_str(), "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash" | "Send" | "Sync") {
@@ -7187,6 +7192,54 @@ impl Program {
         })
     }
 
+    /// An explicit object type argument must prove the declared bounds of its associated bindings.
+    #[cold]
+    fn dyn_binding_obligation_failure(&self, object: Ty, text: &str) -> Option<String> {
+        let (trait_name, parts) = self.dyn_parts(text)?;
+        if !self.tdb.user.contains(&trait_name) {
+            return None;
+        }
+        let parameters = self.trait_params.get(&trait_name).map_or(&[][..], Vec::as_slice);
+        let mut args: Vec<_> = parts.iter().filter(|(name, _)| name.is_none()).map(|(_, ty)| *ty).collect();
+        self.fill_trait_type_defaults(&trait_name, object, &mut args).ok()?;
+        if args.len() != parameters.len() {
+            return None;
+        }
+        let mut names: Vec<_> = parameters.iter().map(String::as_str).collect();
+        names.push("Self");
+        args.push(object);
+        for (name, subject) in parts {
+            let Some(name) = name else { continue };
+            let Some(bounds) = self.assoc_bounds.get(&(trait_name.clone(), name)) else { continue };
+            for bound in bounds {
+                let concrete_subject = !self.holds_placeholder(subject, 0);
+                let proven_missing = if bound.contains('=') {
+                    let qualified = self_qualified_plain(bound);
+                    if let Some((proj, want, got)) = self.binding_mismatch(subject, &qualified, &names, &args)
+                        .filter(|(_, want, got)| !self.mentions_assoc(*want) && !self.mentions_assoc(*got))
+                    {
+                        let code = crate::traits::SOLVED_NO.replace("E0277", "E0271");
+                        return Some(format!("type mismatch resolving `{proj} == {}`: it is `{}` {code}", self.tn(want), self.tn(got)));
+                    }
+                    let Some((head, positional)) = crate::ast_summary::bound_args(&qualified) else { continue };
+                    let Some(positional) = positional.iter().map(|arg| {
+                        self.resolve_g(arg, &names).ok().map(|ty| self.subst(ty, &args))
+                    }).collect::<Option<Vec<_>>>() else { continue };
+                    concrete_subject && self.tdb.holds_with(self, subject, &head, positional) == crate::traits::Ans::No
+                } else {
+                    self.tdb.placeholder_lacks(self, subject, bound.trim())
+                        || (concrete_subject && self.tdb.holds_in(self, subject, bound, &names, &args) == crate::traits::Ans::No)
+                };
+                if proven_missing {
+                    let display = crate::traits::instantiate_bound(self, bound, &names, &args).unwrap_or_else(|| bound.clone());
+                    let ty = crate::traits::display_ty(self, subject);
+                    return Some(format!("{} {}", crate::traits::not_held(&ty, &display), crate::traits::SOLVED_NO));
+                }
+            }
+        }
+        None
+    }
+
     /// UnwindSafe (refs: RefUnwindSafe) as std has them: `&mut T` is not UnwindSafe; `&T`, raw pointers, Rc and Arc
     /// are when T is RefUnwindSafe; interior mutability (UnsafeCell, Cell, RefCell, OnceCell, LazyCell) is not
     /// RefUnwindSafe, but Mutex, RwLock and the atomics are; AssertUnwindSafe is both; a user's impl counts
@@ -7376,6 +7429,10 @@ impl Program {
             self.fill_defaults_with_self(&self.trait_params[trait_name], defaults, args, *edition, Some(self_ty))?;
         }
         Ok(())
+    }
+
+    pub fn trait_parameters(&self, name: &str) -> &[String] {
+        self.trait_params.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// Whether alias n's type parameters from the k-th on all have defaults (a use may give only the first k)

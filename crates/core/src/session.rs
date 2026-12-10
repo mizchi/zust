@@ -1554,7 +1554,13 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         let modules = src0.contains("mod ") || self.edition() < 2018 && src0.contains("use ") || src0.contains("::*");
-        let src0_toks = (self.ctx.map.inputs.is_empty() && (modules && src0.contains("::") || has_restricted_visibility(src0)))
+        let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
+        let aliased_modules = standalone && !modules && src0.contains("use") && src0.match_indices("self").any(|(at, name)| {
+            crate::cfg::trim_trivia(&src0[at + name.len()..]).strip_prefix("as").is_some_and(|tail| {
+                !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        });
+        let src0_toks = (self.ctx.map.inputs.is_empty() && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
             .then(|| crate::lexer::tokenize(src0.as_bytes()));
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)
@@ -1839,7 +1845,7 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err, None, import_lint) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint) {
                 return Err(e);
             }
         }
@@ -4204,6 +4210,22 @@ impl Session {
                 let Ok(st) = prog.resolve_g(st, &gn) else { continue };
                 let rigid: Vec<Ty> = sm.impl_generics.iter().enumerate().map(|(k, (g, bs))| Ty::Struct(prog.placeholder(u32::MAX - ii as u32, k as u32, g, bs))).collect();
                 let (st, v) = (prog.subst(st, &rigid), prog.subst(v, &rigid));
+                let parameters = prog.trait_parameters(&tr);
+                let declaration = if parameters.is_empty() {
+                    None
+                } else {
+                    let Some(mut args) = sm.impl_trait_args.iter().map(|syn| {
+                        prog.resolve_g(syn, &gn).ok().map(|ty| prog.subst(ty, &rigid))
+                    }).collect::<Option<Vec<_>>>() else { continue };
+                    if prog.fill_trait_type_defaults(&tr, st, &mut args).is_err() || args.len() != parameters.len() {
+                        continue;
+                    }
+                    args.push(st);
+                    let mut names: Vec<_> = parameters.iter().map(String::as_str).collect();
+                    names.push("Self");
+                    Some((names, args))
+                };
+                let (names, args) = declaration.as_ref().map_or((&["Self"][..], std::slice::from_ref(&st)), |(n, a)| (n.as_slice(), a.as_slice()));
                 // (the definition's line: the member item that defines it. Looked for only for an error: a search of
                 // every item for each definition was quadratic in a program of many impls)
                 let line = || {
@@ -4222,13 +4244,14 @@ impl Session {
                     {
                         continue;
                     }
-                    match prog.tdb.assoc_bound(&prog, v, b, st) {
+                    match prog.tdb.assoc_bound(&prog, v, b, (names, args), (&gn, &rigid)) {
                         (_, Some((proj, got, want))) => {
                             return Err(format!("{}:1: type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", line(), prog.tn(want).replace('#', ""), prog.tn(got).replace('#', "")));
                         }
                         (crate::traits::Ans::No, None) => {
                             let tn = crate::traits::display_ty(&prog, v);
-                            return Err(format!("{}:1: {} (E0277)", line(), crate::traits::not_held(&tn, b)));
+                            let bound = declaration.as_ref().and_then(|_| crate::traits::instantiate_bound(&prog, b, names, args));
+                            return Err(format!("{}:1: {} (E0277)", line(), crate::traits::not_held(&tn, bound.as_deref().unwrap_or(b))));
                         }
                         _ => {}
                     }
@@ -4249,8 +4272,8 @@ impl Session {
                 return Err(e);
             }
         }
-        // (E0107 at a use of a generic associated type without its arguments, or with the wrong number)
-        if let Some(e) = first_gat_arity_error(&src, src0, &items[..user]) {
+        // Check the arguments and declaration bounds of generic associated types.
+        if let Some(e) = first_gat_use_error(&prog, &src, src0, &items[..user], &sums[..user]) {
             return Err(e);
         }
         // (E0107 at a bound that gives one of the program's traits the wrong number of generic arguments)
@@ -5979,11 +6002,11 @@ fn first_rpitit_unconstrained(src: &str, orig: &str, items: &[SrcItem], sums: &[
     None
 }
 
-/// E0107 at a use of one of the program's generic associated types with the wrong number of arguments: none at all
+/// Check the arity and declaration bounds of a use of a generic associated type. Missing arguments
 /// (`Self::Item` / `Tr<Item = X>` for `type Item<'a>`: "missing generics"), too few / many lifetimes, or too few / many
 /// types and consts. Only uses whose trait is known are read: `Self::A` in the trait or in an impl of it, `<T as Tr>::A`,
 /// `<Self>::A`, and the binding `Tr<A = ..>`. Nothing is tokenized unless a trait declares a generic associated type
-fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
+fn first_gat_use_error(prog: &Program, src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
     use crate::lexer::ItemKind;
     let id = |&(a, b): &(u32, u32)| &src[a as usize..b as usize];
     // (the trait an item's `Self` implements or is: a trait's members, an impl's members of `impl Tr for X`)
@@ -6021,7 +6044,7 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
         }
     };
     // (the generic associated types: (trait, name) -> (lifetimes, types and consts))
-    let mut gats: crate::fxhash::FxMap<(&str, &str), (usize, usize)> = Default::default();
+    let mut gats: crate::fxhash::FxMap<(&str, &str), (usize, usize, Option<GatRequirements>)> = Default::default();
     for it in items {
         let ItemKind::TraitMember(h) = it.kind else { continue };
         let Some(k) = it.idents.iter().take(4).position(|x| id(x) == "type") else { continue };
@@ -6036,7 +6059,8 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
         let Some((parts, _)) = angle_parts(&t, b, 0) else { continue };
         let lifetime = |q: usize| lifetime_arg(b, t[q]);
         let lts = parts.iter().filter(|p| lifetime(p.0)).count();
-        gats.insert((tr, id(&it.idents[k + 1])), (lts, parts.len() - lts));
+        let requirements = gat_requirements(&src[it.start..it.end], &sums[h as usize]);
+        gats.insert((tr, id(&it.idents[k + 1])), (lts, parts.len() - lts, requirements));
     }
     if gats.is_empty() {
         return None;
@@ -6142,7 +6166,8 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
                 }
             }
             let Some(tr) = tr else { continue };
-            let Some(&(lts, tys)) = gats.get(&(tr, name)) else { continue };
+            let Some((lts, tys, requirements)) = gats.get(&(tr, name)) else { continue };
+            let (lts, tys) = (*lts, *tys);
             // (its arguments, `Self::A<'a>` or `Self::A::<'a>`)
             let args = if sym(k + 1, b'<') {
                 Some(k + 1)
@@ -6157,26 +6182,118 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
             if next.is_some_and(|q| sym(q, b'(')) {
                 continue;
             }
-            let (glts, gtys) = if let Some(open) = args {
-                let Some((parts, _)) = angle_parts(&t, b, open) else { continue };
+            let (glts, type_args) = if let Some(open) = args {
+                let Some((mut parts, _)) = angle_parts(&t, b, open) else { continue };
                 let lifetime = |q: usize| lifetime_arg(b, t[q]);
                 let binding = |p: &(usize, usize)| t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=');
                 let l = parts.iter().filter(|p| lifetime(p.0)).count();
-                (Some(l), parts.iter().filter(|p| !lifetime(p.0) && !binding(p)).count())
+                parts.retain(|p| !lifetime(p.0) && !binding(p));
+                (Some(l), parts)
             } else {
-                (None, 0)
+                (None, Vec::new())
             };
+            let gtys = type_args.len();
             let what = match glts {
                 None => format!("missing generics for associated type `{tr}::{name}`"),
                 Some(g) if g != lts => format!("associated type takes {lts} lifetime argument{} but {g} lifetime argument{} supplied", if lts == 1 { "" } else { "s" }, if g == 1 { " was" } else { "s were" }),
                 Some(_) if gtys != tys => format!("associated type takes {tys} generic argument{} but {gtys} generic argument{} supplied", if tys == 1 { "" } else { "s" }, if gtys == 1 { " was" } else { "s were" }),
-                _ => continue,
+                _ => {
+                    if let Some(requirements) = requirements {
+                        let written = type_args.iter().map(|&(first, last)| &text[t[first].1..t[last].2]);
+                        let parameters = const_generic_parameters(i, it, sums).map(|(name, _)| name.as_str())
+                            .chain(sums[i].assocs.iter().flat_map(|assoc| assoc.generics.iter().map(String::as_str)))
+                            .chain(sums[i].aliases.iter().flat_map(|(_, names, _)| names.iter().map(String::as_str)));
+                        if let Some(message) = requirements.failure(prog, written, parameters) {
+                            let (line, col) = item_pos(src, orig, &marks, it, t[k].1);
+                            return Some(format!("{line}:{col}: {message} (E0277)"));
+                        }
+                    }
+                    continue;
+                }
             };
             let (line, col) = item_pos(src, orig, &marks, it, t[k].1);
             return Some(format!("{line}:{col}: {what} (E0107)"));
         }
     }
     None
+}
+
+struct GatRequirements {
+    parameters: Vec<(String, bool)>,
+    owner_parameters: Vec<String>,
+    predicates: Vec<(crate::types::TySyn, Vec<String>)>,
+}
+
+fn gat_requirements(item: &str, owner: &Summary) -> Option<GatRequirements> {
+    use crate::parse::{GParam, ItemKind};
+    if !item.contains(':') {
+        return None;
+    }
+    let file = crate::parse::parse_file(&format!("trait __Gat {{ {item} }}")).ok()?;
+    let ItemKind::Trait(_, _, _, members) = &file.items.first()?.kind else { return None };
+    let ItemKind::Type(_, generics, _, _) = &members.first()?.kind else { return None };
+    let mut requirements = GatRequirements {
+        parameters: Vec::new(),
+        owner_parameters: owner.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect(),
+        predicates: Vec::new(),
+    };
+    for parameter in &generics.params {
+        match parameter {
+            GParam::Ty(name, bounds, _) => {
+                requirements.parameters.push((name.clone(), false));
+                if !bounds.is_empty() {
+                    requirements.predicates.push((crate::types::TySyn::Named(name.clone()), crate::ast_summary::bound_names(bounds).ok()?));
+                }
+            }
+            GParam::Const(name, ..) => {
+                requirements.parameters.push((name.clone(), true));
+            }
+            GParam::Lifetime(_) => {}
+        }
+    }
+    for (subject, bounds) in &generics.preds {
+        requirements.predicates.push((crate::ast_types::tysyn(subject, None).ok()?, crate::ast_summary::bound_names(bounds).ok()?));
+    }
+    requirements.predicates.retain_mut(|(_, bounds)| {
+        bounds.retain(|bound| !bound.starts_with(['\'', '?']));
+        !bounds.is_empty()
+    });
+    (!requirements.predicates.is_empty()).then_some(requirements)
+}
+
+impl GatRequirements {
+    fn failure<'a>(&self, prog: &Program, written: impl Iterator<Item = &'a str>, caller_parameters: impl Iterator<Item = &'a str>) -> Option<String> {
+        let caller_parameters: Vec<_> = caller_parameters.collect();
+        let mut args: Vec<_> = written.zip(&self.parameters).map(|(text, (_, is_const))| {
+            let ty = if *is_const {
+                crate::parse::parse_expr(text).ok().and_then(|expr| crate::ast_types::const_arg_syn(&expr).ok())?
+            } else {
+                crate::ast_summary::ty_of_text(text, None)?
+            };
+            prog.resolve_g(&ty, &caller_parameters).ok()
+        }).collect::<Option<_>>()?;
+        if args.len() != self.parameters.len() {
+            return None;
+        }
+        let mut names: Vec<_> = self.parameters.iter().map(|(name, _)| name.as_str()).collect();
+        // Keep the containing trait's parameters in scope when the path has
+        // no resolved value for them at this point.
+        names.extend(self.owner_parameters.iter().map(String::as_str));
+        names.push("Self");
+        args.resize(names.len(), Ty::Param(crate::program::HOLE));
+        for (subject, bounds) in &self.predicates {
+            let Ok(ty) = prog.resolve_g(subject, &names) else { continue };
+            let ty = prog.subst(ty, &args);
+            for bound in bounds {
+                if prog.tdb.holds_in(prog, ty, bound, &names, &args) == crate::traits::Ans::No {
+                    let name = crate::traits::display_ty(prog, ty);
+                    let instantiated = crate::traits::instantiate_bound(prog, bound, &names, &args);
+                    return Some(crate::traits::not_held(&name, instantiated.as_deref().unwrap_or(bound)));
+                }
+            }
+        }
+        None
+    }
 }
 
 /// One trait bound of a bound list (`Super<X = u8> + Zed + 'a`), from the token at `k`: (its first token, its name's
@@ -8581,7 +8698,7 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
         }
     };
     let mut ambiguous = false;
-    let _ = private_path(src, tokens, externs, edition < 2018, &mut None, &mut None, Some(&mut ambiguous), None);
+    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None);
     ambiguous
 }
 
@@ -8601,6 +8718,7 @@ fn private_path(
     toks: &[(u8, usize, usize)],
     externs: &[(usize, String)],
     injected: bool,
+    standalone: bool,
     fpriv: &mut Option<Box<crate::program::FieldPriv>>,
     late: &mut Option<String>,
     entry: Option<&mut bool>,
@@ -8743,10 +8861,10 @@ fn private_path(
                     }
                     let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, None);
                     imp_at.insert(k, im.len());
-                    for UseLeaf { segs: l, glob: g, .. } in leaves {
+                    for UseLeaf { segs: l, glob: g, end, .. } in leaves {
                         let name = match (g, l.last()) {
                             (2, _) | (_, None) => &b""[..],
-                            (_, Some(&x)) if t(x + 1) == b"as" => t(raw(x + 2)),
+                            (_, Some(_)) if t(end - 2) == b"as" => t(raw(end - 1)),
                             (_, Some(&x)) => t(x),
                         };
                         if let Some(&last) = l.last() {
@@ -9049,8 +9167,15 @@ fn private_path(
     };
     // (E0432 of an import cycle or a glob of a module into itself: a `pub use` of a path through the program's modules,
     // or a glob of `self` / `super` / `crate`)
-    let cycle_on = !unknown_mods && imps.iter().flatten().any(|x| x.glob == 0 && x.segs.len() >= 2 && !matches!(x.vis, PVis::Priv))
-        || !unknown_mods && imps.iter().flatten().any(|x| x.glob == 2 && x.segs.first().is_some_and(|&f| matches!(t(f), b"self" | b"super" | b"crate")));
+    let local_cycle = |imp: &PImport<'_>| imp.segs.first().is_some_and(|&at| {
+        matches!(t(at), b"crate" | b"self" | b"super") || mod_names.contains_key(t(at))
+    });
+    let cycle_on = !unknown_mods && imps.iter().flatten().any(|imp| match imp.glob {
+        0 if imp.segs.len() >= 2 => !matches!(imp.vis, PVis::Priv) || local_cycle(imp),
+        1 => standalone && !injected && imp.segs.first().is_some_and(|&at| !matches!(t(at), b"std" | b"core" | b"alloc")),
+        2 => imp.segs.first().is_some_and(|&at| matches!(t(at), b"crate" | b"self" | b"super")),
+        _ => false,
+    });
     // Only a deny or forbid can turn an unused import into an error.
     let import_levels = if unused.is_some() && !unknown_mods && !imp_at.is_empty() && src.contains('#')
         && (src.contains("unused") || src.contains("warnings"))
@@ -9363,8 +9488,14 @@ fn private_path(
                         if reexp_on && g == 0 && !matches!(imp.vis, PVis::Priv) {
                             keep(a.reexport(m, l, imp.root, &imp.vis));
                         }
-                        if cycle_on && g == 0 && !matches!(imp.vis, PVis::Priv) {
-                            keep(a.import_cycle(m, j0 + li, l, imp.root));
+                        if cycle_on && g == 0 && l.len() >= 2 && (!matches!(imp.vis, PVis::Priv) || local_cycle(imp)) {
+                            keep(a.import_cycle(m, j0 + li, false));
+                        }
+                        if cycle_on && g == 1 && standalone && !injected && !imp.root && imp.name != t(l[0])
+                            && !matches!(t(l[0]), b"crate" | b"self" | b"super" | b"std" | b"core" | b"alloc")
+                            && !extern_names(externs).any(|name| name.as_bytes() == t(l[0]))
+                        {
+                            keep(a.import_cycle(m, j0 + li, true));
                         }
                         // (a glob of the module into itself: `use self::*;`)
                         if g == 2 && a.glob_target(m, j0 + li) == Some((m, None)) {
@@ -10421,15 +10552,17 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
     /// E0432 of an import of module m (import j) that names itself through other imports and nothing else
     /// (`pub use crate::y::x;` in y, `mod a { pub use crate::b::foo; } mod b { pub use crate::a::foo; }`): its path, as
     /// written, is unresolved. Only a path through the program's own modules, where nothing it meets is unknown
-    fn import_cycle(&mut self, m: usize, j: usize, segs: &[usize], root: bool) -> Option<(usize, String)> {
-        if segs.len() < 2 {
-            return None;
-        }
+    fn import_cycle(&mut self, m: usize, j: usize, through_prefix: bool) -> Option<(usize, String)> {
+        let imp = &self.imps[m][j];
+        let segs = &imp.segs;
         self.cycles.clear();
         self.unknown = false;
-        let r = self.path(m, segs, root, 3);
-        let APath::Defs(d) = r else { return None };
-        if !d.is_empty() || self.unknown || !self.cycles.contains(&(m, j)) {
+        let unresolved = match self.path(m, segs, imp.root, if imp.glob == 1 { 1 } else { 3 }) {
+            APath::Defs(defs) => defs.is_empty(),
+            APath::Unknown => through_prefix,
+            APath::Amb(_) => false,
+        };
+        if !unresolved || self.unknown || !self.cycles.contains(&(m, j)) {
             return None;
         }
         let p: Vec<String> = segs.iter().map(|&x| String::from_utf8_lossy(self.t(x)).into_owned()).collect();

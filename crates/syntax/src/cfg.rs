@@ -210,7 +210,7 @@ pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
 }
 
 /// The end of the "thing" after an attribute (the position of its last token). i is the first token of the target
-fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
+pub(crate) fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
     let function = t(j) == b"fn";
     // (Things that run up to `;`: `const X: T = S { .. };`, `use a::{b, c};`, `let`, `type`, `static`)
