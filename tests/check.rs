@@ -2153,6 +2153,33 @@ fn must_use_discarded_values() {
 }
 
 #[test]
+fn must_use_at_type_and_trait_declarations() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "#![deny(unused_must_use)]\n#[must_use = \"consume the receipt\"] struct Receipt;\n#[must_use] trait Work {}\nstruct Task;\nimpl Work for Task {}\nfn work() -> impl Work { Task }\n";
+    for (statement, expected) in [
+        ("[Receipt; 1];", "unused array of `Receipt`"),
+        ("Box::new(Receipt);", "unused boxed `Receipt`"),
+        ("Box::pin(Receipt);", "unused pinned boxed `Receipt`"),
+        ("work();", "unused implementer of `Work`"),
+    ] {
+        let source = format!("{declarations}fn main() {{\n    {statement}\n}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 8 && d.msg.starts_with(expected)), "{source}\n{diagnostics:?}");
+    }
+    let allowed = format!("{declarations}#[allow(unused_must_use)] fn discard() {{ work(); }}\nfn main() {{ let _ = work(); [Receipt; 0]; Task; }}");
+    let diagnostics = check(&allowed);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = "#![deny(unused_must_use)]\nfn make() -> i32 { 1 }\nfn main() { make(); }";
+    assert!(session.check(source).is_empty());
+    let marked = source.replace("fn make()", "#[must_use] fn make()");
+    let diagnostics = session.check(&marked);
+    assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.starts_with("unused return value of `make`")), "{diagnostics:?}");
+    assert!(session.check(source).is_empty());
+}
+
+#[test]
 fn trait_arity_at_impls() {
     // (E0107 at an impl of the program's trait with the wrong number of generic arguments; messages, lines and
     // columns as rustc 1.100 gives them. Lifetimes and defaulted parameters are counted as rustc does)
