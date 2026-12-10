@@ -1657,9 +1657,9 @@ impl TraitDb {
 
     /// A default method still requires an impl of the trait with its inferred arguments.
     #[cold]
-    pub fn excludes_default_call(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> bool {
-        if p.has_mods || !p.item_crate.is_empty() || !ground(p, t, 0) || p.holds_placeholder(t, 0)
-            || args.iter().any(|&arg| !ground(p, arg, 0) || p.holds_placeholder(arg, 0))
+    pub fn excludes_default_call(&self, p: &Program, t: Ty, tr: &str, args: &[Ty], strict: bool) -> bool {
+        if p.has_mods || !p.item_crate.is_empty() || !ground(p, t, 0) || p.names_placeholder(t, 0)
+            || args.iter().any(|&arg| !ground(p, arg, 0) || p.names_placeholder(arg, 0))
         {
             return false;
         }
@@ -1670,9 +1670,8 @@ impl TraitDb {
         }) {
             return false;
         }
-        // Preserve the solver's treatment of defaulted literals in a call.
         let search = Search { expand_trait_defaults: true, ..Search::default() };
-        let mut cx = Cx { db: self, p, search, steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search, steps: 0, strict, rigid_env: false, norm_depth: 0 };
         cx.solve(FUEL, t, tr, tr, Some(args)) == Ans::No
     }
 
@@ -3637,6 +3636,17 @@ mod tests {
             summaries.push(crate::ast_summary::parse_and_summarize(source, item, owner.as_ref()).unwrap());
         }
         Program::build_with(&items, &mut summaries, false, items.len()).unwrap()
+    }
+
+    #[test]
+    fn default_call_exclusion_requires_concrete_function_pointer_types() {
+        let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
+        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: vec![param], ret: Ty::Unit }));
+        let generic = callback(Ty::Struct(p.placeholder(0, 0, "T", &[])));
+        assert!(!p.tdb.excludes_default_call(&p, generic, "Choose", &[Ty::U8], true));
+        assert!(!p.tdb.excludes_default_call(&p, Ty::Unit, "Choose", &[generic], true));
+        assert!(!p.tdb.excludes_default_call(&p, callback(Ty::U16), "Choose", &[Ty::U8], true));
+        assert!(p.tdb.excludes_default_call(&p, callback(Ty::Bool), "Choose", &[Ty::U8], true));
     }
 
     #[test]

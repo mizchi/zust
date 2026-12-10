@@ -8351,7 +8351,8 @@ impl Cx<'_> {
                 && let Some(tr) = tr0
                 && let Some(&end) = self.prog.trait_ngen.get(tr).filter(|&&n| n > 1)
                 && let Some(trait_args) = args.get(1..end)
-                && self.prog.tdb.excludes_default_call(self.prog, args[0], tr, trait_args)
+                // A generic body's concrete recheck can still see a provisional numeric default.
+                && self.prog.tdb.excludes_default_call(self.prog, args[0], tr, trait_args, !self.prog.sigs[self.root as usize].is_generic())
             {
                 let args_text = trait_args.iter().map(|&ty| crate::traits::display_ty(self.prog, ty)).collect::<Vec<_>>().join(", ");
                 let goal = format!("{tr}<{args_text}>");
