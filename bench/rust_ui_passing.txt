@@ -344,6 +344,7 @@ run-pass	associated-types/associated-types-struct-field-numbered.rs
 compile-fail	associated-types/associated-types-subtyping-1.rs
 run-pass	associated-types/associated-types-sugar-path.rs
 compile-fail	associated-types/associated-types-unconstrained.rs
+compile-fail	associated-types/associated-types-unsized.rs
 run-pass	associated-types/associated-types-where-clause-impl-ambiguity.rs
 compile-fail	associated-types/avoid-getting-associated-items-of-undefined-trait.rs
 compile-fail	associated-types/bogus-constraint-on-bogus-type-param-in-where-clause.rs
