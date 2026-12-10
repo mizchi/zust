@@ -4646,6 +4646,45 @@ fn generic_parameter_defaults_where_rustc_rejects_them() {
     assert_eq!(first("#![feature(generic_const_exprs)]\nstruct F<const N: usize = { let N = 1; N }>;\nfn main() {}\n"), None);
 }
 
+#[test]
+fn trait_solver_checks_associated_types_of_the_selected_impl() {
+    let declarations = "trait Select<T> { type Output; }\n\
+        struct Chooser;\n\
+        impl Select<u8> for Chooser { type Output = u8; }\n\
+        impl Select<u16> for Chooser { type Output = u16; }\n\
+        trait Accept {}\n";
+    let body = "fn require<T: Accept>(_: T) {}\nfn main() { require(Chooser); }\n";
+    let check = |output| {
+        Session::new(Options { jobs: 1, ..Options::default() }).check(&format!(
+            "{declarations}impl<T: Select<u16, Output = {output}>> Accept for T {{}}\n{body}"
+        ))
+    };
+    let errors = check("u8");
+    assert!(errors.iter().any(|d| d.line == 8 && d.msg.contains("Chooser: Accept")), "{errors:?}");
+    assert!(check("u16").is_empty());
+}
+
+#[test]
+fn trait_solver_checks_associated_bounds_of_object_type_arguments() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Setup { type From: Copy; }\n\
+        fn copy<U: Setup + ?Sized>(from: &U::From) -> U::From { *from }\n\
+        fn call<T>(value: &T) -> T { copy::<dyn Setup<From = T>>(value) }\n\
+        fn main() {}\n";
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("T: Copy")), "{errors:?}");
+    assert!(check(&source.replace("call<T>", "call<T: Copy>")).is_empty());
+
+    let source = "trait Accept<T> {}\n\
+        impl Accept<u32> for u16 {}\n\
+        trait Object<T> { type Item: Accept<T>; }\n\
+        fn require<T: ?Sized>() {}\n\
+        fn main() { require::<dyn Object<u32, Item = u16>>(); }\n";
+    assert!(check(source).is_empty());
+    let errors = check(&source.replace("dyn Object<u32", "dyn Object<u8"));
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("u16: Accept<u8>")), "{errors:?}");
+}
+
 /// The trait solver's `No` of a goal with no type parameter in it (`Vec<u8>: Foo` with `impl<T: Bar> Foo for Vec<T>`
 /// and no `u8: Bar`) is reported from a generic fn nothing calls: it holds whatever the fn's parameters are
 #[test]
