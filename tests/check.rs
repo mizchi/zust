@@ -2574,6 +2574,27 @@ fn gat_arity_at_uses() {
 }
 
 #[test]
+fn gat_type_arguments_meet_declared_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Provider { type Item<T: Copy, U> where U: Copy; }\n\
+        impl Provider for () { type Item<T: Copy, U> = () where U: Copy; }\n\
+        fn main() { let _: <() as Provider>::Item<u8, u16>; }\n";
+    assert!(check(source).is_empty());
+    for args in ["String, u16", "u8, String"] {
+        let errors = check(&source.replace("u8, u16", args));
+        assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("String: Copy")), "{errors:?}");
+    }
+    let source = "trait Accept<const N: usize> {}\n\
+        impl Accept<3> for u16 {}\n\
+        trait Provider { type Item<T: Accept<N>, const N: usize>; }\n\
+        impl Provider for () { type Item<T: Accept<N>, const N: usize> = (); }\n\
+        fn main() { let _: <() as Provider>::Item<u16, 3>; }\n";
+    assert!(check(source).is_empty());
+    let errors = check(&source.replace("u16, 3", "u16, 4"));
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("u16: Accept")), "{errors:?}");
+}
+
+#[test]
 fn unsafe_attributes() {
     // (`#[unsafe(..)]` around an attribute that is not an unsafe one, the keyword where a path goes, and an unsafe
     // attribute without `unsafe` where that is an error, as rustc 1.100 reports them)
@@ -4683,6 +4704,40 @@ fn trait_solver_checks_associated_bounds_of_object_type_arguments() {
     assert!(check(source).is_empty());
     let errors = check(&source.replace("dyn Object<u32", "dyn Object<u8"));
     assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("u16: Accept<u8>")), "{errors:?}");
+}
+
+#[test]
+fn trait_solver_instantiates_associated_declaration_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Accept<A> {}\n\
+        impl Accept<u8> for u16 {}\n\
+        trait Select<A> { type Output: Accept<A>; }\n\
+        impl Select<u8> for () { type Output = u16; }\n\
+        fn main() {}\n";
+    assert!(check(source).is_empty());
+    let errors = check(&source.replace("impl Select<u8>", "impl Select<u32>"));
+    assert!(errors.iter().any(|d| d.line == 4 && d.msg.contains("u16: Accept<u32>")), "{errors:?}");
+
+    let source = "trait Accept<const N: usize> {}\n\
+        impl Accept<3> for u16 {}\n\
+        trait Select<const N: usize> { type Output: Accept<N>; }\n\
+        impl<const N: usize> Select<N> for () { type Output = u16; }\n\
+        fn main() {}\n";
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 4 && d.msg.contains("u16: Accept")), "{errors:?}");
+    let source = source.replace("impl Accept<3>", "impl<const K: usize> Accept<K>");
+    assert!(check(&source).is_empty());
+
+    let source = "trait Accept<A> {}\n\
+        trait Indirect<A> {}\n\
+        struct Wrap<T>(T);\n\
+        impl<A, T: Accept<A>> Indirect<A> for Wrap<T> {}\n\
+        trait Select<A> { type Output: Indirect<A>; }\n\
+        impl<T: Accept<u16>> Select<u16> for T { type Output = Wrap<T>; }\n\
+        fn main() {}\n";
+    assert!(check(source).is_empty());
+    let errors = check(&source.replace("impl<T: Accept<u16>>", "impl<T: Accept<u8>>"));
+    assert!(errors.iter().any(|d| d.line == 6 && d.msg.contains("Indirect<u16>")), "{errors:?}");
 }
 
 /// The trait solver's `No` of a goal with no type parameter in it (`Vec<u8>: Foo` with `impl<T: Bar> Foo for Vec<T>`
