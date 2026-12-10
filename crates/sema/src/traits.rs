@@ -110,6 +110,15 @@ struct ImplProjection {
     args: Vec<Ty>,
 }
 
+#[derive(Clone, Debug)]
+struct OverlapProjection {
+    index: usize,
+    subject: Ty,
+    owner: String,
+    member: String,
+    args: Vec<Ty>,
+}
+
 /// The program's impls of its own traits, by trait name
 #[derive(Default, Debug, Clone)]
 pub struct TraitDb {
@@ -121,6 +130,8 @@ pub struct TraitDb {
     nominal_impls: OnceLock<FxMap<String, NominalImpls>>,
     /// Qualified projections written as trait arguments in concrete impl headers.
     impl_projections: Vec<ImplProjection>,
+    /// Projected trait arguments whose bounds can be proved after matching a concrete impl.
+    overlap_projections: FxMap<usize, Vec<OverlapProjection>>,
     pub clauses: FxMap<String, Vec<Clause>>,
     /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
     /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
@@ -518,7 +529,15 @@ impl TraitDb {
                     }
                 }
             }
-            if self_ty.is_some_and(|t| has_assoc(p, t, 0)) || args.as_ref().is_some_and(|a| a.iter().any(|&t| has_assoc(p, t, 0))) {
+            let self_projection = self_ty.is_some_and(|t| has_assoc(p, t, 0));
+            let arg_projection = args.as_ref().is_some_and(|a| a.iter().any(|&t| has_assoc(p, t, 0)));
+            if arg_projection && !self_projection && exact && s.hdr_regions.is_none()
+                && let Some(resolved) = &args
+                && let Some(projections) = db.read_overlap_projections(p, &s.impl_trait_args, resolved, &gn, &body)
+            {
+                db.overlap_projections.insert(ii, projections);
+            }
+            if self_projection || arg_projection {
                 exact = false;
             }
             // A symbolic Cow head can change representation when its borrowed type
@@ -545,21 +564,65 @@ impl TraitDb {
         db
     }
 
-    /// Read the obligation from the written projection, before resolving the impl argument can erase it.
-    fn impl_projection(&self, p: &Program, item: usize, arg: &TySyn) -> Option<ImplProjection> {
+    /// Read the projection's written owner before resolving the type can erase it.
+    fn written_projection(arg: &TySyn) -> Option<(&TySyn, Option<&str>, &str, &[TySyn])> {
         use crate::ast_types::{NO_STD_ASSOC, TARGS_PREFIX, split_trait_assoc};
         let TySyn::Assoc(base, name) = arg else { return None };
         let (subject, owner, member, args) = if let Some(qualified) = name.strip_prefix(TARGS_PREFIX) {
             let (owner, member) = qualified.split_once('#')?;
             let TySyn::Tuple(parts) = &**base else { return None };
             let (subject, args) = parts.split_first()?;
-            (subject, owner, member, args)
+            (subject, Some(owner), member, args)
         } else {
             let (member, owner) = split_trait_assoc(name);
-            (&**base, owner?, member, &[][..])
+            (&**base, owner, member, &[][..])
         };
-        let owner = trait_name(owner);
         let member = member.strip_prefix(NO_STD_ASSOC).unwrap_or(member);
+        Some((subject, owner, member, args))
+    }
+
+    fn read_overlap_projections(
+        &self, p: &Program, written: &[TySyn], resolved: &[Ty], names: &[&str], body: &[Pred],
+    ) -> Option<Vec<OverlapProjection>> {
+        let mut projections = Vec::new();
+        for (index, (&ty, syn)) in resolved.iter().zip(written).enumerate() {
+            if !has_assoc(p, ty, 0) {
+                continue;
+            }
+            let (subject, owner, member, args) = Self::written_projection(syn)?;
+            if std::iter::once(subject).chain(args).any(crate::program::syn_has_assoc) {
+                return None;
+            }
+            let subject = p.resolve_g(subject, names).ok()?;
+            if !matches!(subject, Ty::Param(_)) {
+                return None;
+            }
+            let (owner, args) = if let Some(owner) = owner {
+                let args = args.iter().map(|arg| p.resolve_g(arg, names).ok()).collect::<Option<Vec<_>>>()?;
+                (owner, args)
+            } else {
+                let mut bounds = body.iter().filter(|pred| pred.ty == subject);
+                let bound = bounds.next()?;
+                if bounds.next().is_some() {
+                    return None;
+                }
+                (bound.raw.split('<').next()?.trim(), bound.args.clone()?)
+            };
+            let owner = owner.strip_prefix("crate::").unwrap_or(owner);
+            if !self.user.contains(owner) || p.assoc_bounds_of(owner, member).is_none()
+                || args.iter().any(|&arg| has_assoc(p, arg, 0))
+            {
+                return None;
+            }
+            projections.push(OverlapProjection { index, subject, owner: owner.to_string(), member: member.to_string(), args });
+        }
+        (!projections.is_empty()).then_some(projections)
+    }
+
+    /// Read a concrete obligation before resolving the impl argument can erase it.
+    fn impl_projection(&self, p: &Program, item: usize, arg: &TySyn) -> Option<ImplProjection> {
+        let (subject, owner, member, args) = Self::written_projection(arg)?;
+        let owner = trait_name(owner?);
         if !self.user.contains(owner) || p.assoc_bounds_of(owner, member).is_none()
             || std::iter::once(subject).chain(args).any(crate::program::syn_has_assoc)
         {
@@ -1681,6 +1744,7 @@ impl TraitDb {
     /// `distinct(a, b)`: the impls' headers write types these do not tell apart (fn pointer types that differ in
     /// `unsafe` or their ABI)
     pub fn conflict(&self, p: &Program, read_all: &dyn Fn(usize) -> bool, distinct: &dyn Fn(usize, usize) -> bool) -> Option<(usize, usize, String, Option<Ty>)> {
+        let projected = !self.overlap_projections.is_empty() && !p.has_mods && p.item_crate.is_empty();
         let mut trs: Vec<&String> = self.clauses.keys().collect();
         trs.sort();
         for tr in trs {
@@ -1688,7 +1752,10 @@ impl TraitDb {
             // (which impls may be compared at all, once per impl rather than once per pair: a crate's macro writes
             // hundreds of impls of one trait, `impl FromHex for [u8; N]` for each N, whose pairs this check tries.
             // An impl without a self type is no witness: both_apply needs both)
-            let ok: Vec<bool> = cs.iter().map(|c| c.exact && c.self_ty.is_some() && !unknowable_head(p, c)).collect();
+            let ok: Vec<bool> = cs.iter().map(|c| {
+                (c.exact || projected && self.overlap_projections.contains_key(&c.item))
+                    && c.self_ty.is_some() && !unknowable_head(p, c)
+            }).collect();
             // (and which pairs: two self types of different heads do not unify (`[u8; 4]`, `[u8; 8]`), so an impl is
             // compared only with the earlier ones of its head and those whose self type is a parameter (`impl<T> Tr
             // for T`), in the order of all the pairs: the first conflict found is the one the whole search finds)
@@ -1712,7 +1779,13 @@ impl TraitDb {
                     if two_written(p, a, b) || distinct(a.item, b.item) {
                         continue;
                     }
-                    if let Some(g) = self.both_apply(p, a, b).filter(|_| read_all(a.item) && read_all(b.item)) {
+                    let shared = match (a.exact, b.exact) {
+                        (true, true) => self.both_apply(p, a, b),
+                        (true, false) => self.projected_overlap(p, b, a).map(Some),
+                        (false, true) => self.projected_overlap(p, a, b).map(Some),
+                        (false, false) => None,
+                    };
+                    if let Some(g) = shared.filter(|_| read_all(a.item) && read_all(b.item)) {
                         let (x, y) = if a.item > b.item { (a.item, b.item) } else { (b.item, a.item) };
                         return Some((x, y, tr.clone(), g));
                     }
@@ -1720,6 +1793,57 @@ impl TraitDb {
             }
         }
         None
+    }
+
+    /// Use an exact concrete impl as a witness. Match its ordinary arguments before normalizing projections.
+    #[cold]
+    fn projected_overlap(&self, p: &Program, projected: &Clause, concrete: &Clause) -> Option<Ty> {
+        if concrete.n != 0 || !concrete.where_ok || !projected.where_ok || concrete.alias.is_some()
+            || projected.alias.is_some() || concrete.head.is_some() || projected.head.is_some()
+        {
+            return None;
+        }
+        let subject = concrete.self_ty?;
+        let known = concrete.args.as_deref()?;
+        let patterns = projected.args.as_deref()?;
+        let projections = self.overlap_projections.get(&projected.item)?;
+        let projection_at = |index| projections.iter().find(|projection| projection.index == index);
+        if patterns.len() != known.len()
+            || std::iter::once(subject).chain(known.iter().copied()).any(|t| !ground(p, t, 0) || has_ref(p, t, 0) || has_dyn(p, t, 0))
+        {
+            return None;
+        }
+        let mut sol = vec![None; projected.n];
+        if !mtch(p, projected.self_ty?, subject, &mut sol, false, 0) {
+            return None;
+        }
+        for (index, (&pattern, &actual)) in patterns.iter().zip(known).enumerate() {
+            if projection_at(index).is_none() && !mtch(p, pattern, actual, &mut sol, false, 0) {
+                return None;
+            }
+        }
+        let search = Search { expand_trait_defaults: true, ..Search::default() };
+        let mut cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        if cx.body(FUEL, projected, &sol) != Ans::Yes || cx.body(FUEL, concrete, &[]) != Ans::Yes {
+            return None;
+        }
+        // The witness must still match both complete trait references after substitution.
+        if cx.isubst(projected.self_ty?, &sol, 0)? != subject {
+            return None;
+        }
+        for (index, (&pattern, &actual)) in patterns.iter().zip(known).enumerate() {
+            let value = if let Some(projection) = projection_at(index) {
+                let receiver = cx.isubst(projection.subject, &sol, 0)?;
+                let args = projection.args.iter().map(|&arg| cx.isubst(arg, &sol, 0)).collect::<Option<Vec<_>>>()?;
+                cx.normalize_binding(receiver, &projection.member, &projection.owner, Some(&args))?.0
+            } else {
+                cx.isubst(pattern, &sol, 0)?
+            };
+            if value != actual {
+                return None;
+            }
+        }
+        Some(subject)
     }
 
     /// Some(common self type, when ground) when both impls surely apply to one goal (both `exact`, neither of an

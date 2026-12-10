@@ -1,4 +1,5 @@
 # tests/ui tests zustc passes (rust-lang/rust 1.100.0, 0ef1bc386); bench/rust_ui.py --write-baseline
+compile-fail	coherence/coherence-projection-conflict.rs
 compile-fail	traits/issue-91594.rs
 run-pass	abi/anon-extern-mod.rs
 run-pass	abi/c-stack-as-value.rs
