@@ -8247,10 +8247,18 @@ impl Cx<'_> {
                         (1 + ntargs, isol.len())
                     }
                     None => {
-                        // A concrete trait argument in this impl's header cannot fill a method parameter.
-                        let own_from = 1 + self.prog.impl_fn_targs.get(&imp).map_or(0, Vec::len);
-                        let own = args.len().saturating_sub(own_from);
-                        (own_from, s2.len().saturating_sub(own))
+                        let own_from = tr0.and_then(|tr| self.prog.trait_ngen.get(tr).copied()).unwrap_or(1).min(args.len());
+                        let method_start = s2.len().saturating_sub(args.len() - own_from);
+                        if !self.prog.impl_fn_targs.contains_key(&imp) {
+                            // Preserve inference from trait arguments for slots belonging to the impl header.
+                            let impl_start = s2.len().saturating_sub(args.len() - 1);
+                            for (slot, &arg) in s2[impl_start..method_start].iter_mut().zip(&args[1..own_from]) {
+                                if slot.is_none() {
+                                    *slot = Some(arg);
+                                }
+                            }
+                        }
+                        (own_from, method_start)
                     }
                 };
                 for (j, &a) in args.get(own_from..).unwrap_or(&[]).iter().enumerate() {

@@ -2017,7 +2017,7 @@ fn method_turbofish_preserves_the_trait_bound_arguments() {
 trait Marker {}
 struct Internal;
 impl Marker for Internal {}
-trait Compare<R> {
+trait Compare<R = u16> {
     type Output;
     fn compare<M: Marker>(&self, rhs: &R) -> Self::Output;
 }
@@ -2033,8 +2033,14 @@ impl Compare<u16> for Value {
     type Output = u16;
     fn compare<M: Marker>(&self, rhs: &u16) -> u16 { *rhs }
 }
+struct DefaultValue;
+impl Compare for DefaultValue {
+    type Output = u16;
+    fn compare<M: Marker>(&self, rhs: &u16) -> u16 { *rhs }
+}
 fn main() {
     let _value: u16 = Compare::compare::<Internal>(&Value, &7u16);
+    let _value: u16 = Compare::compare::<Internal>(&DefaultValue, &7u16);
 }
 "#;
     let check = |input| Session::new(Options { jobs: 1, ..Options::default() }).check(input);
