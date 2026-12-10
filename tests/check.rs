@@ -173,6 +173,19 @@ fn main() { S::get(); }"#;
         .replace("S::Get();", "let _: S = S::Get(1);");
     let errors = check(&variant);
     assert!(errors.is_empty(), "{errors:?}");
+    let hidden = r#"struct S;
+trait Outer { fn pick() -> u16; }
+impl Outer for S { fn pick() -> u16 { 16 } }
+const _: () = {
+    trait Inner { fn pick() -> u8; }
+    impl Inner for S { fn pick() -> u8 { 8 } }
+};
+fn main() { let _: u16 = S::pick(); }"#;
+    let errors = check(hidden);
+    assert!(errors.is_empty(), "{errors:?}");
+    let hidden_in_function = hidden.replace("const _: () = {", "fn block() {").replace("};", "}");
+    let errors = check(&hidden_in_function);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]

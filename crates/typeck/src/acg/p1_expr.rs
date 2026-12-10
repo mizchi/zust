@@ -9252,7 +9252,7 @@ impl Cx<'_> {
             }
             let Some(trait_name) = sig.impl_trait.as_deref() else { return false };
             let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim();
-            if self.prog.user_traits.contains(trait_name) && sig.generics.is_empty() {
+            if sig.generics.is_empty() && self.prog.user_traits.contains(trait_name) && self.prog.associated_trait_in_scope(trait_name) {
                 ambiguous |= first_trait.is_some_and(|first| first != trait_name);
                 first_trait = Some(trait_name);
             }
