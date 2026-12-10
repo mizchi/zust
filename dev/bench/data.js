@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796899670205,
+  "lastUpdate": 1796899679272,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -412312,6 +412312,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c8066e3846eff9080a12ad37997975a97ff1158c"
         },
         "date": 1796898890431,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.31,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6301,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "61c86dbe2eba2ba4ebd1d2c4ac5dbb2190b0fe17",
+          "message": "Refresh Valgrind dependencies on KPI runners (#1672)",
+          "timestamp": "2026-12-10T19:34:15+09:00",
+          "tree_id": "7f79d99129fe085343cc2aa8d0b13f628dbc1a28",
+          "url": "https://github.com/mizchi/zust/commit/61c86dbe2eba2ba4ebd1d2c4ac5dbb2190b0fe17"
+        },
+        "date": 1796899678278,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
