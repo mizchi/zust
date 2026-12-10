@@ -4848,6 +4848,28 @@ fn malformed_link_attributes() {
 }
 
 #[test]
+fn derived_fields_respect_container_trait_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (invalid, diagnostic) in [
+        ("#[derive(Clone)] struct Outer(Vec<Option<Missing>>);", "Missing: Clone"),
+        ("#[derive(Default)] struct Outer(Missing);", "Missing: Default"),
+        ("#[derive(PartialEq)] struct Outer(std::rc::Rc<dyn Fn()>);", "E0369"),
+    ] {
+        let errors = check(&format!("struct Missing;\n{invalid}\nfn main() {{}}"));
+        assert!(errors.iter().any(|error| error.line == 2 && error.msg.contains(diagnostic)), "{invalid}\n{errors:?}");
+    }
+    for valid in [
+        "#[derive(Clone)] struct Outer(std::rc::Rc<Missing>);",
+        "#[derive(Default)] struct Outer(Option<Missing>);",
+        "#[derive(Default)] struct Outer([Missing; 0]);",
+        "#[derive(Default)] enum Outer { #[default] Empty, Occupied(Missing) }",
+    ] {
+        let errors = check(&format!("struct Missing;\n{valid}\nfn main() {{}}"));
+        assert!(errors.is_empty(), "{valid}\n{errors:?}");
+    }
+}
+
+#[test]
 fn derive_on_an_item_of_another_kind() {
     // (E0774: a derive is a struct's, an enum's or a union's; at the attribute's line as rustc 1.100)
     let first = |src: &str| {
