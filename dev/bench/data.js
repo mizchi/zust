@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796890809431,
+  "lastUpdate": 1796890817486,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -251188,6 +251188,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 259.75,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a0f4d0b01c1ec2a1dd024fe92eb27e73f5f8921a",
+          "message": "Merge pull request #1656 from mizchi/claude/sleepy-dijkstra-8sankk\n\nRegion check part 127: compile-fail tests rejected at another line — error positions, macro expansion positions, false errors",
+          "timestamp": "2026-12-10T17:06:54+09:00",
+          "tree_id": "c92c129a529fab0dbb8a982ccbd434fbd329b9da",
+          "url": "https://github.com/mizchi/zust/commit/a0f4d0b01c1ec2a1dd024fe92eb27e73f5f8921a"
+        },
+        "date": 1796890816419,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.695,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.589,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.056,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.311,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.527,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.281,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.415,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 452.054,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 270.906,
             "unit": "MiB"
           }
         ]
