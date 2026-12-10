@@ -5813,7 +5813,7 @@ impl Inf<'_> {
             return res;
         }
         let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
-        if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
+        if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {
@@ -6336,6 +6336,8 @@ impl Inf<'_> {
                         "split_ws".to_string()
                     } else if fn_pat && self.prog.index.contains_key(&format!("__exr_str_{n}_fn")) {
                         format!("{n}_fn")
+                    } else if self.chars_pattern(avs.first().copied()) && self.prog.index.contains_key(&format!("__exr_str_{n}_chars")) {
+                        format!("{n}_chars")
                     } else {
                         n.to_string()
                     };
@@ -6484,7 +6486,7 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
-            "first_chunk" | "last_chunk" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
+            "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
                 let array = if tf.is_empty() {
                     let length = self.var();
                     self.array_with_len_var(el, crate::types::CONST_LEN_BASE, length)
@@ -6494,8 +6496,8 @@ impl Inf<'_> {
                 };
                 // (the length a later use gives, as of `u64::from_ne_bytes(*chunk)` (twox-hash's
                 // `remaining.split_first_chunk()`))
-                if matches!(n, "first_chunk" | "last_chunk") {
-                    let chunk = self.with(Shape::Ref(false, array));
+                if matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut") {
+                    let chunk = self.with(Shape::Ref(n.ends_with("_mut"), array));
                     return self.option_of(chunk);
                 }
                 if let Some(first) = n.strip_prefix("split_").map(|m| m == "first_chunk") {
@@ -6722,6 +6724,12 @@ impl Inf<'_> {
         })
     }
 
+    /// Whether a str method's pattern is a set of chars (`&[char]`, `[char; N]`, `&[char; N]`): the prelude's `_chars`
+    /// helpers
+    fn chars_pattern(&mut self, pat: Option<u32>) -> bool {
+        pat.and_then(|p| self.resolve(p)).is_some_and(crate::program::is_split_chars_pattern)
+    }
+
     fn str_split_helper(&mut self, pat: Option<u32>) -> &'static str {
         let Some(pat) = pat else { return "split" };
         if let Some(t) = self.resolve(pat) {
@@ -6779,6 +6787,8 @@ impl Inf<'_> {
                 "split_ws".to_string()
             } else if fn_pat && self.prog.index.contains_key(&format!("{pre}{name}_fn")) {
                 format!("{name}_fn")
+            } else if pre == "__exr_str_" && self.chars_pattern(avs.first().copied()) && self.prog.index.contains_key(&format!("{pre}{name}_chars")) {
+                format!("{name}_chars")
             } else {
                 name.to_string()
             };

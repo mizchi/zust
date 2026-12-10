@@ -392,9 +392,20 @@ fn collect_slots(e: &Expr, out: &mut Vec<(Option<usize>, String)>) {
 
 /// The names a pattern binds (a bare name starting with an uppercase letter is a path pattern)
 pub fn pat_idents(p: &Pat, out: &mut Vec<String>) {
+    pat_idents_in(p, false, out)
+}
+
+/// The names an irrefutable pattern (a `let` without `else`, a closure's parameter, a `for` pattern) binds: there a
+/// bare uppercase name is a binding too (`let (FromA, _) = ..`), as a unit struct or const there is rare
+fn irrefutable_pat_idents(p: &Pat, out: &mut Vec<String>) {
+    pat_idents_in(p, true, out)
+}
+
+fn pat_idents_in(p: &Pat, upper: bool, out: &mut Vec<String>) {
+    let pat_idents = |p: &Pat, out: &mut Vec<String>| pat_idents_in(p, upper, out);
     match p {
         Pat::Ident(r, m, n, sub) => {
-            let path_like = n.starts_with(|c: char| c.is_ascii_uppercase()) && sub.is_none() && !*r && !*m;
+            let path_like = !upper && n.starts_with(|c: char| c.is_ascii_uppercase()) && sub.is_none() && !*r && !*m;
             if !path_like {
                 out.push(n.clone());
             }
@@ -521,6 +532,11 @@ impl Free<'_> {
         pat_idents(p, &mut v);
         self.scopes.last_mut().unwrap().extend(v);
     }
+    fn bind_irrefutable(&mut self, p: &Pat) {
+        let mut v = vec![];
+        irrefutable_pat_idents(p, &mut v);
+        self.scopes.last_mut().unwrap().extend(v);
+    }
     fn name(&mut self, n: &str, at: Pos) {
         // (`_` as an expression is an inference hole (syn's Expr::Infer), not a variable)
         if self.captures.is_none() && n != "_" && !self.bound(n) && !self.out.iter().any(|x| x == n) {
@@ -541,8 +557,10 @@ impl Free<'_> {
                     }
                     if let Some(b) = els {
                         self.block(b);
+                        self.bind(p);
+                    } else {
+                        self.bind_irrefutable(p);
                     }
-                    self.bind(p);
                 }
                 Stmt::Expr(e, _) => self.expr(e),
                 Stmt::Item(_) => {}
@@ -571,7 +589,7 @@ impl Free<'_> {
                 }
                 self.scopes.push(vec![]);
                 for (p, _) in ps {
-                    self.bind(p);
+                    self.bind_irrefutable(p);
                 }
                 self.expr(body);
                 self.scopes.pop();
@@ -579,7 +597,7 @@ impl Free<'_> {
             Expr::For(_, p, x, b) => {
                 self.expr(x);
                 self.scopes.push(vec![]);
-                self.bind(p);
+                self.bind_irrefutable(p);
                 self.block(b);
                 self.scopes.pop();
             }
@@ -1557,6 +1575,10 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
     }
     match e {
         Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted_at(x, n, fs) => *ok = false,
+        // (a field read of a whole capture taken by value, before edition 2021 (`SvgDocument { data, start_glyph_id:
+        // record.start_glyph_id }`, ttf-parser's): a copy of the field, as edition 2021's capture of the field is.
+        // Its borrows (`&record.x`) and method receivers are matched above and below)
+        Expr::Field(b, _, _) if by_value && fs.is_empty() && field_place(b, n, fs) => *seen = true,
         Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n, fs) => *ok = false,
         Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n, fs) => *ok = false,
         Expr::Match(x, arms) if rooted_at(x, n, fs) && arms.iter().any(|arm| pat_binds_by_ref(&arm.pat)) => *ok = false,

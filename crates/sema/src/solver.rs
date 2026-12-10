@@ -1181,6 +1181,22 @@ impl Solver<'_> {
                         }
                     }
                 }
+                // (a number's own arithmetic, `T: Add<Output = U>` given f32: its Output is the number, which the
+                // program writes no impl of (taffy's `Rect::horizontal_axis_sum`))
+                if b.split('<').next().is_some_and(|tr| matches!(tr.trim().rsplit("::").next(), Some("Add" | "Sub" | "Mul" | "Div" | "Rem")))
+                    && crate::ast_summary::bound_args(b).is_some_and(|(tr, args)| args.is_empty() && !self.prog.user_traits.contains(&tr))
+                    && self.resolve(v).is_some_and(|t| t.is_int() || t.is_float())
+                {
+                    for (an, ts) in crate::ast_summary::assoc_bindings(b) {
+                        if an != "Output" {
+                            continue;
+                        }
+                        let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
+                        let w = self.known_g(want, pv);
+                        self.unify(v, w);
+                    }
+                    continue;
+                }
                 let tuple_trait = if b.contains("Item") || future {
                     None
                 } else {

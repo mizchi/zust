@@ -158,6 +158,8 @@ impl Cx<'_> {
             "split_first_chunk" => Some(("__exr_slice_split_first_chunk", false)),
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
             "last_chunk" => Some(("__exr_slice_last_chunk", false)),
+            "first_chunk_mut" => Some(("__exr_slice_first_chunk_mut", true)),
+            "last_chunk_mut" => Some(("__exr_slice_last_chunk_mut", true)),
             "split_last_chunk" => Some(("__exr_slice_split_last_chunk", false)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
@@ -519,7 +521,7 @@ impl Cx<'_> {
                 // Chunk and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
-                        | "__exr_slice_last_chunk" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
+                        | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
@@ -535,7 +537,7 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                let result = if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
+                let result = if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
                     expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
                 } else if tf.is_none()
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
@@ -1065,6 +1067,7 @@ impl Cx<'_> {
             "split" | "split_whitespace" | "lines" | "trim" | "starts_with" | "ends_with" | "contains" | "find"
                 if !(mc_name.to_string() == "split" && mc_args.first().is_some_and(|a| self.peek(a) != Some(Ty::Char)))
                     && !self.fn_pattern(mc_args.first())
+                    && !self.chars_pattern(mc_name, mc_args.first())
                     && self.prog.index.contains_key(match mc_name.to_string().as_str() {
                     "split" => "__exr_str_split",
                     "split_whitespace" => "__exr_str_split_ws",
@@ -1165,6 +1168,7 @@ impl Cx<'_> {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
                 // (if the pattern is a closure, `__exr_str_<m>_fn`)
                 let fname = format!("{m}_fn");
+                let chars_name = format!("{m}_chars");
                 // (splitn's pattern is its second argument)
                 let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
                 let mut empty_pattern_types = None;
@@ -1193,6 +1197,8 @@ impl Cx<'_> {
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
                     fname.as_str()
+                } else if self.chars_pattern(mc_name, mc_args.first()) {
+                    chars_name.as_str()
                 } else if m == "split_terminator"
                     && mc_args.first().and_then(|a| self.peek(a)).is_some_and(|t| t != Ty::Char)
                     && self.prog.index.contains_key("__exr_str_split_terminator_str")
@@ -1216,6 +1222,13 @@ impl Cx<'_> {
                 return err(SP, format!("no method `{mc_name}` on `&str`"));
             }
         }))
+    }
+
+    /// Whether a str method's pattern is a set of chars (`&[char]`, `[char; N]`, `&[char; N]`) that the prelude's
+    /// `__exr_str_<m>_chars` takes (`s.find(&['a', 'b'][..])`, rayon's `chars.matches(*self)`)
+    pub(crate) fn chars_pattern(&self, m: &str, a: Option<&Expr>) -> bool {
+        a.and_then(|a| self.peek(a)).is_some_and(crate::program::is_split_chars_pattern)
+            && self.prog.index.contains_key(&format!("__exr_str_{}_chars", crate::prelude::str_method_name(m)))
     }
 
     /// Whether a str method's pattern is a function of a char, for the prelude's `__exr_str_<m>_fn`: a closure, or a
@@ -1242,6 +1255,14 @@ impl Cx<'_> {
         };
         while let Ty::Ref(_, i) = t {
             t = *i;
+        }
+        // (or a placeholder bounded by a function of one argument, `FN: Sync + Send + Fn(char) -> bool` (rayon's
+        // Pattern for FN): zustc check of the generic body)
+        if let Ty::Struct(sid) = t
+            && self.prog.is_placeholder(sid)
+            && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some_and(|(_, ps, _)| ps.len() == 1)))
+        {
+            return true;
         }
         self.closure_sig(t).is_some_and(|(ps, _)| ps.len() == 1)
     }

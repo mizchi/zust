@@ -982,7 +982,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 /// The prelude's iterator and view types: raw pointers into what they were made from, so they hold the loan of it
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
-    "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "DqIterMut", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
+    "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "DqIterMut", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "__MatchIndicesFn", "__MatchesFn", "__RSplitFn", "__SplitInclusiveFn", "__SplitInclusiveStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
     "__LinkedListIter", "__VecDrain", "StrDrain",
 ];
 
@@ -5354,7 +5354,12 @@ impl Cx<'_> {
                 // (`&mut x` of what the closure owns no reference to (`|| { &mut my_var; }`) is a `&mut` capture too)
                 // (`&mut *x` through a reference the closure captures (`|| set(&mut *x)`): a unique borrow of `*x`, so
                 // a `&mut` capture of it too (E0596 through a `&`; two such closures at once conflict))
-                let m = muts.iter().any(|q| overlap(q, p) && (assigns || q.owned_len() == q.proj.len() || q.proj.len() == q.owned_len() + 1)) || calls.iter().any(|q| overlap(q, p));
+                // (not by what it writes behind a `&mut` it is (`self.area(); self.base = x`, taffy's
+                // `grid_area_size_cached`): that is a unique borrow of `*self`, kept below, the variable only read)
+                let behind = |q: &BPlace| matches!(*pt, Some(Ty::Ref(true, _))) && q.local == p.local && q.proj.len() > p.proj.len() + 1
+                    && q.proj.starts_with(&p.proj) && q.proj[p.proj.len()] == Proj::Deref(false);
+                let m = muts.iter().any(|q| overlap(q, p) && !behind(q) && (assigns || q.owned_len() == q.proj.len() || q.proj.len() == q.owned_len() + 1))
+                    || calls.iter().any(|q| overlap(q, p) && !behind(q));
                 *mode = if by_move { CapMode::Val } else if m { CapMode::RefMut } else { CapMode::Ref };
             }
         }
@@ -5403,7 +5408,8 @@ impl Cx<'_> {
         }
         paths.sort_by_key(|p| p.0.proj.len());
         // (and the first use of the kept place itself, which a part's stronger use does not replace)
-        let mut keep: Vec<(BPlace, Option<Ty>, CapMode, Sp, Sp)> = vec![];
+        // (with the mode of the kept place's own use, before a part's stronger one)
+        let mut keep: Vec<(BPlace, Option<Ty>, CapMode, Sp, Sp, CapMode)> = vec![];
         for (p, pt, mode, at) in paths {
             if p.local != l {
                 continue;
@@ -5415,10 +5421,10 @@ impl Cx<'_> {
                         k.3 = at;
                     }
                 }
-                None => keep.push((p, pt, mode, at, at)),
+                None => keep.push((p, pt, mode, at, at, mode)),
             }
         }
-        for (mut p, pt, mode, at, path_at) in keep {
+        for (mut p, pt, mode, at, path_at, own_mode) in keep {
             // (the use in the body, for a mutability error; the closure itself otherwise)
             let at = if at.line == 0 { sp } else { at };
             let pt = if p.proj.is_empty() { Some(t) } else { pt };
@@ -5461,6 +5467,11 @@ impl Cx<'_> {
             }
             // A capture already held by reference also borrows through the enclosing environment.
             if p.proj.is_empty() && self.bk.locals[l as usize].via_ref {
+                p.proj.push(Proj::Deref(false));
+            } else if p.proj.is_empty() && !move_kw && mode == CapMode::RefMut && own_mode < CapMode::RefMut && matches!(pt, Some(Ty::Ref(true, _))) {
+                // (a `&mut` the body reborrows (`self.area()`) and writes through (`self.cache = ..`): the closure
+                // borrows `*self` uniquely, as rustc's capture of the place behind it, not the variable itself, which
+                // need not be declared `mut` (taffy's `grid_area_size_cached`))
                 p.proj.push(Proj::Deref(false));
             }
             let ln = self.bk.loans.len() as u32;
