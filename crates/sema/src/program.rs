@@ -14345,6 +14345,11 @@ impl Program {
             static BINDINGS: std::cell::RefCell<FxMap<String, std::rc::Rc<Vec<(String, crate::types::TySyn)>>>> = Default::default();
         }
         let bs = BINDINGS.with(|m| m.borrow_mut().entry(bound.to_string()).or_insert_with(|| std::rc::Rc::new(crate::ast_summary::assoc_bindings(bound))).clone());
+        // (the bound's trait arguments, `Mul<T, Output = T>`: the impl they choose, not std's `Mul<Duration> for u32`
+        // beside u32's own (moxcms' mlaf))
+        let targs: Option<Vec<Ty>> = crate::ast_summary::bound_args(bound).and_then(|(_, syns)| {
+            syns.iter().map(|syn| self.resolve_g(syn, names).ok().map(|a| self.subst(a, args)).filter(|a| !self.has_param(*a))).collect()
+        });
         for (name, syn) in bs.iter() {
             let name = name.as_str();
             let Ok(want) = self.resolve_g(syn, names) else { continue };
@@ -14352,7 +14357,25 @@ impl Program {
             if self.has_param(want) {
                 continue;
             }
-            let Some(got) = self.normalize(t, tr, name) else { continue };
+            let got = match &targs {
+                Some(ta) if !ta.is_empty() => match self.assoc_of_targs(t, tr, ta, name) {
+                    Some(got) => Some(got),
+                    // (a number's own operator, `u32: Mul<u32>`: its Output is the number)
+                    None if name == "Output" && (t.is_int() || t.is_float()) && ta.as_slice() == [t]
+                        && matches!(tr.rsplit("::").next().unwrap_or(tr), "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor") => Some(t),
+                    // (an integer's own shift by any integer, `u32: Shl<u8>`: its Output is the shifted integer)
+                    None if name == "Output" && t.is_int() && matches!(ta.as_slice(), [x] if x.is_int())
+                        && matches!(tr.rsplit("::").next().unwrap_or(tr), "Shl" | "Shr") => Some(t),
+                    // (no impl written for these arguments, but one for others: a std type's own (`u32: Mul<u32>`),
+                    // which zustc does not write out; not the other's)
+                    None if self.assocs.iter().any(|a| a.name == name && a.trait_name == tr.rsplit("::").next().unwrap_or(tr)
+                        && a.trait_args.as_ref().is_some_and(|x| x.len() == ta.len())
+                        && crate::traits::mtch(self, a.self_ty, t, &mut vec![None; a.ngen], false, 0)) => None,
+                    None => self.normalize(t, tr, name),
+                },
+                _ => self.normalize(t, tr, name),
+            };
+            let Some(got) = got else { continue };
             if got != want {
                 return Some((format!("<{} as {tr}>::{name}", self.tn(t)), want, got));
             }

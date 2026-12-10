@@ -3650,6 +3650,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has("classify") {
             need.extend(["__exr_fp_classify", "FpCategory"]);
         }
+        // (`x.sin_cos()`: the prelude's, of sin and cos)
+        if sc.has("sin_cos") {
+            need.extend(["__exr_f64_sin_cos", "__exr_f32_sin_cos"]);
+        }
         // (paths such as `f64::max`: the wrapper whose name ends with the same name)
         for (a, bb) in [("f64", "__exr_f64_"), ("f32", "__exr_f32_")] {
             if sc.has(&format!("{a}::")) {

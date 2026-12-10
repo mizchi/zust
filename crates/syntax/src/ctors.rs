@@ -108,8 +108,17 @@ const PRIM_UNARY: &[&str] = &[
     "signum", "is_positive", "is_negative", "abs", "unsigned_abs", "wrapping_neg", "wrapping_abs", "checked_neg",
     "checked_abs", "saturating_neg", "saturating_abs", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "isqrt", "ilog2",
     "ilog10", "sqrt", "floor", "ceil", "round", "trunc", "fract", "is_nan", "is_finite", "is_infinite", "exp", "ln",
-    "log10", "log2", "sin", "cos", "tan", "to_bits", "recip", "is_sign_negative", "is_sign_positive",
+    "log10", "log2", "sin", "cos", "tan", "to_bits", "recip", "is_sign_negative", "is_sign_positive", "round_ties_even",
+    "cbrt", "exp2", "asin", "acos", "atan", "sinh", "cosh", "tanh", "to_degrees", "to_radians",
 ];
+
+/// A number's built-in methods of one more parameter, and of two (`f64::mul_add` as a `fn(f64, f64, f64) -> f64`,
+/// pxfm), as values: see PRIM_UNARY
+const PRIM_BINARY: &[&str] = &[
+    "min", "max", "powf", "powi", "pow", "atan2", "hypot", "copysign", "wrapping_add", "wrapping_sub", "wrapping_mul",
+    "saturating_add", "saturating_sub", "saturating_mul", "rem_euclid", "div_euclid", "rotate_left", "rotate_right",
+];
+const PRIM_TERNARY: &[&str] = &["mul_add", "clamp"];
 
 pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
     rewrite_ctor_values_with_spans(src, has_paths, None)
@@ -193,6 +202,18 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             k += 1;
             continue;
         }
+        // (`core::convert::Into::into` as a value (rgb's `map`): from the std trait past std's modules, the whole path
+        // replaced as `Into::into` is)
+        let start = k;
+        if matches!(tok(k), b"std" | b"core" | b"alloc") && !(p >= 1 && is_sym(p, b':')) {
+            let mut j = k;
+            while j + 3 < toks.len() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && toks[j + 3].0 == 0 && tok(j).first().is_some_and(|c| c.is_ascii_lowercase()) {
+                j += 3;
+            }
+            if j > k && matches!(tok(j), b"From" | b"Into" | b"ToString" | b"ToOwned" | b"Clone" | b"AsRef" | b"AsMut" | b"TryFrom" | b"TryInto" | b"Borrow") {
+                k = j;
+            }
+        }
         // `A::B` or `B`
         let (ty, name, last) = if k + 3 < toks.len() && is_sym(k + 1, b':') && is_sym(k + 2, b':') && toks[k + 3].0 == 0 {
             (String::from_utf8_lossy(tok(k)), String::from_utf8_lossy(tok(k + 3)), k + 3)
@@ -242,7 +263,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 // reading of an alias scans the source)
                 || !ty.is_empty() && *alias_prim.entry(ty.to_string()).or_insert_with(|| primitive_alias(s, &toks, ty).is_some());
             if owner {
-                repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
+                repl.push((toks[start].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
                 k = last + 1;
                 continue;
             }
@@ -273,6 +294,17 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 || ty == "str" && STR_UNARY.contains(&name))
         {
             repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
+            k = last + 1;
+            continue;
+        }
+        if next_ok
+            && last == k + 3
+            && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
+            && (PRIM_BINARY.contains(&name) || PRIM_TERNARY.contains(&name))
+            && primitive_alias(s, &toks, ty).is_some_and(|t| t.is_int() || t.is_float())
+        {
+            let ps = if PRIM_TERNARY.contains(&name) { "__fv, __fw, __fx" } else { "__fv, __fw" };
+            repl.push((toks[k].1, toks[last].2, format!("(|{ps}| {ty}::{name}({ps}))")));
             k = last + 1;
             continue;
         }
