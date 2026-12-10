@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796900452904,
+  "lastUpdate": 1796901184073,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -177125,6 +177125,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 34.294,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c7ed92e8e79acc28dbd656038b28b77a433b1512",
+          "message": "Region check part 129: false errors before the reported line, `?` operands with no output type, projections of traits nothing implements (#1674)\n\n* Region check part 128: inference failures behind other errors, tuple-struct constructors as field values\n\nrustc reports E0282/E0283 only in a body with no other type error. When a fn's\nfirst error is an inference failure, acg checks it again with `!` for what\nnothing decides, and reports that check's error when it is one rustc's type\ncheck gives there (mismatched types, argument count, no method), with `!`\nprinted `_`. Errors about the `!` itself, of two types one up to the `!`s, of a\nliteral's default, of a borrow check, after a call/method/field of a `!` local\n(rustc's eager E0282) or after a closure instance the `!` reached are not taken.\n\nA call parameter's mismatch now names its type with what the arguments decided\n(\"expected `i32`\", \"expected `&_`\"), outside placeholder instances.\n\n`Bar { bar: Foo }` with a tuple struct Foo: the constructor as a struct\nliteral's field value is rewritten as a call argument's is.\n\ncompile-fail 6266 -> 6274 (+8), 0 regressions; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 128 report: results with main ae77167 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 129: false errors before the reported line, `?` operands with no output type, projections of traits nothing implements\n\nFalse errors that came before rustc's first error in wrong-line compile-fail\ntests, each checked against rustc 1.97 in editions 2021 and 2024:\n\n- panic!/unreachable!/assert!/todo! format arguments keep the macro's position\n  (they were at the file's start);\n- `Err(e)?` / `None?` whose output nothing decides fall back to `()` (rustc's\n  diverging fallback), and the error of `Err(b)?` is returned for the borrow\n  check when only it holds references (E0515, issue-67765);\n- `<u8 as Tr>::A` of a program trait no impl implements is E0277, not \"cannot\n  find associated type\"; unresolved_import reports the earlier line;\n- hash_map's Keys/Values/ValuesMut/Iter/IterMut/IntoIter/Drain and\n  string::ParseError (Infallible) through `use`;\n- E0004 \"not covered\" is reported after the body's type check, as rustc\n  checks patterns only of bodies without type errors;\n- `dyn Sized` is E0038;\n- a blanket `&mut self` method through `&mut &X` takes Self = &X, and the\n  receiver's reborrow stops at that reference;\n- `<() as Foo>::C` gets its constants' type in inference and is a constant\n  pattern of any type; `*ptr::null()` takes its pointee from the use without a\n  turbofish.\n\ncompile-fail 6289 -> 6299 (+9 real, 1 accidental), wrong line 314 -> 300,\n0 regressions; README rows for parts 128 and 129; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 129 report: results with main 3adf3f9 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T10:53:37Z",
+          "tree_id": "d0cc15a7a34324a5f9d06288c900dc4298596695",
+          "url": "https://github.com/mizchi/zust/commit/c7ed92e8e79acc28dbd656038b28b77a433b1512"
+        },
+        "date": 1796901181416,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 143.885,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.057,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 22.57,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 59.29,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 31,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.385,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.568,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.231,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 810.427,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 607.542,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.976,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 77.476,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 272.949,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.867,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.01,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.568,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 629.09,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3996.821,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 64.212,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 119.795,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.306,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.945,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 78.968,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 176.707,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 58.497,
             "unit": "ms"
           }
         ]
