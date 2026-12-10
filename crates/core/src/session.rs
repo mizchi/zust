@@ -21247,7 +21247,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             let aliased = !qpath && head.contains('<') && !alias_names.is_empty() && alias_names.iter().any(|n| names_word(head, n)) && !proj_aliases().is_empty();
             if (qpath || aliased) && !text.contains("#[cfg") {
                 let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
-                let Some(crate::parse::ItemKind::Impl(_, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
+                let Some(crate::parse::ItemKind::Impl(generics, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
                 let mut tys: Vec<&PTy> = vec![st];
                 if let Some((_, tp)) = tr {
                     for a in tp.segs.iter().flat_map(|s| s.args.iter()) {
@@ -21289,6 +21289,29 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 }
                 if let Some((pos, m)) = found {
                     return Some(format!("{}:{}: {m}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                }
+                if qpath {
+                    let mut missing = None;
+                    for (subject, bounds) in &generics.preds {
+                        let mut check_projection = |q: &PTy, tr: &Seg, _: Pos| {
+                            if missing.is_none() {
+                                missing = check(prog, &sm.impl_generics, &where_traits, &defaults, q, tr);
+                            }
+                        };
+                        in_ty(subject, &mut check_projection);
+                        for bound in bounds {
+                            if let crate::parse::Bound::Trait(false, path) = bound {
+                                for arg in path.segs.iter().flat_map(|seg| &seg.args) {
+                                    if let GArg::Ty(ty) | GArg::Bind(_, ty) = arg {
+                                        in_ty(ty, &mut check_projection);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(message) = missing {
+                            return Some(format!("{}:1: {message}", it.line));
+                        }
+                    }
                 }
             }
             continue;

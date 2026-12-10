@@ -921,6 +921,43 @@ fn shorthand_projection_in_supertrait_arguments_reports_cycles() {
 }
 
 #[test]
+fn shorthand_projection_in_a_parameters_own_bound_reports_cycles() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "trait Family<X = ()> { type A; type B; }\ntrait Other { type C; }\n";
+    for signature in [
+        "fn f<T: Family<A = T::B>>()",
+        "fn f<T>() where T: Family<A = T::B>",
+        "fn f<T: Family<Option<T::B>>>()",
+        "fn f<T: crate::Family<A = T::B>>()",
+    ] {
+        let source = format!("{prefix}{signature} {{}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("computing the bounds for type parameter `T` (E0391)")), "{source}\n{diagnostics:?}");
+    }
+    for signature in ["fn f<T: Family<A = <T as Family>::B>>()", "fn f<T: Family<A = T::C> + Other>()", "fn f<T: Family<A = U::B>, U: Family>()"] {
+        let source = format!("{prefix}{signature} {{}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn impl_where_projections_require_a_bound_on_their_subject() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "trait Family { type Item; }\ntrait Child: Family {}\ntrait Marker {}\ntrait Other<X> {}\n";
+    for predicate in ["<T as Family>::Item: Sized", "T: Other<<T as Family>::Item>"] {
+        let source = format!("{prefix}impl<T> Marker for T\nwhere {predicate} {{}}\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("the trait bound `T: Family` is not satisfied (E0277)")), "{source}\n{diagnostics:?}");
+        for given in ["Family", "Child"] {
+            let source = source.replace("impl<T>", &format!("impl<T: {given}>"));
+            let diagnostics = check(&source);
+            assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn trait_object_alias_needs_indirection_in_a_return_type() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let errors = check("type Output = dyn std::fmt::Debug;\nfn f() ->\n    Output { loop {} }\nfn main() {}\n");
