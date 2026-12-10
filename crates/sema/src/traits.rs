@@ -17,6 +17,8 @@
 //! model's theorem still covers what is reported. The traits that are not the program's (std's) are asked of
 //! `Program::implements`, and believed only where it judges exactly.
 
+use std::sync::OnceLock;
+
 use crate::fxhash::{FxMap, FxSet};
 use crate::program::Program;
 use crate::types::{Summary, Ty, TySyn, CONST_GENERIC, CONST_LEN_BASE};
@@ -107,6 +109,8 @@ pub struct TraitDb {
     assoc_supers: FxMap<String, Vec<String>>,
     /// Defaulted associated types also participate in projection name lookup.
     default_assoc_types: FxSet<(String, String)>,
+    /// Lazily narrow projections of nominal types in large impl groups.
+    nominal_projections: OnceLock<FxMap<String, NominalProjections>>,
     pub clauses: FxMap<String, Vec<Clause>>,
     /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
     /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
@@ -133,6 +137,14 @@ pub struct TraitDb {
     /// `T: 'static`), and those an impl of which has a where clause of such a trait: their goals on types with
     /// placeholders in them are proved by impls in the region check too (rg_obligation)
     pub static_traits: crate::fxhash::FxSet<String>,
+}
+
+const INDEX_PROJECTIONS_AFTER: usize = 16;
+
+#[derive(Clone, Debug, Default)]
+struct NominalProjections {
+    by_base: FxMap<u32, Vec<usize>>,
+    open: Vec<usize>,
 }
 
 /// A bound as text with an instance's types for the item's parameters (`AsRef<T>` with T = str: `AsRef<str>`) and
@@ -569,6 +581,26 @@ impl TraitDb {
     pub fn normalize(&self, p: &Program, t: Ty, name: &str, tr: Option<&str>) -> Option<Ty> {
         let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.normalize(t, name, tr, None)
+    }
+
+    fn nominal_projection_indexes(&self, p: &Program) -> &FxMap<String, NominalProjections> {
+        self.nominal_projections.get_or_init(|| {
+            self.clauses.iter().filter(|(_, clauses)| clauses.len() > INDEX_PROJECTIONS_AFTER)
+                .map(|(name, clauses)| {
+                    let mut index = NominalProjections::default();
+                    for (position, clause) in clauses.iter().enumerate().filter(|(_, clause)| !clause.assocs.is_empty()) {
+                        match clause.self_ty {
+                            Some(Ty::Struct(sid)) if !p.is_placeholder(sid) => {
+                                index.by_base.entry(p.base_of(sid)).or_default().push(position);
+                            }
+                            None | Some(Ty::Param(_) | Ty::Assoc(_) | Ty::Struct(_)) => index.open.push(position),
+                            _ => {}
+                        }
+                    }
+                    (name.clone(), index)
+                })
+                .collect()
+        })
     }
 
     /// Whether a bound b that a trait puts on its associated type holds of the impl's definition t (`type Sibling:
@@ -2509,53 +2541,66 @@ impl Cx<'_> {
         if tr.is_none() && self.db.other_assoc.contains(name) {
             return None;
         }
-        let mut found: Option<Ty> = None;
         let qualified = tr.and_then(|name| self.db.clauses.get(name));
+        if let (Some(clauses), Some(tr), Ty::Struct(sid)) = (qualified, tr, t)
+            && clauses.len() > INDEX_PROJECTIONS_AFTER
+            && let Some(index) = self.db.nominal_projection_indexes(self.p).get(tr)
+        {
+            let candidates = index.by_base.get(&self.p.base_of(sid)).into_iter().flatten()
+                .chain(&index.open).map(|&position| &clauses[position]);
+            return self.normalize_candidates(t, name, Some(tr), args, candidates);
+        }
         let unqualified = tr.is_none().then(|| self.db.clauses.values());
-        for clauses in qualified.into_iter().chain(unqualified.into_iter().flatten()) {
-            for c in clauses {
-                let Some(&(_, v)) = c.assocs.iter().find(|a| a.0 == name).map(|a| a) else { continue };
-                let mut sol: Vec<Option<Ty>> = vec![None; c.n];
-                let Some(st) = c.self_ty else { return None };
-                if !mtch(self.p, st, t, &mut sol, false, 0) {
+        let candidates = qualified.into_iter().chain(unqualified.into_iter().flatten()).flatten();
+        self.normalize_candidates(t, name, tr, args, candidates)
+    }
+
+    fn normalize_candidates<'a>(
+        &self, t: Ty, name: &str, tr: Option<&str>, args: Option<&[Ty]>, candidates: impl Iterator<Item = &'a Clause>,
+    ) -> Option<Ty> {
+        let mut found: Option<Ty> = None;
+        for c in candidates {
+            let Some(&(_, v)) = c.assocs.iter().find(|a| a.0 == name).map(|a| a) else { continue };
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            let Some(st) = c.self_ty else { return None };
+            if !mtch(self.p, st, t, &mut sol, false, 0) {
+                continue;
+            }
+            let head_args = c.args.as_deref()?;
+            if let Some(args) = args {
+                let defaulted = if head_args.len() < args.len() {
+                    tr.filter(|tr| self.p.trait_parameters(tr).len() == args.len()).and_then(|tr| {
+                        let mut head = head_args.to_vec();
+                        self.p.fill_trait_type_defaults(tr, st, &mut head).ok()?;
+                        Some(head)
+                    })
+                } else {
+                    None
+                };
+                let head_args = defaulted.as_deref().unwrap_or(head_args);
+                if head_args.len() != args.len()
+                    || !head_args.iter().zip(args).all(|(&pattern, &arg)| mtch(self.p, pattern, arg, &mut sol, false, 0))
+                {
                     continue;
                 }
-                let head_args = c.args.as_deref()?;
-                if let Some(args) = args {
-                    let defaulted = if head_args.len() < args.len() {
-                        tr.filter(|tr| self.p.trait_parameters(tr).len() == args.len()).and_then(|tr| {
-                            let mut head = head_args.to_vec();
-                            self.p.fill_trait_type_defaults(tr, st, &mut head).ok()?;
-                            Some(head)
-                        })
-                    } else {
-                        None
-                    };
-                    let head_args = defaulted.as_deref().unwrap_or(head_args);
-                    if head_args.len() != args.len()
-                        || !head_args.iter().zip(args).all(|(&pattern, &arg)| mtch(self.p, pattern, arg, &mut sol, false, 0))
-                    {
-                        continue;
-                    }
-                } else if !head_args.is_empty() {
-                    // An unqualified projection cannot choose an impl over the trait's arguments.
-                    return None;
-                }
-                if !c.exact || !c.where_ok {
-                    return None;
-                }
-                let mut sub = Cx { db: self.db, p: self.p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: self.norm_depth + 1 };
-                match sub.body(FUEL, c, &sol) {
-                    Ans::Yes => {}
-                    Ans::No => continue,
-                    Ans::Overflow => return None,
-                }
-                let u = sub.isubst(v, &sol, 0)?;
-                if found.is_some_and(|f| f != u) {
-                    return None;
-                }
-                found = Some(u);
+            } else if !head_args.is_empty() {
+                // An unqualified projection cannot choose an impl over the trait's arguments.
+                return None;
             }
+            if !c.exact || !c.where_ok {
+                return None;
+            }
+            let mut sub = Cx { db: self.db, p: self.p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: self.norm_depth + 1 };
+            match sub.body(FUEL, c, &sol) {
+                Ans::Yes => {}
+                Ans::No => continue,
+                Ans::Overflow => return None,
+            }
+            let u = sub.isubst(v, &sol, 0)?;
+            if found.is_some_and(|f| f != u) {
+                return None;
+            }
+            found = Some(u);
         }
         found
     }
@@ -3051,6 +3096,25 @@ mod tests {
         let array = Ty::Array(crate::types::intern(Ty::Unit), 1);
         assert_eq!(p.tdb.holds(&p, array, "Outer<Output = u16>"), Ans::Yes, "{:?}", p.tdb.clauses["Outer"]);
         assert_eq!(p.tdb.holds(&p, array, "Outer<Output = u8>"), Ans::No);
+    }
+
+    #[test]
+    fn indexed_projections_preserve_generic_and_blanket_impls() {
+        use super::{INDEX_PROJECTIONS_AFTER, TySyn};
+
+        let mut source = String::from("trait Projected { type Output; }
+            trait Marker {} struct Open; impl Marker for Open {}
+            impl<T: Marker> Projected for T { type Output = bool; }
+            struct Wrapped<T>(T);
+            impl<T> Projected for Wrapped<T> { type Output = T; }");
+        for i in 0..=INDEX_PROJECTIONS_AFTER {
+            source.push_str(&format!("struct Other{i}; impl Projected for Other{i} {{ type Output = u8; }}"));
+        }
+        let p = program(&source);
+        let wrapped = p.resolve_g(&TySyn::App("Wrapped".into(), vec![TySyn::Prim(Ty::U16)]), &[]).unwrap();
+        let open = p.resolve_g(&TySyn::Named("Open".into()), &[]).unwrap();
+        assert_eq!(p.tdb.normalize(&p, wrapped, "Output", Some("Projected")), Some(Ty::U16));
+        assert_eq!(p.tdb.normalize(&p, open, "Output", Some("Projected")), Some(Ty::Bool));
     }
 
     #[test]
