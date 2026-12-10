@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796895263209,
+  "lastUpdate": 1796895271298,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -410126,6 +410126,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 6281,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6e375beebe451018397acf4e2aabb354f621294f",
+          "message": "Region check part 128: inference failures behind other errors, tuple-struct constructors as field values (#1664)\n\n* Region check part 128: inference failures behind other errors, tuple-struct constructors as field values\n\nrustc reports E0282/E0283 only in a body with no other type error. When a fn's\nfirst error is an inference failure, acg checks it again with `!` for what\nnothing decides, and reports that check's error when it is one rustc's type\ncheck gives there (mismatched types, argument count, no method), with `!`\nprinted `_`. Errors about the `!` itself, of two types one up to the `!`s, of a\nliteral's default, of a borrow check, after a call/method/field of a `!` local\n(rustc's eager E0282) or after a closure instance the `!` reached are not taken.\n\nA call parameter's mismatch now names its type with what the arguments decided\n(\"expected `i32`\", \"expected `&_`\"), outside placeholder instances.\n\n`Bar { bar: Foo }` with a tuple struct Foo: the constructor as a struct\nliteral's field value is rewritten as a call argument's is.\n\ncompile-fail 6266 -> 6274 (+8), 0 regressions; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 128 report: results with main ae77167 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T18:20:45+09:00",
+          "tree_id": "b1731324bfc7fb0d9e6e117a39d493688cbf42f9",
+          "url": "https://github.com/mizchi/zust/commit/6e375beebe451018397acf4e2aabb354f621294f"
+        },
+        "date": 1796895270237,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 85.15,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6289,
             "unit": "tests"
           }
         ]
