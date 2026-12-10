@@ -8610,3 +8610,62 @@ fn main() {
     let diagnostics = check(&source.replace("struct NoClone;", "#[derive(Clone)]\nstruct NoClone;"));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+/// A str method's pattern that is a reference to a type parameter bounded by a function of a char (rayon's
+/// `impl<FN: Sync + Send + Fn(char) -> bool> Pattern for FN`, its `chars.matches(self)`), in a generic body no call
+/// instantiates
+#[test]
+fn str_pattern_of_fn_bounded_parameter() {
+    let source = r#"
+pub trait Pattern { fn count(&self, s: &str) -> usize; fn first(&self, s: &str) -> Option<usize>; }
+impl<FN: Sync + Send + Fn(char) -> bool> Pattern for FN {
+    fn count(&self, s: &str) -> usize { s.matches(self).count() + s.split_inclusive(self).count() + s.match_indices(self).count() }
+    fn first(&self, s: &str) -> Option<usize> { s.find(self) }
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// A type with a default parameter written bare where its instance is expected: `St::DEFAULT` of `struct St<S =
+/// String>` in `impl<S> Default for St<S>` is `St<S>`'s, inferred as rustc does, not `St<String>`'s (taffy's Style)
+#[test]
+fn bare_defaulted_type_in_generic_const_use() {
+    let source = r#"
+pub trait Cs: AsRef<str> + Clone + Default + 'static {}
+impl<T> Cs for T where T: AsRef<str> + Clone + Default + 'static {}
+pub struct St<S: Cs = String> { dummy: std::marker::PhantomData<S>, w: f32 }
+impl<S: Cs> St<S> { pub const DEFAULT: St<S> = St { dummy: std::marker::PhantomData, w: 1.5 }; }
+impl<S: Cs> Default for St<S> { fn default() -> Self { St::DEFAULT } }
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn edition_2018_closure_copies_a_field_of_a_whole_capture() {
+    // Before edition 2021 `record` is captured whole; a closure whose result only copies its fields does not hold the
+    // borrow of `record` (ttf-parser's svg.rs). A result that borrows a field still does (E0373, as rustc).
+    let source = r#"
+#[derive(Clone, Copy, Debug)] struct G(u16);
+#[derive(Clone, Copy)] struct R { off: usize, id: G }
+#[derive(Debug)] struct Doc<'a> { data: &'a [u8], id: G }
+fn get<'a>(data: &'a [u8], i: u8) -> Option<Doc<'a>> {
+    let record = R { off: i as usize, id: G(7) };
+    data.get(record.off..).map(|data| Doc { data, id: record.id })
+}
+fn field<'a>(data: &'a [u8]) -> Option<&'a usize> {
+    let record = R { off: 0, id: G(7) };
+    data.get(0).map(|_| BODY)
+}
+fn main() { let _ = (get(&[1], 0), field(&[1])); }
+"#;
+    let check = |body| Session::new(Options { edition: 2018, jobs: 1, ..Options::default() }).check(&source.replace("BODY", body));
+    let accepted = check("&0");
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let rejected = check("&record.off");
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(rejected[0].msg.contains("E0373") && rejected[0].line == 11, "{rejected:?}");
+}

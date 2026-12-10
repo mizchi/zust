@@ -238,29 +238,111 @@ fn may_split_by_str(src: &str) -> bool {
 
 /// Whether an argument to a text method could be a collection of characters.
 fn may_use_char_set(src: &str, method: &str) -> bool {
+    may_use_char_set_by(src, method, true)
+}
+
+/// As may_use_char_set; without `by_ref`, not where the argument is a reference other than of an array or a number
+/// (`xs.contains(&3)` / `v.iter().find(&x)` of a slice or an iterator, which `find` and `contains` share with `str`)
+fn may_use_char_set_by(src: &str, method: &str, by_ref: bool) -> bool {
+    let (mut char_names, mut own_consts) = (None, None);
     src.match_indices(method).any(|(i, name)| {
-        if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
-            return false;
-        }
-        let after = src[i + name.len()..].trim_start();
-        let Some(arg) = after.strip_prefix('(').map(str::trim_start) else {
-            return after.starts_with("::") || after.starts_with("/*") || after.starts_with("//");
-        };
-        if arg.starts_with('|') {
-            return false;
-        }
-        if let Some(&quote @ (b'\'' | b'"')) = arg.as_bytes().first() {
-            let mut end = 1;
-            while let Some(&byte) = arg.as_bytes().get(end) {
-                if byte == quote {
-                    let after = arg[end + 1..].trim_start();
-                    return !after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')');
-                }
-                end += if byte == b'\\' { 2 } else { 1 };
+        (i == 0 || !matches!(src.as_bytes()[i - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+            && char_set_call(src, &src[i + name.len()..], by_ref, &mut char_names, &mut own_consts)
+    })
+}
+
+/// The names the source declares `name: ty` (`stop: char`), ty a word
+fn names_declared_as<'a>(src: &'a str, ty: &str) -> Vec<&'a str> {
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    src.match_indices(ty)
+        .filter_map(|(j, _)| {
+            if src.as_bytes().get(j + ty.len()).is_some_and(|&c| is_ident(c)) {
+                return None;
+            }
+            let before = src[..j].trim_end().strip_suffix(':')?;
+            if before.ends_with(':') {
+                return None;
+            }
+            let before = before.trim_end();
+            let start = before.len() - before.bytes().rev().take_while(|&c| is_ident(c)).count();
+            (start < before.len()).then(|| &before[start..])
+        })
+        .collect()
+}
+
+/// Whether the call whose method's name ends where `after` starts may take a set of chars (as may_use_char_set_by);
+/// char_names / own_consts: the source's `name: char` (with whether it is only ever a `char`, once asked) and
+/// `const Name: Type` (made the first time an argument needs them)
+fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mut Option<Vec<(&'a str, Option<bool>)>>, own_consts: &mut Option<Vec<(&'a str, &'a str)>>) -> bool {
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let after = after.trim_start();
+    let Some(arg) = after.strip_prefix('(').map(str::trim_start) else {
+        return after.starts_with("::") || after.starts_with("/*") || after.starts_with("//");
+    };
+    if arg.starts_with('|') {
+        return false;
+    }
+    if !by_ref && (arg.strip_prefix('&').is_some_and(|rest| !rest.trim_start().starts_with('[')) || arg.starts_with(|c: char| c.is_ascii_digit())) {
+        return false;
+    }
+    // (nor a macro's fragment (`self.contains($name::$flag)` of a bitflags-like macro), nor a name the source
+    // declares a `char` (`rest.find(stop)` with `stop: char`))
+    if !by_ref && arg.starts_with('$') {
+        return false;
+    }
+    let ident_len = arg.bytes().take_while(|&c| is_ident(c)).count();
+    // (nor an associated const of its own type, `self.contains(Perm::Read)` with `const Read: Perm` (a flag set))
+    if !by_ref && ident_len > 0 && let Some(rest) = arg[ident_len..].trim_start().strip_prefix("::").map(str::trim_start) {
+        let member_len = rest.bytes().take_while(|&c| is_ident(c)).count();
+        let (owner, member) = (&arg[..ident_len], &rest[..member_len]);
+        if member_len > 0 && rest[member_len..].trim_start().starts_with(')') {
+            let consts = own_consts.get_or_insert_with(|| {
+                src.match_indices("const")
+                    .filter(|&(j, _)| j == 0 || !is_ident(src.as_bytes()[j - 1]))
+                    .filter_map(|(j, _)| {
+                        let decl = src[j + 5..].trim_start();
+                        let name_len = decl.bytes().take_while(|&c| is_ident(c)).count();
+                        let ty = decl[name_len..].trim_start().strip_prefix(':')?.trim_start();
+                        let ty_len = ty.bytes().take_while(|&c| is_ident(c)).count();
+                        (name_len > 0 && ty_len > 0).then(|| (&decl[..name_len], &ty[..ty_len]))
+                    })
+                    .collect()
+            });
+            if consts.iter().any(|&(n, t)| n == member && t == owner) {
+                return false;
             }
         }
-        true
-    })
+    }
+    if !by_ref && ident_len > 0 && arg[ident_len..].trim_start().starts_with(')') {
+        let ident = &arg[..ident_len];
+        // (declared a `char` and never with another type: the other declarations are looked for only then, once a name)
+        let names = char_names.get_or_insert_with(|| names_declared_as(src, "char").into_iter().map(|n| (n, None)).collect());
+        if let Some(k) = names.iter().position(|&(n, _)| n == ident) {
+            let only_char = *names[k].1.get_or_insert_with(|| {
+                !src.match_indices(ident).any(|(j, _)| {
+                    (j == 0 || !is_ident(src.as_bytes()[j - 1]))
+                        && src[j + ident_len..].trim_start().strip_prefix(':').is_some_and(|t| {
+                            let t = t.trim_start();
+                            !t.starts_with(':') && !t.strip_prefix("char").is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+                        })
+                })
+            });
+            if only_char {
+                return false;
+            }
+        }
+    }
+    if let Some(&quote @ (b'\'' | b'"')) = arg.as_bytes().first() {
+        let mut end = 1;
+        while let Some(&byte) = arg.as_bytes().get(end) {
+            if byte == quote {
+                let after = arg[end + 1..].trim_start();
+                return !after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')');
+            }
+            end += if byte == b'\\' { 2 } else { 1 };
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -2626,6 +2708,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Box::") && box_fn_value(sc.src) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
     }
+    if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&sc, "BinaryHeap", "from_iter") {
+        need.extend(["Vec", "IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
+    }
     if need.contains("Vec") && need.contains("from_iter") && type_function_path(&sc, "Vec", "from_iter") {
         need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
@@ -2798,9 +2883,31 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     for (method, helper) in [
         ("starts_with", "__exr_str_starts_with_chars"),
         ("ends_with", "__exr_str_ends_with_chars"),
+        ("find", "__exr_str_find_chars"),
+        ("rfind", "__exr_str_rfind_chars"),
+        ("contains", "__exr_str_contains_chars"),
+        ("matches", "__exr_str_matches_chars"),
+        ("match_indices", "__exr_str_match_indices_chars"),
+        ("split_inclusive", "__exr_str_split_inclusive_chars"),
     ] {
-        if need.contains(method) && sc.any_pre(helper, &[method], &|src| may_use_char_set(src, method)) {
+        // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
+        let by_ref = method == "starts_with" || method == "ends_with";
+        // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
+        // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
+        // the index too)
+        if need.contains(method) && sc.has(method) && if sc.idx.is_some() {
+            let (src, (mut char_names, mut own_consts)) = (sc.src, (None, None));
+            sc.any_text_match(method, |at| {
+                (at == 0 || !matches!(src.as_bytes()[at - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+                    && char_set_call(src, &src[at + method.len()..], by_ref, &mut char_names, &mut own_consts)
+            })
+        } else {
+            sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref))
+        } {
             need.insert(helper);
+            if method != "starts_with" && method != "ends_with" {
+                need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
+            }
         }
     }
     if sc.has("Hash") {
@@ -3023,13 +3130,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
-        need.extend(["__exr_str_rsplit", "Iterator", "next"]);
+        need.extend(["__exr_str_rsplit", "__exr_str_rsplit_fn", "__RSplitFn", "Iterator", "next"]);
+    }
+    if need.contains("rsplit_once") {
+        need.extend(["__exr_str_rsplit_once_fn", "__exr_str_rfind_fn"]);
     }
     if str_matches {
-        need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "Iterator", "next"]);
+        need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "__exr_str_matches_fn", "__MatchesFn", "__MatchIndicesFn", "__exr_str_match_indices_fn", "Iterator", "next"]);
     }
     if need.contains("match_indices") {
-        need.extend(["__exr_str_match_indices", "Iterator", "next"]);
+        need.extend(["__exr_str_match_indices", "__exr_str_match_indices_fn", "__MatchIndicesFn", "Iterator", "next"]);
+    }
+    if need.contains("split_inclusive") {
+        need.extend(["__exr_str_split_inclusive", "__exr_str_split_inclusive_char", "__exr_str_split_inclusive_fn", "__SplitInclusiveStr", "__SplitInclusiveFn", "Iterator", "next"]);
     }
     if need.contains("from") && need.contains("char") {
         need.insert("__exr_char_from_u8");
@@ -3167,6 +3280,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first_chunk", "__exr_slice_split_first_chunk"),
         ("first_chunk", "__exr_slice_first_chunk"),
         ("last_chunk", "__exr_slice_last_chunk"),
+        ("first_chunk_mut", "__exr_slice_first_chunk_mut"),
+        ("last_chunk_mut", "__exr_slice_last_chunk_mut"),
         ("split_last_chunk", "__exr_slice_split_last_chunk"),
         ("to_vec", "__exr_slice_to_vec"),
         ("copy_from_slice", "__exr_slice_copy_from"),
@@ -5066,3 +5181,16 @@ fn is_prim_num(n: &str) -> bool {
     matches!(n, "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
 }
 
+
+#[cfg(test)]
+#[test]
+fn char_variables_and_own_flag_consts_skip_character_collection_helpers() {
+    assert!(!may_use_char_set_by("fn f(rest: &str, stop: char) { rest.find(stop); }", "find", false));
+    assert!(!may_use_char_set_by("fn f(rest: &str, stop : char) { rest . find ( stop ) ; }", "find", false));
+    assert!(may_use_char_set_by("fn f(rest: &str, stop: char, g: &[char]) { let stop: &[char] = g; rest.find(stop); }", "find", false));
+    assert!(may_use_char_set_by("fn f(rest: &str, stop: &[char]) { rest.find(stop); }", "find", false));
+    assert!(!may_use_char_set_by("impl Perm { const Read: Perm = Perm(1); fn r(&self) -> bool { self.contains(Perm::Read) } }", "contains", false));
+    assert!(!may_use_char_set_by("impl Perm { const Read : Perm = Perm(1); } fn r(p: Perm) { p.contains(Perm  ::  Read ) }", "contains", false));
+    assert!(may_use_char_set_by("const Read: [char; 2] = ['a', 'b']; fn r(s: &str) { s.contains(Perm::Read) }", "contains", false));
+    assert!(!may_use_char_set_by("macro_rules! m { ($n:ident, $f:ident) => { self.contains($n::$f) } }", "contains", false));
+}

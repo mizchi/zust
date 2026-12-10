@@ -7711,6 +7711,15 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        // (`Self::Item::Format1(value)` in `impl Iterator for S { type Item = Sub<'a>; .. }` (ttf-parser's stat.rs): the
+        // variant of the instance's associated type, `Sub::Format1(value)`)
+        if let Expr::Call(f, args) = c
+            && let Expr::Path(None, p) = strip_paren(f)
+            && let Some(np) = self.assoc_variant_path(p)
+        {
+            let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), args.clone()));
+            return self.expr(ne, expected);
+        }
         // (`mem::transmute::<T, U>(x)`: T and U are independent, so its result holds no region of x's (rustc takes
         // `transmute::<&[u8], &'a [u8]>(&local[..])` stored in a `&'a` parameter's place, bytes' Take::chunks_vectored)
         if self.bk_on() && matches!(c, Expr::Call(f, a) if a.len() == 1

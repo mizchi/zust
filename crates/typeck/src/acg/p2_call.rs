@@ -3401,7 +3401,9 @@ impl Cx<'_> {
                         let ne: &Expr = self.keep_expr(mcall(Expr::Paren(Box::new(recv.clone())), m, vec![]));
                         return self.expr(ne, expected);
                     }
-                    if !mt {
+                    // (a Copy one is copied out, by the method lookup below: `array.into_iter()` with `ref array` of a
+                    // `LazyArray16<'a, StringId>` (ttf-parser's cff charset.rs))
+                    if !mt && !self.prog.implements(Ty::Struct(sid), "Copy") {
                         return err(SP, "cannot move out of a shared reference (E0507): `into_iter` takes the collection by value");
                     }
                 }
@@ -4930,7 +4932,7 @@ impl Cx<'_> {
             "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "sort_unstable_by" | "sort_unstable_by_key" | "sort_by_cached_key"
                 | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right"
                 | "as_mut_ptr" | "as_mut_slice" | "as_mut_str" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut"
-                | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "as_chunks_mut" | "as_rchunks_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
+                | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "as_chunks_mut" | "as_rchunks_mut" | "first_chunk_mut" | "last_chunk_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
         )
     }
 
@@ -8617,7 +8619,14 @@ impl Cx<'_> {
             let sig = &self.prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
             sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol))
-                && sig.params.iter().skip(1).zip(rest).all(|(&pt, a)| self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol)))
+                && sig.params.iter().skip(1).zip(rest).all(|(&pt, a)| {
+                    // (an unsuffixed literal by its kind, not the type it defaulted to: `o.maybe_max(0.0)` with
+                    // `MaybeMath<f32, _>` beside `MaybeMath<Option<f32>, _>` for `Option<f32>` (taffy's) is the f32 one)
+                    if is_float_lit(a) && !self.prog.has_param(pt) {
+                        return pt.is_float();
+                    }
+                    self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol))
+                })
         };
         // (`a::M::m(&x)`: the impl of the trait the call named, also through the deref coercion; never an inherent
         // method of the same name)

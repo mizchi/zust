@@ -1735,6 +1735,39 @@ impl<T: Clone> Vec<T> {
             }
         }
     }
+    // (`v.extend_from_within(r)`: clones of the range's elements at the end, as std, its bounds checked as a slice's;
+    // image-webp)
+    pub fn extend_from_within<R: RangeBounds<usize>>(&mut self, src: R) {
+        let n = self.len;
+        let lo = match src.start_bound() {
+            Bound::Included(a) => *a,
+            Bound::Excluded(a) if *a == usize::MAX => panic!("range start index {} out of range for slice of length {}", *a, n),
+            Bound::Excluded(a) => *a + 1,
+            Bound::Unbounded => 0,
+        };
+        let hi = match src.end_bound() {
+            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
+            Bound::Included(e) => *e + 1,
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => n,
+        };
+        if lo > hi {
+            panic!("slice index starts at {} but ends at {}", lo, hi);
+        }
+        if hi > n {
+            panic!("range end index {} out of range for slice of length {}", hi, n);
+        }
+        self.reserve(hi - lo);
+        let mut i = lo;
+        while i < hi {
+            unsafe {
+                let x = (*self.ptr.add(i)).clone();
+                core::ptr::write(self.ptr.add(self.len), x);
+            }
+            self.len += 1;
+            i += 1;
+        }
+    }
 }
 
 // 型の違う比較 (std と同じ組み合わせ): `==` が右辺の型で impl を選ぶ。要素も型が違ってよい (`Vec<String> == [&str; N]`)
@@ -2413,6 +2446,22 @@ fn __exr_slice_first_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
         return None;
     }
     unsafe { Some(&*(s.as_ptr() as *const [T; N])) }
+}
+
+// (`s.first_chunk_mut::<N>()` / `s.last_chunk_mut()`: zune-jpeg)
+fn __exr_slice_first_chunk_mut<const N: usize, T>(s: &mut [T]) -> Option<&mut [T; N]> {
+    if s.len() < N {
+        return None;
+    }
+    unsafe { Some(&mut *(s.as_mut_ptr() as *mut [T; N])) }
+}
+
+fn __exr_slice_last_chunk_mut<const N: usize, T>(s: &mut [T]) -> Option<&mut [T; N]> {
+    let len = s.len();
+    if len < N {
+        return None;
+    }
+    unsafe { Some(&mut *(s.as_mut_ptr().add(len - N) as *mut [T; N])) }
 }
 
 fn __exr_slice_split_last_chunk<const N: usize, T>(s: &[T]) -> Option<(&[T], &[T; N])> {
@@ -3497,6 +3546,16 @@ impl Display for FromUtf8Error {
     }
 }
 
+// (`String::from_utf16`'s error: a lone surrogate, ttf-parser / fontdb)
+#[derive(Debug)]
+pub struct FromUtf16Error(());
+
+impl Display for FromUtf16Error {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("invalid utf-16: lone surrogate found")
+    }
+}
+
 // UTF-8 の検査 (std と同じく、過長な符号化・サロゲート・0x10FFFF 超えは不正)
 fn __exr_utf8_check<G>(b: &[u8]) -> Result<(), Utf8Error> {
     let mut i = 0;
@@ -3610,6 +3669,41 @@ impl String {
                 }
             }
         }
+    }
+    // (UTF-16 code units: a pair of surrogates one char; a lone one an error, or U+FFFD in the lossy one, as std)
+    pub fn from_utf16(v: &[u16]) -> Result<String, FromUtf16Error> {
+        match String::__from_utf16_with(v, false) {
+            Some(s) => Ok(s),
+            None => Err(FromUtf16Error(())),
+        }
+    }
+    pub fn from_utf16_lossy(v: &[u16]) -> String {
+        match String::__from_utf16_with(v, true) {
+            Some(s) => s,
+            None => String::new(),
+        }
+    }
+    pub fn __from_utf16_with(v: &[u16], lossy: bool) -> Option<String> {
+        let mut out = String::new();
+        let mut i = 0;
+        while i < v.len() {
+            let u = v[i] as u32;
+            i += 1;
+            let c = if u < 0xD800 || u > 0xDFFF {
+                u
+            } else if u < 0xDC00 && i < v.len() && (v[i] as u32) >= 0xDC00 && (v[i] as u32) <= 0xDFFF {
+                let lo = v[i] as u32;
+                i += 1;
+                0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+            } else if lossy {
+                0xFFFD
+            } else {
+                return None;
+            };
+            // (a scalar value: a surrogate pair's or one outside the surrogates)
+            out.push(unsafe { __exr_char_from_u32(c) });
+        }
+        Some(out)
     }
     pub fn from_utf8(v: Vec<u8>) -> Result<String, FromUtf8Error> {
         match __exr_utf8_check::<()>(v.as_slice()) {
@@ -4228,6 +4322,17 @@ pub trait Iterator {
                 r = Some(i);
             }
             i += 1;
+        }
+        r
+    }
+    // (the last one the predicate takes, as rposition: from the front, the predicate seeing every item; roxmltree)
+    fn rfind<P: FnMut(&Self::Item) -> bool>(&mut self, p: P) -> Option<Self::Item> {
+        let mut p = p;
+        let mut r = None;
+        while let Some(x) = self.next() {
+            if p(&x) {
+                r = Some(x);
+            }
         }
         r
     }
@@ -19341,6 +19446,9 @@ impl Error for Utf8Error {
 impl Error for FromUtf8Error {
     fn __err_mark(&self) {}
 }
+impl Error for FromUtf16Error {
+    fn __err_mark(&self) {}
+}
 impl Error for ParseIntError {
     fn __err_mark(&self) {}
 }
@@ -20539,8 +20647,27 @@ impl<K, V, S> HashMap<K, V, S> {
         if self.cap != 0 && (self.used + 1) * 4 <= self.cap * 3 {
             return;
         }
-        let (ost, oks, ovs, ocap) = (self.st, self.__ks(), self.__vs(), self.cap);
+        let ocap = self.cap;
         let nc = if ocap == 0 { 8 } else if self.len * 2 >= ocap { ocap * 2 } else { ocap };
+        self.__rehash(nc);
+    }
+    // (`m.reserve(n)`: a table of grow's load for the entries and n more, the removed slots dropped; fontdb's HashSet)
+    pub fn reserve(&mut self, extra: usize) {
+        if self.cap != 0 && extra <= usize::MAX / 8 && (self.used + extra) * 4 <= self.cap * 3 {
+            return;
+        }
+        let need = self.len.saturating_add(extra);
+        if need > usize::MAX / 8 {
+            panic!("capacity overflow");
+        }
+        let mut c = if self.cap == 0 { 8 } else { self.cap };
+        while c * 3 < need * 4 {
+            c *= 2;
+        }
+        self.__rehash(c);
+    }
+    fn __rehash(&mut self, nc: usize) {
+        let (ost, oks, ovs, ocap) = (self.st, self.__ks(), self.__vs(), self.cap);
         self.alloc(nc);
         let mask = nc - 1;
         let mut i = 0;
@@ -21215,6 +21342,9 @@ impl<T, S> HashSet<T, S> {
         while let Some(x) = it.next() {
             self.insert(x);
         }
+    }
+    pub fn reserve(&mut self, extra: usize) {
+        self.m.reserve(extra);
     }
     pub fn insert(&mut self, x: T) -> bool {
         self.m.insert(x, ()).is_none()
@@ -22887,6 +23017,10 @@ impl<T> BinaryHeap<T> {
     pub fn with_capacity(n: usize) -> BinaryHeap<T> {
         BinaryHeap { data: Vec::with_capacity(n) }
     }
+    // (`BinaryHeap::from_iter(xs)` as written, image-webp: the Vec of them, heaped)
+    pub fn from_iter<I: IntoIterator<Item = T>>(source: I) -> BinaryHeap<T> {
+        BinaryHeap::from(Vec::from_iter(source))
+    }
     pub fn from(v: Vec<T>) -> BinaryHeap<T> {
         let mut h = BinaryHeap { data: v };
         h.rebuild();
@@ -23956,6 +24090,230 @@ fn __exr_str_rsplit_char<G>(s: &str, c: char) -> RSplitStr {
     let mut pat = [0u8; 4];
     let n = __exr_char_utf8::<()>(c, pat.as_mut_ptr());
     RSplitStr { p: s.as_ptr(), end: s.len(), sep: core::ptr::null(), slen: n, done: false, pat: pat }
+}
+
+// `s.match_indices(|c| ..)` / `s.matches(&['a', 'b'][..])`: each char the function holds of (or of the set, a char
+// set's pattern, the `_chars` helpers'), with its offset
+pub struct __MatchIndicesFn<F> {
+    p: *const u8,
+    len: usize,
+    i: usize,
+    f: F,
+    set: Option<Vec<char>>,
+}
+
+impl<F: FnMut(char) -> bool> Iterator for __MatchIndicesFn<F> {
+    type Item = (usize, &str);
+    fn next(&mut self) -> Option<(usize, &str)> {
+        while self.i < self.len {
+            let (c, n) = __exr_decode_at::<()>(self.p, self.i);
+            let k = self.i;
+            self.i += n;
+            let hit = match &self.set {
+                Some(set) => set.contains(&c),
+                None => (self.f)(c),
+            };
+            if hit {
+                return Some((k, __exr_sub::<()>(unsafe { self.p.add(k) }, n)));
+            }
+        }
+        None
+    }
+}
+
+fn __exr_str_match_indices_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> __MatchIndicesFn<F> {
+    __MatchIndicesFn { p: s.as_ptr(), len: s.len(), i: 0, f: f, set: None }
+}
+
+fn __exr_no_char<G>(_c: char) -> bool {
+    false
+}
+
+// (a char set pattern's chars, owned: the pattern may be an array the helper takes by value)
+fn __exr_char_set<G, P: __SplitCharsPattern>(pattern: P) -> Vec<char> {
+    let cs = pattern.__split_chars();
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < cs.len() {
+        v.push(cs[i]);
+        i += 1;
+    }
+    v
+}
+
+fn __exr_str_match_indices_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> __MatchIndicesFn<fn(char) -> bool> {
+    __MatchIndicesFn { p: s.as_ptr(), len: s.len(), i: 0, f: __exr_no_char::<()>, set: Some(__exr_char_set::<(), P>(pattern)) }
+}
+
+fn __exr_str_matches_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> __MatchesFn<fn(char) -> bool> {
+    __MatchesFn(__exr_str_match_indices_chars::<(), P>(s, pattern))
+}
+
+fn __exr_str_find_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> Option<usize> {
+    let chars = pattern.__split_chars();
+    __exr_str_find_fn(s, |c| chars.contains(&c))
+}
+
+fn __exr_str_rfind_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> Option<usize> {
+    let chars = pattern.__split_chars();
+    __exr_str_rfind_fn(s, |c| chars.contains(&c))
+}
+
+fn __exr_str_contains_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> bool {
+    let chars = pattern.__split_chars();
+    __exr_str_find_fn(s, |c| chars.contains(&c)).is_some()
+}
+
+pub struct __MatchesFn<F>(__MatchIndicesFn<F>);
+
+impl<F: FnMut(char) -> bool> Iterator for __MatchesFn<F> {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        match self.0.next() {
+            Some((_, m)) => Some(m),
+            None => None,
+        }
+    }
+}
+
+fn __exr_str_matches_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> __MatchesFn<F> {
+    __MatchesFn(__exr_str_match_indices_fn::<(), F>(s, f))
+}
+
+// `s.rsplit(|c| ..)`: the pieces between the chars the function holds of, from the end
+pub struct __RSplitFn<F> {
+    p: *const u8,
+    end: usize,
+    f: F,
+    done: bool,
+}
+
+impl<F: FnMut(char) -> bool> Iterator for __RSplitFn<F> {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        if self.done {
+            return None;
+        }
+        // (the last char the function holds of before the end)
+        let mut last: Option<(usize, usize)> = None;
+        let mut a = 0;
+        while a < self.end {
+            let (c, n) = __exr_decode_at::<()>(self.p, a);
+            if (self.f)(c) {
+                last = Some((a, n));
+            }
+            a += n;
+        }
+        let e = self.end;
+        match last {
+            Some((k, n)) => {
+                self.end = k;
+                Some(__exr_sub::<()>(unsafe { self.p.add(k + n) }, e - k - n))
+            }
+            None => {
+                self.done = true;
+                Some(__exr_sub::<()>(self.p, e))
+            }
+        }
+    }
+}
+
+fn __exr_str_rsplit_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> __RSplitFn<F> {
+    __RSplitFn { p: s.as_ptr(), end: s.len(), f: f, done: false }
+}
+
+fn __exr_str_rsplit_once_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> Option<(&str, &str)> {
+    let i = __exr_str_rfind_fn(s, f)?;
+    let (_, n) = __exr_decode_at::<()>(s.as_ptr(), i);
+    Some((__exr_sub::<()>(s.as_ptr(), i), __exr_sub::<()>(unsafe { s.as_ptr().add(i + n) }, s.len() - i - n)))
+}
+
+// `s.split_inclusive('\n')` / `(", ")` / `(|c| ..)`: the pieces, each with the separator that ends it; no empty
+// last piece
+pub struct __SplitInclusiveFn<F> {
+    p: *const u8,
+    len: usize,
+    i: usize,
+    f: F,
+    set: Option<Vec<char>>,
+}
+
+impl<F: FnMut(char) -> bool> Iterator for __SplitInclusiveFn<F> {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        if self.i >= self.len {
+            return None;
+        }
+        let start = self.i;
+        let mut k = start;
+        while k < self.len {
+            let (c, n) = __exr_decode_at::<()>(self.p, k);
+            k += n;
+            let hit = match &self.set {
+                Some(set) => set.contains(&c),
+                None => (self.f)(c),
+            };
+            if hit {
+                self.i = k;
+                return Some(__exr_sub::<()>(unsafe { self.p.add(start) }, k - start));
+            }
+        }
+        self.i = self.len;
+        Some(__exr_sub::<()>(unsafe { self.p.add(start) }, self.len - start))
+    }
+}
+
+fn __exr_str_split_inclusive_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> __SplitInclusiveFn<F> {
+    __SplitInclusiveFn { p: s.as_ptr(), len: s.len(), i: 0, f: f, set: None }
+}
+
+fn __exr_str_split_inclusive_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> __SplitInclusiveFn<fn(char) -> bool> {
+    __SplitInclusiveFn { p: s.as_ptr(), len: s.len(), i: 0, f: __exr_no_char::<()>, set: Some(__exr_char_set::<(), P>(pattern)) }
+}
+
+pub struct __SplitInclusiveStr {
+    p: *const u8,
+    len: usize,
+    i: usize,
+    sep: *const u8,
+    slen: usize,
+    // (a char pattern, sep null: its UTF-8, by value, as SplitStr's)
+    pat: [u8; 4],
+}
+
+impl Iterator for __SplitInclusiveStr {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        if self.i >= self.len {
+            return None;
+        }
+        let start = self.i;
+        let sep = if self.sep.is_null() { self.pat.as_ptr() } else { self.sep };
+        let mut k = start;
+        while self.slen > 0 && k + self.slen <= self.len {
+            let mut j = 0;
+            while j < self.slen && unsafe { *self.p.add(k + j) == *sep.add(j) } {
+                j += 1;
+            }
+            if j == self.slen {
+                self.i = k + self.slen;
+                return Some(__exr_sub::<()>(unsafe { self.p.add(start) }, self.i - start));
+            }
+            k += 1;
+        }
+        self.i = self.len;
+        Some(__exr_sub::<()>(unsafe { self.p.add(start) }, self.len - start))
+    }
+}
+
+fn __exr_str_split_inclusive<G>(s: &str, t: &str) -> __SplitInclusiveStr {
+    __SplitInclusiveStr { p: s.as_ptr(), len: s.len(), i: 0, sep: t.as_ptr(), slen: t.len(), pat: [0u8; 4] }
+}
+
+fn __exr_str_split_inclusive_char<G>(s: &str, c: char) -> __SplitInclusiveStr {
+    let mut pat = [0u8; 4];
+    let n = __exr_char_utf8::<()>(c, pat.as_mut_ptr());
+    __SplitInclusiveStr { p: s.as_ptr(), len: s.len(), i: 0, sep: core::ptr::null(), slen: n, pat: pat }
 }
 
 fn __exr_str_rsplit_once<G>(s: &str, p: &str) -> Option<(&str, &str)> {
