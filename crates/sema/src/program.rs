@@ -5275,18 +5275,10 @@ impl Program {
                 if !matches!(tr.as_str(), "Display" | "Debug") {
                     if let Some(mi) = p.method(*sid, m).filter(|&mi| p.sigs[mi as usize].impl_trait.as_deref() == Some(tr.as_str()) && mi != d) {
                         let (ds, ms) = (&p.sigs[d as usize], &p.sigs[mi as usize]);
-                        let line = || p.item_of[mi as usize].map_or(String::new(), |ii| format!("{}:1: ", items[ii as usize].line));
-                        // (E0185 / E0186: a receiver on one side only)
-                        if ds.has_self != ms.has_self {
-                            return Err(receiver_mismatch(&line(), m, if ms.has_self { ms } else { ds }, ms.has_self));
-                        }
-                        if ds.params.len() != ms.params.len() && ds.has_self == ms.has_self {
-                            return Err(format!(
-                                "{}method `{m}` has {} parameters but the declaration in trait `{tr}::{m}` has {} (E0050)",
-                                line(),
-                                ms.params.len(),
-                                ds.params.len()
-                            ));
+                        let item_line = p.item_of[mi as usize].map(|ii| items[ii as usize].line);
+                        let line = || item_line.map_or(String::new(), |line| format!("{line}:1: "));
+                        if let Some(error) = trait_signatures::method_arity_mismatch(item_line, tr, m, ds, ms) {
+                            return Err(error);
                         }
                         let kind = |prog: &Program, t: Ty| match t {
                             Ty::Ref(false, _) => 1,
