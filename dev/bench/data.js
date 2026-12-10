@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796875471423,
+  "lastUpdate": 1796875478980,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -406747,6 +406747,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a1210e51c0d425f431ef0534e192de528ae74a10"
         },
         "date": 1796873608606,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2179,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1669,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 84.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6225,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "65cf5bf13cd5efbab45604badee70cfdcc52cea5",
+          "message": "Build typenum and the RustCrypto stack: unit-receiver impls, a number's from beside NonZero (#1642)\n\n* Build typenum and block-buffer again: unit-receiver impls of one trait, from over an Index output\n\n- `().m(..)` with several impls of one trait for `()` (typenum's PrivateDiv for `()` with U0 and UInt<..> rows)\n  no longer resolves by the method's name alone in lib mode; the caller's where-clause bound chooses, as before\n  4d9ec3ff (#1615) made every trait of the crate a unit trait.\n- `usize::from(buffer[0])` where the program names NonZero (every `from` of the number is then a prelude From\n  impl, NonZero's indexed first): an argument that is no plain path stays its own type, a widening cast's,\n  instead of taking NonZero<usize> as the parameter (block-buffer src/read.rs).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Build cipher, chacha20 and cmov too: a number's from by its impl's Self, a bound's T, a generic Index's Output\n\n- the type checker's look at `buffer[0]` through a generic Index (`Output = <[T] as Index<I>>::Output`,\n  hybrid-array's Array) matches the index's parameter too, so the Output is known (block-buffer)\n- `Self::from(block_size)` in an impl for a number (cipher's SeekNum) and `T::from(byte)` with T a number\n  (cmov's word_to_slice) take the number's widening from, where every `from` of the number is a prelude From\n- `<u16 as From<u8>>::from(x)`, what a bound's `T::from` becomes: std's widening cast (E0277 for a narrowing\n  one), not the prelude's `From<NonZero<u16>>` the path's name finds\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Check the source of <u16 as From<u8>>::from(x) before the cast: a u16 or a float literal is a mismatch\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Address review: Self::from narrowing is E0277, unit impls by argument types, no synthetic trivial cast\n\n- `Self::from(x)` in an impl for a number, where the program names NonZero: the same widening-only check as\n  `u8::from(x)`, E0277 for `From<u64> for u8` instead of a truncating cast.\n- Several impls of one trait for `()`: hidden for the caller's bound only in a generic caller (typenum's\n  PrivateDiv); elsewhere `().m(1u8)` resolves by its arguments again.\n- `<u16 as From<u8>>::from(6u8)`: no inner cast to the source when the argument is of it already, so\n  `#![deny(trivial_numeric_casts)]` reports nothing the program did not write.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T03:53:34Z",
+          "tree_id": "f76d55bb6826726105660c230cd5b08b22251cf3",
+          "url": "https://github.com/mizchi/zust/commit/65cf5bf13cd5efbab45604badee70cfdcc52cea5"
+        },
+        "date": 1796875477872,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
