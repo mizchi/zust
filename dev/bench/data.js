@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797007248123,
+  "lastUpdate": 1797007257178,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -264868,6 +264868,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 271.961,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5d89130a37eb0c9a80e35c75be3fe3af4a95247a",
+          "message": "Select associated functions from non-generic trait bounds (#1723)\n\n* Select associated functions from non-generic trait bounds\n\n* Preserve default method dispatch for Self\n\n* Register expected output for the regression fixture",
+          "timestamp": "2026-12-12T01:31:36+09:00",
+          "tree_id": "d09edaa6016db9257ae29459355dabf6fb80d4e3",
+          "url": "https://github.com/mizchi/zust/commit/5d89130a37eb0c9a80e35c75be3fe3af4a95247a"
+        },
+        "date": 1797007255925,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.704,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.245,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.506,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 25.369,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.763,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.395,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.032,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 397.24,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 271.93,
             "unit": "MiB"
           }
         ]
