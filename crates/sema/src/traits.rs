@@ -221,8 +221,6 @@ fn trait_name(b: &str) -> &str {
     n.rsplit("::").next().unwrap_or(n).trim()
 }
 
-/// A bound's trait and its lifetime arguments (`Foo < 'tcx , 'x >`: Foo, ['tcx, 'x]); None where it has other
-/// arguments (types, bindings, `Fn(..)` sugar)
 /// A closure bound's kind (`Fn`, `FnMut`, `FnOnce`), its text without lifetimes, and the lifetimes of its parameters
 /// in order: None for one in scope or 'static, which is one region; Some(k) for one the bound binds (elided, `'_`,
 /// or named and not in scope: a `for<'x>` binder's), numbered by name, an elided one a fresh one each. A path that
@@ -322,6 +320,8 @@ fn callable_lts(p: &Program, b: &str, scope: &[String]) -> Option<(String, Strin
     Some((kind.to_string(), shape, out))
 }
 
+/// A bound's trait and its lifetime arguments (`Foo < 'tcx , 'x >`: Foo, ['tcx, 'x]); None where it has other
+/// arguments (types, bindings, `Fn(..)` sugar)
 fn lt_args_of(b: &str) -> Option<(&str, Vec<&str>)> {
     let b = b.trim();
     if b.contains('(') || b.contains('=') {
@@ -1332,7 +1332,7 @@ impl TraitDb {
     }
 
     /// A closure bound whose parameters' lifetimes the bound binds (`F: FnOnce(&mut UIView<T>)`, which is `for<'r, 's>
-    /// FnOnce(&'r mut UIView<'s, T>`; `own`: the callee's lifetimes, which it does not bind) of a type parameter's
+    /// FnOnce(&'r mut UIView<'s, T>)`; `own`: the callee's lifetimes, which it does not bind) of a type parameter's
     /// placeholder whose bounds give a closure trait of that signature only for some lifetime (`F: FnOnce(&mut
     /// UIView<'a, T>)`, 'a the caller's): Some(the bound as rustc shows it), rustc's E0277 (implied-bounds/issue-
     /// 100690.rs). `names`/`args`: the callee's type parameters and what the call gives them. None where a bound the
@@ -1342,6 +1342,12 @@ impl TraitDb {
         let d = &p.structs[sid as usize];
         let bs = d.placeholder.as_ref()?;
         if d.name.starts_with('<') || ["Fn", "FnMut", "FnOnce"].iter().any(|n| self.user.contains(*n)) {
+            return None;
+        }
+        // (not the fn's own instance, whose bounds are the goals; nor a closure's, whose bounds are the fn's it is in,
+        // whose lifetimes it does not list as its own)
+        let (owner, _) = p.placeholder_owner(sid)?;
+        if owner == callee || p.names.get(callee as usize).is_none_or(|n| n.contains("::{closure#")) {
             return None;
         }
         // (the callee's type parameters by what the call gives them: the caller's parameters' placeholders by name)
@@ -1384,12 +1390,6 @@ impl TraitDb {
         }
         let (kind, shape, goal) = callable_lts(p, &want, own)?;
         if goal.iter().all(Option::is_none) {
-            return None;
-        }
-        // (not the fn's own instance, whose bounds are the goals; nor a closure's, whose bounds are the fn's it is in,
-        // whose lifetimes it does not list as its own)
-        let (owner, _) = p.placeholder_owner(sid)?;
-        if owner == callee || p.names.get(callee as usize).is_none_or(|n| n.contains("::{closure#")) {
             return None;
         }
         let scope: Vec<String> = p.sigs.get(owner as usize)?.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
