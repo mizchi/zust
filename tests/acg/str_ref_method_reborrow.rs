@@ -13,4 +13,5 @@ impl Stream for &str {
 fn main() {
     let mut input = "text";
     assert_eq!(input.take_slice(2), "te");
+    assert_eq!(Stream::peek_slice(&mut input, 3), "tex");
 }
