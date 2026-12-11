@@ -814,6 +814,25 @@ fn const_raw_pointer_operations_check_known_allocations() {
 }
 
 #[test]
+fn raw_pointer_byte_offsets_check_safety_and_arguments() {
+    let check = |call: &str| {
+        let source = format!("fn main() {{ let word = 1u32; let ptr = &raw const word; let _ = {call}; }}");
+        Session::new(Options { jobs: 1, ..Options::default() }).check(&source)
+    };
+    let diagnostics = check("ptr.wrapping_byte_offset(-1)");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (call, code) in [
+        ("ptr.byte_add(0)", "E0133"),
+        ("ptr.wrapping_byte_add()", "E0061"),
+        ("ptr.wrapping_byte_sub::<u16>(0)", "E0107"),
+        ("ptr.wrapping_byte_offset(0usize)", "mismatched types"),
+    ] {
+        let diagnostics = check(call);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{call}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn byte_literals_reject_unescaped_non_ascii() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let diagnostics = check(r#"fn main() { let _ = b'\xE9'; let _ = b"\xE9"; let _ = br"abc"; let _ = "é"; }"#);

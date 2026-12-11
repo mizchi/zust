@@ -202,10 +202,19 @@ fn op_trait_method(n: &str, args: usize) -> bool {
     args == 1 && matches!(n, "add" | "sub" | "mul" | "div" | "rem" | "bitand" | "bitor" | "bitxor" | "shl" | "shr")
 }
 
+/// The argument type of a raw pointer's byte-offset method.
+pub fn raw_ptr_byte_offset(name: &str) -> Option<Ty> {
+    match name {
+        "byte_add" | "byte_sub" | "wrapping_byte_add" | "wrapping_byte_sub" => Some(Ty::Usize),
+        "byte_offset" | "wrapping_byte_offset" => Some(Ty::Isize),
+        _ => None,
+    }
+}
+
 /// A raw pointer's inherent methods that the code generator lowers itself (p4_methods): they come before a trait's
 /// method of the name, as rustc's inherent methods do
 fn raw_ptr_method(n: &str) -> bool {
-    matches!(
+    raw_ptr_byte_offset(n).is_some() || matches!(
         n,
         "add" | "sub" | "offset" | "offset_from" | "offset_from_unsigned" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile"
             | "write_unaligned" | "write_bytes"
@@ -7024,6 +7033,13 @@ impl Inf<'_> {
                 }
                 _ => {}
             }
+        }
+        if let Some(ty @ Ty::Ptr(..)) = self.resolve(rv)
+            && let (Some(count_ty), [count]) = (raw_ptr_byte_offset(name), avs.as_slice())
+        {
+            let expected = self.known(count_ty);
+            self.unify(*count, expected);
+            return self.known(ty);
         }
         if let Some(Ty::Ptr(m, e)) = self.resolve(r) {
             return match name {
