@@ -2004,6 +2004,12 @@ impl Session {
         let mut at = own_lines + 1;
         src.push('\n');
         let no_prune = std::env::var_os("ZUSTC_NO_DEP_PRUNE").is_some();
+        // (a dependency with a prepared interface (ZUSTC_RMETA) is pruned and its bodies left out as any other: its
+        // kept chunks' results are those of its whole interface, which may say more than the pruned text would
+        // (qualify_glob_variants: `Override::Inherit` where an enum pruning blanks shares the variant), the same
+        // items written out. Not with ZUSTC_RMETA_VERIFY, which compares those results with the full preparation of
+        // the same text: of the whole interface)
+        let whole = |j: usize| self.ws_rmeta.get(j).is_some_and(Option::is_some) && std::env::var_os("ZUSTC_RMETA_VERIFY").is_some();
         let mut ranges: Vec<(u32, u32, Vec<usize>, u32)> = vec![];
         let mut dep_fps: Vec<Option<Key>> = vec![];
         let mut bodies_dropped = 0;
@@ -2013,9 +2019,7 @@ impl Session {
             let pruned;
             let mut spans = m.macro_spans.clone();
             let t: &str = match (prune.1, prune.0.get(j).and_then(|x| x.as_ref())) {
-                // (not a dependency with a prepared interface (ZUSTC_RMETA): its chunks' results are those of its whole
-                // interface, which pruning changes (qualify_glob_variants: an enum it blanks shares no variant))
-                (Some(reach), Some(its)) if !no_prune && self.ws_rmeta.get(j).is_none_or(Option::is_none) => {
+                (Some(reach), Some(its)) if !no_prune && !whole(j) => {
                     let mut keep = vec![false; its.len()];
                     for &(jj, k) in reach {
                         if jj == j {
@@ -2027,10 +2031,9 @@ impl Session {
                 }
                 _ => t0.as_str(),
             };
-            // (the bodies the record leaves out (session/bodies.rs). Not a prepared interface's (ZUSTC_RMETA): its
-            // chunks are those of the text as it is)
+            // (the bodies the record leaves out (session/bodies.rs))
             let dropped;
-            let fp = (drop.is_some() && self.ws_rmeta.get(j).is_none_or(Option::is_none)).then(|| bodies::text_fp(t0));
+            let fp = (drop.is_some() && !whole(j)).then(|| bodies::text_fp(t0));
             let t: &str = match (fp, drop) {
                 (Some(fp), Some(rec)) => match rec.places(&crates[j].name, fp) {
                     Some(set) => {
