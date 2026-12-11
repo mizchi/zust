@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797021587166,
+  "lastUpdate": 1797021594638,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -268972,6 +268972,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 251.59,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b558942abd57fb1ac51b4147647e9eca31d5bf0f",
+          "message": "Infer borrowed types for generic Cow arguments (#1752)\n\n* Infer borrowed types from specialized Cow representations\n\n* Cover generic From implementations for slice and string Cow\n\n* Gate Cow matching on cached prelude type IDs",
+          "timestamp": "2026-12-12T05:24:25+09:00",
+          "tree_id": "d323b59ae45382cf1a4e29aa4517e3284b314c9d",
+          "url": "https://github.com/mizchi/zust/commit/b558942abd57fb1ac51b4147647e9eca31d5bf0f"
+        },
+        "date": 1797021593868,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.909,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.504,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.99,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 36.249,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.128,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.696,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.042,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 468.608,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 268.672,
             "unit": "MiB"
           }
         ]
