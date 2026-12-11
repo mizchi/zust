@@ -5,6 +5,8 @@ name: Pages
 #   /dashboard/  site/dashboard/, the development retrospective; its data comes from scripts/retro/extract.py
 #   /crates/     site/crates/, which crates zustc builds; its data is cratebench/survey/results.json and history.tsv,
 #                which the Crate survey workflow commits
+#   /compare/    site/compare/, zust against cargo (rustc), forge and blaze; its data is committed in site/compare/data/
+#                (bench/realworld.py --json, and numbers copied from the reports)
 #   /dev/bench/  written by the Benchmark workflow (github-action-benchmark); left as it is here
 # It runs after each benchmark run, since the tests/ui pass rates on the dashboard come from that run's results, and after
 # each crate survey (its commit to main says [skip ci], which a push trigger would not see).
@@ -70,12 +72,12 @@ jobs:
           git worktree add -B gh-pages ../pages origin/gh-pages
           for i in 1 2 3 4; do
             (cd ../pages && git reset -q --hard origin/gh-pages)
-            rm -rf ../pages/dashboard ../pages/crates ../pages/og
+            rm -rf ../pages/dashboard ../pages/crates ../pages/compare ../pages/og
             cp -R out/site/. ../pages/
             cd ../pages
-            git add -A index.html style.css nav.js dashboard crates og og-home.png og-dashboard.png
+            git add -A index.html style.css nav.js dashboard crates compare og og-home.png og-dashboard.png
             if git diff --cached --quiet; then echo "site unchanged"; exit 0; fi
-            git commit -q -m "site: /, /dashboard/ and /crates/ from ${GITHUB_SHA::7}"
+            git commit -q -m "site: /, /dashboard/, /crates/ and /compare/ from ${GITHUB_SHA::7}"
             if git push -q origin gh-pages; then echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"; exit 0; fi
             cd - >/dev/null
             sleep $((i * 5))

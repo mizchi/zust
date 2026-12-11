@@ -316,7 +316,8 @@ What is planned and what blocks it: [CONTRIBUTING.md](CONTRIBUTING.md#roadmap) a
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to develop (setting up a clone, tests, KPIs, benchmarks, reports) and the roadmap
 - On [mizchi.github.io/zust](https://mizchi.github.io/zust/): the [playground](https://mizchi.github.io/zust/playground/)
   (zustc in the browser), the [crate dashboard](https://mizchi.github.io/zust/crates/), the
-  [development dashboard](https://mizchi.github.io/zust/dashboard/) (commits, pass rates and KPIs over time) and the
+  [development dashboard](https://mizchi.github.io/zust/dashboard/) (commits, pass rates and KPIs over time), the
+  [comparison with rustc, forge and blaze](https://mizchi.github.io/zust/compare/) (build times of the edit loop) and the
   [benchmark history](https://mizchi.github.io/zust/dev/bench/)
 
 ## License

@@ -1,0 +1,64 @@
+{
+ "_note": "Measurements copied from the reports named in each source; site/compare/data/realworld.json is bench/realworld.py's own output. Each ratio is the other tool's time over zust's: above 1, zust is ahead.",
+ "tools": [
+  {"key": "zust", "name": "zust (zago)", "what": "zust's own front end and code generator; zago is its cargo-compatible builder, with zustc in process", "unit": "the function, in a cache next to the output", "aim": "the edit-and-rebuild loop of debug builds", "url": "https://github.com/mizchi/zust"},
+  {"key": "cargo", "name": "cargo (rustc)", "what": "rustc with LLVM, through cargo; debug profile, incremental", "unit": "the crate, with rustc's incremental query cache", "aim": "the reference compiler", "url": "https://www.rust-lang.org/"},
+  {"key": "forge", "name": "forge", "what": "rustc's front end with forge's own code generator in place of LLVM, through a CLI that wraps cargo", "unit": "the crate, in a content-addressed store shared by every checkout", "aim": "release builds without LLVM: build time, run time, binary size", "url": "https://forge.prismsdk.dev/"},
+  {"key": "blaze", "name": "blaze", "what": "a cargo replacement whose daemon keeps the workspace compiled (rust-analyzer's front end with rustc's trait solver)", "unit": "what an edit changed, kept in a resident daemon", "aim": "rebuilds after an edit", "url": "https://github.com/indexable-inc/blaze"}
+ ],
+ "devloop": {
+  "source": "docs/reports/2026-12-10-01-dev-loop-bench.md",
+  "date": "2026-12-10",
+  "commit": "65cf5bf",
+  "machine": "4-core container, Intel Xeon @ 2.30 GHz; rustc 1.100.1; medians of 3",
+  "ahead": 45, "paths": 100,
+  "scenarios": ["cold", "no-op", "body", "generic", "add-fn", "comment", "sig", "field", "app", "error", "fix", "check", "test"],
+  "libs": [
+   {"name": "base64", "size": "8k lines", "r": [3.4, 1.8, 2.5, 2.8, 2.8, 2.8, 2.7, 3.1, 1.9, 2.0, 5.0, 1.6, 2.3]},
+   {"name": "hashbrown", "size": "23k lines", "r": [1.4, 1.9, 1.1, 1.3, 1.2, 0.96, 1.5, 1.5, 0.70, 0.91, 2.9, 0.30, 1.1]},
+   {"name": "rand", "size": "10k lines", "r": [0.89, 2.2, 0.87, 0.96, 0.91, 0.95, 0.99, 0.86, 0.50, 0.42, 2.1, 0.13, 0.86]},
+   {"name": "syn", "size": "50k lines", "r": [0.89, 2.7, 0.43, 0.45, 0.50, 0.49, 0.50, 0.58, 0.44, 0.21, 0.62, 0.20, 0.56]}
+  ],
+  "generated": [
+   {"name": "gen1000 (one generated file)", "cold": 4.1, "noop": 23, "edit": 9.5},
+   {"name": "deps_bench (56 crates)", "cold": 2.2, "noop": 5.2, "edit": 2.1, "edit_note": "an edit of the app's body; an edit of a low crate's body: 14x, of its signature: 8.9x"}
+  ]
+ },
+ "blaze": {
+  "source": "PERFORMANCE.md (bench/vs_blaze.py)",
+  "date": "2026-11-19",
+  "version": "blaze 0.20261027.0",
+  "machine": "4 cores, other jobs running; medians of 3; every output matches rustc -O",
+  "rows": [
+   {"prog": "gen5000", "tool": "zust", "cold": 719, "noop": 2, "edit": 100, "disk": "3.6 MiB", "mem": "37 MiB"},
+   {"prog": "gen5000", "tool": "rustc", "cold": 3656, "noop": 829, "edit": 2245, "disk": "55.8 MiB", "mem": "482 MiB"},
+   {"prog": "gen5000", "tool": "blaze", "cold": 9400, "noop": 32, "edit": 773, "disk": "304 MiB", "mem": "661 MiB"},
+   {"prog": "gen1000", "tool": "zust", "cold": 214, "noop": 2, "edit": 34, "disk": "766 KiB", "mem": "17 MiB"},
+   {"prog": "gen1000", "tool": "rustc", "cold": 828, "noop": 202, "edit": 468, "disk": "10.8 MiB", "mem": "157 MiB"},
+   {"prog": "gen1000", "tool": "blaze", "cold": 2834, "noop": 29, "edit": 218, "disk": "259 MiB", "mem": "442 MiB"}
+  ],
+  "rt": {"zust": "cold 34–54 ms, no-op 2 ms, edit 5–12 ms", "rustc": "cold 81–203 ms, no-op 65–126 ms, edit 75–168 ms", "blaze": "cold 1705–2311 ms, no-op 32–60 ms, edit 41–74 ms"},
+  "ui": {
+   "source": "bench/blaze_ui_result.md (bench/blaze_ui.py --per-kind 300)",
+   "date": "2026-11-20",
+   "note": "rustc's tests/ui at 1.100.0, the same sample for both (seed 1); blaze 0.20261027.0, zustc d9294dc",
+   "rows": [
+    {"kind": "run-pass", "n": 300, "blaze": 254, "zust": 224},
+    {"kind": "check-pass", "n": 300, "blaze": 274, "zust": 245},
+    {"kind": "build-pass", "n": 135, "blaze": 123, "zust": 97}
+   ]
+  },
+  "realworld": "Not measured on the real-world apps: the newest blaze release (0.20261203.1) has no x86-64 Linux build, blaze is built by blaze (its crates use its own syntax), and running the older downloaded release was not allowed in the environment that measured them. On a machine with blaze, bench/realworld.py --tools cargo,blaze,forge adds its column."
+ },
+ "forge_published": {
+  "source": "https://forge.prismsdk.dev/ (and docs/benchmarks.md in 0xtlt/forge)",
+  "machine": "Apple M4 Pro (14 cores); nightly-2026-11-13 (LLVM 23.1.5); medians",
+  "rows": [
+   {"what": "2nd git worktree, synbench", "cargo": "7.11 s", "forge": "0.17 s"},
+   {"what": "cold build CPU, synbench", "cargo": "15.4 s (7.43 s wall)", "forge": "4.92 s (4.13 s wall)"},
+   {"what": "warm 1-line edit, realworld (regex + serde_json)", "cargo": "0.55 s", "forge": "0.25 s"},
+   {"what": "no-op rebuild, realworld", "cargo": "103 ms", "forge": "34 ms"}
+  ],
+  "note": "forge's own headline numbers, on its machine and its programs (its detailed tables measure --release builds); they are not comparable with the measurements on this page, which are debug builds on a 4-core x86-64 container."
+ }
+}
