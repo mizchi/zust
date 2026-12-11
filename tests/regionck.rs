@@ -210,6 +210,37 @@ fn main() {
     }
 }
 
+#[test]
+fn captured_callable_binds_the_borrow_of_a_type_parameter() {
+    let source = r#"
+#[derive(Clone)]
+struct Slice<'r>(&'r [u8]);
+trait Reader<'r>: Clone {
+    fn nested<T, F: FnOnce(&mut Self) -> T>(&mut self, f: F) -> T;
+}
+impl<'r> Reader<'r> for Slice<'r> {
+    fn nested<T, F: FnOnce(&mut Self) -> T>(&mut self, f: F) -> T { f(self) }
+}
+fn with_header<'r, R: Reader<'r>, T, F: FnOnce(&mut R, u8) -> T>(reader: &mut R, header: u8, f: F) -> T {
+    reader.nested(|r| f(r, header))
+}
+fn read(reader: &mut Slice<'_>, header: u8) -> u8 { reader.0[0] + header }
+fn main() {
+    let bytes = [1];
+    let mut reader = Slice(&bytes);
+    assert_eq!(with_header(&mut reader, 3, read), 4);
+}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    for (lifetimes, borrow) in [("", "&'static mut Slice<'_>"), ("<'r>", "&'r mut Slice<'r>")] {
+        let invalid = source.replace("fn read(reader: &mut Slice<'_>", &format!("fn read{lifetimes}(reader: {borrow}"));
+        let errors = check(&invalid);
+        assert!(errors.iter().any(|(_, msg)| msg.contains("not general enough")), "{invalid}\n{errors:?}");
+    }
+}
+
 /// check in an edition
 fn check_ed(src: &str, edition: u16) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, edition, ..Options::default() });

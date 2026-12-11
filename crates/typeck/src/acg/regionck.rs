@@ -286,22 +286,27 @@ pub const CLO_S: u8 = 0xC0;
 // The captures and the closure signature have separate binders.
 const CAP_BOUND_END: u8 = CLO_E;
 
-/// The simple callable bounds whose region tree consists of one late-bound region per elided input reference.
-/// Skip nested or named regions and results that carry regions until those can use the full bound syntax.
-fn elided_callable_inputs(prog: &Program, t: Ty, bound: &str) -> bool {
-    let Ty::Fn(ft) = t else { return false };
-    if !bound.contains('&') || bound.contains('\'') || count(prog, ft.ret, 0) != Some(0) {
-        return false;
-    }
-    let Some((_, inputs, _)) = crate::ast_summary::parse_fn_bound(bound) else { return false };
-    inputs.len() == ft.params.len()
-        && inputs.iter().zip(&ft.params).all(|(input, &t)| match (input, t) {
-            (crate::types::TySyn::Ref(_, _), Ty::Ref(_, referent)) => count(prog, *referent, 0) == Some(0),
-            _ => count(prog, t, 0) == Some(0),
-        })
+const REF_WITH_ELIDED_LIFETIMES: u8 = 2;
+const REF_TO_TYPE_PARAMETER: u8 = 3;
+
+fn type_parameter(syntax: &crate::types::TySyn, generics: &[(String, Vec<String>)]) -> bool {
+    matches!(syntax, crate::types::TySyn::Named(name) if generics.iter().any(|(param, _)| param == name))
 }
 
-const REF_WITH_ELIDED_LIFETIMES: u8 = 2;
+/// Elided input borrows of a callable bound. Lifetimes inside a generic
+/// argument such as `T` in `FnOnce(&mut T)` belong to the argument type.
+fn elided_callable_inputs(prog: &Program, t: Ty, bound: &str, generics: &[(String, Vec<String>)]) -> Option<Vec<usize>> {
+    if !matches!(t, Ty::Fn(_)) || !bound.contains('&') || bound.contains('\'') {
+        return None;
+    }
+    let (_, inputs, _) = crate::ast_summary::parse_fn_bound(bound)?;
+    let mask: Vec<_> = inputs.iter().map(|input| match input {
+        crate::types::TySyn::Ref(_, inner) if type_parameter(inner, generics) => REF_TO_TYPE_PARAMETER,
+        crate::types::TySyn::Ref(..) => 1,
+        _ => 0,
+    }).collect();
+    callable_input_slots(prog, t, &mask)
+}
 
 /// A capture's codes that begin with what its type parameter's callable bound says of a fn pointer given for it
 /// (rg_callable_param_caps): R_FN, the number of the bound's inputs, a byte for each input's reference kind,
@@ -318,21 +323,32 @@ fn cap_split(cs: Option<Vec<u8>>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     }
 }
 
-/// Whether all reference lifetimes in the instantiated function pointer are
-/// bound by the callable signature. An omitted lifetime on a concrete referent
-/// is bound along with the enclosing reference.
-fn fn_binds_inputs(prog: &Program, t: Ty, mask: &[u8]) -> bool {
-    let Ty::Fn(ft) = t else { return false };
-    ft.params.len() == mask.len()
-        && count(prog, ft.ret, 0) == Some(0)
-        && mask.iter().zip(&ft.params).all(|(&m, &t)| match (m, t) {
+/// Locate bound regions within the instantiated pointer's region tree.
+fn callable_input_slots(prog: &Program, t: Ty, mask: &[u8]) -> Option<Vec<usize>> {
+    let Ty::Fn(ft) = t else { return None };
+    if ft.params.len() != mask.len() || count(prog, ft.ret, 0) != Some(0) {
+        return None;
+    }
+    let mut slots = Vec::new();
+    let mut offset = 0;
+    for (&kind, &param) in mask.iter().zip(&ft.params) {
+        let regions = count(prog, param, 0)?;
+        match (kind, param) {
             (REF_WITH_ELIDED_LIFETIMES, Ty::Ref(_, Ty::Struct(sid))) => {
                 let base = prog.base_of(*sid);
-                prog.structs[base as usize].generics.is_empty() && lts_of(prog, base) != 0
+                if !prog.structs[base as usize].generics.is_empty() || lts_of(prog, base) == 0 {
+                    return None;
+                }
+                slots.extend(offset..offset + regions);
             }
-            (1, Ty::Ref(_, referent)) => count(prog, *referent, 0) == Some(0),
-            _ => count(prog, t, 0) == Some(0),
-        })
+            (REF_TO_TYPE_PARAMETER, Ty::Ref(..)) => slots.push(offset),
+            (1, Ty::Ref(..)) if regions == 1 => slots.push(offset),
+            (_, _) if regions == 0 => {}
+            _ => return None,
+        }
+        offset += regions;
+    }
+    Some(slots)
 }
 
 /// How a closure's signature names its regions, while its codes are made
@@ -2737,8 +2753,10 @@ impl Cx<'_> {
         let targs: Vec<Option<RT>> = if generic {
             rg.inst_args.clone().into_iter().enumerate().map(|(i, t)| {
                 let tree = rg.fresh(prog, t)?;
-                if matches!(t, Ty::Fn(_)) && gsig.generics.get(i).is_some_and(|(_, bounds)| bounds.iter().any(|b| elided_callable_inputs(prog, t, b))) {
-                    rg.late_bound.extend(&tree);
+                if matches!(t, Ty::Fn(_)) && let Some((_, bounds)) = gsig.generics.get(i)
+                    && let Some(slots) = bounds.iter().find_map(|b| elided_callable_inputs(prog, t, b, &gsig.generics))
+                {
+                    rg.late_bound.extend(slots.into_iter().map(|i| tree[i]));
                 }
                 Some(tree)
             }).collect()
@@ -4103,21 +4121,19 @@ impl Cx<'_> {
     }
 
     /// A function pointer used for `F: Fn(&T)` must accept a borrow of any duration.
-    pub(crate) fn rg_callable_accepts_any_borrow(&mut self, arg: &Expr, t: Ty, bound: &str) -> bool {
-        if !elided_callable_inputs(self.prog, t, bound) {
-            return true;
-        }
+    pub(crate) fn rg_callable_accepts_any_borrow(&mut self, arg: &Expr, t: Ty, bound: &str, generics: &[(String, Vec<String>)]) -> bool {
+        let Some(slots) = elided_callable_inputs(self.prog, t, bound, generics) else { return true };
         let Some((actual, tree)) = self.rt_expr(arg) else { return true };
         if actual != t {
             return true;
         }
-        if tree.iter().enumerate().any(|(i, v)| {
+        if slots.iter().any(|&i| tree.get(i).is_some_and(|v| {
             if self.rg.late_bound.contains(v) {
-                tree[..i].contains(v)
+                tree[..i].contains(v) || tree[i + 1..].contains(v)
             } else {
                 *v == STATIC || self.rg.univ.iter().any(|(u, _)| u == v) || self.rg.call_lts.contains(v)
             }
-        }) {
+        })) {
             return false;
         }
         // A function item's own lifetime is early-bound when used in an outlives bound.
@@ -6519,8 +6535,10 @@ impl Cx<'_> {
                 m.extend(inputs.iter().map(|t| {
                     use crate::types::TySyn;
                     let TySyn::Ref(_, referent) = t else { return 0 };
+                    if type_parameter(referent, &gsig.generics) {
+                        return REF_TO_TYPE_PARAMETER;
+                    }
                     if let TySyn::Named(name) = referent.as_ref()
-                        && !gsig.generics.iter().any(|(parameter, _)| parameter == name)
                         && !prog.aliases.contains_key(name)
                         && let Some(&sid) = prog.struct_index.get(name)
                         && prog.structs[sid as usize].generics.is_empty()
@@ -6822,29 +6840,42 @@ impl Cx<'_> {
             Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some() => placeholder_static_bound(prog, s),
             _ => false,
         };
+        let bound_slots = mark.as_ref().and_then(|mask| callable_input_slots(prog, t, mask));
+        let bound_input = |rg: &mut RgSt, i| {
+            bound_slots.as_ref().filter(|slots| slots.contains(&i)).map(|_| {
+                let v = rg.var();
+                rg.late_bound.push(v);
+                v
+            })
+        };
         let tr = match codes {
             _ if static_ph && count(prog, t, 0) == Some(1) => Some(vec![STATIC]),
-            // (a fn pointer given for a type parameter whose callable bound binds its inputs' regions: they are the
-            // pointer's own in this instance, whichever instance of the function the record's trees were coded for)
-            _ if mark.as_ref().is_some_and(|m| fn_binds_inputs(prog, t, m)) => self.rg.fresh(prog, t).inspect(|tr| self.rg.late_bound.extend(tr)),
-            // (one of the function's universal regions: that; one of its locals' (not universal there): as above)
+            // Use the recorded lifetimes for the parts of the argument type
+            // that the callable bound did not bind.
             Some(cs) if count(prog, t, 0) == Some(cs.len()) => {
-                let mut binders = vec![];
-                Some(cs.iter().map(|&c| match c {
-                    R_ELIDED => cap(&mut self.rg),
-                    c if c < CAP_BOUND_END => {
-                        if let Some(&(_, v)) = binders.iter().find(|(b, _)| *b == c) {
-                            return v;
-                        }
-                        let v = self.rg.var();
-                        self.rg.late_bound.push(v);
-                        binders.push((c, v));
-                        v
+                let mut binders = Vec::new();
+                Some(cs.iter().enumerate().map(|(i, &c)| {
+                    if let Some(v) = bound_input(&mut self.rg, i) {
+                        return v;
                     }
-                    _ => self.rg.clo_reg(c),
+                    match c {
+                        R_ELIDED => cap(&mut self.rg),
+                        c if c < CAP_BOUND_END => {
+                            if let Some(&(_, v)) = binders.iter().find(|(b, _)| *b == c) {
+                                return v;
+                            }
+                            let v = self.rg.var();
+                            self.rg.late_bound.push(v);
+                            binders.push((c, v));
+                            v
+                        }
+                        _ => self.rg.clo_reg(c),
+                    }
                 }).collect())
             }
-            _ => self.rg.fresh(prog, t).map(|tr| tr.iter().map(|_| cap(&mut self.rg)).collect()),
+            _ => self.rg.fresh(prog, t).map(|tr| {
+                tr.iter().enumerate().map(|(i, _)| bound_input(&mut self.rg, i).unwrap_or_else(|| cap(&mut self.rg))).collect()
+            }),
         };
         if let Some(tr) = tr {
             self.rg.locals.insert(loc, tr);
