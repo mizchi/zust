@@ -20,5 +20,5 @@ rw errors no-op	10.913	2	61c86dbe
 rw errors edit-app	476.152	0.5	61c86dbe
 rw errors edit-type	613.842	0.5	61c86dbe
 rw derive no-op	13.932	2	61c86dbe
-rw derive edit-app	11465.281	0.5	61c86dbe
-rw derive edit-type	10051.663	0.5	61c86dbe
+rw derive edit-app	11396.956	0.5	032d0158
+rw derive edit-type	9996.33	0.5	032d0158
