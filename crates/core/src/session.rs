@@ -1846,7 +1846,7 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, false) {
                 return Err(e);
             }
         }
@@ -3328,7 +3328,25 @@ impl Session {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
-        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() {
+        // For a workspace crate, recover the visibility of competing inherent methods from the combined source.
+        if !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
+            group.iter().any(|&id| prog.sigs[id as usize].impl_trait.is_some() && prog.sigs[id as usize].has_self)
+                && group.iter().any(|&id| {
+                    let sig = &prog.sigs[id as usize];
+                    sig.has_self && sig.impl_trait.is_none()
+                        && prog.item_of[id as usize].is_some_and(|item| (item as usize) < user_src
+                            && src.get(items[item as usize].start..items[item as usize].end)
+                                .is_some_and(|text| !crate::cfg::trim_trivia(text).starts_with("pub ")))
+                })
+        }) {
+            let tokens = crate::lexer::tokenize(own.as_bytes());
+            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, true);
+        }
+        let scoped_methods = fpriv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty());
+        if scoped_methods {
+            prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
+        }
+        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || scoped_methods {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
@@ -8875,7 +8893,7 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
         }
     };
     let mut ambiguous = false;
-    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None);
+    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, false);
     ambiguous
 }
 
@@ -8900,6 +8918,7 @@ fn private_path(
     late: &mut Option<String>,
     entry: Option<&mut bool>,
     unused: Option<&mut Option<String>>,
+    methods_only: bool,
 ) -> Option<String> {
     let b = src.as_bytes();
     let n = toks.len();
@@ -9334,9 +9353,8 @@ fn private_path(
         }
     }
     let priv_on = !hidden_structs.is_empty();
-    // (E0624: the inherent impls of modules other than the crate root that have a member that is not `pub`; the names
-    // trait fns have, whose calls may be the trait's)
-    let (impls, trait_fns) = if mods.len() > 1 && !unknown_mods && src.contains("impl") { impl_members(b, toks, &close, &mods) } else { (vec![], FxSet::default()) };
+    // E0624: the inherent impls of modules other than the crate root that have a private member.
+    let impls = if mods.len() > 1 && (methods_only || !unknown_mods) && src.contains("impl") { impl_members(b, toks, &close, &mods) } else { vec![] };
     let assoc_on = impls.iter().any(|r| r.m != 0 && r.members.iter().any(|x| !matches!(x.2, PVis::Pub | PVis::Crate)));
     // (E0603 of an import: the names imports of modules other than the crate root bind that are not seen everywhere in
     // the crate; E0364 / E0365: whether any import re-exports)
@@ -9424,9 +9442,8 @@ fn private_path(
         }
         amb_names.extend(imps.iter().flatten().map(|x| x.name).filter(|x| !x.is_empty()));
     }
-    // (E0624: each private member of an inherent impl, by its type and name: what it is and the module it is visible
-    // within; a member two impls give different visibilities is left out. The type check's share: by the type's name,
-    // where no other item has it, the fns, not of a name a trait fn has)
+    // E0624: record each inherent member's visibility when its impls agree.
+    // The method probe uses this table for types with unique names.
     let mut assoc: FxMap<(u32, u32, &[u8]), Option<(&'static str, usize)>> = FxMap::default();
     let mut methods: FxMap<String, Vec<(String, u32)>> = FxMap::default();
     if let (true, Some(a)) = (assoc_on, amb.as_mut()) {
@@ -9467,18 +9484,21 @@ fn private_path(
         for (&(m, i, name), v) in &assoc {
             let it = &items[m as usize][i as usize];
             if let Some(("associated function", sc)) = v {
-                if count.get(it.name) == Some(&1) && !trait_fns.contains(name) && *sc != 0 {
+                if count.get(it.name) == Some(&1) && *sc != 0 {
                     methods.entry(String::from_utf8_lossy(it.name).into_owned()).or_default().push((String::from_utf8_lossy(name).into_owned(), *sc as u32));
                 }
             }
         }
     }
-    let assoc_names: FxSet<&[u8]> = assoc.keys().map(|k| k.2).collect();
-    if priv_on || !methods.is_empty() {
-        let mut fp = field_priv(b, toks, &close, &mods, &items, injected);
+    if (!methods_only && priv_on) || !methods.is_empty() {
+        let mut fp = field_priv(b, toks, &close, &mods, &items, injected, !methods_only);
         fp.methods = methods;
         *fpriv = Some(Box::new(fp));
     }
+    if methods_only {
+        return None;
+    }
+    let assoc_names: FxSet<&[u8]> = assoc.keys().map(|k| k.2).collect();
     let amb_msg = |k: usize| Some((k, format!("`{}` is ambiguous (E0659)", String::from_utf8_lossy(t(k)))));
     // (E0433: a path with more leading `super`s than its module has parents: "too many leading `super` keywords within
     // `crate::outer::inner`", at the first one past the crate root)
@@ -9968,12 +9988,11 @@ struct ImplRec<'a> {
     members: Vec<(usize, &'static str, PVis<'a>)>,
 }
 
-/// The inherent impls in each module's own text (in its fn bodies too: a block is no module), and the names of the fns
-/// of traits and trait impls
-fn impl_members<'a>(b: &'a [u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(usize, usize, usize)]) -> (Vec<ImplRec<'a>>, FxSet<&'a [u8]>) {
+/// The inherent impls in each module's own text, including impls inside function bodies.
+fn impl_members<'a>(b: &'a [u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(usize, usize, usize)]) -> Vec<ImplRec<'a>> {
     let t = |k: usize| -> &'a [u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
     let is_id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
-    let (mut out, mut trait_fns): (Vec<ImplRec<'a>>, FxSet<&'a [u8]>) = (vec![], FxSet::default());
+    let mut out = Vec::new();
     for (m, &(lo, hi, _)) in mods.iter().enumerate() {
         let mut kids: Vec<(usize, usize)> = mods.iter().filter(|x| x.2 == m && x.0 > 0).map(|x| (x.0, x.1)).collect();
         kids.sort_unstable();
@@ -10043,6 +10062,10 @@ fn impl_members<'a>(b: &'a [u8], toks: &[(u8, usize, usize)], close: &[usize], m
                 k = j + 1;
                 continue;
             };
+            if is_trait || for_ {
+                k = e + 1;
+                continue;
+            }
             let mut rec = ImplRec { m, self_path: path, members: vec![] };
             let mut x = j + 1;
             while x < e {
@@ -10074,13 +10097,7 @@ fn impl_members<'a>(b: &'a [u8], toks: &[(u8, usize, usize)], close: &[usize], m
                     _ => None,
                 };
                 if let Some((nt, kind)) = item {
-                    if is_trait || for_ {
-                        if kind == "associated function" {
-                            trait_fns.insert(t(nt));
-                        }
-                    } else {
-                        rec.members.push((nt, kind, vis));
-                    }
+                    rec.members.push((nt, kind, vis));
                 }
                 // (to the member's end: its `;` or its body)
                 while x < e && t(x) != b";" {
@@ -10095,19 +10112,19 @@ fn impl_members<'a>(b: &'a [u8], toks: &[(u8, usize, usize)], close: &[usize], m
                 }
                 x += 1;
             }
-            if is_impl && !for_ && !rec.members.is_empty() {
+            if !rec.members.is_empty() {
                 out.push(rec);
             }
             k = e + 1;
         }
     }
-    (out, trait_fns)
+    out
 }
 
 /// For E0616: the modules by their lines, and the fields of the structs and unions of modules other than the crate
 /// root that are not `pub`, with the module each is visible within. Only a name no other item of the program has: the
 /// type check knows a struct by its name, which the flattening of modules keeps where it is the only one
-fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(usize, usize, usize)], items: &[Vec<PItem>], injected: bool) -> crate::program::FieldPriv {
+fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(usize, usize, usize)], items: &[Vec<PItem>], injected: bool, include_fields: bool) -> crate::program::FieldPriv {
     // (the lines of the modules' braces, counted in one pass over the text up to the last)
     let mut offs: Vec<usize> = mods.iter().skip(1).flat_map(|&(lo, hi, _)| [lo.saturating_sub(1), hi]).map(|k| toks.get(k).map_or(b.len(), |x| x.1)).collect();
     offs.sort_unstable();
@@ -10123,6 +10140,9 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
     let mut fp = crate::program::FieldPriv::default();
     for (m, &(lo, hi, parent)) in mods.iter().enumerate() {
         fp.mods.push(if m == 0 { (0, u32::MAX, 0) } else { (line(lo.saturating_sub(1)), line(hi), parent as u32) });
+    }
+    if !include_fields {
+        return fp;
     }
     let mut count: FxMap<&[u8], u32> = FxMap::default();
     for it in items.iter().flatten() {
