@@ -5723,6 +5723,11 @@ impl Cx<'_> {
             // (a range written as a value, `V::from(1..=n)` / `(1..).into()`: the prelude's range of its endpoints'
             // type, unsuffixed literals a usize, as an overload's parameter is picked by it)
             Expr::Range(..) => self.own_range_index_key(e),
+            Expr::MethodCall(receiver, method, generics, args, _)
+                if method == "into" && generics.is_empty() && args.is_empty() =>
+            {
+                self.projected_into_result(receiver)
+            }
             // (`(&raw mut s).drop_in_place()`: a raw pointer to what the place is)
             Expr::RawRef(m, x) => Some(Ty::Ptr(*m, intern(self.peek(x)?))),
             // (a float's const of a trait of the program's, `f64::EXP_OFFSET` (zmij's FloatTraits, an i32): as declared,

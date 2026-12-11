@@ -785,6 +785,16 @@ impl Cx<'_> {
         r?;
         if concrete_pattern {
             self.record_concrete_pattern();
+        } else if let Pat::TupleStruct(path, fields) = &**lpat
+            && path.segs.last().is_some_and(|segment| segment.name == "Some")
+            && let [Pat::Ident(false, _, name, None)] = fields.as_slice()
+            && let Some(Ty::Struct(option)) = self.gen_ty(lexpr, 0)
+            && self.std_struct_name(option) == "Option"
+            && let [payload] = self.prog.structs[option as usize].args.as_slice()
+            && self.prog.has_param(*payload)
+            && let Some((_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().find(|(bound, _, _)| bound == name))
+        {
+            self.gen_lets.push((*location, *payload));
         }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
