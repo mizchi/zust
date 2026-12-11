@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-11 20:04 UTC on `23da91a`: 249 of 273 crates build (92.4% of their downloads); 315 errors in 24 packages.
+Survey of 2026-12-11 20:32 UTC on `08e8531`: 249 of 273 crates build (92.4% of their downloads); 313 errors in 24 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -45,8 +45,8 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 1 | value paths zustc cannot resolve |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
-| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
+| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
