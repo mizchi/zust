@@ -247,7 +247,10 @@ impl Checker<'_> {
                 .or_else(|| sig.recv_ty.as_ref().and_then(|ty| self.ty(ty)))
                 .or_else(|| sig.params.iter().find_map(|(_, ty)| self.ty(ty)))
                 .or_else(|| sig.ret.as_ref().and_then(|ty| self.ty(ty)))
-                .or_else(|| self.block(body.as_ref().filter(|_| generic_body)?)),
+                .or_else(|| {
+                    let body = body.as_ref().filter(|_| generic_body)?;
+                    self.block(body).or_else(|| self.repeat_copy(sig, body))
+                }),
             Struct(_, g, fields) | Union(_, g, fields) => self.generics(g).or_else(|| self.fields(fields)),
             Enum(_, g, variants) => self.generics(g)
                 .or_else(|| variants.iter().find_map(|(_, fields, _)| self.fields(fields))),
@@ -260,6 +263,76 @@ impl Checker<'_> {
             Static(_, _, ty, _) => self.ty(ty),
             _ => None,
         }
+    }
+
+    /// Check repeat operands before a const parameter is replaced by a specific length.
+    fn repeat_copy(&self, sig: &parse::FnSig, body: &Block) -> Option<Error> {
+        if !self.params.values().any(|ty| *ty == Ty::Usize) || self.prog.tdb.user.contains("Copy") {
+            return None;
+        }
+        fn name(path: &Path) -> Option<&str> {
+            let [segment] = path.segs.as_slice() else { return None };
+            (!path.global && segment.args.is_empty() && segment.fn_args.is_none()).then_some(segment.name.as_str())
+        }
+        fn path(expr: &Expr) -> Option<&Path> {
+            match expr {
+                Expr::Path(None, path) => Some(path),
+                Expr::Paren(inner) => path(inner),
+                _ => None,
+            }
+        }
+        let operands: FxMap<_, _> = sig.params.iter().filter_map(|(pattern, ty)| {
+            let (parse::Pat::Ident(_, _, binding, _), ParsedTy::Path(None, ty)) = (pattern, ty) else { return None };
+            let ty = name(ty)?;
+            let declared = sig.generics.params.iter().find_map(|param| match param {
+                GParam::Ty(param, bounds, _) if param == ty => Some(bounds.as_slice()),
+                _ => None,
+            })?;
+            let mut bounds = crate::ast_summary::bound_names(declared).ok()?;
+            for (subject, predicates) in &sig.generics.preds {
+                if matches!(subject, ParsedTy::Path(None, subject) if name(subject) == Some(ty)) {
+                    bounds.extend(crate::ast_summary::bound_names(predicates).ok()?);
+                }
+            }
+            if bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Copy"], true, 0))
+                || crate::ast_closure::block_binds_name(body, binding)
+            {
+                return None;
+            }
+            Some((binding.as_str(), ty))
+        }).collect();
+        if operands.is_empty() {
+            return None;
+        }
+        fn walk(
+            expr: &Expr, body: &Block, consts: &FxMap<&str, Ty>, operands: &FxMap<&str, &str>,
+        ) -> Option<Error> {
+            if let Expr::Repeat(operand, length) = expr {
+                let length = match &**length {
+                    Expr::Block(None, false, block) if let [Stmt::Expr(value, false)] = block.stmts.as_slice() => value,
+                    length => length,
+                };
+                if let Some(count) = path(length).and_then(name)
+                    && consts.get(count) == Some(&Ty::Usize)
+                    && let Some(operand) = path(operand)
+                    && let Some(ty) = name(operand).and_then(|operand| operands.get(operand))
+                    && !crate::ast_closure::block_binds_name(body, count)
+                {
+                    return Some((operand.pos, format!("the trait bound `{ty}: Copy` is not satisfied (E0277)")));
+                }
+            }
+            let mut error = None;
+            crate::ast_closure::each_child_pub(expr, &mut |child| {
+                if error.is_none() {
+                    error = walk(child, body, consts, operands);
+                }
+            });
+            error
+        }
+        body.stmts.iter().find_map(|stmt| match stmt {
+            Stmt::Let(_, _, Some(value), _, _) | Stmt::Expr(value, _) => walk(value, body, &self.params, &operands),
+            _ => None,
+        })
     }
 
     fn block(&self, block: &Block) -> Option<Error> {

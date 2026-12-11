@@ -126,9 +126,12 @@ pub fn borrow_error(e: &str) -> bool {
 }
 
 const RIGID_ASSOC_MISMATCH: &str = "(E0308, solved)";
-const RIGID_COMPARISON: &str = "(E0369, solved)";
+const RIGID_OPERATOR: &str = "(E0369, solved)";
 const RIGID_METHOD_BOUND: &str = "(E0599, solved)";
+const RIGID_METHOD_AMBIGUITY: &str = "(E0034, solved)";
+const RIGID_CALLABLE: &str = "(E0618, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
+const RIGID_REPEAT_BOUND: &str = "(E0277, repeat operand bound)";
 const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, solved)";
 
 /// borrow_error, and the borrow check's other errors: a use of what is not initialized (E0381), a temporary freed while
@@ -1142,7 +1145,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || concrete_mismatch
                 || recheck_static == Some(false) && e.ends_with(RIGID_ASSOC_MISMATCH)
                 || e.contains(RIGID_UFCS_BOUND)
+                || e.ends_with(RIGID_REPEAT_BOUND)
                 || e.contains(RIGID_METHOD_BOUND)
+                || e.contains(RIGID_METHOD_AMBIGUITY)
+                || e.contains(RIGID_OPERATOR)
+                || e.contains(RIGID_CALLABLE)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
                 || e.ends_with("(E0512)")
         };
@@ -1167,7 +1174,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             if e.ends_with(UNSIZED_ASSOC_LOCAL) {
                 return Err(e.replace(crate::traits::SOLVED_NO, "(E0277)"));
             }
-            return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)"));
+            return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
+                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
         }
         let b = cx.b;
         return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
@@ -1269,8 +1277,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let solved = |e: &str| e.contains(crate::traits::SOLVED_NO)
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
         || e.contains(RIGID_ASSOC_MISMATCH)
-        || e.contains(RIGID_COMPARISON)
+        || e.contains(RIGID_OPERATOR)
+        || e.contains(RIGID_CALLABLE)
         || e.contains(RIGID_METHOD_BOUND)
+        || e.contains(RIGID_METHOD_AMBIGUITY)
+        || e.ends_with(RIGID_REPEAT_BOUND)
         || e.contains(RIGID_UFCS_BOUND);
     if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
         if regionck::debug() {
@@ -1286,8 +1297,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         e.replace(crate::traits::SOLVED_NO, "(E0277)")
             .replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)")
             .replace(RIGID_ASSOC_MISMATCH, "(E0308)")
-            .replace(RIGID_COMPARISON, "(E0369)")
+            .replace(RIGID_OPERATOR, "(E0369)")
+            .replace(RIGID_CALLABLE, "(E0618)")
             .replace(RIGID_METHOD_BOUND, "(E0599)")
+            .replace(RIGID_METHOD_AMBIGUITY, "(E0034)")
+            .replace(RIGID_REPEAT_BOUND, "(E0277)")
             .replace(RIGID_UFCS_BOUND, "(E0277)")
     } else {
         e
@@ -4842,6 +4856,8 @@ impl Cx<'_> {
                     } else {
                         // (`let _: [(); 0] = [];`: an array literal takes its element type from it, holes and all)
                         let exp = match ann {
+                            Some(a @ Ty::Array(_, n)) if n < crate::types::CONST_LEN_BASE
+                                && matches!(strip_paren(init), Expr::Repeat(_, length) if crate::ast_types::infer_array_len(length)) => Some(a),
                             Some(a) if matches!(strip_paren(init), Expr::Array(_) | Expr::Repeat(..)) => Some(a).filter(|&a| !has_hole(self.prog, a)),
                             _ => full,
                         };
@@ -6389,6 +6405,17 @@ impl Cx<'_> {
         let g = self.b.symbol(&sym_name('v', i));
         self.b.ins().symbol_value(PTR, g)
     }
+}
+
+/// Trait declarations for a method provided by the receiver's declared bounds.
+pub fn bound_method_candidates<'a>(
+    prog: &'a Program, bounds: &'a [String], method: &str,
+) -> impl Iterator<Item = (u32, &'a str)> + 'a {
+    prog.fns_named(method).into_iter().flatten().filter_map(move |&id| {
+        let sig = &prog.sigs[id as usize];
+        let owner = sig.trait_of.as_deref().filter(|_| sig.has_self)?;
+        bounds.iter().any(|bound| prog.bound_implies(bound, &[owner], false, 0)).then_some((id, owner))
+    })
 }
 
 /// Parameters declared as type parameters, including argument-position `impl Trait`.

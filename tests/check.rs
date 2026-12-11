@@ -2,6 +2,66 @@
 use zustc::{Options, Session};
 
 #[test]
+fn fn_trait_bounds_check_function_item_signatures() {
+    let declarations = r##"
+extern "C" fn foreign() {}
+unsafe fn unchecked() {}
+extern "Rust" fn rust() {}
+extern r#"Rust"# fn raw_rust() {}
+extern "R\x75st" fn escaped_rust() {}
+fn by_value<F: FnOnce()>(_: F) {}
+fn by_reference<F: Fn()>(_: &F) {}
+fn by_mut_reference<F: FnMut()>(_: &mut F) {}
+"##;
+    for (expression, item) in [
+        ("by_value(foreign)", "foreign"),
+        ("by_reference(&foreign)", "foreign"),
+        ("by_mut_reference(&mut foreign)", "foreign"),
+        ("by_value(unchecked)", "unchecked"),
+    ] {
+        let source = format!("{declarations}fn main() {{\n    {expression};\n}}");
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+        assert!(diagnostics.iter().any(|error| error.line == 11 && error.msg.contains(item) && error.msg.contains("E0277")), "{diagnostics:?}");
+    }
+    let valid = format!("{declarations}fn main() {{ by_value(rust); by_value(raw_rust); by_value(escaped_rust); by_value(|| unsafe {{ unchecked() }}); }}");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn calls_through_type_parameters_require_callable_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "fn invoke<F CALLABLE>(f: F) { f(); }\nfn main() { invoke(|| {}); }";
+    let errors = check(&source.replace(" CALLABLE", ""));
+    assert!(errors.iter().any(|error| error.line == 1 && error.msg.contains("expected function, found `F`") && error.msg.contains("E0618")), "{errors:?}");
+
+    for valid in [
+        source.replace("CALLABLE", ": FnOnce()"),
+        "fn invoke<F>(f: F) { let f = || {}; f(); }\nfn main() { invoke(0); }".to_string(),
+        "fn invoke<F: std::ops::Deref<Target = fn()>>(f: F) { f(); }\nfn main() {}".to_string(),
+    ] {
+        let errors = check(&valid);
+        assert!(errors.is_empty(), "{valid}\n{errors:?}");
+    }
+
+    let errors = check("struct Unit;\nfn main() { Unit(); }");
+    assert!(errors.iter().any(|error| error.line == 2 && error.msg.contains("unit struct `Unit`") && error.msg.contains("E0618")), "{errors:?}");
+    let errors = check("struct EmptyTuple();\nfn main() { EmptyTuple(); }");
+    assert!(errors.is_empty(), "{errors:?}");
+    let deref = r#"
+fn target() -> u32 { 42 }
+struct Unit;
+impl std::ops::Deref for Unit {
+    type Target = fn() -> u32;
+    fn deref(&self) -> &Self::Target { &(target as fn() -> u32) }
+}
+fn main() { let _: u32 = Unit(); }
+"#;
+    let errors = check(deref);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn constant_initializers_preserve_unsafe_call_errors() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let source = "const unsafe fn flip(x: u32) -> u32 { !x }\nconst VALUE: u32 = {\n    flip(1)\n};\nfn main() {}";
@@ -13,6 +73,32 @@ fn constant_initializers_preserve_unsafe_call_errors() {
     let allowed = source.replace("flip(1)", "unsafe { flip(1) }");
     let diagnostics = session.check(&allowed);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn wrapped_raw_pointer_casts_preserve_the_metadata_kind() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "trait Super {}\ntrait Sub: Super {}\nstruct Wrap<T: ?Sized>(T);\nstruct Other<T: ?Sized>(T);\n";
+    for valid in [
+        "fn cast(p: *const Wrap<dyn Super + Send>) -> *const Other<dyn Super> { p as _ }",
+        "fn cast(p: *const Wrap<dyn Sub>) -> *const Wrap<dyn Super> { p as _ }",
+        "fn cast(p: *const Wrap<str>) -> *const Other<[u8]> { p as _ }",
+    ] {
+        let errors = check(&format!("{declarations}{valid}\nfn main() {{}}"));
+        assert!(errors.is_empty(), "{valid}\n{errors:?}");
+    }
+    for invalid in [
+        "fn cast(p: *const dyn Sub) -> *const Wrap<dyn Super> { p as _ }",
+        "fn cast(p: *const Wrap<dyn Sub>) -> *const Other<dyn Super> { p as _ }",
+        "fn cast(p: *const Wrap<[u8]>) -> *const Other<dyn Super> { p as _ }",
+        "const _: *const Wrap<[u8]> = &[] as *const Wrap<[u8]>;",
+    ] {
+        let errors = check(&format!("{declarations}{invalid}\nfn main() {{}}"));
+        assert!(errors.iter().any(|error| error.line == 5 && error.msg.contains("E0606")), "{invalid}\n{errors:?}");
+    }
+    let constant = "impl Super for () {}\nconst P: *const (dyn Super + Send) = &();\nconst _: *const Wrap<dyn Send> = P as _;";
+    let errors = check(&format!("{declarations}{constant}\nfn main() {{}}"));
+    assert!(errors.iter().any(|error| error.line == 7 && error.msg.contains("E0606")), "{errors:?}");
 }
 
 #[test]
@@ -152,6 +238,107 @@ fn extern_block_safety_respects_edition_and_lint_scope() {
 }
 
 #[test]
+fn associated_calls_report_ambiguity_between_trait_impls() {
+    let source = r#"struct S;
+trait A { fn get(); }
+trait B { fn get(); }
+impl A for S { fn get() {} }
+impl B for S { fn get() {} }
+fn main() { S::get(); }"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 6 && d.msg.contains("E0034")), "{errors:?}");
+    for call in ["<S as A>::get()", "<S as B>::get()"] {
+        let errors = check(&source.replace("S::get()", call));
+        assert!(errors.is_empty(), "{call}: {errors:?}");
+    }
+    let inherent = source.replace("fn main()", "impl S { fn get() {} } fn main()");
+    assert!(check(&inherent).is_empty());
+    let variant = source.replace("struct S;", "enum S { Get(u8) }")
+        .replace("get", "Get")
+        .replace("S::Get();", "let _: S = S::Get(1);");
+    let errors = check(&variant);
+    assert!(errors.is_empty(), "{errors:?}");
+    let hidden = r#"struct S;
+trait Outer { fn pick() -> u16; }
+impl Outer for S { fn pick() -> u16 { 16 } }
+const _: () = {
+    trait Inner { fn pick() -> u8; }
+    impl Inner for S { fn pick() -> u8 { 8 } }
+};
+fn main() { let _: u16 = S::pick(); }"#;
+    let errors = check(hidden);
+    assert!(errors.is_empty(), "{errors:?}");
+    let hidden_in_function = hidden.replace("const _: () = {", "fn block() {").replace("};", "}");
+    let errors = check(&hidden_in_function);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn trait_object_calls_report_ambiguity_with_an_inherent_method() {
+    let source = r#"trait T { fn get(&self); }
+impl dyn T + '_ { fn get(&self) {} }
+impl T for i32 { fn get(&self) {} }
+fn main() { let x: &dyn T = &0; x.get(); }"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 4 && d.msg.contains("E0034")), "{errors:?}");
+    let errors = check(&source.replace("x.get()", "T::get(x)"));
+    assert!(errors.is_empty(), "{errors:?}");
+    let private = r#"mod api {
+    pub trait T { fn get(&self); }
+    impl dyn T { fn get(&self) {} }
+}
+fn call(x: &dyn api::T) { x.get(); }
+fn main() {}"#;
+    let errors = check(private);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn generic_receiver_reports_ambiguity_from_its_supertraits() {
+    let source = r#"trait A { fn get(&self); }
+trait B: A { fn get(&self); }
+fn call<T: B>(value: &T) { value.get(); }
+fn main() {}"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("E0034")), "{errors:?}");
+    let concrete = source.replace("fn main() {}", "impl A for u8 { fn get(&self) {} } impl B for u8 { fn get(&self) {} } fn main() { call(&0u8); }");
+    let errors = check(&concrete);
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("E0034")), "{errors:?}");
+    let inherited = source.replace("trait B: A { fn get(&self); }", "trait B: A {} trait C: A {}")
+        .replace("T: B>", "T: B + C>");
+    assert!(check(&inherited).is_empty());
+    let errors = check(&source.replace("value.get()", "B::get(value)"));
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replacen("get(&self)", "get(&mut self)", 1));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn generic_operators_require_bounds_even_when_a_concrete_call_works() {
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    for source in [
+        "fn add<T>(value: T) -> T { value + 1 }\nfn main() { add(0i32); }",
+        "fn multiply<T>(value: &T) -> f64 { value * 2.0 }\nfn main() { multiply(&1.0f64); }",
+        "struct Pair<T>(T);\nfn compare<T>(a: Pair<T>, b: Pair<T>) -> bool { a == b }\nfn main() {}",
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|error| error.msg.ends_with("(E0369)")), "{source}\n{errors:?}");
+    }
+    for source in [
+        "fn add<T: std::ops::Add<i32, Output = T>>(value: T) -> T { value + 1 }\nfn main() { add(0i32); }",
+        "fn multiply<T>(value: &T) -> f64 where for<'a> &'a T: std::ops::Mul<f64, Output = f64> { value * 2.0 }\nfn main() { multiply(&1.0f64); }",
+        "#[derive(PartialEq)] struct Pair<T>(T);\nfn compare<T: PartialEq>(a: Pair<T>, b: Pair<T>) -> bool { a == b }\nfn main() {}",
+        "struct Pair<T>(T);\nfn compare<T>(a: Pair<T>, b: Pair<T>) -> bool where Pair<T>: PartialEq { a == b }\nfn main() {}",
+    ] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
+
+#[test]
 fn generic_ordering_uses_the_rhs_from_its_bound() {
     let source = r#"use std::cmp::Ordering;
 struct Score(i32);
@@ -170,6 +357,115 @@ fn main() {}
     let rejected = check("true");
     assert_eq!(rejected.len(), 1, "{rejected:?}");
     assert!(rejected[0].msg.contains("found `bool`"), "{rejected:?}");
+}
+
+#[test]
+fn default_method_requires_an_impl_for_its_inferred_trait_arguments() {
+    let source = r#"trait Choose<T> { fn choose<M>(&self, value: T, _marker: M) -> T { value } }
+struct Choice;
+impl Choose<u8> for Choice {}
+impl Choose<u16> for Choice {}
+fn main() { let choice = Choice; choice.choose(VALUE, true); }"#;
+    let check = |value| Session::new(Options::default()).check(&source.replace("VALUE", value));
+    for (value, trait_arg) in [("1usize", "usize"), ("1i32", "i32"), ("1", "i32")] {
+        let errors = check(value);
+        let goal = format!("Choice: Choose<{trait_arg}>");
+        assert!(errors.iter().any(|error| error.line == 5 && error.msg.contains(&goal) && error.msg.contains("E0277")), "{value}: {errors:?}");
+    }
+    for value in ["1u8", "1u16"] {
+        let errors = check(value);
+        assert!(errors.is_empty(), "{value}: {errors:?}");
+    }
+    let expected = source.replace("choice.choose(VALUE, true);", "let _: u16 = choice.choose(1, true);");
+    let errors = Session::new(Options::default()).check(&expected);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn standard_operator_impl_requires_a_local_type() {
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let nonlocal = r#"struct Local;
+impl std::ops::AddAssign<[Local; 1]> for &[u8] {
+    fn add_assign(&mut self, _rhs: [Local; 1]) {}
+}
+fn main() {}"#;
+    let errors = check(nonlocal);
+    assert!(errors.iter().any(|error| error.line == 2 && error.msg.contains("E0117")), "{errors:?}");
+
+    let local = r#"struct Local;
+impl std::ops::Add<Local> for u8 {
+    type Output = u8;
+    fn add(self, _rhs: Local) -> Self::Output { self }
+}
+impl std::ops::Neg for &Local {
+    type Output = i32;
+    fn neg(self) -> Self::Output { 0 }
+}
+fn main() {}"#;
+    let errors = check(local);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn concrete_impl_projection_requires_its_trait_arguments() {
+    let source = r#"trait Project<A = u8> { type Item; }
+trait Uses<T> {}
+struct Subject;
+struct Owner;
+impl Project for Subject { type Item = bool; }
+impl Uses<<Subject as Project<u16>>::Item> for Owner {}
+fn main() {}"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 6 && d.msg.contains("Subject: Project<u16>")
+        && d.msg.contains("E0277")), "{errors:?}");
+    for projection in ["Project<u8>", "Project"] {
+        let errors = check(&source.replace("Project<u16>", projection));
+        assert!(errors.is_empty(), "{projection}: {errors:?}");
+    }
+}
+
+#[test]
+fn coherence_normalizes_projected_trait_arguments_after_matching() {
+    let source = r#"trait Map<R> { type Output; }
+trait Target<R, V> {}
+struct S;
+impl Map<u8> for S { type Output = u16; }
+impl Map<u16> for S { type Output = u32; }
+impl Target<u8, u16> for S {}
+impl<T: Map<R>, R> Target<R, PROJECTED> for T {}
+fn main() {}"#;
+    for projection in ["T::Output", "<T as Map<R>>::Output"] {
+        let source = source.replace("PROJECTED", projection);
+        let check = |s: &str| Session::new(Options::default()).check(s);
+        let errors = check(&source);
+        assert!(errors.iter().any(|d| d.line == 7 && d.msg.contains("E0119")), "{projection}: {errors:?}");
+        let disjoint = source.replace("impl Target<u8, u16>", "impl Target<u16, u16>");
+        let errors = check(&disjoint);
+        assert!(errors.is_empty(), "{projection}: {errors:?}");
+    }
+}
+
+#[test]
+fn coherence_distinguishes_projected_arguments_on_the_same_nominal_type() {
+    let source = r#"trait Map<R> { type Output; }
+trait Target<R, V> {}
+struct S;
+struct Wrapper<T>(T);
+impl Map<u8> for S { type Output = u16; }
+impl Map<u16> for S { type Output = u32; }
+impl Target<u8, u16> for Wrapper<S> {}
+impl<T: Map<R>, R> Target<R, PROJECTED> for Wrapper<T> {}
+fn main() {}"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    for projection in ["T::Output", "<T as Map<R>>::Output"] {
+        let source = source.replace("PROJECTED", projection);
+        let errors = check(&source);
+        assert!(errors.iter().any(|d| d.line == 8 && d.msg.contains("E0119")), "{projection}: {errors:?}");
+        let disjoint = source.replace("impl Target<u8, u16>", "impl Target<u16, u16>");
+        let errors = check(&disjoint);
+        assert!(errors.is_empty(), "{projection}: {errors:?}");
+    }
 }
 
 #[test]
@@ -195,6 +491,32 @@ fn main() {}
     let errors = Session::new(Options::default()).check(&source.replace("INPUT", "Error"));
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].msg.contains("E0207"), "{errors:?}");
+}
+
+#[test]
+fn dyn_associated_type_requires_its_lifetime_to_constrain_the_impl() {
+    let source = r#"trait Out { type Item: ?Sized; }
+struct Subject;
+impl<'a> Out for Subject { type Item = dyn std::fmt::Debug + 'a; }
+fn main() {}
+"#;
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(source);
+    assert!(errors.iter().any(|error| error.line == 3 && error.msg.contains("E0207")), "{errors:?}");
+
+    let constrained = source.replace("struct Subject;", "struct Subject<'a>(&'a u8);")
+        .replace("Out for Subject", "Out for Subject<'a>");
+    let errors = check(&constrained);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let higher_ranked = source.replace("dyn std::fmt::Debug + 'a", "dyn for<'b> Fn(&'b u8)");
+    let errors = check(&higher_ranked);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let erased = source.replace("struct Subject;", "type Ignore<'a> = (); struct Subject;")
+        .replace("dyn std::fmt::Debug + 'a", "dyn Fn(Ignore<'a>)");
+    let errors = check(&erased);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -552,6 +874,25 @@ fn well_formed_trait_bounds_check_type_arguments() {
     let errors = check(&source.replace("PartialEq + Eq", "PartialEq"));
     assert!(errors.iter().any(|error| error.line == 3 && error.msg.contains("T: Eq") && error.msg.contains("E0277")), "{errors:?}");
     let errors = check(&source.replace("Caller: Eq", "Caller"));
+    assert!(errors.iter().any(|error| error.line == 4 && error.msg.contains("Self: Eq") && error.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
+fn trait_method_types_check_their_type_argument_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "struct NeedsEq<T: Eq + ?Sized>(Box<T>);\n\
+                  trait Key: Eq {}\n\
+                  trait Caller OWNER_BOUND {\n\
+                      fn call(&self, _: &NeedsEq<Self>) METHOD_BOUND {}\n\
+                  }\n\
+                  fn main() {}\n";
+    let signature = |owner, method| source.replace("OWNER_BOUND", owner).replace("METHOD_BOUND", method);
+    for valid in [signature("where Self: Key", ""), signature(": Eq", ""), signature("", "where Self: Eq")] {
+        let errors = check(&valid);
+        assert!(errors.is_empty(), "{valid}\n{errors:?}");
+    }
+    let invalid = signature("", "");
+    let errors = check(&invalid);
     assert!(errors.iter().any(|error| error.line == 4 && error.msg.contains("Self: Eq") && error.msg.contains("E0277")), "{errors:?}");
 }
 
@@ -1337,6 +1678,30 @@ fn main() {}
 }
 
 #[test]
+fn anonymous_constants_require_a_nongeneric_self_type() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for case in [
+        "struct Value<T>(T);\nimpl<T> Value<T> { const N: usize = 1; fn f() -> [u8; Self::N] { [0] } }",
+        "struct Value<'a>(&'a u8);\nimpl<'a> Value<'a> { const N: usize = 1; fn f() -> [u8; Self::N] { [0] } }",
+        "struct Value<'a>(&'a u8);\nimpl Value<'_> { const N: usize = 1; fn f() -> [u8; Self::N] { [0] } }",
+        "struct Value<'a>(&'a u8, [u8; Self::N]);\nimpl<'a> Value<'a> { const N: usize = 1; }",
+        "struct Value<T>(T);\nimpl<T> Value<T> { fn f() { let _: [u8; std::mem::size_of::<Self>()]; } }",
+    ] {
+        let diagnostics = check(&format!("{case}\nfn main() {{}}"));
+        assert!(diagnostics.iter().any(|error| error.msg.contains("generic `Self` types")), "{case}\n{diagnostics:?}");
+    }
+    for case in [
+        "struct Value<T>(T);\nimpl Value<u8> { fn f() { let _: [u8; std::mem::size_of::<Self>()] = [0]; } }",
+        "struct Value<'a>(&'a u8);\nimpl Value<'static> { const N: usize = 1; fn f() -> [u8; Self::N] { [0] } }",
+        "struct Value<'a>(&'a u8);\nimpl<'a> Value<'a> { const N: usize = 1; fn f() { let _ = [0; Self::N]; } }",
+        "trait Value<T> { const N: usize; type Array; }\nimpl<T> Value<T> for u8 { const N: usize = 1; type Array = [u8; Self::N]; }",
+    ] {
+        let diagnostics = check(&format!("{case}\nfn main() {{}}"));
+        assert!(diagnostics.is_empty(), "{case}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn stable_const_arguments_require_standalone_parameters() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let valid = r#"
@@ -1544,8 +1909,29 @@ fn repeat_needs_copy_and_marker_supertraits() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let src = "trait Num: Copy {}\nfn ok<T: Num>(x: T) -> [T; 3] { [x; 3] }\nfn ok2<T: Copy, const N: usize>(x: T) -> [T; N] { [x; N] }\nfn g<T, const N: usize>(x: T) -> [T; N] {\n    [x; N]\n}\nfn h<T>(x: T) -> [T; 3] {\n    [x; 3]\n}\nfn main() {}\ntrait Dup: Clone {}\nfn dup<T: Dup>(x: &T) -> T { x.clone() }\ntrait Cp: Copy {}\nfn dup2<T: Cp>(x: &T) -> T { x.clone() }\n";
     let d = s.check(src);
-    assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![8], "{d:?}");
+    assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![5], "{d:?}");
     assert!(d[0].msg.contains("the trait bound `T: Copy` is not satisfied"), "{d:?}");
+    let literal_length = "fn repeat<T>(x: T) -> [T; 3] {\n    [x; 3]\n}\nfn main() {}";
+    assert!(s.check(literal_length).iter().any(|d| d.line == 2 && d.msg.contains("`T: Copy`")), "{literal_length}");
+    let block_length = "fn repeat<T, const N: usize>(x: T) -> [T; N] {\n    [x; { N }]\n}\nfn main() {}";
+    assert!(s.check(block_length).iter().any(|d| d.line == 2 && d.msg.contains("`T: Copy`")), "{block_length}");
+}
+
+#[test]
+fn zero_repeat_of_never_constants_does_not_diverge() {
+    let cases = [
+        "fn f() -> u32 { [const { panic!() } as !; 0]; }",
+        "fn f() -> u32 { let _: [_; 0] = [const { panic!() } as !; _]; }",
+        "struct Error;\nimpl Error { const VALUE: ! = panic!(); }\nfn f() -> u32 { [Error::VALUE; 0]; }",
+    ];
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for body in cases {
+        let diagnostics = check(&format!("{body}\nfn main() {{}}"));
+        assert!(diagnostics.iter().any(|error| error.msg.contains("expected `u32`, found `()`")), "{body}\n{diagnostics:?}");
+    }
+    let invalid = "fn main() { let _ = [const { missing } as !; 0]; }";
+    let diagnostics = check(invalid);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("cannot find") && error.msg.contains("missing")), "{diagnostics:?}");
 }
 
 /// Review of #68: a supertrait chain gives no Copy it does not have, and its equation however deep it is (or in a
@@ -1937,6 +2323,39 @@ fn opaque_arguments_keep_their_relaxed_sized_bound() {
     }
     let source = r#"fn by_ref(_: &impl ?Sized) {} fn b<T: ?Sized>(v: &T) { by_ref(v); } fn main() { by_ref("abc"); }"#;
     let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn associated_types_in_variant_constructors_can_stay_abstract() {
+    let source = r#"
+trait Pair {
+    type First;
+    type Second;
+    fn split(self) -> (Self::First, Self::Second);
+}
+
+type First<P> = <P as Pair>::First;
+type Second<P> = <P as Pair>::Second;
+
+struct Pairs<I> { iter: I }
+
+impl<I> Pairs<I>
+where
+    I: Iterator,
+    I::Item: Pair,
+{
+    fn next_pair(&mut self) -> Option<(First<I::Item>, Second<I::Item>)> {
+        match self.iter.next() {
+            Some(kv) => Some(Pair::split(kv)),
+            None => None,
+        }
+    }
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
@@ -4593,6 +5012,28 @@ fn malformed_link_attributes() {
 }
 
 #[test]
+fn derived_fields_respect_container_trait_bounds() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (invalid, diagnostic) in [
+        ("#[derive(Clone)] struct Outer(Vec<Option<Missing>>);", "Missing: Clone"),
+        ("#[derive(Default)] struct Outer(Missing);", "Missing: Default"),
+        ("#[derive(PartialEq)] struct Outer(std::rc::Rc<dyn Fn()>);", "E0369"),
+    ] {
+        let errors = check(&format!("struct Missing;\n{invalid}\nfn main() {{}}"));
+        assert!(errors.iter().any(|error| error.line == 2 && error.msg.contains(diagnostic)), "{invalid}\n{errors:?}");
+    }
+    for valid in [
+        "#[derive(Clone)] struct Outer(std::rc::Rc<Missing>);",
+        "#[derive(Default)] struct Outer(Option<Missing>);",
+        "#[derive(Default)] struct Outer([Missing; 0]);",
+        "#[derive(Default)] enum Outer { #[default] Empty, Occupied(Missing) }",
+    ] {
+        let errors = check(&format!("struct Missing;\n{valid}\nfn main() {{}}"));
+        assert!(errors.is_empty(), "{valid}\n{errors:?}");
+    }
+}
+
+#[test]
 fn derive_on_an_item_of_another_kind() {
     // (E0774: a derive is a struct's, an enum's or a union's; at the attribute's line as rustc 1.100)
     let first = |src: &str| {
@@ -4956,6 +5397,22 @@ fn trait_solver_checks_associated_types_of_the_selected_impl() {
     let errors = check("u8");
     assert!(errors.iter().any(|d| d.line == 8 && d.msg.contains("Chooser: Accept")), "{errors:?}");
     assert!(check("u16").is_empty());
+}
+
+#[test]
+fn trait_objects_require_arguments_for_defaults_that_name_self() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "trait Value { type Output; }\ntrait Plain<T = Self> {}\ntrait Projected<T = u8, U = <Self as Value>::Output> {}\ntrait Defaulted<T = u8> {}\n";
+    for (object, parameter) in [("Plain", "T"), ("Projected<u16>", "U")] {
+        let source = format!("{declarations}type Object = dyn {object};\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(&format!("the type parameter `{parameter}` must be explicitly specified")), "{diagnostics:?}");
+    }
+    let source = format!("{declarations}type PlainObject = dyn Plain<u8>;\ntype ProjectedObject = dyn Projected<u8, u16>;\ntype DefaultObject = dyn Defaulted;\nfn main() {{}}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -9009,6 +9466,24 @@ fn generic_calls_check_their_callable_bounds() {
 }
 
 #[test]
+fn suffixed_arguments_keep_their_types_in_trait_goals() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "trait Convert<U> {}\nimpl Convert<u32> for i32 {}\nfn dispatch<T: Convert<U>, U>(_: T, _: U) {}\n";
+    for argument in ["44u32", "44"] {
+        let source = format!("{declarations}fn main() {{ dispatch(22i32, {argument}); }}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    for previous_call in ["", "dispatch(22i32, 44);"] {
+        let source = format!("{declarations}fn main() {{ {previous_call}\n    dispatch(22i32, 44i32); }}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("the trait bound `i32: Convert"), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn generic_slice_comparisons_need_an_element_bound() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "fn compare<T>(a: &[T], b: &[T]) -> bool {\n    a == b\n}\nfn main() {}";
@@ -9041,6 +9516,35 @@ fn requires_y<T: Properties<Y = i32>>(_: &T) {}
     let source = format!("{prefix}fn caller<T: Properties<X = u32, Y = i32>>(value: &T) {{ requires_y(value); }}\nfn main() {{}}");
     let diagnostics = check(&source);
     assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+}
+
+#[test]
+fn call_inference_uses_the_associated_types_declaring_trait() {
+    let source = r#"
+trait Other { type Item; }
+trait Wanted<K = u8> { type Item; }
+trait Inherited<K>: Wanted<K> {}
+struct Value;
+struct Unique;
+impl Other for Value { type Item = bool; }
+impl Wanted<u16> for Value { type Item = char; }
+impl Wanted for Value { type Item = u32; }
+impl Inherited<u16> for Value {}
+impl Wanted<u16> for Unique { type Item = bool; }
+fn defaulted<T: Wanted<Item = E>, E>(_: T) -> Option<E> { None }
+fn inherited<T: Inherited<u16, Item = E>, E>(_: T) -> Option<E> { None }
+fn inferred<T: Wanted<K, Item = E>, K, E>(_: T) -> Option<E> { None }
+fn main() {
+    let a = defaulted(Value);
+    let b = inherited(Value);
+    let c = inferred(Unique);
+    let _: Option<u32> = a;
+    let _: Option<char> = b;
+    let _: Option<bool> = c;
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -9159,13 +9663,15 @@ fn const_arguments_keep_their_types_before_instantiation() {
         ("trait Object<'a, const N: usize> {}\nfn f<const B: bool>(_: &dyn Object<'static, B>) {}\nfn main() {}", 2, "the constant `B` is not of type `usize`"),
         ("fn f<const N: u8>() {}\nfn g<T>() {\n    f::<{ true }>();\n}\nfn main() {}", 3, "expected `u8`, found `bool`"),
         ("struct S<T, const N: u8>(T);\nfn f<const N: usize>(_: S<(), N>) {}\nfn main() {}", 2, "the constant `N` is not of type `u8`"),
+        ("trait Switch<const B: bool> {}\nimpl Switch<{}> for () {}\nfn main() {}", 2, "expected `bool`, found `()`"),
+        ("trait Switch<const B: bool> {}\nimpl Switch<{()}> for () {}\nfn main() {}", 2, "expected `bool`, found `()`"),
     ] {
         let diagnostics = check(source);
         assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
         assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
         assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
     }
-    let source = "type Size = usize;\nstruct S<const N: Size>([u8; N]);\ntrait Switch<const B: bool> {}\nfn f<const B: bool>(_: &dyn Switch<B>) {}\nfn g<const N: u8>() {}\nfn h<T>() { g::<{ 1u8 }>(); }\nfn main() {}";
+    let source = "type Size = usize;\nstruct S<const N: Size>([u8; N]);\ntrait Switch<const B: bool> {}\nimpl Switch<{true}> for () {}\nfn f<const B: bool>(_: &dyn Switch<B>) {}\nfn g<const N: u8>() {}\nfn h<T>() { g::<{ 1u8 }>(); }\nfn main() {}";
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
 }

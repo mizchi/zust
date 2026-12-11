@@ -68,6 +68,8 @@ pub struct FnSig {
     pub is_extern: bool,
     /// SigSyn::extern_rust
     pub extern_rust: bool,
+    /// A non-Rust ABI, including on functions defined in the program.
+    pub foreign_abi: bool,
     /// SigSyn::variadic
     pub variadic: bool,
     pub is_main: bool,
@@ -1111,6 +1113,8 @@ pub struct Program {
     pub trait_scopes: Vec<(u32, u32, Vec<String>)>,
     /// Block-local traits and the lifted items where each is visible.
     hoisted_traits: FxMap<String, Vec<u32>>,
+    /// Trait declarations moved out of blocks, including ones without a recorded scope.
+    pub hoisted_trait_declarations: FxSet<String>,
     /// The program's own source, when it has modules or traits whose scopes traits_out_of_scope may need (empty
     /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
     pub own_src: String,
@@ -1230,6 +1234,8 @@ pub struct Program {
     pub targ_traits_key: u64,
     /// The program's impls of its own traits as clauses, for the trait solver (crate::traits)
     pub tdb: crate::traits::TraitDb,
+    /// Syntactic overlaps that a trait argument projection may make disjoint.
+    pub deferred_projection_conflicts: Vec<(usize, usize)>,
     /// Every trait the program and the prelude declare, known before the structs' fields are resolved (bare_dyn)
     pub trait_decls: FxSet<String>,
     /// The `bare_trait_objects` lint is denied: a trait object without `dyn` (bare_dyn) is an error
@@ -1664,6 +1670,8 @@ pub struct Inst {
     pub fnptr: bool,
     /// The by-value call entry takes ownership of the closure environment.
     pub once: bool,
+    /// Whether bounds were checked with the written types of the arguments.
+    checked_explicit: bool,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -1858,7 +1866,9 @@ impl Insts {
 
     /// Requests an instance (makes it and pushes it on pending if absent). Trait bounds are checked here too
     pub fn request(&mut self, prog: &Program, base: u32, args: Vec<Ty>) -> R<u32> {
-        if let Some(&id) = self.map.get(&(base, args.clone())) {
+        let explicit = crate::traits::EXPLICIT_ARGS.with(|flag| flag.get());
+        let cached = self.map.get(&(base, args.clone())).copied();
+        if let Some(id) = cached && (!explicit || self.list[(id - self.n_fns) as usize].checked_explicit) {
             return Ok(id);
         }
         let b = &prog.sigs[base as usize];
@@ -2093,8 +2103,7 @@ impl Insts {
                 // program's fns only: the prelude's bindings are hints for inference, not std's bounds (`sum<S>` asks
                 // `Self: Iterator<Item = S>` where std asks `S: Sum<Self::Item>`)
                 let own = prog.item_of.get(base as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
-                let names: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
-                if let Some((proj, want, got)) = own.then(|| prog.binding_mismatch(t, tr, &names, &args)).flatten() {
+                if let Some((proj, want, got)) = own.then(|| prog.binding_mismatch(t, tr, &gn, &args)).flatten() {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
                 }
                 // (a trait object for the bound: its bindings against its trait's bounds on them)
@@ -2105,6 +2114,11 @@ impl Insts {
         }
         if let Some(e) = prog.fn_pred_error(base, &args) {
             return Err(e);
+        }
+        // An earlier request may have matched defaulted numerics leniently.
+        if let Some(id) = cached {
+            self.list[(id - self.n_fns) as usize].checked_explicit = true;
+            return Ok(id);
         }
         let names: Vec<String> = args.iter().map(|&t| prog.tn(t)).collect();
         let impl_of = if b.trait_of.is_some() {
@@ -2124,6 +2138,7 @@ impl Insts {
             symbol: format!("{}<{}>", b.symbol, names.join(",")),
             is_extern: false,
             extern_rust: false,
+            foreign_abi: b.foreign_abi,
             variadic: false,
             is_main: false,
             impl_of,
@@ -2174,6 +2189,7 @@ impl Insts {
             sig,
             fnptr: false,
             once: false,
+            checked_explicit: explicit,
         });
         if fallback {
             if prog.names[base as usize].contains("::{closure#") {
@@ -2195,7 +2211,7 @@ impl Insts {
         let mut sig = self.sig(prog, target).clone();
         sig.symbol.push_str("#once");
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: false, once: true });
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false });
         self.map.insert((base, key), id);
         self.pending.push(id);
         id
@@ -2216,7 +2232,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true, once: false });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
@@ -2464,6 +2480,12 @@ impl Program {
         self.hoisted_traits.get(name).is_none_or(|items| {
             SCOPE_ITEM.with(|item| item.get()).is_some_and(|item| items.binary_search(&item).is_ok())
         })
+    }
+
+    /// Whether an associated call can count this trait among its visible candidates.
+    pub fn associated_trait_in_scope(&self, name: &str) -> bool {
+        !self.hoisted_trait_declarations.contains(name)
+            || self.hoisted_traits.contains_key(name) && self.ref_trait_in_scope(name)
     }
 
     /// The blanket impl's method of this name: where traits of two modules each give one, the one whose trait is in
@@ -3022,6 +3044,7 @@ impl Program {
             fn_targs: FxMap::default(),
             trait_scopes: vec![],
             hoisted_traits: FxMap::default(),
+            hoisted_trait_declarations: FxSet::default(),
             own_src: String::new(),
             own_last_line: 0,
             disambiguate_numeric_from: true,
@@ -3076,6 +3099,7 @@ impl Program {
             targ_traits: FxSet::default(),
             targ_traits_key: 0,
             tdb: Default::default(),
+            deferred_projection_conflicts: vec![],
             trait_decls: FxSet::default(),
             lower_consts: false,
             const_by_last: FxMap::default(),
@@ -4079,6 +4103,7 @@ impl Program {
         let sums: &[Summary] = &*sums_mut;
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
+        let mut deferred_projection_conflicts = vec![];
         let trait_self = TySyn::Named("Self".into());
         // An implementation can also depend on the trait's arguments for an otherwise unique associated name.
         let bound_projection_names = {
@@ -4484,6 +4509,7 @@ impl Program {
                     symbol: format!("{}{sym_suffix}", if resolved_entry { "main" } else { ss.symbol.as_str() }),
                     is_extern: ss.is_extern,
                     extern_rust: ss.extern_rust,
+                    foreign_abi: ss.foreign_abi || ss.is_extern && !ss.extern_rust,
                     variadic: ss.variadic,
                     is_main: ss.is_main || resolved_entry,
                     impl_of,
@@ -4938,7 +4964,7 @@ impl Program {
                     p.prim_ref_only.remove(&(pt, tr.clone()));
                 }
                 let dup = !p.prim_impls.insert((pt, tr.clone()));
-                if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup) {
+                if impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup) {
                     return Err(format!(
                         "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
                         it.line
@@ -5079,12 +5105,12 @@ impl Program {
                 p.static_copy.insert(sid);
             }
 
-            if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup)
-                && !matches!(
+            if !matches!(
                     tr.as_str(),
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
                         | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "Extend" | "FromIterator" | "AsRef"
                 )
+                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup)
             {
                 return Err(format!(
                     "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
@@ -5092,6 +5118,7 @@ impl Program {
                 ));
             }
         }
+        p.deferred_projection_conflicts = deferred_projection_conflicts;
         if !p.ref_dispatch.is_empty() {
             p.note_ref_blankets();
         }
@@ -9414,11 +9441,17 @@ impl Program {
         if is_parameter(name) {
             return Ok(());
         }
-        let Some(&constant) = self.const_index.get(name) else { return Ok(()) };
+        let constant = self.const_index.get(name).copied();
+        if constant.is_none() && name != "()" {
+            return Ok(());
+        }
         let Some(expected) = self.const_decl_ty(declared).filter(|ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char)) else {
             return Ok(());
         };
-        self.check_const_type(constant, expected)
+        match constant {
+            Some(constant) => self.check_const_type(constant, expected),
+            None => Err(format!("mismatched types: expected `{}`, found `()`", self.tn(expected))),
+        }
     }
 
     fn check_const_type(&self, constant: u32, expected: Ty) -> R<()> {
@@ -13194,6 +13227,16 @@ impl Program {
             found = Some(rhs);
         }
         found
+    }
+
+    /// Whether the written bound could provide a trait declaration other than its own.
+    pub fn bound_has_supertraits(&self, bound: &str) -> bool {
+        let name = bound.split('<').next().unwrap_or(bound).trim();
+        let name = name.rsplit("::").next().unwrap_or(name);
+        matches!(name, "Ord" | "Eq" | "PartialOrd" | "Copy")
+            || self.trait_supers.contains_key(name)
+            || self.trait_marker_supers.contains_key(name)
+            || crate::traits::iterator_supertraits(name).is_some()
     }
 
     /// A bound b gives one of the traits `want`: itself, or through its supertraits. A trait zustc does not know (a
@@ -17495,6 +17538,9 @@ impl Program {
         if s.variadic {
             h.add(&("variadic", true));
         }
+        if s.foreign_abi {
+            h.add(&("foreign_abi", true));
+        }
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !s.generics.is_empty() || s.trait_of.is_some() || !s.has_body || s.impl_trait.is_some() {
             h.add(&(&s.generics, &s.trait_of, s.has_body, &s.impl_trait));
@@ -17863,7 +17909,7 @@ fn impl_unification_generics(summary: &Summary) -> Vec<String> {
 
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
-fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
+fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, deferred: &mut Vec<(usize, usize)>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
     let list = seen.entry((sn, tr)).or_default();
     // (only compared when the type already implements the trait: most impls are the first of their pair)
     let key = |sm: &Summary| {
@@ -17884,13 +17930,23 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
             let mut sub = vec![];
             // (not when a parameter meets a type its bound cannot hold for: `impl<T: Into<J>, E> Tr for Result<T, E>`
             // beside `impl<E> Tr for Result<(), E>`, with no `impl From<()> for J`)
-            syn_unify(&u, &g, &t, &gs, &mut sub)
+            let overlaps = syn_unify(&u, &g, &t, &gs, &mut sub)
                 && !sub.iter().any(|((side, n), (s2, c))| {
                     let vars = if *s2 { &gs } else { &g };
                     let concrete = !matches!(c, TySyn::Named(m) if vars.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m));
                     let sm = if *side { &sums[ii] } else { &sums[k] };
                     concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| bound_unmet_at(b, c, sums, user, 0, vars)))
-                })
+                });
+            if !overlaps || ii >= user || k >= user || !p.user_traits.contains(tr) {
+                return overlaps;
+            }
+            // Syntactic unification treats projections as wildcards. Give the solver a chance to prove disjointness.
+            let projected = if gs.is_empty() { &sums[k] } else if g.is_empty() { &sums[ii] } else { return true };
+            if projected.impl_trait_args.iter().any(|arg| matches!(arg, TySyn::Assoc(..))) {
+                deferred.push((k, ii));
+                return false;
+            }
+            true
         })
     };
     list.push(ii);
@@ -18233,7 +18289,7 @@ fn syn_names(t: &TySyn, n: &str) -> bool {
     }
 }
 
-fn syn_has_assoc(t: &TySyn) -> bool {
+pub(crate) fn syn_has_assoc(t: &TySyn) -> bool {
     match t {
         TySyn::Assoc(..) => true,
         TySyn::App(n, a) => n.contains("::") || a.iter().any(syn_has_assoc),

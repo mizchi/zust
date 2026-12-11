@@ -3027,6 +3027,12 @@ impl Session {
             Some(p) => p,
             None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items)
                 .map_err(|e| {
+                    // Layout can encounter a generic Self before the const-argument checks.
+                    if e.contains("cannot find constant `Self::")
+                        && let Some(error) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks)
+                    {
+                        return error;
+                    }
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
                     } else if e == "no `main` function" {
@@ -3163,6 +3169,12 @@ impl Session {
                 (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
             })
         };
+        if !has_mod_word && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() && externs.is_empty()
+            && src0.contains("ops") && !src0.contains("no_std")
+            && let Some(error) = invalid_builtin_operator_impl(&prog, &src, &items[..user], &sums, self.edition())
+        {
+            return Err(error);
+        }
         // The numeric From preference assumes that std's From is imported. Preserve the existing lookup for
         // inputs that disable the implicit prelude until its visibility is tracked per item.
         let competing_traits = prog.competing_number_from_traits();
@@ -3242,6 +3254,11 @@ impl Session {
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
         prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
+        if let Some(&(first, _)) = marks.first() {
+            let user = user.min(items.len()).min(sums.len());
+            let first = items[..user].partition_point(|item| item.line < first);
+            prog.hoisted_trait_declarations.extend(sums[first..user].iter().filter_map(|s| s.trait_decl.clone()));
+        }
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
         // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
@@ -4297,6 +4314,16 @@ impl Session {
                         _ => {}
                     }
                 }
+            }
+        }
+        if let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
+            return Err(format!("{}:1: {message} (E0277)", items[item].line));
+        }
+        for &(earlier, later) in &prog.deferred_projection_conflicts {
+            let header = &sums[later];
+            let (Some(tr), Some(subject)) = (&header.impl_trait, &header.impl_self) else { continue };
+            if !read_all(earlier) || !read_all(later) || !prog.tdb.projected_impls_are_disjoint(&prog, tr, earlier, later) {
+                return Err(format!("{}:1: conflicting implementations of trait `{tr}` for `{subject}` (E0119)", items[later].line));
             }
         }
         if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
@@ -6471,7 +6498,8 @@ fn shown_args(t: &[(u8, usize, usize)], text: &str, parts: &[(usize, usize)]) ->
 
 /// E0191 at a trait object written in a type (`type Foo = dyn Tr;`, `fn f(x: &dyn Tr)`) that leaves an associated
 /// type of its trait, or of a supertrait, without a value: the program's traits and a few of std's. A generic
-/// associated type makes the trait not dyn compatible instead (E0038), and `where Self: Sized` exempts a type
+/// associated type makes the trait not dyn compatible instead (E0038), and `where Self: Sized` exempts a type.
+/// An omitted type argument whose default refers to `Self` is E0393.
 fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
     use crate::lexer::ItemKind;
     // (the `dyn`s of the program: identifiers the lexer found, so none in a string or a comment)
@@ -6540,7 +6568,11 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
     let mut traits: crate::fxhash::FxMap<&str, Option<Trait>> = Default::default();
     let mut header_of: crate::fxhash::FxMap<usize, &str> = Default::default();
     // (the defaults of a trait's type and const parameters, for a trait with any)
-    let mut defaults_of: crate::fxhash::FxMap<&str, Vec<Option<String>>> = Default::default();
+    struct ParameterDefault {
+        text: String,
+        mentions_self: bool,
+    }
+    let mut defaults_of: crate::fxhash::FxMap<&str, Vec<Option<ParameterDefault>>> = Default::default();
     for (i, it) in items.iter().enumerate() {
         if !matches!(it.kind, ItemKind::TraitHeader) {
             continue;
@@ -6566,7 +6598,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         let mut sup = vec![];
         let mut params = (0, 0);
         let mut pnames = vec![];
-        let mut pdefaults: Vec<Option<String>> = vec![];
+        let mut pdefaults = vec![];
         // (a bound list from q (`Super<X = u8> + Zed + 'a`), up to `where`, `{`, or with `clause` a `,` that ends a
         // where clause: where it ends, and its traits)
         let read_bounds = |mut q: usize, clause: bool| {
@@ -6612,7 +6644,12 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                         }
                         d == 0 && sym(r, b'=')
                     });
-                    pdefaults.push(default.filter(|&r| r < z).map(|r| text[t[r + 1].1..t[z].2].split_whitespace().collect::<Vec<_>>().join(" ")));
+                    pdefaults.push(default.filter(|&r| r < z).map(|r| ParameterDefault {
+                        text: text[t[r + 1].1..t[z].2].split_whitespace().collect::<Vec<_>>().join(" "),
+                        // A block in a type default can introduce a different `Self` via a local item.
+                        mentions_self: w(a) != "const" && !(r + 1..=z).any(|q| sym(q, b'{'))
+                            && (r + 1..=z).any(|q| w(q) == "Self"),
+                    }));
                     params = (params.0 + usize::from(default.is_none()), params.1 + 1);
                 }
                 q = c + 1;
@@ -6683,10 +6720,10 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         };
         let mut all: Vec<String> = tys.iter().map(|a| a.to_string()).collect();
         for d in &ds[tys.len()..] {
-            let d = d.as_deref()?;
+            let d = d.as_ref()?;
             let k = all.len().min(ps.len());
             let refs: Vec<&str> = all.iter().map(String::as_str).collect();
-            all.push(subst_idents(d, &ps[..k], &refs[..k]));
+            all.push(subst_idents(&d.text, &ps[..k], &refs[..k]));
         }
         Some(all)
     };
@@ -6697,7 +6734,8 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         // (`dyn for<'a> Tr<'a>`: the trait is past the binder, read from the tokens)
         if let Some(n) = next.filter(|&(a, b)| src[off + 3..a as usize].trim().is_empty() && sb.get(b as usize) != Some(&b':')).map(|x| id(&x)).filter(|n| !AUTO.contains(n) && *n != "for") {
             let simple = match traits.get(n) {
-                Some(Some((a, sups, (req, _), _))) => a.is_empty() && sups.is_empty() && *req == 0,
+                Some(Some((a, sups, (req, all), _))) => a.is_empty() && sups.is_empty() && *req == 0
+                    && (*all == 0 || !defaults_of.get(n).is_some_and(|defaults| defaults.iter().flatten().any(|d| d.mentions_self))),
                 Some(None) => true,
                 None => !STD.iter().any(|s| s.0 == n),
             };
@@ -6740,7 +6778,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
             // left to another error (a wrong count of arguments, a generic associated type, not a trait this knows))
             let in_std = STD.iter().find(|s| s.0 == name);
             // (a wrong count of the program's trait's type and const arguments: E0107 at its name, as rustc)
-            if let Some(Some((_, _, (req, all), _))) = traits.get(name).filter(|_| !(std_path && in_std.is_some())) {
+            if let Some(Some((_, _, (req, all), parameters))) = traits.get(name).filter(|_| !(std_path && in_std.is_some())) {
                 let (required, declared) = (*req, *all);
                 if args < required || args > declared {
                     let plural = |n: usize| if n == 1 { "generic argument" } else { "generic arguments" };
@@ -6753,6 +6791,13 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                     };
                     let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[n].1);
                     return Some(format!("{line}:{col}: {what} (E0107)"));
+                }
+                if let Some(defaults) = defaults_of.get(name)
+                    && let Some((parameter, _)) = parameters.iter().zip(defaults).skip(args)
+                        .find(|(_, default)| default.as_ref().is_some_and(|d| d.mentions_self))
+                {
+                    let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[n].1);
+                    return Some(format!("{line}:{col}: the type parameter `{}` must be explicitly specified (E0393)", plain(parameter, "")));
                 }
             }
             let settled = match traits.get(name) {
@@ -15125,23 +15170,27 @@ fn stricter_impl_where(src: &str, items: &[SrcItem]) -> Option<String> {
     None
 }
 
-/// Whether a type names the type parameter n
+/// Whether a type names an enclosing type or const parameter.
 fn ty_names(t: &crate::parse::Ty, n: &str) -> bool {
     use crate::parse::{Bound, GArg, Ty as PTy};
+    let in_const = |expr: &Expr| crate::ast_closure::used_vars_at(expr).iter().any(|(name, _)| name == n)
+        || const_expr_type_parameter(expr, &[n]).is_some();
     let path = |p: &crate::parse::Path| {
-        p.segs.iter().any(|s| {
-            s.name == n
-                || s.args.iter().any(|a| match a {
+        !p.global && p.segs.first().is_some_and(|seg| seg.name == n)
+            || p.segs.iter().any(|s| {
+                s.args.iter().any(|a| match a {
                     GArg::Ty(t) | GArg::Bind(_, t) => ty_names(t, n),
-                    _ => false,
+                    GArg::Const(e) => in_const(e),
+                    GArg::Lifetime(_) => false,
                 })
                 || s.fn_args.as_ref().is_some_and(|(ps, r)| ps.iter().any(|t| ty_names(t, n)) || r.as_deref().is_some_and(|t| ty_names(t, n)))
-        })
+            })
     };
     let bounds = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if path(p)));
     match t {
         PTy::Path(q, p) => q.as_deref().is_some_and(|q| ty_names(q, n)) || path(p),
-        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty_names(i, n),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) => ty_names(i, n),
+        PTy::Array(i, len) => ty_names(i, n) || in_const(len),
         PTy::Tuple(ts) => ts.iter().any(|t| ty_names(t, n)),
         PTy::Fn(ps, r) => ps.iter().any(|t| ty_names(t, n)) || ty_names(r, n),
         PTy::Impl(bs) | PTy::Dyn(bs) => bounds(bs),
@@ -17132,6 +17181,60 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], u
     None
 }
 
+/// The self type and each explicit operand of a standard operator are foreign built-in types.
+#[cold]
+fn invalid_builtin_operator_impl(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summary], edition: u16) -> Option<String> {
+    use crate::parse::{GArg, GParam, ItemKind, Ty as WrittenTy};
+
+    fn foreign(prog: &Program, generics: &crate::parse::Generics, ty: &WrittenTy) -> bool {
+        match ty {
+            WrittenTy::Array(..) | WrittenTy::Slice(_) | WrittenTy::Tuple(_) | WrittenTy::Ptr(..)
+            | WrittenTy::Fn(..) | WrittenTy::Never => true,
+            WrittenTy::Ref(_, _, inner) => foreign(prog, generics, inner),
+            WrittenTy::Path(None, path) if !path.global => {
+                let [segment] = path.segs.as_slice() else { return false };
+                let name = &segment.name;
+                (Ty::prim(name).is_some() || name == "str") && segment.args.is_empty()
+                    && !prog.use_names.contains(name) && !prog.struct_index.contains_key(name) && !prog.aliases.contains_key(name)
+                    && !generics.params.iter().any(|parameter| matches!(parameter, GParam::Ty(param, ..) if param == name))
+            }
+            _ => false,
+        }
+    }
+
+    for (item, summary) in items.iter().zip(sums) {
+        let Some(name) = summary.impl_trait.as_deref() else { continue };
+        if !matches!(name, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
+            | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign" | "BitAndAssign" | "BitOrAssign"
+            | "BitXorAssign" | "ShlAssign" | "ShrAssign" | "Neg" | "Not" | "Index" | "IndexMut")
+        {
+            continue;
+        }
+        let raw = src.get(item.start..item.end)?;
+        if !raw.contains("ops") {
+            continue;
+        }
+        let Ok(parsed) = crate::parse::parse_file(&format!("{raw}}}")) else { continue };
+        let Some(ItemKind::Impl(generics, Some((false, path)), subject, _)) = parsed.items.first().map(|item| &item.kind) else { continue };
+        let [root, ops, operator] = path.segs.as_slice() else { continue };
+        let arity = operator.args.len();
+        let valid_arity = match name { "Index" | "IndexMut" => arity == 1, "Neg" | "Not" => arity == 0, _ => arity <= 1 };
+        if !matches!(root.name.as_str(), "std" | "core") || ops.name != "ops" || operator.name != name
+            || (root.name == "core" && edition < 2018) || !valid_arity
+            || !root.args.is_empty() || !ops.args.is_empty() || operator.fn_args.is_some()
+            || prog.use_names.contains(&root.name) || prog.struct_index.contains_key(&root.name) || prog.aliases.contains_key(&root.name)
+        {
+            continue;
+        }
+        if foreign(prog, generics, subject)
+            && operator.args.iter().all(|arg| matches!(arg, GArg::Ty(ty) if foreign(prog, generics, ty)))
+        {
+            return Some(format!("{}:1: only traits defined in the current crate can be implemented for arbitrary types (E0117)", item.line));
+        }
+    }
+    None
+}
+
 /// Diagnose trait bounds that name a type or an unresolved trait. Imports may
 /// supply traits that the prelude did not load.
 #[cold]
@@ -17901,7 +18004,8 @@ impl Session {
                                         .or_else(|| e.find("`?` is not allowed in a constant"))
                                         .or_else(|| e.find("pointers cannot be cast to integers during const eval"))
                                         .or_else(|| e.find("pointers cannot be transmuted to integers during const eval"))
-                                        .or_else(|| e.find("casting `&").filter(|&m| e[m..].ends_with("is invalid (E0606)")))
+                                        .or_else(|| e.find("casting `&").or_else(|| e.find("casting `*"))
+                                            .filter(|&m| e[m..].ends_with("is invalid (E0606)")))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];
                                         let unsized_ty = |t: &str| t == "str" || t.starts_with('[') && !t.contains(';') || t.starts_with("dyn ");
@@ -19309,7 +19413,32 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 method_name(expr).is_some_and(|name| methods.contains(&name))
             })
         };
-        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_projection_return()) {
+        // A lone bound without supertraits supplies declarations from only one trait.
+        let checks_bound_ambiguity = || !p.multi_trait_methods.is_empty() && sig.generics.iter().any(|(_, bounds)| {
+            match bounds.as_slice() {
+                [] => false,
+                [bound] => p.bound_has_supertraits(bound),
+                _ => true,
+            }
+        }) && item.is_some_and(|it| {
+            it.idents.iter().any(|&(start, end)| {
+                let (start, end) = (start as usize, end as usize);
+                let method = &a.src[start..end];
+                if !p.multi_trait_methods.contains(method)
+                    || p.multi_blanket_methods.contains(method) || p.ref_dispatch.contains_key(method)
+                    || !a.src[it.start..start].trim_end().ends_with('.') || !a.src[end..it.end].trim_start().starts_with('(')
+                {
+                    return false;
+                }
+                sig.generics.iter().any(|(_, bounds)| {
+                    let mut candidates = acg::bound_method_candidates(p, bounds, method);
+                    candidates.next().is_some_and(|(_, first)| candidates.any(|(_, owner)| owner != first))
+                })
+            })
+        });
+        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result
+            && !checks_projection_return() && !checks_bound_ambiguity())
+        {
             if !skipped && !wanted() {
                 continue;
             }
@@ -24509,7 +24638,21 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             _ => false,
         }
     }
-    // The signatures of free functions and the bounds written on trait methods.
+    fn trait_self_where_bounds(text: &str) -> Option<Vec<String>> {
+        if !text.contains("where") {
+            return None;
+        }
+        let parsed = crate::parse::parse_file(&format!("{text}}}")).ok()?;
+        let crate::parse::ItemKind::Trait(_, generics, _, _) = &parsed.items.first()?.kind else { return None };
+        let mut bounds = Vec::new();
+        for (subject, predicates) in &generics.preds {
+            if matches!(subject, crate::parse::Ty::Path(None, path) if path.segs.len() == 1 && path.segs[0].name == "Self" && path.segs[0].args.is_empty()) {
+                bounds.extend(crate::ast_summary::bound_names(predicates).ok()?);
+            }
+        }
+        Some(bounds)
+    }
+    // The signatures and bounds of free functions and trait methods.
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let item = &items[ii];
         if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) {
@@ -24521,7 +24664,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             }
             let gn: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
             let mut ns = vec![];
-            if sig.trait_of.is_none() {
+            if sig.trait_of.is_none() || !bounded_names.is_empty() {
                 for t in sig.params.iter().chain([&sig.ret]) {
                     if let Ok(t) = prog.resolve_g(t, &gn) {
                         needs(prog, sums, user, t, &mut ns, 0);
@@ -24538,7 +24681,17 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             let text = blank_comments(src.get(item.start..item.end).unwrap_or(""));
             let head = text.split('{').next().unwrap_or("");
             let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
-            let bounds = |n: &str| sig.generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
+            let owner_bounds = std::cell::OnceCell::new();
+            let bounds = |n: &str| {
+                let mut bounds = sig.generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
+                if n == "Self" && let ItemKind::TraitMember(owner) = item.kind {
+                    bounds.extend(owner_bounds.get_or_init(|| {
+                        let header = &items[owner as usize];
+                        trait_self_where_bounds(&src[header.start..header.end]).unwrap_or_default()
+                    }).iter().cloned());
+                }
+                bounds
+            };
             // (and the types the fn's bounds write, `F: FnOnce(NeedsBound<T>)`, `F: Tr<NeedsBound<T>>`, where the
             // head names a bounded struct: those under no binder, as rustc checks them at the fn; a bound that
             // declares a lifetime, `for<'a>` or an elided one of `Fn(&X)`, is left to its uses)
@@ -24610,9 +24763,8 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
 }
 
 /// A derive of the program's whose field does not have the derived trait: `line:col: ..` of the first such field
-/// (`#[derive(Hash)] struct S { x: Error }`, `#[derive(Eq)]` of an f64). Only what is sure: a field of a struct or enum
-/// of the program's that neither derives nor implements the trait, and a float (inside an Option, an array, a tuple,
-/// a Box, a Vec or a reference too) for Eq, Ord and Hash
+/// (`#[derive(Hash)] struct S { x: Error }`, `#[derive(Eq)]` of an f64).
+/// Follow built-in containers whose implementation requires the trait of their contents.
 fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
     fn float_in(p: &Program, t: Ty, depth: u32) -> Option<&'static str> {
         match t {
@@ -24624,6 +24776,37 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                 let std_wrap = sd.base.is_some_and(|b| p.is_tuple(b) || matches!(p.structs[b as usize].name.as_str(), "Option" | "Vec"));
                 sd.args.iter().filter(|_| std_wrap).find_map(|&a| float_in(p, a, depth + 1))
             }
+            _ => None,
+        }
+    }
+    fn missing_in_field(p: &Program, t: Ty, tr: &str, user: usize, depth: u32) -> Option<Ty> {
+        if depth > 8 {
+            return None;
+        }
+        match t {
+            Ty::Struct(s) => {
+                let def = &p.structs[s as usize];
+                if let Some(base) = def.base {
+                    let builtin = p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from);
+                    let name = crate::prelude::unrenamed(&p.structs[base as usize].name);
+                    if p.is_tuple(base) || tr != "Default" && builtin && matches!(name, "Option" | "Vec" | "Result") {
+                        return def.args.iter().find_map(|&arg| missing_in_field(p, arg, tr, user, depth + 1));
+                    }
+                    if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") && p.is_prelude_rc(base) {
+                        return missing_in_field(p, *def.args.first()?, tr, user, depth + 1);
+                    }
+                } else if def.placeholder.is_none() && !p.is_tuple(s)
+                    && p.struct_item.get(s as usize).is_some_and(|&item| (item as usize) < user)
+                    && !p.implements(t, tr)
+                {
+                    return Some(t);
+                }
+                None
+            }
+            Ty::Array(element, _) if tr != "Default" => missing_in_field(p, *element, tr, user, depth + 1),
+            Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
+                && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
+                && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some(t),
             _ => None,
         }
     }
@@ -24669,13 +24852,15 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                 for d in derives {
                     let d = d.as_str();
                     let float = if matches!(d, "Eq" | "Ord" | "Hash") { float_in(prog, *ft, 0) } else { None };
-                    let own_missing = matches!(d, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Debug") && matches!(*ft, Ty::Struct(f) if {
-                        let fd = &prog.structs[f as usize];
-                        fd.base.is_none() && fd.placeholder.is_none() && !prog.is_tuple(f) && prog.struct_item.get(f as usize).is_some_and(|&fi| (fi as usize) < items.len()) && !prog.implements(*ft, d)
-                    });
-                    if float.is_some() || own_missing {
+                    let field = (matches!(d, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Debug") || d == "Default" && !sd.is_enum)
+                        .then(|| missing_in_field(prog, *ft, d, items.len(), 0)).flatten();
+                    if let Some(n) = float.map(str::to_string).or_else(|| {
+                        field.map(|field| {
+                            let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { field };
+                            prog.tn(ty).replace("__u_", "")
+                        })
+                    }) {
                         // (the name as written: not the renamer's `__u_Error`)
-                        let n = float.map_or_else(|| prog.tn(*ft).replace("__u_", ""), str::to_string);
                         let msg = match d {
                             "PartialEq" => format!("binary operation `==` cannot be applied to type `{n}` (E0369)"),
                             "PartialOrd" => format!("can't compare `{n}` with `{n}` (E0277)"),
@@ -24918,11 +25103,8 @@ fn gated_declarations(
             continue;
         }
         let text = &src[item.start..item.end];
-        if has_const_parameters(i, item, sums)
-            || const_generic_parameters(i, item, sums).any(|(name, bounds)| !name.starts_with('#') && !const_parameter_bound(bounds))
-                && has_type_dependent_const_syntax(text)
-        {
-            const_items.push(i);
+        if has_const_argument_parameters(i, item, sums, text) {
+            const_items.push((i, false));
         }
         let (feature, message) = match item.kind {
             ItemKind::TraitMember(_) if text.contains('=') => {
@@ -24950,6 +25132,7 @@ fn gated_declarations(
         let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
         return Some(format!("{line}:{col}: {message} (E0658)"));
     }
+    collect_generic_self_const_items(src, items, sums, imported, &mut const_items);
     if const_items.is_empty() {
         return None;
     }
@@ -24960,29 +25143,99 @@ fn gated_declarations(
 /// A type-dependent const path in an array length or a braced const argument is
 /// worth reading again after summarizing its enclosing item.
 fn has_type_dependent_const_syntax(text: &str) -> bool {
-    if !text.contains("::") {
-        return false;
-    }
+    text.contains("::") && has_anonymous_const_syntax(text)
+}
+
+fn has_anonymous_const_syntax(text: &str) -> bool {
     text.find('[').is_some_and(|start| text[start + 1..].contains(';'))
         || text.match_indices('<').any(|(start, _)| text[start + 1..].trim_start().starts_with('{'))
 }
 
-#[inline]
-fn has_const_parameters(i: usize, item: &SrcItem, sums: &[Summary]) -> bool {
-    let sm = &sums[i];
-    if let (ItemKind::Normal, [(_, sig)]) = (item.kind, sm.fns.as_slice()) && sm.adt_bounds.is_empty() {
-        return sig.generics.iter().any(|(_, bounds)| const_parameter_bound(bounds));
+fn collect_generic_self_const_items(
+    src: &str, items: &[SrcItem], sums: &[Summary], imported: &[bool], const_items: &mut Vec<(usize, bool)>,
+) {
+    let Some(last) = items.last() else { return };
+    let mut generic_impls = FxMap::default();
+    let mut previous = None;
+    // The lexer yields items in source order. Look up only items that mention `Self`.
+    for at in memchr::memmem::find_iter(&src.as_bytes()[..last.end], b"Self") {
+        let Some(i) = items.partition_point(|item| item.start <= at).checked_sub(1) else { continue };
+        let item = &items[i];
+        if previous == Some(i) || at >= item.end || imported[i] {
+            continue;
+        }
+        previous = Some(i);
+        if has_anonymous_const_syntax(&src[item.start..item.end])
+            && anonymous_const_has_generic_self(i, items, sums, src, &mut generic_impls)
+        {
+            match const_items.binary_search_by_key(&i, |&(index, _)| index) {
+                Ok(position) => const_items[position].1 = true,
+                Err(position) => const_items.insert(position, (i, true)),
+            }
+        }
     }
-    const_parameters(i, item, sums).next().is_some()
+}
+
+fn anonymous_const_has_generic_self(
+    i: usize, items: &[SrcItem], sums: &[Summary], src: &str, impls: &mut FxMap<usize, bool>,
+) -> bool {
+    let item = &items[i];
+    let summary = &sums[i];
+    if matches!(item.kind, ItemKind::TraitMember(_)) {
+        return true;
+    }
+    if !summary.structs.is_empty() || !summary.enums.is_empty() {
+        return !summary.adt_generics.is_empty()
+            || summary.adt_regions.as_ref().is_some_and(|regions| !regions.lts.is_empty());
+    }
+    let owner = match item.kind {
+        ItemKind::ImplMember(owner) => owner as usize,
+        _ if summary.impl_self_ty.is_some() => i,
+        _ => return false,
+    };
+    *impls.entry(owner).or_insert_with(|| {
+        let summary = &sums[owner];
+        let item = &items[owner];
+        let text = &src[item.start..item.end];
+        if summary.impl_generics.is_empty() && summary.hdr_regions.is_none() && summary.impl_head.is_none()
+            && !text.contains("'_")
+        {
+            return false;
+        }
+        let head = if matches!(item.kind, ItemKind::ImplHeader) { format!("{text}}}") } else { text.to_owned() };
+        let Ok(parsed) = crate::parse::parse_file(&head) else { return false };
+        let Some(crate::parse::ItemKind::Impl(generics, _, subject, _)) = parsed.items.first().map(|i| &i.kind) else { return false };
+        crate::regions::mentions_lt(subject, "'_") || generics.params.iter().any(|parameter| match parameter {
+            crate::parse::GParam::Lifetime(name) => crate::regions::mentions_lt(subject, name),
+            crate::parse::GParam::Ty(name, ..) | crate::parse::GParam::Const(name, ..) => ty_names(subject, name),
+        })
+    })
+}
+
+#[inline]
+fn has_const_argument_parameters(i: usize, item: &SrcItem, sums: &[Summary], text: &str) -> bool {
+    fn relevant<'a>(parameters: impl Iterator<Item = &'a (String, Vec<String>)>, text: &str) -> bool {
+        let mut has_type_parameter = false;
+        for (name, bounds) in parameters {
+            if const_parameter_bound(bounds) {
+                return true;
+            }
+            has_type_parameter |= !name.starts_with('#');
+        }
+        has_type_parameter && has_type_dependent_const_syntax(text)
+    }
+
+    let summary = &sums[i];
+    if let (ItemKind::Normal, [(_, sig)]) = (item.kind, summary.fns.as_slice())
+        && summary.adt_bounds.is_empty() && summary.impl_generics.is_empty() && summary.trait_generics.is_empty()
+    {
+        return relevant(sig.generics.iter(), text);
+    }
+    relevant(const_generic_parameters(i, item, sums), text)
 }
 
 fn const_parameter_bound(bounds: &[String]) -> bool {
     bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))
-}
-
-fn const_parameters<'a>(i: usize, item: &SrcItem, sums: &'a [Summary]) -> impl Iterator<Item = &'a str> {
-    const_generic_parameters(i, item, sums)
-        .filter_map(|(name, bounds)| const_parameter_bound(bounds).then_some(name.as_str()))
 }
 
 /// The enclosing parameters of types and consts that a const argument could mention.
@@ -25006,20 +25259,22 @@ struct ConstArgumentParameters<'a> {
     types: &'a [&'a str],
     pattern_values: &'a [&'a str],
     gate_arguments: bool,
+    self_type_only: bool,
     source: &'a str,
 }
 
 const GENERIC_CONST_OPERATION: &str = "generic parameters may not be used in const operations";
 const GENERIC_REPEAT_LENGTH: &str = "constant expression depends on a generic parameter";
+const GENERIC_SELF_CONST: &str = "generic `Self` types are currently not permitted in anonymous constants";
 
 /// Check restricted const arguments and references to const parameters in patterns.
 fn check_const_arguments_and_patterns(
-    original: &str, src: &str, items: &[SrcItem], sums: &[Summary], const_items: &[usize],
+    original: &str, src: &str, items: &[SrcItem], sums: &[Summary], const_items: &[(usize, bool)],
     marks: &[(usize, usize)], gate_arguments: bool,
 ) -> Option<String> {
     use crate::parse::ItemKind as Parsed;
     let imports = std::cell::OnceCell::new();
-    for &i in const_items {
+    for &(i, generic_self) in const_items {
         let item = &items[i];
         let (mut values, mut types) = (Vec::new(), Vec::new());
         for (name, bounds) in const_generic_parameters(i, item, sums).filter(|(name, _)| !name.starts_with('#')) {
@@ -25065,32 +25320,44 @@ fn check_const_arguments_and_patterns(
             imports.get(at).is_some_and(|&line| line < first + text.lines().count())
         };
         let pattern_values = if shadows { &[][..] } else { &values };
-        let names = ConstArgumentParameters { values: &values, types: &types, pattern_values, gate_arguments, source: text };
-        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let names = ConstArgumentParameters { values: &values, types: &types, pattern_values, gate_arguments, self_type_only: false, source: text };
+        let in_trait = matches!(item.kind, ItemKind::TraitMember(_));
+        let parsed = if in_trait { crate::parse::parse_trait_member(text) } else { crate::parse::parse_file(text) };
+        let Ok(file) = parsed else { continue };
         let Some(parsed) = file.items.first() else { continue };
-        let at = gate_arguments.then(|| match &parsed.kind {
-            Parsed::Fn(sig, _) => sig.recv_ty.as_ref().and_then(|t| const_argument_in_type(t, names))
-                .or_else(|| sig.params.iter().find_map(|(_, t)| const_argument_in_type(t, names)))
-                .or_else(|| sig.ret.as_ref().and_then(|t| const_argument_in_type(t, names)))
-                .or_else(|| const_argument_in_generics(&sig.generics, names)),
-            Parsed::Struct(_, g, fields) | Parsed::Union(_, g, fields) => const_argument_in_generics(g, names)
-                .or_else(|| const_argument_in_fields(fields, names)),
-            Parsed::Enum(_, g, variants) => const_argument_in_generics(g, names)
-                .or_else(|| variants.iter().find_map(|(_, fields, _)| const_argument_in_fields(fields, names))),
-            Parsed::Impl(g, tr, ty, _) => tr.as_ref().and_then(|(_, path)| const_argument_in_path(path, names))
-                .or_else(|| const_argument_in_type(ty, names)).or_else(|| const_argument_in_generics(g, names)),
-            Parsed::Trait(_, g, bounds, _) | Parsed::Type(_, g, bounds, None) => const_argument_in_generics(g, names)
-                .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, names))),
-            Parsed::Type(_, g, _, Some(ty)) => const_argument_in_generics(g, names).or_else(|| const_argument_in_type(ty, names)),
-            Parsed::Const(_, Some(ty), _) => const_argument_in_type(ty, names),
-            _ => None,
-        }).flatten();
-        let issue = at.map(|at| (at, GENERIC_CONST_OPERATION)).or_else(|| match &parsed.kind {
-            Parsed::Fn(sig, body) => {
-                sig.params.iter().find_map(|(pat, _)| const_parameter_in_pattern(pat, names.pattern_values, Default::default(), "function parameters cannot shadow const parameters (E0530)"))
-                    .or_else(|| body.as_ref().and_then(|body| const_argument_in_block(body, names)))
+        let check = |names: ConstArgumentParameters<'_>| {
+            let at = names.gate_arguments.then(|| match &parsed.kind {
+                Parsed::Fn(sig, _) => sig.recv_ty.as_ref().and_then(|t| const_argument_in_type(t, names))
+                    .or_else(|| sig.params.iter().find_map(|(_, t)| const_argument_in_type(t, names)))
+                    .or_else(|| sig.ret.as_ref().and_then(|t| const_argument_in_type(t, names)))
+                    .or_else(|| const_argument_in_generics(&sig.generics, names)),
+                Parsed::Struct(_, g, fields) | Parsed::Union(_, g, fields) => const_argument_in_generics(g, names)
+                    .or_else(|| const_argument_in_fields(fields, names)),
+                Parsed::Enum(_, g, variants) => const_argument_in_generics(g, names)
+                    .or_else(|| variants.iter().find_map(|(_, fields, _)| const_argument_in_fields(fields, names))),
+                Parsed::Impl(g, tr, ty, _) => tr.as_ref().and_then(|(_, path)| const_argument_in_path(path, names))
+                    .or_else(|| const_argument_in_type(ty, names)).or_else(|| const_argument_in_generics(g, names)),
+                Parsed::Trait(_, g, bounds, _) | Parsed::Type(_, g, bounds, None) => const_argument_in_generics(g, names)
+                    .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, names))),
+                Parsed::Type(_, g, _, Some(ty)) => const_argument_in_generics(g, names).or_else(|| const_argument_in_type(ty, names)),
+                Parsed::Const(_, Some(ty), _) => const_argument_in_type(ty, names),
+                _ => None,
+            }).flatten();
+            at.map(|at| (at, GENERIC_CONST_OPERATION)).or_else(|| match &parsed.kind {
+                Parsed::Fn(sig, body) => {
+                    sig.params.iter().find_map(|(pat, _)| const_parameter_in_pattern(pat, names.pattern_values, Default::default(), "function parameters cannot shadow const parameters (E0530)"))
+                        .or_else(|| body.as_ref().and_then(|body| const_argument_in_block(body, names)))
+                }
+                _ => None,
+            })
+        };
+        let issue = (!values.is_empty() || !types.is_empty()).then(|| check(names)).flatten().or_else(|| {
+            if !generic_self || !gate_arguments {
+                return None;
             }
-            _ => None,
+            let self_only = ConstArgumentParameters { values: &[], types: &["Self"], pattern_values: &[], self_type_only: true, ..names };
+            let message = if in_trait { GENERIC_CONST_OPERATION } else { GENERIC_SELF_CONST };
+            check(self_only).map(|(at, _)| (at, message))
         });
         let Some((at, message)) = issue else { continue };
         let line = item.line + at.line.saturating_sub(1) as usize;
@@ -25281,7 +25548,9 @@ fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Optio
         Expr::Struct(path, ..) => const_argument_in_path(path, names),
         Expr::MethodCall(_, _, args, ..) => const_argument_in_args(args, names),
         Expr::Cast(_, t) => const_argument_in_type(t, names),
-        Expr::Repeat(_, len) => {
+        // Repeat lengths use distinct inference rules, including the legacy
+        // acceptance of repeat lengths such as `[0; Self::LEN]`.
+        Expr::Repeat(_, len) if !names.self_type_only => {
             if !names.types.is_empty() && let Some(at) = const_expr_type_parameter(len, names.types) {
                 return Some((at, GENERIC_REPEAT_LENGTH));
             }

@@ -1336,6 +1336,46 @@ impl Cx<'_> {
         Some(&self.prog.sigs.get(self.root as usize)?.generics.iter().find(|g| g.0 == declared)?.1)
     }
 
+    /// Decide ambiguity from the parameter's written bounds in the generic body.
+    #[cold]
+    fn ambiguous_bound_method(&self, receiver: &Expr, method: &str) -> bool {
+        // A reference or blanket impl may add a candidate at an earlier receiver step.
+        if self.prog.ref_dispatch.contains_key(method) || self.prog.multi_blanket_methods.contains(method) {
+            return false;
+        }
+        let Some(bounds) = self.parameter_bounds(receiver) else { return false };
+        let Expr::Path(None, path) = strip_paren(receiver) else { return false };
+        let Some(name) = ident_of(path) else { return false };
+        let Some(declared) = self.generic_body.and_then(|body| body.sig.params.iter().find_map(|(pat, ty)| {
+            matches!(pat, Pat::Ident(_, _, argument, None) if argument == name).then_some(ty)
+        })) else { return false };
+        let (depth, last_ref) = match declared {
+            crate::parse::Ty::Ref(_, mutable, _) => (1, Some(*mutable)),
+            _ => (0, None),
+        };
+        let mut first = None;
+        let mut rank = usize::MAX;
+        let mut ambiguous = false;
+        for (id, owner) in super::bound_method_candidates(self.prog, bounds, method) {
+            let sig = &self.prog.sigs[id as usize];
+            let step = match sig.params.first() {
+                Some(Ty::Param(0)) => 3 * depth,
+                Some(Ty::Ref(mutable, Ty::Param(0))) => {
+                    if last_ref == Some(*mutable) { 3 * (depth - 1) } else { 3 * depth + 1 + usize::from(*mutable) }
+                }
+                _ => return false,
+            };
+            if step < rank {
+                first = Some(owner);
+                rank = step;
+                ambiguous = false;
+            } else if step == rank && first != Some(owner) {
+                ambiguous = true;
+            }
+        }
+        ambiguous
+    }
+
     /// The fmt trait a value of a type parameter takes from its bounds (`x: T` / `x: &T` with `T: Debug`), as
     /// bound_method_call finds the parameter: a parameter of the fn itself, not a `let` shadowing it. None without one
     /// such bound, or with both (rustc's E0034)
@@ -1592,6 +1632,11 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        if self.user_code && self.explicit_trait.is_none() && !self.env.params.is_empty()
+            && self.prog.multi_trait_methods.contains(method) && self.ambiguous_bound_method(recv, method)
+        {
+            return err(msp.at, format!("multiple applicable items in scope {}", super::RIGID_METHOD_AMBIGUITY));
+        }
         if method == "to_owned" && self.explicit_trait.is_none()
             && self.texts.path_to_owned.contains(&crate::ast_infer::expr_hash(e))
         {
@@ -8302,6 +8347,18 @@ impl Cx<'_> {
             if !sig.has_body && !placeholder {
                 return err(span, format!("`{}` has no implementation for `{}`", self.prog.names[id as usize], self.prog.tn(args[0])));
             }
+            if sig.has_body && !placeholder && self.user_code
+                && let Some(tr) = tr0
+                && let Some(&end) = self.prog.trait_ngen.get(tr).filter(|&&n| n > 1)
+                && let Some(trait_args) = args.get(1..end)
+                // A generic body's concrete recheck can still see a provisional numeric default.
+                && self.prog.tdb.excludes_default_call(self.prog, args[0], tr, trait_args, !self.prog.sigs[self.root as usize].is_generic())
+            {
+                let args_text = trait_args.iter().map(|&ty| crate::traits::display_ty(self.prog, ty)).collect::<Vec<_>>().join(", ");
+                let goal = format!("{tr}<{args_text}>");
+                let recv = crate::traits::display_ty(self.prog, args[0]);
+                return err(span, format!("{} (E0277)", crate::traits::not_held(&recv, &goal)));
+            }
         }
         let mut g = self.insts.lock().unwrap();
         // The placeholder check can prove a mutable reference lacks Copy or
@@ -10127,18 +10184,20 @@ impl Cx<'_> {
             {
                 exp = self.projected_callable_hint(&sig0, pt, result);
             }
-            // (an `unsafe fn`, or one an `extern` block declares, passed where a closure trait bounds the parameter
-            // (`F: Fn(&isize) -> isize`, by value or behind `&` / `&mut`): it implements none of the closure traits
-            // (E0277, unboxed-closures/unboxed-closures-unsafe-extern-fn.rs))
+            // Unsafe functions and functions using a foreign ABI do not implement Fn traits.
             if let (Some(x), true) = (&fbt, self.user_code) {
-                let inner = match strip_paren(a) {
-                    Expr::Ref(_, i) => strip_paren(i),
-                    e => e,
-                };
-                if let Some(f) = self.fn_item(inner).filter(|&f| self.prog.sigs[f as usize].is_unsafe) {
+                let mut inner = strip_paren(a);
+                while let Expr::Ref(_, value) = inner {
+                    inner = strip_paren(value);
+                }
+                if let Some(f) = self.fn_item(inner)
+                    && let signature = &self.prog.sigs[f as usize]
+                    && (signature.is_unsafe || signature.foreign_abi)
+                {
                     let name = self.prog.names[f as usize].rsplit("::").next().unwrap_or("").to_string();
                     let b = x.2.trim().replace(" (", "(").replace("( ", "(").replace(" )", ")").replace("& ", "&");
-                    return Err(self.at(super::borrowck::pos(a), format!("expected an `{b}` closure, found `unsafe fn` `{name}` (E0277)")));
+                    let kind = if signature.is_unsafe { "unsafe fn" } else { "extern fn" };
+                    return Err(self.at(super::borrowck::pos(a), format!("expected an `{b}` closure, found `{kind}` `{name}` (E0277)")));
                 }
             }
             // (a closure made where nothing was expected, passed by name where a bound takes a reference (for any
@@ -11009,7 +11068,20 @@ impl Cx<'_> {
             }
         }
         let sol_rg = if self.rg_on() { Some(sol0.clone()) } else { None };
-        let explicit = turbofish.is_some_and(|t| t.iter().any(|a| matches!(a, GArg::Ty(_))));
+        // A suffix can fix a type argument just as a turbofish does. Only
+        // use exact matching when the literals supply every type argument.
+        let explicit = turbofish.is_some_and(|t| t.iter().any(|a| matches!(a, GArg::Ty(_))))
+            || self.user_code && skip == 0 && sig0.generics.len() == args.len()
+                && sig0.generics.iter().any(|(_, bounds)| !bounds.is_empty())
+                && arg_tys.iter().any(|ty| matches!(ty, Ty::I32 | Ty::F64))
+                && sig0.params.iter().zip(args).zip(&arg_tys).enumerate().all(|(i, ((&parameter, argument), &ty))| {
+                    let literal = match strip_paren(argument) {
+                        Expr::Unary(op, operand, _) if op == "-" => strip_paren(operand),
+                        expression => expression,
+                    };
+                    parameter == Ty::Param(i as u8) && (ty.is_int() || ty.is_float())
+                        && matches!(literal, Expr::Lit(..)) && self.own_ty(literal) == Some(ty)
+                });
         let prev = crate::traits::EXPLICIT_ARGS.with(|e| e.replace(explicit));
         // (its type parameters the arguments left: from the trait object the result is coerced to, by an impl whose
         // associated type is what the object binds (`iter::empty()` as a `dyn Iterator<Item = &'a T>`: `impl<T>

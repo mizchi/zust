@@ -17,40 +17,40 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-10 17:35 UTC on `c80bb28`: 231 of 273 crates build (84.8% of their downloads); 343 errors in 37 packages.
+Survey of 2026-12-11 08:50 UTC on `2ef4fd1`: 236 of 273 crates build (87.2% of their downloads); 360 errors in 33 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | zago panicked: index out of bounds: the len is N but the index is N | none yet | 4.1% | 9 |
-| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.5% | 3 |
-| 3 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 2.0% | 5 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.1% | 3 |
+| 2 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 2.5% | 5 |
+| 3 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
 | 4 | macro `…` is not supported | none yet | 0.6% | 0 |
-| 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
-| 6 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 0 |
-| 7 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
-| 8 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
-| 9 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
-| 10 | unsupported expression in constant | none yet | 0.3% | 1 |
-| 11 | not an integer constant | none yet | 0.3% | 0 |
-| 12 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.3% | 0 |
+| 5 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 0 |
+| 6 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
+| 7 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
+| 8 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
+| 9 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.4% | 0 |
+| 10 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.4% | 0 |
+| 11 | unsupported expression in constant | none yet | 0.3% | 1 |
+| 12 | not an integer constant | none yet | 0.3% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.5% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.1% | 1 | mismatched types (to sort by cause) |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 1 | value paths zustc cannot resolve |
-| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
+| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.4% | 1 | value paths zustc cannot resolve |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 1 | E0277: std impls the prelude lacks, found as a bound |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
-No issue yet, the next to file: zago panicked: index out of bounds: the len is N but the ind… (4.1%); the size for values of type `…` cannot be known at compilati… (2.0%); macro `…` is not supported (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); use of moved value: `…` (moved at N:N) (0.4%).
+No issue yet, the next to file: the size for values of type `…` cannot be known at compilati… (2.5%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.6%); use of moved value: `…` (moved at N:N) (0.4%); cannot infer the return type of this closure; annotate it (`… (0.4%).
 
 <!-- /crate-priorities -->
 

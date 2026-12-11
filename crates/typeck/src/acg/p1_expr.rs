@@ -2715,6 +2715,14 @@ impl Cx<'_> {
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
                 let to = self.parse_ty(ty)?;
+                // An array can supply a slice's metadata but cannot become the tail of an unrelated struct.
+                if let Ty::Ptr(_, pointee) = to && pointee.is_dst_struct()
+                    && let Expr::Ref(mutable, value) = strip_paren(x)
+                    && matches!(strip_paren(value), Expr::Array(elements) if elements.is_empty())
+                {
+                    let reference = if *mutable { "&mut" } else { "&" };
+                    return err(expr_start(x), format!("casting `{reference}[_; 0]` as `{}` is invalid (E0606)", self.prog.tn(to)));
+                }
                 // (`&my_fn as &fn(&Event<'_>)`, or `as _` where one is expected: a reference to a fn item is no reference
                 // to a fn pointer, and no coercion makes it one (E0605, cast/func-pointer-issue-140491.rs))
                 if let Expr::Ref(_, inner) = strip_paren(x) {
@@ -2948,6 +2956,12 @@ impl Cx<'_> {
                     && (m || !pm) && let Some(fat) = self.dyn_upcast(value, g, w)
                 {
                     return Ok((Some(fat), to));
+                }
+                if let (Ty::Ptr(_, source), Ty::Ptr(_, target)) = (from, to)
+                    && (source.is_dst_struct() || target.is_dst_struct())
+                    && self.incompatible_wrapped_metadata(*source, *target)
+                {
+                    return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
                 }
                 match (from, to) {
                     (Ty::Ref(false, _), Ty::Ptr(true, _)) => {
@@ -3438,7 +3452,7 @@ impl Cx<'_> {
 
     /// The type e has whatever is expected of it: a suffixed literal's (`1000u16`), what inference gave another
     /// expression; None for a literal without a suffix, which takes the expected type
-    fn own_ty(&self, e: &Expr) -> Option<Ty> {
+    pub(super) fn own_ty(&self, e: &Expr) -> Option<Ty> {
         match strip_paren(e) {
             Expr::Lit(l, _) => match lit::lit(l) {
                 Some(Lit::Int(i)) => Ty::from_suffix(i.suffix()).or(match i.suffix() {
@@ -5428,6 +5442,46 @@ impl Cx<'_> {
         err(expr_start(source), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)))
     }
 
+    /// A cast that reinterprets a wrapper keeps the original metadata word.
+    #[cold]
+    fn incompatible_wrapped_metadata(&self, mut source: Ty, mut target: Ty) -> bool {
+        fn principal<'a>(p: &Program, object: &'a str) -> Option<Option<&'a str>> {
+            let head = object.split('+').next()?.trim();
+            if head.is_empty() || !head.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return None;
+            }
+            Some((!crate::ast_types::is_auto_trait(head) || p.user_traits.contains(head)).then_some(head))
+        }
+        let mut reinterprets = false;
+        let wrapper = |ty: Ty| match ty {
+            Ty::Struct(sid) if ty.is_dst_struct() => Some(self.prog.base_of(sid)),
+            _ => None,
+        };
+        for _ in 0..16 {
+            let (from, to) = (wrapper(source), wrapper(target));
+            if from.is_none() && to.is_none() {
+                // Matching wrappers can use an unsizing coercion which changes the tail's metadata.
+                return reinterprets && match (source, target) {
+                    (Ty::Dyn(from), Ty::Dyn(to)) => {
+                        matches!((principal(self.prog, from), principal(self.prog, to)), (Some(from), Some(to)) if from != to)
+                    }
+                    (Ty::Dyn(_), Ty::Slice(_) | Ty::Str) | (Ty::Slice(_) | Ty::Str, Ty::Dyn(_)) => true,
+                    _ => false,
+                };
+            }
+            reinterprets |= from != to;
+            if from.is_some() {
+                let Some(tail) = self.struct_tail_of(source) else { return false };
+                source = tail;
+            }
+            if to.is_some() {
+                let Some(tail) = self.struct_tail_of(target) else { return false };
+                target = tail;
+            }
+        }
+        false
+    }
+
     /// Change the metadata to the selected supertrait table, preserving the data pointer.
     fn dyn_upcast(&mut self, fat: Value, got: &str, want: &str) -> Option<Value> {
         if self.dyn_coerces(got, want) {
@@ -6241,6 +6295,22 @@ impl Cx<'_> {
             }
             return err(SP, format!("no method named `{name}` found for `dyn {tr}`"));
         };
+        // The index alone cannot establish an inherent method's visibility across modules.
+        if self.user_code && named.is_none() && !self.prog.has_mods && self.prog.item_crate.is_empty()
+            && self.prog.user_traits.contains(tr)
+            && let Some(Ty::Ref(mutable, _)) = self.prog.sigs[decls[idx] as usize].params.first()
+        {
+            let base = tr.rsplit("::").next().unwrap_or(tr);
+            let key = format!("__dyn_{base}::{name}");
+            let candidates = self.prog.index.get(&key).into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten());
+            if candidates.copied().any(|id| {
+                let signature = &self.prog.sigs[id as usize];
+                signature.has_self && signature.impl_trait.is_none()
+                    && matches!(signature.params.first(), Some(Ty::Ref(m, Ty::Dyn(owner))) if m == mutable && **owner == *tr_full)
+            }) {
+                return err(span.at, "multiple applicable items in scope (E0034)");
+            }
+        }
         let ds = &self.prog.sigs[decls[idx] as usize];
         if let (Some(rt), true) = (recv_ty, self.user_code) {
             // (a method `where Self: Sized` is not in the vtable)
@@ -6744,7 +6814,8 @@ impl Cx<'_> {
     /// `where Self: Iterator<Item = &T>`). The `_` of `collect::<Vec<_>>()` is filled with `Self::Item`
     pub(crate) fn solve_assoc_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-        for _ in 0..2 {
+        for pass in 0..2 {
+            let mut waiting_for_args = false;
             for (g, (_, bounds)) in sig.generics.iter().enumerate() {
                 let Some(gt) = sol[g] else { continue };
                 if self.prog.has_param(gt) {
@@ -6753,6 +6824,33 @@ impl Cx<'_> {
                 for b in bounds {
                     for (name, want) in assoc_constraints(b) {
                         let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
+                        let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
+                        // Callable blanket impls can supply parameters from the call signature.
+                        if self.prog.tdb.user.contains(tr) && !self.prog.holds_placeholder(gt, 0) && !matches!(gt, Ty::Dyn(_))
+                            && self.prog.callable_sig(gt).is_none()
+                        {
+                            let target = self.prog.partial_subst(want, sol);
+                            if !self.prog.has_param(target) {
+                                continue;
+                            }
+                            let Some((_, args)) = crate::ast_summary::bound_args(b) else { continue };
+                            let Some(args) = args.iter().map(|syn| {
+                                let arg = self.prog.resolve_bound_g(syn, &names, sig.self_ty).ok()?;
+                                let arg = self.prog.partial_subst(arg, sol);
+                                if self.prog.has_param(arg) {
+                                    waiting_for_args = true;
+                                    return None;
+                                }
+                                Some(arg)
+                            }).collect::<Option<Vec<_>>>() else { continue };
+                            if let Some(actual) = self.prog.tdb.infer_binding(self.prog, gt, tr, &name, &args) {
+                                let mut candidate = sol.to_vec();
+                                if self.prog.match_ty_exact(target, actual, &mut candidate) {
+                                    sol.copy_from_slice(&candidate);
+                                }
+                            }
+                            continue;
+                        }
                         // (`I: IntoIterator<Item = A>` with a Vec or a HashMap: the prelude's collections have an `into_iter`
                         // method, not an IntoIterator impl; the Item is that of the iterator it returns)
                         let actual = self.prog.assoc_of(gt, &name).or_else(|| {
@@ -6774,6 +6872,9 @@ impl Cx<'_> {
                         }
                     }
                 }
+            }
+            if pass == 0 && waiting_for_args {
+                self.args_from_bounds(sig, sol);
             }
         }
         for g in 0..sol.len() {
@@ -6938,6 +7039,9 @@ impl Cx<'_> {
         // (a callee behind std's Rc / Arc, `action(info)` with `action: &Arc<dyn Fn(&Info) + Send + Sync>`
         // (signal-hook-registry's): the call derefs to what is called, as rustc's does)
         if let Expr::Call(func, cargs) = c {
+            if let Some(parameter) = self.non_callable_param(func) {
+                return err(err_pos(func), format!("expected function, found `{parameter}` {}", super::RIGID_CALLABLE));
+            }
             if let Some(f) = self.rc_callee(func) {
                 let call = self.keep_expr(Expr::Call(Box::new(f), cargs.clone()));
                 return self.call_value(call, expected);
@@ -6947,6 +7051,20 @@ impl Cx<'_> {
         let r = self.call_value_inner(c, expected);
         self.bk_call_temps_end(t0);
         r
+    }
+
+    /// Check the callee's declared type before a concrete instance can make it callable.
+    fn non_callable_param(&self, func: &Expr) -> Option<&str> {
+        if !self.user_code || !self.env_rigid || self.inline_depth != 0 || self.closure_body || self.gen_params.is_empty() {
+            return None;
+        }
+        let mut declared = self.gen_ty(func, 0)?;
+        while let Ty::Ref(_, inner) | Ty::Box(inner) = declared {
+            declared = *inner;
+        }
+        let Ty::Param(index) = declared else { return None };
+        let (name, bounds) = self.prog.sigs[self.root as usize].generics.get(index as usize)?;
+        self.prog.tdb.non_callable_bounds(bounds).then_some(name.as_str())
     }
 
     /// The callee of a call through std's Rc / Arc (behind references too) with the derefs written: `(&**f)` for a
@@ -7308,6 +7426,11 @@ impl Cx<'_> {
                         let from = if matches!(ret, Ty::Ref(..)) || self.bk_ty(ret).1 { crate::ast_summary::fn_bound_ret_from(&b) } else { vec![] };
                         self.bk_frame_end_call_from(&args, &from);
                         return Ok(r);
+                    }
+                    if self.user_code && self.env_rigid && self.inline_depth == 0 && !self.closure_body
+                        && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| self.prog.tdb.non_callable_bounds(bounds))
+                    {
+                        return err(err_pos(func), format!("expected function, found `{}` {}", self.prog.tn(t), super::RIGID_CALLABLE));
                     }
                     return err(SP, format!("expected a function, found `{}`", self.prog.tn(t)));
                 };
@@ -8018,6 +8141,12 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        if self.user_code && self.env.params.is_empty() && !self.prog.ambiguous_methods.is_empty()
+            && let Expr::Path(None, path) = strip_paren(func)
+            && self.ambiguous_associated_call(path)
+        {
+            return err(path.pos, "multiple applicable items in scope (E0034)");
+        }
         if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
             return Ok(result);
         }
@@ -8850,6 +8979,16 @@ impl Cx<'_> {
             let (pp, targs) = self.turbofish_split(p);
             if let Some(sid) = self.prog.struct_by_p(&pp, self.self_sid) {
                 if self.lookup(&p.segs[0].name).is_none() && self.prog.fn_by_p(&pp, self.self_sid).is_none() {
+                    if self.user_code && p.pos.line != 0 && self.prog.unit_structs.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
+                        let ty = Ty::Struct(sid);
+                        if self.prog.implements(ty, "Deref") {
+                            let span = crate::parse::Span { start: p.pos, at: p.pos };
+                            let callee = Expr::Unary("*".to_string(), func.clone(), span);
+                            let call = self.keep_expr(Expr::Call(Box::new(callee), cargs.clone()));
+                            return self.call_value(call, expected);
+                        }
+                        return err(p.pos, format!("expected function, found unit struct `{}` {}", self.prog.tn(ty), super::RIGID_CALLABLE));
+                    }
                     let n = self.prog.structs[sid as usize].fields.len();
                     if n != cargs.len() {
                         return err(SP, format!("this struct takes {n} fields"));
@@ -9199,6 +9338,43 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         r
+    }
+
+    /// An unqualified associated call can name functions from multiple traits at once.
+    #[cold]
+    fn ambiguous_associated_call(&self, path: &crate::parse::Path) -> bool {
+        // Module and dependency traits require a separate scope check.
+        if self.prog.has_mods || !self.prog.item_crate.is_empty() {
+            return false;
+        }
+        let [owner, function] = path.segs.as_slice() else { return false };
+        let Some(&sid) = self.prog.struct_index.get(&owner.name) else { return false };
+        let adt = &self.prog.structs[sid as usize];
+        if !owner.args.is_empty() || !adt.generics.is_empty()
+            || !self.prog.ambiguous_methods.get(&function.name).is_some_and(|types| types.contains(&Ty::Struct(sid)))
+        {
+            return false;
+        }
+        if adt.is_enum && self.prog.variant_by_p(&PPath::of(path), self.self_sid).is_some() {
+            return false;
+        }
+        let key = format!("{}::{}", owner.name, function.name);
+        let candidates = self.prog.index.get(&key).into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten());
+        let mut first_trait = None;
+        let mut ambiguous = false;
+        for &id in candidates {
+            let sig = &self.prog.sigs[id as usize];
+            if sig.self_ty != Some(Ty::Struct(sid)) {
+                continue;
+            }
+            let Some(trait_name) = sig.impl_trait.as_deref() else { return false };
+            let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim();
+            if sig.generics.is_empty() && self.prog.user_traits.contains(trait_name) && self.prog.associated_trait_in_scope(trait_name) {
+                ambiguous |= first_trait.is_some_and(|first| first != trait_name);
+                first_trait = Some(trait_name);
+            }
+        }
+        ambiguous
     }
 
     #[cold]

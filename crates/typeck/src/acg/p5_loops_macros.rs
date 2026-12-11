@@ -3914,6 +3914,47 @@ impl Cx<'_> {
         Some((id, ty))
     }
 
+    /// The standard `Ord::cmp` of sized built-in or derived types is supplied by comparison glue.
+    #[cold]
+    fn qualified_ord_value(&mut self, qualifier: &crate::parse::Ty, path: &Path, expected: Option<Ty>) -> Option<R<V>> {
+        let [modules @ .., trait_name, member] = path.segs.as_slice() else { return None };
+        if trait_name.name != "Ord" || member.name != "cmp" || self.prog.user_traits.contains("Ord")
+            || path.segs.iter().any(|segment| !segment.args.is_empty())
+        {
+            return None;
+        }
+        match modules {
+            [] => {}
+            [root, module] if matches!(root.name.as_str(), "std" | "core") && module.name == "cmp" => {}
+            _ => return None,
+        }
+        let &id = self.prog.index.get("__exr_cmp_m")?;
+        let ty = self.parse_ty(qualifier).ok()?;
+        let caller = &self.prog.sigs[self.root as usize];
+        if caller.is_generic() {
+            let written = crate::ast_types::tysyn(qualifier, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+            let names: Vec<_> = caller.generics.iter().map(|(name, _)| name.as_str()).collect();
+            let declared = self.prog.resolve_g(&written, &names).ok()?;
+            // Look for the declared bound before considering a concrete recheck with a type that happens to implement Ord.
+            if let Ty::Param(index) = declared {
+                let (_, bounds) = caller.generics.get(index as usize)?;
+                if !bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Ord"], false, 0)) {
+                    return None;
+                }
+            } else if self.prog.has_param(declared) {
+                return None;
+            }
+        }
+        if self.prog.maybe_unsized(ty) || self.prog.tdb.holds(self.prog, ty, "Ord") != crate::traits::Ans::Yes {
+            return None;
+        }
+        let mut helper = path_of("__exr_cmp_m");
+        helper.pos = path.pos;
+        helper.segs[0].args.push(GArg::Ty(qualifier.clone()));
+        let helper = self.keep_expr(Expr::Path(None, helper));
+        Some(self.fn_value(helper, id, expected))
+    }
+
     /// `std::u32::MAX`: the primitive type's own path (out of path_value, which every path expression goes through)
     #[cold]
     #[inline(never)]
@@ -4534,6 +4575,9 @@ impl Cx<'_> {
                 if sg.has_body || sg.is_extern {
                     return self.fn_value(e, id, _expected);
                 }
+            }
+            if let Some(result) = self.qualified_ord_value(q, p, _expected) {
+                return result;
             }
         }
         // (`Tr::m` as a value of an expected `fn(&S, ..) -> R`: the impl's method of the first parameter's type, as

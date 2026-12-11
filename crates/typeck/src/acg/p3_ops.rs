@@ -218,7 +218,9 @@ impl Cx<'_> {
                 // plain one is missing)
                 // (an impl of the trait (derived or written), not an inherent `eq` / `partial_cmp`, which
                 // Program::implements also counts)
-                user && b == sid && !self.prog.impls.contains(&(b, tr.to_string())) && !self.prog.blanket_traits.contains(tr)
+                let known = b == sid || self.env_rigid && self.prog.item_crate.is_empty() && !self.prog.has_mods
+                    && self.prog.holds_placeholder(t, 0);
+                user && known && !self.prog.impls.contains(&(b, tr.to_string())) && !self.prog.blanket_traits.contains(tr)
                     && !{
                         // (`impl PartialEq<i32> for S`: the functions `S::<PartialEq<i32>>::eq`, which `==` picks directly)
                         let fs = if tr == "PartialEq" { &self.prog.peq } else { &self.prog.pord };
@@ -348,14 +350,25 @@ impl Cx<'_> {
             return Ok((Some(res), Ty::Bool));
         }
 
-        // (E0369 / E0368: an operator on a type parameter whose bounds have not the operator's trait (`a * b` with
-        // `T: MyMul<f64>`: a method of that name is not the operator). Not one behind a reference, which a where
-        // clause may give it (`for<'x> &'x T: Add<&'x T>`)
-        // (behind a reference: no check, and none of the mismatches the numeric path would make: the placeholder's
-        // instance is left unchecked)
-        // (only where placeholders are: zustc check's last round)
-        let placeholders = matches!(op, "+" | "-" | "*" | "/" | "%") && self.prog.any_placeholder();
-        if let Some(lt @ Ty::Ref(_, Ty::Struct(sid))) = if placeholders { self.peek(left) } else { None } {
+        // Check arithmetic in the generic body's placeholder environment. A reference can have its own
+        // operator impl or where bound, independently of the referent's bounds.
+        let arithmetic = match op {
+            "+" => Some("Add"),
+            "-" => Some("Sub"),
+            "*" => Some("Mul"),
+            "/" => Some("Div"),
+            "%" => Some("Rem"),
+            _ => None,
+        };
+        let placeholder_lhs = arithmetic.filter(|_| self.prog.any_placeholder()).and_then(|tr| self.peek(left).map(|lhs| (lhs, tr)));
+        if let Some((lt @ Ty::Ref(_, Ty::Struct(sid)), tr)) = placeholder_lhs {
+            if !assign && self.user_code && self.env_rigid && self.prog.is_placeholder(*sid)
+                && self.prog.item_crate.is_empty() && !self.prog.user_traits.contains(tr)
+                && !self.prog.ref_impls_trait(tr) && !self.prog.blanket_traits.contains(tr)
+            {
+                let message = self.cannot_op(op, lt, right).replace("(E0369)", RIGID_OPERATOR);
+                return Err(self.at(self.op_pos(e), message));
+            }
             if self.prog.structs[*sid as usize].placeholder.is_some() && self.peek(right).is_some_and(|r| !matches!(r, Ty::Ref(..) | Ty::Struct(_))) {
                 return err(SP, "an operator on a reference to a type parameter and a value of another type");
             }
@@ -367,16 +380,8 @@ impl Cx<'_> {
                 }
             }
         }
-        if let Some(lt @ Ty::Struct(sid)) = if placeholders { self.peek(left) } else { None } {
-            let tr = match op {
-                "+" => "Add",
-                "-" => "Sub",
-                "*" => "Mul",
-                "/" => "Div",
-                "%" => "Rem",
-                _ => "",
-            };
-            if let (Some(bs), false) = (&self.prog.structs[sid as usize].placeholder, tr.is_empty()) {
+        if let Some((lt @ Ty::Struct(sid), tr)) = placeholder_lhs {
+            if let Some(bs) = &self.prog.structs[sid as usize].placeholder {
                 // (the trait of the operator's form, `AddAssign` for `+=`; a bound's supertraits give it too
                 // (`trait Sum: Add<Output = Self>`); a bound zustc does not know may)
                 let want = if assign { format!("{tr}Assign") } else { tr.to_string() };
@@ -393,7 +398,8 @@ impl Cx<'_> {
                     let m = if assign {
                         format!("binary assignment operation `{op}=` cannot be applied to type `{}` (E0368)", self.prog.tn(lt).replace('#', ""))
                     } else {
-                        self.cannot_op(op, lt, right)
+                        let message = self.cannot_op(op, lt, right);
+                        if self.env_rigid { message.replace("(E0369)", RIGID_OPERATOR) } else { message }
                     };
                     return Err(self.at(self.op_pos(e), m));
                 }
@@ -719,7 +725,7 @@ impl Cx<'_> {
             let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
             let message = format!("binary operation `{op}` cannot be applied to type `{}`", self.prog.tn(lt));
             if self.prog.holds_placeholder(lt, 0) {
-                return Err(self.at(pos, format!("{message} {RIGID_COMPARISON}")));
+                return Err(self.at(pos, format!("{message} {RIGID_OPERATOR}")));
             }
             return err(pos, format!("{message} (E0369)"));
         }
@@ -2116,6 +2122,15 @@ impl Cx<'_> {
                 }
             },
         };
+        let def = &self.prog.structs[inst as usize];
+        let variant = match vi {
+            Some(vi) => match def.variants.get(vi) {
+                Some(variant) => Some(variant),
+                // Unresolved associated types can leave a generic instance without variants.
+                None => return err(span, format!("cannot determine the layout of `{}`", def.name)),
+            },
+            None => None,
+        };
         let t = Ty::Struct(inst);
         // Even a fieldless constructor has to obey the enum's generic parameter bounds.
         // A struct constructor also needs storage for a sized value before any coercion.
@@ -2130,13 +2145,13 @@ impl Cx<'_> {
             Some(d) if t == self.ret => d,
             _ => self.temp_fresh(t),
         };
-        let fields = fields_of(self, inst);
-        if let Some(vi) = vi {
-            let sd = &self.prog.structs[inst as usize];
-            let (tag, discr) = (sd.tag, sd.variants[vi].discr);
-            let tv = self.b.ins().iconst(clif_ty(tag).unwrap(), discr);
+        let fields = if let Some(variant) = variant {
+            let tv = self.b.ins().iconst(clif_ty(def.tag).unwrap(), variant.discr);
             self.b.ins().store(mf(), tv, a, 0);
-        }
+            &variant.fields
+        } else {
+            &def.fields
+        };
         for (fi, v, vt, sp) in vals {
             // (a type whose fields are not known (of a placeholder's associated type): an error, not a panic)
             let Some(&(_, fty, off)) = fields.get(fi) else {
@@ -2951,6 +2966,17 @@ impl Cx<'_> {
 
     pub(crate) fn repeat_lit(&mut self, e: &Expr, expected: Option<Ty>, discard: bool) -> R<V> {
         let Expr::Repeat(x, len) = e else { unreachable!() };
+        let operand = strip_paren(x);
+        let constant_ty = match operand {
+            Expr::Path(owner, p) if owner.is_some() || ident_of(p).is_none_or(|n| self.lookup(n).is_none()) => {
+                self.const_of(operand).and_then(|id| {
+                    let item = &self.prog.consts[id as usize];
+                    item.stat.is_none().then_some(item.ty)
+                })
+            }
+            _ => None,
+        };
+        let constant = constant_ty.is_some() || matches!(operand, Expr::Const(_));
         // (`[0; _]`: the length the expected array type has)
         let (n, expected) = if crate::ast_types::infer_array_len(len) {
             let concrete_array = |ty: &Ty| matches!(ty, Ty::Array(_, n) if *n < crate::types::CONST_LEN_BASE);
@@ -2964,9 +2990,34 @@ impl Cx<'_> {
         // (the element's type: of an expected array, or of a slice, as `&[0; N]` where `&[u8]` is expected, behind a
         // reference that is not promoted to static data (a length that is not a literal))
         let exp = match expected {
-            Some(Ty::Array(t, _) | Ty::Slice(t)) => Some(*t),
+            Some(Ty::Array(t, _) | Ty::Slice(t)) => Some(*t).filter(|&t| !has_hole(self.prog, t)),
             _ => None,
         };
+        let inline_never = n == 0
+            && matches!(operand, Expr::Cast(inner, ty) if matches!(strip_paren(inner), Expr::Const(_)) && matches!(**ty, crate::parse::Ty::Never));
+        if inline_never {
+            // Check the inline operand without adding an execution path to it.
+            let done = self.b.create_block();
+            let check = self.b.create_block();
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(check);
+            let temps = self.temps.len();
+            let dead = self.dead_stmt;
+            self.expr(x, exp)?;
+            self.temps.truncate(temps);
+            if self.b.live_block().is_some() {
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+            }
+            self.b.switch_to_block(done);
+            self.dead_stmt = dead;
+        }
+        if n == 0 && (constant_ty == Some(Ty::Never) || inline_never) {
+            let t = Ty::Array(intern(exp.unwrap_or(Ty::Never)), 0);
+            return Ok(((!discard).then(|| self.temp(t)), t));
+        }
+        if self.user_code && let Some(t) = constant_ty.filter(|t| t.is_unsized()) {
+            return err(expr_start(x), format!("the size for values of type `{}` cannot be known at compilation time {}", self.prog.tn(t), super::RIGID_REPEAT_BOUND));
+        }
         let (v, elem) = self.expr(x, exp)?;
         if elem == Ty::Never {
             return Ok((None, Ty::Never));
@@ -2981,12 +3032,6 @@ impl Cx<'_> {
         };
         // (E0277: two or more copies of a value need it to be Copy; a constant (`[C; 4]`, `[const { .. }; 4]`) is
         // evaluated for each)
-        let constant = match strip_paren(x) {
-            // (the resolver's: `Self::C`, `m::C`, a local of the name shadows it)
-            e @ Expr::Path(None, p) => p.segs.len() >= 1 && (p.segs.len() >= 2 || self.lookup(&p.segs[0].name).is_none()) && self.const_of(e).is_some(),
-            Expr::Const(_) => true,
-            _ => false,
-        };
         // (Copy as a trait: `&mut T` is not, though the borrow check's is_copy counts it, as it is reborrowed)
         let is_copy = |p: &Program, t: Ty| super::borrowck::is_copy(p, t, 0) && !copy_mut_ref(p, t, 0);
         if n >= 2 && self.user_code && !constant && !is_copy(self.prog, elem) {

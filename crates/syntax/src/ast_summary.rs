@@ -4803,10 +4803,20 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
         _ => None,
     }).collect();
     if let Some(r) = &ow.regions {
-        let mut used = vec![];
-        named_lifetimes(t, &mut used);
-        if let Some(l) = used.iter().find(|l| r.free.contains(l)) {
-            return Err(format!("\u{2}the lifetime parameter `{l}` is not constrained by the impl trait, self type, or predicates (E0207)"));
+        if !r.free.is_empty() {
+            let mut used = vec![];
+            if let PTy::Dyn(bounds) = t {
+                // The object's lifetime is part of its type. Trait arguments may erase lifetimes through aliases.
+                used.extend(bounds.iter().filter_map(|bound| match bound {
+                    Bound::Lifetime(lifetime) => Some(lifetime.clone()),
+                    _ => None,
+                }));
+            } else {
+                named_lifetimes(t, &mut used);
+            }
+            if let Some(l) = used.iter().find(|l| r.free.contains(l)) {
+                return Err(format!("\u{2}the lifetime parameter `{l}` is not constrained by the impl trait, self type, or predicates (E0207)"));
+            }
         }
         // (the value is well formed, as the header implies: `type Out = &'a T;` needs `T: 'a`)
         if !ow.is_trait {
