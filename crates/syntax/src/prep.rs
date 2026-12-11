@@ -1072,7 +1072,11 @@ fn skeleton(t: &str, names: &[String], free: &[String]) -> (String, u64, bool) {
             // (not a lifetime's name, `&'static [&'static str]`, which the tokens give as the word after the `'`: the
             // `=` of a match arm after it was taken for an initializer's, and the body blanked to its end)
             let lifetime = toks[k].1 > 0 && s[toks[k].1 - 1] == b'\'';
-            if (w == b"const" || w == b"static") && !is_fn && !lifetime {
+            // (nor a raw pointer's, `fn create(ptr: *const Entry) -> Self { while let .. = .. }`, or a const generic's,
+            // `<const N: usize = 2>`: the `=` after it was taken for an initializer's, and the fn's body blanked to its
+            // end, its braces too (syn's buffer.rs: the dependents' reduced source did not balance, mizchi/zust#1290))
+            let not_item = k > 0 && (is_sym(k - 1, b'*') || is_sym(k - 1, b'<') || is_sym(k - 1, b','));
+            if (w == b"const" || w == b"static") && !is_fn && !lifetime && !not_item {
                 let mut j = k + 1;
                 let mut d = 0i32;
                 let mut eq = n;
@@ -2432,6 +2436,20 @@ mod tests {
         let plain = "fn f(n: &[&str]) -> usize {\n    match n.len() {\n        0 => 0,\n        k => k,\n    }\n}\n";
         assert_eq!(skeleton(t, &[], &[]).0, skeleton(plain, &[], &[]).0);
         assert!(skeleton(t, &[], &[]).0.trim_end().ends_with('}'));
+    }
+
+    /// A raw pointer's `const` in a signature, `*const Entry` (syn's Cursor::create), and a const generic's are no
+    /// `const` items: the `=` of a `while let` after it was taken for an initializer's, and the body blanked to the
+    /// chunk's end, its braces too, so a dependent's reduced source did not balance
+    #[test]
+    fn skeleton_reads_a_raw_pointer_as_no_const() {
+        use super::skeleton;
+        let t = "unsafe fn f(mut p: *const u8, e: *const u8) -> u8 {\n    while let 0 = unsafe { *p } {\n        p = e;\n    }\n    0\n}\n";
+        let plain = "unsafe fn f(mut p: P, e: P) -> u8 {\n    while let 0 = unsafe { *p } {\n        p = e;\n    }\n    0\n}\n";
+        assert_eq!(skeleton(t, &[], &[]).0, skeleton(plain, &[], &[]).0);
+        assert!(skeleton(t, &[], &[]).0.trim_end().ends_with('}'));
+        let g = "fn g<const N: usize, const M: usize>() -> usize {\n    if let 1 = N { M } else { 0 }\n}\n";
+        assert!(skeleton(g, &[], &[]).0.trim_end().ends_with('}'));
     }
 
     /// A dependency crate's chunks come out the same in a dependent's source (prep_reusing, with its prepared
