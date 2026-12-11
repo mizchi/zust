@@ -10096,3 +10096,25 @@ fn main() { let _ = (get(&[1], 0), field(&[1])); }
     assert_eq!(rejected.len(), 1, "{rejected:?}");
     assert!(rejected[0].msg.contains("E0373") && rejected[0].line == 11, "{rejected:?}");
 }
+
+#[test]
+fn borrowed_key_lookups_of_an_uncalled_generic_fn_are_not_reported() {
+    // (serde_json's `Map::contains_key<Q>(&self, key: &Q) where String: Borrow<Q>, Q: Ord` of a `BTreeMap<String, _>`,
+    // which nothing calls: its placeholder instance gives `&Q` to the prelude's `contains_key(&K)`. A gap of zustc's
+    // model, not the program's error: the mismatch names the parameter, `&K`, which the placeholder check passes
+    // over, not `&String`, which it would report. A program's `impl Ord` puts Ord's declaration in the table, so the
+    // fn is made with placeholders)
+    let source = "use std::borrow::Borrow;\nuse std::cmp::Ordering;\nuse std::collections::BTreeMap;\npub struct Map { map: BTreeMap<String, i32> }\nimpl Map {\n    pub fn contains_key<Q>(&self, key: &Q) -> bool\n    where\n        String: Borrow<Q>,\n        Q: ?Sized + Ord,\n    {\n        self.map.contains_key(key)\n    }\n}\nstruct Key(u8);\nimpl PartialEq for Key { fn eq(&self, o: &Key) -> bool { self.0 == o.0 } }\nimpl Eq for Key {}\nimpl PartialOrd for Key { fn partial_cmp(&self, o: &Key) -> Option<Ordering> { Some(self.cmp(o)) } }\nimpl Ord for Key { fn cmp(&self, o: &Key) -> Ordering { self.0.cmp(&o.0) } }\nfn main() {\n    let mut m = Map { map: BTreeMap::new() };\n    m.map.insert(String::new(), 1);\n    assert!(m.map.contains_key(&String::new()) && Key(1) < Key(2));\n}\n";
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_supertrait_method_of_an_associated_type_bound_is_found_beside_another_traits_blanket_impl() {
+    // (chrono's `self.offset.fmt(f)` of `Tz::Offset: Offset` with `trait Offset: fmt::Debug`, while serde's
+    // `impl<T: Visitor> Expected for T` has a `fmt` too: rustc takes Debug's, through the bound's supertrait. Not
+    // "the method `fmt` exists for `<Tz as TimeZone>::Offset`, but its trait bounds were not satisfied")
+    let source = "use std::fmt;\npub trait Visitor {\n    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result;\n}\npub trait Expected {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result;\n}\nimpl<T: Visitor> Expected for T {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.expecting(f)\n    }\n}\npub trait Offset: Sized + Clone + fmt::Debug {\n    fn fix(&self) -> i32;\n}\npub trait TimeZone: Sized + Clone {\n    type Offset: Offset;\n}\npub struct Date<Tz: TimeZone> {\n    offset: Tz::Offset,\n}\nimpl<Tz: TimeZone> fmt::Debug for Date<Tz> {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.offset.fmt(f)\n    }\n}\nfn main() {}\n";
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
