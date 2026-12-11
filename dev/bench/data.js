@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797012955068,
+  "lastUpdate": 1797012962577,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -358752,6 +358752,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/72ffbd36275039938da38c93301643adc5b9fe03"
         },
         "date": 1797012189714,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.323,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.304,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.346,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f02366b9000a39a7cca142264c6e5a9c15c5b05d",
+          "message": "Borrow str tail fields for method receivers (#1733)",
+          "timestamp": "2026-12-12T03:00:25+09:00",
+          "tree_id": "848332eb78d24dc6f9f4056ef141eddecc096634",
+          "url": "https://github.com/mizchi/zust/commit/f02366b9000a39a7cca142264c6e5a9c15c5b05d"
+        },
+        "date": 1797012961746,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
