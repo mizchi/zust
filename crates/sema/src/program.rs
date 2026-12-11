@@ -10318,6 +10318,11 @@ impl Program {
                 _ => None,
             };
             if let Some(value) = value {
+                // A tail block can use the enclosing bindings, including in
+                // assertion arguments that are parsed during evaluation.
+                if let Expr::Block(None, _, block) = strip_parens(value) {
+                    return self.eval_block_in(block, env, depth + 1, function_body, false, types, finish);
+                }
                 let value = subst_consts(value, env);
                 self.note_refs(&value);
                 return finish(&value);
