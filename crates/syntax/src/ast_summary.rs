@@ -5071,6 +5071,32 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
     Ok(sm)
 }
 
+/// Preserve the callable trait behind an unqualified output projection.
+fn qualify_callable_output(ty: &mut TySyn, generics: &[(String, Vec<String>)]) {
+    match ty {
+        TySyn::Assoc(base, member) => {
+            if member == "Output"
+                && let TySyn::Named(param) = base.as_ref()
+                && let Some((_, bounds)) = generics.iter().find(|(name, _)| name == param)
+                && bounds.iter().any(|bound| parse_fn_bound(bound).is_some())
+            {
+                *member = crate::ast_types::FN_OUTPUT.to_string();
+            } else {
+                qualify_callable_output(base, generics);
+            }
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
+            qualify_callable_output(inner, generics);
+        }
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+            for arg in args {
+                qualify_callable_output(arg, generics);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// [`summarize`] of an associated type with a value in a trait or an impl (`type Item = u8;`): the owner's
 /// generics, then a generic associated type's own
 fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> R<()> {
@@ -5134,11 +5160,13 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
             }
         }
     }
+    let mut value = tysyn(t, Some(&ow.self_ty))?;
+    qualify_callable_output(&mut value, &ow.generics);
     sm.assocs.push(AssocSyn {
         name: n.clone(),
         self_ty: ow.self_ty.clone(),
         generics,
-        value: tysyn(t, Some(&ow.self_ty))?,
+        value,
     });
     Ok(())
 }
