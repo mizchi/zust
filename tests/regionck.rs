@@ -11856,3 +11856,37 @@ fn main() {
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn rebinding_a_reference_in_a_loop_starts_a_new_place() {
+    let valid = r#"
+fn bump<'a>(mut values: &'a mut [u8]) {
+    let mut previous: Option<&'a mut u8> = None;
+    while !values.is_empty() {
+        let (head, remaining) = values.split_at_mut(1);
+        let item = &mut head[0];
+        if let Some(previous) = previous { *previous += 1; }
+        previous = Some(item);
+        values = remaining;
+    }
+    if let Some(last) = previous { *last += 1; }
+}
+fn main() {
+    let mut values = [0, 1, 2];
+    bump(&mut values);
+    assert_eq!(values, [1, 2, 3]);
+}
+"#;
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let revisited = r#"fn revisit<'a>(values: &'a mut [u8], output: &mut Option<&'a mut u8>) {
+    loop {
+        let value = &mut values[0];
+        *output = Some(value);
+    }
+}
+fn main() {}
+"#;
+    errors_at(revisited, &[(3, "mutably borrowed")], "the same place is still borrowed on the next iteration");
+}
