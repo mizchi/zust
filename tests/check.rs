@@ -1593,14 +1593,6 @@ const fn valid(flag: bool) -> bool {
     unsafe { guaranteed(flag) };
     flag
 }
-
-#[test]
-fn const_generic_record_getter_checks_an_out_of_range_value() {
-    let source = include_str!("acg/const_generic_record_methods_during_layout.rs");
-    let source = source.replace("value: -3", "value: -4");
-    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
-    assert!(diagnostics.iter().any(|d| d.msg.contains("`assume` called with `false` (E0080)")), "{diagnostics:?}");
-}
 const OK: bool = valid(true);
 fn main() { unsafe { guaranteed(OK) }; }
 "#;
@@ -1650,6 +1642,26 @@ fn main() {
         let diagnostics = session.check(&bad);
         assert!(diagnostics.iter().any(|d| d.msg.contains("expected `bool`, found integer (const argument)")), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn named_const_arguments_keep_their_declared_types() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = include_str!("acg/named_integer_const_arguments.rs");
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_type = source.replace("const MIN: i32 = -99;", "const MIN: i64 = -99;");
+    let diagnostics = check(&wrong_type);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("expected `i32`, found `i64`")), "{diagnostics:?}");
+}
+
+#[test]
+fn const_generic_record_getter_checks_an_out_of_range_value() {
+    let source = include_str!("acg/const_generic_record_methods_during_layout.rs");
+    let source = source.replace("value: -3", "value: -4");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`assume` called with `false` (E0080)")), "{diagnostics:?}");
 }
 
 #[test]

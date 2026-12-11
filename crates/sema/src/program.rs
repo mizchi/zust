@@ -9639,7 +9639,7 @@ impl Program {
                 }
                 // (`zeros::<K>()` / `Buf<K>`: a const's name is a const generic argument)
                 if self.const_index.contains_key(n) {
-                    Ty::const_argument(u128::from(self.const_usize(n)?))
+                    Ty::const_argument(self.const_int(n, 0)? as u128)
                 } else {
                     // (core::arch's vector types, when the program has no type of the name: `v128`, `__m256`)
                     crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
@@ -9934,7 +9934,11 @@ impl Program {
     }
 
     pub fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
-        let TySyn::ConstExpr(name) = argument else { return Ok(()) };
+        let name = match argument {
+            TySyn::ConstExpr(name) => name,
+            TySyn::Named(name) if !self.struct_index.contains_key(name) && !self.aliases.contains_key(name) => name,
+            _ => return Ok(()),
+        };
         if is_parameter(name) {
             return Ok(());
         }
