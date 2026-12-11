@@ -1335,6 +1335,35 @@ impl Cx<'_> {
             let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
             return self.option_if(value, referent, null).map(Some);
         }
+        if let Some(count_ty) = crate::ast_infer::raw_ptr_byte_offset(mc_name) {
+            if !mc_tf.is_empty() {
+                return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+            }
+            let [count] = mc_args.as_slice() else {
+                return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", mc_args.len()));
+            };
+            if !mc_name.starts_with("wrapping_") {
+                self.check_unsafe_op(mc_name, span.at)?;
+            }
+            let Some(pointer) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
+            let (address, metadata) = if pt.is_fat() {
+                let data = self.b.ins().load(PTR, mf(), pointer, 0);
+                let metadata = self.b.ins().load(PTR, mf(), pointer, 8);
+                (data, Some(metadata))
+            } else {
+                (pointer, None)
+            };
+            let (delta, ty) = self.expr(count, Some(count_ty))?;
+            let Some(delta) = delta else { return Ok(Some((None, Ty::Never))) };
+            self.same(span.at, ty, count_ty)?;
+            let address = if mc_name.ends_with("sub") {
+                self.b.ins().isub(address, delta)
+            } else {
+                self.b.ins().iadd(address, delta)
+            };
+            let result = metadata.map_or(address, |metadata| self.make_fat_v(address, metadata));
+            return Ok(Some((Some(result), pt)));
+        }
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
         if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "offset_from_unsigned" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {

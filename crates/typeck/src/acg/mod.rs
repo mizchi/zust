@@ -5904,6 +5904,9 @@ impl Cx<'_> {
                 while let Ty::Ref(_, i) = t {
                     t = *i;
                 }
+                if matches!(t, Ty::Ptr(..)) && crate::ast_infer::raw_ptr_byte_offset(name).is_some() {
+                    return Some(t);
+                }
                 if name == "to_string" && args.is_empty() {
                     if let Some(&s) = self.prog.struct_index.get("String") {
                         return Some(Ty::Struct(s));
