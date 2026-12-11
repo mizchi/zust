@@ -254,6 +254,35 @@ fn main() {
 }
 
 #[test]
+fn captured_reference_to_callable_preserves_bound_input_borrows() {
+    let source = r#"
+fn compare_in_closure<T, F: Fn(&T, &T) -> bool>(items: &mut [T], compare: F) -> bool {
+    let call = |items: &mut [T]| compare(&items[0], &items[1]);
+    call(items)
+}
+fn compare_by_ref<T, F: Fn(&T, &T) -> bool>(items: &mut [T], compare: &F) -> bool {
+    compare_in_closure(items, compare)
+}
+fn less(a: &u8, b: &u8) -> bool { a < b }
+fn main() {
+    let compare: fn(&u8, &u8) -> bool = less;
+    assert!(compare_by_ref(&mut [1, 2], &compare));
+    assert!(compare_in_closure(&mut [1, 2], &compare));
+}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let invalid = source
+        .replace("a: &u8", "a: &'static u8")
+        .replace("let compare: fn(&u8, &u8)", "let compare: fn(&'static u8, &u8)")
+        .replace("    assert!(compare_by_ref(&mut [1, 2], &compare));\n", "");
+    let errors = check(&invalid);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("not general enough"), "{errors:?}");
+}
+
+#[test]
 fn captured_callable_binds_the_borrow_of_a_type_parameter() {
     let source = r#"
 #[derive(Clone)]

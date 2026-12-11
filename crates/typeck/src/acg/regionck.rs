@@ -316,7 +316,7 @@ fn independent_callable_output(prog: &Program, output: &crate::types::TySyn, gen
 /// Elided input borrows of a callable bound. Lifetimes inside a generic
 /// argument such as `T` in `FnOnce(&mut T)` belong to the argument type.
 fn elided_callable_inputs(prog: &Program, t: Ty, bound: &str, generics: &[(String, Vec<String>)]) -> Option<Vec<usize>> {
-    if !matches!(t, Ty::Fn(_)) || !bound.contains('&') || bound.contains('\'') {
+    if !matches!(t, Ty::Fn(_) | Ty::Ref(..)) || !bound.contains('&') || bound.contains('\'') {
         return None;
     }
     let (_, inputs, output) = crate::ast_summary::parse_fn_bound(bound)?;
@@ -345,13 +345,19 @@ fn cap_split(cs: Option<Vec<u8>>) -> (Option<Vec<u8>>, Option<Vec<u8>>, bool) {
 }
 
 /// Locate bound regions within the instantiated pointer's region tree.
-fn callable_input_slots(prog: &Program, t: Ty, mask: &[u8], independent_output: bool) -> Option<Vec<usize>> {
+fn callable_input_slots(prog: &Program, mut t: Ty, mask: &[u8], independent_output: bool) -> Option<Vec<usize>> {
+    // The references to the pointer have their own lifetimes before the
+    // pointer's signature in the region tree.
+    let mut offset = 0;
+    while let Ty::Ref(_, inner) = t {
+        offset += 1;
+        t = *inner;
+    }
     let Ty::Fn(ft) = t else { return None };
     if ft.params.len() != mask.len() || (!independent_output && count(prog, ft.ret, 0) != Some(0)) {
         return None;
     }
     let mut slots = Vec::new();
-    let mut offset = 0;
     for (&kind, &param) in mask.iter().zip(&ft.params) {
         let regions = count(prog, param, 0)?;
         match (kind, param) {
@@ -2779,7 +2785,7 @@ impl Cx<'_> {
         let targs: Vec<Option<RT>> = if generic {
             rg.inst_args.clone().into_iter().enumerate().map(|(i, t)| {
                 let tree = rg.fresh(prog, t)?;
-                if matches!(t, Ty::Fn(_)) && let Some((_, bounds)) = gsig.generics.get(i)
+                if matches!(t, Ty::Fn(_) | Ty::Ref(..)) && let Some((_, bounds)) = gsig.generics.get(i)
                     && let Some(slots) = bounds.iter().find_map(|b| elided_callable_inputs(prog, t, b, &gsig.generics))
                 {
                     rg.late_bound.extend(slots.into_iter().map(|i| tree[i]));
@@ -4146,7 +4152,7 @@ impl Cx<'_> {
         self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
-    /// A function pointer used for `F: Fn(&T)` must accept a borrow of any duration.
+    /// A function pointer or a reference to one used for `F: Fn(&T)` must accept a borrow of any duration.
     pub(crate) fn rg_callable_accepts_any_borrow(&mut self, arg: &Expr, t: Ty, bound: &str, generics: &[(String, Vec<String>)]) -> bool {
         let Some(slots) = elided_callable_inputs(self.prog, t, bound, generics) else { return true };
         let Some((actual, tree)) = self.rt_expr(arg) else { return true };
@@ -4163,10 +4169,14 @@ impl Cx<'_> {
             return false;
         }
         // A function item's own lifetime is early-bound when used in an outlives bound.
-        let regions = self.fn_item(strip(arg)).and_then(|id| self.prog.sigs[id as usize].regions.as_deref());
-        let Ty::Fn(ft) = t else { return true };
-        !regions.is_some_and(|r| {
-            r.slots.iter().take(ft.params.len()).filter_map(|slots| slots.first().copied()).any(|c| {
+        let mut item = strip(arg);
+        while let Expr::Ref(_, referent) = item {
+            item = strip(referent);
+        }
+        !self.fn_item(item).is_some_and(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            let Some(r) = sig.regions.as_deref() else { return false };
+            r.slots.iter().take(sig.params.len()).filter_map(|slots| slots.first().copied()).any(|c| {
                 c < R_STATIC && (c < r.outer || r.outlives.iter().any(|&(a, b)| a == c || b == c) || r.ty_outlives.iter().any(|(_, b)| *b == c))
             })
         })
