@@ -8773,6 +8773,16 @@ impl Cx<'_> {
                 return Ok(r);
             }
         }
+        // Resolve a standard Borrow impl before a trait path turns into an autoderef method call.
+        if let (Expr::Path(None, path), [receiver]) = (&**func, cargs.as_slice())
+            && let [owner, method] = path.segs.as_slice()
+            && owner.name == "Borrow" && method.name == "borrow" && owner.args.is_empty() && method.args.is_empty()
+            && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow"))
+            && let Some((lowered, _)) = self.borrow_rewrite(receiver, expected, true)
+        {
+            let lowered = self.keep_expr(lowered);
+            return self.lower_borrow(lowered, c, expected);
+        }
         if let Some(e) = self.prim_method_call(c) {
             let e = self.keep_expr(e);
             // (`crate::a::M::m(&x)`: the trait the path names, which a trait in scope must not replace)

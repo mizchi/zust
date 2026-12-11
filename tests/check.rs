@@ -6706,6 +6706,66 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn btreemap_lookup_uses_borrow_bounds_in_library_bodies() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("btreemap_borrow_bounds");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("lib.rs");
+    let valid = r#"
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
+
+pub fn get<'a, Q: ?Sized + Ord>(map: &'a BTreeMap<String, i32>, key: &Q) -> Option<&'a i32>
+where
+    String: Borrow<Q>,
+{
+    map.get(key)
+}
+"#;
+    let library = zustc::session::CrateSpec {
+        name: "borrowed_keys".into(), root: source.clone(), display: "lib.rs".into(), lib: true,
+        edition: None, exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![],
+        env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
+    };
+    let check = |text: &str| {
+        std::fs::write(&source, text).unwrap();
+        let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+        let mut checked = session.check_workspace(std::slice::from_ref(&library), &dir.join("target"), vec![]).unwrap();
+        std::mem::take(&mut checked[0].errors)
+    };
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = valid.replace("where\n    String: Borrow<Q>,\n", "");
+    let errors = check(&invalid);
+    assert!(errors.iter().any(|error| error.contains("String: Borrow<") && error.contains("E0277")), "{errors:?}");
+
+    let errors = check(r#"
+use std::collections::BTreeMap;
+pub fn get(map: &BTreeMap<String, i32>) -> Option<&i32> {
+    map.get(&0u8)
+}
+"#);
+    assert!(errors.iter().any(|error| error.contains("String: Borrow<u8>") && error.contains("E0277")), "{errors:?}");
+
+    let errors = check(r#"
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct Query(u8);
+impl Borrow<Query> for String {
+    fn borrow(&self) -> &Query { unreachable!() }
+}
+pub fn get<'a>(map: &'a BTreeMap<String, i32>, key: &Query) -> Option<&'a i32> {
+    map.get(key)
+}
+pub fn get_cstr<'a>(map: &'a BTreeMap<CString, i32>, key: &CStr) -> Option<&'a i32> {
+    map.get(key)
+}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn std_function_and_macro_reexports_in_check_and_build() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
     std::fs::create_dir_all(&dir).unwrap();
