@@ -4321,6 +4321,24 @@ impl Cx<'_> {
                     Ty::Ref(_, t) => *t,
                     _ => target,
                 };
+                // A shared slice reference can itself be the by-value receiver
+                // of a trait method. Probe it before dereferencing to the slice.
+                if let receiver @ Ty::Ref(false, referent @ (Ty::Slice(_) | Ty::Array(..))) = inner_t
+                    && !Program::std_inherent(*referent, method)
+                    && let Some(id) = self.prog.prim_self_method(receiver, method)
+                    && let signature = &self.prog.sigs[id as usize]
+                    && signature.has_self && signature.params.first() == signature.self_ty.as_ref()
+                    && let Some(implemented) = signature.impl_trait.as_deref()
+                    && self.explicit_trait.as_ref().filter(|(name, _)| name == method)
+                        .map_or_else(|| !self.prog.ref_trait_hidden(implemented), |(_, name)| name == implemented)
+                    && self.prog.impl_bounds_hold(id, receiver)
+                {
+                    self.check_unsafe_call(id, msp.start)?;
+                    let value = self.temp(receiver);
+                    self.copy(value, v.unwrap(), receiver);
+                    let args: Vec<&Expr> = margs.iter().collect();
+                    return self.call_fn(id, Some((value, receiver)), &args, tf, expected, msp.at);
+                }
                 p = Place::Mem(v.unwrap(), 0, inner_t);
                 via_deref = true;
                 wrap = None;
