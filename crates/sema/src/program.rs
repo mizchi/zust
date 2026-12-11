@@ -7949,8 +7949,8 @@ impl Program {
         if candidates.clone().any(|c| c.tr != first.tr) {
             return None;
         }
-        // At the shared-reference probe step, `self` on `&T` takes precedence over `self` on `T`.
-        if !(first.recv == 0 && matches!(rt, Ty::Ref(false, _))) && has(&first.tr) {
+        // A by-value method on `&T` or `&mut T` is a candidate before dereferencing to `T`.
+        if !(first.recv == 0 && matches!(rt, Ty::Ref(..))) && has(&first.tr) {
             return None;
         }
         let meets = |c: &RefImplFn| {
