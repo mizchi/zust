@@ -10374,21 +10374,34 @@ impl Program {
     }
 
     fn eval_block_in<T>(
-        &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
-        depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+        &self, mut b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
+        mut depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         use crate::parse::{Expr, Pat, Stmt};
         if depth > 64 {
             return Err("constant is too deeply nested".into());
         }
-        let n = b.stmts.len();
-        for (k, s) in b.stmts.iter().enumerate() {
+        let mut next = 0;
+        while let Some(s) = b.stmts.get(next) {
+            let k = next;
+            next += 1;
             let value = match s {
                 Stmt::Expr(crate::parse::Expr::Return(Some(value), _), _) if function_body => Some(value.as_ref()),
-                Stmt::Expr(value, false) if !statement_block && k + 1 == n => Some(value),
+                Stmt::Expr(value, false) if !statement_block && next == b.stmts.len() => Some(value),
                 _ => None,
             };
             if let Some(value) = value {
+                // Keep enclosing bindings available to assertion arguments
+                // that are parsed only while evaluating a tail block.
+                if !env.is_empty() && let Expr::Block(None, _, block) = strip_parens(value) {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err("constant is too deeply nested".into());
+                    }
+                    b = block;
+                    next = 0;
+                    continue;
+                }
                 let value = subst_consts(value, env);
                 self.note_refs(&value);
                 return finish(&value);
