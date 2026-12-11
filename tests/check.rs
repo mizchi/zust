@@ -6917,6 +6917,19 @@ fn where_a_value_that_is_not_the_type_its_place_wants_is() {
     assert_eq!(first("fn main() {\n    let mut x\n        =\n        2;\n    x = 5.0;\n    let _ = x;\n}\n"), Some(5));
 }
 
+#[test]
+fn layout_queries_accept_a_sized_supertrait() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for requirement in [": Sized", ": core::marker::Sized", "where Self: core::marker::Sized"] {
+        let source = format!("trait Parent {requirement} {{}}\ntrait Child: Parent {{}}\nconst fn measure<T: Child + ?core::marker::Sized>() -> usize {{\n    core::mem::size_of::<T>()\n}}\nfn main() {{}}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    let source = "mod local { pub trait Sized {} }\ntrait Child: local::Sized {}\nconst fn measure<T: Child + ?core::marker::Sized>() -> usize {\n    core::mem::size_of::<T>()\n}\nfn main() {}\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("`T` cannot be known")), "{diagnostics:?}");
+}
+
 /// Review of #180, each checked against rustc: a struct whose tail is a `?Sized` parameter is unsized by value in a
 /// signature (E0277); a program trait whose supertrait is Clone makes a `?Sized` parameter sized; a closure does not
 /// make its parent's `?Sized` parameter sized

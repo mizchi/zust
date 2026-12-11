@@ -1176,6 +1176,8 @@ pub struct Program {
     pub fnptr_impls: HashSet<(Option<Ty>, String)>,
     /// Supertraits (`trait Bar: Foo`)
     pub trait_supers: FxMap<String, Vec<String>>,
+    /// Sized supertraits, with true for an explicitly qualified builtin bound.
+    trait_sized_supers: FxMap<String, bool>,
     /// trait → its supertraits Copy / Clone (`trait Num: Copy`), which trait_supers leaves out
     pub trait_marker_supers: FxMap<String, Vec<String>>,
     /// The trait arguments of the impl a method of the program's is of (`impl Get<u64> for S`'s `get`: `u64`), when
@@ -2937,6 +2939,7 @@ impl Program {
             normalized: Default::default(),
             overflow_checks: false,
             trait_supers: FxMap::default(),
+            trait_sized_supers: FxMap::default(),
             trait_marker_supers: FxMap::default(),
             trait_lt_supers: FxMap::default(),
             trait_super_args: FxMap::default(),
@@ -3538,6 +3541,11 @@ impl Program {
             p.trait_decls.insert(trait_name.clone());
             if let Some((_, supers)) = summary.trait_generics.iter().find(|(name, _)| name == "#supers") {
                 p.trait_supers.insert(trait_name.clone(), supers.clone());
+            }
+            if let Some((_, markers)) = summary.trait_generics.iter().find(|(name, _)| name == "#sized_super")
+                && let [marker] = markers.as_slice()
+            {
+                p.trait_sized_supers.insert(trait_name.clone(), marker == "core::marker::Sized");
             }
             if let Some((parameters, supers)) = summary.trait_generics.iter()
                 .find(|(name, _)| name == "#supers_args").and_then(|(_, args)| args.split_first())
@@ -13246,6 +13254,7 @@ impl Program {
         // (every supertrait once, however long the chain: a visited set, no cutoff)
         let mut seen: Vec<&str> = vec![];
         let mut stack: Vec<&str> = vec![b];
+        let wants_sized = want.contains(&"Sized") && !self.trait_sized_supers.is_empty();
         while let Some(b) = stack.pop() {
             let tr = b.split('<').next().unwrap_or(b).trim();
             let tr = tr.rsplit("::").next().unwrap_or(tr);
@@ -13272,6 +13281,9 @@ impl Program {
                 continue;
             }
             if self.trait_marker_supers.get(tr).is_some_and(|ms| ms.iter().any(|m| want.contains(&m.as_str()) || (m == "Copy" && want.contains(&"Clone")))) {
+                return true;
+            }
+            if wants_sized && self.trait_sized_supers.get(tr).is_some_and(|&qualified| qualified || !self.user_traits.contains("Sized")) {
                 return true;
             }
             match self.trait_supers.get(tr) {
