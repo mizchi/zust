@@ -1966,6 +1966,11 @@ impl RgSt {
                 *j += 1;
                 self.co(prog, *a, *b, sub, sup, (i, j), if m { v.then(Var::Inv) } else { v }, sp, depth + 1)
             }
+            (Ty::Ref(_, a), Ty::Ptr(m, b)) => {
+                // A raw pointer has the pointee's regions and no region for the reference itself.
+                *i += 1;
+                self.co(prog, *a, *b, sub, sup, (i, j), if m { v.then(Var::Inv) } else { v }, sp, depth + 1)
+            }
             (Ty::Ptr(_, a), Ty::Ptr(m, b)) => self.co(prog, *a, *b, sub, sup, (i, j), if m { v.then(Var::Inv) } else { v }, sp, depth + 1),
             (Ty::Box(a), Ty::Box(b)) | (Ty::Array(a, _), Ty::Slice(b)) => self.co(prog, *a, *b, sub, sup, (i, j), v, sp, depth + 1),
             // Unsizing the tail of a struct preserves its other arguments and lifetimes.
@@ -6554,6 +6559,45 @@ impl Cx<'_> {
             .collect()
     }
 
+    /// An invariant part of an inferred local's type can already be equal to an enclosing lifetime.
+    /// Keep that identity as the value crosses a closure boundary.
+    fn rg_capture_region_aliases(&self) -> Vec<Option<u32>> {
+        let rg = &self.rg;
+        if rg.lts.is_empty() || rg.edges.len() < 2 {
+            return vec![];
+        }
+
+        fn representative(parents: &mut [u32], mut region: u32) -> u32 {
+            while parents[region as usize] != region {
+                let parent = parents[region as usize];
+                parents[region as usize] = parents[parent as usize];
+                region = parent;
+            }
+            region
+        }
+
+        let mut parents: Vec<u32> = (0..=rg.n).collect();
+        let keep = (!rg.ret_edges.is_empty()).then(|| rg.kept_edges());
+        for (i, pair) in rg.edges.windows(2).enumerate() {
+            let [(a, b, _), (reverse_b, reverse_a, _)] = pair else { unreachable!() };
+            if a != reverse_a || b != reverse_b || keep.as_ref().is_some_and(|keep| !keep[i] || !keep[i + 1]) {
+                continue;
+            }
+            if [a, b].into_iter().any(|v| rg.late_bound.contains(v) || rg.bound_univs.contains(v)) {
+                continue;
+            }
+            let a = representative(&mut parents, *a);
+            let b = representative(&mut parents, *b);
+            parents[a.max(b) as usize] = a.min(b);
+        }
+
+        let mut named = vec![None; parents.len()];
+        for &v in &rg.lts {
+            named[representative(&mut parents, v) as usize].get_or_insert(v);
+        }
+        (0..=rg.n).map(|v| named[representative(&mut parents, v) as usize]).collect()
+    }
+
     /// The codes of a closure's captures (cid) as trees of this function: its universal regions are CLO_U + i; what
     /// it knows of them; its named lifetimes
     #[allow(clippy::type_complexity)]
@@ -6577,6 +6621,7 @@ impl Cx<'_> {
             }
         };
         let univ: Vec<u32> = self.rg.univ.iter().map(|u| u.0).collect();
+        let mut aliases = None;
         let mut caps = vec![];
         for n in &cd.captures {
             let seg = crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: n.clone() };
@@ -6587,7 +6632,8 @@ impl Cx<'_> {
                         STATIC => R_STATIC,
                         v if self.rg.late_bound.contains(&v) => tr.iter().position(|&r| r == v).filter(|&i| i < CAP_BOUND_END as usize).map_or(R_ELIDED, |i| i as u8),
                         v if univ.contains(&v) => code(&mut us, v),
-                        _ => R_ELIDED,
+                        v => aliases.get_or_insert_with(|| self.rg_capture_region_aliases())
+                            .get(v as usize).copied().flatten().map_or(R_ELIDED, |a| code(&mut us, a)),
                     })
                     .collect()
             }));

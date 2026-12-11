@@ -66,6 +66,49 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn inferred_scope_lifetimes_survive_nested_move_closures() {
+    let source = r#"
+use std::marker::PhantomData;
+
+struct Scope<'s>(PhantomData<&'s mut &'s ()>);
+struct Context<'a>(&'a u8);
+struct ScopePtr<T>(*const T);
+impl<T> ScopePtr<T> {
+    unsafe fn as_ref(&self) -> &T { unsafe { &*self.0 } }
+}
+fn with_context(f: impl FnOnce(Context<'_>)) { f(Context(&7)); }
+impl<'scope> Scope<'scope> {
+    fn spawn<B: Fn(&Scope<'scope>, Context<'_>) + 'scope>(&self, body: B) {
+        let input = INPUT;
+        let job = move || -> () {
+            let scope = SCOPE;
+            let body = &body;
+            let run = move || -> () { with_context(move |cx| -> () { body(scope, cx) }); };
+            run();
+        };
+        job();
+    }
+}
+fn main() {
+    let scope = Scope(PhantomData);
+    scope.spawn(|_, cx| assert_eq!(*cx.0, 7));
+}
+"#;
+    for (input, scope) in [("self", "input"), ("ScopePtr(self)", "unsafe { input.as_ref() }")] {
+        let source = source.replace("INPUT", input).replace("SCOPE", scope);
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{input}: {errors:?}");
+    }
+
+    let unrelated = source.replace("INPUT", "ScopePtr(other)").replace("SCOPE", "unsafe { input.as_ref() }")
+        .replace("fn spawn<B", "fn spawn<'other, B").replace("(&self, body: B)", "(&self, other: &Scope<'other>, body: B)")
+        .replace("scope.spawn(", "scope.spawn(&scope, ");
+    let errors = check(&unrelated);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("`'scope` must outlive `'other`"), "{errors:?}");
+}
+
+#[test]
 fn slice_iterator_preserves_the_element_regions() {
     let source = r#"struct Entry<'key, 'value>(&'key [u8], &'value [u8]);
 fn entries<'a, 'key, 'value>(xs: &'a ARRAY) -> std::slice::Iter<'a, Entry<'key, 'value>> {
