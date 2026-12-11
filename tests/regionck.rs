@@ -12131,3 +12131,47 @@ fn part134_by_value_arguments_whose_regions_do_not_reach_the_result() {
         ("use std::cell::Cell;\nfn exploit<'a, 'b>(a: Cell<&'a str>, _y: &'b &'a ()) -> &'b str {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a: Cell<&str> = Cell::new(&local[..]);\n    let u = &&();\n    let r = exploit(a, u);\n    drop(local);\n    let _ = r;\n}\n", Some((10, "cannot move out of `local` because it is borrowed")), Some((10, "cannot move out of `local` because it is borrowed"))),
     ]);
 }
+
+#[test]
+fn part135_unnormalized_projection_arguments_imply_their_bounds() {
+    // (a parameter's unnormalized projection `<&'static &'s () as Project>::Ty` is well formed only if `'s: 'static`,
+    // which the signature then implies: the fn may return `s` as `&'static str`, and its callers must pass a
+    // `'static` string (E0597); `<&'a &'b () as Project>::Ty` implies `'b: 'a` without making the lifetimes early
+    // bound (the fn still coerces to a higher-ranked fn pointer). An impl method's unnormalized types must be well
+    // formed under the trait method's bounds: `'s: 'static` for a method lifetime is E0803, for an impl lifetime
+    // E0491; `'b: 'a` between method lifetimes is fine. As rustc 1.97)
+    const PROJECT: &str = "trait Project { type Ty; }\nimpl Project for &'_ &'_ () { type Ty = (); }\n";
+    const E0597: &str = "does not live long enough";
+    const E0803: &str = "cannot infer an appropriate lifetime for lifetime parameter 's in generic type due to conflicting requirements";
+    const E0491: &str = "reference has a longer lifetime than the data it references (E0491)";
+    let cases = [
+        ("fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str { s }\nfn g() {\n    let l = String::from(\"x\");\n    let v = get(&l, ());\n    let _ = v;\n}\n", Some((6, E0597))),
+        ("fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str { s }\nfn g() {\n    let v = get(\"x\", ());\n    let _ = v;\n}\n", None),
+        ("fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str { y }\nfn g() {\n    let s = String::from(\"a\");\n    let r;\n    {\n        let t = String::from(\"b\");\n        r = get(&s, &t, ());\n    }\n    let _ = r;\n}\n", Some((9, E0597))),
+        ("fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str { y }\nfn g() {\n    let f: for<'x, 'y> fn(&'x str, &'y str, ()) -> &'x str = get;\n    let _ = f;\n}\n", None),
+        ("trait Trait {\n    fn get<'s>(s: &'s str, _: ()) -> &'static str;\n}\nimpl Trait for () {\n    fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str {\n        s\n    }\n}\n", Some((7, E0803))),
+        ("trait Trait {\n    fn get<'s>(s: &'s str, _: ()) -> &'static str;\n}\nstruct S<'s>(&'s ());\nimpl<'s> Trait for S<'s> {\n    fn get<'t>(s: &'t str, _: <&'static &'s () as Project>::Ty) -> &'static str {\n        \"\"\n    }\n}\n", Some((8, E0491))),
+        ("trait Trait {\n    fn get<'a, 'b>(x: &'a str, y: &'b str, _: ()) -> &'a str;\n}\nimpl Trait for () {\n    fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str {\n        y\n    }\n}\n", None),
+    ];
+    let cases: Vec<(String, _)> = cases.iter().map(|(s, e)| (format!("{PROJECT}{s}"), *e)).collect();
+    let cases: Vec<(&str, _, _)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part135_closure_bounds_for_one_lifetime_against_higher_ranked_bounds() {
+    // (a type parameter bounded by `FnOnce(&mut V<'a>)` or `FnOnce(&'a u8)` for one lifetime, `'static` too, is no
+    // closure for every lifetime, as a callee's elided or `for<'x>` bound asks (E0277, at the argument); a
+    // higher-ranked bound (`for<'r>`, elided, `impl Fn(&u8)`, in a where clause) meets it, a callee whose bound
+    // names its own lifetime takes one for that lifetime, and a recursive call through a closure is fine. As
+    // rustc 1.97)
+    const E0277: &str = "closure, found `F`";
+    part118_cases(&[
+        ("struct V<'a>(&'a u8);\nfn need<F: FnOnce(&mut V)>(_f: F) {}\nfn have<'a, F: FnOnce(&mut V<'a>)>(f: F) {\n    need(f)\n}\n", Some((4, E0277)), Some((4, E0277))),
+        ("struct V<'a>(&'a u8);\nfn need<F: FnOnce(&mut V<'_>)>(_f: F) {}\nfn have<'a, F: FnOnce(&mut V<'a>)>(f: F) {\n    need(f)\n}\n", Some((4, E0277)), Some((4, E0277))),
+        ("fn need<F: for<'x> FnOnce(&'x u8)>(_f: F) {}\nfn have<'a, F: FnOnce(&'a u8)>(f: F) {\n    need(f)\n}\n", Some((3, E0277)), Some((3, E0277))),
+        ("fn need<F: for<'x> FnOnce(&'x u8)>(_f: F) {}\nfn have<F: FnOnce(&'static u8)>(f: F) {\n    need(f)\n}\n", Some((3, E0277)), Some((3, E0277))),
+        ("fn need<F: FnOnce(&u8)>(_f: F) {}\nfn need2<'b, F: FnOnce(&'b u8)>(_f: F, _x: &'b u8) {}\nfn need3<F: Fn(&u8) -> usize>(_f: F) {}\nfn w2<'a, F: Fn(&'a u8)>(f: F, x: &'a u8) { need2(f, x) }\nfn w3<F: for<'r> Fn(&'r u8)>(f: F) { need(f) }\nfn w4<F: Fn(&u8)>(f: F) { need(f) }\nfn w5<F>(f: F) where F: for<'r> FnMut(&'r u8) { need(f) }\nfn w6<F: Fn(&u8) -> usize + Clone>(f: F) { need3(f.clone()); need3(f) }\nfn w8(f: impl Fn(&u8)) { need(f) }\nfn w9<'a>(f: impl Fn(&'a u8)) { need2(f, &0) }\n", None, None),
+        ("#[derive(Copy, Clone)]\nstruct Path<'a: 'b, 'b> {\n    x: &'a i32,\n    tail: Option<&'b Path<'a, 'b>>,\n}\n#[allow(unconditional_recursion)]\nfn foo<'a, 'b, F>(p: Path<'a, 'b>, mut f: F)\nwhere\n    F: for<'c> FnMut(Path<'a, 'c>),\n{\n    foo(p, |x| f(x))\n}\n", None, None),
+    ]);
+}

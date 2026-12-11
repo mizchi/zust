@@ -1983,6 +1983,17 @@ impl Insts {
                 {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr), crate::traits::SOLVED_NO));
                 }
+                // (a closure bound whose parameters' lifetimes it binds, of a placeholder whose bounds give it for some
+                // lifetime only (`F: FnOnce(&mut V<'a, T>)` for `FnOnce(&mut V<T>)`): it holds whatever the caller's
+                // parameters are, so it is reported from a placeholder instance)
+                if self.lenient && (tr.starts_with("Fn") || tr.starts_with("for<")) && !own && prog.is_placeholder_ty(t)
+                    && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
+                {
+                    let lts = b.regions.as_deref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
+                    if let Some(goal) = prog.tdb.hr_callable_env_lacks(prog, base, t, tr, lts, &gn, &args) {
+                        return Err(format!("expected a `{goal}` closure, found `{pn}` (its bounds give it for one lifetime only) {}", crate::traits::SOLVED_NO));
+                    }
+                }
                 // (an auto trait of a type parameter's placeholder: only by its bounds (Coinductive.lean's csolve, with
                 // the bounds as the environment); it holds whatever the caller's parameters are, so it is reported from a
                 // placeholder instance too)
@@ -4672,7 +4683,12 @@ impl Program {
                             // to decide by the trait's impls (regionck's rg_call))
                             let mut proj = vec![];
                             for (paths, a, c) in std::mem::take(&mut r.derived) {
-                                if let Some(rest) = paths.strip_prefix("#proj:") {
+                                // (what a projection's self type's well-formedness implies, `#wf`: kept, to tell it
+                                // from a declared bound (regionck's impl_method_wf); those of lifetimes in scope are
+                                // also in outlives, those to 'static not)
+                                if paths == "#wf" {
+                                    proj.push((paths, a, c));
+                                } else if let Some(rest) = paths.strip_prefix("#proj:") {
                                     // (but where the lifetime is inside an alias, which may erase it: `<Erased<'a> as
                                     // Tr>::Ty` with `type Erased<'a> = ()`)
                                     if !rest.split_once('#').is_some_and(|(_, ps)| alias(ps)) {
@@ -19296,7 +19312,7 @@ fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], o
     let used = |i: usize| by_use.is_some_and(|all| !ins.iter().flatten().any(|&c| c as usize == i) && (all || out.iter().flatten().any(|&c| c as usize == i)));
     // (also a lifetime a where clause bounds a type by, of the trait's parameters too: `where T: 'a`)
     let idx: Vec<usize> = (r.outer as usize..r.lts.len())
-        .filter(|&i| in_bounds(&r.lts[i]) || r.outlives.iter().any(|&(a, b)| a as usize == i || b as usize == i) || r.ty_outlives.iter().any(|x| x.1 as usize == i) || used(i))
+        .filter(|&i| in_bounds(&r.lts[i]) || r.bounds_lifetime(i as u8) || used(i))
         .collect();
     let mut ord = |c: u8| match idx.iter().position(|&k| k == c as usize) {
         Some(p) => Some(p as i32),

@@ -444,6 +444,15 @@ pub struct RSigSyn {
     pub ret_proj: Vec<Vec<u8>>,
 }
 
+impl RSigSyn {
+    /// A declared bound names lifetime c (`'a: 'b`, `T: 'a`), which makes it early-bound; not one that the
+    /// well-formedness of a projection's self type implies (`#wf` in derived), which a late-bound one may be in
+    pub fn bounds_lifetime(&self, c: u8) -> bool {
+        let implied = |a: u8, b: u8| self.derived.iter().any(|d| d.0 == "#wf" && d.1 == a && d.2 == b);
+        self.outlives.iter().any(|&(a, b)| (a == c || b == c) && !implied(a, b)) || self.ty_outlives.iter().any(|x| x.1 == c)
+    }
+}
+
 /// The regions of an impl header of a trait, as a trait obligation selecting the impl relates them to its goal's
 /// (the head: its self type and its trait's arguments; the where clause's outlives). Codes are of `lts`; an elided
 /// region of the header is one of its own (a fresh one), a region a fn pointer type binds is R_BOUND
