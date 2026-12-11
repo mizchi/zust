@@ -2303,6 +2303,39 @@ fn opaque_arguments_keep_their_relaxed_sized_bound() {
 }
 
 #[test]
+fn associated_types_in_variant_constructors_can_stay_abstract() {
+    let source = r#"
+trait Pair {
+    type First;
+    type Second;
+    fn split(self) -> (Self::First, Self::Second);
+}
+
+type First<P> = <P as Pair>::First;
+type Second<P> = <P as Pair>::Second;
+
+struct Pairs<I> { iter: I }
+
+impl<I> Pairs<I>
+where
+    I: Iterator,
+    I::Item: Pair,
+{
+    fn next_pair(&mut self) -> Option<(First<I::Item>, Second<I::Item>)> {
+        match self.iter.next() {
+            Some(kv) => Some(Pair::split(kv)),
+            None => None,
+        }
+    }
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn generic_returns_compare_a_bound_methods_associated_result() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let prefix = "trait Output { type Value; fn get(self) -> Self::Value; }\n";
