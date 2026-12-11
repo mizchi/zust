@@ -9970,7 +9970,12 @@ impl Program {
                 let types = self.const_fn_tys.get(name).map(|(types, _)| types.as_slice()).unwrap_or_default();
                 let mut env = vec![];
                 for (i, (parameter, arg)) in parameters.iter().zip(args).enumerate() {
-                    let want = types.get(i).and_then(|ty| It::of_name(&self.prim_of_name(ty)));
+                    let declared = types.get(i);
+                    let want = declared.and_then(|ty| It::of_name(&self.prim_of_name(ty)));
+                    if want.is_none() && let Some(record) = declared.and_then(|name| self.const_record_argument(name, arg, depth + 1)) {
+                        env.push((parameter.clone(), 0, None, Some(record?)));
+                        continue;
+                    }
                     let (value, ty) = self.eval_t(arg, depth + 1, want)?;
                     let ty = want.or(ty);
                     env.push((parameter.clone(), ty.map_or(value, |t| t.wrap(value)), ty, None));
@@ -10135,6 +10140,22 @@ impl Program {
             }
             _ => None,
         }).map(|(record, _)| record)
+    }
+
+    /// Bind a non-generic record argument as an evaluated value in the callee's environment.
+    fn const_record_argument(&self, declared: &str, arg: &crate::parse::Expr, depth: u32) -> Option<R<crate::parse::Expr>> {
+        let id = self.struct_index.get(declared).copied().or_else(|| self.alias_adt(declared))?;
+        let definition = &self.structs[id as usize];
+        if definition.is_enum || !definition.generics.is_empty() {
+            return None;
+        }
+        Some((|| {
+            let value = self.const_record_value(arg, depth)?;
+            if self.const_ty_of(&value) != Some(Ty::Struct(id)) {
+                return Err("mismatched record argument type in constant call".into());
+            }
+            Ok(value)
+        })())
     }
 
     pub(crate) fn const_record_value(&self, expr: &crate::parse::Expr, depth: u32) -> R<crate::parse::Expr> {
@@ -12211,6 +12232,10 @@ impl Program {
                         && (self.struct_index.get(param) == Some(&id) || self.alias_adt(param) == Some(id))
                     {
                         env.push((n.clone(), 0, None, Some(a.clone())));
+                        continue;
+                    }
+                    if pt.is_none() && let Some(record) = param.and_then(|name| self.const_record_argument(name, a, depth + 1)) {
+                        env.push((n.clone(), 0, None, Some(record?)));
                         continue;
                     }
                     let (v, t) = eval(a, depth + 1, pt)?;
