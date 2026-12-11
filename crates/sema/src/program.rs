@@ -2045,8 +2045,21 @@ impl Insts {
                 // and `T: Bar<&'b isize>`, higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs)
                 // (the solver's answer, asked once: the check below asks the same goal again)
                 let mut held: Option<crate::traits::Ans> = None;
+                let holds = |bound: &str| {
+                    if own && let Some(owner) = b.self_ty && !gn.contains(&"Self") && names_word(bound, "Self") {
+                        let owner = prog.subst(owner, &args);
+                        if !prog.has_param(owner) && !prog.names_placeholder(owner, 0) {
+                            let mut names = gn.clone();
+                            names.push("Self");
+                            let mut arguments = args.clone();
+                            arguments.push(owner);
+                            return prog.tdb.holds_in(prog, t, bound, &names, &arguments);
+                        }
+                    }
+                    prog.tdb.holds_in(prog, t, bound, &gn, &args)
+                };
                 if own && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
-                    let h = prog.tdb.holds_in(prog, t, tr, &gn, &args);
+                    let h = holds(tr);
                     held = Some(h);
                     match h {
                         crate::traits::Ans::No => {
@@ -2147,7 +2160,7 @@ impl Insts {
                     let r = !blanket && !fn_of_ref && !unit_known && inst_tr().as_deref().is_none_or(|b| b == tr || !prog.implements(t, b));
                     r
                 };
-                if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| prog.tdb.holds_in(prog, t, tr, &gn, &args)) == crate::traits::Ans::No) {
+                if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| holds(tr)) == crate::traits::Ans::No) {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",
                         // (without zustc's mark of std's types: `String`, not `__u_String`)

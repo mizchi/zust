@@ -607,6 +607,22 @@ fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
 }
 
 #[test]
+fn const_unit_arguments_require_a_matching_trait_instance() {
+    let source = include_str!("acg/const_unit_argument_bound_inference.rs");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let wrong_owner = source.replace("Tick::scale::<i64>(Window)", "Tick::scale::<i64>(Window::<3>)");
+    let errors = check(&wrong_owner);
+    assert!(errors.iter().any(|error| error.msg.contains("Window<") && error.msg.contains("MultipleOf") && error.msg.contains("E0277")), "{errors:?}");
+
+    let ambiguous = format!("{source}\nimpl MultipleOf<Tick, i64> for Window<5> {{ const VALUE: i64 = 5; }}");
+    let errors = check(&ambiguous);
+    assert!(!errors.is_empty(), "ambiguous const arguments should require a type annotation");
+}
+
+#[test]
 fn explicit_slice_index_calls_keep_the_receivers_index_bound() {
     let source = r#"
 use std::ops::{Index, IndexMut};

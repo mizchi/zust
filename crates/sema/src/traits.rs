@@ -1910,6 +1910,58 @@ impl TraitDb {
         cx.infer_bound_args(subject, name, args, 8).ok().flatten()
     }
 
+    /// Recover the arguments of a nominal self type from a trait goal with known arguments.
+    #[cold]
+    pub fn infer_nominal_bound_subject(&self, p: &Program, base: u32, name: &str, args: &[Ty]) -> Option<Ty> {
+        if args.iter().any(|&ty| !ground(p, ty, 0) || p.names_placeholder(ty, 0)) {
+            return None;
+        }
+        let clauses = self.clauses.get(name)?;
+        let (linear, nominal, open) = if clauses.len() > INDEX_IMPLS_AFTER
+            && let Some(index) = self.nominal_impl_indexes(p).get(name)
+        {
+            (&[][..], index.by_base.get(&base).map_or(&[][..], Vec::as_slice), index.open.as_slice())
+        } else {
+            (clauses.as_slice(), &[][..], &[][..])
+        };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        let mut found = None;
+        for clause in linear.iter().chain(merge_sorted(nominal, open).map(|index| &clauses[index])) {
+            if let Some(head) = clause.self_ty.and_then(|ty| head(p, ty)) && head != Head::Struct(base) {
+                continue;
+            }
+            let arguments = clause.args.as_ref()?;
+            if args.len() != arguments.len() {
+                return None;
+            }
+            let mut substitutions = vec![None; clause.n];
+            if !arguments.iter().zip(args).all(|(&formal, &actual)| mtch(p, formal, actual, &mut substitutions, false, 0)) {
+                continue;
+            }
+            if !clause.exact || !clause.where_ok {
+                return None;
+            }
+            let subject = cx.isubst(clause.self_ty?, &substitutions, 0)?;
+            let Ty::Struct(id) = subject else { continue };
+            if p.base_of(id) != base {
+                continue;
+            }
+            if !ground(p, subject, 0) || p.structs[id as usize].base.is_none() {
+                return None;
+            }
+            match cx.body(FUEL, clause, &substitutions) {
+                Ans::No => continue,
+                Ans::Overflow => return None,
+                Ans::Yes => {}
+            }
+            if found.is_some_and(|ty| ty != subject) {
+                return None;
+            }
+            found = Some(subject);
+        }
+        found
+    }
+
     pub fn holds_in(&self, p: &Program, t: Ty, b: &str, gn: &[&str], inst: &[Ty]) -> Ans {
         let Some(mut pr) = pred_of(p, t, b, gn) else { return Ans::Overflow };
         if let Some(a) = pr.args.as_mut() {
