@@ -2583,9 +2583,19 @@ impl Cx<'_> {
         self.b.ins().store(mf(), tv, a, 0);
     }
 
-    /// Context for a generic function item passed to a call under `?`.
+    /// Context for a conversion or a generic function item under `?`.
     fn try_operand_hint(&self, operand: &Expr, output: Option<Ty>) -> Option<Ty> {
         let operand = strip_paren(operand);
+        let known = |&ty: &Ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty);
+        if let Expr::MethodCall(receiver, method, generics, args, _) = operand
+            && method == "try_into" && generics.is_empty() && args.is_empty()
+            && let Some(target) = output.filter(known)
+            && let Some(source) = self.peek(receiver)
+            && !matches!(self.strip_refs(source), Ty::Struct(sid) if self.prog.method(sid, "try_into").is_some())
+            && let Some((_, result, _)) = self.prog.std_try_into_via_try_from(source, target)
+        {
+            return Some(result);
+        }
         let args = match operand {
             Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args,
             _ => return None,
@@ -2594,23 +2604,39 @@ impl Cx<'_> {
         if output.is_none() && inferred.is_none() {
             return None;
         }
-        if !args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic())) {
-            return None;
-        }
         let Ty::Struct(ret) = self.ret else { return None };
         let base = self.prog.base_of(ret);
+        let method = match operand {
+            Expr::MethodCall(_, name, generics, _, _) if output.is_some() && args.is_empty() && generics.is_empty() => {
+                Some(name)
+            }
+            _ => None,
+        };
+        if method.is_none() && !args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic())) {
+            return None;
+        }
         let family = self.std_struct_name(ret);
         // Inference can resolve the operand's error through a unique `From`
-        // impl. Keep that source type when lowering the generic callback.
-        if family == "Result"
-            && let Some(ty @ Ty::Struct(id)) = inferred
-            && self.prog.base_of(id) == base
-            && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
-            && output.is_none_or(|want| self.prog.structs[id as usize].args.first() == Some(&want))
-        {
+        // impl. Keep that source type when lowering a generic call.
+        let resolved = inferred.filter(|&ty| {
+            matches!(ty, Ty::Struct(id) if self.prog.base_of(id) == base
+                && output.is_none_or(|want| self.prog.structs[id as usize].args.first() == Some(&want))) && known(&ty)
+        });
+        if let Some(name) = method {
+            // A no-argument method may still be inferred by the normal method lookup.
+            // Give it a hint only when inference has resolved the whole operand.
+            let resolved = resolved?;
+            return (matches!(family, "Result" | "Option") && self.prog.fns_named(name).is_some_and(|methods| methods.iter().any(|&method| {
+                let sig = &self.prog.sigs[method as usize];
+                sig.has_self && sig.is_generic()
+                    && matches!(sig.ret, Ty::Struct(result) if self.prog.base_of(result) == base
+                        && self.prog.structs[result as usize].args.first().is_some_and(|&ty| self.prog.has_param(ty)))
+            }))).then_some(resolved);
+        }
+        if family == "Result" && let Some(ty) = resolved {
             return Some(ty);
         }
-        let output = output.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))?;
+        let output = output.filter(known)?;
         let args = match family {
             "Result" => vec![output, Ty::Param(crate::program::HOLE)],
             "Option" => vec![output],

@@ -288,49 +288,76 @@ const CAP_BOUND_END: u8 = CLO_E;
 
 const REF_WITH_ELIDED_LIFETIMES: u8 = 2;
 const REF_TO_TYPE_PARAMETER: u8 = 3;
+const CAPTURE_OUTPUT_INDEPENDENT: u8 = 0x40;
 
 fn type_parameter(syntax: &crate::types::TySyn, generics: &[(String, Vec<String>)]) -> bool {
     matches!(syntax, crate::types::TySyn::Named(name) if generics.iter().any(|(param, _)| param == name))
 }
 
+/// A callable result can carry regions from its fixed type arguments
+/// without borrowing for a lifetime bound by the callable signature.
+fn independent_callable_output(prog: &Program, output: &crate::types::TySyn, generics: &[(String, Vec<String>)], depth: usize) -> bool {
+    use crate::types::TySyn;
+    if depth > 12 {
+        return false;
+    }
+    match output {
+        TySyn::Prim(ty) => count(prog, *ty, 0) == Some(0),
+        TySyn::Named(_) => type_parameter(output, generics),
+        TySyn::App(name, args) if matches!(name.as_str(), "Option" | "Result")
+            && prog.struct_index.get(name).is_some_and(|&id| prog.is_prelude_ty(Ty::Struct(id))) => {
+            args.iter().all(|arg| independent_callable_output(prog, arg, generics, depth + 1))
+        }
+        TySyn::Tuple(elements) => elements.iter().all(|element| independent_callable_output(prog, element, generics, depth + 1)),
+        _ => false,
+    }
+}
+
 /// Elided input borrows of a callable bound. Lifetimes inside a generic
 /// argument such as `T` in `FnOnce(&mut T)` belong to the argument type.
 fn elided_callable_inputs(prog: &Program, t: Ty, bound: &str, generics: &[(String, Vec<String>)]) -> Option<Vec<usize>> {
-    if !matches!(t, Ty::Fn(_)) || !bound.contains('&') || bound.contains('\'') {
+    if !matches!(t, Ty::Fn(_) | Ty::Ref(..)) || !bound.contains('&') || bound.contains('\'') {
         return None;
     }
-    let (_, inputs, _) = crate::ast_summary::parse_fn_bound(bound)?;
+    let (_, inputs, output) = crate::ast_summary::parse_fn_bound(bound)?;
     let mask: Vec<_> = inputs.iter().map(|input| match input {
         crate::types::TySyn::Ref(_, inner) if type_parameter(inner, generics) => REF_TO_TYPE_PARAMETER,
         crate::types::TySyn::Ref(..) => 1,
         _ => 0,
     }).collect();
-    callable_input_slots(prog, t, &mask)
+    callable_input_slots(prog, t, &mask, independent_callable_output(prog, &output, generics, 0))
 }
 
 /// A capture's codes that begin with what its type parameter's callable bound says of a fn pointer given for it
-/// (rg_callable_param_caps): R_FN, the number of the bound's inputs, a byte for each input's reference kind,
+/// (rg_callable_param_caps): R_FN, the input count and output independence bit, a byte for each input's reference kind,
 /// whether a tree follows, and the tree's codes. Without the mark the codes are the tree's.
-fn cap_split(cs: Option<Vec<u8>>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+fn cap_split(cs: Option<Vec<u8>>) -> (Option<Vec<u8>>, Option<Vec<u8>>, bool) {
     match cs {
         Some(cs) if cs.first() == Some(&R_FN) => {
-            let n = cs.get(1).copied().unwrap_or(0) as usize;
-            let Some(mask) = cs.get(2..2 + n) else { return (None, None) };
+            let header = cs.get(1).copied().unwrap_or(0);
+            let n = (header & 0x3F) as usize;
+            let Some(mask) = cs.get(2..2 + n) else { return (None, None, false) };
             let tree = (cs.get(2 + n) == Some(&1)).then(|| cs[3 + n..].to_vec());
-            (Some(mask.to_vec()), tree)
+            (Some(mask.to_vec()), tree, header & CAPTURE_OUTPUT_INDEPENDENT != 0)
         }
-        cs => (None, cs),
+        cs => (None, cs, false),
     }
 }
 
 /// Locate bound regions within the instantiated pointer's region tree.
-fn callable_input_slots(prog: &Program, t: Ty, mask: &[u8]) -> Option<Vec<usize>> {
+fn callable_input_slots(prog: &Program, mut t: Ty, mask: &[u8], independent_output: bool) -> Option<Vec<usize>> {
+    // The references to the pointer have their own lifetimes before the
+    // pointer's signature in the region tree.
+    let mut offset = 0;
+    while let Ty::Ref(_, inner) = t {
+        offset += 1;
+        t = *inner;
+    }
     let Ty::Fn(ft) = t else { return None };
-    if ft.params.len() != mask.len() || count(prog, ft.ret, 0) != Some(0) {
+    if ft.params.len() != mask.len() || (!independent_output && count(prog, ft.ret, 0) != Some(0)) {
         return None;
     }
     let mut slots = Vec::new();
-    let mut offset = 0;
     for (&kind, &param) in mask.iter().zip(&ft.params) {
         let regions = count(prog, param, 0)?;
         match (kind, param) {
@@ -1966,6 +1993,11 @@ impl RgSt {
                 *j += 1;
                 self.co(prog, *a, *b, sub, sup, (i, j), if m { v.then(Var::Inv) } else { v }, sp, depth + 1)
             }
+            (Ty::Ref(_, a), Ty::Ptr(m, b)) => {
+                // A raw pointer has the pointee's regions and no region for the reference itself.
+                *i += 1;
+                self.co(prog, *a, *b, sub, sup, (i, j), if m { v.then(Var::Inv) } else { v }, sp, depth + 1)
+            }
             (Ty::Ptr(_, a), Ty::Ptr(m, b)) => self.co(prog, *a, *b, sub, sup, (i, j), if m { v.then(Var::Inv) } else { v }, sp, depth + 1),
             (Ty::Box(a), Ty::Box(b)) | (Ty::Array(a, _), Ty::Slice(b)) => self.co(prog, *a, *b, sub, sup, (i, j), v, sp, depth + 1),
             // Unsizing the tail of a struct preserves its other arguments and lifetimes.
@@ -2753,7 +2785,7 @@ impl Cx<'_> {
         let targs: Vec<Option<RT>> = if generic {
             rg.inst_args.clone().into_iter().enumerate().map(|(i, t)| {
                 let tree = rg.fresh(prog, t)?;
-                if matches!(t, Ty::Fn(_)) && let Some((_, bounds)) = gsig.generics.get(i)
+                if matches!(t, Ty::Fn(_) | Ty::Ref(..)) && let Some((_, bounds)) = gsig.generics.get(i)
                     && let Some(slots) = bounds.iter().find_map(|b| elided_callable_inputs(prog, t, b, &gsig.generics))
                 {
                     rg.late_bound.extend(slots.into_iter().map(|i| tree[i]));
@@ -4120,7 +4152,7 @@ impl Cx<'_> {
         self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
-    /// A function pointer used for `F: Fn(&T)` must accept a borrow of any duration.
+    /// A function pointer or a reference to one used for `F: Fn(&T)` must accept a borrow of any duration.
     pub(crate) fn rg_callable_accepts_any_borrow(&mut self, arg: &Expr, t: Ty, bound: &str, generics: &[(String, Vec<String>)]) -> bool {
         let Some(slots) = elided_callable_inputs(self.prog, t, bound, generics) else { return true };
         let Some((actual, tree)) = self.rt_expr(arg) else { return true };
@@ -4137,10 +4169,14 @@ impl Cx<'_> {
             return false;
         }
         // A function item's own lifetime is early-bound when used in an outlives bound.
-        let regions = self.fn_item(strip(arg)).and_then(|id| self.prog.sigs[id as usize].regions.as_deref());
-        let Ty::Fn(ft) = t else { return true };
-        !regions.is_some_and(|r| {
-            r.slots.iter().take(ft.params.len()).filter_map(|slots| slots.first().copied()).any(|c| {
+        let mut item = strip(arg);
+        while let Expr::Ref(_, referent) = item {
+            item = strip(referent);
+        }
+        !self.fn_item(item).is_some_and(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            let Some(r) = sig.regions.as_deref() else { return false };
+            r.slots.iter().take(sig.params.len()).filter_map(|slots| slots.first().copied()).any(|c| {
                 c < R_STATIC && (c < r.outer || r.outlives.iter().any(|&(a, b)| a == c || b == c) || r.ty_outlives.iter().any(|(_, b)| *b == c))
             })
         })
@@ -6527,11 +6563,13 @@ impl Cx<'_> {
                 }
                 let Ty::Param(i) = gsig.params[k] else { return None };
                 let (_, bounds) = gsig.generics.get(i as usize)?;
-                let inputs = bounds.iter().filter(|b| b.contains('&') && !b.contains('\'')).find_map(|b| crate::ast_summary::parse_fn_bound(b))?.1;
+                let (_, inputs, output) = bounds.iter().filter(|b| b.contains('&') && !b.contains('\'')).find_map(|b| crate::ast_summary::parse_fn_bound(b))?;
                 if inputs.len() > 0x3F {
                     return None;
                 }
-                let mut m = vec![R_FN, inputs.len() as u8];
+                let independent = independent_callable_output(prog, &output, &gsig.generics, 0);
+                let flags = if independent { CAPTURE_OUTPUT_INDEPENDENT } else { 0 };
+                let mut m = vec![R_FN, inputs.len() as u8 | flags];
                 m.extend(inputs.iter().map(|t| {
                     use crate::types::TySyn;
                     let TySyn::Ref(_, referent) = t else { return 0 };
@@ -6552,6 +6590,45 @@ impl Cx<'_> {
                 Some(m)
             })
             .collect()
+    }
+
+    /// An invariant part of an inferred local's type can already be equal to an enclosing lifetime.
+    /// Keep that identity as the value crosses a closure boundary.
+    fn rg_capture_region_aliases(&self) -> Vec<Option<u32>> {
+        let rg = &self.rg;
+        if rg.lts.is_empty() || rg.edges.len() < 2 {
+            return vec![];
+        }
+
+        fn representative(parents: &mut [u32], mut region: u32) -> u32 {
+            while parents[region as usize] != region {
+                let parent = parents[region as usize];
+                parents[region as usize] = parents[parent as usize];
+                region = parent;
+            }
+            region
+        }
+
+        let mut parents: Vec<u32> = (0..=rg.n).collect();
+        let keep = (!rg.ret_edges.is_empty()).then(|| rg.kept_edges());
+        for (i, pair) in rg.edges.windows(2).enumerate() {
+            let [(a, b, _), (reverse_b, reverse_a, _)] = pair else { unreachable!() };
+            if a != reverse_a || b != reverse_b || keep.as_ref().is_some_and(|keep| !keep[i] || !keep[i + 1]) {
+                continue;
+            }
+            if [a, b].into_iter().any(|v| rg.late_bound.contains(v) || rg.bound_univs.contains(v)) {
+                continue;
+            }
+            let a = representative(&mut parents, *a);
+            let b = representative(&mut parents, *b);
+            parents[a.max(b) as usize] = a.min(b);
+        }
+
+        let mut named = vec![None; parents.len()];
+        for &v in &rg.lts {
+            named[representative(&mut parents, v) as usize].get_or_insert(v);
+        }
+        (0..=rg.n).map(|v| named[representative(&mut parents, v) as usize]).collect()
     }
 
     /// The codes of a closure's captures (cid) as trees of this function: its universal regions are CLO_U + i; what
@@ -6577,6 +6654,7 @@ impl Cx<'_> {
             }
         };
         let univ: Vec<u32> = self.rg.univ.iter().map(|u| u.0).collect();
+        let mut aliases = None;
         let mut caps = vec![];
         for n in &cd.captures {
             let seg = crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: n.clone() };
@@ -6587,7 +6665,8 @@ impl Cx<'_> {
                         STATIC => R_STATIC,
                         v if self.rg.late_bound.contains(&v) => tr.iter().position(|&r| r == v).filter(|&i| i < CAP_BOUND_END as usize).map_or(R_ELIDED, |i| i as u8),
                         v if univ.contains(&v) => code(&mut us, v),
-                        _ => R_ELIDED,
+                        v => aliases.get_or_insert_with(|| self.rg_capture_region_aliases())
+                            .get(v as usize).copied().flatten().map_or(R_ELIDED, |a| code(&mut us, a)),
                     })
                     .collect()
             }));
@@ -6818,7 +6897,7 @@ impl Cx<'_> {
         }
         let prog = self.prog;
         // (its regions that are of the function the closure is in: those)
-        let (mark, codes) = cap_split(self.rg.closure.as_ref().and_then(|c| c.caps.get(i).cloned().flatten()));
+        let (mark, codes, independent) = cap_split(self.rg.closure.as_ref().and_then(|c| c.caps.get(i).cloned().flatten()));
         // (a region of a local of the function the closure is in: from outside, related to the others from outside as
         // the function relates them, not known here; a placeholder of the closure's signature must not flow into it
         // ("borrowed data escapes outside of closure": `ay = z` with `ay = &y` captured and z of a `&isize` the bound
@@ -6840,7 +6919,7 @@ impl Cx<'_> {
             Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some() => placeholder_static_bound(prog, s),
             _ => false,
         };
-        let bound_slots = mark.as_ref().and_then(|mask| callable_input_slots(prog, t, mask));
+        let bound_slots = mark.as_ref().and_then(|mask| callable_input_slots(prog, t, mask, independent));
         let bound_input = |rg: &mut RgSt, i| {
             bound_slots.as_ref().filter(|slots| slots.contains(&i)).map(|_| {
                 let v = rg.var();

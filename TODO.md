@@ -17,31 +17,31 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-11 17:52 UTC on `06c37db`: 245 of 273 crates build (91.4% of their downloads); 340 errors in 30 packages.
+Survey of 2026-12-11 19:32 UTC on `3e050bf`: 249 of 273 crates build (92.4% of their downloads); 315 errors in 24 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.3% | 1 |
-| 2 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
-| 3 | macro `…` is not supported | none yet | 0.6% | 0 |
-| 4 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 0 |
-| 5 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
-| 6 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
-| 7 | use of moved value: `…` (moved at N:N) | none yet | 0.4% | 0 |
-| 8 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.4% | 0 |
-| 9 | unsupported expression in constant | none yet | 0.3% | 1 |
-| 10 | not an integer constant | none yet | 0.3% | 0 |
-| 11 | method `…` has an incompatible type for trait `…` (E0053) | none yet | 0.3% | 0 |
-| 12 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 0 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.2% | 1 |
+| 2 | macro `…` is not supported | none yet | 0.6% | 0 |
+| 3 | use of moved value: `…` (moved at N:N) | none yet | 0.6% | 0 |
+| 4 | `missing generics for` a type used without its parameters | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 0 |
+| 5 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
+| 6 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.4% | 0 |
+| 7 | unsupported expression in constant | none yet | 0.3% | 1 |
+| 8 | not an integer constant | none yet | 0.3% | 0 |
+| 9 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.3% | 0 |
+| 10 | method `…` has an incompatible type for trait `…` (E0053) | none yet | 0.3% | 0 |
+| 11 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 0 |
+| 12 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.3% | 1 | mismatched types (to sort by cause) |
-| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.2% | 1 | mismatched types (to sort by cause) |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 1 | value paths zustc cannot resolve |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
@@ -50,7 +50,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
-No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.6%); use of moved value: `…` (moved at N:N) (0.4%); cannot infer the return type of this closure; annotate it (`… (0.4%); unsupported expression in constant (0.3%).
+No issue yet, the next to file: macro `…` is not supported (0.6%); use of moved value: `…` (moved at N:N) (0.6%); cannot infer the return type of this closure; annotate it (`… (0.4%); unsupported expression in constant (0.3%); not an integer constant (0.3%).
 
 <!-- /crate-priorities -->
 

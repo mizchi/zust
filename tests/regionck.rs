@@ -66,6 +66,49 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn inferred_scope_lifetimes_survive_nested_move_closures() {
+    let source = r#"
+use std::marker::PhantomData;
+
+struct Scope<'s>(PhantomData<&'s mut &'s ()>);
+struct Context<'a>(&'a u8);
+struct ScopePtr<T>(*const T);
+impl<T> ScopePtr<T> {
+    unsafe fn as_ref(&self) -> &T { unsafe { &*self.0 } }
+}
+fn with_context(f: impl FnOnce(Context<'_>)) { f(Context(&7)); }
+impl<'scope> Scope<'scope> {
+    fn spawn<B: Fn(&Scope<'scope>, Context<'_>) + 'scope>(&self, body: B) {
+        let input = INPUT;
+        let job = move || -> () {
+            let scope = SCOPE;
+            let body = &body;
+            let run = move || -> () { with_context(move |cx| -> () { body(scope, cx) }); };
+            run();
+        };
+        job();
+    }
+}
+fn main() {
+    let scope = Scope(PhantomData);
+    scope.spawn(|_, cx| assert_eq!(*cx.0, 7));
+}
+"#;
+    for (input, scope) in [("self", "input"), ("ScopePtr(self)", "unsafe { input.as_ref() }")] {
+        let source = source.replace("INPUT", input).replace("SCOPE", scope);
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{input}: {errors:?}");
+    }
+
+    let unrelated = source.replace("INPUT", "ScopePtr(other)").replace("SCOPE", "unsafe { input.as_ref() }")
+        .replace("fn spawn<B", "fn spawn<'other, B").replace("(&self, body: B)", "(&self, other: &Scope<'other>, body: B)")
+        .replace("scope.spawn(", "scope.spawn(&scope, ");
+    let errors = check(&unrelated);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("`'scope` must outlive `'other`"), "{errors:?}");
+}
+
+#[test]
 fn slice_iterator_preserves_the_element_regions() {
     let source = r#"struct Entry<'key, 'value>(&'key [u8], &'value [u8]);
 fn entries<'a, 'key, 'value>(xs: &'a ARRAY) -> std::slice::Iter<'a, Entry<'key, 'value>> {
@@ -211,6 +254,35 @@ fn main() {
 }
 
 #[test]
+fn captured_reference_to_callable_preserves_bound_input_borrows() {
+    let source = r#"
+fn compare_in_closure<T, F: Fn(&T, &T) -> bool>(items: &mut [T], compare: F) -> bool {
+    let call = |items: &mut [T]| compare(&items[0], &items[1]);
+    call(items)
+}
+fn compare_by_ref<T, F: Fn(&T, &T) -> bool>(items: &mut [T], compare: &F) -> bool {
+    compare_in_closure(items, compare)
+}
+fn less(a: &u8, b: &u8) -> bool { a < b }
+fn main() {
+    let compare: fn(&u8, &u8) -> bool = less;
+    assert!(compare_by_ref(&mut [1, 2], &compare));
+    assert!(compare_in_closure(&mut [1, 2], &compare));
+}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let invalid = source
+        .replace("a: &u8", "a: &'static u8")
+        .replace("let compare: fn(&u8, &u8)", "let compare: fn(&'static u8, &u8)")
+        .replace("    assert!(compare_by_ref(&mut [1, 2], &compare));\n", "");
+    let errors = check(&invalid);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("not general enough"), "{errors:?}");
+}
+
+#[test]
 fn captured_callable_binds_the_borrow_of_a_type_parameter() {
     let source = r#"
 #[derive(Clone)]
@@ -239,6 +311,42 @@ fn main() {
         let errors = check(&invalid);
         assert!(errors.iter().any(|(_, msg)| msg.contains("not general enough")), "{invalid}\n{errors:?}");
     }
+}
+
+#[test]
+fn captured_callable_returns_a_borrow_from_its_result_type_parameter() {
+    let source = r#"
+#[derive(Clone, Copy)]
+struct Reader<'r>(&'r [u8]);
+impl<'r> Reader<'r> {
+    fn nested<T, F: FnOnce(&mut Self) -> T>(&mut self, f: F) -> T { f(self) }
+}
+fn decode<'r, R: Clone, T, E, F: FnOnce(&mut R, u8) -> Result<T, E>>(data: &mut Reader<'r>, reader: &mut R, f: F) -> Result<T, E> {
+    data.nested(|data| {
+        let header = data.0[0];
+        borrow_then_read(reader, header, f)
+    })
+}
+fn borrow_then_read<R, T, E, F: FnOnce(&mut R, u8) -> Result<T, E>>(reader: &mut R, header: u8, f: F) -> Result<T, E> {
+    apply(reader, |r| f(r, header))
+}
+fn apply<R, T, F: FnOnce(&mut R) -> T>(reader: &mut R, f: F) -> T { f(reader) }
+fn read<'r>(reader: &mut Reader<'r>, header: u8) -> Result<&'r [u8], ()> {
+    if header != 1 { return Err(()); }
+    Ok(reader.0)
+}
+fn main() {
+    let bytes = [1];
+    let mut header = Reader(&bytes);
+    let mut payload = Reader(&bytes);
+    assert_eq!(decode(&mut header, &mut payload, read).ok(), Some(&bytes[..]));
+}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = source.replace("reader: &mut Reader<'r>", "reader: &'r mut Reader<'r>");
+    let errors = check(&invalid);
+    assert!(errors.iter().any(|(_, message)| message.contains("not general enough")), "{errors:?}");
 }
 
 /// check in an edition
@@ -11919,4 +12027,38 @@ fn main() {
 "#;
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn rebinding_a_reference_in_a_loop_starts_a_new_place() {
+    let valid = r#"
+fn bump<'a>(mut values: &'a mut [u8]) {
+    let mut previous: Option<&'a mut u8> = None;
+    while !values.is_empty() {
+        let (head, remaining) = values.split_at_mut(1);
+        let item = &mut head[0];
+        if let Some(previous) = previous { *previous += 1; }
+        previous = Some(item);
+        values = remaining;
+    }
+    if let Some(last) = previous { *last += 1; }
+}
+fn main() {
+    let mut values = [0, 1, 2];
+    bump(&mut values);
+    assert_eq!(values, [1, 2, 3]);
+}
+"#;
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let revisited = r#"fn revisit<'a>(values: &'a mut [u8], output: &mut Option<&'a mut u8>) {
+    loop {
+        let value = &mut values[0];
+        *output = Some(value);
+    }
+}
+fn main() {}
+"#;
+    errors_at(revisited, &[(3, "mutably borrowed")], "the same place is still borrowed on the next iteration");
 }

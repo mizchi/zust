@@ -10148,3 +10148,36 @@ fn a_supertrait_method_of_an_associated_type_bound_is_found_beside_another_trait
     let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn optimized_check_solves_associated_bounds_of_placeholder_methods() {
+    let source = r#"
+use std::marker::PhantomData;
+trait Producer { type Item; }
+struct Marker<T>(PhantomData<T>);
+trait Other { type Item; }
+impl<T> Other for Marker<T> { type Item = u16; }
+impl<T> Producer for Marker<T> { type Item = T; }
+trait Callback<T> {
+    type Output;
+    fn callback<P: Producer<Item = T>>(self, producer: P) -> Self::Output;
+}
+struct Empty<T>(PhantomData<T>);
+impl<T> Empty<T> {
+    fn with_producer<C: Callback<T>>(self, c: C) -> C::Output {
+        c.callback(Marker(PhantomData))
+    }
+}
+fn drive<C: Callback<u8>>(c: C) -> C::Output {
+    Empty::<u8>(PhantomData).with_producer(c)
+}
+fn main() {}
+"#;
+    let mut session = Session::new(Options { opt: true, jobs: 1, no_cache: true, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_item = source.replace("c.callback(Marker(PhantomData))", "c.callback(Marker::<u16>(PhantomData))");
+    let diagnostics = session.check(&wrong_item);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("(E0271)")), "{diagnostics:?}");
+}
