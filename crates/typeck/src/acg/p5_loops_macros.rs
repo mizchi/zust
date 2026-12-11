@@ -2930,33 +2930,28 @@ impl Cx<'_> {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(Some((None, Ty::Never)));
         }
-        // `u32::from_le_bytes([..])` / `from_be_bytes` / `from_ne_bytes`
-        if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") && p.segs.len() == 2 && cargs.len() == 1 {
-            if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_int()) {
-                let n = t.bits() / 8;
-                let (v, _) = self.expr(&cargs[0], Some(Ty::Array(intern(Ty::U8), n)))?;
-                let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
-                let mut fl = MemFlagsData::new();
-                fl.set_notrap();
-                let x = self.b.ins().load(clif_ty(t).unwrap(), fl, a, 0);
-                let x = if name == "from_be_bytes" && n > 1 { self.b.ins().bswap(x) } else { x };
-                return Ok(Some((Some(x), t)));
-            }
-        }
-        // (`f64::from_ne_bytes(b)`: the integer of its width's, as bits)
-        if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") && p.segs.len() == 2 && cargs.len() == 1 {
-            if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_float()) {
-                let f32 = t == Ty::F32;
-                let n = if f32 { 4 } else { 8 };
-                let (v, _) = self.expr(&cargs[0], Some(Ty::Array(intern(Ty::U8), n)))?;
-                let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
-                let mut fl = MemFlagsData::new();
-                fl.set_notrap();
-                let x = self.b.ins().load(if f32 { types::I32 } else { types::I64 }, fl, a, 0);
-                let x = if name == "from_be_bytes" { self.b.ins().bswap(x) } else { x };
-                let ft = if f32 { types::F32 } else { types::F64 };
-                return Ok(Some((Some(self.b.ins().bitcast(ft, MemFlagsData::new(), x)), t)));
-            }
+        // Interpret the input bytes as integer bits before constructing the primitive result.
+        if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes")
+            && let [owner, method] = p.segs.as_slice()
+            && owner.args.is_empty() && method.args.is_empty()
+            && let [input] = cargs.as_slice()
+            && let Some(t) = self.prog.numeric_associated_owner(&owner.name, Some(self.root))
+        {
+            let result = clif_ty(t).unwrap();
+            let storage = match t {
+                Ty::F32 => types::I32,
+                Ty::F64 => types::I64,
+                _ => result,
+            };
+            let n = storage.bytes();
+            let (v, _) = self.expr(input, Some(Ty::Array(intern(Ty::U8), n)))?;
+            let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
+            let mut flags = MemFlagsData::new();
+            flags.set_notrap();
+            let bits = self.b.ins().load(storage, flags, a, 0);
+            let bits = if name == "from_be_bytes" && n > 1 { self.b.ins().bswap(bits) } else { bits };
+            let value = if t.is_float() { self.b.ins().bitcast(result, MemFlagsData::new(), bits) } else { bits };
+            return Ok(Some((Some(value), t)));
         }
         // `u32::from_be(x)` / `from_le` (x86-64 is little-endian)
         if matches!(name.as_str(), "from_be" | "from_le") && p.segs.len() == 2 && cargs.len() == 1 {
@@ -3625,7 +3620,7 @@ impl Cx<'_> {
                 return None;
             }
         }
-        if let Some(id) = self.prog.box_fn_value(p) {
+        if let Some(id) = self.prog.box_fn_value(p, Some(self.root)) {
             return Some(id);
         }
         let mut id = match self.prog.fn_by_p(&PPath::of(p), self.self_sid) {
