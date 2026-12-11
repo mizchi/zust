@@ -1670,6 +1670,8 @@ pub struct Inst {
     pub fnptr: bool,
     /// The by-value call entry takes ownership of the closure environment.
     pub once: bool,
+    /// Whether bounds were checked with the written types of the arguments.
+    checked_explicit: bool,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -1864,7 +1866,9 @@ impl Insts {
 
     /// Requests an instance (makes it and pushes it on pending if absent). Trait bounds are checked here too
     pub fn request(&mut self, prog: &Program, base: u32, args: Vec<Ty>) -> R<u32> {
-        if let Some(&id) = self.map.get(&(base, args.clone())) {
+        let explicit = crate::traits::EXPLICIT_ARGS.with(|flag| flag.get());
+        let cached = self.map.get(&(base, args.clone())).copied();
+        if let Some(id) = cached && (!explicit || self.list[(id - self.n_fns) as usize].checked_explicit) {
             return Ok(id);
         }
         let b = &prog.sigs[base as usize];
@@ -2099,8 +2103,7 @@ impl Insts {
                 // program's fns only: the prelude's bindings are hints for inference, not std's bounds (`sum<S>` asks
                 // `Self: Iterator<Item = S>` where std asks `S: Sum<Self::Item>`)
                 let own = prog.item_of.get(base as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
-                let names: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
-                if let Some((proj, want, got)) = own.then(|| prog.binding_mismatch(t, tr, &names, &args)).flatten() {
+                if let Some((proj, want, got)) = own.then(|| prog.binding_mismatch(t, tr, &gn, &args)).flatten() {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
                 }
                 // (a trait object for the bound: its bindings against its trait's bounds on them)
@@ -2111,6 +2114,11 @@ impl Insts {
         }
         if let Some(e) = prog.fn_pred_error(base, &args) {
             return Err(e);
+        }
+        // An earlier request may have matched defaulted numerics leniently.
+        if let Some(id) = cached {
+            self.list[(id - self.n_fns) as usize].checked_explicit = true;
+            return Ok(id);
         }
         let names: Vec<String> = args.iter().map(|&t| prog.tn(t)).collect();
         let impl_of = if b.trait_of.is_some() {
@@ -2181,6 +2189,7 @@ impl Insts {
             sig,
             fnptr: false,
             once: false,
+            checked_explicit: explicit,
         });
         if fallback {
             if prog.names[base as usize].contains("::{closure#") {
@@ -2202,7 +2211,7 @@ impl Insts {
         let mut sig = self.sig(prog, target).clone();
         sig.symbol.push_str("#once");
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: false, once: true });
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false });
         self.map.insert((base, key), id);
         self.pending.push(id);
         id
@@ -2223,7 +2232,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true, once: false });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
