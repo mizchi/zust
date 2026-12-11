@@ -10000,6 +10000,10 @@ impl Program {
                 let (part, other) = self.const_part(&field, depth + 1, pick)?;
                 Ok((part, from_const || other))
             }
+            Expr::Path(None, p) if let Some((id, name)) = crate::ast_consteval::assoc_const(self, p) => {
+                let value = self.const_initializer(name, &self.consts[id as usize].expr)?;
+                Ok((self.const_part(&value, depth + 1, pick)?.0, true))
+            }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let ci = *self.const_index.get(p.segs[0].name.as_str()).ok_or("unsupported expression in constant")?;
                 let e = crate::parse::parse_expr(&self.consts[ci as usize].expr)?;
@@ -12924,7 +12928,13 @@ impl Program {
                 {
                     return Some(ty);
                 }
-                let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
+                let name = self.const_fn_name(path)?;
+                let (_, ret) = self.const_fn_tys.get(name)?;
+                if ret == "Self" && let Some(owner) = self.const_self_name(name)
+                    && let Some(&id) = self.struct_index.get(&owner)
+                {
+                    return Some(Ty::Struct(id));
+                }
                 self.struct_index.get(ret).copied().map(Ty::Struct).or_else(|| self.alias_adt(ret).map(Ty::Struct)).or_else(|| {
                     let signature = &self.sigs[self.fn_by_p(&PPath::of(path), None)? as usize];
                     (!signature.is_generic() && matches!(signature.ret, Ty::Struct(_))).then_some(signature.ret)
