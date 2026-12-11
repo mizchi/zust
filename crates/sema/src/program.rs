@@ -1312,6 +1312,9 @@ pub struct Program {
     pub inst_keys: CloneMutex<FxMap<u32, Key>>,
     /// The structs / enums with an `impl Drop for S` (the base definition when generic)
     pub drop_impls: crate::fxhash::FxSet<u32>,
+    /// The program's generic types whose drop-check rules never end (E0320): their drop asks it of an instance whose
+    /// arguments nest deeper each time (`enum F<T> { A(T), B(Box<F<Node<T>>>) }`). Empty for most programs
+    pub nonregular_drop: crate::fxhash::FxSet<u32>,
     /// Structs (base ids) whose dereference may lead to an array, slice or str.
     pub deref_to_seq: crate::fxhash::FxSet<u32>,
     /// The program's structs (base ids) with a `deref_mut`: a method call's receiver of another one reaches no
@@ -3118,6 +3121,7 @@ impl Program {
             closure_of_struct: FxMap::default(),
             inst_keys: Default::default(),
             drop_impls: Default::default(),
+            nonregular_drop: Default::default(),
             deref_to_seq: Default::default(),
             deref_mut_of: Default::default(),
             has_drop: false,
@@ -5615,6 +5619,37 @@ impl Program {
             .map(|(sid, _)| *sid)
             .collect();
         p.has_drop = p.index.contains_key(crate::prelude::DROP_GLUE);
+        // (the program's generic types whose drop-check rules never end: only one that holds itself can be one)
+        let defs = p.nongeneric_struct_ids.len() as u32;
+        let cands: Vec<u32> = (0..defs)
+            .filter(|&b| p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) && !p.structs[b as usize].generics.is_empty())
+            .collect();
+        // (a type can be one only if it holds, on a cycle back to itself, one of the program's generic types with an
+        // argument that is not a bare parameter but has one, `F<Node<T>>`, `S<fn(T)>`: otherwise the walk stays among
+        // finitely many terms)
+        let nests = |b: u32| p.adt_field_tys(b).any(|t| p.nested_instance(t, b, 0));
+        if cands.iter().any(|&b| nests(b)) {
+            let mut leaves = FxMap::default();
+            let mut nonregular: FxSet<u32> = cands
+                .into_iter()
+                .filter(|&b| {
+                    let root = DTerm::Adt(b, (0..p.structs[b as usize].generics.len() as u8).map(DTerm::P).collect());
+                    p.dropck_overflows(root, &mut leaves)
+                })
+                .collect();
+            // (and, when there is one, the program's other types that hold one: `struct H { s: S<u8> }`)
+            if !nonregular.is_empty() {
+                for b in 0..defs {
+                    if p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from)
+                        && p.structs[b as usize].generics.is_empty()
+                        && p.dropck_overflows(DTerm::Adt(b, vec![]), &mut leaves)
+                    {
+                        nonregular.insert(b);
+                    }
+                }
+            }
+            p.nonregular_drop = nonregular;
+        }
         // (the traits such impls are of: their default `&mut self` methods take the local's address too)
         let mut scalar_traits: Vec<&str> = vec![];
         for (i, sg) in p.sigs.iter().enumerate() {
@@ -5805,14 +5840,17 @@ impl Program {
         if !self.has_drop {
             return false;
         }
+        if !self.nonregular_drop.is_empty() {
+            return self.needs_drop_at(t, 0, &mut None);
+        }
+        self.needs_drop_plain(t)
+    }
+
+    fn needs_drop_plain(&self, t: Ty) -> bool {
         match t {
-            Ty::Box(_) => true,
-            Ty::Array(e, n) => n > 0 && self.needs_drop(*e),
-            // (what a pointer to an unsized value points to, `drop_in_place::<dyn Tr>` of an Rc's or Arc's value: a
-            // trait object's vtable tells at run time; a slice's elements as theirs)
-            Ty::Dyn(_) => true,
-            Ty::Slice(e) => self.needs_drop(*e),
-            // (ManuallyDrop / MaybeUninit never drop what they hold)
+            Ty::Box(_) | Ty::Dyn(_) => true,
+            Ty::Array(e, n) => n > 0 && self.needs_drop_plain(*e),
+            Ty::Slice(e) => self.needs_drop_plain(*e),
             Ty::Struct(sid) if matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "ManuallyDrop" | "MaybeUninit")
                 && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
             {
@@ -5821,14 +5859,212 @@ impl Program {
             Ty::Struct(sid) => {
                 let sd = &self.structs[sid as usize];
                 self.drop_impls.contains(&self.base_of(sid))
-                    || sd.fields.iter().any(|f| self.needs_drop(f.1))
-                    || sd
-                        .variants
-                        .iter()
-                        .any(|v| v.fields.iter().any(|f| self.needs_drop(f.1)))
+                    || sd.fields.iter().any(|f| self.needs_drop_plain(f.1))
+                    || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.needs_drop_plain(f.1)))
             }
             _ => false,
         }
+    }
+
+    /// needs_drop of a program with a type whose drop-check rules never end (E0320): past a few levels each instance's
+    /// answer is kept (memo), as one whose type arguments nest (`(T, T)` in `enum E<T> { A(T), B(Box<E<(T, T)>>) }`)
+    /// asks the same of each half again, exponential without it
+    fn needs_drop_at(&self, t: Ty, depth: u32, memo: &mut Option<FxMap<u32, bool>>) -> bool {
+        match t {
+            Ty::Box(_) => true,
+            Ty::Array(e, n) => n > 0 && self.needs_drop_at(*e, depth + 1, memo),
+            // (what a pointer to an unsized value points to, `drop_in_place::<dyn Tr>` of an Rc's or Arc's value: a
+            // trait object's vtable tells at run time; a slice's elements as theirs)
+            Ty::Dyn(_) => true,
+            Ty::Slice(e) => self.needs_drop_at(*e, depth + 1, memo),
+            // (ManuallyDrop / MaybeUninit never drop what they hold)
+            Ty::Struct(sid) if matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "ManuallyDrop" | "MaybeUninit")
+                && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+            {
+                false
+            }
+            Ty::Struct(sid) => {
+                if depth > 8 && let Some(&r) = memo.get_or_insert_with(Default::default).get(&sid) {
+                    return r;
+                }
+                let sd = &self.structs[sid as usize];
+                let r = self.drop_impls.contains(&self.base_of(sid))
+                    || sd.fields.iter().any(|f| self.needs_drop_at(f.1, depth + 1, memo))
+                    || sd
+                        .variants
+                        .iter()
+                        .any(|v| v.fields.iter().any(|f| self.needs_drop_at(f.1, depth + 1, memo)));
+                if depth > 8 && let Some(m) = memo {
+                    m.insert(sid, r);
+                }
+                r
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the drop-check rules of a local of type t never end (E0320, rustc's `dropck_outlives` overflowing): it
+    /// holds, where its drop may reach, one of the program's types whose rules ask them of ever deeper instances
+    pub fn dropck_overflow(&self, t: Ty) -> bool {
+        if self.nonregular_drop.is_empty() || !self.mentions_nonregular(t, 0) {
+            return false;
+        }
+        let root = self.dterm(t, &[]);
+        self.dropck_overflows(root, &mut FxMap::default())
+    }
+
+    /// The types of a definition's fields and its variants' fields
+    fn adt_field_tys(&self, b: u32) -> impl Iterator<Item = Ty> + '_ {
+        let sd = &self.structs[b as usize];
+        sd.fields.iter().chain(sd.variants.iter().flat_map(|v| v.fields.iter())).map(|f| f.1)
+    }
+
+    /// Whether t holds, where a drop may reach (not behind a reference, a pointer or a fn pointer), an instance of one
+    /// of the program's generic types with an argument that is not a bare type parameter but has one, that leads back
+    /// to the definition `of`
+    fn nested_instance(&self, t: Ty, of: u32, depth: u32) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match t {
+            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.nested_instance(*i, of, depth + 1),
+            Ty::Struct(sid) => {
+                let b = self.base_of(sid);
+                let args = &self.structs[sid as usize].args;
+                (self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from)
+                    && args.iter().any(|&a| !matches!(a, Ty::Param(_)) && self.has_param(a))
+                    && (b == of || self.leads_to(b, of, 0)))
+                    || args.iter().any(|&a| self.nested_instance(a, of, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the fields of the definition b hold, through the program's types, the definition of
+    fn leads_to(&self, b: u32, of: u32, depth: u32) -> bool {
+        fn holds(p: &Program, t: Ty, of: u32, depth: u32) -> bool {
+            match t {
+                Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => holds(p, *i, of, depth),
+                Ty::Struct(sid) => {
+                    let b = p.base_of(sid);
+                    b == of
+                        || p.structs[sid as usize].args.iter().any(|&a| holds(p, a, of, depth))
+                        || p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) && p.leads_to(b, of, depth + 1)
+                }
+                _ => false,
+            }
+        }
+        depth < 4 && self.adt_field_tys(b).any(|t| holds(self, t, of, depth))
+    }
+
+    fn mentions_nonregular(&self, t: Ty, depth: u32) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match t {
+            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.mentions_nonregular(*i, depth + 1),
+            Ty::Struct(sid) => {
+                let b = self.base_of(sid);
+                self.nonregular_drop.contains(&b)
+                    || self.structs[b as usize].generics.len() > 0 && self.structs[sid as usize].args.iter().any(|&a| self.mentions_nonregular(a, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// t as a drop-check term, its type parameters those of env (a definition's field types)
+    fn dterm(&self, t: Ty, env: &[DTerm]) -> DTerm {
+        match t {
+            Ty::Param(i) => env.get(i as usize).cloned().unwrap_or(DTerm::Inert),
+            Ty::Box(i) => DTerm::Adt(DTERM_BOX, vec![self.dterm(*i, env)]),
+            Ty::Array(_, 0) => DTerm::Inert,
+            Ty::Array(e, _) | Ty::Slice(e) => DTerm::Arr(Box::new(self.dterm(*e, env))),
+            Ty::Struct(sid) => {
+                let b = self.base_of(sid);
+                let args = if self.structs[b as usize].generics.is_empty() { vec![] } else { self.structs[sid as usize].args.iter().map(|&a| self.dterm(a, env)).collect() };
+                DTerm::Adt(b, args)
+            }
+            // (a reference, a pointer, a fn pointer: no rules of what it holds, but a type of its own, which an
+            // argument nesting deeper each time (`S<fn(T)>` in S<T>'s fields) tells apart)
+            Ty::Ref(m, i) | Ty::Ptr(m, i) if self.has_param(*i) => DTerm::Opaque(m as u32, vec![self.dterm(*i, env)]),
+            Ty::Fn(f) if self.has_param(t) => DTerm::Opaque(2, f.params.iter().chain(std::iter::once(&f.ret)).map(|&a| self.dterm(a, env)).collect()),
+            _ => DTerm::Inert,
+        }
+    }
+
+    /// The drop-check types of the definition b (rustc's `adt_dtorck_constraint`): terms over its parameters. std's
+    /// own types: each of their parameters (they own what they hold), none of ManuallyDrop's or MaybeUninit's
+    fn dtorck_leaves(&self, b: u32, memo: &mut FxMap<u32, Option<Vec<DTerm>>>) -> Vec<DTerm> {
+        if b == DTERM_BOX {
+            return vec![DTerm::P(0)];
+        }
+        if let Some(r) = memo.get(&b) {
+            // (one still being computed: a type that holds itself by value, which is no type (E0072))
+            return r.clone().unwrap_or_default();
+        }
+        let sd = &self.structs[b as usize];
+        let n = sd.generics.len() as u8;
+        // (the prelude's `PhantomData<T>`, a unit struct: std's own, which owns a T)
+        if self.struct_item.get(b as usize).is_none_or(|&i| i >= self.prelude_from) || n == 1 && sd.name == "PhantomData" {
+            let r: Vec<DTerm> = if matches!(sd.name.as_str(), "ManuallyDrop" | "MaybeUninit") { vec![] } else { (0..n).map(DTerm::P).collect() };
+            memo.insert(b, Some(r.clone()));
+            return r;
+        }
+        memo.insert(b, None);
+        let env: Vec<DTerm> = (0..n).map(DTerm::P).collect();
+        let mut out = vec![];
+        for f in sd.fields.iter().chain(sd.variants.iter().flat_map(|v| v.fields.iter())) {
+            let t = self.dterm(f.1, &env);
+            self.dtorck_inner(&t, &mut out, memo);
+        }
+        out.dedup();
+        memo.insert(b, Some(out.clone()));
+        out
+    }
+
+    /// rustc's `dtorck_constraint_for_ty_inner`: a type's drop-check types (an ADT's leaves with its arguments)
+    fn dtorck_inner(&self, t: &DTerm, out: &mut Vec<DTerm>, memo: &mut FxMap<u32, Option<Vec<DTerm>>>) {
+        match t {
+            DTerm::Inert | DTerm::Opaque(..) => {}
+            DTerm::P(_) => out.push(t.clone()),
+            DTerm::Arr(e) => self.dtorck_inner(e, out, memo),
+            DTerm::Adt(b, args) => {
+                for l in self.dtorck_leaves(*b, memo) {
+                    out.push(l.subst(args));
+                }
+            }
+        }
+    }
+
+    /// Whether the drop-check rules of root never end (rustc's `compute_dropck_outlives_inner` past the recursion
+    /// limit): each type its drop asks them of, once, deeper each time
+    fn dropck_overflows(&self, root: DTerm, memo: &mut FxMap<u32, Option<Vec<DTerm>>>) -> bool {
+        let mut stack = vec![(root, 0u32)];
+        let mut seen: FxSet<DTerm> = FxSet::default();
+        let mut work = 0;
+        while let Some((t, depth)) = stack.pop() {
+            work += 1;
+            if depth > 128 {
+                return true;
+            }
+            // (a wide but finite type: given up on, no error)
+            if work > 20_000 {
+                return false;
+            }
+            let mut out = vec![];
+            self.dtorck_inner(&t, &mut out, memo);
+            for l in out {
+                if !matches!(l, DTerm::P(_) | DTerm::Inert | DTerm::Opaque(..)) && seen.insert(l.clone()) {
+                    // (one that has grown past any type a program writes: nesting deeper still (`E<(T, T)>`, whose
+                    // terms double each time))
+                    if l.size(256) > 256 {
+                        return true;
+                    }
+                    stack.push((l, depth + 1));
+                }
+            }
+        }
+        false
     }
 
     /// Whether type t implements trait tr
@@ -20559,4 +20795,50 @@ fn trait_short_name(tr: &str) -> &str {
     let tr = tr.split('<').next().unwrap_or(tr).trim();
     let tr = tr.rsplit("::").next().unwrap_or(tr);
     tr.rsplit("__").next().unwrap_or(tr)
+}
+
+/// A type for the drop check (Program::dropck_overflow): a type parameter of the definition the walk is in, an ADT (its
+/// base definition, or DTERM_BOX, with the arguments), an array's or slice's elements, or a type whose drop asks
+/// nothing of what it may hold (a reference, a raw or fn pointer, a trait object, a scalar)
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum DTerm {
+    P(u8),
+    Adt(u32, Vec<DTerm>),
+    Arr(Box<DTerm>),
+    /// A reference (0 / 1 for `&mut`), raw pointer or fn pointer (2) with type parameters in it: no rules of its own
+    Opaque(u32, Vec<DTerm>),
+    Inert,
+}
+
+/// The ADT of DTerm for `Box<T>`
+const DTERM_BOX: u32 = u32::MAX;
+
+impl DTerm {
+    fn subst(&self, args: &[DTerm]) -> DTerm {
+        match self {
+            DTerm::P(i) => args.get(*i as usize).cloned().unwrap_or(DTerm::Inert),
+            DTerm::Adt(b, a) => DTerm::Adt(*b, a.iter().map(|x| x.subst(args)).collect()),
+            DTerm::Arr(e) => DTerm::Arr(Box::new(e.subst(args))),
+            DTerm::Opaque(k, a) => DTerm::Opaque(*k, a.iter().map(|x| x.subst(args)).collect()),
+            DTerm::Inert => DTerm::Inert,
+        }
+    }
+
+    /// The number of terms in it, counted up to past cap
+    fn size(&self, cap: usize) -> usize {
+        match self {
+            DTerm::P(_) | DTerm::Inert => 1,
+            DTerm::Arr(e) => 1 + e.size(cap),
+            DTerm::Adt(_, a) | DTerm::Opaque(_, a) => {
+                let mut n = 1;
+                for x in a {
+                    if n > cap {
+                        break;
+                    }
+                    n += x.size(cap);
+                }
+                n
+            }
+        }
+    }
 }

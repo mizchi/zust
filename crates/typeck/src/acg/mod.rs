@@ -1151,6 +1151,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_CALLABLE)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
                 || e.ends_with("(E0512)")
+                // (drop-check rules that never end, whatever the parameters are)
+                || e.ends_with("(E0320)")
         };
         let ok = r.is_ok();
         let mut e = match r {
@@ -1172,6 +1174,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             }
             if e.ends_with(UNSIZED_ASSOC_LOCAL) {
                 return Err(e.replace(crate::traits::SOLVED_NO, "(E0277)"));
+            }
+            if e.ends_with("(E0320)") {
+                return Err(e.replace('#', ""));
             }
             return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
                 .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
@@ -1282,7 +1287,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.ends_with(RIGID_REPEAT_BOUND)
         || e.contains(RIGID_UFCS_BOUND);
-    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
@@ -3560,6 +3565,37 @@ impl Cx<'_> {
         None
     }
 
+    /// E0320 of a fn's result or parameters, the result first, as rustc's return place
+    #[inline(never)]
+    fn sig_dropck(&mut self, f: &ItemFn, sig: &FnSig) -> R<()> {
+        let recv = f.sig.recv.is_some() as usize;
+        let written = |k: usize| if sig.params.len() == f.sig.params.len() + recv { k.checked_sub(recv).and_then(|k| f.sig.params.get(k)).map(|p| &p.1) } else { None };
+        let ret = f.sig.ret.as_ref().map(|r| (sig.ret, Some(r)));
+        for (t, w) in ret.into_iter().chain(sig.params.iter().enumerate().map(|(k, &t)| (t, written(k)))) {
+            if self.prog.dropck_overflow(t) {
+                let at = w.and_then(crate::wf::pos_of).unwrap_or(f.declaration);
+                return Err(self.at(at, format!("overflow while adding drop-check rules for `{}` (E0320)", self.prog.tn(t))));
+            }
+        }
+        Ok(())
+    }
+
+    /// E0320 of a `let`: at its pattern, or at its value where it binds none (`let _ = ..`, a temporary's)
+    #[inline(never)]
+    fn let_dropck(&mut self, st: &Stmt) -> R<()> {
+        if let Stmt::Let(pat, ann_ty, init, _, let_at) = st
+            && let Some(t) = self.lets.get(&crate::ast_infer::stmt_key(st)).copied().or_else(|| ann_ty.as_ref().and_then(|a| self.parse_ty(a).ok()))
+            && self.prog.dropck_overflow(t)
+        {
+            let at = match (pat, init) {
+                (Pat::Wild, Some(i)) => expr_start(i),
+                _ => *let_at,
+            };
+            return Err(self.at(at, format!("overflow while adding drop-check rules for `{}` (E0320)", self.prog.tn(t))));
+        }
+        Ok(())
+    }
+
     fn body(&mut self, f: &ItemFn, sig: &FnSig) -> R<()> {
         // (E0107: a struct or enum of the signature written with another number of lifetime arguments than it has:
         // `Foo<'_, '_, 'a>` for `struct Foo<'c, 'd>`)
@@ -3568,6 +3604,10 @@ impl Cx<'_> {
             for t in f.sig.params.iter().map(|p| &p.1).chain(f.sig.ret.iter()) {
                 self.sig_lt_arity(t, &tps, 0)?;
             }
+        }
+        // (a result or parameter whose drop-check rules never end (E0320): the result first, as rustc's return place)
+        if self.user_code && self.inline_depth == 0 && !self.prog.nonregular_drop.is_empty() {
+            self.sig_dropck(f, sig)?;
         }
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
@@ -4574,6 +4614,8 @@ impl Cx<'_> {
         let bk_mark = self.bk.stmt_temps.len();
         let mut tail_srcs: Vec<borrowck::Src> = vec![];
         let dead0 = self.dead_stmt;
+        // (a program with a type whose drop-check rules never end: each `let` is checked (E0320))
+        let dropck = self.user_code && !self.prog.nonregular_drop.is_empty();
         for k in 0..n {
             self.dead_stmt = dead0 || diverged;
             let (i, st) = if split.is_empty() { (k, &blk.stmts[k]) } else { split[k] };
@@ -4599,6 +4641,9 @@ impl Cx<'_> {
                 && let Some(kind) = self.shadowed_pattern_item(pat)
             {
                 return Err(self.at(*at, format!("let bindings cannot shadow {kind} (E0530)")));
+            }
+            if dropck {
+                self.let_dropck(st)?;
             }
             match st {
                 // (`let None = x;`: a unit variant or a constant, a pattern to test (E0005), not a new name)

@@ -2070,6 +2070,55 @@ impl Session {
                 }
             }
         }
+        // (an impl of std's trait for a type parameter no local type covers (E0210), or a `Drop` impl whose self type is
+        // not one of the program's structs, enums or unions (E0120, or the orphan rule's error before it). A trait of
+        // the program's is not std's; a name of the program's other than its types' (an alias, a trait) is not known,
+        // as is one std has no type of. Only those impls are read again)
+        {
+            let short = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
+            let cands: Vec<usize> = (0..user_src)
+                .filter(|&i| {
+                    let sm = &sums[i];
+                    sm.impl_trait.as_deref().is_some_and(|t| {
+                        sm.impl_self.as_deref().is_some_and(|n| t == "Drop" || !sm.impl_generics.is_empty() && sm.impl_generics.iter().any(|g| g.0 == n))
+                    })
+                })
+                .collect();
+            if !cands.is_empty() {
+                let mine: crate::fxhash::FxSet<String> = sums[..user_src].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
+                let std_traits: crate::fxhash::FxSet<String> = sums[user_src..].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
+                let std_trait = |n: &str| !mine.contains(n) && std_traits.contains(n);
+                let adts: crate::fxhash::FxSet<String> = sums[..user_src]
+                    .iter()
+                    .flat_map(|sm| sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))))
+                    .collect();
+                let other: crate::fxhash::FxSet<String> = sums[..user_src].iter().flat_map(|sm| sm.aliases.iter().map(|a| short(&a.0))).chain(mine.iter().cloned()).collect();
+                let std_tys: crate::fxhash::FxSet<String> = sums[user_src..]
+                    .iter()
+                    .flat_map(|sm| sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))))
+                    .collect();
+                let local = |n: &str| -> Option<bool> {
+                    if adts.contains(n) {
+                        Some(true)
+                    } else if other.contains(n) {
+                        None
+                    } else if n == "Box" || n == "str" || crate::types::Ty::prim(n).is_some() || std_tys.contains(n) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                };
+                for &i in &cands {
+                    if let Some((rel, col, m)) = crate::ast_summary::foreign_impl_self_err(&src, &items[i], &std_trait, &local) {
+                        let line = items[i].line + rel.max(1) - 1;
+                        // (the first line's columns are counted from the item's start)
+                        let col = if rel <= 1 { col + items[i].start - src[..items[i].start].rfind('\n').map_or(0, |n| n + 1) } else { col };
+                        let line = crate::prep::hoisted_at(&crate::prep::hoist_marks(&src), line).unwrap_or(line);
+                        return Err(format!("{line}:{col}: {m}"));
+                    }
+                }
+            }
+        }
         // (a `Drop` impl of one of the program's structs, enums or unions: its self type's arguments are its own
         // parameters (E0366), and it requires of them only what the definition does (E0367): the definitions are known
         // now. Only the program's `impl Drop for` headers are read again)
@@ -2661,6 +2710,7 @@ impl Session {
         let mut deny_mismatched_lts = false;
         let mut deny_late_bound_args = false;
         let mut deny_coherence_leak = false;
+        let mut deny_drop_bounds = (false, false);
         let mut deny_deprecated = false;
         // (improper_ctypes (an `extern` block's fns), improper_ctypes_definitions (an `extern "C" fn`))
         let mut deny_ctypes = (false, false);
@@ -2781,6 +2831,10 @@ impl Session {
             deny_late_bound_args = ffi("late_bound_lifetime_arguments");
             // (coherence_leak_check, a future-compatibility warning: likewise)
             deny_coherence_leak = ffi("coherence_leak_check");
+            // (drop_bounds and dyn_drop warn by default too)
+            if levels.iter().any(|l| matches!(*l, "drop_bounds" | "dyn_drop" | "warnings")) {
+                deny_drop_bounds = (ffi("drop_bounds"), ffi("dyn_drop"));
+            }
             // (a trait object without `dyn` before 2021: the lint warns, as rust_2018_idioms does. The crate's level
             // is its attributes' last one; an item's `#[deny(bare_trait_objects)]` is taken for the crate, as lint
             // levels below it are not followed)
@@ -3621,6 +3675,17 @@ impl Session {
         }
         if let Some(e) = coherence_leak_error(&sums, &src, &items, user, deny_coherence_leak) {
             return Err(e);
+        }
+        // (a `Drop` bound or `dyn Drop` where drop_bounds or dyn_drop is denied: the first of the program's items)
+        if deny_drop_bounds.0 || deny_drop_bounds.1 {
+            for it in &items[..user.min(items.len())] {
+                if let Some((rel, col, m)) = crate::ast_summary::drop_bound_lint(&src, it, deny_drop_bounds.0, deny_drop_bounds.1) {
+                    let line = it.line + rel.max(1) - 1;
+                    let col = if rel <= 1 { col + it.start - src[..it.start].rfind('\n').map_or(0, |n| n + 1) } else { col };
+                    let line = crate::prep::hoisted_at(&crate::prep::hoist_marks(&src), line).unwrap_or(line);
+                    return Err(format!("{line}:{col}: {m}"));
+                }
+            }
         }
         if let Some(e) = deferred_unused {
             return Err(e);

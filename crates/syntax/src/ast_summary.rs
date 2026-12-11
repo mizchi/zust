@@ -1795,6 +1795,276 @@ fn eq_values_apart(src: &str, a: &str, b: &str, lts: &[&str], tys: &[&str]) -> b
     matches!((norm(a), norm(b)), (Some(x), Some(y)) if x != y)
 }
 
+/// The first `Drop` bound of the items (rustc's drop_bounds lint: `T: Drop`, `where U: Drop`, `impl Drop`, `trait Tr:
+/// Drop`), or `dyn Drop` (dyn_drop), as each is denied: (line in it's text, column, message). Read from the tokens
+pub fn drop_bound_lint(src: &str, it: &SrcItem, bounds: bool, dyns: bool) -> Option<(usize, usize, String)> {
+    use crate::parse::TokKind;
+    let text = src.get(it.start..it.end)?;
+    if !text.contains("Drop") {
+        return None;
+    }
+    let toks = crate::parse::tokenize(text).ok()?;
+    let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| t.text == s);
+    let ident = |k: usize| toks.get(k).is_some_and(|t| t.kind == TokKind::Ident);
+    // (where a generic list or a where clause is, by its tokens: depth of `<`, and a where clause until its `{` or `;`)
+    let mut angle = 0i32;
+    let mut generics = 0i32;
+    let mut in_where = false;
+    // (an impl's or a trait's own members: rustc's lint reads the predicates of items, and an impl's or a trait's
+    // methods are not items of their own; a fn inside a method's body is)
+    let member = matches!(it.kind, crate::lexer::ItemKind::ImplMember(_) | crate::lexer::ItemKind::TraitMember(_));
+    let mut brace = 0i32;
+    for k in 0..toks.len() {
+        let t = &toks[k];
+        match t.text.as_str() {
+            "{" => brace += 1,
+            "}" => brace -= 1,
+            _ => {}
+        }
+        match t.text.as_str() {
+            "<" => {
+                // (a generic list: after `impl`, or after the name of a fn, a type or a trait)
+                let after_name = k >= 2 && ident(k - 1) && matches!(toks[k - 2].text.as_str(), "fn" | "struct" | "enum" | "union" | "trait" | "type");
+                if generics == 0 && (is(k.wrapping_sub(1), "impl") || after_name) {
+                    generics = angle + 1;
+                }
+                angle += 1;
+            }
+            ">" if !(k > 0 && toks[k - 1].text == "-" && toks[k - 1].joint) => {
+                if generics == angle {
+                    generics = 0;
+                }
+                angle -= 1;
+            }
+            "where" => in_where = true,
+            "{" | ";" if angle == 0 => in_where = false,
+            _ => {}
+        }
+        if t.kind != TokKind::Ident || t.text != "Drop" || is(k + 1, "::") || is(k + 1, ":") && is(k + 2, ":") {
+            continue;
+        }
+        // (the path's start: `std::ops::Drop` is `Drop` too)
+        let mut s = k;
+        while s >= 3 && toks[s - 1].text == ":" && toks[s - 2].text == ":" && ident(s - 3) {
+            s -= 3;
+        }
+        let at = (toks[s].line as usize, toks[s].col as usize + 1);
+        let prev = s.checked_sub(1).map(|j| toks[j].text.as_str());
+        if prev == Some("dyn") {
+            if dyns {
+                return Some((at.0, at.1, "types that do not implement `Drop` can still have drop glue, consider instead using `std::mem::needs_drop` to detect whether a type is trivially dropped".to_string()));
+            }
+            continue;
+        }
+        if !bounds || member && brace == 0 {
+            continue;
+        }
+        let msg = |subj: &str| format!("bounds on `{subj}: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped");
+        // (`impl Drop` as a parameter's type, the generic parameter it stands for; not an impl's header, `impl Drop
+        // for S`, nor a result's opaque type, `-> impl Drop` or `-> Box<impl Drop>`, whose bounds are no fn's)
+        if prev == Some("impl") && !is(k + 1, "for") && s >= 2 && matches!(toks[s - 2].text.as_str(), ":" | ">" | "(" | "," | "<" | "&" | "=" | "mut") {
+            // (inside a fn's parameter list: `fn name`, its generics, then the `(`..`)`)
+            let arrow = |m: usize| m > 0 && toks[m - 1].text == "-" && toks[m - 1].joint;
+            let mut i = 0;
+            let mut param = false;
+            while i + 1 < toks.len() && !param {
+                if toks[i].text == "fn" && ident(i + 1) {
+                    let mut m = i + 2;
+                    if is(m, "<") {
+                        let mut d = 0i32;
+                        while m < toks.len() {
+                            match toks[m].text.as_str() {
+                                "<" => d += 1,
+                                ">" if !arrow(m) => d -= 1,
+                                _ => {}
+                            }
+                            m += 1;
+                            if d == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if is(m, "(") {
+                        let open = m;
+                        let mut d = 0i32;
+                        while m < toks.len() {
+                            match toks[m].text.as_str() {
+                                "(" | "[" | "{" => d += 1,
+                                ")" | "]" | "}" => d -= 1,
+                                _ => {}
+                            }
+                            if d == 0 {
+                                break;
+                            }
+                            m += 1;
+                        }
+                        param = open < s && s < m;
+                        i = m;
+                    }
+                }
+                i += 1;
+            }
+            if param {
+                return Some((at.0, at.1, msg("impl Drop")));
+            }
+            continue;
+        }
+        // (a bound: after `:` or `+` back to its subject, in a generic list, a where clause or a trait's header)
+        let mut j = s;
+        let mut depth = 0i32;
+        while j > 0 {
+            j -= 1;
+            match toks[j].text.as_str() {
+                ">" | ")" => depth += 1,
+                "<" | "(" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                "," | "where" | "{" | ";" if depth == 0 => break,
+                ":" if depth == 0 && !(j > 0 && toks[j - 1].text == ":") && !is(j + 1, ":") => {
+                    let subj = toks.get(j.wrapping_sub(1)).map(|t| t.text.as_str()).unwrap_or("");
+                    // (a trait's supertraits: `trait Baz: Drop`)
+                    let supertrait = j >= 2 && toks[j - 2].text == "trait";
+                    if supertrait {
+                        return Some((at.0, at.1, msg("Self")));
+                    }
+                    if generics > 0 || in_where {
+                        return Some((at.0, at.1, msg(subj)));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// An impl of one of std's traits whose self type is a type parameter not covered by a local type (`impl<T> Display
+/// for T`, `for &T`, E0210), or a `Drop` impl whose self type is not one of the crate's structs, enums or unions (E0120),
+/// with the error of the orphan rule rustc reports before it: E0210, a type with no local type in it (`for Vec<S>`,
+/// `for (S, S)`, `for u8`, E0117), or std's own impl (`for Box<S>`, E0119). std_trait: whether a trait's name is std's
+/// (and not the program's); local: whether a path's last name is one of the crate's types (Some(true)) or std's
+/// (Some(false)); one it does not know (an alias, an import's name) is not followed. (line in imp's text, column, message)
+pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>) -> Option<(usize, usize, String)> {
+    use crate::parse::{GArg, TokKind};
+    let it = format!("{}}}", src.get(imp.start..imp.end)?);
+    let f = parse_file(&it).ok()?;
+    let ItemKind::Impl(ig, Some((false, tp)), st, _) = &f.items.first()?.kind else { return None };
+    let tseg = tp.segs.last()?;
+    // (`fmt::Display`, `std::ops::Drop`: a trait the program has none of by the name is std's)
+    if !std_trait(&tseg.name) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
+        return None;
+    }
+    let drop = tseg.name == "Drop" && tseg.args.is_empty();
+    let params: Vec<&str> = ig.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+    fn single(t: &PTy) -> Option<&crate::parse::Seg> {
+        match t {
+            PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].fn_args.is_none() => Some(&p.segs[0]),
+            _ => None,
+        }
+    }
+    // (std's fundamental wrappers: `&X`, `&mut X`, `Box<X>`, `Pin<X>` are local where X is)
+    let wrapped = |t: &PTy| -> Option<PTy> {
+        match t {
+            PTy::Ref(_, _, i) => Some((**i).clone()),
+            PTy::Path(None, p) => {
+                let s = p.segs.last()?;
+                let tys: Vec<&PTy> = s.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
+                (matches!(s.name.as_str(), "Box" | "Pin") && local(&s.name) == Some(false) && tys.len() == 1).then(|| tys[0].clone())
+            }
+            _ => None,
+        }
+    };
+    // (the type under the wrappers: a parameter (uncovered), a local type, or Some(false) for a foreign one; None: not known)
+    enum Under<'a> {
+        Param(&'a str),
+        Local,
+        Foreign,
+    }
+    let mut under = st.clone();
+    let mut depth = 0;
+    let found = loop {
+        if let Some(n) = single(&under).filter(|s| s.args.is_empty()).and_then(|s| params.iter().find(|p| **p == s.name)) {
+            break Under::Param(n);
+        }
+        if let PTy::Path(None, p) = &under
+            && let Some(s) = p.segs.last()
+            && local(&s.name) == Some(true)
+        {
+            break Under::Local;
+        }
+        match wrapped(&under) {
+            Some(i) if depth < 8 => {
+                under = i;
+                depth += 1;
+            }
+            _ => break Under::Foreign,
+        }
+    };
+    // (a foreign type: a path std's (one whose name is not known is not followed), or a type no path names)
+    if matches!(found, Under::Foreign) && !match &under {
+        PTy::Path(None, p) => p.segs.last().is_some_and(|s| local(&s.name) == Some(false)),
+        PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
+        _ => false,
+    } {
+        return None;
+    }
+    if !drop && !matches!(found, Under::Param(_)) {
+        return None;
+    }
+    let toks = crate::parse::tokenize(&it).ok()?;
+    let impl_at = toks.iter().position(|t| t.kind == TokKind::Ident && t.text == "impl")?;
+    // (the `for` after the trait's path: the first one at the header's depth)
+    let mut depth = 0i32;
+    let for_at = (impl_at + 1..toks.len()).find(|&i| {
+        match toks[i].text.as_str() {
+            "<" | "(" | "[" => depth += 1,
+            // (not the `>` of a `->`)
+            ">" if toks[i - 1].text == "-" && toks[i - 1].joint => {}
+            ">" | ")" | "]" => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && toks[i].kind == TokKind::Ident && toks[i].text == "for" && toks.get(i + 1).is_some_and(|t| t.text != "<")
+    })?;
+    let at = |t: &crate::parse::Tok| (t.line as usize, t.col as usize + 1);
+    let (line, col) = match found {
+        Under::Param(n) => {
+            let p = toks[impl_at + 1..for_at].iter().find(|t| t.kind == TokKind::Ident && t.text == n)?;
+            let (l, c) = at(p);
+            // (a local type among the trait's arguments: the parameter comes before it)
+            let first_local = tseg.args.iter().find_map(|a| match a {
+                GArg::Ty(t @ PTy::Path(None, p)) if p.segs.last().is_some_and(|s| local(&s.name) == Some(true)) => Some(ty_compact(t)),
+                _ => None,
+            });
+            return Some((l, c, match first_local {
+                Some(lt) => format!("type parameter `{n}` must be covered by another type when it appears before the first local type (`{lt}`) (E0210)"),
+                None => format!("type parameter `{n}` must be used as the type parameter for some local type (e.g., `MyStruct<{n}>`) (E0210)"),
+            }));
+        }
+        Under::Local if matches!(st, PTy::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "Box")) => {
+            let (l, c) = at(&toks[impl_at]);
+            let end = toks[for_at + 1..].iter().find(|t| t.text == "{" || t.text == "where").map_or(it.len(), |t| t.lo as usize);
+            let ty = it.get(toks.get(for_at + 1)?.lo as usize..end)?.trim();
+            return Some((l, c, format!("conflicting implementations of trait `Drop` for type `{ty}` (E0119)")));
+        }
+        Under::Local if matches!(st, PTy::Path(None, p) if p.segs.last().is_some_and(|s| local(&s.name) == Some(true))) => return None,
+        Under::Local => at(toks.get(for_at + 1)?),
+        Under::Foreign => {
+            let (l, c) = at(&toks[impl_at]);
+            let what = match st {
+                PTy::Path(None, p) if p.segs.last().is_some_and(|s| crate::types::Ty::prim(&s.name).is_some() || s.name == "str") => "primitive types",
+                PTy::Path(None, _) => "types defined outside of the crate",
+                _ => "arbitrary types",
+            };
+            return Some((l, c, format!("only traits defined in the current crate can be implemented for {what} (E0117)")));
+        }
+    };
+    Some((line, col, "the `Drop` trait may only be implemented for local structs, enums, and unions (E0120)".to_string()))
+}
+
 /// A `Drop` impl (its header imp) against the definition of its struct, enum or union (adt): its self type's arguments
 /// are its own parameters, each once (E0366), and what its header and where clauses require of them is what the
 /// definition requires, or what its fields imply (E0367, as rustc's `ensure_drop_predicates_are_implied_by_item_defn`).
