@@ -3300,13 +3300,20 @@ impl Session {
         } else {
             false
         };
-        if has_competing_numeric_from && !has_no_implicit_prelude {
-            prog.numeric_from_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &competing_traits);
-            if !prog.numeric_from_scopes.is_empty() {
-                prog.numeric_from_hoists.clone_from(&marks);
+        let disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
+        let mut imported_traits: Vec<_> = prog.scalar_extension_traits().collect();
+        if disambiguate_numeric_from {
+            imported_traits.extend(competing_traits);
+        }
+        if !imported_traits.is_empty() {
+            imported_traits.sort_unstable();
+            imported_traits.dedup();
+            prog.trait_import_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &imported_traits);
+            if !prog.trait_import_scopes.is_empty() {
+                prog.trait_import_hoists.clone_from(&marks);
             }
         }
-        prog.disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
+        prog.disambiguate_numeric_from = disambiguate_numeric_from;
         let own = if own_lines == 0 {
             src0
         } else {
@@ -4520,11 +4527,11 @@ impl Session {
                 }
             }
         }
-        let numeric_from_scope_key = (has_no_implicit_prelude || !prog.numeric_from_scopes.is_empty()).then(|| {
+        let numeric_from_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
-            hash.add(&prog.numeric_from_scopes);
-            hash.add(&prog.numeric_from_hoists);
+            hash.add(&prog.trait_import_scopes);
+            hash.add(&prog.trait_import_hoists);
             hash.finish()
         });
         // A lint attribute may change while the interfaces of callers stay the same.

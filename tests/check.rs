@@ -1716,6 +1716,18 @@ fn main() { hidden::check(); }
 }
 
 #[test]
+fn scalar_extension_method_lookup_uses_the_call_site_imports() {
+    let source = include_str!("acg/scoped_primitive_extension_method.rs");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let ambiguous = source.replace("let byte =", "use conversions::sealed::NarrowTo as _; let byte =");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
 fn conditional_integer_literals_follow_callable_bounds() {
     let source = r#"
 use std::collections::HashMap;
