@@ -1105,7 +1105,7 @@ pub fn bad_num_suffix(text: &str) -> Option<&str> {
 
 /// `(a, b) = e;` / `[a, _] = e;` (destructuring assignment): `{ let (t0, t1) = e; a = t0; b = t1; }` (the right side
 /// first, then the places in order).
-fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) -> R<Expr> {
+fn destructure_assign(l: &Expr, r: &Expr, at: Pos, eq: Pos, struct_rests: &mut Vec<Pos>) -> R<Expr> {
     fn error(e: &Expr, fallback: Pos, msg: &str) -> String {
         let pos = expr_pos(e);
         let pos = if pos.line == 0 { fallback } else { pos };
@@ -1113,26 +1113,26 @@ fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) 
     }
 
     fn elements(
-        values: &[Expr], kind: &str, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos,
+        values: &[Expr], kind: &str, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos, eq: Pos,
         struct_rests: &mut Vec<Pos>,
     ) -> R<Vec<Pat>> {
         if values.iter().filter(|value| matches!(value, Expr::Range(None, None, false))).count() > 1 {
             return Err(format!("{}:{}: `..` can only be used once per {kind} pattern", at.line, at.col + 1));
         }
-        values.iter().map(|value| pat(value, n, assigns, at, struct_rests)).collect()
+        values.iter().map(|value| pat(value, n, assigns, at, eq, struct_rests)).collect()
     }
 
     fn pat(
-        l: &Expr, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos, struct_rests: &mut Vec<Pos>,
+        l: &Expr, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos, eq: Pos, struct_rests: &mut Vec<Pos>,
     ) -> R<Pat> {
         Ok(match l {
-            Expr::Tuple(values) => Pat::Tuple(elements(values, "tuple", n, assigns, at, struct_rests)?),
-            Expr::Array(values) => Pat::Slice(elements(values, "slice", n, assigns, at, struct_rests)?),
+            Expr::Tuple(values) => Pat::Tuple(elements(values, "tuple", n, assigns, at, eq, struct_rests)?),
+            Expr::Array(values) => Pat::Slice(elements(values, "slice", n, assigns, at, eq, struct_rests)?),
             Expr::Call(callee, args) => {
                 let Expr::Path(None, path) = &**callee else {
-                    return Err(error(l, at, "invalid left-hand side of assignment (E0070)"));
+                    return Err(format!("{}:{}: invalid left-hand side of assignment (E0070)", eq.line, eq.col + 1));
                 };
-                Pat::TupleStruct(path.clone(), elements(args, "tuple struct", n, assigns, at, struct_rests)?)
+                Pat::TupleStruct(path.clone(), elements(args, "tuple struct", n, assigns, at, eq, struct_rests)?)
             }
             Expr::Struct(path, fields, base) => {
                 let rest = match base.as_deref() {
@@ -1143,15 +1143,15 @@ fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) 
                     Some(_) => return Err(error(l, at, "functional record updates are not allowed in destructuring assignments")),
                     None => false,
                 };
-                let fields = fields.iter().map(|(name, value)| Ok((name.clone(), pat(value, n, assigns, at, struct_rests)?)))
+                let fields = fields.iter().map(|(name, value)| Ok((name.clone(), pat(value, n, assigns, at, eq, struct_rests)?)))
                     .collect::<R<Vec<_>>>()?;
                 Pat::Struct(path.clone(), fields, rest)
             }
             Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_" => Pat::Wild,
             Expr::Range(None, None, false) => Pat::Rest,
-            Expr::Range(..) => return Err(error(l, at, "invalid left-hand side of assignment (E0070)")),
+            Expr::Range(..) => return Err(format!("{}:{}: invalid left-hand side of assignment (E0070)", eq.line, eq.col + 1)),
             Expr::Paren(x) if matches!(&**x, Expr::Range(None, None, false)) => Pat::Tuple(vec![Pat::Rest]),
-            Expr::Paren(x) => return pat(x, n, assigns, at, struct_rests),
+            Expr::Paren(x) => return pat(x, n, assigns, at, eq, struct_rests),
             e => {
                 let t = format!("__exr_da{}_{}", at.line, *n);
                 *n += 1;
@@ -1163,11 +1163,11 @@ fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) 
 
     let mut n = 0;
     let mut assigns = vec![];
-    let p = pat(l, &mut n, &mut assigns, at, struct_rests)?;
+    let p = pat(l, &mut n, &mut assigns, at, eq, struct_rests)?;
     let mut stmts = vec![Stmt::Let(p, None, Some(r.clone()), None, at)];
     for (place, t) in assigns {
         let v = Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: t.clone(), args: Vec::new(), fn_args: None, text: t }], pos: at });
-        stmts.push(Stmt::Expr(Expr::Assign(Box::new(place), Box::new(v), Span { start: at, at }), true));
+        stmts.push(Stmt::Expr(Expr::Assign(Box::new(place), Box::new(v), Span { start: at, at: eq }), true));
     }
     Ok(Expr::Block(None, false, Block { stmts, spos: Spos::assignment(0) }))
 }
@@ -3049,7 +3049,7 @@ impl Parser<'_> {
                 _ => false,
             };
             if destructuring && (self.parens.is_none() || !self.struct_rests.is_empty()) {
-                let e = destructure_assign(&l, &r, start, &mut self.struct_rests)?;
+                let e = destructure_assign(&l, &r, start, eq, &mut self.struct_rests)?;
                 // The parentheses lint needs the written assignment and its original operands.
                 if self.parens.is_none() {
                     // (in parentheses: an assignment, not a block, so a statement of it still needs its `;`)

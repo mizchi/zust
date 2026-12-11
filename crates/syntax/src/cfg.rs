@@ -1884,6 +1884,54 @@ fn skip_trivia(b: &[u8], mut k: usize) -> usize {
     k
 }
 
+/// The crate's leading inner attributes, as where each starts and its text between the brackets (`#![no_main]` is
+/// `no_main`): past whitespace, comments and a shebang line, to the first token that does not start one, so neither
+/// text in a literal (`const S: &str = "#![no_main]";`) nor an item's own inner attributes (`fn f() { #![no_main] }`)
+pub fn leading_inner_attrs(src: &str) -> Vec<(usize, &str)> {
+    let b = src.as_bytes();
+    let mut k = 0;
+    // (`#!/usr/bin/env run-cargo-script` on the first line: a shebang, not an attribute)
+    if b.starts_with(b"#!") && !trim_trivia(&src[2..]).starts_with('[') {
+        k = src.find('\n').unwrap_or(src.len());
+    }
+    let mut out = vec![];
+    loop {
+        k = skip_trivia(b, k);
+        if !b[k..].starts_with(b"#!") {
+            break;
+        }
+        let open = skip_trivia(b, k + 2);
+        if b.get(open) != Some(&b'[') {
+            break;
+        }
+        // (to the matching `]`, past nested brackets and the literals and comments within: `#![doc = "]"]`)
+        let (mut i, mut depth) = (open + 1, 1usize);
+        while i < b.len() {
+            if let Some(end) = lit_end(b, i) {
+                i = end;
+                continue;
+            }
+            match b[i] {
+                b'[' | b'(' | b'{' => depth += 1,
+                b']' | b')' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        out.push((k, &src[open + 1..i]));
+        k = i + 1;
+    }
+    out
+}
+
 /// A text past its leading whitespace and comments: ` /* safety */ no_mangle` is `no_mangle`
 pub fn trim_trivia(v: &str) -> &str {
     &v[skip_trivia(v.as_bytes(), 0)..]

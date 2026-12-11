@@ -11664,6 +11664,13 @@ fn part132_invalid_left_hand_sides_of_assignments() {
         // (rustc goes on to the E0070 at the `=` too)
         ("fn f() {\n    let mut y = 42;\n    let x = &mut y;\n    let u = ();\n    u * x = 0;\n}\n", Some((5, "cannot multiply `()` by `&mut i32` (E0369)")), Some((5, "cannot multiply `()` by `&mut i32` (E0369)"))),
         ("fn f() {\n    let mut y = true;\n    let x = &mut y;\n    let _ = { true\n    *x = true };\n}\n", Some((5, "cannot multiply `bool` by `&mut bool` (E0369)")), Some((5, "cannot multiply `bool` by `&mut bool` (E0369)"))),
+        // (a destructuring assignment's E0070 at its `=` too, on a line of its own)
+        ("fn f() {\n    (1,)\n        = (2,);\n}\n", Some((3, "invalid left-hand side of assignment (E0070)")), Some((3, "invalid left-hand side of assignment (E0070)"))),
+        ("fn f() {\n    let mut a = 0;\n    (a, 0..1)\n        = (1, 2..3);\n    let _ = a;\n}\n", Some((4, "invalid left-hand side of assignment (E0070)")), Some((4, "invalid left-hand side of assignment (E0070)"))),
+        ("struct S {\n    x: i32,\n}\nfn f() {\n    S { x: 1 }\n        = S { x: 2 };\n}\n", Some((6, "invalid left-hand side of assignment (E0070)")), Some((6, "invalid left-hand side of assignment (E0070)"))),
+        // (bool's operator of another right side: E0308 at the right side against the one impl's, E0277 among two)
+        ("struct M(u8);\nimpl std::ops::Mul<M> for bool {\n    type Output = u8;\n    fn mul(self, m: M) -> u8 {\n        m.0\n    }\n}\nfn f() -> u8 {\n    true\n        * false\n}\n", Some((10, "mismatched types: expected `M`, found `bool`")), Some((10, "mismatched types: expected `M`, found `bool`"))),
+        ("struct M(u8);\nstruct N;\nimpl std::ops::Mul<M> for bool {\n    type Output = u8;\n    fn mul(self, m: M) -> u8 {\n        m.0\n    }\n}\nimpl std::ops::Mul<N> for bool {\n    type Output = u8;\n    fn mul(self, _: N) -> u8 {\n        0\n    }\n}\nfn f() -> u8 {\n    true\n        * false\n}\n", Some((17, "cannot multiply `bool` by `bool` (E0277)")), Some((17, "cannot multiply `bool` by `bool` (E0277)"))),
     ]);
 }
 
@@ -11742,5 +11749,16 @@ fn part132_crates_without_main_by_the_no_main_attribute() {
         assert!(d.is_empty(), "{d:?}");
         let d = check_ed("#![allow(dead_code)]\nfn func() {}\n", ed);
         assert!(d.len() == 1 && d[0].1.contains("no `main` function"), "{d:?}");
+        // (only the crate's leading inner attributes: past a long doc, comments and a shebang line; not a string's text
+        // nor an item's inner attribute)
+        let long = format!("#![doc = \"{}\"]\n#![no_main]\npub fn func() {{}}\n", "x".repeat(4200));
+        let d = check_ed(&long, ed);
+        assert!(d.is_empty(), "{d:?}");
+        let d = check_ed("#!/usr/bin/env run\n/* c */ #![allow(dead_code)] // x\n#![doc = \"]\"]\n#! [ /* k */ no_main ]\nfn func() {}\n", ed);
+        assert!(d.is_empty(), "{d:?}");
+        let d = check_ed("const S: &str = \"#![no_main]\";\n", ed);
+        assert!(d.len() == 1 && d[0].1.contains("no `main` function"), "{d:?}");
+        let d = check_ed("#![allow(dead_code)]\nfn func() {\n    #![no_main]\n}\n", ed);
+        assert!(d.iter().any(|e| e.1.contains("no `main` function")), "{d:?}");
     }
 }

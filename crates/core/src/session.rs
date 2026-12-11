@@ -2987,9 +2987,12 @@ impl Session {
         }
         unsafe_impls(&src, &items[..user_src])?;
         // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
-        let no_main_attr = head.contains("no_main") && head.split("#!").skip(1).any(|a| crate::cfg::trim_trivia(a).strip_prefix('[').is_some_and(|a| {
-            crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).starts_with(']'))
-        }));
+        // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
+        // dependency's on lines past the crate's own)
+        let no_main_attr = src.contains("no_main") && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
+            (own_lines == 0 || src[..at].matches('\n').count() < own_lines)
+                && crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).is_empty())
+        });
         let need_main = self.ctx.lib.is_none() && !lib_attr && !archive && !no_main_attr;
         // Lint attributes can affect evaluation of literals in array lengths during layout.
         let lint_start = if item_attrs { 0 } else { own_end };
