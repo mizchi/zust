@@ -677,32 +677,36 @@ impl Cx<'_> {
             self.copy(dst, src, t);
             return Ok(());
         }
+        let explicit = match t {
+            Ty::Struct(sid) => self.prog.method(sid, "clone"),
+            Ty::Box(_) => self.prog.boxed_clone_impl(t),
+            _ => None,
+        };
+        if let Some(id) = explicit {
+            let sig0 = self.prog.sigs[id as usize].clone();
+            let (fid, sig) = if sig0.is_generic() {
+                let mut sol = vec![None; sig0.generics.len()];
+                if let Some(st) = sig0.self_ty {
+                    self.prog.match_ty(st, t, &mut sol);
+                }
+                let r = Ty::Ref(false, intern(t));
+                self.resolve_call(id, &[r], sol, None, SP)?
+            } else {
+                (id, sig0)
+            };
+            let f = self.fref(fid, &sig);
+            if is_sret(&sig) {
+                self.call_abi(f, &sig, &[dst, src]);
+            } else {
+                let call = self.call_abi(f, &sig, &[src]);
+                if let Some(&v) = self.b.inst_results(call).first() {
+                    self.b.ins().store(mf(), v, dst, 0);
+                }
+            }
+            return Ok(());
+        }
         match t {
             Ty::Struct(sid) => {
-                // Its own clone (String / Vec / a hand-written impl Clone): call it
-                if let Some(id) = self.prog.method(sid, "clone") {
-                    let sig0 = self.prog.sigs[id as usize].clone();
-                    let (fid, sig) = if sig0.is_generic() {
-                        let mut sol = vec![None; sig0.generics.len()];
-                        if let Some(st) = sig0.self_ty {
-                            self.prog.match_ty(st, t, &mut sol);
-                        }
-                        let r = Ty::Ref(false, intern(t));
-                        self.resolve_call(id, &[r], sol, None, SP)?
-                    } else {
-                        (id, sig0)
-                    };
-                    let f = self.fref(fid, &sig);
-                    if is_sret(&sig) {
-                        self.call_abi(f, &sig, &[dst, src]);
-                    } else {
-                        let call = self.call_abi(f, &sig, &[src]);
-                        if let Some(&v) = self.b.inst_results(call).first() {
-                            self.b.ins().store(mf(), v, dst, 0);
-                        }
-                    }
-                    return Ok(());
-                }
                 let sd = &self.prog.structs[sid as usize];
                 if !sd.is_enum {
                     let fields = sd.fields.clone();

@@ -6083,6 +6083,30 @@ impl Program {
         self.prim_impls.contains(&k) && !self.prim_ref_only.contains(&k)
     }
 
+    /// Find the explicit Clone impl for a concrete box type.
+    pub fn boxed_clone_impl(&self, ty: Ty) -> Option<u32> {
+        let &first = self.index.get("Box::clone")?;
+        let matches_box = |id: u32| {
+            let sig = &self.sigs[id as usize];
+            sig.impl_trait.as_deref().is_some_and(|name| {
+                name.rsplit("::").next() == Some("Clone") && !self.user_traits.contains(name)
+            })
+                && sig.self_ty.is_some_and(|subject| {
+                    if sig.generics.is_empty() {
+                        return subject == ty;
+                    }
+                    let mut args = vec![None; sig.generics.len()];
+                    self.match_ty_exact(subject, ty, &mut args) && self.impl_sized_args_fit(id, &args)
+                        && self.impl_bounds_hold(id, ty)
+                })
+        };
+        if let Some(overloads) = self.overloads.get("Box::clone") {
+            overloads.iter().copied().find(|&id| matches_box(id))
+        } else {
+            matches_box(first).then_some(first)
+        }
+    }
+
     /// A `dyn Any` (+ Send / Sync) with no Debug of its own: std's own Debug impl for it writes `Any { .. }` (a
     /// thread's join error, a panic's payload). Only std's Any, the prelude's trait (`__p_Any` where a program defines
     /// an `Any` of its own): a program's `trait Any` has no Debug (E0277)
@@ -6492,6 +6516,9 @@ impl Program {
         }
         // (`Box<T>` is Clone / PartialEq / Eq / PartialOrd / Ord / Debug / Display / Hash / Default when T is)
         if let Ty::Box(i) = t {
+            if tr == "Clone" && self.boxed_clone_impl(t).is_some() {
+                return true;
+            }
             // (`Box<str>` / `Box<[T]>` too, which std clones and defaults by their contents: an unsized type is neither
             // itself (clap_builder's `impl ValueParserFactory for Box<str>`, whose parser's values are Clone)
             match (*i, tr) {
