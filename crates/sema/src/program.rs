@@ -443,6 +443,13 @@ struct EarlyRecordConst {
     params: Vec<(String, It)>,
 }
 
+#[derive(Clone)]
+struct EarlyRecordConstructor {
+    signature: SigSyn,
+    parameters: Vec<String>,
+    body: String,
+}
+
 /// The types in a generic associated constant's declaration, over the impl's parameters.
 #[derive(Clone, Debug)]
 pub struct GenericConst {
@@ -1121,6 +1128,7 @@ pub struct Program {
     const_unit_fns: FxMap<String, Vec<UnitConstFn>>,
     early_trait_consts: FxMap<u32, EarlyTraitConst>,
     early_record_consts: FxMap<u32, EarlyRecordConst>,
+    early_record_constructors: FxMap<String, EarlyRecordConstructor>,
     scalar_const_bound_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<ScalarConstBoundCheck>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
@@ -3087,6 +3095,7 @@ impl Program {
             const_unit_fns: Default::default(),
             early_trait_consts: Default::default(),
             early_record_consts: Default::default(),
+            early_record_constructors: Default::default(),
             scalar_const_bound_checks: None,
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
@@ -3234,6 +3243,15 @@ impl Program {
                         && let Some(layout) = Self::const_pointer_layout(sig, b)
                     {
                         p.const_pointer_layouts.insert(name.to_owned(), layout);
+                    }
+                    continue;
+                }
+                if let Some(name) = n.strip_suffix("#const-record") {
+                    if let Some((_, signature)) = sm.fns.iter().find(|(function, _)| function == name) {
+                        let body = name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
+                        p.early_record_constructors.insert(name.to_string(), EarlyRecordConstructor {
+                            signature: signature.clone(), parameters: ps.clone(), body,
+                        });
                     }
                     continue;
                 }
@@ -10186,7 +10204,12 @@ impl Program {
         let Some(Ty::Struct(sid)) = self.const_ty_of(&record) else { return Err("unsupported constant record".into()) };
         let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
         for (name, field) in fields {
-            let (ty, _) = self.field(sid, name).ok_or("unsupported constant record field")?;
+            let ty = self.field(sid, name).map(|(ty, _)| ty).or_else(|| {
+                // An instance created before its generic definition was laid out can have stale fields.
+                let instance = &self.structs[sid as usize];
+                let (ty, _) = self.field(instance.base?, name)?;
+                Some(self.subst(ty, &instance.args))
+            }).ok_or("unsupported constant record field")?;
             *field = match ty {
                 Ty::Array(..) => crate::ast_consteval::const_array_value(self, field, ty, depth + 1)?,
                 Ty::Struct(id) if let Some(kind) = self.const_nonzero_kind(ty) => {
@@ -10196,8 +10219,29 @@ impl Program {
                         else { return Err("unsupported NonZero type in constant".into()) };
                     Expr::Struct(path, vec![("0".into(), typed_lit(payload, Some(kind), crate::parse::expr_pos(field)))], None)
                 }
+                Ty::Struct(id) if self.structs[id as usize].is_enum => {
+                    let (owner, variant) = self.const_unit_variant_value(field, depth + 1)
+                        .ok_or("unsupported constant record enum field")?;
+                    if owner != id {
+                        return Err("mismatched enum field in constant record".into());
+                    }
+                    variant
+                }
                 Ty::Struct(_) => {
-                    let record = self.const_record_value(field, depth + 1)?;
+                    let mut constructor = strip_parens(field);
+                    if let Expr::Block(None, _, block) = constructor
+                        && let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice()
+                    {
+                        constructor = strip_parens(tail);
+                    }
+                    let record = if !self.early_record_constructors.is_empty() && matches!(constructor, Expr::Call(..))
+                        && let Some(path) = self.const_record_type_path(ty)
+                        && let Some(record) = self.eval_early_record_constructor(constructor, ty, &path, &[], depth + 1)
+                    {
+                        record?
+                    } else {
+                        self.const_record_value(field, depth + 1)?
+                    };
                     if self.const_ty_of(&record) != Some(ty) {
                         return Err("mismatched nested constant record type".into());
                     }
@@ -10215,7 +10259,6 @@ impl Program {
 
     /// Resolve a generic associated record constant before function signatures are available.
     fn const_generic_record(&self, path: &crate::parse::Path, depth: u32) -> Option<R<crate::parse::Expr>> {
-        use crate::parse::Expr;
         if self.early_record_consts.is_empty() || depth > 64 {
             return None;
         }
@@ -10255,33 +10298,137 @@ impl Program {
         Some((|| {
             let constant = &self.consts[index as usize];
             let initializer = self.const_initializer(&constant.name, &constant.expr)?;
-            let initializer = subst_consts(&initializer, &bindings);
-            let definition = &self.structs[sid as usize];
-            let record_constructor = |constructor: &crate::parse::Path| {
-                if self.struct_by_p(&PPath::of(constructor), None) != Some(base) {
-                    return false;
-                }
-                if constructor.segs.last().is_some_and(|owner| owner.args.is_empty()) {
-                    return true;
-                }
-                let written = crate::parse::Ty::Path(None, constructor.clone());
-                crate::ast_types::tysyn(&written, None).ok()
-                    .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty)
-            };
-            let (fields, _) = self.const_part(&initializer, depth + 1, &|value| match value {
+            self.const_record_with_expected_type(&initializer, ty, record_path, &bindings, depth + 1)
+        })())
+    }
+
+    fn const_record_with_expected_type(
+        &self, initializer: &crate::parse::Expr, ty: Ty, record_path: crate::parse::Path,
+        bindings: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32,
+    ) -> R<crate::parse::Expr> {
+        use crate::parse::Expr;
+        let Ty::Struct(sid) = ty else { return Err("expected a record in constant".into()) };
+        let base = self.base_of(sid);
+        let initializer = subst_consts(initializer, bindings);
+        let definition = &self.structs[base as usize];
+        let record_constructor = |constructor: &crate::parse::Path| {
+            if self.struct_by_p(&PPath::of(constructor), None) != Some(base) {
+                return false;
+            }
+            if constructor.segs.last().is_some_and(|owner| owner.args.is_empty()) {
+                return true;
+            }
+            let written = crate::parse::Ty::Path(None, constructor.clone());
+            crate::ast_types::tysyn(&written, None).ok()
+                .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty)
+        };
+        let (value, _) = self.const_part(&initializer, depth + 1, &|value| {
+            if let Some(record) = self.eval_early_record_constructor(value, ty, &record_path, bindings, depth + 1) {
+                return Some(record);
+            }
+            let fields = match value {
                 Expr::Call(target, values)
                     if let Expr::Path(None, constructor) = strip_parens(target)
                         && record_constructor(constructor) && definition.fields.len() == values.len()
                         && definition.fields.iter().enumerate().all(|(i, (name, _, _))| name.parse::<usize>() == Ok(i)) =>
                 {
-                    Some(definition.fields.iter().zip(values).map(|((name, _, _), value)| (name.clone(), value.clone())).collect())
+                    definition.fields.iter().zip(values).map(|((name, _, _), value)| (name.clone(), value.clone())).collect()
                 }
                 Expr::Struct(constructor, fields, None)
-                    if record_constructor(constructor) && definition.fields.len() == fields.len() => Some(fields.clone()),
-                _ => None,
-            })?;
-            self.const_record_value(&Expr::Struct(record_path, fields, None), depth)
+                    if record_constructor(constructor) && definition.fields.len() == fields.len() => fields.clone(),
+                _ => return None,
+            };
+            Some(self.const_record_value(&Expr::Struct(record_path.clone(), fields, None), depth + 1))
+        })?;
+        value
+    }
+
+    fn eval_early_record_constructor(
+        &self, expr: &crate::parse::Expr, ty: Ty, result_path: &crate::parse::Path,
+        caller: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32,
+    ) -> Option<R<crate::parse::Expr>> {
+        use crate::parse::{Expr, GArg, Ty as SyntaxTy};
+        if self.early_record_constructors.is_empty() || depth > 64 {
+            return None;
+        }
+        let Expr::Call(function, args) = strip_parens(expr) else { return None };
+        let Expr::Path(None, path) = strip_parens(function) else { return None };
+        let [owner, constructor] = path.segs.as_slice() else { return None };
+        let Ty::Struct(sid) = ty else { return None };
+        let base = self.base_of(sid);
+        let base_name = &self.structs[base as usize].name;
+        let resolves = || self.path_self(path, &TyEnv::default()) == Some(ty);
+        if path.global || !(owner.name == *base_name && owner.args.is_empty() || resolves()) {
+            return None;
+        }
+        let ctor = self.early_record_constructors.get(&format!("{base_name}::{}", constructor.name))?;
+        let signature = &ctor.signature;
+        let names: Vec<_> = signature.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let owner = self.resolve_g(signature.self_ty.as_ref()?, &names).ok()?;
+        let mut inferred = vec![None; names.len()];
+        if !self.match_ty_exact(owner, ty, &mut inferred) {
+            return None;
+        }
+        Some((|| {
+            let mut explicit = constructor.args.iter();
+            for (inferred, (_, bounds)) in inferred.iter_mut().zip(&signature.generics) {
+                if inferred.is_some() {
+                    continue;
+                }
+                let kind = declared_const_param(bounds).and_then(It::of_name).ok_or("unsupported generic constructor parameter")?;
+                let argument = match explicit.next() {
+                    Some(GArg::Const(value)) => value.clone(),
+                    Some(GArg::Ty(SyntaxTy::Path(None, path))) => Expr::Path(None, path.clone()),
+                    _ => return Err("missing constant constructor argument".into()),
+                };
+                let number = self.typed_const_argument(&subst_consts(&argument, caller), kind, depth + 1, "invalid constant constructor argument", None)?;
+                *inferred = Some(Ty::const_argument(number as u128));
+            }
+            if explicit.next().is_some() || args.len() != signature.params.len() || args.len() != ctor.parameters.len() {
+                return Err("wrong number of arguments in constant constructor".into());
+            }
+            let types = inferred.into_iter().collect::<Option<Vec<_>>>().ok_or("unresolved constant constructor argument")?;
+            let params = signature.generics.iter().zip(&types).map(|((name, _), &ty)| (name.clone(), ty)).collect();
+            let type_env = TyEnv { self_sid: Some(base), self_ty: Some(ty), params };
+            let generic_bindings: Vec<_> = signature.generics.iter().zip(&types).filter_map(|((name, bounds), ty)| {
+                let kind = It::of_name(declared_const_param(bounds)?)?;
+                Some((name.clone(), kind.wrap(ty.const_argument_bits()? as i128), Some(kind), None))
+            }).collect();
+            let mut values = generic_bindings.clone();
+            for ((name, param), value) in ctor.parameters.iter().zip(&signature.params).zip(args) {
+                let expected = self.resolve_env(param, &type_env)?;
+                let kind = It::of_ty(expected).ok_or("unsupported value parameter in constant constructor")?;
+                let number = self.typed_const_argument(value, kind, depth + 1, "mismatched constant constructor value", None)?;
+                values.push((name.clone(), number, Some(kind), None));
+            }
+            let Expr::Block(_, _, block) = crate::parse::parse_expr(&ctor.body)? else { return Err("unsupported const constructor".into()) };
+            self.eval_block_with(&block, &mut values, depth + 1, None, true, Some(&type_env), |tail| {
+                self.const_record_with_expected_type(tail, ty, result_path.clone(), &generic_bindings, depth + 1)
+            })
         })())
+    }
+
+    fn const_record_type_path(&self, ty: Ty) -> Option<crate::parse::Path> {
+        use crate::parse::Expr;
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        let name = &self.structs[base as usize].name;
+        let text = if self.structs[id as usize].args.is_empty() {
+            name.clone()
+        } else {
+            let bindings = self.const_param_tys.get(&base);
+            let args = self.structs[id as usize].args.iter().enumerate().map(|(i, &arg)| {
+                if let Some((_, declared)) = bindings.and_then(|bindings| bindings.iter().find(|(index, _)| *index == i)) {
+                    let kind = It::of_name(declared)?;
+                    let bits = arg.const_argument_bits()?;
+                    return Some(if kind.signed { kind.wrap(bits as i128).to_string() } else { bits.to_string() });
+                }
+                self.dyn_src(arg, "")
+            }).collect::<Option<Vec<_>>>()?;
+            format!("{name}::<{}>", args.join(", "))
+        };
+        let Expr::Path(None, path) = crate::parse::parse_expr(&text).ok()? else { return None };
+        Some(path)
     }
 
     /// The payload type of the prelude's NonZero wrapper, including during layout.
@@ -10691,6 +10838,13 @@ impl Program {
                         let Expr::Block(None, _, no) = &**no else { return Err("unsupported statement in a const fn".into()) };
                         self.eval_const_statement_block(no, env, depth + 1, types)?;
                     }
+                }
+                Stmt::Expr(Expr::Const(block), _) if let Some(types) = types => {
+                    let mut constants: Vec<_> = types.params.iter().filter_map(|(name, ty)| {
+                        ty.const_argument_bits()?;
+                        env.iter().find(|(local, ..)| local == name).cloned()
+                    }).collect();
+                    self.eval_const_statement_block(block, &mut constants, depth + 1, Some(types))?;
                 }
                 Stmt::Expr(x, _) => {
                     if let Some(result) = self.const_assert_statement(x, |condition| {
