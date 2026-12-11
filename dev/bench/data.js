@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797024792014,
+  "lastUpdate": 1797025629104,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -188255,6 +188255,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 74.91,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2f285470e2671ad9110ef789826767142bb31914",
+          "message": "Region check part 134 follow-up: impl method WF check skips traits with lifetimes before the name search (rw derive KPI) (#1764)\n\n* Region check part 128: inference failures behind other errors, tuple-struct constructors as field values\n\nrustc reports E0282/E0283 only in a body with no other type error. When a fn's\nfirst error is an inference failure, acg checks it again with `!` for what\nnothing decides, and reports that check's error when it is one rustc's type\ncheck gives there (mismatched types, argument count, no method), with `!`\nprinted `_`. Errors about the `!` itself, of two types one up to the `!`s, of a\nliteral's default, of a borrow check, after a call/method/field of a `!` local\n(rustc's eager E0282) or after a closure instance the `!` reached are not taken.\n\nA call parameter's mismatch now names its type with what the arguments decided\n(\"expected `i32`\", \"expected `&_`\"), outside placeholder instances.\n\n`Bar { bar: Foo }` with a tuple struct Foo: the constructor as a struct\nliteral's field value is rewritten as a call argument's is.\n\ncompile-fail 6266 -> 6274 (+8), 0 regressions; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 128 report: results with main ae77167 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 129: false errors before the reported line, `?` operands with no output type, projections of traits nothing implements\n\nFalse errors that came before rustc's first error in wrong-line compile-fail\ntests, each checked against rustc 1.97 in editions 2021 and 2024:\n\n- panic!/unreachable!/assert!/todo! format arguments keep the macro's position\n  (they were at the file's start);\n- `Err(e)?` / `None?` whose output nothing decides fall back to `()` (rustc's\n  diverging fallback), and the error of `Err(b)?` is returned for the borrow\n  check when only it holds references (E0515, issue-67765);\n- `<u8 as Tr>::A` of a program trait no impl implements is E0277, not \"cannot\n  find associated type\"; unresolved_import reports the earlier line;\n- hash_map's Keys/Values/ValuesMut/Iter/IterMut/IntoIter/Drain and\n  string::ParseError (Infallible) through `use`;\n- E0004 \"not covered\" is reported after the body's type check, as rustc\n  checks patterns only of bodies without type errors;\n- `dyn Sized` is E0038;\n- a blanket `&mut self` method through `&mut &X` takes Self = &X, and the\n  receiver's reborrow stops at that reference;\n- `<() as Foo>::C` gets its constants' type in inference and is a constant\n  pattern of any type; `*ptr::null()` takes its pointee from the use without a\n  turbofish.\n\ncompile-fail 6289 -> 6299 (+9 real, 1 accidental), wrong line 314 -> 300,\n0 regressions; README rows for parts 128 and 129; report en/ja.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 129 report: results with main 3adf3f9 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 130: false errors of impl Trait in fn bounds, alias variants, from_iter, uninitialized destructuring lets\n\n- `impl Trait` as a type argument of a fn's generic parameter's bound (`T: S<impl Debug>`) is a parameter of its own\n  (`__implbN`), not \"`impl Trait` is not allowed in generics\" (still E0562 for structs, traits and impls).\n- `Alias::<u8>::None` / `Alias::<u8>::Some(1)` and their patterns, with an alias that renames an enum, are the enum's\n  variants. `Alias::None::<u8>` and `m::<i32>::F` are E0109.\n- `HashMap::from_iter(..)` and HashSet's, BTreeMap's, BTreeSet's and VecDeque's are in the prelude.\n- `let (a, b): (u8, u8);`, `let [b, c];`, `let A(c);` and `let B { d };` declare each binding without a value, as\n  `let x: T;` does (E0381 for a use before an assignment, E0384 for a second one).\n- `i32::ID` of a constant that i32 does not have is E0599, at its line in a constant.\n- tests/regionck.rs: five part130_ tests (20 cases, editions 2021 and 2024).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 130: report (en/ja), rust_ui baseline and ratchet\n\nThe report of part 130: `impl Trait` in a fn's bounds, variants through\ngeneric aliases, `from_iter` of std's collections, destructuring `let`s\nwithout an initializer, and associated constants a primitive does not\nhave. bench/rust_ui_passing.txt and bench/rust_ui_ratchet.txt are written\nwith the run of the merged state (compile-fail 6236 -> 6272, run-pass\n2179 -> 2180); impl-trait/rpit/non-defining-use-lifetimes, an accidental\npass on main, is out of the baseline.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 130 report: rust_ui numbers with main 0987aa0 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 131: false errors before the reported line\n\n- Program types and type aliases named like the prelude's types (Option,\n  Ordering, Range, ...) are renamed apart from the prelude's: build.rs lists\n  every prelude type, past attributes of any length\n- Ranges as values (`let r = 0..1; r.start`) select the prelude's Range\n- `[T; _]` in a let's annotation takes the initializer's length; in a const\n  or static it is E0121\n- A primitive's constant that does not exist in an array length is E0599\n- Struct patterns: a field named twice is E0025, a field the struct or\n  variant lacks is E0026 at the field\n- A struct update base of another type is E0308 at the base\n- `let ref x;`, `let x @ _y;` without an initializer declare their bindings\n- Float range patterns; NaN constants in patterns are rejected; an integer\n  range against another type is E0308\n- A range at a block's tail holds its ends' loans\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 131: report (en/ja), rust_ui baseline and ratchet\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 131 report: results with main c80bb281 merged in\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 132: E0070 at the `=`, loops with an else, use paths' self and crate root, no_main, union reads, enum discriminants of a repr type\n\n- E0070 \"invalid left-hand side of assignment\" at the `=` (Expr::Assign keeps\n  its position), after the left side's own errors; a missing `;` before\n  `*x = 0` is the E0070 alone; arithmetic on a bool is E0369 at the operator,\n  and a program's operator impl for bool is that impl's method\n- `for`/`while`/`loop` ... `else`: \"`for...else` loops are not supported\"\n- `use std::mem::self;` binds `mem`; `use crate::foo::self;` of a missing\n  module is E0432\n- `use foo::{::bar};` is E0433 at the `::` (not in a group without a prefix)\n- `#![no_main]` crates need no `main`\n- E0133 of a union field read is held until the body has no other error\n- enum discriminants are compared as values of the repr type (E0081 before\n  overflowing_literals), at the `enum` past its attributes\n- report part 132 (en/ja), rust_ui baseline and ratchet\n\nrust_ui: 0 regressions, compile-fail 6402 -> 6413 (+11), wrong line 276 -> 267.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 132 report: local KPIs of the final head\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 132 review: E0070 of destructuring at the `=`, `#![no_main]` among leading inner attributes, bool operators of the program's impls\n\n- destructure_assign takes the `=`'s position: the lowered assignments and the E0070 of a range or a call of no\n  path on the left are at it, as rustc (`(1,)` and `= (2,);` on the next line is E0070 at line 3).\n- `#![no_main]` is read from the crate's leading inner attributes (leading_inner_attrs, cfg.rs), past whitespace,\n  comments and a shebang line, whatever their length; not text in a literal, nor an item's inner attribute.\n- A `bool` operator of the program's impls with another right side: E0308 at the right side against the one\n  impl's, E0277 at the operator among two or more, as rustc 1.97.\n- 9 more cases in part132_invalid_left_hand_sides_of_assignments and\n  part132_crates_without_main_by_the_no_main_attribute; the reports note them and the local KPIs of this head.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region checking part 133: drop check (E0120/E0210 Drop impls, E0320 non-regular types, Drop enum casts, drop_bounds/dyn_drop lints)\n\n- foreign_impl_self_err: Drop impls of what is not a local struct, enum or\n  union (E0120), with the orphan rule's error first (E0210, E0119, E0117);\n  std trait impls for a bare type parameter (E0210)\n- dropck_outlives on terms: E0320 where a value of a non-regular type is\n  dropped (result, parameters, lets), behind a cycle pre-filter; needs_drop\n  memoized past 8 levels only in programs with such a type; PhantomData<T>\n  owns its T\n- casts of fieldless enums that implement Drop\n- drop_bounds / dyn_drop lints when denied (not on impl/trait members or\n  opaque results, as rustc)\n- tests/ui: +7 compile-fail, 0 regressions; report part 133 (en/ja)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 133: baseline after merging main (missing-default-associated-type-72076 passes by main's changes)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 133: raise three edit KPI ceilings\n\nmain itself measured above them (edit one fn 581.1 against 578.9,\ntraits edit 309.9 against 308.5, crates edit 321.5 against 320.1);\nthe drop check adds +0.14%, +0.07% and +0.11% on top.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Region check part 134: implied bounds\n\n- impl methods well formed under the implied bounds of the trait's\n  signature, not their own (E0491; impl_method_wf, regionck.rs): the\n  impl's signature related to the trait's, then each of its types\n  checked well formed; an `impl Trait` result of the trait implies\n  nothing of the hidden type (at the result)\n- stricter method bounds in impls for tuples (E0276), now at the bound's\n  lifetime (sig_part's `outlives 'a 'b`)\n- cycles of implied clauses through associated type bounds of\n  supertraits, `trait B: A<T: B>` (E0391)\n- `Self` in an invariant place (`PhantomData<*mut Self>`, cells, trait\n  object arguments) uses each parameter (no E0392)\n- a by-value argument whose lifetimes the callee's result does not name,\n  nor outlive one of its lifetimes, lends the result no loans\n  (bk_arg_apart; implied-bounds/dyn-erasure-no-tait)\n\ntests/ui: compile-fail 6425 (+4), check-pass 1672 (+2, one by main's\n#1745), 0 regressions. Report: docs/reports/2026-12-11-03-region-check-134.md\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 134: skip traits with lifetimes before the declaration search\n\nimpl_method_wf searched each trait's declarations by name with\n`rsplit(\"::\")` for every impl method, before the filters that leave\nmost of them out: serde's `Visitor<'de>` impls in rw derive cost 23M\ninstructions (+0.20% on its edits). The filters on the method's type\nparameters and the trait's lifetime parameters now come first, and\nnames split at the char `:`. The derive app's edit-app build: 7500.515M\nagainst main's 7500.505M.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T06:36:19+09:00",
+          "tree_id": "af394aee5d639c0509640c070a8d11cf665e28ab",
+          "url": "https://github.com/mizchi/zust/commit/2f285470e2671ad9110ef789826767142bb31914"
+        },
+        "date": 1797025623785,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 135.711,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.879,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 21.343,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 58.922,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 31.23,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.385,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.762,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 813.105,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 618.265,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.87,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 77.322,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 275.212,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.625,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.01,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.555,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4009.246,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.984,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 102.763,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.924,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.557,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 72.476,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 173.219,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 58.321,
             "unit": "ms"
           }
         ]
