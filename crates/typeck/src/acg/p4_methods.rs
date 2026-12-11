@@ -985,7 +985,8 @@ impl Cx<'_> {
             }
         }
         let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut");
-        let mc_recv = if self.is_string_deref(mc_recv) {
+        // A receiver such as `self.0` can be a `str` place with DST metadata.
+        let mc_recv = if self.is_string_deref(mc_recv) || self.peek(mc_recv) == Some(Ty::Str) {
             self.keep_expr(Expr::Ref(mutable, Box::new(mc_recv.clone())))
         } else {
             mc_recv
