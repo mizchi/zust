@@ -4176,7 +4176,7 @@ impl Cx<'_> {
     pub(crate) fn path_value(&mut self, e: &Expr, _expected: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
         if q.is_none() && matches!(p.segs.as_slice(), [.., _, member] if member.name == "from")
-            && !self.prog.numeric_from_scopes.is_empty()
+            && self.prog.disambiguate_numeric_from
         {
             self.check_numeric_from_path(p)?;
         }

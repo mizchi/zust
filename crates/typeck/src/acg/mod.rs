@@ -1000,7 +1000,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let user_code = prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
     let distinguish_bound_receivers = needs_bound_receiver(prog, root);
     let gen_params = gen_params_of(prog, f, root, body_id, distinguish_bound_receivers);
-    let ((lets, _, _), margs, texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params);
+    let ((lets, _, _), margs, texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)));
     if let Some((pos, message)) = ambiguous {
         let (line, col) = origin.diagnostic_pos(pos);
         return Err(format!("{line}:{col}: {message}"));

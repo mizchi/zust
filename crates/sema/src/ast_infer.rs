@@ -384,6 +384,7 @@ struct Inf<'p> {
     turbofish: Option<*const Vec<GArg>>,
     /// (根の関数, 最初の番号, 本体): クロージャに出会ったら clo_ctx を作る
     clo_root: Option<(u32, u32, *const Block)>,
+    source_origin: Option<(u32, u32)>,
     /// クロージャのキー (構文木の表示) → 前順の番号
     clo_keys: Option<crate::fxhash::FxMap<String, u32>>,
     /// マクロの引数を読んだもの (マクロのトークン列のテキストのアドレス → keep の番号)。コード生成も同じ構文木を使う
@@ -505,7 +506,7 @@ pub fn infer_ctx(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[]).0
+    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None).0
 }
 
 /// infer_ctx と同じで、読んだマクロの引数も返す
@@ -521,9 +522,10 @@ pub fn infer_ctx_margs(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
+    source_origin: Option<(u32, u32)>,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
 
-    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, None), root, gen_params, ordered);
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, None), root, gen_params, ordered, source_origin);
     let mut result = run(false);
     if result.3.is_some() { result.3 = run(true).3; }
     result
@@ -538,13 +540,13 @@ pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
 
 /// Infer the types within a constant initializer, with its own local bindings and expected type.
 pub fn infer_const(prog: &Program, env: &TyEnv, body: &Block, want: Option<Ty>) -> (Full, MacroArgs, TextTypes) {
-    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false);
+    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false, None);
     (inferred, margs, texts)
 }
 
 /// Infer local types for the interpreter of an already instantiated const function.
 pub(crate) fn const_fn_locals(prog: &Program, env: &TyEnv, body: &Block, args: &[(String, Ty)], result: Ty) -> LetTypes {
-    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false);
+    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false, None);
     locals
 }
 
@@ -561,7 +563,7 @@ pub fn infer_opaque_return(
     infer_block(
         prog, recv, params, body,
         (&sig.params, &sig.generics), env, &[], (expected, written),
-        Some((root, 0)), &[], false,
+        Some((root, 0)), &[], false, None,
     ).0.1
 }
 
@@ -578,6 +580,7 @@ fn infer_block(
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
     ordered_arguments: bool,
+    source_origin: Option<(u32, u32)>,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     let edition = root.map_or(prog.edition, |(id, _)| prog.edition_of_fn(id));
@@ -619,6 +622,7 @@ fn infer_block(
         keep: vec![],
         turbofish: None,
         clo_root,
+        source_origin,
         clo_keys: None,
         margs: Default::default(),
         exprs: vec![],
@@ -3474,7 +3478,7 @@ impl Inf<'_> {
                         self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
                     }
                 }
-                self.method_call(recv, name, tf, args)
+                self.method_call(recv, name, tf, args, sp.at)
             }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);
@@ -4155,7 +4159,7 @@ impl Inf<'_> {
         if let (Expr::Path(None, p), [x, rest @ ..]) = (f, args) {
             if let [ty, m] = &p.segs[..] {
                 if ty.name == "str" && ty.args.is_empty() && m.args.is_empty() && !p.global && !m.name.starts_with("from_") && !self.prog.index.contains_key(&format!("str::{}", m.name)) {
-                    return self.method_call(x, &m.name, &vec![], rest);
+                    return self.method_call(x, &m.name, &vec![], rest, Default::default());
                 }
             }
         }
@@ -4164,7 +4168,7 @@ impl Inf<'_> {
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
             if (matches!(&**q, PTy::Array(..)) || matches!(&**q, PTy::Ref(_, false, a) if matches!(**a, PTy::Array(..)))) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
                 let target = self.ty_var(q);
-                let r = self.method_call(x, "try_into", &vec![], &[]);
+                let r = self.method_call(x, "try_into", &vec![], &[], Default::default());
                 let rb = self.prog.struct_index["Result"];
                 let ev = self.var();
                 let want = self.adt(rb, vec![target, ev]);
@@ -4179,7 +4183,7 @@ impl Inf<'_> {
             if p.segs.len() == 2 && p.segs[1].name == "try_from" && p.segs.iter().all(|s| s.args.is_empty()) && self.prog.struct_index.contains_key("Result") {
                 if let Some(t) = Ty::from_suffix(&p.segs[0].name).filter(|t| t.is_int()) {
                     if !self.prog.index.contains_key(&format!("{}::try_from", p.segs[0].name)) {
-                        let r = self.method_call(x, "try_into", &vec![], &[]);
+                        let r = self.method_call(x, "try_into", &vec![], &[], Default::default());
                         let rb = self.prog.struct_index["Result"];
                         let (tv, ev) = (self.known(t), self.var());
                         let want = self.adt(rb, vec![tv, ev]);
@@ -5248,7 +5252,7 @@ impl Inf<'_> {
         }
     }
 
-    fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+    fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], at: crate::parse::Pos) -> u32 {
         // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
         // `__exr_cell_slice_of(s)`)
         if n == "as_slice_of_cells" && args.is_empty() && self.prog.index.contains_key("__exr_cell_slice_of") {
@@ -5315,6 +5319,21 @@ impl Inf<'_> {
             }
             matches!(g, Some(Ty::Param(_)))
         };
+        if self.user && named.is_none() && self.prog.has_scoped_scalar_method(n) && !of_param(self)
+            && let Some((line_base, first_col)) = self.source_origin
+            && at.line != 0
+        {
+            let receiver = self.expr(recv);
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
+            let col = at.col + if at.line == 1 { first_col } else { 0 };
+            let position = self.prog.trait_import_position(line_base + at.line, col);
+            if let Some(ty) = self.resolve(receiver).filter(|t| !self.prog.has_param(*t))
+                && let Ok(Some(crate::program::PrimPick::Fn(id, derefs, autoref))) = self.prog.scoped_scalar_method(ty, n, position)
+                && let Some(result) = self.apply_pick(ty, id, derefs, autoref, tf, args, expected)
+            {
+                return result;
+            }
+        }
         if self.user && self.prog.trait_scopes.is_empty() && !self.prog.user_trait_methods(n).is_empty() && !of_param(self) {
             let r = self.expr(recv);
             self.pre_recv = Some((recv as *const Expr as usize, r));

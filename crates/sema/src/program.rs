@@ -993,6 +993,8 @@ pub struct Program {
     /// method names that two traits of the program's declare (`trait A { fn foo(self); } trait B { fn foo(self); }`):
     /// only a call of one of these can be ambiguous (E0034)
     pub multi_trait_methods: FxSet<String>,
+    /// Trait probes for a scalar method shared by a concrete and a blanket impl.
+    scalar_extension_methods: FxMap<String, Vec<(String, Option<bool>)>>,
     /// of those, the names one of whose traits has a blanket impl or an impl for references (`impl<T: A> B for T`,
     /// `impl<T: A> A for &T`): a method of one on a value of a type parameter is its bound's trait's
     /// (Cx::bound_method_call), and only programs with one follow a body's generic types for it (gen_params_of)
@@ -1194,8 +1196,8 @@ pub struct Program {
     /// Keep the existing numeric trait lookup when a source disables the implicit prelude.
     /// Numeric paths need disambiguation only if a program trait competes with the prelude's From.
     pub disambiguate_numeric_from: bool,
-    pub numeric_from_scopes: Vec<crate::lexer::TraitScope>,
-    pub numeric_from_hoists: Vec<(usize, usize)>,
+    pub trait_import_scopes: Vec<crate::lexer::TraitScope>,
+    pub trait_import_hoists: Vec<(usize, usize)>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
@@ -1835,6 +1837,10 @@ impl Clone for PrimPicks {
     fn clone(&self) -> Self {
         PrimPicks::default()
     }
+}
+
+fn scalar_extension_receiver(ty: Ty) -> bool {
+    ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Char)
 }
 
 /// What rustc's probe takes for a method call on a receiver whose type is a number's, a char's, a bool's, a str's, a
@@ -3147,8 +3153,8 @@ impl Program {
             own_src: String::new(),
             own_last_line: 0,
             disambiguate_numeric_from: true,
-            numeric_from_scopes: vec![],
-            numeric_from_hoists: vec![],
+            trait_import_scopes: vec![],
+            trait_import_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
@@ -3182,6 +3188,7 @@ impl Program {
             field_priv: None,
             trait_clone_fns: false,
             multi_trait_methods: FxSet::default(),
+            scalar_extension_methods: FxMap::default(),
             multi_blanket_methods: FxSet::default(),
             ambiguous_methods: FxMap::default(),
             unbounded_blankets: FxSet::default(),
@@ -5994,6 +6001,8 @@ impl Program {
             p.multi_blanket_methods = declaring.iter().filter(|(_, trs)| trs.iter().any(|tr| p.blanket_traits.contains(*tr) || p.ref_impls_trait(tr))).map(|(n, _)| n.to_string()).collect();
             let mut amb: FxMap<String, Vec<Ty>> = FxMap::default();
             for (n, trs) in &declaring {
+                let check_scalar = p.blanket.contains_key(*n) && trs.iter().any(|tr| p.user_traits.contains(*tr) && p.blanket_traits.contains(*tr));
+                let mut scalar = false;
                 let mut seen: FxMap<Ty, u32> = FxMap::default();
                 for (b, tr) in &p.impls {
                     if trs.contains(&tr.as_str()) {
@@ -6003,6 +6012,28 @@ impl Program {
                 for (t, tr) in &p.prim_impls {
                     if trs.contains(&tr.as_str()) {
                         *seen.entry(*t).or_default() += 1;
+                        scalar |= check_scalar && scalar_extension_receiver(*t) && p.user_traits.contains(tr);
+                    }
+                }
+                if scalar && !p.builtin_named(n) {
+                    let mut methods = Vec::new();
+                    for &tr in trs {
+                        if !p.user_traits.contains(tr) || methods.iter().any(|(name, _)| name == tr) {
+                            continue;
+                        }
+                        if let Some(sig) = p.traits[tr].iter().find_map(|&id| {
+                            let sig = &p.sigs[id as usize];
+                            (sig.has_self && p.names[id as usize].rsplit("::").next() == Some(*n)).then_some(sig)
+                        }) {
+                            let autoref = match sig.params.first() {
+                                Some(Ty::Ref(mutable, _)) => Some(*mutable),
+                                _ => None,
+                            };
+                            methods.push((tr.to_owned(), autoref));
+                        }
+                    }
+                    if methods.len() > 1 {
+                        p.scalar_extension_methods.insert(n.to_string(), methods);
                     }
                 }
                 // (with `impl<T> A for T {}`, a type that implements B: `S.foo()` is A's and B's)
@@ -8577,6 +8608,68 @@ impl Program {
             "eq" | "ne" | "cmp" | "partial_cmp" | "lt" | "le" | "gt" | "ge" | "hash" => shared(&|x| scalar(x) || matches!(x, Ty::Str | Ty::Slice(_) | Ty::Array(..) | Ty::Ref(..))),
             _ => false,
         }
+    }
+
+    pub fn scalar_extension_traits(&self) -> impl Iterator<Item = &str> {
+        self.scalar_extension_methods.values().flatten().map(|(name, _)| name.as_str())
+    }
+
+    pub fn has_scoped_scalar_method(&self, method: &str) -> bool {
+        !self.trait_import_scopes.is_empty() && self.scalar_extension_methods.contains_key(method)
+    }
+
+    /// Resolve an extension method at the first receiver step with an applicable imported trait.
+    pub fn scoped_scalar_method(&self, receiver: Ty, method: &str, position: (u32, u32)) -> Result<Option<PrimPick>, ()> {
+        let mut base = receiver;
+        while let Ty::Ref(_, inner) = base {
+            base = *inner;
+        }
+        if !scalar_extension_receiver(base) {
+            return Ok(None);
+        }
+        let Some(traits) = self.scalar_extension_methods.get(method) else { return Ok(None) };
+        let Some(visible) = self.traits_imported_at(position) else { return Ok(None) };
+        let mut current = receiver;
+        let mut derefs = 0;
+        loop {
+            for adjustment in [None, Some(false), Some(true)] {
+                let actual = adjustment.map_or(current, |mutable| Ty::Ref(mutable, intern(current)));
+                let mut found = None;
+                for (name, autoref) in traits {
+                    if !visible.contains(name) {
+                        continue;
+                    }
+                    let owner = match (autoref, actual) {
+                        (None, actual) => actual,
+                        (Some(mutable), Ty::Ref(m, inner)) if *mutable == m => *inner,
+                        _ => continue,
+                    };
+                    if let Some(id) = self.trait_fn_for(name, method, owner) {
+                        if found.is_some() {
+                            return Err(());
+                        }
+                        found = Some((id, autoref));
+                    }
+                }
+                if let Some((id, autoref)) = found {
+                    // The ordinary lowering implements two-phase borrowing for a mutable method receiver.
+                    return Ok((autoref != &Some(true)).then_some(PrimPick::Fn(id, derefs, adjustment)));
+                }
+            }
+            let Ty::Ref(_, inner) = current else { return Ok(None) };
+            current = *inner;
+            derefs += 1;
+        }
+    }
+
+    pub fn trait_import_position(&self, line: u32, column: u32) -> (u32, u32) {
+        let line = crate::prep::hoisted_at(&self.trait_import_hoists, line as usize).map_or(line, |original| original as u32);
+        (line, column)
+    }
+
+    fn traits_imported_at(&self, position: (u32, u32)) -> Option<&[String]> {
+        self.trait_import_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .map(|(_, _, visible)| visible.as_slice())
     }
 
     /// #360: rustc's probe for `recv.m(..)` of a receiver of type rt whose type under its references is a number's,
@@ -18264,13 +18357,10 @@ impl Program {
     /// From is in the prelude and every numeric type has the reflexive From<T> for T.
     /// Rust resolves the associated item before testing the argument and result types.
     pub fn ambiguous_number_from(&self, p: &crate::parse::Path, env: &TyEnv, position: (u32, u32)) -> bool {
-        if self.numeric_from_scopes.is_empty() || p.segs.last().is_none_or(|item| item.name != "from") {
+        if !self.disambiguate_numeric_from || p.segs.last().is_none_or(|item| item.name != "from") {
             return false;
         }
-        let Some((_, _, visible)) = self.numeric_from_scopes.iter().rev()
-            .find(|&&(lo, hi, _)| lo <= position && position <= hi)
-            .filter(|(_, _, visible)| !visible.is_empty())
-        else { return false };
+        let Some(visible) = self.traits_imported_at(position).filter(|visible| !visible.is_empty()) else { return false };
         let Some(written_owner) = p.segs.iter().rev().nth(1) else { return false };
         // T::from uses the declared bounds even when this instance substitutes a numeric type for T.
         if written_owner.name == "Self" || env.params.iter().any(|(name, _)| *name == written_owner.name) {

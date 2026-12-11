@@ -1860,6 +1860,19 @@ impl Cx<'_> {
                 || matches!(strip_paren(recv), Expr::Path(None, rp) if ident_of(rp).is_some_and(|rn| self.generic_args.iter().any(|a| a.0 == rn) && self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) == Some(0)))
         };
         // The ordinary lookup selects among scoped traits. A builtin can still win the receiver probe in those scopes.
+        if self.user_code && self.explicit_trait.is_none() && self.prog.has_scoped_scalar_method(method) && !of_param()
+            && let Some(receiver) = self.peek(recv)
+        {
+            let (line, column) = self.origin.diagnostic_pos(msp.at);
+            let position = self.prog.trait_import_position(line, column.saturating_sub(1));
+            match self.prog.scoped_scalar_method(receiver, method, position) {
+                Ok(Some(crate::program::PrimPick::Fn(id, derefs, autoref))) => {
+                    return self.ref_impl_call(recv, id, derefs, autoref, gargs, margs, expected, msp);
+                }
+                Err(()) => return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")),
+                _ => {}
+            }
+        }
         let scoped_traits = !self.prog.trait_scopes.is_empty();
         if self.user_code && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
             if let Some(rt) = self.peek(recv).filter(|&ty| !scoped_traits || Program::std_inherent(ty, method)) {
