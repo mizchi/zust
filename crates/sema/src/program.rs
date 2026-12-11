@@ -19682,15 +19682,33 @@ impl Program {
         !(self.index.get(key.as_str()).is_some_and(|&i| of_from(i)) || self.overloads.get(key.as_str()).is_some_and(|cs| cs.iter().any(|&c| of_from(c))))
     }
 
-    /// The prelude wrapper for a built-in Box method named as a function value.
-    pub fn box_fn_value(&self, path: &crate::parse::Path) -> Option<u32> {
+    /// Resolve a numeric owner, including the concrete Self of a primitive impl.
+    pub fn numeric_associated_owner(&self, name: &str, body: Option<u32>) -> Option<Ty> {
+        let ty = if name == "Self" {
+            let sig = self.sigs.get(body? as usize)?;
+            if sig.trait_of.is_some() {
+                return None;
+            }
+            sig.self_ty?
+        } else {
+            Ty::prim(name)?
+        };
+        (ty.is_int() || ty.is_float()).then_some(ty)
+    }
+
+    /// The prelude wrapper for a built-in method named as a function value.
+    pub fn box_fn_value(&self, path: &crate::parse::Path, body: Option<u32>) -> Option<u32> {
         let [owner, method] = path.segs.as_slice() else { return None };
         // (`u32::from_le_bytes` as a fn: the prelude's `__exr_u32_from_le_bytes`; a call stays the built-in one, which
         // constant evaluation folds)
         // (`Word::from_le_bytes` with `type Word = u32;`: u32's)
         if owner.args.is_empty() && matches!(method.name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
             let num = |t: &str| Ty::from_suffix(t).is_some() || t == "f32" || t == "f64";
-            let ty = if num(&owner.name) { owner.name.clone() } else { self.prim_of_name(&owner.name) };
+            let ty = if let Some(ty) = self.numeric_associated_owner(&owner.name, body) {
+                self.tn(ty)
+            } else {
+                self.prim_of_name(&owner.name)
+            };
             if num(&ty) {
                 return self.index.get(&format!("__exr_{ty}_{}", method.name)).copied();
             }

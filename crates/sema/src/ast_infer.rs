@@ -1046,7 +1046,7 @@ impl Inf<'_> {
     /// A fn named as a value (`f`, `S::new`): its fn pointer type
     fn fn_path_value(&mut self, p: &Path) -> u32 {
         // (`mem::transmute`, an intrinsic: no fn pointer type of its own (Solver::intrinsic_vals))
-        let id = self.fn_by(p).or_else(|| self.prog.box_fn_value(p));
+        let id = self.fn_by(p).or_else(|| self.prog.box_fn_value(p, self.clo_root.map(|r| r.0)));
         if id.is_some_and(|id| self.prog.names[id as usize] == "__core_transmute") {
             let v = self.var();
             self.intrinsic_vals.push(v);
@@ -4457,7 +4457,7 @@ impl Inf<'_> {
             if q.is_none() {
                 let segs = &p.segs;
                 if segs.len() == 2 && args.len() == 1 && matches!(segs[1].name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
-                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int() || t.is_float()) {
+                    if let Some(t) = self.prog.numeric_associated_owner(&segs[0].name, self.clo_root.map(|r| r.0)) {
                         let a = self.expr(&args[0]);
                         let n = match t {
                             Ty::F32 => 4,
