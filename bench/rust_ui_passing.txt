@@ -435,6 +435,7 @@ run-pass	associated-types/method-on-impl-with-assoc-type-projection.rs
 compile-fail	associated-types/mismatch-two-relevant-impls.rs
 compile-fail	associated-types/mismatched-types-in-associated-type-87490.rs
 compile-fail	associated-types/missing-associated-types.rs
+compile-fail	associated-types/missing-default-associated-type-72076.rs
 compile-fail	associated-types/nested-assoc-type-projection-ice-109864.rs
 build-pass	associated-types/normalization-debruijn-1.rs
 build-pass	associated-types/normalization-debruijn-2.rs
