@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797015071003,
+  "lastUpdate": 1797015079115,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -434201,6 +434201,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/93785ac8f91cb0c6f3af4fe6072991e8330a3ef8"
         },
         "date": 1797014397957,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6414,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26d50d921ce40c562d1d0ad504d12b0906be88d5",
+          "message": "Reborrow mutable string references for shared trait methods (#1741)\n\n* Record the winnow reference receiver reproducer\n\n* Reborrow mutable string references for shared trait methods",
+          "timestamp": "2026-12-12T03:33:05+09:00",
+          "tree_id": "37d2ac225096ec5163170d1927179ecb3de1c20d",
+          "url": "https://github.com/mizchi/zust/commit/26d50d921ce40c562d1d0ad504d12b0906be88d5"
+        },
+        "date": 1797015077963,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
