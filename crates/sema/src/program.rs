@@ -6860,10 +6860,10 @@ impl Program {
             {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
-            // Vec / String compare depending on their elements (before the methods below: `Vec<NoClone>` has a clone method)
+            // Vec, String and Cow<str> compare by their contents.
             Ty::Struct(sid)
                 if matches!(tr, "PartialOrd" | "Ord" | "Eq" | "Hash" | "PartialEq" | "Clone")
-                    && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String") =>
+                    && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String" | "__CowStr") =>
             {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }

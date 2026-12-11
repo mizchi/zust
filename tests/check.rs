@@ -6706,6 +6706,32 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn btreemap_lookup_uses_borrow_bounds_in_library_bodies() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("btreemap_borrow_bounds");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("lib.rs");
+    std::fs::write(&source, r#"
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
+
+pub fn get<'a, Q: ?Sized + Ord>(map: &'a BTreeMap<String, i32>, key: &Q) -> Option<&'a i32>
+where
+    String: Borrow<Q>,
+{
+    map.get(key)
+}
+"#).unwrap();
+    let library = zustc::session::CrateSpec {
+        name: "borrowed_keys".into(), root: source, display: "lib.rs".into(), lib: true,
+        edition: None, exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![],
+        env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
+    };
+    let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let checked = session.check_workspace(&[library], &dir.join("target"), vec![]).unwrap();
+    assert!(checked[0].errors.is_empty(), "{:?}", checked[0].errors);
+}
+
+#[test]
 fn std_function_and_macro_reexports_in_check_and_build() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
     std::fs::create_dir_all(&dir).unwrap();
