@@ -2450,6 +2450,10 @@ mod tests {
         assert!(skeleton(t, &[], &[]).0.trim_end().ends_with('}'));
         let g = "fn g<const N: usize, const M: usize>() -> usize {\n    if let 1 = N { M } else { 0 }\n}\n";
         assert!(skeleton(g, &[], &[]).0.trim_end().ends_with('}'));
+        // (a const generic's default: no initializer, after `<` or after `,`)
+        for d in ["struct S<const N: usize = 2>;\n", "struct S<T, const N: usize = 2>(T);\n"] {
+            assert_eq!(skeleton(d, &[], &[]).0, d);
+        }
     }
 
     /// A dependency crate's chunks come out the same in a dependent's source (prep_reusing, with its prepared
