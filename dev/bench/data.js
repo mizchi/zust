@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797008712120,
+  "lastUpdate": 1797008719292,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -265324,6 +265324,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 272.93,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "677e66ab9c259b77e1b42c2a2b1937a1b8bf28ad",
+          "message": "Support borrowed keys in ordered map lookups (#1722)\n\n* Support borrowed keys in ordered map lookups\n\n* Diagnose missing borrowed-key bounds in generic map callers\n\n* Register expected output for the regression fixture\n\n* Prove the borrowed key type of BTreeMap lookups",
+          "timestamp": "2026-12-12T01:53:36+09:00",
+          "tree_id": "a483a69ebe1b8677a1f559625b8f2def63a7ae55",
+          "url": "https://github.com/mizchi/zust/commit/677e66ab9c259b77e1b42c2a2b1937a1b8bf28ad"
+        },
+        "date": 1797008718481,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.747,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.329,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.967,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 34.289,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.958,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.732,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.08,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 439.841,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 272.164,
             "unit": "MiB"
           }
         ]
