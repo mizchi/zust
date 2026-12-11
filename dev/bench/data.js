@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797008015086,
+  "lastUpdate": 1797008022875,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -265096,6 +265096,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 271.93,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9b4de167d02713963d30e8530ba4e06b0c568996",
+          "message": "Support wasm32 unreachable and NonNull::add (#1724)\n\n* Lower the wasm32 unreachable intrinsic to a trap\n\n* Add sized pointer arithmetic to NonNull\n\n* Register expected output for the regression fixture",
+          "timestamp": "2026-12-12T01:38:48+09:00",
+          "tree_id": "6da76e37cacbca70643f3a725f8b155f75b9d0a1",
+          "url": "https://github.com/mizchi/zust/commit/9b4de167d02713963d30e8530ba4e06b0c568996"
+        },
+        "date": 1797008021784,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.105,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.54,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.013,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 35.058,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.077,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.682,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.944,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 467.866,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 272.93,
             "unit": "MiB"
           }
         ]
