@@ -1,6 +1,4 @@
 # tests/ui tests zustc passes (rust-lang/rust 1.100.0, 0ef1bc386); bench/rust_ui.py --write-baseline
-compile-fail	coherence/coherence-projection-conflict.rs
-compile-fail	traits/issue-91594.rs
 run-pass	abi/anon-extern-mod.rs
 run-pass	abi/c-stack-as-value.rs
 run-pass	abi/c-stack-returning-int64.rs
@@ -471,10 +469,10 @@ run-pass	associated-types/sized-recursive-type-via-associated-type.rs
 compile-fail	associated-types/suggest-assoc-type-from-bounds.rs
 check-pass	associated-types/supertrait-bound-references-own-associated-type.rs
 compile-fail	associated-types/trait-with-supertraits-needing-sized-self.rs
+compile-fail	associated-types/unconstrained-dyn-assoc-type-lifetime.rs
 compile-fail	associated-types/unconstrained-lifetime-assoc-type.rs
 compile-fail	associated-types/unconstrained-lifetime-in-projection.rs
 check-pass	associated-types/unioned-keys-with-associated-type-23442.rs
-compile-fail	associated-types/unconstrained-dyn-assoc-type-lifetime.rs
 compile-fail	associated-types/unspecified-assoc-type-in-trait-object.rs
 check-pass	associated-types/wf-cycle-2.rs
 check-pass	associated-types/wf-cycle.rs
@@ -927,6 +925,7 @@ check-pass	binop/can-have-side-effects-consider-operands.rs
 run-pass	binop/compound-assign-by-ref.rs
 compile-fail	binop/eq-arr.rs
 compile-fail	binop/eq-vec.rs
+compile-fail	binop/false-binop-caused-by-missing-semi.rs
 compile-fail	binop/function-comparison-errors-59488.rs
 run-pass	binop/infer-rhs-type.rs
 run-pass	binop/issue-25916.rs
@@ -938,6 +937,7 @@ compile-fail	binop/issue-77910-2.rs
 compile-fail	binop/less-than-greater-than.rs
 compile-fail	binop/let-chain-type-issue-147665.rs
 compile-fail	binop/multiply-is-deref-on-rhs.rs
+compile-fail	binop/nested-assignment-may-be-deref.rs
 run-pass	binop/operator-multidispatch.rs
 run-pass	binop/operator-overloading.rs
 compile-fail	binop/shift-various-bad-types.rs
@@ -1478,7 +1478,6 @@ compile-fail	cast/ptr-to-ptr-principalless.rs
 check-pass	cast/ptr-to-ptr-unsized-adt-tail-with-static-region.rs
 compile-fail	cast/ptr-to-trait-obj-add-auto.rs
 check-pass	cast/ptr-to-trait-obj-add-super-auto.rs
-compile-fail	cast/ptr-to-trait-obj-drop-principal.rs
 check-pass	cast/ptr-to-trait-obj-ok.rs
 compile-fail	cast/ptr-to-trait-obj-wrap-upcast.rs
 build-pass	cast/raw-pointer-from-str-comparison.rs
@@ -1872,6 +1871,7 @@ compile-fail	coherence/coherence-overlap-negate-not-use-feature-gate.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-0.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-1.rs
 compile-fail	coherence/coherence-projection-conflict-ty-param.rs
+compile-fail	coherence/coherence-projection-conflict.rs
 check-pass	coherence/coherence-projection-ok-orphan.rs
 check-pass	coherence/coherence-projection-ok.rs
 run-pass	coherence/coherence-rfc447-constrained.rs
@@ -2629,6 +2629,7 @@ check-pass	derives/debug/derive-debug-generic-with-lifetime.rs
 check-pass	derives/debug/derive-debug-newtype-unsized-slice.rs
 run-pass	derives/debug/derive-debug.rs
 compile-fail	derives/debug/derives-span-Debug.rs
+compile-fail	derives/default/derives-span-Default.rs
 run-pass	derives/default/deriving-default-box.rs
 run-pass	derives/default/deriving-default-enum.rs
 compile-fail	derives/derive-assoc-type-not-impl.rs
@@ -2644,7 +2645,6 @@ check-pass	derives/derive-on-drop-type.rs
 compile-fail	derives/derive-on-trait-item-or-impl-item.rs
 check-pass	derives/derive-static-str-field.rs
 run-pass	derives/derive-type-with-reference.rs
-compile-fail	derives/default/derives-span-Default.rs
 check-pass	derives/derive-with-where-bounds.rs
 compile-fail	derives/derived-trait-requires-field-impl.rs
 compile-fail	derives/derives-span-Hash.rs
@@ -2998,6 +2998,7 @@ compile-fail	enum/assoc-fn-call-on-variant.rs
 compile-fail	enum/closure-in-enum-issue-48838.rs
 check-pass	enum/dead-code-associated-function.rs
 compile-fail	enum/enum-and-module-in-same-scope.rs
+compile-fail	enum/enum-discrim-autosizing.rs
 run-pass	enum/enum-discrim-manual-sizing.rs
 check-pass	enum/enum-discrim-range-overflow.rs
 compile-fail	enum/enum-discrim-too-small2.rs
@@ -3313,7 +3314,6 @@ compile-fail	extern/extern-ffi-fn-with-body.rs
 check-pass	extern/extern-fn-pointer-clone-copy.rs
 run-pass	extern/extern-foreign-crate.rs
 compile-fail	extern/extern-macro.rs
-compile-fail	extern/extern-wrong-value-type.rs
 run-pass	extern/extern-mod-abi.rs
 build-pass	extern/extern-no-mangle.rs
 run-pass	extern/extern-prelude-core.rs
@@ -3321,6 +3321,7 @@ run-pass	extern/extern-prelude-std.rs
 run-pass	extern/extern-pub.rs
 check-pass	extern/extern-rust-trait-method.rs
 run-pass	extern/extern-rust.rs
+compile-fail	extern/extern-wrong-value-type.rs
 compile-fail	extern/fictional-abi.rs
 compile-fail	extern/foreign-fn-pattern-error-10877.rs
 compile-fail	extern/function-definition-in-extern-block-75283.rs
@@ -3613,6 +3614,7 @@ compile-fail	for-loop-while/dont-suggest-break-from-unbreakable-loops.rs
 compile-fail	for-loop-while/for-c-in-str.rs
 run-pass	for-loop-while/for-destruct.rs
 compile-fail	for-loop-while/for-else-err.rs
+compile-fail	for-loop-while/for-else-let-else-err.rs
 compile-fail	for-loop-while/for-loop-bogosity.rs
 compile-fail	for-loop-while/for-loop-diagnostic-span.rs
 run-pass	for-loop-while/for-loop-goofiness.rs
@@ -3658,6 +3660,7 @@ run-pass	for-loop-while/loop-scope.rs
 run-pass	for-loop-while/nested-loop-break-unit.rs
 run-pass	for-loop-while/while-cont.rs
 compile-fail	for-loop-while/while-else-err.rs
+compile-fail	for-loop-while/while-else-let-else-err.rs
 run-pass	for-loop-while/while-flow-graph.rs
 run-pass	for-loop-while/while-label.rs
 run-pass	for-loop-while/while-let-2.rs
@@ -4296,6 +4299,7 @@ check-pass	implied-bounds/normalization.rs
 compile-fail	implied-bounds/overflow.rs
 compile-fail	implied-bounds/references-err.rs
 check-pass	implied-bounds/trait-where-clause-implied.rs
+compile-fail	imports/absolute-paths-in-nested-use-groups.rs
 compile-fail	imports/ambiguous-1.rs
 compile-fail	imports/ambiguous-10.rs
 compile-fail	imports/ambiguous-12.rs
@@ -5315,7 +5319,9 @@ compile-fail	loops/loop-break-never-type-mismatch.rs
 check-pass	loops/loop-break-unsize.rs
 compile-fail	loops/loop-break-value-no-repeat.rs
 compile-fail	loops/loop-break-value.rs
+compile-fail	loops/loop-else-break-with-value.rs
 compile-fail	loops/loop-else-err.rs
+compile-fail	loops/loop-else-let-else-err.rs
 compile-fail	loops/loop-if-else-break-issue-123261.rs
 compile-fail	loops/loop-labeled-break-value.rs
 compile-fail	loops/loop-no-implicit-break.rs
@@ -7520,6 +7526,7 @@ compile-fail	privacy/suggest-new-projection-ice.rs
 compile-fail	privacy/trait-object-method-error.rs
 check-pass	privacy/trait_more_private_than_item.rs
 compile-fail	privacy/union-field-privacy-1.rs
+compile-fail	privacy/union-field-privacy-2.rs
 compile-fail	privacy/unreachable-issue-121455.rs
 compile-fail	privacy/unresolved-trait-impl-item.rs
 check-pass	privacy/use-in-impl-scope-12729.rs
@@ -9449,6 +9456,7 @@ check-pass	traits/issue-82830.rs
 compile-fail	traits/issue-87558.rs
 check-pass	traits/issue-90195-2.rs
 check-pass	traits/issue-90195.rs
+compile-fail	traits/issue-91594.rs
 check-pass	traits/issue-92292.rs
 run-pass	traits/issue-9394-inherited-calls.rs
 compile-fail	traits/issue-95898.rs
@@ -9463,8 +9471,8 @@ compile-fail	traits/method-on-unbounded-type-param.rs
 compile-fail	traits/missing-trait-bounds/missing-trait-bound-for-op.rs
 compile-fail	traits/missing-trait-bounds/missing-trait-bounds-for-method-call.rs
 run-pass	traits/monad.rs
-run-pass	traits/multidispatch-conditional-impl-not-considered.rs
 compile-fail	traits/multidispatch-bad.rs
+run-pass	traits/multidispatch-conditional-impl-not-considered.rs
 compile-fail	traits/multidispatch-convert-ambig-dest.rs
 run-pass	traits/multidispatch1.rs
 run-pass	traits/multidispatch2.rs
@@ -9861,6 +9869,7 @@ check-pass	typeck/issue-22375.rs
 compile-fail	typeck/issue-29124.rs
 compile-fail	typeck/issue-31173.rs
 compile-fail	typeck/issue-33575.rs
+compile-fail	typeck/issue-50687-ice-on-borrow.rs
 compile-fail	typeck/issue-53712.rs
 check-pass	typeck/issue-55810-must-typeck-match-pats-before-guards.rs
 compile-fail	typeck/issue-57673-ice-on-deref-of-boxed-trait.rs
@@ -10207,6 +10216,7 @@ check-pass	use/use-keyword.rs
 compile-fail	use/use-meta-mismatch.rs
 compile-fail	use/use-mod/use-mod-2.rs
 compile-fail	use/use-mod/use-mod-3.rs
+compile-fail	use/use-mod/use-mod-4.rs
 check-pass	use/use-mod/use-mod-5.rs
 check-pass	use/use-mod/use-mod-6.rs
 compile-fail	use/use-mod/use-mod.rs

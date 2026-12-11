@@ -177,7 +177,7 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
             check_access(program, address, span.at, true)?;
             Value::Stored(address.pointee)
         }
-        Expr::Assign(place, value) => {
+        Expr::Assign(place, value, _) => {
             // A write can invalidate local values. Report a proven invalid access,
             // then stop following this execution when the write is otherwise valid.
             if evaluate(program, value, bindings, depth + 1)?.is_some() {

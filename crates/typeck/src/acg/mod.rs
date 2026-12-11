@@ -770,6 +770,7 @@ impl<'p> Cx<'p> {
             adt_targs: None,
             try_ok_fallback: false,
             non_exhaustive_match: None,
+            pending_unsafe: None,
             peek_ret: None,
             option_map_hint: None,
             peek_m: 0,
@@ -1107,9 +1108,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     } else {
         cx.body(f, &sig)
     };
-    let r = match (r, cx.non_exhaustive_match.take()) {
-        (Ok(_), Some(e)) => Err(e),
-        (r, _) => r,
+    let r = match (r, cx.non_exhaustive_match.take(), cx.pending_unsafe.take()) {
+        (Ok(_), Some(e), _) | (Ok(_), None, Some(e)) => Err(e),
+        (r, ..) => r,
     };
     // (the types recorded, under the fn's name: lines from its line base, as its errors give them)
     if cx.types_rec {
@@ -1657,7 +1658,7 @@ pub fn expr_start(e: &Expr) -> Sp {
         Expr::Unary(_, x, s) | Expr::Binary(_, x, _, s) | Expr::AssignOp(_, x, _, s) | Expr::MethodCall(x, _, _, _, s) | Expr::Index(x, _, s) if s.start.line == 0 => expr_start(x),
         Expr::Unary(_, _, s) | Expr::Binary(_, _, _, s) | Expr::AssignOp(_, _, _, s) | Expr::MethodCall(_, _, _, _, s) | Expr::Index(_, _, s) | Expr::Macro(_, _, s) => s.start,
         Expr::Field(_, _, s) => s.start,
-        Expr::Call(x, _) | Expr::Cast(x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Assign(x, _) => expr_start(x),
+        Expr::Call(x, _) | Expr::Cast(x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Assign(x, _, _) => expr_start(x),
         Expr::Range(Some(x), _, _) => expr_start(x),
         Expr::Path(_, p) | Expr::Struct(p, _, _) => p.pos,
         Expr::Lit(_, p) => *p,
@@ -1953,6 +1954,9 @@ pub struct Cx<'p> {
     /// body's type check is through, as rustc checks patterns only of a body without type errors (an arm's
     /// `let v: &bool = &42;` is E0308, not the E0004 of the match before it)
     pub non_exhaustive_match: Option<String>,
+    /// The first read of a union field outside `unsafe` (E0133): reported once the body's type check is through, as
+    /// rustc's unsafety check runs only on a body without type errors (`u.c` of a private field is E0616)
+    pub pending_unsafe: Option<String>,
     /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
     /// hint for the parameters only its result names, when the call has no expected type
     pub peek_ret: Option<(u32, Ty)>,
@@ -5284,6 +5288,9 @@ impl Cx<'_> {
                     self.bk.move_mut_next = last && !*semi;
                     // (a statement's value has no expected type: `Box::new(v);` moves a `&mut` place in)
                     self.bk.hint_next = exp.is_none();
+                    if *semi {
+                        self.bk.semi_assign = strip_paren(e) as *const Expr as usize;
+                    }
                     self.bk.hint_ann_next = None;
                     // (the tail of a block that is an unannotated `let`'s initializer: Bk::block_hint. Not a labeled
                     // block's after a `break 'a w` that gave the type the values are coerced to (Bk::block_hint_lbl):
@@ -5306,7 +5313,7 @@ impl Cx<'_> {
                     }
                     if *semi && self.bk_on() {
                         match strip_paren(e) {
-                            Expr::Assign(_, v) => borrowck::direct_ref(self.prog, v, &mut self.bk.direct),
+                            Expr::Assign(_, v, _) => borrowck::direct_ref(self.prog, v, &mut self.bk.direct),
                             // (a method of a local that may hold references: `v.push(&f());`)
                             e @ Expr::MethodCall(r, ..) => {
                                 borrowck::direct_temps(self.prog, e, &mut self.bk.direct);
@@ -6674,7 +6681,7 @@ fn dyn_local_may_change(statements: &[Stmt], name: &str) -> bool {
     }
     fn writes(e: &Expr, name: &str) -> bool {
         match e {
-            Expr::Assign(place, _) | Expr::AssignOp(_, place, _, _)
+            Expr::Assign(place, _, _) | Expr::AssignOp(_, place, _, _)
             | Expr::Ref(true, place) | Expr::RawRef(_, place)
             | Expr::MethodCall(place, ..) if named(place, name) => return true,
             Expr::Let(pat, val) if ref_mut_binding(pat, val, name) => return true,

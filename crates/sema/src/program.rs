@@ -5598,7 +5598,8 @@ impl Program {
             if let [lhs0, rhs] = sg.params.as_slice()
                 && let Some((lhs, by_mut)) = lhs_of(lhs0)
                 && let lhs = &lhs
-                && (lhs.is_int() || lhs.is_float())
+                // (or a bool's, `impl Mul<M> for bool`)
+                && (lhs.is_int() || lhs.is_float() || *lhs == Ty::Bool)
                 && sg.has_self && !sg.is_generic()
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
             {
@@ -10036,7 +10037,7 @@ impl Program {
                     fields[i].1 = typed_lit(ty.wrap(value), Some(ty), span.start);
                 }
                 // Assign a new scalar value to a local, using its type for a compound operation.
-                Stmt::Expr(Expr::Assign(l, r) | Expr::AssignOp(_, l, r, _), _) => {
+                Stmt::Expr(Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _), _) => {
                     let Expr::Path(None, p) = &**l else { return Err("unsupported statement in a const fn".into()) };
                     let Some(name) = (p.segs.len() == 1).then(|| p.segs[0].name.clone()) else {
                         return Err("unsupported statement in a const fn".into());
@@ -16344,6 +16345,7 @@ impl Program {
                 let dit = It::of_ty(dt);
                 let mut env: Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)> = vec![];
                 let needs_env = vs.iter().any(|v| !v.discr_src.is_empty());
+                let mut range_lint = None;
                 for i in 0..vs.len() {
                     let idx = order.as_ref().map_or(i, |order| order[i]);
                     let v = &vs[idx];
@@ -16364,9 +16366,16 @@ impl Program {
                     } else {
                         // A same-enum dependency already has a value in env.
                         let e = crate::parse::parse_expr(&v.discr_src).map_err(|e| format!("{line}:1: {e}"))?;
-                        let x = self.eval_enum_discriminant(&subst_consts(&e, &env), dt).map_err(|e| {
-                            format!("{line}:1: \u{6}discriminant {}\u{6}{e}", v.name)
-                        })?;
+                        let x = match self.eval_enum_discriminant(&subst_consts(&e, &env), dt) {
+                            Ok(x) => x,
+                            // (a literal past the repr type is overflowing_literals, a lint: the discriminants
+                            // are compared first, as values of that type, `0x8000_0000_0000_0000` as `i32` is 0, E0081)
+                            Err(m) if m.contains("literal out of range for") && let Some(x) = lit_int(v.discr_src.trim()) => {
+                                range_lint.get_or_insert(format!("{line}:1: \u{6}discriminant {}\u{6}{m}", v.name));
+                                dit.map_or(x, |it| it.wrap(x))
+                            }
+                            Err(m) => return Err(format!("{line}:1: \u{6}discriminant {}\u{6}{m}", v.name)),
+                        };
                         i64::try_from(x).or_else(|_| u64::try_from(x).map(|u| u as i64)).map_err(|_| format!("{line}:1: discriminant out of range"))?
                     };
                     if needs_env {
@@ -16378,12 +16387,18 @@ impl Program {
                     }
                     discrs[idx] = d;
                 }
-                for (i, d) in discrs.iter().enumerate() {
-                    if discrs[..i].contains(d) {
+                // (as values of the repr type: `#[repr(u8)]`'s `A = 0, B = 256` are both 0)
+                let values: Vec<i128> = discrs.iter().map(|&d| dit.map_or(d as i128, |it| it.wrap(d as i128))).collect();
+                for (i, d) in values.iter().enumerate() {
+                    if values[..i].contains(d) {
                         return Err(format!(
-                            "{line}:1: discriminant value `{d}` assigned more than once"
+                            // (at the `enum` past its attributes, as rustc: `#[repr(i32)]` above it)
+                            "{line}:1: \u{5}\u{5}discriminant value `{d}` assigned more than once"
                         ));
                     }
+                }
+                if let Some(m) = range_lint {
+                    return Err(m);
                 }
                 let repr = self.reprs.get(&self.structs[id as u32 as usize].name).copied();
                 let tag = if let Some(t) = repr {

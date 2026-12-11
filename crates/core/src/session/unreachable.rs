@@ -366,7 +366,7 @@ impl<'a> Walker<'a> {
                 }
                 lhs_ends || rhs_ends
             }
-            Expr::Assign(lhs, rhs) => self.sequence([&**rhs, &**lhs].into_iter(), expr_pos(lhs), "expression"),
+            Expr::Assign(lhs, rhs, _) => self.sequence([&**rhs, &**lhs].into_iter(), expr_pos(lhs), "expression"),
             Expr::Tuple(values) | Expr::Array(values) => self.sequence(values.iter(), expr_pos(expr), "expression"),
             Expr::Repeat(value, _) => self.expr(value),
             Expr::Range(lo, hi, _) => self.sequence(lo.iter().chain(hi).map(Box::as_ref), expr_pos(expr), "expression"),

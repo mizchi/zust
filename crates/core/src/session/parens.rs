@@ -64,7 +64,7 @@ struct Found {
 fn struct_lit(e: &Expr) -> bool {
     match e {
         Expr::Struct(..) => true,
-        Expr::Binary(_, l, r, _) | Expr::AssignOp(_, l, r, _) | Expr::Assign(l, r) => struct_lit(l) || struct_lit(r),
+        Expr::Binary(_, l, r, _) | Expr::AssignOp(_, l, r, _) | Expr::Assign(l, r, _) => struct_lit(l) || struct_lit(r),
         Expr::Range(l, r, _) => l.as_deref().is_some_and(struct_lit) || r.as_deref().is_some_and(struct_lit),
         Expr::Unary(_, x, _) | Expr::Cast(x, _) | Expr::Field(x, ..) | Expr::Index(x, ..) | Expr::Try(x) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::MethodCall(x, ..) | Expr::Call(x, _) | Expr::Let(_, x) => struct_lit(x),
         _ => false,
@@ -75,7 +75,7 @@ fn struct_lit(e: &Expr) -> bool {
 fn ends_with_brace(e: &Expr) -> bool {
     match e {
         Expr::Struct(..) | Expr::Block(..) | Expr::Const(..) | Expr::If(..) | Expr::Match(..) | Expr::Loop(..) | Expr::While(..) | Expr::For(..) | Expr::Macro(..) => true,
-        Expr::Binary(_, _, r, _) | Expr::Unary(_, r, _) | Expr::Ref(_, r) | Expr::RawRef(_, r) | Expr::Assign(_, r) | Expr::AssignOp(_, _, r, _) | Expr::Closure(_, _, _, r, _) | Expr::Range(_, Some(r), _) | Expr::Return(Some(r), _) | Expr::Break(_, Some(r), _) => ends_with_brace(r),
+        Expr::Binary(_, _, r, _) | Expr::Unary(_, r, _) | Expr::Ref(_, r) | Expr::RawRef(_, r) | Expr::Assign(_, r, _) | Expr::AssignOp(_, _, r, _) | Expr::Closure(_, _, _, r, _) | Expr::Range(_, Some(r), _) | Expr::Return(Some(r), _) | Expr::Break(_, Some(r), _) => ends_with_brace(r),
         _ => false,
     }
 }
@@ -116,7 +116,7 @@ fn kept(e: &Expr, at: At) -> bool {
     let mut x = e;
     loop {
         x = match x {
-            Expr::Unary(_, y, _) | Expr::Binary(_, _, y, _) | Expr::AssignOp(_, _, y, _) | Expr::Assign(_, y) | Expr::Ref(_, y) | Expr::RawRef(_, y) => y,
+            Expr::Unary(_, y, _) | Expr::Binary(_, _, y, _) | Expr::AssignOp(_, _, y, _) | Expr::Assign(_, y, _) | Expr::Ref(_, y) | Expr::RawRef(_, y) => y,
             Expr::Return(..) | Expr::Closure(..) | Expr::Macro(..) => return true,
             Expr::Break(_, v, _) => return v.as_deref().is_some_and(|v| matches!(v, Expr::Block(..) | Expr::Const(..) | Expr::Path(..) | Expr::Struct(..))),
             Expr::Range(_, Some(r), _) => return matches!(**r, Expr::Block(..) | Expr::Const(..)),
@@ -188,7 +188,7 @@ fn delims(e: &Expr, out: &mut Found) {
         // (`break 'a ({ .. })`: without them the block would be the loop's label's)
         Expr::Break(l, Some(v), _) if !(l.is_some() && matches!(&**v, Expr::Paren(i) if matches!(**i, Expr::Block(..)))) => check(v, At::Break, out),
         Expr::Index(_, i, _) => check(i, At::Index, out),
-        Expr::Assign(_, r) | Expr::AssignOp(_, _, r, _) => check(r, At::Assigned, out),
+        Expr::Assign(_, r, _) | Expr::AssignOp(_, _, r, _) => check(r, At::Assigned, out),
         Expr::Call(_, args) => args.iter().for_each(|a| check(a, At::FnArg, out)),
         Expr::MethodCall(_, _, _, args, _) => args.iter().for_each(|a| check(a, At::MethodArg, out)),
         Expr::Closure(_, _, None, body, _) => check(body, At::Closure, out),
@@ -221,7 +221,7 @@ fn expr(e: &Expr, out: &mut Found) {
     own(e, out);
     match e {
         Expr::Unary(_, x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Cast(x, _) | Expr::Field(x, ..) | Expr::Let(_, x) | Expr::Closure(_, _, _, x, _) => expr(x, out),
-        Expr::Binary(_, l, r, _) | Expr::Assign(l, r) | Expr::AssignOp(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r) => {
+        Expr::Binary(_, l, r, _) | Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r) => {
             expr(l, out);
             expr(r, out);
         }

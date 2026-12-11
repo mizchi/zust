@@ -4226,7 +4226,7 @@ impl Cx<'_> {
         };
         for e in stmts {
             let (place, g, push) = match strip(e) {
-                Expr::Assign(l, r) => match param(r) {
+                Expr::Assign(l, r, _) => match param(r) {
                     Some(g) => (&**l, g, false),
                     None => continue,
                 },

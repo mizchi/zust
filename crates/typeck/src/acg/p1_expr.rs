@@ -2022,8 +2022,8 @@ impl Cx<'_> {
                 if let Expr::Field(b, _, sp) = e {
                     if self.unsafe_ok == 0 && sp.start.line != 0 {
                         if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
-                            if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
-                                return err(sp.start, "access to union field is unsafe and requires unsafe block (E0133)");
+                            if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) && self.pending_unsafe.is_none() {
+                                self.pending_unsafe = Some(self.at(sp.start, "access to union field is unsafe and requires unsafe block (E0133)".into()));
                             }
                         }
                     }
@@ -2285,7 +2285,7 @@ impl Cx<'_> {
             }
             Expr::Binary(..) => self.binary(e, expected, false),
             Expr::AssignOp(_, left, _, _) => self.assign_op(e, left, expected, false),
-            Expr::Assign(left, right) => {
+            Expr::Assign(left, right, asp) => {
                 if let Some(m) = self.prog.any_immutable_static.then(|| self.immutable_static(left)).flatten() {
                     return err(expr_start(left), m);
                 }
@@ -2338,7 +2338,22 @@ impl Cx<'_> {
                 let p = self.place(left);
                 self.bk.place_mut = pm;
                 self.bk.place_depth -= 1;
-                let p = p?;
+                let p = match p {
+                    // (not a place, `foo() * x = 0` of a missing `;`: rustc types the left side first (E0369 at the
+                    // `*` of `true * x`), then E0070 at the `=`)
+                    Err(m) if m.ends_with(": expression is not assignable") && asp.at.line > 0 => {
+                        // (but not a `*` that starts a line of a statement, `foo()\n*x = 0;`: rustc takes it for a
+                        // missing `;` and gives only the E0070)
+                        let missing_semi = self.bk.semi_assign == e as *const Expr as usize
+                            && matches!(strip_paren(left), Expr::Binary(op, l, r, sp) if op == "*" && is_place_expr(r)
+                                && (expr_start(l).line < sp.at.line || sp.at.line < expr_start(r).line));
+                        if !missing_semi {
+                            self.expr(left, None)?;
+                        }
+                        return Err(self.at(asp.at, "invalid left-hand side of assignment (E0070)".into()));
+                    }
+                    p => p?,
+                };
                 // (the right side is evaluated first: `*{ drop(x); &mut *y } = S { ..*x }`)
                 let lhs_evs = if self.b.live_block() == blk0 && blk0.is_some() { self.bk.evs.split_off(ev0) } else { vec![] };
                 let t = p.ty();
@@ -5252,7 +5267,7 @@ impl Cx<'_> {
         // is one, `&mut r` / `r = ..`, E0596 / E0594 as for any binding not declared `mut`)
         let owned = |l: &Expr| self.bk_rooted_at_pub(strip_paren(l), n).is_some_and(|(p, t)| p.owned_len_pub() == p.proj.len() && (p.proj.is_empty() || !matches!(t, Some(Ty::Ref(..)))));
         match e {
-            Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) => {
+            Expr::Assign(l, _, _) | Expr::AssignOp(_, l, _, _) => {
                 // Keep the index projection so autoderef distinguishes assigning
                 // an owned element from writing through a captured reference.
                 let writes_owned = if matches!(strip_paren(l), Expr::Index(..)) {
@@ -5358,7 +5373,7 @@ impl Cx<'_> {
     fn fn_mutation(&self, e: &Expr, caps: &[String]) -> Option<(Sp, String, bool)> {
         let hit = |l: &Expr| borrowck::root_local(strip_paren(l)).filter(|n| caps.iter().any(|c| c == n)).map(|n| n.to_string());
         match e {
-            Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) => {
+            Expr::Assign(l, _, _) | Expr::AssignOp(_, l, _, _) => {
                 if let Some(n) = hit(l) {
                     return Some((borrowck::pos(e), n, true));
                 }

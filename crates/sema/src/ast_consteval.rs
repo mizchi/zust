@@ -1653,7 +1653,7 @@ fn const_builder_record(prog: &Program, e: &Expr, depth: u32) -> Option<R<Expr>>
         _ => None,
     };
     let assignments: Vec<(String, Option<String>, Expr)> = statements.iter().map(|statement| match statement {
-        Stmt::Expr(Expr::Assign(place, value), _) => Some((field_of_self(place)?, None, (**value).clone())),
+        Stmt::Expr(Expr::Assign(place, value, _), _) => Some((field_of_self(place)?, None, (**value).clone())),
         Stmt::Expr(Expr::AssignOp(op, place, value, _), _) => Some((field_of_self(place)?, Some(op.clone()), (**value).clone())),
         _ => None,
     }).collect::<Option<_>>()?;
@@ -3108,8 +3108,8 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 let t = match e {
                     // (a shift's count does not take the type of what it shifts: `x <<= n`)
                     Expr::AssignOp(op, ..) if op == "<<" || op == ">>" => None,
-                    Expr::Assign(_, rhs) | Expr::AssignOp(_, _, rhs, _) if names(rhs, name) && sh.iter().any(|s| s.0.is_empty()) => Some(Err(())),
-                    Expr::Assign(l, rhs) | Expr::AssignOp(_, l, rhs, _) if names(rhs, name) => {
+                    Expr::Assign(_, rhs, _) | Expr::AssignOp(_, _, rhs, _) if names(rhs, name) && sh.iter().any(|s| s.0.is_empty()) => Some(Err(())),
+                    Expr::Assign(l, rhs, _) | Expr::AssignOp(_, l, rhs, _) if names(rhs, name) => {
                         let local = match &**l {
                             Expr::Index(a, _, _) => match &**a {
                                 Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
@@ -3313,7 +3313,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 Stmt::Expr(Expr::Macro(p, _, _), _) if p.segs.last().is_some_and(|s| s.name == "panic") => {
                     return Err("evaluation of constant value failed: panicked (E0080)".to_string());
                 }
-                Stmt::Expr(Expr::Assign(l, rhs), _) | Stmt::Expr(Expr::AssignOp(_, l, rhs, _), _) => {
+                Stmt::Expr(Expr::Assign(l, rhs, _), _) | Stmt::Expr(Expr::AssignOp(_, l, rhs, _), _) => {
                     let rhs = match st {
                         Stmt::Expr(Expr::AssignOp(op, ..), _) => Expr::Binary(op.clone(), l.clone(), rhs.clone(), Default::default()),
                         _ => (**rhs).clone(),

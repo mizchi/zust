@@ -712,7 +712,7 @@ pub enum Expr {
     Path(Option<Box<Ty>>, Path),
     Unary(String, Box<Expr>, Span),
     Binary(String, Box<Expr>, Box<Expr>, Span),
-    Assign(Box<Expr>, Box<Expr>),
+    Assign(Box<Expr>, Box<Expr>, Span),
     AssignOp(String, Box<Expr>, Box<Expr>, Span),
     Call(Box<Expr>, Vec<Expr>),
     MethodCall(Box<Expr>, String, Vec<GArg>, Vec<Expr>, Span),
@@ -766,7 +766,7 @@ pub fn expr_pos(e: &Expr) -> Pos {
         Expr::Path(_, pa) | Expr::Struct(pa, ..) => pa.pos,
         Expr::Unary(_, x, s) | Expr::Binary(_, x, _, s) | Expr::AssignOp(_, x, _, s) | Expr::MethodCall(x, _, _, _, s) | Expr::Index(x, _, s) | Expr::Field(x, _, s) => first(s, x),
         Expr::Macro(_, _, s) => s.start,
-        Expr::Call(x, _) | Expr::Cast(x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Assign(x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Repeat(x, _) => expr_pos(x),
+        Expr::Call(x, _) | Expr::Cast(x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Assign(x, _, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Repeat(x, _) => expr_pos(x),
         Expr::Let(_, x) | Expr::Match(x, _) | Expr::If(x, ..) | Expr::While(_, x, _) | Expr::For(_, _, x, _) | Expr::Range(Some(x), ..) => expr_pos(x),
         Expr::Tuple(xs) | Expr::Array(xs) => xs.first().map(expr_pos).unwrap_or_default(),
         // (a block's: its first statement's)
@@ -1105,7 +1105,7 @@ pub fn bad_num_suffix(text: &str) -> Option<&str> {
 
 /// `(a, b) = e;` / `[a, _] = e;` (destructuring assignment): `{ let (t0, t1) = e; a = t0; b = t1; }` (the right side
 /// first, then the places in order).
-fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) -> R<Expr> {
+fn destructure_assign(l: &Expr, r: &Expr, at: Pos, eq: Pos, struct_rests: &mut Vec<Pos>) -> R<Expr> {
     fn error(e: &Expr, fallback: Pos, msg: &str) -> String {
         let pos = expr_pos(e);
         let pos = if pos.line == 0 { fallback } else { pos };
@@ -1113,26 +1113,26 @@ fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) 
     }
 
     fn elements(
-        values: &[Expr], kind: &str, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos,
+        values: &[Expr], kind: &str, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos, eq: Pos,
         struct_rests: &mut Vec<Pos>,
     ) -> R<Vec<Pat>> {
         if values.iter().filter(|value| matches!(value, Expr::Range(None, None, false))).count() > 1 {
             return Err(format!("{}:{}: `..` can only be used once per {kind} pattern", at.line, at.col + 1));
         }
-        values.iter().map(|value| pat(value, n, assigns, at, struct_rests)).collect()
+        values.iter().map(|value| pat(value, n, assigns, at, eq, struct_rests)).collect()
     }
 
     fn pat(
-        l: &Expr, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos, struct_rests: &mut Vec<Pos>,
+        l: &Expr, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos, eq: Pos, struct_rests: &mut Vec<Pos>,
     ) -> R<Pat> {
         Ok(match l {
-            Expr::Tuple(values) => Pat::Tuple(elements(values, "tuple", n, assigns, at, struct_rests)?),
-            Expr::Array(values) => Pat::Slice(elements(values, "slice", n, assigns, at, struct_rests)?),
+            Expr::Tuple(values) => Pat::Tuple(elements(values, "tuple", n, assigns, at, eq, struct_rests)?),
+            Expr::Array(values) => Pat::Slice(elements(values, "slice", n, assigns, at, eq, struct_rests)?),
             Expr::Call(callee, args) => {
                 let Expr::Path(None, path) = &**callee else {
-                    return Err(error(l, at, "invalid left-hand side of assignment (E0070)"));
+                    return Err(format!("{}:{}: invalid left-hand side of assignment (E0070)", eq.line, eq.col + 1));
                 };
-                Pat::TupleStruct(path.clone(), elements(args, "tuple struct", n, assigns, at, struct_rests)?)
+                Pat::TupleStruct(path.clone(), elements(args, "tuple struct", n, assigns, at, eq, struct_rests)?)
             }
             Expr::Struct(path, fields, base) => {
                 let rest = match base.as_deref() {
@@ -1143,15 +1143,15 @@ fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) 
                     Some(_) => return Err(error(l, at, "functional record updates are not allowed in destructuring assignments")),
                     None => false,
                 };
-                let fields = fields.iter().map(|(name, value)| Ok((name.clone(), pat(value, n, assigns, at, struct_rests)?)))
+                let fields = fields.iter().map(|(name, value)| Ok((name.clone(), pat(value, n, assigns, at, eq, struct_rests)?)))
                     .collect::<R<Vec<_>>>()?;
                 Pat::Struct(path.clone(), fields, rest)
             }
             Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_" => Pat::Wild,
             Expr::Range(None, None, false) => Pat::Rest,
-            Expr::Range(..) => return Err(error(l, at, "invalid left-hand side of assignment (E0070)")),
+            Expr::Range(..) => return Err(format!("{}:{}: invalid left-hand side of assignment (E0070)", eq.line, eq.col + 1)),
             Expr::Paren(x) if matches!(&**x, Expr::Range(None, None, false)) => Pat::Tuple(vec![Pat::Rest]),
-            Expr::Paren(x) => return pat(x, n, assigns, at, struct_rests),
+            Expr::Paren(x) => return pat(x, n, assigns, at, eq, struct_rests),
             e => {
                 let t = format!("__exr_da{}_{}", at.line, *n);
                 *n += 1;
@@ -1163,11 +1163,11 @@ fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) 
 
     let mut n = 0;
     let mut assigns = vec![];
-    let p = pat(l, &mut n, &mut assigns, at, struct_rests)?;
+    let p = pat(l, &mut n, &mut assigns, at, eq, struct_rests)?;
     let mut stmts = vec![Stmt::Let(p, None, Some(r.clone()), None, at)];
     for (place, t) in assigns {
         let v = Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: t.clone(), args: Vec::new(), fn_args: None, text: t }], pos: at });
-        stmts.push(Stmt::Expr(Expr::Assign(Box::new(place), Box::new(v)), true));
+        stmts.push(Stmt::Expr(Expr::Assign(Box::new(place), Box::new(v), Span { start: at, at: eq }), true));
     }
     Ok(Expr::Block(None, false, Block { stmts, spos: Spos::assignment(0) }))
 }
@@ -3033,6 +3033,7 @@ impl Parser<'_> {
         }
         let joint = t.joint;
         if t.text == "=" && !(joint && (self.punct_at(1, "=") || self.punct_at(1, ">"))) {
+            let eq = self.pos();
             self.i += 1;
             let r = self.assign_expr(ss)?;
             // (`_ = e;` too: `{ let _ = e; }`)
@@ -3048,14 +3049,14 @@ impl Parser<'_> {
                 _ => false,
             };
             if destructuring && (self.parens.is_none() || !self.struct_rests.is_empty()) {
-                let e = destructure_assign(&l, &r, start, &mut self.struct_rests)?;
+                let e = destructure_assign(&l, &r, start, eq, &mut self.struct_rests)?;
                 // The parentheses lint needs the written assignment and its original operands.
                 if self.parens.is_none() {
                     // (in parentheses: an assignment, not a block, so a statement of it still needs its `;`)
                     return Ok(Expr::Paren(Box::new(e)));
                 }
             }
-            return Ok(Expr::Assign(Box::new(l), Box::new(r)));
+            return Ok(Expr::Assign(Box::new(l), Box::new(r), Span { start, at: eq }));
         }
         if !joint {
             return Ok(l);
@@ -3651,11 +3652,15 @@ impl Parser<'_> {
                 }
                 let l = self.label();
                 if self.eat_ident("loop") {
-                    return Ok(Expr::Loop(l, self.block()?));
+                    let b = self.block()?;
+                    self.loop_else("loop")?;
+                    return Ok(Expr::Loop(l, b));
                 }
                 if self.eat_ident("while") {
                     let c = self.cond()?;
-                    return Ok(Expr::While(l, Box::new(c), self.block()?));
+                    let b = self.block()?;
+                    self.loop_else("while")?;
+                    return Ok(Expr::While(l, Box::new(c), b));
                 }
                 if self.eat_ident("for") {
                     return self.for_rest(l);
@@ -3839,11 +3844,15 @@ impl Parser<'_> {
             "while" => {
                 self.i += 1;
                 let c = self.cond()?;
-                return Ok(Expr::While(None, Box::new(c), self.block()?));
+                let b = self.block()?;
+                self.loop_else("while")?;
+                return Ok(Expr::While(None, Box::new(c), b));
             }
             "loop" => {
                 self.i += 1;
-                return Ok(Expr::Loop(None, self.block()?));
+                let b = self.block()?;
+                self.loop_else("loop")?;
+                return Ok(Expr::Loop(None, b));
             }
             "for" => {
                 self.i += 1;
@@ -3931,7 +3940,16 @@ impl Parser<'_> {
             return Err(m);
         }
         let b = self.block()?;
+        self.loop_else("for")?;
         Ok(Expr::For(l, Box::new(p), Box::new(e), b))
+    }
+
+    /// `for x in y {} else {}`: rustc's parser error at the `else`
+    fn loop_else(&self, kw: &str) -> R<()> {
+        if self.is_ident("else") {
+            return Err(self.err_plain(&format!("`{kw}...else` loops are not supported")));
+        }
+        Ok(())
     }
 
     fn path_expr(&mut self, ss: bool) -> R<Expr> {
@@ -4239,8 +4257,9 @@ impl Parser<'_> {
     #[inline(never)]
     fn place_assign(&mut self, e: Expr, start: Pos) -> R<Expr> {
         if self.is_punct("=") && !self.punct_at(0, "==") && !self.punct_at(0, "=>") {
+            let eq = self.pos();
             self.i += 1;
-            return Ok(Expr::Assign(Box::new(e), Box::new(self.expr(true)?)));
+            return Ok(Expr::Assign(Box::new(e), Box::new(self.expr(true)?), Span { start, at: eq }));
         }
         if let Some(op) = ["<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|="].iter().find(|op| self.punct_at(0, op)) {
             let at = self.pos();
@@ -5784,7 +5803,7 @@ impl Counts {
                 self.expr(l);
                 self.expr(r);
             }
-            Expr::Assign(l, r) => {
+            Expr::Assign(l, r, _) => {
                 self.expr(l);
                 self.expr(r);
             }

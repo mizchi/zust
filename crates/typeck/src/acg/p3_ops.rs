@@ -423,7 +423,7 @@ impl Cx<'_> {
         }
         let left_ty = self.peek(left);
         if !assign && !self.prog.primitive_binary_operators.is_empty()
-            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float())
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool)
             && let Some(rhs) = self.peek(right)
             && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
         {
@@ -1617,6 +1617,18 @@ impl Cx<'_> {
                 _ => self.b.ins().uextend(types::I32, r),
             };
             return Ok(if op == "+" { self.b.ins().iadd(l, r32) } else { self.b.ins().isub(l, r32) });
+        }
+        // (`true * x`: bool has no arithmetic, E0369 at the operator whatever the right side is; with operators the
+        // program implements for bool, `impl Mul<M> for bool`, a right side of another type is E0308 at it against the
+        // one impl's, or E0277 at the operator among two or more, as rustc has it)
+        if let (Ty::Bool, "+" | "-" | "*" | "/" | "%", Expr::Binary(_, _, right, sp)) = (lt, op, b_expr) {
+            let impls = || self.prog.primitive_binary_operators.iter().filter(|&&(l, _, o, _)| l == Ty::Bool && o == op);
+            match (impls().next(), impls().nth(1)) {
+                (None, _) => return Err(self.at(sp.at, self.cannot_op(op, lt, right))),
+                _ if impls().any(|&(_, r, _, _)| r == rt) => {}
+                (Some(&(_, want, _, _)), None) => self.same(expr_start(right), rt, want)?,
+                _ => return Err(self.at(sp.at, self.cannot_op(op, lt, right).replace("(E0369)", "(E0277)"))),
+            }
         }
         self.same(SP, rt, lt)?;
         if lt.is_float() {

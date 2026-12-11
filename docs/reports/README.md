@@ -237,3 +237,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-10 | [Region (lifetime) checking, part 129: false errors before the reported line, `?` operands with no output type, and projections of traits nothing implements](2026-12-10-04-region-check-129.md) |
 | 2026-12-10 | [Region (lifetime) checking, part 130: `impl Trait` in a fn's bounds, variants through generic aliases, and destructuring `let`s without an initializer](2026-12-10-05-region-check-130.md) |
 | 2026-12-10 | [Region (lifetime) checking, part 131: program types named like the prelude's, ranges as values, inferred array lengths, struct pattern fields, and float range patterns](2026-12-10-06-region-check-131.md) |
+| 2026-12-11 | [Region (lifetime) checking, part 132: invalid left-hand sides of assignments, loops with an `else`, `self` and the crate root in use paths, `#![no_main]`, union field reads, and enum discriminants of a repr type](2026-12-11-01-region-check-132.md) |

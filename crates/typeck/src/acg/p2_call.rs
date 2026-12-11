@@ -14098,7 +14098,7 @@ fn closure_stores(e: &Expr, p: &str, params: &[&str], out: &mut Vec<String>, dep
                 closure_stores(x, p, params, out, depth + 1);
             }
         }
-        Expr::Assign(l, r) => {
+        Expr::Assign(l, r, _) => {
             if is_p(r) {
                 if let Some(n) = root(l) {
                     add(n);

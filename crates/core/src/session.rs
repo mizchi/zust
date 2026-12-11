@@ -1553,7 +1553,8 @@ impl Session {
         }
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
-        let modules = src0.contains("mod ") || self.edition() < 2018 && src0.contains("use ") || src0.contains("::*");
+        // (or a `use` through the crate root with no module, `use crate::foo::self;`: E0432)
+        let modules = src0.contains("mod ") || self.edition() < 2018 && src0.contains("use ") || src0.contains("::*") || src0.contains("use crate::");
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
         let aliased_modules = standalone && !modules && src0.contains("use") && src0.match_indices("self").any(|(at, name)| {
             crate::cfg::trim_trivia(&src0[at + name.len()..]).strip_prefix("as").is_some_and(|tail| {
@@ -2985,7 +2986,14 @@ impl Session {
             }
         }
         unsafe_impls(&src, &items[..user_src])?;
-        let need_main = self.ctx.lib.is_none() && !lib_attr && !archive;
+        // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
+        // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
+        // dependency's on lines past the crate's own)
+        let no_main_attr = src.contains("no_main") && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
+            (own_lines == 0 || src[..at].matches('\n').count() < own_lines)
+                && crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).is_empty())
+        });
+        let need_main = self.ctx.lib.is_none() && !lib_attr && !archive && !no_main_attr;
         // Lint attributes can affect evaluation of literals in array lengths during layout.
         let lint_start = if item_attrs { 0 } else { own_end };
         let lint_src = &src[lint_start..];
@@ -8858,6 +8866,9 @@ fn private_path(
     // (in each module, the names its imports and `extern crate`s bind (`as` names too), and whether something else
     // could define a name there: a glob import, an item-level macro, an `extern` block, a `macro`)
     let mut binds: Vec<FxSet<&[u8]>> = vec![];
+    // (in each module, the names only one `use ..::self` / `use ..::{self}` binds and nothing else: that import's own
+    // module path is not reached through itself, `use crate::foo::self;` with no `foo` is E0432)
+    let mut self_only: Vec<FxSet<&[u8]>> = vec![];
     let mut open_ended: Vec<bool> = vec![];
     // (for E0659: each module's imports, whether a macro or an `extern` block may define names in it, and where a
     // module-level `use` item's imports start in its module's list: by the `use` token)
@@ -8880,6 +8891,7 @@ fn private_path(
         let (mut its, mut sk): (Vec<PItem>, Vec<(usize, usize)>) = (vec![], vec![]);
         let (mut bn, mut ended): (FxSet<&[u8]>, bool) = (FxSet::default(), false);
         let (mut im, mut opq): (Vec<PImport>, bool) = (vec![], false);
+        let (mut so, mut bn_other): (FxSet<&[u8]>, FxSet<&[u8]>) = (FxSet::default(), FxSet::default());
         // (the crate root of 2015 has the injected `std` / `core`; the `extern crate` items the configuring blanked
         // bind their names, here taken as bound in every module)
         if m == 0 && injected {
@@ -8974,6 +8986,11 @@ fn private_path(
                         if let Some(&last) = l.last() {
                             bound.insert(t(last));
                             if g != 2 {
+                                if g == 1 && !bn.contains(t(last)) {
+                                    so.insert(t(last));
+                                } else {
+                                    so.remove(t(last));
+                                }
                                 bn.insert(t(last));
                             }
                         }
@@ -8984,14 +9001,17 @@ fn private_path(
                     for x in k..end.min(hi) {
                         if t(x) == b"as" && is_id(x + 1) {
                             bn.insert(t(raw(x + 1)));
+                            bn_other.insert(t(raw(x + 1)));
                         }
                     }
                 }
                 // (`extern crate a;` / `extern crate a as b;`)
                 b"extern" if t(k + 1) == b"crate" && is_id(k + 2) => {
                     bn.insert(t(raw(k + 2)));
+                    bn_other.insert(t(raw(k + 2)));
                     if t(k + 3) == b"as" && is_id(k + 4) {
                         bn.insert(t(raw(k + 4)));
+                        bn_other.insert(t(raw(k + 4)));
                     }
                 }
                 // (an `extern` block's items, a `macro`: not read)
@@ -9044,7 +9064,10 @@ fn private_path(
         }
         items.push(its);
         skips.push(sk);
+        // (a name an `as` or an `extern crate` binds too is not the `self` import's only)
+        so.retain(|n| !bn_other.contains(n));
         binds.push(bn);
+        self_only.push(so);
         open_ended.push(ended);
         imps.push(im);
         opaque.push(opq);
@@ -9133,7 +9156,9 @@ fn private_path(
             // (a `use` path from a module of the program: past the first segment of a relative path, which may name
             // another crate)
             let anchored = in_use && (i > 0 || from_root);
-            if defs.is_empty() && anchored && closed(cur, name) {
+            // (`use crate::foo::self;`: the `foo` only this import binds is not there to reach)
+            let own_self = glob == 1 && i + 1 == segs.len() && cur == m && !unknown_mods && !open_ended[cur] && self_only[cur].contains(name);
+            if defs.is_empty() && anchored && (closed(cur, name) || own_self) {
                 return Some(unresolved(segs, i));
             }
             // (a name defined here or nowhere: what an import or a macro brings is not followed)
@@ -9571,6 +9596,20 @@ fn private_path(
                 });
                 let mut empty = Vec::new();
                 let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, check_unused.then_some(&mut empty));
+                // (`use foo::{::bar}`: the crate root past the start of the path, where the tree's reading stops; not in a
+                // group without a prefix, `use {::{}};`, where it starts the path)
+                let prefixed = |x: usize| {
+                    let mut depth = 0i32;
+                    (j..x).rev().any(|k| match t(k) {
+                        b"}" => { depth += 1; false }
+                        b"{" if depth > 0 => { depth -= 1; false }
+                        b"{" => k >= j + 2 && t(k - 1) == b":" && t(k - 2) == b":",
+                        _ => false,
+                    })
+                };
+                if let Some(x) = (j..end).find(|&x| t(x) == b":" && t(x + 1) == b":" && matches!(t(x.wrapping_sub(1)), b"{" | b",") && prefixed(x)) {
+                    keep(Some((x, "the crate root in paths can only be used in start position (E0433)".to_string())));
+                }
                 if !lead || injected {
                     for UseLeaf { segs: l, glob: g, .. } in leaves.iter().filter(|leaf| !leaf.segs.is_empty()) {
                         keep(check(m, l, injected, true, *g));
@@ -11827,12 +11866,26 @@ fn duplicate_import(src0: &str, split: &str, items: &[SrcItem]) -> Option<String
                 None => ("", vec![body]),
             };
             for e in list {
+                // (`use foo::{::bar, super::bar}`: a crate root, `super`, `crate` or a leading `self` past the start of
+                // the path is E0433 (private_path), no name. Past the comments between the entries)
+                let not_start = |e: &str| e.starts_with("::") || e.starts_with("self::") || e.split("::").any(|s| matches!(s.trim(), "super" | "crate"));
+                if !prefix.is_empty()
+                    && (not_start(e) || e.contains("//") && not_start(e.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join(" ").trim()))
+                {
+                    continue;
+                }
                 let (path, alias) = match e.split_once(" as ") {
                     Some((p, a)) => (p.trim(), Some(a.trim())),
                     None => (e.trim(), None),
                 };
-                // (`use a::{self}` names `a`)
-                let last = if path == "self" { prefix.trim_end_matches("::").rsplit("::").next().unwrap_or("") } else { path.rsplit("::").next().unwrap_or(path) };
+                // (`use a::{self}` names `a`, and so does `use a::self`)
+                let last = if path == "self" {
+                    prefix.trim_end_matches("::").rsplit("::").next().unwrap_or("")
+                } else if let Some(p) = path.strip_suffix("::self") {
+                    p.rsplit("::").next().unwrap_or(p)
+                } else {
+                    path.rsplit("::").next().unwrap_or(path)
+                };
                 let n = alias.unwrap_or(last);
                 if !n.is_empty() && n != "_" && n != "*" && !path.ends_with('*') {
                     names.push((n, true));
@@ -18515,7 +18568,7 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
 
     fn walk(prog: &Program, owner: &ConstDef, expr: &Expr) -> Walk {
         match expr {
-            Expr::Assign(place, value) => {
+            Expr::Assign(place, value, _) => {
                 walk(prog, owner, value)?;
                 write(prog, owner, place, storage(prog, place))
             }

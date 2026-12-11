@@ -4849,7 +4849,7 @@ fn guard_mut_use(e: &Expr, names: &[String]) -> Option<(crate::parse::Pos, Strin
         }
     };
     match e {
-        Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) if matches!(strip_paren(l), Expr::Unary(op, ..) if op == "*") => {
+        Expr::Assign(l, _, _) | Expr::AssignOp(_, l, _, _) if matches!(strip_paren(l), Expr::Unary(op, ..) if op == "*") => {
             if let Some(n) = named(l) {
                 return Some((borrowck::pos(e), n, true));
             }
