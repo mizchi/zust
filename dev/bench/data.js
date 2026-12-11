@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797011181013,
+  "lastUpdate": 1797011192062,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -432346,6 +432346,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/33ab27c72d7b87c6924ed677bc2c3e58c44df948"
         },
         "date": 1797010557634,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6414,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "06c37db6e85fa831bbbbeab61ec370dfcc2890e0",
+          "message": "Use explicit Clone impls for boxed trait objects (#1729)\n\n* Use explicit Clone impls for boxed trait objects\n\n* Disambiguate trait impl symbols by their dynamic receiver type",
+          "timestamp": "2026-12-12T02:32:48+09:00",
+          "tree_id": "38461bb6b0fd86828d32b138dcd4006c3af8afb7",
+          "url": "https://github.com/mizchi/zust/commit/06c37db6e85fa831bbbbeab61ec370dfcc2890e0"
+        },
+        "date": 1797011191003,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
