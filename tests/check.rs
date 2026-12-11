@@ -5376,6 +5376,22 @@ fn trait_solver_checks_associated_types_of_the_selected_impl() {
 }
 
 #[test]
+fn trait_objects_require_arguments_for_defaults_that_name_self() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "trait Value { type Output; }\ntrait Plain<T = Self> {}\ntrait Projected<T = u8, U = <Self as Value>::Output> {}\ntrait Defaulted<T = u8> {}\n";
+    for (object, parameter) in [("Plain", "T"), ("Projected<u16>", "U")] {
+        let source = format!("{declarations}type Object = dyn {object};\nfn main() {{}}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(&format!("the type parameter `{parameter}` must be explicitly specified")), "{diagnostics:?}");
+    }
+    let source = format!("{declarations}type PlainObject = dyn Plain<u8>;\ntype ProjectedObject = dyn Projected<u8, u16>;\ntype DefaultObject = dyn Defaulted;\nfn main() {{}}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn trait_solver_checks_associated_bounds_of_object_type_arguments() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "trait Setup { type From: Copy; }\n\

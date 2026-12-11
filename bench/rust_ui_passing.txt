@@ -2922,6 +2922,7 @@ compile-fail	dyn-compatibility/associated-consts.rs
 check-pass	dyn-compatibility/associated_type_bound_mentions_self.rs
 compile-fail	dyn-compatibility/bounds.rs
 check-pass	dyn-compatibility/by-value-self.rs
+compile-fail	dyn-compatibility/default-param-self-projection.rs
 compile-fail	dyn-compatibility/dyn-compatible-trait-implementation-20939.rs
 compile-fail	dyn-compatibility/dyn-incompat-const-slice.rs
 compile-fail	dyn-compatibility/dyn-incompatible-supertrait.rs
@@ -3138,6 +3139,7 @@ compile-fail	error-codes/E0381-duplicated-label.rs
 compile-fail	error-codes/E0389.rs
 compile-fail	error-codes/E0390.rs
 compile-fail	error-codes/E0392.rs
+compile-fail	error-codes/E0393.rs
 compile-fail	error-codes/E0401.rs
 compile-fail	error-codes/E0403.rs
 compile-fail	error-codes/E0404.rs
@@ -9770,6 +9772,7 @@ compile-fail	type/type-error-break-tail.rs
 compile-fail	type/type-mismatch-multiple.rs
 compile-fail	type/type-mismatch.rs
 compile-fail	type/type-parameter-defaults-referencing-Self-ppaux.rs
+compile-fail	type/type-parameter-defaults-referencing-Self.rs
 compile-fail	type/type-parameter-names.rs
 compile-fail	type/type-params-in-different-spaces-1.rs
 compile-fail	type/type-params-in-different-spaces-3.rs
