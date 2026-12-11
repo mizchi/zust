@@ -10836,11 +10836,18 @@ impl Program {
         }).map(|(record, _)| record)
     }
 
-    /// Bind a non-generic record argument as an evaluated value in the callee's environment.
+    /// Bind a concrete record argument as an evaluated value in the callee's environment.
     fn const_record_argument(&self, declared: &str, arg: &crate::parse::Expr, depth: u32) -> Option<R<crate::parse::Expr>> {
-        let id = self.struct_index.get(declared).copied().or_else(|| self.alias_adt(declared))?;
+        let ty = if let Some(&id) = self.struct_index.get(declared) {
+            Ty::Struct(id)
+        } else if self.aliases.contains_key(declared) {
+            self.resolve(&TySyn::Named(declared.to_owned())).ok()?
+        } else {
+            return None;
+        };
+        let Ty::Struct(id) = ty else { return None };
         let definition = &self.structs[id as usize];
-        if definition.is_enum || !definition.generics.is_empty() {
+        if definition.is_enum || (!definition.generics.is_empty() && definition.args.is_empty()) || self.has_param(ty) {
             return None;
         }
         Some((|| {
