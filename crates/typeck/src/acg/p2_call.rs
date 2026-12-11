@@ -6528,6 +6528,32 @@ impl Cx<'_> {
                     return r;
                 }
             }
+            // A shared method of a string-reference impl can reborrow `&mut &str` as `&&str`.
+            // For a dot call, the dereferenced receiver by value comes before that shared autoref.
+            if let Ty::Ref(true, inner @ Ty::Ref(_, Ty::Str)) = t
+                && let Some(first) = lookup("__ref_")
+            {
+                let name = &self.prog.names[first as usize];
+                let group = self.prog.overloads.get(name).map(Vec::as_slice).unwrap_or(std::slice::from_ref(&first));
+                let visible = |id: u32| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.has_self && sig.self_ty == Some(*inner) && sig.impl_trait.as_deref().is_some_and(|tr| {
+                        let tr = tr.split('<').next().unwrap_or(tr).trim();
+                        named.as_deref().map_or_else(|| !self.prog.ref_trait_hidden(tr), |named| named == tr)
+                    })
+                };
+                for (receiver, autoref) in [(*inner, None), (Ty::Ref(false, inner), Some(false))] {
+                    if autoref.is_none() && named.is_some() {
+                        continue;
+                    }
+                    let mut candidates = group.iter().copied().filter(|&id| self_is(id, receiver) && visible(id));
+                    let Some(id) = candidates.next() else { continue };
+                    if candidates.next().is_some() {
+                        return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                    }
+                    return self.ref_impl_call(recv, id, 1, autoref, gargs, margs, expected, *msp).map(Some);
+                }
+            }
         }
         // (a receiver under more references than that: the probe's steps deref it to where a method of `impl Tr for
         // &X` takes it as it is, `rr.f()` of `rr: &&&str` (its `&self` one at `&&str`), `(&x).g()` of `x: &S` (a `self`
