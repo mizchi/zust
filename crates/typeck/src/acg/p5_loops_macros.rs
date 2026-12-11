@@ -2583,9 +2583,19 @@ impl Cx<'_> {
         self.b.ins().store(mf(), tv, a, 0);
     }
 
-    /// Context for a generic function item passed to a call under `?`.
+    /// Context for a conversion or a generic function item under `?`.
     fn try_operand_hint(&self, operand: &Expr, output: Option<Ty>) -> Option<Ty> {
         let operand = strip_paren(operand);
+        let known = |&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty);
+        if let Expr::MethodCall(receiver, method, generics, args, _) = operand
+            && method == "try_into" && generics.is_empty() && args.is_empty()
+            && let Some(target) = output.filter(known)
+            && let Some(source) = self.peek(receiver)
+            && !matches!(self.strip_refs(source), Ty::Struct(sid) if self.prog.method(sid, "try_into").is_some())
+            && let Some((_, result, _)) = self.prog.std_try_into_via_try_from(source, target)
+        {
+            return Some(result);
+        }
         let args = match operand {
             Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args,
             _ => return None,
@@ -2610,7 +2620,7 @@ impl Cx<'_> {
         {
             return Some(ty);
         }
-        let output = output.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))?;
+        let output = output.filter(known)?;
         let args = match family {
             "Result" => vec![output, Ty::Param(crate::program::HOLE)],
             "Option" => vec![output],
