@@ -10719,7 +10719,7 @@ impl Cx<'_> {
                 }
             }
             if let (Some((_, _, bound)), true) = (&fbt, self.user_code) {
-                if !self.rg_callable_accepts_any_borrow(a, t, bound) {
+                if !self.rg_callable_accepts_any_borrow(a, t, bound, &sig0.generics) {
                     let kind = bound.split('(').next().unwrap_or("FnOnce").trim();
                     return Err(self.at(super::borrowck::pos(a), format!("implementation of `{kind}` is not general enough (the function must accept the reference for any lifetime)")));
                 }
