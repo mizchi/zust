@@ -10144,15 +10144,81 @@ impl Program {
         let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
         for (name, field) in fields {
             let (ty, _) = self.field(sid, name).ok_or("unsupported constant record field")?;
-            *field = if matches!(ty, Ty::Array(..)) {
-                crate::ast_consteval::const_array_value(self, field, ty, depth + 1)?
-            } else {
-                let ty = It::of_ty(ty).ok_or("unsupported constant record field")?;
-                let (value, _) = self.eval_t(field, depth + 1, Some(ty))?;
-                typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(field))
+            *field = match ty {
+                Ty::Array(..) => crate::ast_consteval::const_array_value(self, field, ty, depth + 1)?,
+                Ty::Struct(id) if let Some(kind) = self.const_nonzero_kind(ty) => {
+                    let payload = self.const_nonzero_payload(field, ty, kind, depth + 1)?;
+                    let base = &self.structs[self.base_of(id) as usize].name;
+                    let Expr::Path(None, path) = crate::parse::parse_expr(&format!("{base}::<{}>", kind.name()))?
+                        else { return Err("unsupported NonZero type in constant".into()) };
+                    Expr::Struct(path, vec![("0".into(), typed_lit(payload, Some(kind), crate::parse::expr_pos(field)))], None)
+                }
+                Ty::Struct(_) => {
+                    let record = self.const_record_value(field, depth + 1)?;
+                    if self.const_ty_of(&record) != Some(ty) {
+                        return Err("mismatched nested constant record type".into());
+                    }
+                    record
+                }
+                _ => {
+                    let ty = It::of_ty(ty).ok_or("unsupported constant record field")?;
+                    let (value, _) = self.eval_t(field, depth + 1, Some(ty))?;
+                    typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(field))
+                }
             };
         }
         Ok(record)
+    }
+
+    /// The payload type of the prelude's NonZero wrapper, including during layout.
+    fn const_nonzero_kind(&self, ty: Ty) -> Option<It> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        if crate::prelude::unrenamed(&self.structs[base as usize].name) != "NonZero"
+            || !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            return None;
+        }
+        match self.structs[id as usize].args.as_slice() {
+            [inner] => It::of_ty(*inner),
+            _ => None,
+        }
+    }
+
+    fn const_nonzero_payload(&self, expr: &crate::parse::Expr, ty: Ty, kind: It, depth: u32) -> R<i128> {
+        use crate::parse::{Expr, Ty as SyntaxTy};
+        let (value, _) = self.const_part(expr, depth, &|expr| {
+            matches!(expr, Expr::Call(..) | Expr::Struct(..)).then(|| expr.clone())
+        })?;
+        let Ty::Struct(id) = ty else { return Err("expected NonZero in constant".into()) };
+        let base = self.base_of(id);
+        let field = match &value {
+            Expr::Struct(_, fields, None) if self.const_ty_of(&value) == Some(ty)
+                && let [(name, field)] = fields.as_slice() && name == "0" => field,
+            Expr::Call(function, fields) if let Expr::Path(None, path) = strip_parens(function)
+                && let [owners @ .., constructor] = path.segs.as_slice()
+                && !owners.is_empty() && constructor.name == "new_unchecked" && constructor.args.is_empty()
+                && let [field] = fields.as_slice() =>
+            {
+                let mut owner = path.clone();
+                owner.segs.pop();
+                let syntax = SyntaxTy::Path(None, owner.clone());
+                let owner_is_expected = crate::ast_types::tysyn(&syntax, None).ok()
+                    .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty);
+                let owner_is_generic = owners.last().is_some_and(|owner| owner.args.is_empty())
+                    && self.struct_by_p(&PPath::of(&owner), None) == Some(base);
+                if !owner_is_expected && !owner_is_generic {
+                    return Err("mismatched NonZero constructor in constant".into());
+                }
+                field
+            }
+            _ => return Err("unsupported NonZero initializer in constant".into()),
+        };
+        let value = self.typed_const_argument(field, kind, depth + 1, "mismatched NonZero payload in constant", None)?;
+        if value == 0 {
+            return Err("zero is invalid for NonZero (E0080)".into());
+        }
+        Ok(value)
     }
 
     /// A nongeneric const method taking a shared receiver from a named constant and returning bool.
@@ -12661,6 +12727,11 @@ impl Program {
                     && let Some(len) = self.const_array_len(recv) =>
             {
                 Ok((i128::from(len), It::of_name("usize")))
+            }
+            Expr::MethodCall(recv, method, types, args, _) if method == "get" && types.is_empty() && args.is_empty()
+                && let Some(ty) = self.const_ty_of(recv) && let Some(kind) = self.const_nonzero_kind(ty) =>
+            {
+                Ok((self.const_nonzero_payload(recv, ty, kind, depth + 1)?, Some(kind)))
             }
             Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
                 && let Some(result) = self.const_unit_variant_method(recv, method, depth, span.start) =>
