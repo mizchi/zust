@@ -4061,10 +4061,10 @@ pub trait Iterator {
     {
         FlatMap { iter: self, f: f, cur: None, cursor: 0 }
     }
-    fn flatten<U, B>(self) -> Flatten<Self, U, B>
+    fn flatten<U, B, S>(self) -> Flatten<Self, U, B, S>
     where
         Self: Iterator<Item = U>,
-        U: __Flat<__FlatItem = B>,
+        U: __Flat<__FlatItem = B, __FlatStorage = S>,
     {
         Flatten { iter: self, cur: None, cursor: 0 }
     }
@@ -4947,13 +4947,13 @@ impl<I, F, U, B, S> Drop for FlatMap<I, F, U, B, S> {
     }
 }
 
-pub struct Flatten<I, U, B> {
+pub struct Flatten<I, U, B, S> {
     iter: I,
-    cur: Option<U>,
+    cur: Option<S>,
     cursor: usize,
 }
 
-impl<I, U, B> Drop for Flatten<I, U, B> {
+impl<I, U, B, S> Drop for Flatten<I, U, B, S> {
     fn drop(&mut self) {
         if let Some(u) = &mut self.cur {
             u.__flat_prep();
@@ -4961,7 +4961,7 @@ impl<I, U, B> Drop for Flatten<I, U, B> {
     }
 }
 
-impl<I: Iterator, U, B> Iterator for Flatten<I, U, B> {
+impl<I: Iterator, U, B, S> Iterator for Flatten<I, U, B, S> {
     type Item = B;
     fn next(&mut self) -> Option<B> {
         loop {
