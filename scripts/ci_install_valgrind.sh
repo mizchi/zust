@@ -14,8 +14,14 @@ else
     exit 0
   fi
 fi
-sudo apt-get update
-sudo apt-get install -y --no-install-recommends "${packages[@]}"
+# The Ubuntu runner has extra package repositories. Valgrind and libc6-dbg
+# both come from the Ubuntu archive and can use its indexes independently.
+apt_options=()
+if [[ -r /etc/apt/sources.list.d/ubuntu.sources ]]; then
+  apt_options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+fi
+sudo apt-get "${apt_options[@]}" -o APT::Get::List-Cleanup=false update
+sudo apt-get "${apt_options[@]}" install -y --no-install-recommends "${packages[@]}"
 if [[ ${1:-} == --refresh ]]; then
   exit 0
 fi
