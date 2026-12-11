@@ -3196,6 +3196,11 @@ impl Program {
                 let body = n.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
                 let inherent = sm.fns.iter().find(|(name, sig)| name == n && sig.impl_trait.is_none())
                     .and_then(|(_, sig)| sig.self_ty.as_ref().filter(|ty| matches!(ty, TySyn::App(..))).map(|ty| (sig, ty)));
+                if let Some((_, sig)) = sm.fns.iter().find(|(name, sig)| name == n
+                    && sig.self_ty.is_none() && sig.generics.is_empty() && !sig.is_unsafe && matches!(&sig.ret, TySyn::Tuple(_)))
+                {
+                    p.early_const_fn_items.insert(n.clone(), sig.clone());
+                }
                 let key = if let Some((_, owner)) = inherent.filter(|(sig, owner)| sig.generics.is_empty()
                     && (!sig.has_self || !sig.is_unsafe && matches!(sig.params.as_slice(), [TySyn::Ref(false, param)] if &**param == *owner)
                         && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int() || ty == Ty::Bool)))
@@ -10279,6 +10284,21 @@ impl Program {
                 return finish(&value);
             }
             match s {
+                Stmt::Let(Pat::Tuple(patterns), annotation, Some(init), None, _) => {
+                    let init = subst_consts(init, env);
+                    self.note_refs(&init);
+                    let values = self.eval_const_tuple(&init, annotation.as_ref(), depth + 1, types)?;
+                    if values.len() != patterns.len() {
+                        return Err("tuple pattern length does not match the constant".into());
+                    }
+                    for (pattern, (value, kind)) in patterns.iter().zip(values) {
+                        match pattern {
+                            Pat::Ident(false, _, name, None) => env.push((name.clone(), value, kind, None)),
+                            Pat::Wild => {}
+                            _ => return Err("unsupported tuple pattern in a constant".into()),
+                        }
+                    }
+                }
                 Stmt::Let(Pat::Ident(false, _, name, None), ty, Some(init), None, ..) => {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
@@ -10472,6 +10492,86 @@ impl Program {
             return Err("constant condition must be boolean".into());
         }
         Ok(value != 0)
+    }
+
+    pub(crate) fn eval_const_tuple(
+        &self, expr: &crate::parse::Expr, annotation: Option<&crate::parse::Ty>, depth: u32, types: Option<&TyEnv>,
+    ) -> R<Vec<(i128, Option<It>)>> {
+        let empty = TyEnv::default();
+        let shape = annotation.map(|ty| {
+            let syntax = crate::ast_types::tysyn(ty, None)?;
+            self.resolve_env(&syntax, types.unwrap_or(&empty))
+        }).transpose()?;
+        self.eval_const_tuple_in(expr, shape, depth, types)
+    }
+
+    fn eval_const_tuple_in(
+        &self, expr: &crate::parse::Expr, shape: Option<Ty>, depth: u32, types: Option<&TyEnv>,
+    ) -> R<Vec<(i128, Option<It>)>> {
+        use crate::parse::Expr;
+        if depth > 64 {
+            return Err("constant is too deeply nested".into());
+        }
+        let scalar = |ty| match ty {
+            Ty::Bool => Some(It::BOOL),
+            Ty::Char => Some(It::CHAR),
+            ty => It::of_ty(ty),
+        };
+        match strip_parens(expr) {
+            Expr::Tuple(items) => {
+                let fields = match shape {
+                    Some(Ty::Struct(sid)) if self.is_tuple(sid) && self.structs[sid as usize].args.len() == items.len() =>
+                        Some(self.structs[sid as usize].args.as_slice()),
+                    Some(Ty::Unit) if items.is_empty() => None,
+                    None => None,
+                    _ => return Err("mismatched tuple type in constant".into()),
+                };
+                items.iter().enumerate().map(|(i, field)| {
+                    if let Some(fields) = fields {
+                        let kind = scalar(fields[i]).ok_or("unsupported tuple element in a constant")?;
+                        let value = self.typed_const_argument(field, kind, depth + 1, "mismatched tuple element in constant", types)?;
+                        Ok((value, Some(kind)))
+                    } else {
+                        self.eval_t_in(field, depth + 1, None, types)
+                    }
+                }).collect()
+            }
+            Expr::Call(callee, args) if let Expr::Path(None, path) = strip_parens(callee)
+                && let Some(name) = self.const_fn_name(path)
+                && let Some(signature) = self.early_const_fn_items.get(name)
+                && matches!(signature.ret, TySyn::Tuple(_)) =>
+            {
+                let (params, body) = &self.const_fns[name];
+                if args.len() != params.len() {
+                    return Err("wrong number of arguments in a constant call".into());
+                }
+                let result = self.resolve(&signature.ret)?;
+                if shape.is_some_and(|expected| expected != result) {
+                    return Err("mismatched tuple type in constant".into());
+                }
+                let mut env = Vec::with_capacity(args.len());
+                for ((parameter, arg), declared) in params.iter().zip(args).zip(&signature.params) {
+                    let kind = scalar(self.resolve(declared)?).ok_or("unsupported parameter in a constant tuple call")?;
+                    let value = self.typed_const_argument(arg, kind, depth + 1, "mismatched argument in constant tuple call", types)?;
+                    env.push((parameter.clone(), value, Some(kind), None));
+                }
+                let Expr::Block(_, _, body) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+                self.eval_block_with(&body, &mut env, depth + 1, None, true, None, |tail| {
+                    self.eval_const_tuple_in(tail, Some(result), depth + 1, None)
+                })
+            }
+            Expr::MethodCall(receiver, method, generics, args, _)
+                if generics.is_empty() && args.is_empty()
+                    && let Some(value) = crate::ast_consteval::expand_const_view(self, receiver, method, depth + 1) =>
+            {
+                let (value, result) = value?;
+                if shape.is_some_and(|expected| expected != result) {
+                    return Err("mismatched tuple type in constant".into());
+                }
+                self.eval_const_tuple_in(&value, Some(result), depth + 1, types)
+            }
+            _ => Err("unsupported tuple expression in constant".into()),
+        }
     }
 
     /// A one-segment type name's primitive integer name, through aliases (`type Lane = i32` -> "i32"); "" for another
@@ -20683,6 +20783,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Ref(mutable, referent) => Expr::Ref(*mutable, r(referent)),
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
+        Expr::Tuple(elements) => Expr::Tuple(elements.iter().map(|element| subst_consts(element, env)).collect()),
         Expr::Array(elements) => Expr::Array(elements.iter().map(|element| subst_consts(element, env)).collect()),
         Expr::Struct(path, fields, rest) => Expr::Struct(
             path.clone(), fields.iter().map(|(name, value)| (name.clone(), subst_consts(value, env))).collect(),
@@ -20717,6 +20818,10 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
                         let init = init.as_ref().map(|x| subst_consts(x, &env));
                         if let crate::parse::Pat::Ident(_, _, n, _) = &*pat {
                             env.retain(|(x, ..)| x != n);
+                        } else if let crate::parse::Pat::Tuple(fields) = &*pat {
+                            env.retain(|(x, ..)| !fields.iter().any(|field| {
+                                matches!(field, crate::parse::Pat::Ident(false, _, name, None) if x == name)
+                            }));
                         }
                         *st = crate::parse::Stmt::Let(pat.clone(), ty.clone(), init, els.clone(), *pos);
                     }
