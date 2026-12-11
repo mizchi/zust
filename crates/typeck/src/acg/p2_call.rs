@@ -4360,7 +4360,7 @@ impl Cx<'_> {
                 self.scopes.pop();
                 return result;
             }
-            if let Some((receiver, tr)) = missing_bound {
+            if let Some((receiver, tr)) = missing_bound.filter(|&(receiver, _)| !self.bounds_may_give(receiver, &name)) {
                 let receiver = crate::traits::display_ty(prog, receiver);
                 return err(SP, format!("the method `{name}` exists for `{receiver}`, but its trait bounds were not satisfied: `{receiver}: {tr}` {}", super::RIGID_METHOD_BOUND));
             }
@@ -5069,6 +5069,62 @@ impl Cx<'_> {
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
         self.method_in_bounds(bounds, name)
+    }
+
+    /// Whether a bound of placeholder `receiver`, or a supertrait of one, may give a method `name`: rustc's probe takes
+    /// it where a trait the receiver does not implement has one of the name too (chrono's `self.offset.fmt(f)` of
+    /// `Tz::Offset: Offset` with `trait Offset: fmt::Debug`, beside serde's `impl<T: Visitor> Expected for T`). A trait
+    /// zustc's table leaves out is taken by its methods' names where std's is known, as giving it otherwise
+    fn bounds_may_give(&self, receiver: Ty, name: &str) -> bool {
+        let Ty::Struct(sid) = receiver else { return false };
+        let Some(bounds) = self.prog.structs[sid as usize].placeholder.as_ref() else { return false };
+        let mut seen: Vec<String> = vec![];
+        let mut stack: Vec<String> = bounds.clone();
+        while let Some(b) = stack.pop() {
+            let b = b.trim().trim_start_matches('?');
+            if b.starts_with('\'') {
+                continue;
+            }
+            let tr = b.split('<').next().unwrap_or(b).trim();
+            let short = tr.rsplit("::").next().unwrap_or(tr).to_string();
+            if seen.contains(&short) {
+                continue;
+            }
+            seen.push(short.clone());
+            let decls = self.prog.traits.get(tr).or_else(|| self.prog.traits.get(short.as_str())).or_else(|| {
+                let tail = format!("::{short}");
+                self.prog.traits.iter().find(|(k, _)| k.ends_with(&tail)).map(|(_, v)| v)
+            });
+            let gives = match decls {
+                Some(ds) => ds.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(name)),
+                None => match short.as_str() {
+                    "Sized" | "Send" | "Sync" | "Unpin" | "Copy" | "Eq" => false,
+                    "Debug" | "Display" | "LowerHex" | "UpperHex" | "Octal" | "Binary" | "LowerExp" | "UpperExp" | "Pointer" => name == "fmt",
+                    "Clone" => matches!(name, "clone" | "clone_from"),
+                    "PartialEq" => matches!(name, "eq" | "ne"),
+                    "PartialOrd" => matches!(name, "partial_cmp" | "lt" | "le" | "gt" | "ge"),
+                    "Ord" => matches!(name, "cmp" | "max" | "min" | "clamp"),
+                    "Hash" => matches!(name, "hash" | "hash_slice"),
+                    "Default" => name == "default",
+                    _ => true,
+                },
+            };
+            if gives {
+                return true;
+            }
+            if let Some(supers) = self.prog.trait_supers.get(tr).or_else(|| self.prog.trait_supers.get(short.as_str())) {
+                stack.extend(supers.iter().cloned());
+            }
+            // (std's supertraits: Ord's PartialOrd and Eq, Eq's PartialEq, PartialOrd's PartialEq, Copy's Clone)
+            let std_supers: &[&str] = match short.as_str() {
+                "Ord" => &["PartialOrd", "Eq"],
+                "Eq" | "PartialOrd" => &["PartialEq"],
+                "Copy" => &["Clone"],
+                _ => &[],
+            };
+            stack.extend(std_supers.iter().map(|s| s.to_string()));
+        }
+        false
     }
 
     fn rigid_trait_receiver_error(&self, receiver: Ty, tr: &str) -> Option<String> {
@@ -8015,7 +8071,10 @@ impl Cx<'_> {
                 // Vec<i32>`), `_` for what they did not, as rustc prints it; not a placeholder's (a generic body's
                 // instance), whose error names the parameter as it is)
                 let known: Vec<Option<Ty>> = sol.iter().map(|s| Some(s.unwrap_or(Ty::Param(crate::program::HOLE)))).collect();
-                let pt = Some(self.prog.partial_subst(pt, &known)).filter(|&t| !self.prog.holds_placeholder(t, 0)).unwrap_or(pt);
+                // (nor where the argument is a placeholder's (`&Q#` given to std's `contains_key(&self, key: &K)`,
+                // where rustc's takes `&Q` with `K: Borrow<Q>`): the parameter as it is, a mismatch the placeholder
+                // check passes over as zustc's gap, not `&String`'s, which it would report)
+                let pt = Some(self.prog.partial_subst(pt, &known)).filter(|&t| !self.prog.holds_placeholder(t, 0) && !self.prog.holds_placeholder(at, 0)).unwrap_or(pt);
                 return err(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(pt), self.prog.tn(at)));
             }
         }
