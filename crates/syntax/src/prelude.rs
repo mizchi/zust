@@ -4525,9 +4525,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     continue;
                 }
             }
-            if let (ItemKind::ImplMember(h), Some(n @ ("reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
+            if let (ItemKind::ImplMember(h), Some(n @ ("from_raw_parts" | "reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
                 let user_only = match n {
-                    "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),
+                    "from_raw_parts" | "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),
                     "shrink_to_fit" => matches!(owner(h as usize), Some("String" | "Vec")),
                     _ => owner(h as usize) == Some("Vec"),
                 };
