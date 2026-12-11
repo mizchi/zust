@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797015063210,
+  "lastUpdate": 1797015071003,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -359673,6 +359673,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/93785ac8f91cb0c6f3af4fe6072991e8330a3ef8"
         },
         "date": 1797014389406,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.323,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.304,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.074,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26d50d921ce40c562d1d0ad504d12b0906be88d5",
+          "message": "Reborrow mutable string references for shared trait methods (#1741)\n\n* Record the winnow reference receiver reproducer\n\n* Reborrow mutable string references for shared trait methods",
+          "timestamp": "2026-12-12T03:33:05+09:00",
+          "tree_id": "37d2ac225096ec5163170d1927179ecb3de1c20d",
+          "url": "https://github.com/mizchi/zust/commit/26d50d921ce40c562d1d0ad504d12b0906be88d5"
+        },
+        "date": 1797015069847,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
