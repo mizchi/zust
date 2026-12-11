@@ -6710,7 +6710,7 @@ fn btreemap_lookup_uses_borrow_bounds_in_library_bodies() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("btreemap_borrow_bounds");
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("lib.rs");
-    std::fs::write(&source, r#"
+    let valid = r#"
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
@@ -6720,15 +6720,22 @@ where
 {
     map.get(key)
 }
-"#).unwrap();
+"#;
+    std::fs::write(&source, valid).unwrap();
     let library = zustc::session::CrateSpec {
-        name: "borrowed_keys".into(), root: source, display: "lib.rs".into(), lib: true,
+        name: "borrowed_keys".into(), root: source.clone(), display: "lib.rs".into(), lib: true,
         edition: None, exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![],
         env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
     };
     let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
-    let checked = session.check_workspace(&[library], &dir.join("target"), vec![]).unwrap();
+    let checked = session.check_workspace(std::slice::from_ref(&library), &dir.join("target"), vec![]).unwrap();
     assert!(checked[0].errors.is_empty(), "{:?}", checked[0].errors);
+    let invalid = valid.replace("where\n    String: Borrow<Q>,\n", "");
+    std::fs::write(&source, invalid).unwrap();
+    let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let checked = session.check_workspace(&[library], &dir.join("target"), vec![]).unwrap();
+    assert!(checked[0].errors.iter().any(|error| error.contains("String: Borrow<") && error.contains("E0277")),
+        "{:?}", checked[0].errors);
 }
 
 #[test]

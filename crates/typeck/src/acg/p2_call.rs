@@ -8104,6 +8104,21 @@ impl Cx<'_> {
                 return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
             }
         };
+        // A fixed standard-library key cannot borrow a free type parameter without a caller bound.
+        if self.user_code && self.env_rigid && sig.has_self
+            && let [receiver, Ty::Ref(_, query)] = arg_tys
+            && self.prog.is_placeholder_ty(**query)
+            && sig.generics.last().is_some_and(|(name, _)| name == "Q")
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            && let Ty::Struct(map) = self.strip_refs(*receiver)
+            && self.std_struct_name(map) == "BTreeMap"
+            && let [key, _] = self.prog.structs[map as usize].args.as_slice()
+            && !self.prog.names_placeholder(*key, 0) && !self.prog.has_param(*key) && self.prog.is_prelude_ty(*key)
+            && !self.has_structured_bound("Borrow", *key, &[**query])
+        {
+            return err(span, format!("the trait bound `{}: Borrow<{}>` is not satisfied {}",
+                crate::traits::display_ty(self.prog, *key), crate::traits::display_ty(self.prog, **query), crate::traits::SOLVED_NO));
+        }
         // A generic caller can use a conditional Debug impl through its where bound.
         // During checking the bound supplies the method even when the impl's own
         // parameter bounds cannot be proved for the placeholders.
