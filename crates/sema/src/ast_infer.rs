@@ -1217,6 +1217,32 @@ impl Inf<'_> {
         fits.all(|other| same(&self.prog.sigs[first as usize], &self.prog.sigs[other as usize])).then_some(first)
     }
 
+    /// An associated function supplied by a parameter's bound may have no method
+    /// entry on its concrete type because the impl uses the trait's default.
+    fn bound_static_fn(&self, path: &Path) -> Option<(u32, Ty, Vec<Ty>)> {
+        let [owner, member] = path.segs.as_slice() else { return None };
+        if path.global || !owner.args.is_empty() || !member.args.is_empty() {
+            return None;
+        }
+        let ty = self.env.params.iter().find(|(name, _)| *name == owner.name)?.1;
+        let root = self.gen_root.or_else(|| self.clo_root.map(|root| root.0))?;
+        let (_, bounds) = self.prog.sigs[root as usize].generics.iter().find(|(name, _)| *name == owner.name)?;
+        let mut candidates = bounds.iter().filter_map(|bound| {
+            let (name, arguments) = crate::ast_summary::bound_args(bound)?;
+            let id = self.prog.traits.get(&name)?.iter().copied().find(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                !sig.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(&member.name)
+            })?;
+            Some((id, name, arguments))
+        });
+        let (id, name, arguments) = candidates.next()?;
+        if candidates.next().is_some() || self.prog.trait_ngen.get(&name).copied().unwrap_or(1) != arguments.len() + 1 {
+            return None;
+        }
+        let arguments = arguments.iter().map(|arg| self.prog.resolve_env_edition(arg, self.env, self.edition).ok()).collect::<Option<_>>()?;
+        Some((id, ty, arguments))
+    }
+
     /// 自前の構文木のノードを keep に移して推論する (アドレスでは記録しない)
     fn expr_kept(&mut self, e: Expr, record: bool) -> u32 {
         let ki = self.keep.len();
@@ -4646,6 +4672,30 @@ impl Inf<'_> {
             let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
             let owner = self.adt(base, parameters);
             return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
+        }
+        if callee.is_none()
+            && let Expr::Path(None, path) = f
+            && let Some((id, owner, types)) = self.bound_static_fn(path)
+            && self.prog.sigs[id as usize].params.len() == args.len()
+        {
+            let mut pre = vec![Some(self.known(owner))];
+            pre.extend(types.into_iter().map(|ty| Some(self.known(ty))));
+            let arguments = if self.ordered_arguments {
+                let sig = &self.prog.sigs[id as usize];
+                let mut vars = pre.clone();
+                vars.resize(sig.generics.len(), None);
+                if let Some(expected) = expected {
+                    let ret = self.known_g(sig.ret, &mut vars);
+                    self.unify(ret, expected);
+                }
+                args.iter().zip(&sig.params).map(|(arg, &ty)| {
+                    let param = self.known_g(ty, &mut vars);
+                    self.expr_for_param(arg, Some(param))
+                }).collect()
+            } else {
+                args.iter().map(|arg| self.expr(arg)).collect()
+            };
+            return self.apply_with(Some(id), arguments, 0, None, pre);
         }
         if callee.is_none()
             && let Expr::Path(None, p) = f
