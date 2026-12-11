@@ -8273,6 +8273,36 @@ fn competing_reference_trait_defaults_are_ambiguous() {
 }
 
 #[test]
+fn question_mark_uses_declared_from_argument() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+pub struct ParseError(u8);
+fn read() -> Result<u8, ParseError> { Err(ParseError(1)) }
+pub fn parse<E: From<ParseError>>() -> Result<u8, E> { Ok(read()?) }
+fn parse_generic<E, Source>(value: Result<u8, Source>) -> Result<u8, E>
+where E: core::convert::From<Source> + From<()> {
+    Ok(value?)
+}
+trait Decoder {
+    type Error: From<ParseError>;
+    fn decode() -> Result<u8, Self::Error> { Ok(read()?) }
+}
+fn main() {}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_argument = source.replace("parse<E: From<ParseError>>", "parse<E: From<()>>")
+        .replace("fn main() {}", "struct Other; impl From<()> for Other { fn from(_: ()) -> Self { Self } } fn main() { let _ = parse::<Other>(); }");
+    let wrong_trait = format!("mod other {{ pub trait From<T> {{}} }}\n{source}")
+        .replace("parse<E: From<ParseError>>", "parse<E: other::From<ParseError>>");
+    for (source, line) in [(wrong_argument, 4), (wrong_trait, 5)] {
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|error| error.line == line && error.msg.contains("ParseError")), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn primitive_self_uses_numeric_from_conversion() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"

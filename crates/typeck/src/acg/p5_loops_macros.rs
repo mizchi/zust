@@ -2645,6 +2645,65 @@ impl Cx<'_> {
         }
     }
 
+    /// Prove the `From` conversion of a generic `?` from its declared bounds.
+    #[cold]
+    fn try_from_bound(&self, target: Ty, source: Ty) -> bool {
+        let prog = self.prog;
+        if !prog.any_placeholder()
+            || !(prog.holds_placeholder(target, 0) || prog.holds_placeholder(source, 0))
+            || !self.insts.lock().unwrap().lenient
+        {
+            return false;
+        }
+
+        let matches_source = |bound: &str, env: &crate::program::TyEnv| {
+            let Some((head, _)) = bound.split_once('<') else { return false };
+            let head = head.trim().trim_start_matches("::");
+            if !matches!(head, "std::convert::From" | "core::convert::From")
+                && !(head == "From" && !prog.user_traits.contains("From"))
+            {
+                return false;
+            }
+            crate::ast_summary::bound_args(bound).is_some_and(|(_, args)| {
+                matches!(args.as_slice(), [arg] if prog.resolve_env_edition(arg, env, self.edition()).ok() == Some(source))
+            })
+        };
+
+        let sig = &prog.sigs[self.root as usize];
+        for (name, bounds) in sig.generics.iter() {
+            if self.env.params.iter().any(|(n, ty)| n == name && *ty == target)
+                && bounds.iter().any(|bound| matches_source(bound, &self.env))
+            {
+                return true;
+            }
+        }
+        if let Some(preds) = prog.fn_preds.get(&self.root) {
+            let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+            let args: Option<Vec<_>> = names.iter().map(|&name| {
+                self.env.params.iter().find_map(|(n, ty)| (n == name).then_some(*ty))
+            }).collect();
+            if let Some(args) = args
+                && preds.iter().any(|(syn, qualifier, bounds)| {
+                    bounds.iter().any(|bound| matches_source(bound, &self.env))
+                        && prog.pred_subject(syn, qualifier, sig, &names, &args) == Some(target)
+                })
+            {
+                return true;
+            }
+        }
+
+        let Ty::Struct(id) = target else { return false };
+        let Some((receiver, owner_bound, member)) = prog.assoc_placeholder_of(id) else { return false };
+        let Some((owner, args)) = crate::ast_summary::bound_args(&owner_bound) else { return false };
+        let Some(bounds) = prog.assoc_bounds_of(&owner, &member) else { return false };
+        let params = prog.trait_parameters(&owner).iter().zip(&args).map(|(name, arg)| {
+            Some((name.clone(), self.resolve_body_ty(arg).ok()?))
+        }).collect::<Option<Vec<_>>>();
+        let Some(params) = params else { return false };
+        let env = crate::program::TyEnv { self_sid: None, self_ty: Some(Ty::Struct(receiver)), params };
+        bounds.iter().any(|bound| matches_source(bound, &env))
+    }
+
     /// `e?`: returns None for an Option, or converts a Result's error to the enclosing return type.
     pub(crate) fn try_(&mut self, t: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
@@ -2807,6 +2866,8 @@ impl Cx<'_> {
                         self.call_named(&name, targs, &[(v, ety)], SP)?.0
                     }
                     None if dyn_err.is_some() => dyn_err,
+                    // Only the generic check needs a stand-in value. Concrete instances call the impl.
+                    None if self.try_from_bound(rety, ety) => self.zero_of(rety).0,
                     None => {
                         self.same(SP, ety, rety)?;
                         ev
