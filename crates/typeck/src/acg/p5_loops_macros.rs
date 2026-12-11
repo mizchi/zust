@@ -3505,14 +3505,16 @@ impl Cx<'_> {
                     self.peek(value) == Some(self.prog.subst(param, &types))
                 })
             };
+            // A default trait method's Self still uses the existing default-method dispatch.
+            let can_qualify = !args.is_empty() || parameter.name != "Self" && self.prog.tdb.user.contains(&name);
             self.prog.traits.get(&name)?.iter().any(|&id| {
                 let signature = &self.prog.sigs[id as usize];
                 !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
                     && matches_call(signature)
-            }).then_some((bound, args))
+            }).then_some((bound, can_qualify))
         });
-        let (selected, args) = candidates.next()?;
-        if args.is_empty() || candidates.next().is_some() {
+        let (selected, can_qualify) = candidates.next()?;
+        if !can_qualify || candidates.next().is_some() {
             return None;
         }
         let Expr::Path(owner, mut path) = crate::parse::parse_expr_at(
