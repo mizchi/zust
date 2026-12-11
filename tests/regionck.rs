@@ -241,6 +241,42 @@ fn main() {
     }
 }
 
+#[test]
+fn captured_callable_returns_a_borrow_from_its_result_type_parameter() {
+    let source = r#"
+#[derive(Clone, Copy)]
+struct Reader<'r>(&'r [u8]);
+impl<'r> Reader<'r> {
+    fn nested<T, F: FnOnce(&mut Self) -> T>(&mut self, f: F) -> T { f(self) }
+}
+fn decode<'r, R: Clone, T, E, F: FnOnce(&mut R, u8) -> Result<T, E>>(data: &mut Reader<'r>, reader: &mut R, f: F) -> Result<T, E> {
+    data.nested(|data| {
+        let header = data.0[0];
+        borrow_then_read(reader, header, f)
+    })
+}
+fn borrow_then_read<R, T, E, F: FnOnce(&mut R, u8) -> Result<T, E>>(reader: &mut R, header: u8, f: F) -> Result<T, E> {
+    apply(reader, |r| f(r, header))
+}
+fn apply<R, T, F: FnOnce(&mut R) -> T>(reader: &mut R, f: F) -> T { f(reader) }
+fn read<'r>(reader: &mut Reader<'r>, header: u8) -> Result<&'r [u8], ()> {
+    if header != 1 { return Err(()); }
+    Ok(reader.0)
+}
+fn main() {
+    let bytes = [1];
+    let mut header = Reader(&bytes);
+    let mut payload = Reader(&bytes);
+    assert_eq!(decode(&mut header, &mut payload, read).ok(), Some(&bytes[..]));
+}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = source.replace("reader: &mut Reader<'r>", "reader: &'r mut Reader<'r>");
+    let errors = check(&invalid);
+    assert!(errors.iter().any(|(_, message)| message.contains("not general enough")), "{errors:?}");
+}
+
 /// check in an edition
 fn check_ed(src: &str, edition: u16) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, edition, ..Options::default() });
