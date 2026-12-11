@@ -3526,8 +3526,8 @@ fn ground(p: &Program, t: Ty, depth: u32) -> bool {
 }
 
 thread_local! {
-    /// While a call with a turbofish is resolved (`require::<i32>()`): its types are written, not literals zustc
-    /// defaulted, so the solver does not take an i32 / f64 for any integer / float
+    /// During a call whose type arguments are written or fixed by literal suffixes.
+    /// The solver can match i32 and f64 exactly for these calls.
     pub static EXPLICIT_ARGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

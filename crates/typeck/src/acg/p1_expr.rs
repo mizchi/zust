@@ -3452,7 +3452,7 @@ impl Cx<'_> {
 
     /// The type e has whatever is expected of it: a suffixed literal's (`1000u16`), what inference gave another
     /// expression; None for a literal without a suffix, which takes the expected type
-    fn own_ty(&self, e: &Expr) -> Option<Ty> {
+    pub(super) fn own_ty(&self, e: &Expr) -> Option<Ty> {
         match strip_paren(e) {
             Expr::Lit(l, _) => match lit::lit(l) {
                 Some(Lit::Int(i)) => Ty::from_suffix(i.suffix()).or(match i.suffix() {

@@ -9442,6 +9442,24 @@ fn generic_calls_check_their_callable_bounds() {
 }
 
 #[test]
+fn suffixed_arguments_keep_their_types_in_trait_goals() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "trait Convert<U> {}\nimpl Convert<u32> for i32 {}\nfn dispatch<T: Convert<U>, U>(_: T, _: U) {}\n";
+    for argument in ["44u32", "44"] {
+        let source = format!("{declarations}fn main() {{ dispatch(22i32, {argument}); }}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    for previous_call in ["", "dispatch(22i32, 44);"] {
+        let source = format!("{declarations}fn main() {{ {previous_call}\n    dispatch(22i32, 44i32); }}");
+        let diagnostics = check(&source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("the trait bound `i32: Convert"), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn generic_slice_comparisons_need_an_element_bound() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "fn compare<T>(a: &[T], b: &[T]) -> bool {\n    a == b\n}\nfn main() {}";

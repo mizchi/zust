@@ -11068,7 +11068,20 @@ impl Cx<'_> {
             }
         }
         let sol_rg = if self.rg_on() { Some(sol0.clone()) } else { None };
-        let explicit = turbofish.is_some_and(|t| t.iter().any(|a| matches!(a, GArg::Ty(_))));
+        // A suffix can fix a type argument just as a turbofish does. Only
+        // use exact matching when the literals supply every type argument.
+        let explicit = turbofish.is_some_and(|t| t.iter().any(|a| matches!(a, GArg::Ty(_))))
+            || self.user_code && skip == 0 && sig0.generics.len() == args.len()
+                && sig0.generics.iter().any(|(_, bounds)| !bounds.is_empty())
+                && arg_tys.iter().any(|ty| matches!(ty, Ty::I32 | Ty::F64))
+                && sig0.params.iter().zip(args).zip(&arg_tys).enumerate().all(|(i, ((&parameter, argument), &ty))| {
+                    let literal = match strip_paren(argument) {
+                        Expr::Unary(op, operand, _) if op == "-" => strip_paren(operand),
+                        expression => expression,
+                    };
+                    parameter == Ty::Param(i as u8) && (ty.is_int() || ty.is_float())
+                        && matches!(literal, Expr::Lit(..)) && self.own_ty(literal) == Some(ty)
+                });
         let prev = crate::traits::EXPLICIT_ARGS.with(|e| e.replace(explicit));
         // (its type parameters the arguments left: from the trait object the result is coerced to, by an impl whose
         // associated type is what the object binds (`iter::empty()` as a `dyn Iterator<Item = &'a T>`: `impl<T>

@@ -9460,6 +9460,7 @@ compile-fail	traits/missing-trait-bounds/missing-trait-bound-for-op.rs
 compile-fail	traits/missing-trait-bounds/missing-trait-bounds-for-method-call.rs
 run-pass	traits/monad.rs
 run-pass	traits/multidispatch-conditional-impl-not-considered.rs
+compile-fail	traits/multidispatch-bad.rs
 compile-fail	traits/multidispatch-convert-ambig-dest.rs
 run-pass	traits/multidispatch1.rs
 run-pass	traits/multidispatch2.rs
