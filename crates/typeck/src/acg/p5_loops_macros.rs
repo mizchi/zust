@@ -3509,10 +3509,10 @@ impl Cx<'_> {
                 let signature = &self.prog.sigs[id as usize];
                 !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
                     && matches_call(signature)
-            }).then_some((bound, args))
+            }).then_some((bound, !args.is_empty() || self.prog.tdb.user.contains(&name)))
         });
-        let (selected, args) = candidates.next()?;
-        if args.is_empty() || candidates.next().is_some() {
+        let (selected, can_qualify) = candidates.next()?;
+        if !can_qualify || candidates.next().is_some() {
             return None;
         }
         let Expr::Path(owner, mut path) = crate::parse::parse_expr_at(
