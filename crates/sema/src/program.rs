@@ -7805,11 +7805,20 @@ impl Program {
         Ok(())
     }
 
-    /// Whether struct n is generic with defaults, so that written with no arguments it is a type only through them:
-    /// an expression's path leaves its arguments to inference, as rustc does (`Buf::default()` of `struct Buf<const N:
-    /// usize = 3>` may be a `Buf<5>`), while a type's place takes the defaults
-    pub fn bare_by_defaults(&self, n: &str) -> bool {
-        self.struct_index.get(n).is_some_and(|id| self.struct_defaults.contains_key(id) && !self.structs[*id as usize].generics.is_empty())
+    /// An alias that renames an ADT's parameters and can supply all of their defaults in type position.
+    pub fn bare_alias_default_base(&self, name: &str) -> Option<u32> {
+        if !self.alias_fills(name, 0) {
+            return None;
+        }
+        self.alias_renames_adt(name)
+    }
+
+    /// The ADT of a bare generic name whose defaults are available in type
+    /// position. In a value path, omitted arguments can be inferred instead.
+    pub fn bare_default_base(&self, name: &str) -> Option<u32> {
+        self.struct_index.get(name).copied()
+            .filter(|id| self.struct_defaults.contains_key(id) && !self.structs[*id as usize].generics.is_empty())
+            .or_else(|| self.bare_alias_default_base(name))
     }
 
     /// The evaluator's definition for a free or associated const function at this path.
