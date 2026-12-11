@@ -655,6 +655,21 @@ fn infer_block(
         let v = s.known(*t);
         s.scopes[0].push((n.clone(), v));
     }
+    if prog.track_path_values
+        && !extra.is_empty()
+        && let Some((parent, next_closure)) = root
+        && let Some(params) = prog.path_params.get(&parent)
+        && let Some(index) = next_closure.checked_sub(1)
+        && let Some(closure) = prog.closure_by.get(&(parent, index)).and_then(|id| prog.closures.get(id))
+    {
+        // A closure's environment stores the erased types of its captures.
+        // Use the lexical binding tracked by the closure summary to recover Path.
+        for (name, &param) in closure.captures.iter().zip(&closure.param_caps) {
+            if param != 0 && params.contains(&(param as usize - 1)) && let Some(v) = s.lookup(name) {
+                s.path_vars.insert(v);
+            }
+        }
+    }
     let mut pvars = vec![];
     let mut names: Vec<Option<String>> = vec![];
     if recv {

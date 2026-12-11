@@ -832,6 +832,8 @@ pub struct Program {
     /// The prelude `str::to_path_buf` implementation of `Path::to_owned`.
     pub path_to_owned: Option<u32>,
     pub track_path_values: bool,
+    /// Parameters written as `Path`, before resolution erases the prelude alias.
+    pub path_params: FxMap<u32, Vec<usize>>,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
@@ -2913,6 +2915,7 @@ impl Program {
             path_strip_prefix: None,
             path_to_owned: None,
             track_path_values: false,
+            path_params: FxMap::default(),
             sigs: vec![],
             item_of: vec![],
             structs: AdtTable::new(),
@@ -4505,6 +4508,14 @@ impl Program {
                         return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
                     }
                     p.track_caller.insert(p.sigs.len() as u32);
+                }
+                if ii < user && !sm.closures.is_empty() && !cnames.contains(name) {
+                    let path_params: Vec<_> = ss.params.iter().enumerate().filter_map(|(i, ty)| {
+                        p.std_path_type(ty).then_some(i)
+                    }).collect();
+                    if !path_params.is_empty() {
+                        p.path_params.insert(p.sigs.len() as u32, path_params);
+                    }
                 }
                 p.sigs.push(FnSig {
                     params,
@@ -17599,6 +17610,16 @@ impl Program {
             h.add(&("foreign_abi", true));
         }
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
+        if !self.path_params.is_empty() {
+            if let Some(params) = self.path_params.get(&id) {
+                h.add(&("path_params", params));
+            }
+            if let Some(closure) = self.closures.get(&id)
+                && let Some(params) = self.path_params.get(&closure.parent)
+            {
+                h.add(&("parent_path_params", params));
+            }
+        }
         if !s.generics.is_empty() || s.trait_of.is_some() || !s.has_body || s.impl_trait.is_some() {
             h.add(&(&s.generics, &s.trait_of, s.has_body, &s.impl_trait));
         }
