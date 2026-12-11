@@ -571,6 +571,52 @@ fn strip_projections(t: &mut PTy, params: &[&str]) {
     }
 }
 
+/// The traits written as bounds of associated types in a bound's path (`A<T: C>`, `A<T: Iterator<Item: D>>`), each
+/// as `name@line:col` of its path (the last segment's name)
+fn assoc_bound_traits(p: &crate::parse::Path, out: &mut Vec<String>, depth: u32) {
+    if depth > 8 {
+        return;
+    }
+    for a in p.segs.iter().flat_map(|s| &s.args) {
+        if let crate::parse::GArg::Bind(_, PTy::Impl(bs)) = a {
+            for b in bs {
+                if let Bound::Trait(false, q) = b {
+                    if let Some(s) = q.segs.last().filter(|_| q.pos.line != 0) {
+                        out.push(format!("{}@{}:{}", s.name, q.pos.line, q.pos.col + 1));
+                    }
+                    assoc_bound_traits(q, out, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+/// Whether t names `Self` in an invariant place: under `&mut`, `*mut`, a cell or lock of std's, or a trait object's
+/// arguments (inv: t itself is in one)
+fn self_invariantly(t: &PTy, inv: bool) -> bool {
+    use crate::parse::GArg;
+    match t {
+        PTy::Path(q, p) => {
+            if inv && q.is_none() && p.segs.len() == 1 && p.segs[0].name == "Self" && p.segs[0].args.is_empty() {
+                return true;
+            }
+            let cell = p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "SyncUnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock"));
+            p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if self_invariantly(t, inv || cell))))
+        }
+        PTy::Ref(_, m, i) | PTy::Ptr(m, i) => self_invariantly(i, inv || *m),
+        PTy::Slice(i) | PTy::Array(i, _) => self_invariantly(i, inv),
+        PTy::Tuple(v) => v.iter().any(|x| self_invariantly(x, inv)),
+        PTy::Dyn(bs) => bs.iter().any(|b| match b {
+            crate::parse::Bound::Trait(_, p) => p.segs.iter().any(|s| {
+                s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if self_invariantly(t, true)))
+                    || s.fn_args.as_ref().is_some_and(|(ps, r)| ps.iter().chain(r.as_deref()).any(|x| self_invariantly(x, true)))
+            }),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 /// The names of the paths in a type (`Box<dyn Foo>` → Box, Foo)
 fn ty_names(t: &PTy, out: &mut Vec<String>) {
     ty_path_names(t, out, true);
@@ -3547,6 +3593,17 @@ fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields
             }
         }
     }
+    // (`Self` in an invariant place, `PhantomData<*mut Self>`, makes each parameter invariant: rustc's variance of the
+    // type names them all there. Behind a covariant or contravariant wrapper (`Box<Self>`, `fn(Self)`), it does not)
+    if tys.iter().any(|t| self_invariantly(t, false)) {
+        for p in &g.params {
+            match p {
+                GParam::Lifetime(l) => lts.push(l.clone()),
+                GParam::Ty(n, ..) => names.push(n.clone()),
+                _ => {}
+            }
+        }
+    }
     for p in &g.params {
         match p {
             GParam::Lifetime(l) if !lts.contains(l) => return Err(format!("parameter `{l}` is never used")),
@@ -5389,6 +5446,9 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     let mut sup = vec![];
     let mut auto_supers = vec![];
     let mut sized_super = None;
+    // (the traits that bound an associated type of a supertrait, `trait B: A<T: C>`: `C@line:col`, for the cycle of
+    // implied clauses through them, Program's E0391)
+    let mut assoc_bound = vec![];
     // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
     // is the same)
     let mut msup = vec![];
@@ -5401,6 +5461,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
                 self_outlives.push(i.to_string());
             }
         } else if let Bound::Trait(false, p) = b {
+            assoc_bound_traits(p, &mut assoc_bound, 0);
             if let Some(name) = p.segs.last().map(|segment| segment.name.as_str()).filter(|name| matches!(*name, "Send" | "Sync"))
                 && !auto_supers.iter().any(|existing| existing == name)
             {
@@ -5500,6 +5561,9 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }
     if !auto_supers.is_empty() {
         sm.trait_generics.push(("#auto_supers".to_string(), auto_supers));
+    }
+    if !assoc_bound.is_empty() {
+        sm.trait_generics.push(("#assoc_bound_traits".to_string(), assoc_bound));
     }
     if let Some(marker) = sized_super {
         sm.trait_generics.push(("#sized_super".to_string(), vec![marker.to_string()]));

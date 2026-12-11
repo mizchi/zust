@@ -12062,3 +12062,72 @@ fn main() {}
 "#;
     errors_at(revisited, &[(3, "mutably borrowed")], "the same place is still borrowed on the next iteration");
 }
+
+#[test]
+fn part134_self_in_an_invariant_place_uses_the_parameters() {
+    // (`Self` in an invariant place, `PhantomData<*mut Self>`, a cell of `Self` or a trait object's argument, makes
+    // each parameter invariant, so none is unused (no E0392); behind a covariant or contravariant wrapper,
+    // `PhantomData<Self>` or `fn(Self)`, it is only used recursively. As rustc 1.97)
+    const UNUSED: &str = "parameter `'a`";
+    part118_cases(&[
+        ("struct S<'a>(std::marker::PhantomData<*mut Self>);\n", None, None),
+        ("struct S<'a, T>(std::marker::PhantomData<std::cell::Cell<Self>>);\n", None, None),
+        ("struct S<'a>(std::marker::PhantomData<Box<dyn Fn(Self)>>);\n", None, None),
+        ("struct S<'a>(std::marker::PhantomData<Self>);\n", Some((1, UNUSED)), Some((1, UNUSED))),
+        ("struct S<'a>(std::marker::PhantomData<fn(Self)>);\n", Some((1, UNUSED)), Some((1, UNUSED))),
+    ]);
+}
+
+#[test]
+fn part134_stricter_method_bounds_of_tuple_impls() {
+    // (an impl for `()` whose method adds `'a: 'static` has stricter requirements than its trait (E0276), at the
+    // bound's lifetime; with an opaque result in the trait the result differs first (E0053 is not tried here); the
+    // same bounds as the trait's are fine. As rustc 1.97)
+    const E0276: &str = "impl has stricter requirements than trait";
+    part118_cases(&[
+        ("trait Extend {\n    fn extend<'a: 'a>(_: &'a str) -> (u8, &'static str);\n}\nimpl Extend for () {\n    fn extend<'a: 'a>(s: &'a str) -> (u8, &'static str)\n    where\n        'a: 'static,\n    {\n        (0, s)\n    }\n}\n", Some((7, E0276)), Some((7, E0276))),
+        ("trait Extend {\n    fn extend<'a: 'a>(_: &'a str) -> (u8, &'a str);\n}\nimpl Extend for () {\n    fn extend<'a: 'a>(s: &'a str) -> (u8, &'a str) {\n        (0, s)\n    }\n}\n", None, None),
+        ("trait Extend {\n    fn extend<'a: 'static>(_: &'a str) -> (u8, &'static str);\n}\nimpl Extend for (u8,) {\n    fn extend<'a: 'static>(s: &'a str) -> (u8, &'static str) {\n        (0, s)\n    }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part134_impl_method_types_well_formed_under_the_trait_signature() {
+    // (the types of an impl method's signature must be well formed under the implied bounds of the trait method's
+    // signature, not its own: `&'a M<'b>` for `&'c M<'c>` is not (E0491, at the fn), nor a hidden type
+    // `&'static &'x u8` for `impl Sized + 'x` (at the result); `&'b M<'b>`, `&'a u8` from `&self` of `S<'a>` for an
+    // elided `&u8`, and the trait's own signature are fine. As rustc 1.97)
+    const E0491: &str = "reference has a longer lifetime than the data it references (E0491)";
+    part118_cases(&[
+        ("use std::cell::RefCell;\npub struct M<'a> {\n    l: RefCell<Vec<Box<dyn FnMut(()) + 'a>>>,\n}\npub trait I {\n    fn listeners<'c>(&'c self) -> &'c M<'c>;\n}\nimpl<'a> I for M<'a> {\n    fn listeners<'b>(&'b self) -> &'a M<'b> {\n        self\n    }\n}\n", Some((9, E0491)), Some((9, E0491))),
+        ("trait Tr {\n    fn f<'x>(x: &'x u8) -> impl Sized + 'x;\n}\nimpl Tr for () {\n    fn f<'x>(x: &'x u8) -> Option<&'static &'x u8> {\n        None\n    }\n}\n", Some((5, E0491)), Some((5, E0491))),
+        ("use std::cell::RefCell;\npub struct M<'a> {\n    l: RefCell<Vec<Box<dyn FnMut(()) + 'a>>>,\n}\npub trait I {\n    fn listeners<'c>(&'c self) -> &'c M<'c>;\n}\nimpl<'a> I for M<'a> {\n    fn listeners<'b>(&'b self) -> &'b M<'b> {\n        unimplemented!()\n    }\n}\n", None, None),
+        ("struct S<'a>(&'a u8);\ntrait Tr {\n    fn get(&self) -> &u8;\n}\nimpl<'a> Tr for S<'a> {\n    fn get(&self) -> &'a u8 {\n        self.0\n    }\n}\n", None, None),
+        ("trait Tr {\n    fn f<'x, 'y>(a: &'x &'y u8) -> Option<&'x &'y u8>;\n}\nimpl Tr for () {\n    fn f<'x, 'y>(a: &'x &'y u8) -> Option<&'x &'y u8> {\n        Some(a)\n    }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part134_cycles_through_associated_type_bounds_of_supertraits() {
+    // (`trait B: A<T: B>` asks for the implied clauses of `B` while computing them (E0391), also through another
+    // trait's supertraits; a bound on another trait is fine. As rustc 1.97)
+    const E0391: &str = "cycle detected when computing the implied clauses of";
+    part118_cases(&[
+        ("trait A {\n    type T;\n}\ntrait B: A<T: B> {}\n", Some((4, E0391)), Some((4, E0391))),
+        ("trait A {\n    type T;\n}\ntrait B: A<T: C> {}\ntrait C: B {}\n", Some((4, E0391)), Some((4, E0391))),
+        ("trait A {\n    type T;\n}\ntrait B: A<T: std::fmt::Debug> {}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part134_by_value_arguments_whose_regions_do_not_reach_the_result() {
+    // (a by-value argument whose lifetimes are none of the result's (nor outlive one of them) gives the result no
+    // loans: the local may be dropped while the result lives; a result that names the argument's lifetime, or one
+    // the argument's lifetime outlives, keeps the loan (E0505). As rustc 1.97)
+    part118_cases(&[
+        ("use std::cell::Cell;\nfn exploit<'a, 'b>(a: Cell<&'a str>) -> Cell<&'b str> {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a: Cell<&str> = Cell::new(&local[..]);\n    let r = exploit(a);\n    drop(local);\n    let _ = r;\n}\n", None, None),
+        ("fn exploit<'a, 'b>(a: Option<&'a str>) -> Option<&'b str> {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a = Some(&local[..]);\n    let r = exploit(a);\n    drop(local);\n    let _ = r;\n}\n", None, None),
+        ("use std::cell::Cell;\nfn exploit<'a, 'b: 'a>(a: Cell<&'b str>) -> Cell<&'a str> {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a: Cell<&str> = Cell::new(&local[..]);\n    let r = exploit(a);\n    drop(local);\n    let _ = r;\n}\n", Some((9, "cannot move out of `local` because it is borrowed")), Some((9, "cannot move out of `local` because it is borrowed"))),
+        ("use std::cell::Cell;\nfn exploit<'a, 'b>(a: Cell<&'a str>, _y: &'b &'a ()) -> &'b str {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a: Cell<&str> = Cell::new(&local[..]);\n    let u = &&();\n    let r = exploit(a, u);\n    drop(local);\n    let _ = r;\n}\n", Some((10, "cannot move out of `local` because it is borrowed")), Some((10, "cannot move out of `local` because it is borrowed"))),
+    ]);
+}
