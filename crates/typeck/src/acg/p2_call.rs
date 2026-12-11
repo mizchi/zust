@@ -8904,7 +8904,18 @@ impl Cx<'_> {
             // (a parameter not solved stands for itself: a binding that names it is not known, not a mismatch)
             let args: Vec<Ty> = sol.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
             sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
-                Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| self.prog.implements(*a, b) && self.prog.bindings_fit(*a, b, &names, &args)),
+                Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| {
+                    // In a generic body, the caller's bounds supply the placeholder's projections.
+                    if b.contains('=') && self.prog.is_placeholder_ty(*a) {
+                        if self.prog.tdb.placeholder_binding_mismatch(self.prog, *a, b, &names, &args).is_some() {
+                            return false;
+                        }
+                        if self.prog.tdb.holds_in(self.prog, *a, b, &names, &args) == crate::traits::Ans::Yes {
+                            return true;
+                        }
+                    }
+                    self.prog.implements(*a, b) && self.prog.bindings_fit(*a, b, &names, &args)
+                }),
                 _ => true,
             }) && (!prove_preds || self.prog.fn_preds.get(&c).is_none_or(|preds| {
                 preds.iter().all(|(ty, tr, bounds)| {
