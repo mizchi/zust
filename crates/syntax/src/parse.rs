@@ -4871,9 +4871,15 @@ impl Parser<'_> {
             } else if self.is_ident("extern") && !self.peek_ident(1, "crate") && !(self.tok(1).is_some_and(|t| t.kind == TokKind::Lit) && self.tok(2).is_some_and(|t| t.kind == TokKind::Open)) && !self.peek_is(1, "{") {
                 self.i += 1;
                 let abi = if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
-                    let s = self.toks[self.i].text.clone();
+                    let abi = &self.toks[self.i].text;
                     self.i += 1;
-                    s
+                    if (abi.starts_with('r') || abi.contains('\\'))
+                        && crate::cfg::str_value(abi).as_deref() == Some("Rust")
+                    {
+                        "\"Rust\"".to_owned()
+                    } else {
+                        abi.clone()
+                    }
                 } else {
                     String::new()
                 };

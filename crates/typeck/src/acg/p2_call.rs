@@ -10184,18 +10184,20 @@ impl Cx<'_> {
             {
                 exp = self.projected_callable_hint(&sig0, pt, result);
             }
-            // (an `unsafe fn`, or one an `extern` block declares, passed where a closure trait bounds the parameter
-            // (`F: Fn(&isize) -> isize`, by value or behind `&` / `&mut`): it implements none of the closure traits
-            // (E0277, unboxed-closures/unboxed-closures-unsafe-extern-fn.rs))
+            // Unsafe functions and functions using a foreign ABI do not implement Fn traits.
             if let (Some(x), true) = (&fbt, self.user_code) {
-                let inner = match strip_paren(a) {
-                    Expr::Ref(_, i) => strip_paren(i),
-                    e => e,
-                };
-                if let Some(f) = self.fn_item(inner).filter(|&f| self.prog.sigs[f as usize].is_unsafe) {
+                let mut inner = strip_paren(a);
+                while let Expr::Ref(_, value) = inner {
+                    inner = strip_paren(value);
+                }
+                if let Some(f) = self.fn_item(inner)
+                    && let signature = &self.prog.sigs[f as usize]
+                    && (signature.is_unsafe || signature.foreign_abi)
+                {
                     let name = self.prog.names[f as usize].rsplit("::").next().unwrap_or("").to_string();
                     let b = x.2.trim().replace(" (", "(").replace("( ", "(").replace(" )", ")").replace("& ", "&");
-                    return Err(self.at(super::borrowck::pos(a), format!("expected an `{b}` closure, found `unsafe fn` `{name}` (E0277)")));
+                    let kind = if signature.is_unsafe { "unsafe fn" } else { "extern fn" };
+                    return Err(self.at(super::borrowck::pos(a), format!("expected an `{b}` closure, found `{kind}` `{name}` (E0277)")));
                 }
             }
             // (a closure made where nothing was expected, passed by name where a bound takes a reference (for any

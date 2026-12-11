@@ -3307,6 +3307,7 @@ compile-fail	extern/extern-ffi-fn-with-body.rs
 check-pass	extern/extern-fn-pointer-clone-copy.rs
 run-pass	extern/extern-foreign-crate.rs
 compile-fail	extern/extern-macro.rs
+compile-fail	extern/extern-wrong-value-type.rs
 run-pass	extern/extern-mod-abi.rs
 build-pass	extern/extern-no-mangle.rs
 run-pass	extern/extern-prelude-core.rs
@@ -10029,6 +10030,7 @@ run-pass	unboxed-closures/unboxed-closures-sugar-object.rs
 compile-fail	unboxed-closures/unboxed-closures-type-mismatch-closure-from-another-scope.rs
 compile-fail	unboxed-closures/unboxed-closures-type-mismatch.rs
 compile-fail	unboxed-closures/unboxed-closures-unsafe-extern-fn.rs
+compile-fail	unboxed-closures/unboxed-closures-wrong-abi.rs
 compile-fail	unboxed-closures/unboxed-closures-wrong-arg-type-extern-fn.rs
 run-pass	unboxed-closures/unboxed-closures-zero-args.rs
 run-pass	underscore-lifetime/basic-underscore-lifetime-elision.rs
