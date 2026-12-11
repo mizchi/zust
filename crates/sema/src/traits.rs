@@ -1755,19 +1755,20 @@ fn head(p: &Program, t: Ty) -> Option<Head> {
     })
 }
 
-/// Two ascending lists of indices as one
-fn merge_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
-    let (mut v, mut i, mut j) = (Vec::with_capacity(a.len() + b.len()), 0, 0);
-    while i < a.len() || j < b.len() {
+/// Merge two ascending lists of indices without allocating.
+fn merge_sorted<'a>(a: &'a [usize], b: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+    let (mut i, mut j) = (0, 0);
+    (0..a.len() + b.len()).map(move |_| {
         if j == b.len() || (i < a.len() && a[i] < b[j]) {
-            v.push(a[i]);
+            let index = a[i];
             i += 1;
+            index
         } else {
-            v.push(b[j]);
+            let index = b[j];
             j += 1;
+            index
         }
-    }
-    v
+    })
 }
 
 enum ProjectedOverlap {
@@ -1818,7 +1819,7 @@ impl TraitDb {
                 }
                 let earlier: Vec<usize> = match heads[j] {
                     None => (0..j).filter(|&i| ok[i]).collect(),
-                    Some(h) => merge_sorted(by_head.get(&h).map_or(&[][..], |v| v.as_slice()), &open),
+                    Some(h) => merge_sorted(by_head.get(&h).map_or(&[][..], Vec::as_slice), &open).collect(),
                 };
                 match heads[j] {
                     None => open.push(j),
@@ -2689,19 +2690,18 @@ impl Cx<'_> {
             }
             self.search.stack.push(key);
         }
-        let (candidates, positions) = if let Ty::Struct(sid) = t
+        let (candidates, nominal, open) = if let Ty::Struct(sid) = t
             && cs.len() > INDEX_IMPLS_AFTER
             && let Some(index) = self.db.nominal_impl_indexes(self.p).get(tr)
-            && index.open.is_empty()
         {
-            // The nominal head determines which candidates can match. With open
-            // heads, keep the original order between them and nominal candidates.
-            (&[][..], index.by_base.get(&self.p.base_of(sid)).map_or(&[][..], Vec::as_slice))
+            // Open heads may match any self type. Merge them with the nominal
+            // matches in source order so the search budget sees the same order.
+            (&[][..], index.by_base.get(&self.p.base_of(sid)).map_or(&[][..], Vec::as_slice), index.open.as_slice())
         } else {
-            (cs.as_slice(), &[][..])
+            (cs.as_slice(), &[][..], &[][..])
         };
         let mut r = Ans::No;
-        for c in candidates.iter().chain(positions.iter().map(|&index| &cs[index])) {
+        for c in candidates.iter().chain(merge_sorted(nominal, open).map(|index| &cs[index])) {
             r = r.or(self.candidate(fuel, c, t, tr, args));
             if r == Ans::Yes {
                 break;
@@ -3730,11 +3730,11 @@ mod tests {
     }
 
     #[test]
-    fn indexed_projections_preserve_generic_and_blanket_impls() {
+    fn indexed_goals_preserve_generic_and_blanket_impls() {
         use super::{INDEX_IMPLS_AFTER, TySyn};
 
         let mut source = String::from("trait Projected { type Output; }
-            trait Marker {} struct Open; impl Marker for Open {}
+            trait Marker {} struct Open; impl Marker for Open {} struct Missing;
             impl<T: Marker> Projected for T { type Output = bool; }
             struct Wrapped<T>(T);
             impl<T> Projected for Wrapped<T> { type Output = T; }");
@@ -3744,6 +3744,10 @@ mod tests {
         let p = program(&source);
         let wrapped = p.resolve_g(&TySyn::App("Wrapped".into(), vec![TySyn::Prim(Ty::U16)]), &[]).unwrap();
         let open = p.resolve_g(&TySyn::Named("Open".into()), &[]).unwrap();
+        let missing = p.resolve_g(&TySyn::Named("Missing".into()), &[]).unwrap();
+        assert_eq!(p.tdb.holds(&p, wrapped, "Projected"), Ans::Yes);
+        assert_eq!(p.tdb.holds(&p, open, "Projected"), Ans::Yes);
+        assert_eq!(p.tdb.holds(&p, missing, "Projected"), Ans::No);
         assert_eq!(p.tdb.normalize(&p, wrapped, "Output", Some("Projected")), Some(Ty::U16));
         assert_eq!(p.tdb.normalize(&p, open, "Output", Some("Projected")), Some(Ty::Bool));
     }
