@@ -291,7 +291,20 @@ impl Cx<'_> {
         }
         let same = match recv_ty {
             Some(rt) => self.peek(recv).map(|t| self.strip_refs(t)) == Some(self.strip_refs(rt)),
-            None => by_ref && first.is_some(),
+            None => first.is_some_and(|first| {
+                if by_ref {
+                    return true;
+                }
+                if !self.prog.sigs[id as usize].has_self || borrowck::pos(first) != borrowck::pos(recv) {
+                    return false;
+                }
+                // A bound can lower the method to a qualified call with an explicit receiver.
+                let hash = crate::ast_infer::expr_hash;
+                let first = strip_paren(first);
+                let receiver = hash(strip_paren(recv));
+                hash(first) == receiver
+                    || matches!(first, Expr::Ref(_, inner) if hash(strip_paren(inner)) == receiver)
+            }),
         };
         if !same {
             return false;
