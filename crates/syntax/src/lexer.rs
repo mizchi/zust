@@ -6561,6 +6561,9 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
                 return true;
             }
+            if stmt.contains("hint") && words().any(|w| matches!(w, "assert_unchecked" | "unreachable_unchecked")) {
+                return true;
+            }
             if stmt.contains("Split") && words().any(|w| w == "slice") && words().any(|w| w == "Split") {
                 return true;
             }
@@ -6747,6 +6750,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"linked_list" | b"result", b"Iter") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
+        (b"hint", b"assert_unchecked" | b"unreachable_unchecked") => NS_VALUE,
         (b"slice", b"Split") | (b"vec", b"Drain") | (b"array", b"IntoIter") | (b"std" | b"core", b"array") => NS_TYPE,
         // (std's two `Weak`: the prelude's __RcWeak and __ArcWeak, told apart by the path)
         (b"rc" | b"sync", b"Weak") => NS_TYPE,
@@ -8063,7 +8067,7 @@ fn rename_module_collisions_pass(
             // `fn say`. Not in a block that way: there its bare `say()` would take the import)
             let own = def_set.contains(&(sc, local.clone()));
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
-                && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future") || use_lead(k)
+                && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future" || p == b"hint") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
             // An unaliased standard ptr module only disambiguates ptr::replace. Adding it to
             // the ordinary name map also rewrites value bindings and struct fields named ptr.
