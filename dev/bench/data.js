@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797008030808,
+  "lastUpdate": 1797008038665,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -430862,6 +430862,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5d89130a37eb0c9a80e35c75be3fe3af4a95247a"
         },
         "date": 1797007273875,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6413,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9b4de167d02713963d30e8530ba4e06b0c568996",
+          "message": "Support wasm32 unreachable and NonNull::add (#1724)\n\n* Lower the wasm32 unreachable intrinsic to a trap\n\n* Add sized pointer arithmetic to NonNull\n\n* Register expected output for the regression fixture",
+          "timestamp": "2026-12-12T01:38:48+09:00",
+          "tree_id": "6da76e37cacbca70643f3a725f8b155f75b9d0a1",
+          "url": "https://github.com/mizchi/zust/commit/9b4de167d02713963d30e8530ba4e06b0c568996"
+        },
+        "date": 1797008037592,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
