@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797006536615,
+  "lastUpdate": 1797006545885,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -430120,6 +430120,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/187434bc7cfff0f679b22207dd2826cf6021530a"
         },
         "date": 1797005888634,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6413,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e460fc5144c886ae755ed1e2686d0c873379634e",
+          "message": "site: /compare/, zust against cargo (rustc), forge and blaze (#1720)\n\n* site: /compare/, zust against cargo (rustc), forge and blaze\n\nA page on the build times of the edit loop:\n- the real-world apps (bench/realworld.py --json, on main 60bfced30) under zago, cargo and forge, as dot plots on a\n  log axis and a table, with the scenarios zust fails on shown as such;\n- every path against cargo (the libraries of the 2026-12-10 dev-loop report and the apps above) as a heatmap;\n- blaze from PERFORMANCE.md (generated programs, disk, memory, tests/ui), with why it is not on the apps;\n- forge's own published numbers, marked as not comparable.\n\nbench/realworld.py: a dev scenario (edit-field, error/fix, check, test) that fails no longer drops the app's other\nnumbers; it is named in \"failed\". The JSON gets a \"meta\" block (date, commit, machine, versions) the page shows.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* compare: review fixes (ratio wording, cell contrast, missing timings, rustc label, meta commit)\n\n- the tooltip's ratio is of build times, not speed;\n- the heatmap's cell text takes the color with the higher contrast ratio;\n- no ratio from a missing timing (async, where zust fails, showed Infinity);\n- the blaze charts name rustc -C incremental as it is, not cargo;\n- realworld.py's meta names the checkout's commit only when zago is the one built from it, not one $ZAGO chose.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T01:15:59+09:00",
+          "tree_id": "61c3ccc113eac49ef9265ec0a6919f472bee4837",
+          "url": "https://github.com/mizchi/zust/commit/e460fc5144c886ae755ed1e2686d0c873379634e"
+        },
+        "date": 1797006544661,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
