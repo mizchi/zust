@@ -11645,3 +11645,102 @@ fn part131_range_patterns_of_floats_and_of_other_types() {
         ("const NAN: f32 = f32::NAN;\nfn f(x: f32) -> u8 {\n    match x {\n        NAN..=1.0 => 1,\n        _ => 0,\n    }\n}\n", Some((4, "cannot use NaN in patterns")), Some((4, "cannot use NaN in patterns"))),
     ]);
 }
+
+#[test]
+fn part132_invalid_left_hand_sides_of_assignments() {
+    // (`(a + b) = 3` / `1 = a`: E0070 at the `=`, as rustc, not "expression is not assignable" at the left; a statement
+    // missing its `;` before `*x = 0` is `foo() * x = 0`, E0070 alone; `true\n*x = true` is E0369 at the `*`. As rustc
+    // 1.97)
+    part118_cases(&[
+        ("fn foo() {}\nfn f() {\n    let mut y = 42;\n    let x = &mut y;\n    foo()\n    *x = 0;\n}\n", Some((6, "invalid left-hand side of assignment (E0070)")), Some((6, "invalid left-hand side of assignment (E0070)"))),
+        ("fn f() {\n    let a = 1;\n    let b = 2;\n    (a + b) = 3;\n}\n", Some((4, "invalid left-hand side of assignment (E0070)")), Some((4, "invalid left-hand side of assignment (E0070)"))),
+        ("fn f() {\n    let a = 1;\n    1 = a;\n}\n", Some((3, "invalid left-hand side of assignment (E0070)")), Some((3, "invalid left-hand side of assignment (E0070)"))),
+        ("struct S { x: i32 }\nfn mk() -> S { S { x: 1 } }\nfn f() {\n    let mut a = 0;\n    mk().x = 3;\n    a = 2;\n    let _ = a;\n}\n", None, None),
+        ("fn f(x: &mut bool) {\n    if true\n    *x = true {}\n}\n", Some((3, "cannot multiply `bool` by `&mut bool` (E0369)")), Some((3, "cannot multiply `bool` by `&mut bool` (E0369)"))),
+        ("fn f(x: &mut bool) {\n    let y: bool;\n    y = true\n    *x = true;\n}\n", Some((4, "cannot multiply `bool` by `&mut bool` (E0369)")), Some((4, "cannot multiply `bool` by `&mut bool` (E0369)"))),
+        ("fn f(b: bool) -> bool {\n    b + 1 == b % b\n}\n", Some((2, "cannot add `{integer}` to `bool` (E0369)")), Some((2, "cannot add `{integer}` to `bool` (E0369)"))),
+        // (an operator the program implements for bool)
+        ("struct M(u8);\nimpl std::ops::Mul<M> for bool {\n    type Output = u8;\n    fn mul(self, m: M) -> u8 {\n        if self { m.0 } else { 0 }\n    }\n}\nfn f() -> u8 {\n    true * M(3)\n}\n", None, None),
+        // (rustc goes on to the E0070 at the `=` too)
+        ("fn f() {\n    let mut y = 42;\n    let x = &mut y;\n    let u = ();\n    u * x = 0;\n}\n", Some((5, "cannot multiply `()` by `&mut i32` (E0369)")), Some((5, "cannot multiply `()` by `&mut i32` (E0369)"))),
+        ("fn f() {\n    let mut y = true;\n    let x = &mut y;\n    let _ = { true\n    *x = true };\n}\n", Some((5, "cannot multiply `bool` by `&mut bool` (E0369)")), Some((5, "cannot multiply `bool` by `&mut bool` (E0369)"))),
+    ]);
+}
+
+#[test]
+fn part132_loops_with_an_else_block() {
+    // (`for .. {} else {}`, `while .. {} else {}`, `loop {} else {}`: "`for...else` loops are not supported" at the
+    // `else`, not a parse error after it; an `if`'s `else` around loops is no such else. As rustc 1.97)
+    part118_cases(&[
+        ("fn f() {\n    for _ in 0..1 {\n    } else {\n    }\n}\n", Some((3, "`for...else` loops are not supported")), Some((3, "`for...else` loops are not supported"))),
+        ("fn f() {\n    let _ = while false {\n    } else {\n    };\n}\n", Some((3, "`while...else` loops are not supported")), Some((3, "`while...else` loops are not supported"))),
+        ("fn f() -> u8 {\n    let x = loop {\n        break 1;\n    } else {\n        return 0;\n    };\n    x\n}\n", Some((4, "`loop...else` loops are not supported")), Some((4, "`loop...else` loops are not supported"))),
+        ("fn f(c: bool) -> u8 {\n    if c {\n        for _ in 0..1 {}\n    } else {\n        while false {}\n    }\n    'a: loop {\n        break 'a;\n    }\n    0\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part132_use_paths_ending_in_self() {
+    // (`use std::mem::self;` names `mem`: no "defined multiple times" against itself; `use crate::foo::self;` of a
+    // module the crate does not have is E0432, of one it has at the crate root E0255. As rustc 1.97)
+    part118_cases(&[
+        ("use crate::foo::self;\nuse std::mem::self;\n", Some((1, "unresolved import `crate::foo` (E0432)")), Some((1, "unresolved import `crate::foo` (E0432)"))),
+        ("use std::mem::self;\nfn f() -> usize {\n    mem::size_of::<u8>()\n}\n", None, None),
+        ("mod foo {\n    pub fn f() {}\n}\nuse crate::foo::self;\n", Some((4, "the name `foo` is defined multiple times (E0255)")), Some((4, "the name `foo` is defined multiple times (E0255)"))),
+        ("mod m {\n    pub mod foo {\n        pub fn f() {}\n    }\n}\nuse crate::m::foo::self;\nfn g() {\n    foo::f();\n}\n", None, None),
+        ("mod b {\n    use crate::foo::self;\n}\n", Some((2, "unresolved import `crate::foo` (E0432)")), Some((2, "unresolved import `crate::foo` (E0432)"))),
+        ("mod b {\n    use self::foo::{self};\n}\n", Some((2, "unresolved import `self::foo` (E0432)")), Some((2, "unresolved import `self::foo` (E0432)"))),
+    ]);
+}
+
+#[test]
+fn part132_the_crate_root_inside_a_use_group() {
+    // (`use foo::{::bar};`: E0433 at the `::`, a comment before it or not, not a name defined twice; in groups without
+    // a prefix, `use {::{}};`, it starts the path. As rustc 1.97)
+    part118_cases(&[
+        ("mod foo {\n    pub fn bar() {}\n}\nuse foo::{::bar};\n", Some((4, "the crate root in paths can only be used in start position (E0433)")), Some((4, "the crate root in paths can only be used in start position (E0433)"))),
+        ("mod foo {\n    pub fn bar() {}\n}\nuse foo::{\n    // a comment\n    ::bar,\n};\n", Some((6, "the crate root in paths can only be used in start position (E0433)")), Some((6, "the crate root in paths can only be used in start position (E0433)"))),
+        ("mod foo {\n    pub fn bar() {}\n    pub fn baz() {}\n}\nuse foo::{bar, baz};\nfn f() {\n    bar();\n    baz();\n}\n", None, None),
+        ("mod a {\n    pub mod b {}\n}\nuse a::{b::{::c}};\n", Some((4, "the crate root in paths can only be used in start position (E0433)")), Some((4, "the crate root in paths can only be used in start position (E0433)"))),
+        ("use {};\nuse {::{}};\nuse {{::std}};\n", None, None),
+    ]);
+}
+
+#[test]
+fn part132_union_field_reads_outside_unsafe_after_other_errors() {
+    // (a read of a union field outside `unsafe` is E0133 only when the body has no other error: a private field
+    // (E0616) or a mismatched type (E0308) later in the body is what rustc reports. As rustc 1.97)
+    part118_cases(&[
+        ("mod m {\n    pub union U {\n        pub a: u8,\n        c: u8,\n    }\n}\nfn f() {\n    let u = m::U { a: 10 };\n    let a = u.a;\n    let c = u.c;\n}\n", Some((10, "field `c` of union `U` is private (E0616)")), Some((10, "field `c` of union `U` is private (E0616)"))),
+        ("union U {\n    a: u8,\n    b: u16,\n}\nfn f() -> u8 {\n    let u = U { a: 1 };\n    let x = u.a;\n    x\n}\n", Some((7, "access to union field is unsafe and requires unsafe block (E0133)")), Some((7, "access to union field is unsafe and requires unsafe block (E0133)"))),
+        ("union U {\n    a: u8,\n    b: u16,\n}\nfn f() -> u8 {\n    let u = U { a: 1 };\n    let x: u16 = u.a;\n    0\n}\n", Some((7, "mismatched types: expected `u16`, found `u8`")), Some((7, "mismatched types: expected `u16`, found `u8`"))),
+    ]);
+}
+
+#[test]
+fn part132_enum_discriminants_as_values_of_the_repr_type() {
+    // (discriminants are told apart as values of the repr type: `#[repr(u8)]`'s `A = 0, B = 256` are both 0, E0081 at the
+    // `enum` past its attributes, before the literal past `u8` (overflowing_literals), which is the error when no two
+    // collide. As rustc 1.97)
+    part118_cases(&[
+        ("#[repr(i32)]\nenum E {\n    A = 0,\n    B = 0x8000_0000_0000_0000,\n}\n", Some((2, "discriminant value `0` assigned more than once")), Some((2, "discriminant value `0` assigned more than once"))),
+        ("#[repr(u8)]\nenum E {\n    A = 0,\n    B = 256,\n}\n", Some((2, "discriminant value `0` assigned more than once")), Some((2, "discriminant value `0` assigned more than once"))),
+        ("#[repr(u8)]\nenum E {\n    A = 1,\n    B = 256,\n}\n", Some((4, "literal out of range for `u8`")), Some((4, "literal out of range for `u8`"))),
+        ("#[repr(u8)]\nenum E {\n    A = 255,\n    B = 0,\n    C = 1,\n}\n", None, None),
+        ("#[derive(Clone, Copy)]\n#[repr(u8)]\nenum E {\n    A = 3,\n    B = 3,\n}\n", Some((3, "discriminant value `3` assigned more than once")), Some((3, "discriminant value `3` assigned more than once"))),
+    ]);
+}
+
+#[test]
+fn part132_crates_without_main_by_the_no_main_attribute() {
+    // (`#![no_main]`: a binary crate without `main`, no E0601, its other errors reported; without the attribute, a crate
+    // with no `main` is E0601. As rustc 1.97)
+    for ed in [2021, 2024] {
+        let d = check_ed("#![no_main]\nfn func() {\n    let _: () = 1u8;\n}\n", ed);
+        assert!(d.len() == 1 && d[0].0 == 3 && d[0].1.contains("mismatched types: expected `()`, found `u8`"), "{d:?}");
+        let d = check_ed("#![no_main]\n#[allow(dead_code)]\nfn func() {}\n", ed);
+        assert!(d.is_empty(), "{d:?}");
+        let d = check_ed("#![allow(dead_code)]\nfn func() {}\n", ed);
+        assert!(d.len() == 1 && d[0].1.contains("no `main` function"), "{d:?}");
+    }
+}

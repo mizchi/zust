@@ -403,7 +403,7 @@ impl HoistScan {
                 }
                 self.walk(e);
             }
-            Expr::Assign(l, r) => {
+            Expr::Assign(l, r, _) => {
                 self.assign_target(l);
                 self.visit_expr(r);
             }

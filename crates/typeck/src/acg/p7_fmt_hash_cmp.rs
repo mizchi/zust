@@ -405,7 +405,7 @@ impl Cx<'_> {
         let mut named_e = vec![];
         for a in rest {
             match a {
-                Expr::Assign(left, right) => {
+                Expr::Assign(left, right, _) => {
                     let Expr::Path(_, p) = &**left else {
                         return err(SP, "expected `name = value`");
                     };

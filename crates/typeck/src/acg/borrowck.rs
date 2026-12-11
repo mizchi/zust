@@ -246,6 +246,8 @@ pub struct Bk {
     /// annotation): an ADT literal there (`let p = P(v);`, `Some(v)`, `(v, 1)`) is no coercion site for a field whose
     /// type is a type parameter
     pub hint_next: bool,
+    /// The assignment a statement with a `;` is (its address), for E0070 after a missing `;` (`foo()\n*x = 0;`)
+    pub semi_assign: usize,
     /// The arguments of the next call (a bit each) that its trait's declaration takes at a type its path does not fix
     /// (Cx::trait_open_args): no coercion sites, a `&mut` place passed is moved. Taken by the call
     pub open_args: u64,
@@ -1032,7 +1034,7 @@ fn may_exit(e: &Expr, depth: u32) -> bool {
         Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) | Expr::StructRest(_) => false,
         Expr::Macro(_, toks, _) => toks.contains("return") || toks.contains('?'),
         Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, ..) | Expr::Cast(x, _) | Expr::Let(_, x) => may_exit(x, d),
-        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Assign(a, b) | Expr::AssignOp(_, a, b, _) | Expr::Repeat(a, b) => may_exit(a, d) || may_exit(b, d),
+        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Assign(a, b, _) | Expr::AssignOp(_, a, b, _) | Expr::Repeat(a, b) => may_exit(a, d) || may_exit(b, d),
         Expr::Call(f, args) => may_exit(f, d) || args.iter().any(|a| may_exit(a, d)),
         Expr::MethodCall(r, _, _, args, _) => may_exit(r, d) || args.iter().any(|a| may_exit(a, d)),
         Expr::Tuple(es) | Expr::Array(es) => es.iter().any(|a| may_exit(a, d)),
@@ -5715,7 +5717,7 @@ impl Cx<'_> {
             }
         }
         match e {
-            Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) | Expr::Ref(true, l) => {
+            Expr::Assign(l, _, _) | Expr::AssignOp(_, l, _, _) | Expr::Ref(true, l) => {
                 // (`v[1] = 4`: v itself, as the capture stops at an index; through a `&mut` v, what it points to,
                 // `spans[i] = x` with `spans: &mut [Span]` (syn's token.rs), a unique borrow of `*spans`)
                 let mut l = &**l;

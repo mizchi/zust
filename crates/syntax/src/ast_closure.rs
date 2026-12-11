@@ -228,7 +228,7 @@ fn each_child(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     match e {
         Expr::Lit(_, _) | Expr::Path(..) | Expr::Continue(..) => {}
         Expr::Unary(_, x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, _, _) | Expr::Cast(x, _) => f(x),
-        Expr::Binary(_, l, r, _) | Expr::Assign(l, r) | Expr::AssignOp(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r) => {
+        Expr::Binary(_, l, r, _) | Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r) => {
             f(l);
             f(r);
         }
@@ -474,7 +474,7 @@ pub fn fmt_inline_names(f: &str) -> Vec<String> {
 
 /// A named format argument supplies a value without referring to a binding by its label.
 fn format_named_arg(arg: &Expr) -> Option<(&str, &Expr)> {
-    let Expr::Assign(left, value) = arg else { return None };
+    let Expr::Assign(left, value, _) = arg else { return None };
     let Expr::Path(None, path) = &**left else { return None };
     let [segment] = path.segs.as_slice() else { return None };
     if path.global || !segment.args.is_empty() {
@@ -871,7 +871,7 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         }
         // (the assignment itself is asked too: `*slot = cap` gives the capture away where its type is not `Copy`,
         // which only the typed test knows)
-        Expr::Assign(place, value) => return takes(e, caps, None) || moves_in_assignee(place, caps, takes) || moves_in(value, caps, takes),
+        Expr::Assign(place, value, _) => return takes(e, caps, None) || moves_in_assignee(place, caps, takes) || moves_in(value, caps, takes),
         Expr::MethodCall(..) | Expr::For(..) if takes(e, caps, None) => return true,
         Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
         // (an element of a tuple, an array or a struct literal, as an argument is: `.map(|v| (v, visitor))` (serde))
@@ -1070,7 +1070,7 @@ pub fn gives_away(c: &Expr, n: &str, by_value: &dyn Fn(&str) -> bool) -> bool {
         || moves_capture_places(c, &caps, &|e, names, _| {
             !names.is_empty()
                 && match e {
-                    Expr::Assign(_, v) => is_cap(unparen(v), names),
+                    Expr::Assign(_, v, _) => is_cap(unparen(v), names),
                     Expr::MethodCall(recv, m, _, args, _) => args.iter().any(|a| is_cap(unparen(a), names)) || is_cap(unparen(recv), names) && by_value(m),
                     Expr::For(_, _, iterable, _) => is_cap(unparen(iterable), names),
                     _ => false,
@@ -1824,7 +1824,7 @@ fn assign_base(e: &Expr) -> Option<String> {
 fn assigns_in(e: &Expr, caps: &[String]) -> bool {
     match e {
         Expr::Closure(..) => return false,
-        Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) if assign_base(l).is_some_and(|n| caps.iter().any(|c| *c == n)) => return true,
+        Expr::Assign(l, _, _) | Expr::AssignOp(_, l, _, _) if assign_base(l).is_some_and(|n| caps.iter().any(|c| *c == n)) => return true,
         _ => {}
     }
     let mut found = false;
@@ -2026,7 +2026,7 @@ impl EHash {
                 self.sub(r, memo);
                 self.span(sp);
             }
-            Expr::Assign(l, r) => {
+            Expr::Assign(l, r, _) => {
                 self.n(5);
                 self.sub(l, memo);
                 self.sub(r, memo);

@@ -423,7 +423,7 @@ impl Cx<'_> {
         }
         let left_ty = self.peek(left);
         if !assign && !self.prog.primitive_binary_operators.is_empty()
-            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float())
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool)
             && let Some(rhs) = self.peek(right)
             && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
         {
@@ -1617,6 +1617,13 @@ impl Cx<'_> {
                 _ => self.b.ins().uextend(types::I32, r),
             };
             return Ok(if op == "+" { self.b.ins().iadd(l, r32) } else { self.b.ins().isub(l, r32) });
+        }
+        // (`true * x`: bool has no arithmetic, E0369 at the operator whatever the right side is; not an operator the
+        // program implements for bool, `impl Mul<M> for bool`)
+        if let (Ty::Bool, "+" | "-" | "*" | "/" | "%", Expr::Binary(_, _, right, sp)) = (lt, op, b_expr)
+            && !self.prog.primitive_binary_operators.iter().any(|&(l, _, o, _)| l == Ty::Bool && o == op)
+        {
+            return Err(self.at(sp.at, self.cannot_op(op, lt, right)));
         }
         self.same(SP, rt, lt)?;
         if lt.is_float() {

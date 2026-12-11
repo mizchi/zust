@@ -1494,7 +1494,7 @@ impl Inf<'_> {
         for arg in &self.keep[ki] {
             match arg {
                 Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#") => {}
-                Expr::Assign(left, right) => {
+                Expr::Assign(left, right, _) => {
                     let name = match &**left { Expr::Path(None, p) => ident(p), _ => None };
                     let name = name.map(|n| n.strip_prefix("r#").unwrap_or(n));
                     let is_width = name.is_some_and(|n| widths.iter().any(|w| w == n));
@@ -3345,7 +3345,7 @@ impl Inf<'_> {
             Expr::Binary(op, l, r, _) => self.binary(op, l, r),
             // (構文木の AssignOp の演算子は `=` を除いたもの: `+=` は "+")
             Expr::AssignOp(op, l, r, _) => self.binary(&format!("{op}="), l, r),
-            Expr::Assign(l, r) => {
+            Expr::Assign(l, r, _) => {
                 let l = self.expr(l);
                 let expected = if self.ordered_arguments { self.resolve(l) } else { None };
                 let r = self.expr_expected(r, expected);
