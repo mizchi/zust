@@ -3672,6 +3672,9 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
                 (Some(x), Some(y)) if x == y && sa.args.len() == sb.args.len() => {
                     sa.args.iter().zip(&sb.args).all(|(&x, &y)| mtch(p, x, y, sol, lenient, depth + 1))
                 }
+                (Some(base), _) if p.cow_sized_base == Some(base) => p
+                    .cow_match_args(sa, b)
+                    .is_some_and(|(pattern, value)| mtch(p, pattern, value, sol, lenient, depth + 1)),
                 _ => false,
             }
         }

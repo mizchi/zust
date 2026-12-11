@@ -9197,7 +9197,7 @@ impl Cx<'_> {
                 }
             } else if n == 2
                 && self.prog.sigs[id as usize].self_ty.is_some_and(|t| self.prog.has_param(t))
-                && !(p.segs[0].args.is_empty() && self.prog.bare_by_defaults(&p.segs[0].name))
+                && !(p.segs[0].args.is_empty() && self.prog.bare_default_base(&p.segs[0].name).is_some())
             {
                 // `T::dec(r)` (T a concrete type in the instance): the generic impl's type arguments from Self (not
                 // from a struct's defaults: `W::new(5u64)` of `struct W<T = u8>` infers them)
@@ -9209,7 +9209,7 @@ impl Cx<'_> {
                 && (self.prog.sigs[id as usize].self_ty.is_some_and(|t| self.prog.has_param(t))
                     || n == 3 && self.prog.sigs[id as usize].trait_of.is_some()
                         && self.env.params.iter().any(|(name, _)| *name == p.segs[0].name))
-                && !(p.segs[n - 2].args.is_empty() && self.prog.bare_by_defaults(&p.segs[n - 2].name))
+                && !(p.segs[n - 2].args.is_empty() && self.prog.bare_default_base(&p.segs[n - 2].name).is_some())
             {
                 // A path such as `P::E::decode(bytes)` names an associated type as Self.
                 // Use it to specialize both generic impls and default trait functions.
@@ -9221,7 +9221,7 @@ impl Cx<'_> {
         if self.seg_self.is_none() && self.prog.sigs[id as usize].trait_of.is_some() && matches!(self.prog.sigs[id as usize].self_ty, None | Some(Ty::Param(0))) && !self.prog.sigs[id as usize].generics.is_empty() {
             if let Expr::Path(q, p) = &**func {
                 // (a struct's defaults only without an expected type: `let b: Buf<5> = Buf::default();` is a Buf<5>)
-                let by_defaults = || expected.is_some() && p.segs.len() == 2 && p.segs[0].args.is_empty() && self.prog.bare_by_defaults(&p.segs[0].name);
+                let by_defaults = || expected.is_some() && p.segs.len() == 2 && p.segs[0].args.is_empty() && self.prog.bare_default_base(&p.segs[0].name).is_some();
                 self.seg_self = match q {
                     Some(q) => self.parse_ty(q).ok(),
                     None if by_defaults() => None,

@@ -485,6 +485,9 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
 /// the self type and the arguments (`<S as Trait<usize>>::Assoc` is `#targs:Trait#Assoc` of `(S, usize)`)
 pub const TARGS_PREFIX: &str = "#targs:";
 
+/// The result projection of a type bounded by a callable trait.
+pub const FN_OUTPUT: &str = "__FnOutput";
+
 /// The name a generic associated type's application has: `P::Pointer<String>` is the associated type
 /// `#gat:Pointer` of the tuple `(P, String)` (Program::assoc_of takes it apart)
 pub const GAT_PREFIX: &str = "#gat:";

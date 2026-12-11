@@ -8162,14 +8162,17 @@ impl Cx<'_> {
         }
         if sol.iter().any(|s| s.is_none_or(|ty| has_hole(self.prog, ty))) {
             self.args_from_partial_bounds(&sig, &mut sol);
-            // The receiver of a method from a callable blanket impl can supply
-            // parameters that are only named by the receiver's Fn bound.
-            if sig.has_self
-                && let Some(Ty::Param(index)) = sig.self_ty
-                && matches!(sig.params.first(), Some(Ty::Param(receiver) | Ty::Ref(_, Ty::Param(receiver))) if *receiver == index)
-                && sig.comparable_method_regions()
-                && sol.iter().any(Option::is_none)
-            {
+            // A trait method's receiver can supply a callable whose Fn bound
+            // names a parameter left unsolved by the method's arguments and result.
+            let callable_receiver = match sig.self_ty {
+                Some(Ty::Param(index)) => matches!(
+                    sig.params.first(),
+                    Some(Ty::Param(receiver) | Ty::Ref(_, Ty::Param(receiver))) if *receiver == index
+                ),
+                Some(Ty::Struct(_)) => sig.impl_trait.is_some(),
+                _ => false,
+            };
+            if sig.has_self && callable_receiver && sig.comparable_method_regions() && sol.contains(&None) {
                 self.solve_from_fn_bounds(&sig, &mut sol);
             }
             // prelude の helper のダミーの型引数 `G` (呼ばれた分だけインスタンスにするためのもの) は ()
