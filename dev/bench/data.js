@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797006510663,
+  "lastUpdate": 1797006519314,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -264640,6 +264640,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 271.867,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e460fc5144c886ae755ed1e2686d0c873379634e",
+          "message": "site: /compare/, zust against cargo (rustc), forge and blaze (#1720)\n\n* site: /compare/, zust against cargo (rustc), forge and blaze\n\nA page on the build times of the edit loop:\n- the real-world apps (bench/realworld.py --json, on main 60bfced30) under zago, cargo and forge, as dot plots on a\n  log axis and a table, with the scenarios zust fails on shown as such;\n- every path against cargo (the libraries of the 2026-12-10 dev-loop report and the apps above) as a heatmap;\n- blaze from PERFORMANCE.md (generated programs, disk, memory, tests/ui), with why it is not on the apps;\n- forge's own published numbers, marked as not comparable.\n\nbench/realworld.py: a dev scenario (edit-field, error/fix, check, test) that fails no longer drops the app's other\nnumbers; it is named in \"failed\". The JSON gets a \"meta\" block (date, commit, machine, versions) the page shows.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* compare: review fixes (ratio wording, cell contrast, missing timings, rustc label, meta commit)\n\n- the tooltip's ratio is of build times, not speed;\n- the heatmap's cell text takes the color with the higher contrast ratio;\n- no ratio from a missing timing (async, where zust fails, showed Infinity);\n- the blaze charts name rustc -C incremental as it is, not cargo;\n- realworld.py's meta names the checkout's commit only when zago is the one built from it, not one $ZAGO chose.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T01:15:59+09:00",
+          "tree_id": "61c3ccc113eac49ef9265ec0a6919f472bee4837",
+          "url": "https://github.com/mizchi/zust/commit/e460fc5144c886ae755ed1e2686d0c873379634e"
+        },
+        "date": 1797006518148,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.698,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.259,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.739,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 29.243,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.941,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.4,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.064,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 389.406,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 271.961,
             "unit": "MiB"
           }
         ]
