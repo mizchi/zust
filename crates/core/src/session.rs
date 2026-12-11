@@ -3027,6 +3027,12 @@ impl Session {
             Some(p) => p,
             None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items)
                 .map_err(|e| {
+                    // Layout can encounter a generic Self before the const-argument checks.
+                    if e.contains("cannot find constant `Self::")
+                        && let Some(error) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks)
+                    {
+                        return error;
+                    }
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
                     } else if e == "no `main` function" {
@@ -15164,23 +15170,27 @@ fn stricter_impl_where(src: &str, items: &[SrcItem]) -> Option<String> {
     None
 }
 
-/// Whether a type names the type parameter n
+/// Whether a type names an enclosing type or const parameter.
 fn ty_names(t: &crate::parse::Ty, n: &str) -> bool {
     use crate::parse::{Bound, GArg, Ty as PTy};
+    let in_const = |expr: &Expr| crate::ast_closure::used_vars_at(expr).iter().any(|(name, _)| name == n)
+        || const_expr_type_parameter(expr, &[n]).is_some();
     let path = |p: &crate::parse::Path| {
-        p.segs.iter().any(|s| {
-            s.name == n
-                || s.args.iter().any(|a| match a {
+        !p.global && p.segs.first().is_some_and(|seg| seg.name == n)
+            || p.segs.iter().any(|s| {
+                s.args.iter().any(|a| match a {
                     GArg::Ty(t) | GArg::Bind(_, t) => ty_names(t, n),
-                    _ => false,
+                    GArg::Const(e) => in_const(e),
+                    GArg::Lifetime(_) => false,
                 })
                 || s.fn_args.as_ref().is_some_and(|(ps, r)| ps.iter().any(|t| ty_names(t, n)) || r.as_deref().is_some_and(|t| ty_names(t, n)))
-        })
+            })
     };
     let bounds = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if path(p)));
     match t {
         PTy::Path(q, p) => q.as_deref().is_some_and(|q| ty_names(q, n)) || path(p),
-        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty_names(i, n),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) => ty_names(i, n),
+        PTy::Array(i, len) => ty_names(i, n) || in_const(len),
         PTy::Tuple(ts) => ts.iter().any(|t| ty_names(t, n)),
         PTy::Fn(ps, r) => ps.iter().any(|t| ty_names(t, n)) || ty_names(r, n),
         PTy::Impl(bs) | PTy::Dyn(bs) => bounds(bs),
@@ -25093,11 +25103,8 @@ fn gated_declarations(
             continue;
         }
         let text = &src[item.start..item.end];
-        if has_const_parameters(i, item, sums)
-            || const_generic_parameters(i, item, sums).any(|(name, bounds)| !name.starts_with('#') && !const_parameter_bound(bounds))
-                && has_type_dependent_const_syntax(text)
-        {
-            const_items.push(i);
+        if has_const_argument_parameters(i, item, sums, text) {
+            const_items.push((i, false));
         }
         let (feature, message) = match item.kind {
             ItemKind::TraitMember(_) if text.contains('=') => {
@@ -25125,6 +25132,7 @@ fn gated_declarations(
         let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
         return Some(format!("{line}:{col}: {message} (E0658)"));
     }
+    collect_generic_self_const_items(src, items, sums, imported, &mut const_items);
     if const_items.is_empty() {
         return None;
     }
@@ -25135,29 +25143,99 @@ fn gated_declarations(
 /// A type-dependent const path in an array length or a braced const argument is
 /// worth reading again after summarizing its enclosing item.
 fn has_type_dependent_const_syntax(text: &str) -> bool {
-    if !text.contains("::") {
-        return false;
-    }
+    text.contains("::") && has_anonymous_const_syntax(text)
+}
+
+fn has_anonymous_const_syntax(text: &str) -> bool {
     text.find('[').is_some_and(|start| text[start + 1..].contains(';'))
         || text.match_indices('<').any(|(start, _)| text[start + 1..].trim_start().starts_with('{'))
 }
 
-#[inline]
-fn has_const_parameters(i: usize, item: &SrcItem, sums: &[Summary]) -> bool {
-    let sm = &sums[i];
-    if let (ItemKind::Normal, [(_, sig)]) = (item.kind, sm.fns.as_slice()) && sm.adt_bounds.is_empty() {
-        return sig.generics.iter().any(|(_, bounds)| const_parameter_bound(bounds));
+fn collect_generic_self_const_items(
+    src: &str, items: &[SrcItem], sums: &[Summary], imported: &[bool], const_items: &mut Vec<(usize, bool)>,
+) {
+    let Some(last) = items.last() else { return };
+    let mut generic_impls = FxMap::default();
+    let mut previous = None;
+    // The lexer yields items in source order. Look up only items that mention `Self`.
+    for at in memchr::memmem::find_iter(&src.as_bytes()[..last.end], b"Self") {
+        let Some(i) = items.partition_point(|item| item.start <= at).checked_sub(1) else { continue };
+        let item = &items[i];
+        if previous == Some(i) || at >= item.end || imported[i] {
+            continue;
+        }
+        previous = Some(i);
+        if has_anonymous_const_syntax(&src[item.start..item.end])
+            && anonymous_const_has_generic_self(i, items, sums, src, &mut generic_impls)
+        {
+            match const_items.binary_search_by_key(&i, |&(index, _)| index) {
+                Ok(position) => const_items[position].1 = true,
+                Err(position) => const_items.insert(position, (i, true)),
+            }
+        }
     }
-    const_parameters(i, item, sums).next().is_some()
+}
+
+fn anonymous_const_has_generic_self(
+    i: usize, items: &[SrcItem], sums: &[Summary], src: &str, impls: &mut FxMap<usize, bool>,
+) -> bool {
+    let item = &items[i];
+    let summary = &sums[i];
+    if matches!(item.kind, ItemKind::TraitMember(_)) {
+        return true;
+    }
+    if !summary.structs.is_empty() || !summary.enums.is_empty() {
+        return !summary.adt_generics.is_empty()
+            || summary.adt_regions.as_ref().is_some_and(|regions| !regions.lts.is_empty());
+    }
+    let owner = match item.kind {
+        ItemKind::ImplMember(owner) => owner as usize,
+        _ if summary.impl_self_ty.is_some() => i,
+        _ => return false,
+    };
+    *impls.entry(owner).or_insert_with(|| {
+        let summary = &sums[owner];
+        let item = &items[owner];
+        let text = &src[item.start..item.end];
+        if summary.impl_generics.is_empty() && summary.hdr_regions.is_none() && summary.impl_head.is_none()
+            && !text.contains("'_")
+        {
+            return false;
+        }
+        let head = if matches!(item.kind, ItemKind::ImplHeader) { format!("{text}}}") } else { text.to_owned() };
+        let Ok(parsed) = crate::parse::parse_file(&head) else { return false };
+        let Some(crate::parse::ItemKind::Impl(generics, _, subject, _)) = parsed.items.first().map(|i| &i.kind) else { return false };
+        crate::regions::mentions_lt(subject, "'_") || generics.params.iter().any(|parameter| match parameter {
+            crate::parse::GParam::Lifetime(name) => crate::regions::mentions_lt(subject, name),
+            crate::parse::GParam::Ty(name, ..) | crate::parse::GParam::Const(name, ..) => ty_names(subject, name),
+        })
+    })
+}
+
+#[inline]
+fn has_const_argument_parameters(i: usize, item: &SrcItem, sums: &[Summary], text: &str) -> bool {
+    fn relevant<'a>(parameters: impl Iterator<Item = &'a (String, Vec<String>)>, text: &str) -> bool {
+        let mut has_type_parameter = false;
+        for (name, bounds) in parameters {
+            if const_parameter_bound(bounds) {
+                return true;
+            }
+            has_type_parameter |= !name.starts_with('#');
+        }
+        has_type_parameter && has_type_dependent_const_syntax(text)
+    }
+
+    let summary = &sums[i];
+    if let (ItemKind::Normal, [(_, sig)]) = (item.kind, summary.fns.as_slice())
+        && summary.adt_bounds.is_empty() && summary.impl_generics.is_empty() && summary.trait_generics.is_empty()
+    {
+        return relevant(sig.generics.iter(), text);
+    }
+    relevant(const_generic_parameters(i, item, sums), text)
 }
 
 fn const_parameter_bound(bounds: &[String]) -> bool {
     bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))
-}
-
-fn const_parameters<'a>(i: usize, item: &SrcItem, sums: &'a [Summary]) -> impl Iterator<Item = &'a str> {
-    const_generic_parameters(i, item, sums)
-        .filter_map(|(name, bounds)| const_parameter_bound(bounds).then_some(name.as_str()))
 }
 
 /// The enclosing parameters of types and consts that a const argument could mention.
@@ -25181,20 +25259,22 @@ struct ConstArgumentParameters<'a> {
     types: &'a [&'a str],
     pattern_values: &'a [&'a str],
     gate_arguments: bool,
+    self_type_only: bool,
     source: &'a str,
 }
 
 const GENERIC_CONST_OPERATION: &str = "generic parameters may not be used in const operations";
 const GENERIC_REPEAT_LENGTH: &str = "constant expression depends on a generic parameter";
+const GENERIC_SELF_CONST: &str = "generic `Self` types are currently not permitted in anonymous constants";
 
 /// Check restricted const arguments and references to const parameters in patterns.
 fn check_const_arguments_and_patterns(
-    original: &str, src: &str, items: &[SrcItem], sums: &[Summary], const_items: &[usize],
+    original: &str, src: &str, items: &[SrcItem], sums: &[Summary], const_items: &[(usize, bool)],
     marks: &[(usize, usize)], gate_arguments: bool,
 ) -> Option<String> {
     use crate::parse::ItemKind as Parsed;
     let imports = std::cell::OnceCell::new();
-    for &i in const_items {
+    for &(i, generic_self) in const_items {
         let item = &items[i];
         let (mut values, mut types) = (Vec::new(), Vec::new());
         for (name, bounds) in const_generic_parameters(i, item, sums).filter(|(name, _)| !name.starts_with('#')) {
@@ -25240,32 +25320,44 @@ fn check_const_arguments_and_patterns(
             imports.get(at).is_some_and(|&line| line < first + text.lines().count())
         };
         let pattern_values = if shadows { &[][..] } else { &values };
-        let names = ConstArgumentParameters { values: &values, types: &types, pattern_values, gate_arguments, source: text };
-        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let names = ConstArgumentParameters { values: &values, types: &types, pattern_values, gate_arguments, self_type_only: false, source: text };
+        let in_trait = matches!(item.kind, ItemKind::TraitMember(_));
+        let parsed = if in_trait { crate::parse::parse_trait_member(text) } else { crate::parse::parse_file(text) };
+        let Ok(file) = parsed else { continue };
         let Some(parsed) = file.items.first() else { continue };
-        let at = gate_arguments.then(|| match &parsed.kind {
-            Parsed::Fn(sig, _) => sig.recv_ty.as_ref().and_then(|t| const_argument_in_type(t, names))
-                .or_else(|| sig.params.iter().find_map(|(_, t)| const_argument_in_type(t, names)))
-                .or_else(|| sig.ret.as_ref().and_then(|t| const_argument_in_type(t, names)))
-                .or_else(|| const_argument_in_generics(&sig.generics, names)),
-            Parsed::Struct(_, g, fields) | Parsed::Union(_, g, fields) => const_argument_in_generics(g, names)
-                .or_else(|| const_argument_in_fields(fields, names)),
-            Parsed::Enum(_, g, variants) => const_argument_in_generics(g, names)
-                .or_else(|| variants.iter().find_map(|(_, fields, _)| const_argument_in_fields(fields, names))),
-            Parsed::Impl(g, tr, ty, _) => tr.as_ref().and_then(|(_, path)| const_argument_in_path(path, names))
-                .or_else(|| const_argument_in_type(ty, names)).or_else(|| const_argument_in_generics(g, names)),
-            Parsed::Trait(_, g, bounds, _) | Parsed::Type(_, g, bounds, None) => const_argument_in_generics(g, names)
-                .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, names))),
-            Parsed::Type(_, g, _, Some(ty)) => const_argument_in_generics(g, names).or_else(|| const_argument_in_type(ty, names)),
-            Parsed::Const(_, Some(ty), _) => const_argument_in_type(ty, names),
-            _ => None,
-        }).flatten();
-        let issue = at.map(|at| (at, GENERIC_CONST_OPERATION)).or_else(|| match &parsed.kind {
-            Parsed::Fn(sig, body) => {
-                sig.params.iter().find_map(|(pat, _)| const_parameter_in_pattern(pat, names.pattern_values, Default::default(), "function parameters cannot shadow const parameters (E0530)"))
-                    .or_else(|| body.as_ref().and_then(|body| const_argument_in_block(body, names)))
+        let check = |names: ConstArgumentParameters<'_>| {
+            let at = names.gate_arguments.then(|| match &parsed.kind {
+                Parsed::Fn(sig, _) => sig.recv_ty.as_ref().and_then(|t| const_argument_in_type(t, names))
+                    .or_else(|| sig.params.iter().find_map(|(_, t)| const_argument_in_type(t, names)))
+                    .or_else(|| sig.ret.as_ref().and_then(|t| const_argument_in_type(t, names)))
+                    .or_else(|| const_argument_in_generics(&sig.generics, names)),
+                Parsed::Struct(_, g, fields) | Parsed::Union(_, g, fields) => const_argument_in_generics(g, names)
+                    .or_else(|| const_argument_in_fields(fields, names)),
+                Parsed::Enum(_, g, variants) => const_argument_in_generics(g, names)
+                    .or_else(|| variants.iter().find_map(|(_, fields, _)| const_argument_in_fields(fields, names))),
+                Parsed::Impl(g, tr, ty, _) => tr.as_ref().and_then(|(_, path)| const_argument_in_path(path, names))
+                    .or_else(|| const_argument_in_type(ty, names)).or_else(|| const_argument_in_generics(g, names)),
+                Parsed::Trait(_, g, bounds, _) | Parsed::Type(_, g, bounds, None) => const_argument_in_generics(g, names)
+                    .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, names))),
+                Parsed::Type(_, g, _, Some(ty)) => const_argument_in_generics(g, names).or_else(|| const_argument_in_type(ty, names)),
+                Parsed::Const(_, Some(ty), _) => const_argument_in_type(ty, names),
+                _ => None,
+            }).flatten();
+            at.map(|at| (at, GENERIC_CONST_OPERATION)).or_else(|| match &parsed.kind {
+                Parsed::Fn(sig, body) => {
+                    sig.params.iter().find_map(|(pat, _)| const_parameter_in_pattern(pat, names.pattern_values, Default::default(), "function parameters cannot shadow const parameters (E0530)"))
+                        .or_else(|| body.as_ref().and_then(|body| const_argument_in_block(body, names)))
+                }
+                _ => None,
+            })
+        };
+        let issue = (!values.is_empty() || !types.is_empty()).then(|| check(names)).flatten().or_else(|| {
+            if !generic_self || !gate_arguments {
+                return None;
             }
-            _ => None,
+            let self_only = ConstArgumentParameters { values: &[], types: &["Self"], pattern_values: &[], self_type_only: true, ..names };
+            let message = if in_trait { GENERIC_CONST_OPERATION } else { GENERIC_SELF_CONST };
+            check(self_only).map(|(at, _)| (at, message))
         });
         let Some((at, message)) = issue else { continue };
         let line = item.line + at.line.saturating_sub(1) as usize;
@@ -25456,7 +25548,9 @@ fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Optio
         Expr::Struct(path, ..) => const_argument_in_path(path, names),
         Expr::MethodCall(_, _, args, ..) => const_argument_in_args(args, names),
         Expr::Cast(_, t) => const_argument_in_type(t, names),
-        Expr::Repeat(_, len) => {
+        // Repeat lengths use distinct inference rules, including the legacy
+        // acceptance of repeat lengths such as `[0; Self::LEN]`.
+        Expr::Repeat(_, len) if !names.self_type_only => {
             if !names.types.is_empty() && let Some(at) = const_expr_type_parameter(len, names.types) {
                 return Some((at, GENERIC_REPEAT_LENGTH));
             }
