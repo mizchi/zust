@@ -437,6 +437,12 @@ struct EarlyTraitConst {
     generics: Vec<(String, Vec<String>)>,
 }
 
+#[derive(Clone)]
+struct EarlyRecordConst {
+    owner: TySyn,
+    params: Vec<(String, It)>,
+}
+
 /// The types in a generic associated constant's declaration, over the impl's parameters.
 #[derive(Clone, Debug)]
 pub struct GenericConst {
@@ -1114,6 +1120,7 @@ pub struct Program {
     const_scalar_fns: FxMap<String, ScalarConstFn>,
     const_unit_fns: FxMap<String, Vec<UnitConstFn>>,
     early_trait_consts: FxMap<u32, EarlyTraitConst>,
+    early_record_consts: FxMap<u32, EarlyRecordConst>,
     scalar_const_bound_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<ScalarConstBoundCheck>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
@@ -3068,6 +3075,7 @@ impl Program {
             const_scalar_fns: Default::default(),
             const_unit_fns: Default::default(),
             early_trait_consts: Default::default(),
+            early_record_consts: Default::default(),
             scalar_const_bound_checks: None,
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
@@ -3581,6 +3589,17 @@ impl Program {
                         owner: self_ty.clone(), trait_name: trait_name.clone(),
                         arguments: owner.impl_trait_args.clone(), generics: owner.impl_generics.clone(),
                     });
+                }
+                if stat.is_none() && early == Ty::Unit
+                    && let Some(owner) = header(ii).map(|index| &sums[index as usize])
+                    && owner.impl_trait.is_none() && !owner.impl_generics.is_empty()
+                    && owner.impl_self_ty.as_ref() == Some(t)
+                    && !owner.assoc_bounds.iter().any(|(_, _, bounds)| bounds.first().is_some_and(|b| b == "#hdr"))
+                    && let Some(params) = owner.impl_generics.iter().map(|(name, bounds)| {
+                        Some((name.clone(), It::of_name(declared_const_param(bounds)?)?))
+                    }).collect::<Option<Vec<_>>>()
+                {
+                    p.early_record_consts.insert(p.consts.len() as u32, EarlyRecordConst { owner: t.clone(), params });
                 }
                 if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
@@ -9995,6 +10014,9 @@ impl Program {
                     self.const_part(x, depth + 1, pick)
                 }
             }
+            Expr::Path(None, p) if let Some(value) = self.const_generic_record(p, depth + 1) => {
+                self.const_part(&value?, depth + 1, pick).map(|(part, _)| (part, true))
+            }
             Expr::Field(x, f, _) => {
                 let (field, from_const) = self.const_field(x, f, depth + 1)?;
                 let (part, other) = self.const_part(&field, depth + 1, pick)?;
@@ -10173,6 +10195,77 @@ impl Program {
             };
         }
         Ok(record)
+    }
+
+    /// Resolve a generic associated record constant before function signatures are available.
+    fn const_generic_record(&self, path: &crate::parse::Path, depth: u32) -> Option<R<crate::parse::Expr>> {
+        use crate::parse::Expr;
+        if self.early_record_consts.is_empty() || depth > 64 {
+            return None;
+        }
+        let [owner, member] = path.segs.as_slice() else { return None };
+        if path.global || owner.fn_args.is_some() || member.fn_args.is_some() || !member.args.is_empty() {
+            return None;
+        }
+        let alias;
+        let base_name = if self.struct_index.contains_key(&owner.name) {
+            owner.name.as_str()
+        } else {
+            alias = self.alias_base(&owner.name)?;
+            alias.as_str()
+        };
+        let base = *self.struct_index.get(base_name)?;
+        let index = *self.const_index.get(&format!("{base_name}::{}", member.name))?;
+        let declaration = self.early_record_consts.get(&index)?;
+        if self.const_group.contains_key(&index) {
+            return None;
+        }
+        let ty @ Ty::Struct(sid) = self.path_self(path, &TyEnv::default())? else { return None };
+        if self.base_of(sid) != base || self.has_param(ty) {
+            return None;
+        }
+        let names: Vec<_> = declaration.params.iter().map(|(name, _)| name.as_str()).collect();
+        let template = self.resolve_g(&declaration.owner, &names).ok()?;
+        let mut inferred = vec![None; names.len()];
+        if !self.match_ty_exact(template, ty, &mut inferred) {
+            return None;
+        }
+        let bindings = declaration.params.iter().zip(inferred).map(|((name, kind), ty)| {
+            let bits = ty?.const_argument_bits()?;
+            Some((name.clone(), kind.wrap(bits as i128), Some(*kind), None))
+        }).collect::<Option<Vec<_>>>()?;
+        let mut record_path = path.clone();
+        record_path.segs.pop();
+        Some((|| {
+            let constant = &self.consts[index as usize];
+            let initializer = self.const_initializer(&constant.name, &constant.expr)?;
+            let initializer = subst_consts(&initializer, &bindings);
+            let definition = &self.structs[sid as usize];
+            let record_constructor = |constructor: &crate::parse::Path| {
+                if self.struct_by_p(&PPath::of(constructor), None) != Some(base) {
+                    return false;
+                }
+                if constructor.segs.last().is_some_and(|owner| owner.args.is_empty()) {
+                    return true;
+                }
+                let written = crate::parse::Ty::Path(None, constructor.clone());
+                crate::ast_types::tysyn(&written, None).ok()
+                    .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty)
+            };
+            let (fields, _) = self.const_part(&initializer, depth + 1, &|value| match value {
+                Expr::Call(target, values)
+                    if let Expr::Path(None, constructor) = strip_parens(target)
+                        && record_constructor(constructor) && definition.fields.len() == values.len()
+                        && definition.fields.iter().enumerate().all(|(i, (name, _, _))| name.parse::<usize>() == Ok(i)) =>
+                {
+                    Some(definition.fields.iter().zip(values).map(|((name, _, _), value)| (name.clone(), value.clone())).collect())
+                }
+                Expr::Struct(constructor, fields, None)
+                    if record_constructor(constructor) && definition.fields.len() == fields.len() => Some(fields.clone()),
+                _ => None,
+            })?;
+            self.const_record_value(&Expr::Struct(record_path, fields, None), depth)
+        })())
     }
 
     /// The payload type of the prelude's NonZero wrapper, including during layout.
@@ -13067,7 +13160,10 @@ impl Program {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_ty_of(x),
             Expr::Unary(op, x, _) if op == "*" => self.const_array_pointer_element(x),
             Expr::Struct(path, _, _) => {
-                if path.segs.last().is_some_and(|name| !name.args.is_empty()) {
+                if path.segs.last().is_some_and(|name| !name.args.is_empty())
+                    || matches!(path.segs.as_slice(), [name] if !path.global && self.aliases.contains_key(&name.name)
+                        && !self.struct_index.contains_key(&name.name))
+                {
                     let written = crate::parse::Ty::Path(None, path.clone());
                     let ty @ Ty::Struct(id) = self.resolve(&crate::ast_types::tysyn(&written, None).ok()?).ok()? else { return None };
                     return (!self.structs[id as usize].is_enum).then_some(ty);
