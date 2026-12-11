@@ -2604,11 +2604,23 @@ impl Cx<'_> {
         if output.is_none() && inferred.is_none() {
             return None;
         }
-        if !args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic())) {
-            return None;
-        }
         let Ty::Struct(ret) = self.ret else { return None };
         let base = self.prog.base_of(ret);
+        let callback = args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic()));
+        let inferred_method = match operand {
+            Expr::MethodCall(_, name, generics, _, _) if output.is_some() && args.is_empty() && generics.is_empty() => {
+                self.prog.fns_named(name).is_some_and(|methods| methods.iter().any(|&method| {
+                    let sig = &self.prog.sigs[method as usize];
+                    sig.has_self && sig.is_generic()
+                        && matches!(sig.ret, Ty::Struct(result) if self.prog.base_of(result) == base
+                            && self.prog.structs[result as usize].args.first().is_some_and(|&ty| self.prog.has_param(ty)))
+                }))
+            }
+            _ => false,
+        };
+        if !callback && !inferred_method {
+            return None;
+        }
         let family = self.std_struct_name(ret);
         // Inference can resolve the operand's error through a unique `From`
         // impl. Keep that source type when lowering the generic callback.
