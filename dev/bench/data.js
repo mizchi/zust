@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797027387432,
+  "lastUpdate": 1797027395253,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -439766,6 +439766,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c00b63af811a7b38b87a312bcef3f324dfc994c2"
         },
         "date": 1797026412930,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6426,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bdae4fecf2d1a4494c8ddfda68a548db757fa0a5",
+          "message": "Evaluate scalar tuple patterns in const blocks (#1766)\n\n* Evaluate scalar tuple patterns in const blocks\n\n* Keep character types in constant tuple calls",
+          "timestamp": "2026-12-12T07:04:48+09:00",
+          "tree_id": "88d7f12061360bbf375ec1bdc175548616bb968e",
+          "url": "https://github.com/mizchi/zust/commit/bdae4fecf2d1a4494c8ddfda68a548db757fa0a5"
+        },
+        "date": 1797027394426,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
