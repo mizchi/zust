@@ -10517,7 +10517,9 @@ impl Cx<'_> {
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
                 && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip)
                     && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
-                        || self.elided_argument_apart(id, &sig0, i + skip, pt))));
+                        || self.elided_argument_apart(id, &sig0, i + skip, pt)
+                        // (an argument by value whose lifetimes the callee's result cannot name)
+                        || (!ref_self && self.bk_arg_apart(id, i + skip)))));
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()

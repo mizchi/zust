@@ -3975,6 +3975,13 @@ impl Session {
                 return Err(format!("{line}:1: {m}"));
             }
         }
+        // (E0491: an impl's method well formed by what the trait's declaration of it implies)
+        if !prog.user_traits.is_empty() {
+            if let Some((ii, at_ret, m)) = crate::acg::regionck::impl_method_wf(&prog) {
+                let line = items.get(ii as usize).map_or(0, |it| it.line);
+                return Err(name_line(&format!("{line}:1: \u{6}{}\u{6}{m}", if at_ret { "r" } else { "f" }), &src, &items));
+            }
+        }
         if let Some((ci, tn)) = crate::acg::static_not_sync(&prog) {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
             return Err(format!("{line}:1: `{tn}` cannot be shared between threads safely: the type of a `static` must be Sync (E0277)"));
@@ -14269,6 +14276,23 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
     }
     if part == "f" {
         return toks.get(k).map(|t| t.1);
+    }
+    // (`outlives 'a 'b`: the `'b` of a bound `'a: .. + 'b` in the generics or the where clause)
+    // (a lifetime is its name's token after the `'`, which the tokenizer skips)
+    if let Some((a, b)) = part.strip_prefix("outlives ").and_then(|r| r.split_once(' ')) {
+        let lt = |j: usize, name: &str| toks[j].1 > 0 && text.as_bytes()[toks[j].1 - 1] == b'\'' && Some(tk(j)) == name.strip_prefix('\'');
+        for j in k..toks.len().saturating_sub(1) {
+            if lt(j, a) && tk(j + 1) == ":" {
+                let mut i = j + 2;
+                while i < toks.len() && !matches!(tk(i), "," | "{" | ";" | ">" | "where") {
+                    if lt(i, b) {
+                        return Some(toks[i].1 - 1);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        return None;
     }
     // (the parameters' `(`: after `fn` (not `pub(crate)`'s) and outside the generics' `<..>` (not a bound's `Fn()`))
     let from = (k..toks.len()).find(|&j| tk(j) == "fn").map_or(k, |j| j + 1);

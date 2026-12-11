@@ -5278,11 +5278,15 @@ impl Program {
             .flat_map(|(sid, traits)| traits.iter().map(move |tr| (sid, tr.as_str())))
             .collect();
         // (E0195 for the methods of an impl of a type that is not a struct (`impl<'a> Foo<'a> for &'a isize`), which
-        // the loop below does not reach: the method's own early-bound lifetimes are the trait's)
+        // the loop below does not reach: the method's own early-bound lifetimes are the trait's. Also a tuple's
+        // (`impl Tr for ()`), whose impl the loop below does not list)
         {
             for &(mi, ii) in &user_impl_methods {
                 let ms = &p.sigs[mi];
-                let (Some(tr), None, true) = (ms.impl_trait.as_deref(), ms.impl_of, ms.has_body) else { continue };
+                let (Some(tr), true) = (ms.impl_trait.as_deref(), ms.has_body) else { continue };
+                if ms.impl_of.is_some_and(|sid| !p.is_tuple(sid) || p.impls.contains(&(sid, tr.to_string()))) {
+                    continue;
+                }
                 let m = p.names[mi].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
                 // (an impl of a reference names its methods `__ref_m`)
                 // (the declaration of the same name first: a method may be named `__ref_m` itself)
@@ -5450,6 +5454,36 @@ impl Program {
                 let once = |t: &str| sums[..user].iter().filter(|s| s.trait_decl.as_deref() == Some(t)).count() == 1;
                 if cycle && once(tr) && seen.iter().all(|t| once(t)) {
                     return Err(format!("{}:1: cycle detected when computing the super predicates of `{tr}` (E0391)", items[ii].line));
+                }
+            }
+        }
+        // (E0391: a trait an associated type of a supertrait is bounded by that is the trait itself, or has it among its
+        // supertraits (`trait B: A<T: B>`, `trait B: A<T: C>` with `trait C: B`): its implied clauses need its own. At
+        // that bound)
+        if !user_traits.is_empty() {
+            for (ii, sm) in sums[..user].iter().enumerate() {
+                let Some(tr) = sm.trait_decl.as_deref() else { continue };
+                let Some((_, bs)) = sm.trait_generics.iter().find(|g| g.0 == "#assoc_bound_traits") else { continue };
+                let once = |t: &str| sums[..user].iter().filter(|s| s.trait_decl.as_deref() == Some(t)).count() == 1;
+                for b in bs {
+                    // (the bound's line is of the item's text)
+                    let Some((name, (line, col))) = b.split_once('@').and_then(|(n, at)| Some((n, at.split_once(':')?))) else { continue };
+                    let at = format!("{}:{col}", items.get(ii).map_or(1, |it| it.line) + line.parse::<usize>().unwrap_or(1) - 1);
+                    let mut seen: FxSet<&str> = FxSet::default();
+                    let mut todo = vec![name];
+                    let mut cycle = false;
+                    while let Some(t) = todo.pop() {
+                        if t == tr {
+                            cycle = true;
+                            break;
+                        }
+                        if user_traits.contains(t) && seen.insert(t) {
+                            todo.extend(p.trait_supers.get(t).into_iter().flatten().map(|s| s.as_str()));
+                        }
+                    }
+                    if cycle && once(tr) {
+                        return Err(format!("{at}: cycle detected when computing the implied clauses of `{tr}` (E0391)"));
+                    }
                 }
             }
         }
@@ -19404,8 +19438,21 @@ fn early_mismatch(decl: &FnSig, imp: &FnSig, m: &str, captures: (bool, bool)) ->
         false
     };
     // (a bound with none of the method's own lifetimes may be the impl header's (`impl<'a: 'b, 'b>`): not compared)
-    if mrel.iter().any(|&(a, b)| (a >= 0 || b >= 0) && decl_outer(a) && decl_outer(b) && !implied(a, b)) {
-        return Some(format!("impl has stricter requirements than trait: method `{m}` (E0276)"));
+    if let Some(&(a, b)) = mrel.iter().find(|&&(a, b)| (a >= 0 || b >= 0) && decl_outer(a) && decl_outer(b) && !implied(a, b)) {
+        // (at the bound's lifetime, as rustc: `where 'a: 'static` at `'static`, by the session's sig_part)
+        let name = |x: i32| -> Option<String> {
+            if x == -1 {
+                return Some("'static".into());
+            }
+            if x <= -100 {
+                return names.get((-100 - x) as usize).cloned();
+            }
+            let r = imp.regions.as_deref()?;
+            let k = me.iter().enumerate().filter(|e| *e.1).nth(x as usize)?.0;
+            r.lts.get(r.outer as usize + k).cloned()
+        };
+        let at = name(a).zip(name(b)).map_or(String::new(), |(a, b)| format!("\u{6}outlives {a} {b}\u{6}"));
+        return Some(format!("{at}impl has stricter requirements than trait: method `{m}` (E0276)"));
     }
     None
 }
