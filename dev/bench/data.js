@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797008719292,
+  "lastUpdate": 1797008726433,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -357217,6 +357217,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9b4de167d02713963d30e8530ba4e06b0c568996"
         },
         "date": 1797008029759,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.323,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.304,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.346,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "677e66ab9c259b77e1b42c2a2b1937a1b8bf28ad",
+          "message": "Support borrowed keys in ordered map lookups (#1722)\n\n* Support borrowed keys in ordered map lookups\n\n* Diagnose missing borrowed-key bounds in generic map callers\n\n* Register expected output for the regression fixture\n\n* Prove the borrowed key type of BTreeMap lookups",
+          "timestamp": "2026-12-12T01:53:36+09:00",
+          "tree_id": "a483a69ebe1b8677a1f559625b8f2def63a7ae55",
+          "url": "https://github.com/mizchi/zust/commit/677e66ab9c259b77e1b42c2a2b1937a1b8bf28ad"
+        },
+        "date": 1797008725660,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
