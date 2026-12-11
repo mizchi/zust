@@ -5333,6 +5333,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
+    note_unit_const_fn(item, sm, &sig, fs, body, &name);
     lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), sm)?;
     sm.fns.push((name, sig));
     Ok(())
@@ -5981,6 +5982,31 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     sm.const_fns.push((name.to_string(), ps, item.init_text.clone()));
 }
 
+/// Keep const helpers that obtain a scalar from the trait bound of a unit value.
+fn note_unit_const_fn(item: &Item, sm: &mut Summary, sig: &SigSyn, fs: &PSig, body: &Block, name: &str) {
+    if !sig.is_const || sig.is_unsafe || sig.has_self || sig.impl_trait.is_some() || !sig.preds.is_empty()
+        || !matches!(sig.params.as_slice(), [TySyn::Named(parameter)]
+            if sig.generics.iter().any(|(name, bounds)| name == parameter && bounds.iter().any(|bound| bound.contains('<'))))
+    {
+        return;
+    }
+    let [(pattern, _)] = fs.params.as_slice() else { return };
+    let parameter = match pattern {
+        Pat::Ident(false, _, name, None) => name.as_str(),
+        Pat::Wild => "_",
+        _ => return,
+    };
+    let [Stmt::Expr(tail, false)] = body.stmts.as_slice() else { return };
+    match tail {
+        Expr::Path(None, path) if path.segs.len() == 2 => {}
+        Expr::Call(callee, args) if matches!((&**callee, args.as_slice()),
+            (Expr::Path(None, path), [Expr::Path(None, argument)])
+                if path.segs.len() == 1 && matches!(argument.segs.as_slice(), [segment] if segment.name == parameter)) => {}
+        _ => return,
+    }
+    sm.const_fns.push((format!("{name}#const-unit"), vec![parameter.to_string()], item.init_text.clone()));
+}
+
 /// [`summarize`] of a free fn with a body: its signature, and the closures in it
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let name = fs.name.clone();
@@ -5999,6 +6025,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
+    note_unit_const_fn(item, sm, &sig, fs, body, &name);
     // Layout helpers can require a named bound even when they take no value arguments.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
         && sig.preds.is_empty()

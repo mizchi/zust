@@ -416,6 +416,27 @@ struct ScalarConstBoundCheck {
     line: usize,
 }
 
+#[derive(Clone)]
+struct UnitConstFn {
+    sig: SigSyn,
+    body: UnitConstBody,
+    line: usize,
+}
+
+#[derive(Clone)]
+enum UnitConstBody {
+    Associated { owner: String, member: String },
+    Forward(crate::parse::Path),
+}
+
+#[derive(Clone)]
+struct EarlyTraitConst {
+    owner: TySyn,
+    trait_name: String,
+    arguments: Vec<TySyn>,
+    generics: Vec<(String, Vec<String>)>,
+}
+
 /// The types in a generic associated constant's declaration, over the impl's parameters.
 #[derive(Clone, Debug)]
 pub struct GenericConst {
@@ -1091,6 +1112,8 @@ pub struct Program {
     /// Functions whose const parameters can be inferred from the result before evaluation.
     pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
     const_scalar_fns: FxMap<String, ScalarConstFn>,
+    const_unit_fns: FxMap<String, Vec<UnitConstFn>>,
+    early_trait_consts: FxMap<u32, EarlyTraitConst>,
     scalar_const_bound_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<ScalarConstBoundCheck>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
@@ -3054,6 +3077,8 @@ impl Program {
             const_fns: Default::default(),
             const_generic_fns: Default::default(),
             const_scalar_fns: Default::default(),
+            const_unit_fns: Default::default(),
+            early_trait_consts: Default::default(),
             scalar_const_bound_checks: None,
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
@@ -3169,6 +3194,16 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if let Some(name) = n.strip_suffix("#const-unit") {
+                    if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
+                        && let Some(body) = Self::unit_const_body(b)
+                    {
+                        let member = name.rsplit("::").next().unwrap_or(name);
+                        p.const_unit_fns.entry(member.to_string()).or_default()
+                            .push(UnitConstFn { sig: sig.clone(), body, line: items[si].line });
+                    }
+                    continue;
+                }
                 if let Some(name) = n.strip_suffix("#const-scalar") {
                     if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name) {
                         p.const_scalar_fns.insert(name.to_string(), ScalarConstFn {
@@ -3207,6 +3242,11 @@ impl Program {
                 let body = n.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
                 let inherent = sm.fns.iter().find(|(name, sig)| name == n && sig.impl_trait.is_none())
                     .and_then(|(_, sig)| sig.self_ty.as_ref().filter(|ty| matches!(ty, TySyn::App(..))).map(|ty| (sig, ty)));
+                if let Some((_, sig)) = sm.fns.iter().find(|(name, sig)| name == n
+                    && sig.self_ty.is_none() && sig.generics.is_empty() && !sig.is_unsafe && matches!(&sig.ret, TySyn::Tuple(_)))
+                {
+                    p.early_const_fn_items.insert(n.clone(), sig.clone());
+                }
                 let key = if let Some((_, owner)) = inherent.filter(|(sig, owner)| sig.generics.is_empty()
                     && (!sig.has_self || !sig.is_unsafe && matches!(sig.params.as_slice(), [TySyn::Ref(false, param)] if &**param == *owner)
                         && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int() || ty == Ty::Bool)))
@@ -3298,7 +3338,7 @@ impl Program {
                 }
             }
         }
-        if !p.const_scalar_fns.is_empty() {
+        if !p.const_scalar_fns.is_empty() || !p.const_unit_fns.is_empty() {
             p.scalar_const_bound_checks = Some(Default::default());
         }
         if !p.const_pointer_layouts.is_empty() || !p.const_callable_fns.is_empty() {
@@ -3544,6 +3584,15 @@ impl Program {
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
                 let early = p.early_prim_ty(t).filter(|t| t.is_int()).unwrap_or(Ty::Unit);
+                if stat.is_none() && early != Ty::Unit && !p.const_unit_fns.is_empty()
+                    && let Some(owner) = header(ii).map(|index| &sums[index as usize])
+                    && let (Some(trait_name), Some(self_ty)) = (&owner.impl_trait, &owner.impl_self_ty)
+                {
+                    p.early_trait_consts.insert(p.consts.len() as u32, EarlyTraitConst {
+                        owner: self_ty.clone(), trait_name: trait_name.clone(),
+                        arguments: owner.impl_trait_args.clone(), generics: owner.impl_generics.clone(),
+                    });
+                }
                 if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
                 {
@@ -10116,15 +10165,81 @@ impl Program {
         let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
         for (name, field) in fields {
             let (ty, _) = self.field(sid, name).ok_or("unsupported constant record field")?;
-            *field = if matches!(ty, Ty::Array(..)) {
-                crate::ast_consteval::const_array_value(self, field, ty, depth + 1)?
-            } else {
-                let ty = It::of_ty(ty).ok_or("unsupported constant record field")?;
-                let (value, _) = self.eval_t(field, depth + 1, Some(ty))?;
-                typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(field))
+            *field = match ty {
+                Ty::Array(..) => crate::ast_consteval::const_array_value(self, field, ty, depth + 1)?,
+                Ty::Struct(id) if let Some(kind) = self.const_nonzero_kind(ty) => {
+                    let payload = self.const_nonzero_payload(field, ty, kind, depth + 1)?;
+                    let base = &self.structs[self.base_of(id) as usize].name;
+                    let Expr::Path(None, path) = crate::parse::parse_expr(&format!("{base}::<{}>", kind.name()))?
+                        else { return Err("unsupported NonZero type in constant".into()) };
+                    Expr::Struct(path, vec![("0".into(), typed_lit(payload, Some(kind), crate::parse::expr_pos(field)))], None)
+                }
+                Ty::Struct(_) => {
+                    let record = self.const_record_value(field, depth + 1)?;
+                    if self.const_ty_of(&record) != Some(ty) {
+                        return Err("mismatched nested constant record type".into());
+                    }
+                    record
+                }
+                _ => {
+                    let ty = It::of_ty(ty).ok_or("unsupported constant record field")?;
+                    let (value, _) = self.eval_t(field, depth + 1, Some(ty))?;
+                    typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(field))
+                }
             };
         }
         Ok(record)
+    }
+
+    /// The payload type of the prelude's NonZero wrapper, including during layout.
+    fn const_nonzero_kind(&self, ty: Ty) -> Option<It> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        if crate::prelude::unrenamed(&self.structs[base as usize].name) != "NonZero"
+            || !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            return None;
+        }
+        match self.structs[id as usize].args.as_slice() {
+            [inner] => It::of_ty(*inner),
+            _ => None,
+        }
+    }
+
+    fn const_nonzero_payload(&self, expr: &crate::parse::Expr, ty: Ty, kind: It, depth: u32) -> R<i128> {
+        use crate::parse::{Expr, Ty as SyntaxTy};
+        let (value, _) = self.const_part(expr, depth, &|expr| {
+            matches!(expr, Expr::Call(..) | Expr::Struct(..)).then(|| expr.clone())
+        })?;
+        let Ty::Struct(id) = ty else { return Err("expected NonZero in constant".into()) };
+        let base = self.base_of(id);
+        let field = match &value {
+            Expr::Struct(_, fields, None) if self.const_ty_of(&value) == Some(ty)
+                && let [(name, field)] = fields.as_slice() && name == "0" => field,
+            Expr::Call(function, fields) if let Expr::Path(None, path) = strip_parens(function)
+                && let [owners @ .., constructor] = path.segs.as_slice()
+                && !owners.is_empty() && constructor.name == "new_unchecked" && constructor.args.is_empty()
+                && let [field] = fields.as_slice() =>
+            {
+                let mut owner = path.clone();
+                owner.segs.pop();
+                let syntax = SyntaxTy::Path(None, owner.clone());
+                let owner_is_expected = crate::ast_types::tysyn(&syntax, None).ok()
+                    .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty);
+                let owner_is_generic = owners.last().is_some_and(|owner| owner.args.is_empty())
+                    && self.struct_by_p(&PPath::of(&owner), None) == Some(base);
+                if !owner_is_expected && !owner_is_generic {
+                    return Err("mismatched NonZero constructor in constant".into());
+                }
+                field
+            }
+            _ => return Err("unsupported NonZero initializer in constant".into()),
+        };
+        let value = self.typed_const_argument(field, kind, depth + 1, "mismatched NonZero payload in constant", None)?;
+        if value == 0 {
+            return Err("zero is invalid for NonZero (E0080)".into());
+        }
+        Ok(value)
     }
 
     /// A nongeneric const method taking a shared receiver from a named constant and returning bool.
@@ -10275,26 +10390,54 @@ impl Program {
     }
 
     fn eval_block_in<T>(
-        &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
-        depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+        &self, mut b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
+        mut depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         use crate::parse::{Expr, Pat, Stmt};
         if depth > 64 {
             return Err("constant is too deeply nested".into());
         }
-        let n = b.stmts.len();
-        for (k, s) in b.stmts.iter().enumerate() {
+        let mut next = 0;
+        while let Some(s) = b.stmts.get(next) {
+            let k = next;
+            next += 1;
             let value = match s {
                 Stmt::Expr(crate::parse::Expr::Return(Some(value), _), _) if function_body => Some(value.as_ref()),
-                Stmt::Expr(value, false) if !statement_block && k + 1 == n => Some(value),
+                Stmt::Expr(value, false) if !statement_block && next == b.stmts.len() => Some(value),
                 _ => None,
             };
             if let Some(value) = value {
+                // Keep enclosing bindings available to assertion arguments
+                // that are parsed only while evaluating a tail block.
+                if !env.is_empty() && let Expr::Block(None, _, block) = strip_parens(value) {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err("constant is too deeply nested".into());
+                    }
+                    b = block;
+                    next = 0;
+                    continue;
+                }
                 let value = subst_consts(value, env);
                 self.note_refs(&value);
                 return finish(&value);
             }
             match s {
+                Stmt::Let(Pat::Tuple(patterns), annotation, Some(init), None, _) => {
+                    let init = subst_consts(init, env);
+                    self.note_refs(&init);
+                    let values = self.eval_const_tuple(&init, annotation.as_ref(), depth + 1, types)?;
+                    if values.len() != patterns.len() {
+                        return Err("tuple pattern length does not match the constant".into());
+                    }
+                    for (pattern, (value, kind)) in patterns.iter().zip(values) {
+                        match pattern {
+                            Pat::Ident(false, _, name, None) => env.push((name.clone(), value, kind, None)),
+                            Pat::Wild => {}
+                            _ => return Err("unsupported tuple pattern in a constant".into()),
+                        }
+                    }
+                }
                 Stmt::Let(Pat::Ident(false, _, name, None), ty, Some(init), None, ..) => {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
@@ -10488,6 +10631,86 @@ impl Program {
             return Err("constant condition must be boolean".into());
         }
         Ok(value != 0)
+    }
+
+    pub(crate) fn eval_const_tuple(
+        &self, expr: &crate::parse::Expr, annotation: Option<&crate::parse::Ty>, depth: u32, types: Option<&TyEnv>,
+    ) -> R<Vec<(i128, Option<It>)>> {
+        let empty = TyEnv::default();
+        let shape = annotation.map(|ty| {
+            let syntax = crate::ast_types::tysyn(ty, None)?;
+            self.resolve_env(&syntax, types.unwrap_or(&empty))
+        }).transpose()?;
+        self.eval_const_tuple_in(expr, shape, depth, types)
+    }
+
+    fn eval_const_tuple_in(
+        &self, expr: &crate::parse::Expr, shape: Option<Ty>, depth: u32, types: Option<&TyEnv>,
+    ) -> R<Vec<(i128, Option<It>)>> {
+        use crate::parse::Expr;
+        if depth > 64 {
+            return Err("constant is too deeply nested".into());
+        }
+        let scalar = |ty| match ty {
+            Ty::Bool => Some(It::BOOL),
+            Ty::Char => Some(It::CHAR),
+            ty => It::of_ty(ty),
+        };
+        match strip_parens(expr) {
+            Expr::Tuple(items) => {
+                let fields = match shape {
+                    Some(Ty::Struct(sid)) if self.is_tuple(sid) && self.structs[sid as usize].args.len() == items.len() =>
+                        Some(self.structs[sid as usize].args.as_slice()),
+                    Some(Ty::Unit) if items.is_empty() => None,
+                    None => None,
+                    _ => return Err("mismatched tuple type in constant".into()),
+                };
+                items.iter().enumerate().map(|(i, field)| {
+                    if let Some(fields) = fields {
+                        let kind = scalar(fields[i]).ok_or("unsupported tuple element in a constant")?;
+                        let value = self.typed_const_argument(field, kind, depth + 1, "mismatched tuple element in constant", types)?;
+                        Ok((value, Some(kind)))
+                    } else {
+                        self.eval_t_in(field, depth + 1, None, types)
+                    }
+                }).collect()
+            }
+            Expr::Call(callee, args) if let Expr::Path(None, path) = strip_parens(callee)
+                && let Some(name) = self.const_fn_name(path)
+                && let Some(signature) = self.early_const_fn_items.get(name)
+                && matches!(signature.ret, TySyn::Tuple(_)) =>
+            {
+                let (params, body) = &self.const_fns[name];
+                if args.len() != params.len() {
+                    return Err("wrong number of arguments in a constant call".into());
+                }
+                let result = self.resolve(&signature.ret)?;
+                if shape.is_some_and(|expected| expected != result) {
+                    return Err("mismatched tuple type in constant".into());
+                }
+                let mut env = Vec::with_capacity(args.len());
+                for ((parameter, arg), declared) in params.iter().zip(args).zip(&signature.params) {
+                    let kind = scalar(self.resolve(declared)?).ok_or("unsupported parameter in a constant tuple call")?;
+                    let value = self.typed_const_argument(arg, kind, depth + 1, "mismatched argument in constant tuple call", types)?;
+                    env.push((parameter.clone(), value, Some(kind), None));
+                }
+                let Expr::Block(_, _, body) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+                self.eval_block_with(&body, &mut env, depth + 1, None, true, None, |tail| {
+                    self.eval_const_tuple_in(tail, Some(result), depth + 1, None)
+                })
+            }
+            Expr::MethodCall(receiver, method, generics, args, _)
+                if generics.is_empty() && args.is_empty()
+                    && let Some(value) = crate::ast_consteval::expand_const_view(self, receiver, method, depth + 1) =>
+            {
+                let (value, result) = value?;
+                if shape.is_some_and(|expected| expected != result) {
+                    return Err("mismatched tuple type in constant".into());
+                }
+                self.eval_const_tuple_in(&value, Some(result), depth + 1, types)
+            }
+            _ => Err("unsupported tuple expression in constant".into()),
+        }
     }
 
     /// A one-segment type name's primitive integer name, through aliases (`type Lane = i32` -> "i32"); "" for another
@@ -10966,17 +11189,18 @@ impl Program {
     /// Check a scalar argument's literal before the evaluator truncates it to the parameter's width.
     fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
         use crate::parse::Expr;
+        let exact_kind = kind == It::BOOL || kind == It::CHAR;
         let (literal, negative) = match strip_parens(expression) {
             Expr::Unary(op, operand, _) if op == "-" => (strip_parens(operand), true),
             other => (other, false),
         };
         if let Expr::Lit(text, pos) = literal {
-            if text.starts_with('\'') || const_float_literal(text) {
+            if text.starts_with('\'') && (kind != It::CHAR || negative) || const_float_literal(text) {
                 return Err(placed_at(mismatch.into(), *pos));
             }
             if text.starts_with(|c: char| c.is_ascii_digit()) && let Some(magnitude) = lit_int(text).map(|v| v as u128) {
                 let written = self.static_ty(literal).unwrap_or(kind);
-                if kind == It::BOOL || written.name() != kind.name() || negative && !kind.signed {
+                if exact_kind || written.name() != kind.name() || negative && !kind.signed {
                     return Err(placed_at(mismatch.into(), *pos));
                 }
                 self.check_const_literal_range(magnitude, kind, negative, *pos)?;
@@ -10984,7 +11208,7 @@ impl Program {
                 return Ok(kind.wrap(if negative { value.wrapping_neg() } else { value }));
             }
         }
-        let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)
+        let (value, actual) = self.eval_t_in(expression, depth, (!exact_kind).then_some(kind), types)
             .map_err(|error| if error == "reference is not a scalar constant" { mismatch.into() } else { error })?;
         if (kind == It::BOOL && actual != Some(It::BOOL)) || actual.is_some_and(|actual| actual.name() != kind.name()) {
             return Err(mismatch.into());
@@ -11240,6 +11464,173 @@ impl Program {
             return self.implements(ty, bound);
         }
         self.tdb.holds_in(self, ty, bound, &[], &[]) == crate::traits::Ans::Yes
+    }
+
+    fn unit_const_body(source: &str) -> Option<UnitConstBody> {
+        use crate::parse::{Expr, Stmt};
+        let Expr::Block(None, false, block) = crate::parse::parse_expr(source).ok()? else { return None };
+        let [Stmt::Expr(tail, false)] = block.stmts.as_slice() else { return None };
+        match tail {
+            Expr::Path(None, path) if let [owner, member] = path.segs.as_slice() => Some(UnitConstBody::Associated {
+                owner: owner.name.clone(), member: member.name.clone(),
+            }),
+            Expr::Call(callee, _) if let Expr::Path(None, path) = strip_parens(callee) => Some(UnitConstBody::Forward(path.clone())),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    fn unit_scalar_const_call(
+        &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32, want: Option<It>, env: Option<&TyEnv>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        use crate::parse::Expr;
+        if self.const_unit_fns.is_empty() {
+            return None;
+        }
+        let functions = self.unit_const_candidates(path)?;
+        let [argument] = args else { return None };
+        let Expr::Path(None, value) = strip_parens(argument) else { return None };
+        let empty = TyEnv::default();
+        let ty = crate::ast_types::tysyn(&crate::parse::Ty::Path(None, value.clone()), None).ok()?;
+        let unit @ Ty::Struct(sid) = self.resolve_env(&ty, env.unwrap_or(&empty)).ok()? else { return None };
+        let base = self.base_of(sid);
+        if !self.unit_structs.contains(&self.structs[base as usize].name) || self.has_param(unit)
+            || self.struct_by_p(&PPath::of(value), None) != Some(base)
+        {
+            return None;
+        }
+        self.eval_unit_const_fn(functions, path, unit, depth, want, env.unwrap_or(&empty), None)
+    }
+
+    fn unit_const_candidates(&self, path: &crate::parse::Path) -> Option<&[UnitConstFn]> {
+        if path.global { return None; }
+        let functions = match path.segs.as_slice() {
+            [function] | [_, function] => self.const_unit_fns.get(&function.name),
+            _ => None,
+        }?;
+        Some(functions)
+    }
+
+    /// Evaluate a scalar forwarded from a unit argument's trait bound before ordinary function lowering.
+    fn eval_unit_const_fn(
+        &self, functions: &[UnitConstFn], path: &crate::parse::Path, unit: Ty, depth: u32, want: Option<It>, env: &TyEnv,
+        caller_bound: Option<(&str, &[Ty])>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        use crate::parse::GArg;
+        if depth > 48 || path.global {
+            return None;
+        }
+        let owner = if path.segs.len() > 1 { Some(self.path_self(path, env)?) } else { None };
+        let mut functions = functions.iter().filter(|function| {
+            function.sig.self_ty.as_ref().and_then(|ty| self.resolve(ty).ok()) == owner
+                && function.sig.self_ty.is_some() == owner.is_some()
+        });
+        let function = functions.next()?;
+        if functions.next().is_some() {
+            return None;
+        }
+        let sig = &function.sig;
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let resolve = |ty| self.resolve_with(ty, &|name| {
+            if name == "Self" { owner } else { names.iter().position(|&parameter| parameter == name).map(|i| Ty::Param(i as u8)) }
+        }).ok();
+        let [parameter] = sig.params.as_slice() else { return None };
+        let Ty::Param(index) = resolve(parameter)? else { return None };
+        let mut solved = vec![None; names.len()];
+        let written = &path.segs.last()?.args;
+        if written.len() > names.len() {
+            return None;
+        }
+        for (slot, argument) in solved.iter_mut().zip(written) {
+            let GArg::Ty(ty) = argument else { return None };
+            let syntax = crate::ast_types::tysyn(ty, None).ok()?;
+            *slot = Some(self.resolve_env(&syntax, env).ok()?);
+        }
+        let ret = resolve(&sig.ret)?;
+        if !self.match_ty_exact(Ty::Param(index), unit, &mut solved) {
+            return None;
+        }
+        if let Ty::Param(index) = ret && solved[index as usize].is_none() {
+            solved[index as usize] = want.and_then(|kind| Ty::prim(kind.name()));
+        }
+        let bounds = &sig.generics[index as usize].1;
+        let mut traits = bounds.iter().filter(|bound| bound.as_str() != "Copy");
+        let (trait_name, arguments) = crate::ast_summary::bound_args(traits.next()?)?;
+        if traits.next().is_some() || !bounds.iter().any(|bound| bound == "Copy")
+            || !sig.generics.iter().enumerate().all(|(i, (_, bounds))| i == index as usize || bounds.is_empty())
+        {
+            return None;
+        }
+        let templates = arguments.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+        if let Some((provided, arguments)) = caller_bound {
+            if provided != trait_name || arguments.len() != templates.len()
+                || !templates.iter().zip(arguments).all(|(&expected, &actual)| self.match_ty_exact(expected, actual, &mut solved))
+            {
+                return None;
+            }
+        }
+        let types = solved.into_iter().collect::<Option<Vec<_>>>()?;
+        if types.iter().any(|&ty| self.has_param(ty)) {
+            return None;
+        }
+        let arguments: Vec<_> = templates.iter().map(|&ty| self.subst(ty, &types)).collect();
+        let result = self.subst(ret, &types);
+        let kind = It::of_ty(result)?;
+        let env = TyEnv {
+            self_ty: owner,
+            self_sid: owner.and_then(|ty| if let Ty::Struct(sid) = ty { Some(sid) } else { None }),
+            params: names.iter().zip(types).map(|(&name, ty)| (name.to_string(), ty)).collect(),
+        };
+        let value = match &function.body {
+            UnitConstBody::Associated { owner, member } => {
+                if owner != names[index as usize] {
+                    return None;
+                }
+                self.early_trait_integer(unit, &trait_name, &arguments, member, kind, depth + 1)
+            }
+            UnitConstBody::Forward(path) =>
+                self.eval_unit_const_fn(self.unit_const_candidates(path)?, path, unit, depth + 1, Some(kind), &env, Some((&trait_name, &arguments))),
+        }?;
+        if let Some(checks) = &self.scalar_const_bound_checks {
+            checks.lock().unwrap().push(ScalarConstBoundCheck { ty: unit, bound: "Copy".into(), line: function.line });
+        } else if !self.implements(unit, "Copy") {
+            return Some(Err(format!("the trait bound `{}: Copy` is not satisfied (E0277)", self.tn(unit))));
+        }
+        Some(value.and_then(|(value, actual)| {
+            if actual.map(It::name) == Some(kind.name()) {
+                Ok((value, Some(kind)))
+            } else {
+                Err("mismatched return type in constant call".into())
+            }
+        }))
+    }
+
+    fn early_trait_integer(
+        &self, unit: Ty, trait_name: &str, arguments: &[Ty], member: &str, kind: It, depth: u32,
+    ) -> Option<R<(i128, Option<It>)>> {
+        let Ty::Struct(sid) = unit else { return None };
+        let name = &self.structs[self.base_of(sid) as usize].name;
+        let index = self.const_index.get(&format!("{name} as {trait_name}::{member}"))
+            .or_else(|| self.const_index.get(&format!("{name}::{member}")))?;
+        let indices = self.const_group.get(index).map_or(std::slice::from_ref(index), |&group| self.const_groups[group as usize].as_slice());
+        let mut matching = indices.iter().copied().filter(|index| {
+            let Some(declaration) = self.early_trait_consts.get(index) else { return false };
+            if declaration.trait_name != trait_name || declaration.arguments.len() != arguments.len() {
+                return false;
+            }
+            let names: Vec<_> = declaration.generics.iter().map(|(name, _)| name.as_str()).collect();
+            let mut solution = vec![None; names.len()];
+            self.resolve_g(&declaration.owner, &names).is_ok_and(|owner| self.match_ty_exact(owner, unit, &mut solution))
+                && declaration.arguments.iter().zip(arguments).all(|(written, &actual)| {
+                    self.resolve_g(written, &names).is_ok_and(|written| self.match_ty_exact(written, actual, &mut solution))
+                })
+        });
+        let index = matching.next()?;
+        let constant = &self.consts[index as usize];
+        if matching.next().is_some() || !self.early_trait_consts[&index].generics.is_empty() || It::of_ty(constant.ty) != Some(kind) {
+            return None;
+        }
+        Some(self.const_int_t(&constant.name, depth))
     }
 
     /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
@@ -11977,6 +12368,9 @@ impl Program {
                 Ok((to.wrap(value), Some(to)))
             }
             Expr::Call(f, args) if let Expr::Path(None, path) = strip_parens(f)
+                && let Some(result) = self.unit_scalar_const_call(path, args, depth, want, env)
+            => result,
+            Expr::Call(f, args) if let Expr::Path(None, path) = strip_parens(f)
                 && let Some(result) = self.generic_scalar_const_call(path, args, depth, want, env)
             => result,
             // A scalar const function's body with its parameters bound.
@@ -12463,6 +12857,11 @@ impl Program {
                     && let Some(len) = self.const_array_len(recv) =>
             {
                 Ok((i128::from(len), It::of_name("usize")))
+            }
+            Expr::MethodCall(recv, method, types, args, _) if method == "get" && types.is_empty() && args.is_empty()
+                && let Some(ty) = self.const_ty_of(recv) && let Some(kind) = self.const_nonzero_kind(ty) =>
+            {
+                Ok((self.const_nonzero_payload(recv, ty, kind, depth + 1)?, Some(kind)))
             }
             Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
                 && let Some(result) = self.const_unit_variant_method(recv, method, depth, span.start) =>
@@ -20699,6 +21098,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Ref(mutable, referent) => Expr::Ref(*mutable, r(referent)),
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
+        Expr::Tuple(elements) => Expr::Tuple(elements.iter().map(|element| subst_consts(element, env)).collect()),
         Expr::Array(elements) => Expr::Array(elements.iter().map(|element| subst_consts(element, env)).collect()),
         Expr::Struct(path, fields, rest) => Expr::Struct(
             path.clone(), fields.iter().map(|(name, value)| (name.clone(), subst_consts(value, env))).collect(),
@@ -20733,6 +21133,10 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
                         let init = init.as_ref().map(|x| subst_consts(x, &env));
                         if let crate::parse::Pat::Ident(_, _, n, _) = &*pat {
                             env.retain(|(x, ..)| x != n);
+                        } else if let crate::parse::Pat::Tuple(fields) = &*pat {
+                            env.retain(|(x, ..)| !fields.iter().any(|field| {
+                                matches!(field, crate::parse::Pat::Ident(false, _, name, None) if x == name)
+                            }));
                         }
                         *st = crate::parse::Stmt::Let(pat.clone(), ty.clone(), init, els.clone(), *pos);
                     }
