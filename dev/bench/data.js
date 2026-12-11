@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797015760737,
+  "lastUpdate": 1797015768260,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -434572,6 +434572,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/26d50d921ce40c562d1d0ad504d12b0906be88d5"
         },
         "date": 1797015077963,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6414,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e6fd4da5078ce0384597b9b7f097e962a1da7370",
+          "message": "Keep invariant scope regions across nested closure captures (#1742)",
+          "timestamp": "2026-12-12T03:43:49+09:00",
+          "tree_id": "e10c7fc263cc35f29930a3ffeef9bb42f256ed42",
+          "url": "https://github.com/mizchi/zust/commit/e6fd4da5078ce0384597b9b7f097e962a1da7370"
+        },
+        "date": 1797015767255,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
