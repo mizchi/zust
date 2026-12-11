@@ -1173,6 +1173,11 @@ impl Inf<'_> {
         if sig.has_self || sig.impl_trait.is_some() || sig.trait_of.is_some() {
             return None;
         }
+        if let [.., owner, _] = path.segs.as_slice() && owner.args.is_empty()
+            && prog.bare_alias_default_base(&owner.name).is_some()
+        {
+            return None;
+        }
         let pattern = sig.self_ty?;
         let written = prog.path_self(path, self.env).filter(|&ty| params_are_holes(prog, ty))?;
         let mut solved = vec![None; sig.generics.len()];
@@ -4424,13 +4429,12 @@ impl Inf<'_> {
                 if q.is_none()
                     && let [owner, method] = rest
                     && owner.args.is_empty() && method.args.is_empty()
-                    && self.prog.bare_by_defaults(&owner.name)
+                    && let Some(base) = self.prog.bare_default_base(&owner.name)
                     && self.fn_by(p).is_none_or(|id| {
                         let sig = &self.prog.sigs[id as usize];
                         sig.trait_of.as_deref() == Some("Default") || sig.impl_trait.as_deref() == Some("Default")
                     })
                 {
-                    let base = self.prog.struct_index[&owner.name];
                     let count = self.prog.structs[base as usize].generics.len();
                     let args = (0..count).map(|_| self.var()).collect();
                     return self.adt(base, args);

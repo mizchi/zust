@@ -3856,7 +3856,11 @@ impl Cx<'_> {
         }
         // (an impl's method through its self type, `<Box<Num> as Parse>::parse` of `impl<T: Parse> Parse for Box<T>`:
         // the impl's parameters from it)
-        if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none)) {
+        if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none))
+            && !(q.is_none() && sig0.impl_trait.is_none()
+                && matches!(p.segs.as_slice(), [.., owner, _] if owner.args.is_empty()
+                    && self.prog.bare_alias_default_base(&owner.name).is_some()))
+        {
             let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_self_ty(p));
             if let Some(qt) = qt.filter(|&t| !self.prog.has_param(t)) {
                 self.prog.match_ty(st, qt, &mut sol);
