@@ -1416,7 +1416,8 @@ impl Cx<'_> {
                 let m = self.b.ins().icmp(IntCC::Equal, ma, mb);
                 Ok(self.b.ins().band(d, m))
             }
-            t if t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Ptr(..)) => Ok(self.b.ins().icmp(IntCC::Equal, a, b)),
+            Ty::Fn(_) if self.user_code && self.const_fn => err(span, "pointers cannot be reliably compared during const eval"),
+            t if t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Ptr(..) | Ty::Fn(_)) => Ok(self.b.ins().icmp(IntCC::Equal, a, b)),
             t if t.is_float() => Ok(self.b.ins().fcmp(FloatCC::Equal, a, b)),
             // `&str` / `&[T]`: compare by length and contents
             // (`Box<[T]>` / `Box<str>` likewise: the same (pointer, length) pair)
