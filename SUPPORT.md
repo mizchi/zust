@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-10, 6336985<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-11, ff6fda5<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -37,7 +37,7 @@ same run.
 | statics: ints, floats, raw pointers, fn pointers, `const fn` calls | <!-- ui:statics -->100.0% (20 / 20) | <!-- cf:statics -->83.3% (15 / 18) | |
 | structs, `..base` (field by field) | <!-- ui:structs,structs-enums -->93.3% (83 / 89) | <!-- cf:structs,structs-enums -->96.9% (63 / 65) | |
 | parser | <!-- ui:parser -->97.0% (96 / 99) | <!-- cf:parser -->93.1% (702 / 754) | |
-| closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->91.1% (175 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->87.9% (123 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
+| closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->91.1% (175 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->88.6% (124 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
 | derives: `Debug`, `Clone`, `Copy`, `PartialEq`/`Eq`, `PartialOrd`/`Ord`, `Hash`, `Default` | <!-- ui:derives,deriving -->97.7% (43 / 44) | <!-- cf:derives,deriving -->84.4% (38 / 45) | |
 | associated types | <!-- ui:associated-types -->93.0% (133 / 143) | <!-- cf:associated-types -->87.7% (100 / 114) | |
 | generics | <!-- ui:generics -->95.2% (40 / 42) | <!-- cf:generics -->94.4% (51 / 54) | a type parameter known only from the expected type is not inferred. An integer literal for `T: Foo` takes the one integer type that implements Foo |
@@ -602,17 +602,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>extern</code>: 8 failing (pass tests 21 / 21 · compile-fail 15 / 23)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 5 | [extern-main-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/extern-main-fn.rs), [extern-main-issue-86110.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/extern-main-issue-86110.rs), [extern-rust-fn-type-error-10764.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/extern-rust-fn-type-error-10764.rs) |
-| fail, wrong line | cannot find value `…` (unsupported path) | 1 | [extern-crate-multiple-missing.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/extern-crate-multiple-missing.rs) |
-| fail, wrong line | incorrect `…` inside `…` block | 1 | [issue-116203.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/issue-116203.rs) |
-| fail, wrong line | only fns and statics are supported in extern blocks | 1 | [issue-112363-extern-item-where-clauses-debug-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/issue-112363-extern-item-where-clauses-debug-ice.rs) |
-
-</details>
-
 <details><summary><code>hygiene</code>: 8 failing (pass tests 10 / 14 · compile-fail 6 / 10)</summary>
 
 | kind | reason | tests | examples |
@@ -688,6 +677,17 @@ at no annotated line. Each reason links to some of the tests.
 | kind | reason | tests | examples |
 |---|---|---:|---|
 | fail | accepted: no error reported | 7 | [drop-impl-for-type-param-with-trait-bound.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/dropck/drop-impl-for-type-param-with-trait-bound.rs), [dropck-only-error-ambiguity.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/dropck/dropck-only-error-ambiguity.rs), [dropck-only-error-async.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/dropck/dropck-only-error-async.rs) |
+
+</details>
+
+<details><summary><code>extern</code>: 7 failing (pass tests 21 / 21 · compile-fail 16 / 23)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail | accepted: no error reported | 4 | [extern-main-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/extern-main-fn.rs), [extern-main-issue-86110.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/extern-main-issue-86110.rs), [extern-rust-fn-type-error-10764.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/extern-rust-fn-type-error-10764.rs) |
+| fail, wrong line | cannot find value `…` (unsupported path) | 1 | [extern-crate-multiple-missing.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/extern-crate-multiple-missing.rs) |
+| fail, wrong line | incorrect `…` inside `…` block | 1 | [issue-116203.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/issue-116203.rs) |
+| fail, wrong line | only fns and statics are supported in extern blocks | 1 | [issue-112363-extern-item-where-clauses-debug-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/extern/issue-112363-extern-item-where-clauses-debug-ice.rs) |
 
 </details>
 
@@ -920,17 +920,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>unboxed-closures</code>: 5 failing (pass tests 37 / 40 · compile-fail 21 / 23)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 2 | [unboxed-closure-sugar-not-used-on-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/unboxed-closure-sugar-not-used-on-fn.rs), [unboxed-closures-wrong-abi.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/unboxed-closures-wrong-abi.rs) |
-| check | `…` is not a function type | 1 | [callback-trait-prediction-70746.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/callback-trait-prediction-70746.rs) |
-| run | moving a captured value out of a closure is not supported | 1 | [unboxed-closures-move-from-projection-issue-30046.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/unboxed-closures-move-from-projection-issue-30046.rs) |
-| run | run: panicked: assertion failed: a != b | 1 | [type-id-higher-rank.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/type-id-higher-rank.rs) |
-
-</details>
-
 <details><summary><code>unsized</code>: 5 failing (pass tests 10 / 13 · compile-fail 26 / 28)</summary>
 
 | kind | reason | tests | examples |
@@ -1075,6 +1064,17 @@ at no annotated line. Each reason links to some of the tests.
 | fail | accepted: no error reported | 1 | [enum-variant-priority-lint-ambiguous_associated_items.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type-alias-enum-variants/enum-variant-priority-lint-ambiguous_associated_items.rs) |
 | fail, wrong line | cannot find value `…` (unsupported path) | 1 | [module-type-args-error.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type-alias-enum-variants/module-type-args-error.rs) |
 | run | literal patterns need an integer, float, char, bool or string | 1 | [type-alias-enum-variants-pass.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type-alias-enum-variants/type-alias-enum-variants-pass.rs) |
+
+</details>
+
+<details><summary><code>unboxed-closures</code>: 4 failing (pass tests 37 / 40 · compile-fail 22 / 23)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| check | `…` is not a function type | 1 | [callback-trait-prediction-70746.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/callback-trait-prediction-70746.rs) |
+| fail | accepted: no error reported | 1 | [unboxed-closure-sugar-not-used-on-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/unboxed-closure-sugar-not-used-on-fn.rs) |
+| run | moving a captured value out of a closure is not supported | 1 | [unboxed-closures-move-from-projection-issue-30046.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/unboxed-closures-move-from-projection-issue-30046.rs) |
+| run | run: panicked: assertion failed: a != b | 1 | [type-id-higher-rank.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unboxed-closures/type-id-higher-rank.rs) |
 
 </details>
 
