@@ -6492,7 +6492,8 @@ fn shown_args(t: &[(u8, usize, usize)], text: &str, parts: &[(usize, usize)]) ->
 
 /// E0191 at a trait object written in a type (`type Foo = dyn Tr;`, `fn f(x: &dyn Tr)`) that leaves an associated
 /// type of its trait, or of a supertrait, without a value: the program's traits and a few of std's. A generic
-/// associated type makes the trait not dyn compatible instead (E0038), and `where Self: Sized` exempts a type
+/// associated type makes the trait not dyn compatible instead (E0038), and `where Self: Sized` exempts a type.
+/// An omitted type argument whose default refers to `Self` is E0393.
 fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
     use crate::lexer::ItemKind;
     // (the `dyn`s of the program: identifiers the lexer found, so none in a string or a comment)
@@ -6561,7 +6562,11 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
     let mut traits: crate::fxhash::FxMap<&str, Option<Trait>> = Default::default();
     let mut header_of: crate::fxhash::FxMap<usize, &str> = Default::default();
     // (the defaults of a trait's type and const parameters, for a trait with any)
-    let mut defaults_of: crate::fxhash::FxMap<&str, Vec<Option<String>>> = Default::default();
+    struct ParameterDefault {
+        text: String,
+        mentions_self: bool,
+    }
+    let mut defaults_of: crate::fxhash::FxMap<&str, Vec<Option<ParameterDefault>>> = Default::default();
     for (i, it) in items.iter().enumerate() {
         if !matches!(it.kind, ItemKind::TraitHeader) {
             continue;
@@ -6587,7 +6592,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         let mut sup = vec![];
         let mut params = (0, 0);
         let mut pnames = vec![];
-        let mut pdefaults: Vec<Option<String>> = vec![];
+        let mut pdefaults = vec![];
         // (a bound list from q (`Super<X = u8> + Zed + 'a`), up to `where`, `{`, or with `clause` a `,` that ends a
         // where clause: where it ends, and its traits)
         let read_bounds = |mut q: usize, clause: bool| {
@@ -6633,7 +6638,12 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                         }
                         d == 0 && sym(r, b'=')
                     });
-                    pdefaults.push(default.filter(|&r| r < z).map(|r| text[t[r + 1].1..t[z].2].split_whitespace().collect::<Vec<_>>().join(" ")));
+                    pdefaults.push(default.filter(|&r| r < z).map(|r| ParameterDefault {
+                        text: text[t[r + 1].1..t[z].2].split_whitespace().collect::<Vec<_>>().join(" "),
+                        // A block in a type default can introduce a different `Self` via a local item.
+                        mentions_self: w(a) != "const" && !(r + 1..=z).any(|q| sym(q, b'{'))
+                            && (r + 1..=z).any(|q| w(q) == "Self"),
+                    }));
                     params = (params.0 + usize::from(default.is_none()), params.1 + 1);
                 }
                 q = c + 1;
@@ -6704,10 +6714,10 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         };
         let mut all: Vec<String> = tys.iter().map(|a| a.to_string()).collect();
         for d in &ds[tys.len()..] {
-            let d = d.as_deref()?;
+            let d = d.as_ref()?;
             let k = all.len().min(ps.len());
             let refs: Vec<&str> = all.iter().map(String::as_str).collect();
-            all.push(subst_idents(d, &ps[..k], &refs[..k]));
+            all.push(subst_idents(&d.text, &ps[..k], &refs[..k]));
         }
         Some(all)
     };
@@ -6718,7 +6728,8 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         // (`dyn for<'a> Tr<'a>`: the trait is past the binder, read from the tokens)
         if let Some(n) = next.filter(|&(a, b)| src[off + 3..a as usize].trim().is_empty() && sb.get(b as usize) != Some(&b':')).map(|x| id(&x)).filter(|n| !AUTO.contains(n) && *n != "for") {
             let simple = match traits.get(n) {
-                Some(Some((a, sups, (req, _), _))) => a.is_empty() && sups.is_empty() && *req == 0,
+                Some(Some((a, sups, (req, all), _))) => a.is_empty() && sups.is_empty() && *req == 0
+                    && (*all == 0 || !defaults_of.get(n).is_some_and(|defaults| defaults.iter().flatten().any(|d| d.mentions_self))),
                 Some(None) => true,
                 None => !STD.iter().any(|s| s.0 == n),
             };
@@ -6761,7 +6772,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
             // left to another error (a wrong count of arguments, a generic associated type, not a trait this knows))
             let in_std = STD.iter().find(|s| s.0 == name);
             // (a wrong count of the program's trait's type and const arguments: E0107 at its name, as rustc)
-            if let Some(Some((_, _, (req, all), _))) = traits.get(name).filter(|_| !(std_path && in_std.is_some())) {
+            if let Some(Some((_, _, (req, all), parameters))) = traits.get(name).filter(|_| !(std_path && in_std.is_some())) {
                 let (required, declared) = (*req, *all);
                 if args < required || args > declared {
                     let plural = |n: usize| if n == 1 { "generic argument" } else { "generic arguments" };
@@ -6774,6 +6785,13 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                     };
                     let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[n].1);
                     return Some(format!("{line}:{col}: {what} (E0107)"));
+                }
+                if let Some(defaults) = defaults_of.get(name)
+                    && let Some((parameter, _)) = parameters.iter().zip(defaults).skip(args)
+                        .find(|(_, default)| default.as_ref().is_some_and(|d| d.mentions_self))
+                {
+                    let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[n].1);
+                    return Some(format!("{line}:{col}: the type parameter `{}` must be explicitly specified (E0393)", plain(parameter, "")));
                 }
             }
             let settled = match traits.get(name) {
