@@ -11762,3 +11762,30 @@ fn part132_crates_without_main_by_the_no_main_attribute() {
         assert!(d.iter().any(|e| e.1.contains("no `main` function")), "{d:?}");
     }
 }
+
+#[test]
+fn associated_type_keeps_lifetimes_from_self() {
+    let source = r#"
+struct Position<T>(T);
+trait Stream {
+    type Position;
+    fn position(&self) -> Self::Position;
+    fn reset(&mut self, position: &Self::Position);
+}
+impl<'i, T> Stream for &'i [T] {
+    type Position = Position<Self>;
+    fn position(&self) -> Self::Position { Position(*self) }
+    fn reset(&mut self, position: &Self::Position) { *self = position.0; }
+}
+fn main() {
+    let data = [1u8, 2];
+    let mut input = data.as_slice();
+    let position = input.position();
+    input = &input[1..];
+    input.reset(&position);
+    assert_eq!(input, &[1, 2]);
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
