@@ -102,6 +102,8 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "checked_sub"
             | "checked_mul"
             | "checked_div"
+            | "ilog2"
+            | "ilog10"
             | "checked_ilog10"
             | "wrapping_shl"
             | "wrapping_shr"
@@ -7161,7 +7163,7 @@ impl Inf<'_> {
                 }
                 self.option_of(rv)
             }
-            "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => self.known(Ty::U32),
+            "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" | "ilog2" | "ilog10" => self.known(Ty::U32),
             // (an operator trait's method on a number, which the code generator makes the operator: the number's own
             // type, its operand too but a shift's, `h.bitxor(i).wrapping_mul(K)` (rustc-hash))
             "shl" | "shr" if avs.len() == 1 => rv,
