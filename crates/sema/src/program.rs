@@ -12988,8 +12988,8 @@ impl Program {
 
     /// Whether the bounds of a placeholder's associated type (assoc_placeholder) are all that may make it implement a
     /// trait: the bounds the trait puts on it, and the owning fn's where clauses on it as `T::Out: Bound`. So where
-    /// the owning fn is a free fn none of whose other where clauses names the associated type (`<T as Tr>::Out:
-    /// Copy`, `for<'a> <&'a T as Tr>::Out: Copy`), and the placeholder's bounds do not name it (`T: Tr<Out: Copy>`)
+    /// the owning fn is a free function or the declaring trait's default method, its other where clauses do not
+    /// name the associated type, and the placeholder's bounds do not name it (`T: Tr<Out: Copy>`).
     pub fn assoc_placeholder_closed(&self, s: u32) -> bool {
         fn names(t: &TySyn, n: &str, depth: u32) -> bool {
             if depth > 16 {
@@ -13003,17 +13003,22 @@ impl Program {
                 _ => false,
             }
         }
-        let Some((base, _, name)) = self.assoc_placeholder_of(s) else { return false };
+        let Some((base, bound, name)) = self.assoc_placeholder_of(s) else { return false };
         let Some((id, k)) = self.placeholder_owner(base) else { return false };
         let Some(sg) = self.sigs.get(id as usize) else { return false };
-        if sg.self_ty.is_some() || sg.impl_of.is_some() || sg.trait_of.is_some() || self.closures.contains_key(&id) {
+        let Some(gname) = sg.generics.get(k as usize).map(|g| g.0.as_str()) else { return false };
+        let declaring_default = gname == "Self" && sg.has_body && sg.trait_of.as_deref().is_some_and(|owner| {
+            bound.split('<').next().unwrap_or(&bound).trim() == owner
+        });
+        if sg.impl_of.is_some() || self.closures.contains_key(&id)
+            || !declaring_default && (sg.self_ty.is_some() || sg.trait_of.is_some())
+        {
             return false;
         }
         let word = |x: &str| x.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
         if self.structs[base as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| word(b))) {
             return false;
         }
-        let Some(gname) = sg.generics.get(k as usize).map(|g| g.0.as_str()) else { return false };
         self.fn_preds.get(&id).is_none_or(|ps| {
             ps.iter().all(|(t, q, _)| !names(t, &name, 0) || q.is_empty() && matches!(t, TySyn::Assoc(b, a) if *a == name && matches!(&**b, TySyn::Named(x) if x == gname)))
         })

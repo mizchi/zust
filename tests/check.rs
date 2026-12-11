@@ -9190,6 +9190,33 @@ fn main() {}
 }
 
 #[test]
+fn async_default_method_moves_an_unbounded_associated_type() {
+    let source = r#"
+use std::future::Future;
+
+trait Task {
+    type Params;
+
+    fn start(&self, params: Self::Params) -> impl Future<Output = Start<Self>>
+    where
+        Self: Sized,
+    {
+        async { Start { params } }
+    }
+}
+
+struct Start<T: Task> { params: T::Params }
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let copy = source.replace("type Params;", "type Params: Copy;");
+    let errors = Session::new(Options::default()).check(&copy);
+    assert!(errors.iter().any(|error| error.msg.contains("E0373")), "{errors:?}");
+}
+
+#[test]
 fn boxed_futures_keep_borrows_from_async_captures() {
     let source = r#"
 use std::future::Future;
