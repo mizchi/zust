@@ -18301,6 +18301,9 @@ impl<T> NonNull<T> {
     pub fn as_ptr(self) -> *mut T {
         self.p
     }
+    pub const unsafe fn add(self, count: usize) -> NonNull<T> {
+        NonNull { p: unsafe { self.p.add(count) } }
+    }
     pub unsafe fn as_ref<'a>(&self) -> &'a T {
         &*self.p
     }

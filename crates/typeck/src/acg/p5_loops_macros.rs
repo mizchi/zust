@@ -2916,6 +2916,20 @@ impl Cx<'_> {
         };
         let last = p.segs.last().unwrap();
         let name = last.name.clone();
+        if name == "unreachable" && self.prog.target.is_wasm()
+            && let [root, arch, target, _] = p.segs.as_slice()
+            && matches!(root.name.as_str(), "core" | "std") && arch.name == "arch" && target.name == "wasm32"
+            && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
+        {
+            if !cargs.is_empty() || !last.args.is_empty() {
+                return err(p.pos, "`unreachable` takes no arguments");
+            }
+            if self.const_fn {
+                return err(p.pos, "cannot call non-const function `wasm32::unreachable` in constant functions (E0015)");
+            }
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+            return Ok(Some((None, Ty::Never)));
+        }
         // `u32::from_le_bytes([..])` / `from_be_bytes` / `from_ne_bytes`
         if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") && p.segs.len() == 2 && cargs.len() == 1 {
             if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_int()) {
