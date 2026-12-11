@@ -416,6 +416,27 @@ struct ScalarConstBoundCheck {
     line: usize,
 }
 
+#[derive(Clone)]
+struct UnitConstFn {
+    sig: SigSyn,
+    body: UnitConstBody,
+    line: usize,
+}
+
+#[derive(Clone)]
+enum UnitConstBody {
+    Associated { owner: String, member: String },
+    Forward(crate::parse::Path),
+}
+
+#[derive(Clone)]
+struct EarlyTraitConst {
+    owner: TySyn,
+    trait_name: String,
+    arguments: Vec<TySyn>,
+    generics: Vec<(String, Vec<String>)>,
+}
+
 /// The types in a generic associated constant's declaration, over the impl's parameters.
 #[derive(Clone, Debug)]
 pub struct GenericConst {
@@ -1091,6 +1112,8 @@ pub struct Program {
     /// Functions whose const parameters can be inferred from the result before evaluation.
     pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
     const_scalar_fns: FxMap<String, ScalarConstFn>,
+    const_unit_fns: FxMap<String, Vec<UnitConstFn>>,
+    early_trait_consts: FxMap<u32, EarlyTraitConst>,
     scalar_const_bound_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<ScalarConstBoundCheck>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
@@ -3043,6 +3066,8 @@ impl Program {
             const_fns: Default::default(),
             const_generic_fns: Default::default(),
             const_scalar_fns: Default::default(),
+            const_unit_fns: Default::default(),
+            early_trait_consts: Default::default(),
             scalar_const_bound_checks: None,
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
@@ -3158,6 +3183,16 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if let Some(name) = n.strip_suffix("#const-unit") {
+                    if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
+                        && let Some(body) = Self::unit_const_body(b)
+                    {
+                        let member = name.rsplit("::").next().unwrap_or(name);
+                        p.const_unit_fns.entry(member.to_string()).or_default()
+                            .push(UnitConstFn { sig: sig.clone(), body, line: items[si].line });
+                    }
+                    continue;
+                }
                 if let Some(name) = n.strip_suffix("#const-scalar") {
                     if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name) {
                         p.const_scalar_fns.insert(name.to_string(), ScalarConstFn {
@@ -3287,7 +3322,7 @@ impl Program {
                 }
             }
         }
-        if !p.const_scalar_fns.is_empty() {
+        if !p.const_scalar_fns.is_empty() || !p.const_unit_fns.is_empty() {
             p.scalar_const_bound_checks = Some(Default::default());
         }
         if !p.const_pointer_layouts.is_empty() || !p.const_callable_fns.is_empty() {
@@ -3533,6 +3568,15 @@ impl Program {
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
                 let early = p.early_prim_ty(t).filter(|t| t.is_int()).unwrap_or(Ty::Unit);
+                if stat.is_none() && early != Ty::Unit && !p.const_unit_fns.is_empty()
+                    && let Some(owner) = header(ii).map(|index| &sums[index as usize])
+                    && let (Some(trait_name), Some(self_ty)) = (&owner.impl_trait, &owner.impl_self_ty)
+                {
+                    p.early_trait_consts.insert(p.consts.len() as u32, EarlyTraitConst {
+                        owner: self_ty.clone(), trait_name: trait_name.clone(),
+                        arguments: owner.impl_trait_args.clone(), generics: owner.impl_generics.clone(),
+                    });
+                }
                 if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
                 {
@@ -11226,6 +11270,173 @@ impl Program {
         self.tdb.holds_in(self, ty, bound, &[], &[]) == crate::traits::Ans::Yes
     }
 
+    fn unit_const_body(source: &str) -> Option<UnitConstBody> {
+        use crate::parse::{Expr, Stmt};
+        let Expr::Block(None, false, block) = crate::parse::parse_expr(source).ok()? else { return None };
+        let [Stmt::Expr(tail, false)] = block.stmts.as_slice() else { return None };
+        match tail {
+            Expr::Path(None, path) if let [owner, member] = path.segs.as_slice() => Some(UnitConstBody::Associated {
+                owner: owner.name.clone(), member: member.name.clone(),
+            }),
+            Expr::Call(callee, _) if let Expr::Path(None, path) = strip_parens(callee) => Some(UnitConstBody::Forward(path.clone())),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    fn unit_scalar_const_call(
+        &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32, want: Option<It>, env: Option<&TyEnv>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        use crate::parse::Expr;
+        if self.const_unit_fns.is_empty() {
+            return None;
+        }
+        let functions = self.unit_const_candidates(path)?;
+        let [argument] = args else { return None };
+        let Expr::Path(None, value) = strip_parens(argument) else { return None };
+        let empty = TyEnv::default();
+        let ty = crate::ast_types::tysyn(&crate::parse::Ty::Path(None, value.clone()), None).ok()?;
+        let unit @ Ty::Struct(sid) = self.resolve_env(&ty, env.unwrap_or(&empty)).ok()? else { return None };
+        let base = self.base_of(sid);
+        if !self.unit_structs.contains(&self.structs[base as usize].name) || self.has_param(unit)
+            || self.struct_by_p(&PPath::of(value), None) != Some(base)
+        {
+            return None;
+        }
+        self.eval_unit_const_fn(functions, path, unit, depth, want, env.unwrap_or(&empty), None)
+    }
+
+    fn unit_const_candidates(&self, path: &crate::parse::Path) -> Option<&[UnitConstFn]> {
+        if path.global { return None; }
+        let functions = match path.segs.as_slice() {
+            [function] | [_, function] => self.const_unit_fns.get(&function.name),
+            _ => None,
+        }?;
+        Some(functions)
+    }
+
+    /// Evaluate a scalar forwarded from a unit argument's trait bound before ordinary function lowering.
+    fn eval_unit_const_fn(
+        &self, functions: &[UnitConstFn], path: &crate::parse::Path, unit: Ty, depth: u32, want: Option<It>, env: &TyEnv,
+        caller_bound: Option<(&str, &[Ty])>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        use crate::parse::GArg;
+        if depth > 48 || path.global {
+            return None;
+        }
+        let owner = if path.segs.len() > 1 { Some(self.path_self(path, env)?) } else { None };
+        let mut functions = functions.iter().filter(|function| {
+            function.sig.self_ty.as_ref().and_then(|ty| self.resolve(ty).ok()) == owner
+                && function.sig.self_ty.is_some() == owner.is_some()
+        });
+        let function = functions.next()?;
+        if functions.next().is_some() {
+            return None;
+        }
+        let sig = &function.sig;
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let resolve = |ty| self.resolve_with(ty, &|name| {
+            if name == "Self" { owner } else { names.iter().position(|&parameter| parameter == name).map(|i| Ty::Param(i as u8)) }
+        }).ok();
+        let [parameter] = sig.params.as_slice() else { return None };
+        let Ty::Param(index) = resolve(parameter)? else { return None };
+        let mut solved = vec![None; names.len()];
+        let written = &path.segs.last()?.args;
+        if written.len() > names.len() {
+            return None;
+        }
+        for (slot, argument) in solved.iter_mut().zip(written) {
+            let GArg::Ty(ty) = argument else { return None };
+            let syntax = crate::ast_types::tysyn(ty, None).ok()?;
+            *slot = Some(self.resolve_env(&syntax, env).ok()?);
+        }
+        let ret = resolve(&sig.ret)?;
+        if !self.match_ty_exact(Ty::Param(index), unit, &mut solved) {
+            return None;
+        }
+        if let Ty::Param(index) = ret && solved[index as usize].is_none() {
+            solved[index as usize] = want.and_then(|kind| Ty::prim(kind.name()));
+        }
+        let bounds = &sig.generics[index as usize].1;
+        let mut traits = bounds.iter().filter(|bound| bound.as_str() != "Copy");
+        let (trait_name, arguments) = crate::ast_summary::bound_args(traits.next()?)?;
+        if traits.next().is_some() || !bounds.iter().any(|bound| bound == "Copy")
+            || !sig.generics.iter().enumerate().all(|(i, (_, bounds))| i == index as usize || bounds.is_empty())
+        {
+            return None;
+        }
+        let templates = arguments.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+        if let Some((provided, arguments)) = caller_bound {
+            if provided != trait_name || arguments.len() != templates.len()
+                || !templates.iter().zip(arguments).all(|(&expected, &actual)| self.match_ty_exact(expected, actual, &mut solved))
+            {
+                return None;
+            }
+        }
+        let types = solved.into_iter().collect::<Option<Vec<_>>>()?;
+        if types.iter().any(|&ty| self.has_param(ty)) {
+            return None;
+        }
+        let arguments: Vec<_> = templates.iter().map(|&ty| self.subst(ty, &types)).collect();
+        let result = self.subst(ret, &types);
+        let kind = It::of_ty(result)?;
+        let env = TyEnv {
+            self_ty: owner,
+            self_sid: owner.and_then(|ty| if let Ty::Struct(sid) = ty { Some(sid) } else { None }),
+            params: names.iter().zip(types).map(|(&name, ty)| (name.to_string(), ty)).collect(),
+        };
+        let value = match &function.body {
+            UnitConstBody::Associated { owner, member } => {
+                if owner != names[index as usize] {
+                    return None;
+                }
+                self.early_trait_integer(unit, &trait_name, &arguments, member, kind, depth + 1)
+            }
+            UnitConstBody::Forward(path) =>
+                self.eval_unit_const_fn(self.unit_const_candidates(path)?, path, unit, depth + 1, Some(kind), &env, Some((&trait_name, &arguments))),
+        }?;
+        if let Some(checks) = &self.scalar_const_bound_checks {
+            checks.lock().unwrap().push(ScalarConstBoundCheck { ty: unit, bound: "Copy".into(), line: function.line });
+        } else if !self.implements(unit, "Copy") {
+            return Some(Err(format!("the trait bound `{}: Copy` is not satisfied (E0277)", self.tn(unit))));
+        }
+        Some(value.and_then(|(value, actual)| {
+            if actual.map(It::name) == Some(kind.name()) {
+                Ok((value, Some(kind)))
+            } else {
+                Err("mismatched return type in constant call".into())
+            }
+        }))
+    }
+
+    fn early_trait_integer(
+        &self, unit: Ty, trait_name: &str, arguments: &[Ty], member: &str, kind: It, depth: u32,
+    ) -> Option<R<(i128, Option<It>)>> {
+        let Ty::Struct(sid) = unit else { return None };
+        let name = &self.structs[self.base_of(sid) as usize].name;
+        let index = self.const_index.get(&format!("{name} as {trait_name}::{member}"))
+            .or_else(|| self.const_index.get(&format!("{name}::{member}")))?;
+        let indices = self.const_group.get(index).map_or(std::slice::from_ref(index), |&group| self.const_groups[group as usize].as_slice());
+        let mut matching = indices.iter().copied().filter(|index| {
+            let Some(declaration) = self.early_trait_consts.get(index) else { return false };
+            if declaration.trait_name != trait_name || declaration.arguments.len() != arguments.len() {
+                return false;
+            }
+            let names: Vec<_> = declaration.generics.iter().map(|(name, _)| name.as_str()).collect();
+            let mut solution = vec![None; names.len()];
+            self.resolve_g(&declaration.owner, &names).is_ok_and(|owner| self.match_ty_exact(owner, unit, &mut solution))
+                && declaration.arguments.iter().zip(arguments).all(|(written, &actual)| {
+                    self.resolve_g(written, &names).is_ok_and(|written| self.match_ty_exact(written, actual, &mut solution))
+                })
+        });
+        let index = matching.next()?;
+        let constant = &self.consts[index as usize];
+        if matching.next().is_some() || !self.early_trait_consts[&index].generics.is_empty() || It::of_ty(constant.ty) != Some(kind) {
+            return None;
+        }
+        Some(self.const_int_t(&constant.name, depth))
+    }
+
     /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
     /// constant, `u8::MAX`; an unsuffixed literal has none and takes the other operand's). A typed value is held in
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
@@ -11960,6 +12171,9 @@ impl Program {
                 }
                 Ok((to.wrap(value), Some(to)))
             }
+            Expr::Call(f, args) if let Expr::Path(None, path) = strip_parens(f)
+                && let Some(result) = self.unit_scalar_const_call(path, args, depth, want, env)
+            => result,
             Expr::Call(f, args) if let Expr::Path(None, path) = strip_parens(f)
                 && let Some(result) = self.generic_scalar_const_call(path, args, depth, want, env)
             => result,
