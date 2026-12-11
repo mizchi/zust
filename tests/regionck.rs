@@ -11762,3 +11762,103 @@ fn part132_crates_without_main_by_the_no_main_attribute() {
         assert!(d.iter().any(|e| e.1.contains("no `main` function")), "{d:?}");
     }
 }
+
+#[test]
+fn part133_drop_impls_of_what_is_not_a_local_struct_enum_or_union() {
+    // (a `Drop` impl's self type must be one of the crate's structs, enums or unions (E0120), with the orphan rule's
+    // error first where it has one: a bare type parameter (E0210), a foreign type with nothing local in it (E0117),
+    // std's own `impl Drop for Box<T>` (E0119); a std trait for a bare type parameter is E0210 too, "covered by another
+    // type" when a trait argument is local. As rustc 1.97)
+    part118_cases(&[
+        ("trait A {}\nimpl<T> Drop for T where T: A {\n    fn drop(&mut self) {}\n}\n", Some((2, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)")), Some((2, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)"))),
+        ("impl<T> Drop for T {\n    fn drop(&mut self) {}\n}\n", Some((1, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)")), Some((1, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)"))),
+        ("use std::pin::Pin;\nstruct W<T>(T);\nstruct A;\nimpl Drop for Pin<W<A>> {\n    fn drop(&mut self) {}\n}\n", Some((4, "the `Drop` trait may only be implemented for local structs, enums, and unions (E0120)")), Some((4, "the `Drop` trait may only be implemented for local structs, enums, and unions (E0120)"))),
+        ("struct S;\nimpl Drop for Box<S> {\n    fn drop(&mut self) {}\n}\n", Some((2, "conflicting implementations of trait `Drop` for type `Box<S>` (E0119)")), Some((2, "conflicting implementations of trait `Drop` for type `Box<S>` (E0119)"))),
+        ("struct S;\nimpl Drop for &'static S {\n    fn drop(&mut self) {}\n}\n", Some((2, "the `Drop` trait may only be implemented for local structs, enums, and unions (E0120)")), Some((2, "the `Drop` trait may only be implemented for local structs, enums, and unions (E0120)"))),
+        ("use std::fmt;\nimpl<T> fmt::Display for T {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { Ok(()) }\n}\n", Some((2, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)")), Some((2, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)"))),
+        ("struct S;\nimpl Drop for Vec<S> {\n    fn drop(&mut self) {}\n}\n", Some((2, "only traits defined in the current crate can be implemented for types defined outside of the crate (E0117)")), Some((2, "only traits defined in the current crate can be implemented for types defined outside of the crate (E0117)"))),
+        ("struct S;\nimpl Drop for (S, S) {\n    fn drop(&mut self) {}\n}\n", Some((2, "only traits defined in the current crate can be implemented for arbitrary types (E0117)")), Some((2, "only traits defined in the current crate can be implemented for arbitrary types (E0117)"))),
+        ("trait L {}\nimpl<T> L for T {}\nstruct S;\nimpl Drop for S {\n    fn drop(&mut self) {}\n}\n", None, None),
+        ("trait A {}\nimpl<T: A> Drop for T {\n    fn drop(&mut self) {}\n}\n", Some((2, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)")), Some((2, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)"))),
+        ("struct S;\nimpl Drop for [S; 2] {\n    fn drop(&mut self) {}\n}\n", Some((2, "only traits defined in the current crate can be implemented for arbitrary types (E0117)")), Some((2, "only traits defined in the current crate can be implemented for arbitrary types (E0117)"))),
+        ("struct S;\nimpl Drop for *const S {\n    fn drop(&mut self) {}\n}\n", Some((2, "only traits defined in the current crate can be implemented for arbitrary types (E0117)")), Some((2, "only traits defined in the current crate can be implemented for arbitrary types (E0117)"))),
+        ("struct S;\nimpl Drop for Option<S> {\n    fn drop(&mut self) {}\n}\n", Some((2, "only traits defined in the current crate can be implemented for types defined outside of the crate (E0117)")), Some((2, "only traits defined in the current crate can be implemented for types defined outside of the crate (E0117)"))),
+        ("use std::fmt::Debug;\nimpl<T: Clone> Debug for T {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }\n}\n", Some((2, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)")), Some((2, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)"))),
+        ("struct S;\nimpl<T> Into<S> for T {\n    fn into(self) -> S { S }\n}\n", Some((2, "must be covered by another type when it appears before the first local type (`S`) (E0210)")), Some((2, "must be covered by another type when it appears before the first local type (`S`) (E0210)"))),
+        ("trait Tr {}\nimpl<T> Tr for Box<T> {}\nimpl<T> Drop for Box<T> where T: Tr {\n    fn drop(&mut self) {}\n}\n", Some((3, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)")), Some((3, "must be used as the type parameter for some local type (e.g., `MyStruct<T>`) (E0210)"))),
+    ]);
+}
+
+#[test]
+fn part133_drop_check_rules_of_non_regular_types() {
+    // (a type whose drop-check rules never end, `enum F<T> { Deep(Box<F<Node<T>>>) }`: E0320 where a value of it is
+    // dropped, the result first, then parameters and lets, also in generic fns; not behind a reference, `ManuallyDrop`,
+    // an empty array, `size_of`, a fn pointer, nor for recursion with the same arguments; through `PhantomData<T>`, which
+    // owns a T. As rustc 1.97)
+    part118_cases(&[
+        ("use std::marker::PhantomData;\nstruct Digit<T> {\n    elem: T\n}\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum FingerTree<T: 'static> {\n    Single(T),\n    Deep(Digit<T>, Box<FingerTree<Node<T>>>),\n}\nfn f() {\n    let ft =\n        FingerTree::Single(1);\n}\n", Some((11, "overflow while adding drop-check rules for `FingerTree<i32>` (E0320)")), Some((11, "overflow while adding drop-check rules for `FingerTree<i32>` (E0320)"))),
+        ("use std::marker::PhantomData;\nstruct Digit<T> {\n    elem: T\n}\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum FingerTree<T: 'static> {\n    Single(T),\n    Deep(Digit<T>, Box<FingerTree<Node<T>>>),\n}\nenum Wrapper<T: 'static> {\n    Simple,\n    Other(FingerTree<T>),\n}\nfn f() {\n    let w =\n        Some(Wrapper::Simple::<u32>);\n}\n", Some((15, "overflow while adding drop-check rules for `Option<Wrapper<u32>>` (E0320)")), Some((15, "overflow while adding drop-check rules for `Option<Wrapper<u32>>` (E0320)"))),
+        ("struct S<T> {\n    t: T,\n    s: Box<S<fn(u: T)>>,\n}\nfn f(x: S<u32>) {}\n", Some((5, "overflow while adding drop-check rules for `S<u32>` (E0320)")), Some((5, "overflow while adding drop-check rules for `S<u32>` (E0320)"))),
+        ("struct List<T> {\n    v: T,\n    next: Option<Box<List<T>>>,\n}\nfn f(x: List<u32>) {\n    let y = List { v: 1u8, next: None };\n}\n", None, None),
+        ("enum N<T: 'static> {\n    Nil,\n    Cons(T, &'static N<(T, T)>),\n}\nfn f(x: N<u32>) {\n    let y = N::<u8>::Nil;\n}\n", None, None),
+        ("struct S<T> {\n    t: T,\n    s: Box<S<fn(u: T)>>,\n}\nfn f(x: &S<u32>) {}\n", None, None),
+        ("struct S<T> {\n    t: T,\n    s: Box<S<fn(u: T)>>,\n}\nfn f() -> Option<S<u32>> {\n    None\n}\n", Some((5, "overflow while adding drop-check rules for `Option<S<u32>>` (E0320)")), Some((5, "overflow while adding drop-check rules for `Option<S<u32>>` (E0320)"))),
+        ("struct S<T> {\n    t: T,\n    s: Box<S<fn(u: T)>>,\n}\nstruct H {\n    s: S<u8>,\n}\nfn f(h: H) {}\n", Some((8, "overflow while adding drop-check rules for `H` (E0320)")), Some((8, "overflow while adding drop-check rules for `H` (E0320)"))),
+        ("enum E<T> {\n    A(T),\n    B(Box<E<(T, T)>>),\n}\nfn f() {\n    let mut v = Vec::new();\n    v.push(E::A(1u8));\n}\n", Some((6, "overflow while adding drop-check rules for `Vec<E<u8>>` (E0320)")), Some((6, "overflow while adding drop-check rules for `Vec<E<u8>>` (E0320)"))),
+        ("struct S<T> {\n    t: T,\n    s: Box<S<fn(u: T)>>,\n}\nfn f<T>(x: S<T>) {}\n", Some((5, "overflow while adding drop-check rules for `S<T>` (E0320)")), Some((5, "overflow while adding drop-check rules for `S<T>` (E0320)"))),
+        ("struct S<T> {\n    t: T,\n    s: Option<Box<S<[T; 2]>>>,\n}\nfn f() {\n    let _ = S { t: 1u8, s: None };\n}\n", Some((6, "overflow while adding drop-check rules for `S<u8>` (E0320)")), Some((6, "overflow while adding drop-check rules for `S<u8>` (E0320)"))),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f(x: &F<i32>) -> usize {\n    0\n}\n", None, None),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f() -> usize {\n    std::mem::size_of::<F<u8>>()\n}\n", None, None),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f(x: [F<u8>; 0]) {}\n", None, None),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f(x: std::mem::ManuallyDrop<F<u8>>) {}\n", None, None),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f(x: (u8, F<u8>)) {}\n", Some((7, "overflow while adding drop-check rules for `(u8, F<u8>)` (E0320)")), Some((7, "overflow while adding drop-check rules for `(u8, F<u8>)` (E0320)"))),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f(x: std::rc::Rc<F<u8>>) {}\n", Some((7, "overflow while adding drop-check rules for `Rc<F<u8>>` (E0320)")), Some((7, "overflow while adding drop-check rules for `Rc<F<u8>>` (E0320)"))),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\ntrait Tr {\n    fn m(self);\n}\nimpl<T> Tr for F<T> {\n    fn m(self) {}\n}\n", Some((11, "overflow while adding drop-check rules for `F<T>` (E0320)")), Some((11, "overflow while adding drop-check rules for `F<T>` (E0320)"))),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f(x: F<i32>) -> F<i32> {\n    x\n}\n", Some((7, "overflow while adding drop-check rules for `F<i32>` (E0320)")), Some((7, "overflow while adding drop-check rules for `F<i32>` (E0320)"))),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f() {\n    let x: Option<F<i32>> = None;\n}\n", Some((8, "overflow while adding drop-check rules for `Option<F<i32>>` (E0320)")), Some((8, "overflow while adding drop-check rules for `Option<F<i32>>` (E0320)"))),
+        ("use std::marker::PhantomData;\nstruct Node<T: 'static> { m: PhantomData<&'static T> }\nenum F<T: 'static> {\n    Single(T),\n    Deep(Box<F<Node<T>>>),\n}\nfn f(x: Option<&F<i32>>) {}\n", None, None),
+        ("struct S<T> {\n    t: T,\n    s: Box<S<fn(u: T)>>,\n}\nfn f<T>(x: S<T>) -> u8 {\n    0\n}\n", Some((5, "overflow while adding drop-check rules for `S<T>` (E0320)")), Some((5, "overflow while adding drop-check rules for `S<T>` (E0320)"))),
+        ("use std::collections::HashMap;\nstruct Tree<T> {\n    v: T,\n    kids: HashMap<u8, Tree<T>>,\n}\nfn f(t: Tree<u8>) {\n    let v: Vec<Tree<String>> = Vec::new();\n}\n", None, None),
+        ("enum Expr<'a> {\n    Lit(i32),\n    Add(Box<Expr<'a>>, Box<Expr<'a>>),\n    Ref(&'a Expr<'a>),\n}\nfn f(e: Expr<'_>) {}\n", None, None),
+        ("use std::marker::PhantomData;\nstruct S<T> {\n    t: T,\n    p: PhantomData<S<(T, T)>>,\n}\nfn f(s: S<u8>) {}\n", Some((6, "overflow while adding drop-check rules for `S<u8>` (E0320)")), Some((6, "overflow while adding drop-check rules for `S<u8>` (E0320)"))),
+        ("use std::marker::PhantomData;\nstruct S<T> {\n    t: T,\n    p: PhantomData<fn() -> S<(T, T)>>,\n}\nfn f(s: S<u8>) {}\n", None, None),
+        ("use std::marker::PhantomData;\nstruct S<T> {\n    t: T,\n    p: Option<PhantomData<S<(T, T)>>>,\n}\nfn f() {\n    let s = S { t: 1u8, p: None };\n}\n", Some((7, "overflow while adding drop-check rules for `S<u8>` (E0320)")), Some((7, "overflow while adding drop-check rules for `S<u8>` (E0320)"))),
+    ]);
+}
+
+#[test]
+fn part133_casts_of_enums_that_implement_drop() {
+    // (a fieldless enum with a `Drop` impl may not be cast to an integer; one without may. As rustc 1.97)
+    part118_cases(&[
+        ("enum E {\n    A = 0,\n}\nimpl Drop for E {\n    fn drop(&mut self) {}\n}\nfn f() {\n    let e = E::A;\n    let i = e as u32;\n}\n", Some((9, "cannot cast enum `E` into integer `u32` because it implements `Drop`")), Some((9, "cannot cast enum `E` into integer `u32` because it implements `Drop`"))),
+        ("enum E {\n    A = 0,\n}\nfn f() {\n    let e = E::A;\n    let i = e as u32;\n}\n", None, None),
+        ("enum E {\n    A,\n    B,\n}\nimpl Drop for E {\n    fn drop(&mut self) {}\n}\nfn f() -> u8 {\n    E::B as u8\n}\n", Some((9, "cannot cast enum `E` into integer `u8` because it implements `Drop`")), Some((9, "cannot cast enum `E` into integer `u8` because it implements `Drop`"))),
+    ]);
+}
+
+#[test]
+fn part133_drop_bounds_and_dyn_drop_lints_when_denied() {
+    // (`T: Drop` in the generics and where clauses of items, supertraits and `impl Drop` parameter types, and `dyn Drop`
+    // anywhere: errors at the path when the crate denies `drop_bounds` / `dyn_drop`; not `impl Drop for` headers, an
+    // `impl Drop` result, nor the bounds of an impl's or a trait's methods, which are no items of their own (a fn in a
+    // body is); warnings are not errors. As rustc 1.97)
+    part118_cases(&[
+        ("#![deny(drop_bounds)]\nfn f<T: Drop>() {}\n", Some((2, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((2, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
+        ("#![deny(drop_bounds)]\nfn f<T>() where T: Copy + Drop {}\n", Some((2, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((2, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
+        ("#![deny(drop_bounds)]\nstruct W<T>(T);\nimpl<T> std::ops::Drop for W<T> {\n    fn drop(&mut self) {}\n}\n", None, None),
+        ("#![deny(dyn_drop)]\nfn f(_: Box<dyn Drop>) {}\n", Some((2, "types that do not implement `Drop` can still have drop glue, consider instead using `std::mem::needs_drop` to detect whether a type is trivially dropped")), Some((2, "types that do not implement `Drop` can still have drop glue, consider instead using `std::mem::needs_drop` to detect whether a type is trivially dropped"))),
+        ("#![deny(dyn_drop)]\nfn f<T: Drop>() {}\n", None, None),
+        ("fn f<T: Drop>() {}\nfn g(_: &dyn Drop) {}\n", None, None),
+        ("#![deny(drop_bounds)]\ntrait X: Drop {}\n", Some((2, "bounds on `Self: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((2, "bounds on `Self: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
+        ("#![deny(drop_bounds)]\nfn f(_: impl Drop) {}\n", Some((2, "bounds on `impl Drop: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((2, "bounds on `impl Drop: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
+        ("#![deny(drop_bounds)]\nstruct S<T: std::ops::Drop>(T);\n", Some((2, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((2, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
+        ("#![deny(dyn_drop)]\nfn f(_: &dyn std::ops::Drop) {}\n", Some((2, "types that do not implement `Drop` can still have drop glue, consider instead using `std::mem::needs_drop` to detect whether a type is trivially dropped")), Some((2, "types that do not implement `Drop` can still have drop glue, consider instead using `std::mem::needs_drop` to detect whether a type is trivially dropped"))),
+        ("#![deny(drop_bounds)]\nstruct G;\nimpl Drop for G {\n    fn drop(&mut self) {}\n}\nfn f() -> impl Drop {\n    G\n}\nfn g() -> Box<impl Drop> {\n    Box::new(G)\n}\n", None, None),
+        ("#![deny(drop_bounds)]\nfn f(g: fn() -> u8, x: impl Drop) {}\n", Some((2, "bounds on `impl Drop: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((2, "bounds on `impl Drop: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
+        ("#![deny(drop_bounds)]\nstruct S;\nimpl S {\n    fn m<F: Fn() -> u8>(&self, f: F) -> impl Copy {\n        0u8\n    }\n    fn n(&self, x: impl std::ops::Drop) {}\n}\n", None, None),
+        ("#![deny(drop_bounds, dyn_drop)]\n#![allow(dead_code)]\nstruct S;\nimpl S {\n    fn m<T: Drop>() {}\n}\ntrait Tr {\n    fn m<T: Drop>();\n    fn n(x: impl Drop);\n    type A: Drop;\n}\n", None, None),
+        ("#![deny(drop_bounds, dyn_drop)]\n#![allow(dead_code)]\nfn f() {\n    fn g<T: Drop>() {}\n}\n", Some((4, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((4, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
+        ("#![deny(drop_bounds, dyn_drop)]\n#![allow(dead_code)]\nstruct S<T>(T);\nimpl<T: Drop> S<T> {}\n", Some((4, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((4, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
+        ("#![deny(drop_bounds, dyn_drop)]\n#![allow(dead_code)]\nstruct S;\nimpl S {\n    fn m(&self, _: &dyn Drop) {}\n}\n", Some((5, "types that do not implement `Drop` can still have drop glue")), Some((5, "types that do not implement `Drop` can still have drop glue"))),
+    ]);
+}

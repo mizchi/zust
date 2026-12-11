@@ -3085,6 +3085,10 @@ impl Cx<'_> {
                 if let Ty::Struct(sid) = from {
                     let sd = &self.prog.structs[sid as usize];
                     if to.is_int() && sd.is_enum && sd.variants.iter().all(|v| v.fields.is_empty()) {
+                        // (not one with a `Drop` impl: the cast would move the value out without dropping it)
+                        if self.user_code && self.prog.has_drop && self.prog.drop_impls.contains(&sid) {
+                            return err(expr_start(x), format!("cannot cast enum `{}` into integer `{}` because it implements `Drop`", self.prog.tn(from), self.prog.tn(to)));
+                        }
                         // (one variant: no tag is stored, the value is its discriminant)
                         if sd.variants.len() == 1 {
                             let d = sd.variants[0].discr;
