@@ -3542,7 +3542,7 @@ pub fn standard_borrows(p: &Program, key: Ty, query: Ty) -> bool {
             match (std_name(id), query) {
                 ("String" | "__CowStr" | "PathBuf", Ty::Str) => true,
                 ("Vec" | "Cow", Ty::Slice(target)) => args.first() == Some(target),
-                ("Rc" | "Arc" | "__CowSized", _) => args.first() == Some(&query),
+                ("Rc" | "Arc" | "__CowSized" | "__CowOwned", _) => args.first() == Some(&query),
                 ("CString", Ty::Struct(target)) => std_name(target) == "CStr",
                 _ => false,
             }

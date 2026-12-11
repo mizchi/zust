@@ -5729,7 +5729,7 @@ impl Cx<'_> {
         }
         match (self.prog.structs[b as usize].name.as_str(), q) {
             ("String", Ty::Str) => Some((mcall(r, "as_str", vec![]), qr)),
-            ("__CowStr" | "Cow" | "__CowSized", _) if crate::traits::standard_borrows(self.prog, base, q) => {
+            ("__CowStr" | "Cow" | "__CowSized" | "__CowOwned", _) if crate::traits::standard_borrows(self.prog, base, q) => {
                 Some((mcall(r, "deref", vec![]), qr))
             }
             ("PathBuf", Ty::Str) => Some((mcall(r, "as_path", vec![]), qr)),

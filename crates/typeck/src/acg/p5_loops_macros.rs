@@ -3966,7 +3966,7 @@ impl Cx<'_> {
     fn cow_form_method(&self, id: u32, p: &Path, first: Option<Ty>) -> u32 {
         let (Some(Ty::Struct(given)), Some(Ty::Struct(own))) = (first, self.prog.sigs[id as usize].self_ty) else { return id };
         let (gb, ob) = (self.prog.base_of(given), self.prog.base_of(own));
-        if gb == ob || self.prog.structs[ob as usize].name != "Cow" || !matches!(self.prog.structs[gb as usize].name.as_str(), "__CowStr" | "__CowSized") {
+        if gb == ob || self.prog.structs[ob as usize].name != "Cow" || !matches!(self.prog.structs[gb as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned") {
             return id;
         }
         p.segs.last().and_then(|m| self.prog.self_method(given, &m.name)).unwrap_or(id)
