@@ -1404,6 +1404,18 @@ impl Inf<'_> {
         Some(self.known_g(assoc, &mut params))
     }
 
+    fn apply(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize) -> u32 {
+        self.apply_with(callee, args, skip, None, Vec::new())
+    }
+
+    fn apply_with(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize, self_ty: Option<Ty>, pre: Vec<Option<u32>>) -> u32 {
+        let result = self.s.apply_with(callee, args, skip, self_ty, pre);
+        if let Some(id) = callee {
+            self.record_path_result(id, result);
+        }
+        result
+    }
+
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
         let Some(id) = callee else { return self.var() };
         let sig = &self.prog.sigs[id as usize];
@@ -1436,6 +1448,7 @@ impl Inf<'_> {
             return self.known(ty);
         }
         let r = self.known_g(ret, &mut pv);
+        self.record_path_result(id, r);
         if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 && prog.opaque_generic.contains_key(&id) {
             self.pending_opaque.push((id, pv.clone(), r));
         }
@@ -2270,7 +2283,10 @@ impl Inf<'_> {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
                         Pat::Ident(false, _, n, None) => {
                             if self.prog.track_path_values
-                                && ann_ty.as_ref().map_or_else(|| init.as_ref().is_some_and(|e| self.path_value(e)), |ty| self.written_path_type(ty))
+                                && ann_ty.as_ref().map_or_else(
+                                    || self.path_vars.contains(&v) || init.as_ref().is_some_and(|e| self.path_value(e)),
+                                    |ty| self.written_path_type(ty),
+                                )
                             {
                                 self.path_vars.insert(v);
                             }
@@ -3443,17 +3459,21 @@ impl Inf<'_> {
                 }
                 if let Some(id) = self.prog.path_to_owned
                     && name == "to_owned" && tf.is_empty() && args.is_empty()
-                    && self.path_value(recv)
                 {
-                    self.expr(recv);
-                    let result = self.apply_helper(id, tf, Vec::new());
-                    if self.no_record == 0 || self.pos_record > 0 {
-                        self.path_to_owned_calls.push(expr_hash(e));
+                    let path = self.path_value(recv);
+                    if path || !self.prog.path_returns.is_empty() {
+                        let receiver = self.expr(recv);
+                        if path || self.path_vars.contains(&receiver) {
+                            let result = self.apply_helper(id, tf, Vec::new());
+                            if self.no_record == 0 || self.pos_record > 0 {
+                                self.path_to_owned_calls.push(expr_hash(e));
+                            }
+                            return result;
+                        }
+                        self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
                     }
-                    result
-                } else {
-                    self.method_call(recv, name, tf, args)
                 }
+                self.method_call(recv, name, tf, args)
             }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);
@@ -5169,6 +5189,13 @@ impl Inf<'_> {
             }
             Expr::MethodCall(recv, m, _, args, _) if m == "iter" && args.is_empty() => self.path_slice_value(recv),
             _ => false,
+        }
+    }
+
+    /// Keep the written result type of the signature actually selected for the call.
+    fn record_path_result(&mut self, id: u32, result: u32) {
+        if self.prog.track_path_values && self.prog.path_returns.contains(&id) {
+            self.path_vars.insert(result);
         }
     }
 

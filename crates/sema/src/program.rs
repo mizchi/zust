@@ -834,6 +834,7 @@ pub struct Program {
     pub track_path_values: bool,
     /// Parameters written as `Path`, before resolution erases the prelude alias.
     pub path_params: FxMap<u32, Vec<usize>>,
+    pub path_returns: FxSet<u32>,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
@@ -2916,6 +2917,7 @@ impl Program {
             path_to_owned: None,
             track_path_values: false,
             path_params: FxMap::default(),
+            path_returns: FxSet::default(),
             sigs: vec![],
             item_of: vec![],
             structs: AdtTable::new(),
@@ -4509,12 +4511,25 @@ impl Program {
                     }
                     p.track_caller.insert(p.sigs.len() as u32);
                 }
-                if ii < user && !sm.closures.is_empty() && !cnames.contains(name) {
-                    let path_params: Vec<_> = ss.params.iter().enumerate().filter_map(|(i, ty)| {
-                        p.std_path_type(ty).then_some(i)
-                    }).collect();
-                    if !path_params.is_empty() {
-                        p.path_params.insert(p.sigs.len() as u32, path_params);
+                if ii < user {
+                    let path = |written: &TySyn, mut resolved: Ty| {
+                        while let Ty::Ref(_, inner) = resolved {
+                            resolved = *inner;
+                        }
+                        resolved == Ty::Str && p.std_path_type(written)
+                    };
+                    let id = p.sigs.len() as u32;
+                    let returns_path = path(&ss.ret, ret);
+                    if !sm.closures.is_empty() && !cnames.contains(name) {
+                        let path_params: Vec<_> = ss.params.iter().zip(&params).enumerate().filter_map(|(i, (written, &resolved))| {
+                            path(written, resolved).then_some(i)
+                        }).collect();
+                        if !path_params.is_empty() {
+                            p.path_params.insert(id, path_params);
+                        }
+                    }
+                    if returns_path {
+                        p.path_returns.insert(id);
                     }
                 }
                 p.sigs.push(FnSig {
@@ -17610,6 +17625,9 @@ impl Program {
             h.add(&("foreign_abi", true));
         }
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
+        if !self.path_returns.is_empty() && self.path_returns.contains(&id) {
+            h.add("path_return");
+        }
         if !self.path_params.is_empty() {
             if let Some(params) = self.path_params.get(&id) {
                 h.add(&("path_params", params));
