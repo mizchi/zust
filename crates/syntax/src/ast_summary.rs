@@ -1240,9 +1240,19 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         }
         _ => String::new(),
     };
+    // Trait impls for `Box<dyn A>` and `Box<dyn B>` need distinct symbols across crates.
+    // The written Box name can be a dependency's reexport in both impls.
+    let mut dyn_self = String::new();
+    if let Some(o) = owner.filter(|o| o.impl_trait.is_some())
+        && let TySyn::App(_, args) = &o.self_ty
+        && let [object @ TySyn::Dyn(_)] = args.as_slice()
+    {
+        syn_mangle(object, &mut dyn_self);
+        dyn_self.push('.');
+    }
     let symbol = match owner {
         _ if is_extern || is_main => name.clone(),
-        Some(o) => format!("_x{}.{disc}{refs}{name}", o.base),
+        Some(o) => format!("_x{}.{dyn_self}{disc}{refs}{name}", o.base),
         None => format!("_x{name}"),
     };
     let is_trait = owner.is_some_and(|o| o.is_trait);
