@@ -1893,11 +1893,6 @@ impl Insts {
                 if t == Ty::Never && matches!(tr.as_str(), "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash" | "Send" | "Sync") {
                     continue;
                 }
-                // (an array is flattened by flat_map only, which stores its by-value iterator (`__FlatStorage`):
-                // `flatten()`, whose bound has no storage, keeps the array itself and cannot go through it)
-                if matches!(t, Ty::Array(..)) && tr.replace(' ', "").starts_with("__Flat<") && !tr.contains("__FlatStorage") {
-                    return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`)", prog.tn(t), crate::traits::bound_text(tr)));
-                }
                 // (a trait's default method for an impl for a reference to a primitive (`impl Third for &&u32`) is an
                 // instance whose Self is the primitive: the impl is for it there (prim_ref_only))
                 if pn == "Self" && prog.prim_ref_only.contains(&(t, tr.clone())) {
@@ -9319,7 +9314,10 @@ impl Program {
             ("Flatten", &[i]) => match item(i) {
                 Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) => (named("FlattenRef")?, vec![i, **e]),
                 Ty::Ref(_, &Ty::Struct(v)) if self.structs[self.base_of(v) as usize].name == "Vec" => (named("FlattenRef")?, vec![i, *self.structs[v as usize].args.first()?]),
-                u => (id, vec![i, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
+                u => {
+                    let storage = self.flat_into_iter(u).unwrap_or(u);
+                    (id, vec![i, u, self.flat_collection_item(u).unwrap_or_else(|| item(storage)), storage])
+                }
             },
             ("FlatMap", &[i, u, f]) => {
                 let storage = self.flat_into_iter(u).unwrap_or(u);
@@ -14817,7 +14815,7 @@ impl Program {
         }
     }
 
-    /// The concrete iterator to store when flat_map's callback returns a user-defined IntoIterator.
+    /// The concrete iterator to store when an adapter flattens an IntoIterator value.
     fn flat_into_iter(&self, source: Ty) -> Option<Ty> {
         if self.user_traits.contains("IntoIterator") || self.flat_collection_item(source).is_some() {
             return None;
