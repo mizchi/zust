@@ -305,55 +305,78 @@ def lines_of(d):
 
 
 def dev_scenarios(d, app, reps, prog, args, env):
-    """DEV_SCENARIOS with one tool: prog its program, args what follows the subcommand"""
+    """DEV_SCENARIOS with one tool: prog its program, args what follows the subcommand. A scenario that fails is left
+    out of the times and named in "_failed" (with its error), so that the others still count"""
     def run(sub, check=True):
         # (mtimes have a granularity: a change within it can look like no change)
         time.sleep(0.02)
         return sh([prog, sub, *args], d, env, check=check)
     edits = Edits(d, app)
-    out, n = {}, 1000
-    run("build")
-    times = []
-    for _ in range(reps):
-        n += 1
-        edits.apply("edit-field", n)
-        times.append(run("build")[0])
-    edits.revert()
-    run("build")
-    out["edit-field"] = statistics.median(times)
-    times = {"error": [], "fix": []}
-    for _ in range(reps):
-        n += 1
-        edits.apply("error", n)
-        dt, p = run("build", check=False)
-        if p.returncode == 0:
-            raise RuntimeError(f"{prog}: the build with a type error succeeded")
-        times["error"].append(dt)
+    out, failed = {}, {}
+    n = [1000]
+
+    def edit_field():
+        times = []
+        for _ in range(reps):
+            n[0] += 1
+            edits.apply("edit-field", n[0])
+            times.append(run("build")[0])
         edits.revert()
-        times["fix"].append(run("build")[0])
-    out["error"], out["fix"] = statistics.median(times["error"]), statistics.median(times["fix"])
-    run("check")
-    times = []
-    for _ in range(reps):
-        n += 1
-        edits.apply("edit-app", n)
-        times.append(run("check")[0])
-    edits.revert()
-    out["check"] = statistics.median(times)
-    edits.apply("app-test", 0)
-    run("test")
-    times = []
-    for _ in range(reps):
-        n += 1
+        run("build")
+        return {"edit-field": statistics.median(times)}
+
+    def error_fix():
+        times = {"error": [], "fix": []}
+        for _ in range(reps):
+            n[0] += 1
+            edits.apply("error", n[0])
+            dt, p = run("build", check=False)
+            if p.returncode == 0:
+                raise RuntimeError(f"{prog}: the build with a type error succeeded")
+            times["error"].append(dt)
+            edits.revert()
+            times["fix"].append(run("build")[0])
+        return {"error": statistics.median(times["error"]), "fix": statistics.median(times["fix"])}
+
+    def check():
+        run("check")
+        times = []
+        for _ in range(reps):
+            n[0] += 1
+            edits.apply("edit-app", n[0])
+            times.append(run("check")[0])
+        edits.revert()
+        return {"check": statistics.median(times)}
+
+    def test():
         edits.apply("app-test", 0)
-        edits.apply("edit-app", n, on_top=True)
-        dt, p = run("test")
-        if "1 passed" not in p.stdout + p.stderr and "zust_bench_tests::adds" not in p.stdout + p.stderr:
-            raise RuntimeError(f"{prog} test: the app's test did not run:\n{(p.stdout + p.stderr)[-1500:]}")
-        times.append(dt)
-    edits.revert()
+        run("test")
+        times = []
+        for _ in range(reps):
+            n[0] += 1
+            edits.apply("app-test", 0)
+            edits.apply("edit-app", n[0], on_top=True)
+            dt, p = run("test")
+            if "1 passed" not in p.stdout + p.stderr and "zust_bench_tests::adds" not in p.stdout + p.stderr:
+                raise RuntimeError(f"{prog} test: the app's test did not run:\n{(p.stdout + p.stderr)[-1500:]}")
+            times.append(dt)
+        edits.revert()
+        run("build")
+        return {"test": statistics.median(times)}
+
     run("build")
-    out["test"] = statistics.median(times)
+    for names, f in ((["edit-field"], edit_field), (["error", "fix"], error_fix), (["check"], check), (["test"], test)):
+        try:
+            out.update(f())
+        except Exception as e:
+            edits.revert()
+            msg = [l for l in str(e).strip().splitlines() if l.strip()]
+            for name in names:
+                failed[name] = (next((l for l in msg if l.startswith("error")), msg[-1] if msg else repr(e)))[:200]
+            print(f"{app}: {prog} {'/'.join(names)}: {e}", file=sys.stderr)
+            run("build", check=False)
+    if failed:
+        out["_failed"] = failed
     return out
 
 
@@ -378,7 +401,10 @@ def measure(app, reps, vg):
                 edits.revert()
                 build(d)
         r["times"][sc] = statistics.median(times)
-    r["times"].update(dev_scenarios(d, app, reps, ZAGO, ["--offline"], clean_env()))
+    dev = dev_scenarios(d, app, reps, ZAGO, ["--offline"], clean_env())
+    if "_failed" in dev:
+        r["failed"] = dev.pop("_failed")
+    r["times"].update(dev)
     r["phases"] = phases(d, app, n + 1)
     if vg:
         t = time.perf_counter()
@@ -441,7 +467,10 @@ def measure_tool(app, reps, tool):
                 one()
         r["times"][sc] = statistics.median(times)
     if tool == "cargo":
-        r["times"].update(dev_scenarios(d, app, reps, prog, ["--locked", "--offline", "-q"], env))
+        dev = dev_scenarios(d, app, reps, prog, ["--locked", "--offline", "-q"], env)
+        if "_failed" in dev:
+            r["failed"] = dev.pop("_failed")
+        r["times"].update(dev)
     return r
 
 
@@ -585,7 +614,14 @@ def main():
     if a.markdown:
         open(a.markdown, "w").write(md)
     if a.json:
-        json.dump({"rustc": rustc, "tools": {t: version(t) for t in tools}, "reps": a.reps, "results": results}, open(a.json, "w"), indent=1)
+        # (meta: what site/compare/ shows next to the numbers)
+        commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+        cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?") \
+            if os.path.exists("/proc/cpuinfo") else "?"
+        meta = {"date": time.strftime("%Y-%m-%d", time.gmtime()), "commit": commit,
+                "machine": f"{os.cpu_count()} CPUs, {cpu}.", "versions": {"zust": f"main {commit}", **{t: version(t) for t in tools}}}
+        json.dump({"rustc": rustc, "tools": {t: version(t) for t in tools}, "reps": a.reps, "meta": meta, "results": results},
+                  open(a.json, "w"), indent=1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zust against rustc, forge and blaze</title>
+<meta name="description" content="Build times of the edit loop: zust (zago) against cargo (rustc), forge and blaze, on real-world apps, libraries and generated code.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="zust">
+<meta property="og:url" content="https://mizchi.github.io/zust/compare/">
+<meta property="og:title" content="zust against rustc, forge and blaze">
+<meta property="og:description" content="Build times of the edit loop: zust (zago) against cargo (rustc), forge and blaze, on real-world apps, libraries and generated code.">
+<meta property="og:image" content="https://mizchi.github.io/zust/og-home.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
+<style>
+  /* One color per tool on every chart (validated: lightness band, chroma, CVD and normal-vision separation, 3:1 on
+     the chart surface, in both modes). The diverging pair is for ratios: blue where zust is ahead, red where behind. */
+  :root { --t-zust: #00806a; --t-cargo: #3e63c7; --t-forge: #b25f22; --t-blaze: #8a4fb8;
+    --div-ahead: #257de0; --div-behind: #ec4647; --div-mid: #efefef; }
+  @media (prefers-color-scheme: dark) {
+    :root { --t-zust: #2fa892; --t-cargo: #6b8be6; --t-forge: #cc8548; --t-blaze: #a878dc;
+      --div-ahead: #338ced; --div-behind: #eb6263; --div-mid: #383838; }
+  }
+  .panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 20px; }
+  @media (max-width: 720px) { .panels { grid-template-columns: minmax(0, 1fr); } }
+  .chart.dots { min-height: 0; }
+  .dot { stroke: var(--panel); stroke-width: 2px; }
+  .span { stroke: var(--line); stroke-width: 2px; stroke-linecap: round; }
+  .row-hit { fill: transparent; }
+  .row-hit:hover { fill: var(--shade); }
+  .cell-t { font: 500 11px var(--sans) !important; font-variant-numeric: tabular-nums; }
+  .rowlbl { fill: var(--fg) !important; font: 12px var(--sans) !important; }
+  .rowsub { fill: var(--muted) !important; font: 10.5px var(--sans) !important; }
+  .scale { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; flex-wrap: wrap; }
+  .scale .bar { display: inline-block; width: 180px; height: 10px; border-radius: 2px; }
+  .tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+  .tool { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
+  .tool .nm { display: flex; align-items: center; gap: 8px; font-weight: 500; font-size: 14px; }
+  .tool .nm i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .tool .k { color: var(--muted); }
+  .table td.l, .table th.l { text-align: left; }
+  .table td.ahead { color: var(--good); } .table td.behind { color: var(--bad); }
+  pre.cmd { background: var(--code-bg); border-radius: 6px; padding: 10px 12px; overflow-x: auto; font: 12.5px var(--mono); margin: 0; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="../"><span>z</span>ust</a>
+    <button class="menu" id="menu" type="button" aria-controls="side" aria-expanded="false">Menu</button>
+  </div>
+</header>
+<div class="scrim" id="scrim" hidden></div>
+<div class="shell">
+  <aside class="side" id="side" aria-label="Site">
+    <a class="brand" href="../"><span>z</span>ust</a>
+    <nav class="pages" aria-label="Pages">
+      <a href="../">About</a>
+      <a href="../dashboard/">Retrospective</a>
+      <a href="../crates/">Crate support</a>
+      <a href="../compare/" aria-current="page">Against rustc, forge, blaze</a>
+      <a href="../playground/">Zust(Rust) Playground</a>
+      <a class="ext" href="../dev/bench/">Benchmarks</a>
+      <a class="ext" href="https://github.com/mizchi/zust">GitHub</a>
+    </nav>
+    <nav class="toc" aria-label="On this page">
+      <p class="label">On this page</p>
+      <a href="#tiles">Summary</a>
+      <a href="#tools">The tools</a>
+      <a href="#apps">Real-world apps</a>
+      <a href="#paths">Every path against cargo</a>
+      <a href="#blaze">Against blaze</a>
+      <a href="#forge">forge's own numbers</a>
+      <a href="#method">How it is measured</a>
+    </nav>
+  </aside>
+  <div class="content">
+
+<main class="wrap stack">
+  <section class="head">
+    <p class="eyebrow">Comparison</p>
+    <h1>zust against rustc, forge and blaze</h1>
+    <p class="lede" id="lede">Loading the data…</p>
+    <p class="note">zust aims at the development loop: the build after each edit, in debug. Every time here is a debug build
+      on one 4-core x86-64 container, the tools one after another on the same machine; times move by 10–30% from run
+      to run. Each section names its date, versions and source.</p>
+  </section>
+
+  <section class="tiles" id="tiles" aria-label="Summary"></section>
+
+  <section class="sec" id="tools">
+    <h2>The tools</h2>
+    <p class="note">They differ in what they keep between builds, and in what they are for. forge and blaze are newer
+      tools with aims of their own; they are compared here only on the build times of the edit loop.</p>
+    <div class="tools" id="toolcards"></div>
+  </section>
+
+  <section class="sec" id="apps">
+    <h2>Real-world apps on crates.io</h2>
+    <p class="note" id="apps-note"></p>
+    <div class="legend" id="apps-legend"></div>
+    <div class="panels" id="apps-panels"></div>
+    <details class="fold">
+      <summary>Every scenario as a table</summary>
+      <div class="tablewrap"><table class="table" id="apps-table"></table></div>
+    </details>
+  </section>
+
+  <section class="sec" id="paths">
+    <h2>Every path against cargo</h2>
+    <p class="note" id="paths-note"></p>
+    <div class="scale" id="paths-scale"></div>
+    <figure><figcaption>Libraries as path dependencies of a small app</figcaption><div class="chart dots" id="c-libs"></div></figure>
+    <figure><figcaption>Real-world apps</figcaption><div class="chart dots" id="c-apps"></div></figure>
+    <div class="tablewrap"><table class="table" id="gen-table"></table></div>
+  </section>
+
+  <section class="sec" id="blaze">
+    <h2>Against blaze</h2>
+    <p class="note" id="blaze-note"></p>
+    <div class="legend" id="blaze-legend"></div>
+    <div class="panels" id="blaze-panels"></div>
+    <div class="tablewrap"><table class="table" id="blaze-table"></table></div>
+    <p class="note" id="blaze-ui-note"></p>
+    <div class="tablewrap"><table class="table" id="blaze-ui"></table></div>
+    <p class="note" id="blaze-rw"></p>
+  </section>
+
+  <section class="sec" id="forge">
+    <h2>forge's own numbers</h2>
+    <p class="note" id="forge-note"></p>
+    <div class="tablewrap"><table class="table" id="forge-table"></table></div>
+  </section>
+
+  <section class="sec" id="method">
+    <h2>How it is measured</h2>
+    <ul class="note">
+      <li><b>Real-world apps</b> (<code>cratebench/realworld/apps/</code>): four programs over popular crates, each pinned by
+        its Cargo.lock. errors (thiserror, 4 crates), derive (serde's derives, 8), async (tokio::sync and futures, 14),
+        service (regex, chrono, tracing, indexmap and the rest, 26). Each tool builds its own copy in a fixed directory.</li>
+      <li><b>Scenarios</b>: cold (no target directory), no-op (build again), edit-app (a line at the start of
+        <code>fn main</code>), edit-type (a doc comment on a type with derives), edit-field (a field added and set), error
+        (a type error: the time until the build fails), fix (the error taken out again), check (<code>zago check</code> /
+        <code>cargo check</code> after an edit), test (<code>zago test</code> / <code>cargo test</code>). Each is the median of
+        the runs; the last five are measured for zust and cargo only.</li>
+      <li><b>Libraries</b>: base64, hashbrown, rand and syn as path dependencies of a small app, every edit inside the
+        library (<code>bench/scenarios.py</code>, <code>bench/rustc_ratio.py</code>). The weekly <code>rustc ratio</code>
+        workflow keeps a floor under each of these ratios.</li>
+      <li><b>cargo</b>: rustc's debug profile, incremental. <b>forge</b>: <code>forge build</code> (debug), with an empty
+        store of its own before the cold build. <b>blaze</b>: <code>blaze build</code>, its daemon stopped before the cold build
+        and left up for the others, as it is meant to be used.</li>
+    </ul>
+    <p class="note">To measure the apps again (after <code>cargo build --release -p zustc -p zago</code>; forge from
+      <code>$FORGE</code>, the PATH or <code>~/.forge/bin</code>, blaze from <code>$BLAZE</code> or the PATH):</p>
+    <pre class="cmd">python3 bench/realworld.py --reps 3 --no-valgrind --tools cargo,forge,blaze --json site/compare/data/realworld.json</pre>
+    <p class="note">The page reads that file as it is, and <code>site/compare/data/compare.json</code> for the rest, which is
+      copied from the reports it names.</p>
+  </section>
+</main>
+<footer class="wrap foot">From <a href="https://github.com/mizchi/zust">mizchi/zust</a>: <a href="https://github.com/mizchi/zust/tree/main/bench">bench/</a>
+  and <a href="https://github.com/mizchi/zust/tree/main/docs/reports">docs/reports/</a>.</footer>
+  </div>
+</div>
+<script>
+(() => {
+  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const TOOLS = [['zust', 'zust (zago)'], ['cargo', 'cargo (rustc)'], ['forge', 'forge'], ['blaze', 'blaze']];
+  const toolName = (k) => (TOOLS.find((t) => t[0] === k) || [k, k])[1];
+  const color = (k) => css(`--t-${k}`);
+  const el = (tag, props = {}, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'style') e.setAttribute('style', v); else e[k] = v;
+    }
+    for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(String(k ?? '')));
+    return e;
+  };
+  const tip = (() => {
+    let t = null;
+    return {
+      show(host, ev, nodes) {
+        if (!t || !host.contains(t)) { t = el('div', {className: 'tip'}); host.append(t); }
+        t.replaceChildren(...nodes);
+        const r = host.getBoundingClientRect();
+        const x = Math.min(ev.clientX - r.left + 12, r.width - 240);
+        t.style.left = `${Math.max(0, x)}px`; t.style.top = `${ev.clientY - r.top + 12}px`; t.hidden = false;
+      },
+      hide() { if (t) t.hidden = true; },
+    };
+  })();
+  const fmtMs = (ms) => (ms == null || isNaN(ms) ? '—' : ms >= 1000 ? `${d3.format('.3~r')(ms / 1000)} s` : `${d3.format('.2~r')(ms < 10 ? ms : Math.round(ms))} ms`);
+  const fmtX = (r) => (r == null || isNaN(r) ? '—' : `${r >= 10 ? d3.format('.0f')(r) : r >= 1 ? d3.format('.1f')(r) : d3.format('.2f')(r)}x`);
+  const legend = (host, keys) => host.replaceChildren(...keys.map((k) => el('span', {}, el('i', {style: `background:${color(k)};border-radius:50%`}), toolName(k))));
+
+  // A dot plot on a log axis: one row per item, one dot per tool, a gray span from the fastest to the slowest.
+  // rows: [{label, sub, vals: {tool: ms}}]
+  function dots(host, title, rows, tools) {
+    host.replaceChildren();
+    const W = host.clientWidth || 480, rowH = 30, m = {t: 8, r: 14, b: 26, l: 82};
+    const H = m.t + m.b + rows.length * rowH;
+    const all = rows.flatMap((r) => tools.map((t) => r.vals[t])).filter((v) => v > 0);
+    if (!all.length) return;
+    const x = d3.scaleLog().domain([d3.min(all) / 1.4, d3.max(all) * 1.4]).range([m.l, W - m.r]);
+    const svg = d3.select(host).append('svg').attr('width', W).attr('height', H).attr('role', 'img')
+      .attr('aria-label', `${title}: ` + rows.map((r) => `${r.label} ` + tools.map((t) => `${toolName(t)} ${fmtMs(r.vals[t])}`).join(', ')).join('; '));
+    // (1-2-5 ticks where a decade has room for them, else powers of ten)
+    const perDecade = (W - m.l - m.r) / Math.log10(x.domain()[1] / x.domain()[0]);
+    const ticks = x.ticks(4).filter((v) => (perDecade > 150 ? /^[125]/ : /^1/).test(String(v)));
+    svg.append('g').attr('class', 'grid').attr('transform', `translate(0,${H - m.b})`)
+      .call(d3.axisBottom(x).tickValues(ticks).tickSize(-(H - m.t - m.b)).tickFormat(''));
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H - m.b})`)
+      .call(d3.axisBottom(x).tickValues(ticks).tickFormat(fmtMs).tickSizeOuter(0));
+    rows.forEach((r, i) => {
+      const y = m.t + i * rowH + rowH / 2;
+      const vs = tools.map((t) => r.vals[t]).filter((v) => v > 0);
+      const g = svg.append('g');
+      g.append('rect').attr('class', 'row-hit').attr('x', 0).attr('y', y - rowH / 2).attr('width', W).attr('height', rowH).attr('rx', 4)
+        .on('mousemove', (ev) => {
+          const z = r.vals.zust;
+          tip.show(host, ev, [el('div', {className: 'strong'}, `${r.label} · ${title}`),
+            ...tools.filter((t) => r.vals[t] != null).map((t) => el('div', {},
+              el('span', {style: `display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:${color(t)}`}),
+              `${toolName(t)}: ${fmtMs(r.vals[t])}`,
+              t !== 'zust' && z > 0 ? el('span', {className: 'mute'}, `  (${fmtX(r.vals[t] / z)} zust's speed)`) : '')),
+            r.note ? el('div', {className: 'mute'}, r.note) : '']);
+        })
+        .on('mouseleave', () => tip.hide());
+      g.append('text').attr('class', 'rowlbl').attr('x', 0).attr('y', y + (r.sub ? -2 : 4)).text(r.label);
+      if (r.sub) g.append('text').attr('class', 'rowsub').attr('x', 0).attr('y', y + 11).text(r.sub);
+      if (vs.length > 1) g.append('line').attr('class', 'span').attr('x1', x(d3.min(vs))).attr('x2', x(d3.max(vs))).attr('y1', y).attr('y2', y);
+      tools.forEach((t) => {
+        if (!(r.vals[t] > 0)) return;
+        g.append('circle').attr('class', 'dot').attr('cx', x(r.vals[t])).attr('cy', y).attr('r', 5.5).attr('fill', color(t)).attr('pointer-events', 'none');
+      });
+    });
+  }
+
+  // A heatmap of ratios (the other tool's time over zust's), on a diverging log scale clamped at 10x either way.
+  function heat(host, cols, rows) {
+    host.replaceChildren();
+    const W = host.clientWidth || 600, m = {t: 22, r: 4, b: 4, l: 96};
+    const cw = Math.max(56, (W - m.l - m.r) / cols.length), rowH = 30;
+    const H = m.t + m.b + rows.length * rowH;
+    const width = m.l + m.r + cw * cols.length;
+    const mid = css('--div-mid'), ahead = css('--div-ahead'), behind = css('--div-behind');
+    const c = (r) => {
+      const v = Math.max(-1, Math.min(1, Math.log10(r)));
+      return v >= 0 ? d3.interpolateLab(mid, ahead)(v) : d3.interpolateLab(mid, behind)(-v);
+    };
+    const ink = (bg) => (d3.lab(bg).l > 58 ? '#161a1d' : '#ffffff');
+    // (on a narrow screen the grid keeps its cells readable and scrolls sideways)
+    host.style.overflowX = 'auto';
+    const svg = d3.select(host).append('svg').attr('width', width).attr('height', H).style('max-width', 'none').attr('role', 'img')
+      .attr('aria-label', rows.map((r) => `${r.label}: ` + cols.map((k, j) => `${k} ${fmtX(r.r[j])}`).join(', ')).join('; '));
+    cols.forEach((k, j) => svg.append('text').attr('x', m.l + j * cw + cw / 2).attr('y', 12).attr('text-anchor', 'middle').text(k));
+    rows.forEach((r, i) => {
+      const y = m.t + i * rowH;
+      svg.append('text').attr('class', 'rowlbl').attr('x', 0).attr('y', y + rowH / 2 + (r.sub ? -2 : 4)).text(r.label);
+      if (r.sub) svg.append('text').attr('class', 'rowsub').attr('x', 0).attr('y', y + rowH / 2 + 11).text(r.sub);
+      cols.forEach((k, j) => {
+        const v = r.r[j];
+        if (v == null) {
+          if (!(r.fail && r.fail[j])) return;
+          // (zust has no time here: it fails)
+          svg.append('rect').attr('x', m.l + j * cw + 1.5).attr('y', y + 1.5).attr('width', cw - 3).attr('height', rowH - 3).attr('rx', 3)
+            .attr('fill', 'none').attr('pointer-events', 'all').attr('stroke', css('--div-behind')).attr('stroke-dasharray', '3 2')
+            .on('mousemove', (ev) => tip.show(host, ev, [el('div', {className: 'strong'}, `${r.label} · ${k}`), el('div', {}, `zust fails: ${short(r.fail[j])}`)]))
+            .on('mouseleave', () => tip.hide());
+          svg.append('text').attr('class', 'cell-t').attr('x', m.l + j * cw + cw / 2).attr('y', y + rowH / 2 + 4).attr('text-anchor', 'middle')
+            .attr('pointer-events', 'none').style('fill', css('--fg')).text('fails');
+          return;
+        }
+        const bg = c(v), x0 = m.l + j * cw;
+        svg.append('rect').attr('x', x0 + 1).attr('y', y + 1).attr('width', cw - 2).attr('height', rowH - 2).attr('rx', 3).attr('fill', bg)
+          .on('mousemove', (ev) => tip.show(host, ev, [el('div', {className: 'strong'}, `${r.label} · ${k}`),
+            el('div', {}, `cargo / zust: ${fmtX(v)}`),
+            el('div', {className: 'mute'}, v >= 1 ? 'zust is ahead' : 'zust is behind'),
+            r.t && r.t[j] ? el('div', {className: 'mute'}, r.t[j]) : '']))
+          .on('mouseleave', () => tip.hide());
+        svg.append('text').attr('class', 'cell-t').attr('x', x0 + cw / 2).attr('y', y + rowH / 2 + 4).attr('text-anchor', 'middle')
+          .attr('pointer-events', 'none').style('fill', ink(bg)).text(fmtX(v));
+      });
+    });
+  }
+
+  // (the first `left` columns are text, the rest numbers; a cell {v, cls, span} spans `span` columns)
+  function table(host, head, rows, left = 1) {
+    host.replaceChildren(el('thead', {}, el('tr', {}, ...head.map((h, i) => el('th', {className: i < left ? 'l' : ''}, h)))),
+      el('tbody', {}, ...rows.map((r) => {
+        let col = 0;
+        return el('tr', {}, ...r.filter((c) => c !== undefined).map((c) => {
+          const cell = c && typeof c === 'object' && !(c instanceof Node) ? c : {v: c};
+          const td = el('td', {className: (col < left ? 'l ' : '') + (cell.cls || '')}, cell.v);
+          if (cell.span) td.colSpan = cell.span;
+          col += cell.span || 1;
+          return td;
+        }));
+      })));
+  }
+
+  const APPS = ['errors', 'derive', 'async', 'service'];
+  const SC = [['cold', 'cold'], ['no-op', 'no-op'], ['edit-app', 'edit in main'], ['edit-type', 'edit a derived type']];
+  const DEV = ['edit-field', 'error', 'fix', 'check', 'test'];
+  const CRATES = {errors: 4, derive: 8, async: 14, service: 26};
+  // (an error message without the registry's path and the leading `error: crate`)
+  const short = (e) => {
+    const t = String(e).replace(/^error:\s*/, '').replace(/\/\S*\/registry\/src\/[^/]+\//g, '').replace(/^crate `([^`]+)`:\s*/, '$1: ');
+    return t.length > 110 ? `${t.slice(0, 108)}…` : t;
+  };
+  const appTime = (r, tool, sc) => {
+    const t = tool === 'zust' ? r : r.tools && r.tools[tool];
+    if (!t || t.error || !t.times) return null;
+    return sc === 'cold' ? t.cold_ms : t.times[sc];
+  };
+  // (why a tool has no time for a scenario: its whole run failed, or that scenario did)
+  const failure = (r, tool, sc) => {
+    const t = tool === 'zust' ? r : r.tools && r.tools[tool];
+    if (!t) return null;
+    return t.error || (t.failed && t.failed[sc]) || null;
+  };
+  const cellOf = (r, tool, sc) => (failure(r, tool, sc) ? {v: 'fails', cls: 'behind'} : fmtMs(appTime(r, tool, sc)));
+
+  function render(RW, C) {
+    const byApp = Object.fromEntries(RW.results.map((r) => [r.app, r]));
+    const apps = APPS.filter((a) => byApp[a]);
+    const tools = ['zust', ...['cargo', 'forge', 'blaze'].filter((t) => apps.some((a) => appTime(byApp[a], t, 'no-op') != null))];
+    const crates = (a) => byApp[a].crates || CRATES[a];
+    const fails = apps.flatMap((a) => (byApp[a].error ? [`${a}, every build (${short(byApp[a].error)})`]
+      : Object.entries(byApp[a].failed || {}).map(([k, e]) => `${a}, ${k} (${short(e)})`)));
+    const meta = RW.meta || {};
+    const D = C.devloop;
+
+    // lede and tiles
+    const ahead = (sc, t = 'cargo') => apps.filter((a) => appTime(byApp[a], t, sc) > appTime(byApp[a], 'zust', sc));
+    document.getElementById('lede').textContent =
+      `zust is ahead of rustc on ${D.ahead} of the ${D.paths} edit-loop paths measured: everywhere on generated code and on ` +
+      `no-op builds, on most edits of small libraries. It is behind on the larger apps, where its edit builds take several ` +
+      `times cargo's and forge's: the per-function cache does not yet avoid re-reading every dependency's interface.`;
+    const tiles = document.getElementById('tiles');
+    const r = (a, sc, t = 'cargo') => appTime(byApp[a], t, sc) / appTime(byApp[a], 'zust', sc);
+    const g1000 = D.generated[0];
+    const bz = C.blaze.rows.filter((x) => x.prog === 'gen5000');
+    const bzR = bz.find((x) => x.tool === 'blaze').edit / bz.find((x) => x.tool === 'zust').edit;
+    const tile = (label, big, sub, cls = '') => el('div', {className: 'tile'}, el('span', {className: 'tl'}, label), el('span', {className: `big ${cls}`}, big), el('span', {className: 'sub'}, sub));
+    tiles.replaceChildren(
+      tile('Paths ahead of rustc', `${D.ahead} / ${D.paths}`, `libraries and apps, ${D.date}`),
+      tile('Edit, generated code', `${fmtX(g1000.edit)}`, 'rustc / zust, gen1000', 'good'),
+      tile('Edit against blaze', `${fmtX(bzR)}`, 'blaze / zust, gen5000', 'good'),
+      ...['errors', 'service'].filter((a) => byApp[a] && isFinite(r(a, 'edit-app'))).map((a) =>
+        tile(`Edit in main, ${a} app`, fmtX(r(a, 'edit-app')), `cargo / zust, ${CRATES[a]} crates`, r(a, 'edit-app') >= 1 ? 'good' : 'bad')),
+    );
+
+    // the tools
+    document.getElementById('toolcards').replaceChildren(...C.tools.map((t) => el('div', {className: 'tool'},
+      el('div', {className: 'nm'}, el('i', {style: `background:${color(t.key)}`}), el('a', {href: t.url}, t.name)),
+      el('div', {}, t.what),
+      el('div', {}, el('span', {className: 'k'}, 'Keeps: '), t.unit),
+      el('div', {}, el('span', {className: 'k'}, 'For: '), t.aim),
+      el('div', {className: 'k'}, meta.versions && meta.versions[t.key] ? `Measured: ${meta.versions[t.key]}` : ''))));
+
+    // real-world apps
+    document.getElementById('apps-note').textContent =
+      `${meta.date || ''}${meta.commit ? `, zust ${meta.commit}` : ''}; ${RW.rustc || ''}${meta.versions && meta.versions.forge ? `; ${meta.versions.forge}` : ''}. ` +
+      `${meta.machine || ''} Each dot is the median of ${RW.reps} builds; the axis is logarithmic, so equal gaps are equal ratios. ` +
+      `Point at a row for the times and the ratios. blaze is not in these charts (see below).` +
+      (fails.length ? ` On this commit zust fails on: ${fails.join('; ')}.` : '');
+    legend(document.getElementById('apps-legend'), tools);
+    const panels = document.getElementById('apps-panels');
+    panels.replaceChildren();
+    for (const [sc, name] of SC) {
+      const host = el('div', {className: 'chart dots'});
+      panels.append(el('figure', {}, el('figcaption', {}, name), host));
+      dots(host, name, apps.map((a) => ({label: a, sub: `${crates(a)} crates`, vals: Object.fromEntries(tools.map((t) => [t, appTime(byApp[a], t, sc)])),
+        note: [sc === 'cold' ? 'cold: every crate, from an empty target directory' : '',
+          ...tools.filter((t) => failure(byApp[a], t, sc)).map((t) => `${toolName(t)} fails: ${short(failure(byApp[a], t, sc))}`)].filter(Boolean).join(' · ')})), tools);
+    }
+    const allSc = [...SC.map((s) => s[0]), ...DEV];
+    const runs = (a) => tools.map((t) => `${toolName(t)} ${(t === 'zust' ? byApp[a].run : (byApp[a].tools[t] || {}).run) || (failure(byApp[a], t, 'cold') ? 'does not build' : '—')}`).join(', ');
+    table(document.getElementById('apps-table'), ['app', 'scenario', ...tools.map(toolName), 'cargo / zust'],
+      apps.flatMap((a) => [...allSc.map((sc) => {
+        const z = appTime(byApp[a], 'zust', sc), c = appTime(byApp[a], 'cargo', sc);
+        const rr = c / z;
+        return [a, sc, ...tools.map((t) => cellOf(byApp[a], t, sc)), {v: fmtX(rr), cls: isNaN(rr) ? '' : rr >= 1 ? 'ahead' : 'behind'}];
+      }), [a, 'program output', {v: runs(a), cls: 'l', span: tools.length + 1}]]), 2);
+
+    // every path
+    document.getElementById('paths-note').textContent =
+      `Each cell is cargo's time over zust's: blue where zust is ahead, red where it is behind. Libraries: ${D.date}, ` +
+      `${D.commit}, ${D.machine} (${D.source}). Apps: the measurement above. The no-op ratios use 10 ms for zust's time, ` +
+      `which is 4–15 ms.`;
+    const sc = document.getElementById('paths-scale');
+    const grad = [0.1, 0.3, 1, 3, 10].map((v) => {
+      const t = Math.log10(v);
+      return t >= 0 ? d3.interpolateLab(css('--div-mid'), css('--div-ahead'))(t) : d3.interpolateLab(css('--div-mid'), css('--div-behind'))(-t);
+    });
+    sc.replaceChildren(el('span', {}, 'zust behind'), el('span', {className: 'bar', style: `background:linear-gradient(90deg,${grad.join(',')})`}),
+      el('span', {}, 'ahead'), el('span', {}, '(0.1x · 1x · 10x and beyond)'));
+    heat(document.getElementById('c-libs'), D.scenarios, D.libs.map((l) => ({label: l.name, sub: l.size, r: l.r})));
+    const appCols = ['cold', 'no-op', 'edit-app', 'edit-type', 'edit-field', 'error', 'fix', 'check', 'test'];
+    heat(document.getElementById('c-apps'), appCols, apps.map((a) => ({label: a, sub: `${crates(a)} crates`,
+      r: appCols.map((k) => {
+        const z = appTime(byApp[a], 'zust', k), c = appTime(byApp[a], 'cargo', k);
+        return z > 0 && c > 0 ? c / (k === 'no-op' ? Math.max(z, 10) : z) : null;
+      }),
+      fail: appCols.map((k) => failure(byApp[a], 'zust', k)),
+      t: appCols.map((k) => `zust ${fmtMs(appTime(byApp[a], 'zust', k))}, cargo ${fmtMs(appTime(byApp[a], 'cargo', k))}`)})));
+    table(document.getElementById('gen-table'), ['generated code (rustc / zust)', 'cold', 'no-op', 'edit', ''],
+      D.generated.map((g) => [g.name, {v: fmtX(g.cold), cls: 'ahead'}, {v: fmtX(g.noop), cls: 'ahead'}, {v: fmtX(g.edit), cls: 'ahead'}, {v: g.edit_note || '', cls: 'l'}]));
+
+    // blaze
+    const B = C.blaze;
+    document.getElementById('blaze-note').textContent =
+      `${B.version} against zustc and rustc -C incremental on generated programs, ${B.date} (${B.machine}; ${B.source}). ` +
+      `blaze's daemon stays up between builds, as it is meant to be used; its cold build also compiles the standard library.`;
+    legend(document.getElementById('blaze-legend'), ['zust', 'cargo', 'blaze']);
+    const bp = document.getElementById('blaze-panels');
+    bp.replaceChildren();
+    const rowsOf = (prog) => B.rows.filter((x) => x.prog === prog);
+    for (const [k, name] of [['cold', 'cold'], ['noop', 'no-op'], ['edit', 'edit one function']]) {
+      const host = el('div', {className: 'chart dots'});
+      bp.append(el('figure', {}, el('figcaption', {}, name), host));
+      dots(host, name, ['gen1000', 'gen5000'].map((p) => ({label: p, vals: Object.fromEntries(rowsOf(p).map((x) => [x.tool === 'rustc' ? 'cargo' : x.tool, x[k]]))})), ['zust', 'cargo', 'blaze']);
+    }
+    table(document.getElementById('blaze-table'), ['program', 'tool', 'cold', 'no-op', 'edit', 'on disk', 'memory'],
+      [...B.rows.map((x) => [x.prog, x.tool === 'rustc' ? 'rustc -C incremental' : x.tool === 'zust' ? 'zustc' : x.tool, fmtMs(x.cold), fmtMs(x.noop), fmtMs(x.edit), x.disk, x.mem]),
+        ...Object.entries(B.rt).map(([t, s]) => ['bench/rt (6 programs)', t === 'zust' ? 'zustc' : t === 'rustc' ? 'rustc -C incremental' : t, {v: s, cls: 'l', span: 5}])], 2);
+    document.getElementById('blaze-ui-note').textContent = `Which of rustc's tests/ui each builds and runs correctly (${B.ui.date}; ${B.ui.note}; ${B.ui.source}). blaze passes more of each kind.`;
+    table(document.getElementById('blaze-ui'), ['tests/ui kind', 'sample', 'blaze', 'zust'],
+      B.ui.rows.map((x) => [x.kind, x.n, `${x.blaze} (${d3.format('.1%')(x.blaze / x.n)})`, `${x.zust} (${d3.format('.1%')(x.zust / x.n)})`]));
+    document.getElementById('blaze-rw').textContent = B.realworld;
+
+    // forge's own
+    const F = C.forge_published;
+    const fn = document.getElementById('forge-note');
+    fn.replaceChildren(`From `, el('a', {href: 'https://forge.prismsdk.dev/'}, 'forge.prismsdk.dev'), ` (${F.machine}). ${F.note}`);
+    table(document.getElementById('forge-table'), ['scenario', 'cargo', 'forge'], F.rows.map((x) => [x.what, x.cargo, x.forge]));
+  }
+
+  let RW = null, C = null;
+  const draw = () => { if (RW && C) render(RW, C); };
+  Promise.all([
+    fetch('data/realworld.json').then((r) => { if (!r.ok) throw new Error(`realworld.json: ${r.status}`); return r.json(); }),
+    fetch('data/compare.json').then((r) => { if (!r.ok) throw new Error(`compare.json: ${r.status}`); return r.json(); }),
+  ]).then(([a, b]) => { RW = a; C = b; draw(); document.body.dataset.ready = '1'; })
+    .catch((e) => { document.getElementById('lede').textContent = `The data did not load (${e.message}).`; });
+  let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(draw, 150); });
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+})();
+</script>
+<script src="../nav.js"></script>
+</body>
+</html>

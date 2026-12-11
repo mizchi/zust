@@ -1,0 +1,221 @@
+{
+ "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+ "tools": {
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "forge": "forge v0.1.6 (dev channel)"
+ },
+ "reps": 3,
+ "meta": {
+  "date": "2026-12-11",
+  "commit": "60bfced30",
+  "machine": "4 CPUs, Intel(R) Xeon(R) Processor @ 2.30GHz.",
+  "versions": {
+   "zust": "main 60bfced30",
+   "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+   "forge": "forge v0.1.6 (dev channel)"
+  }
+ },
+ "results": [
+  {
+   "app": "async",
+   "error": "error: crate `realworld-async`: src/main.rs:311:7: no method `sort` on type `[i32]`",
+   "tools": {
+    "cargo": {
+     "cold_ms": 5076.647563999927,
+     "times": {
+      "no-op": 22.65179400001216,
+      "edit-app": 177.69900999996935,
+      "edit-type": 404.85201000001325,
+      "edit-field": 439.03516300008505,
+      "error": 80.40187300002799,
+      "fix": 174.18355400002383,
+      "check": 71.16312599998764,
+      "test": 125.4451390000213
+     },
+     "run": "pass"
+    },
+    "forge": {
+     "cold_ms": 4790.91284399999,
+     "times": {
+      "no-op": 23.846388000038132,
+      "edit-app": 334.259344999964,
+      "edit-type": 353.4445819999519
+     },
+     "run": "pass"
+    }
+   }
+  },
+  {
+   "app": "derive",
+   "lines": 380,
+   "times": {
+    "no-op": 7.731595999985075,
+    "edit-app": 912.3849510000355,
+    "edit-type": 1603.7707020000198,
+    "edit-field": 1465.8113919999778,
+    "error": 718.7493309999127,
+    "fix": 34.19716700000208,
+    "test": 915.710450000006
+   },
+   "instructions": {},
+   "by_process": {},
+   "cold_ms": 8798.819881999974,
+   "crates": 8,
+   "run": "pass",
+   "failed": {
+    "check": "error: crate `serde_json`: /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/map.rs:101:18: mismatched types: expected `&String`, found `&Q`"
+   },
+   "phases": {
+    "(prepare)": 89.42,
+    "(fp2)": 19.54,
+    "prep": 200.54,
+    "split": 62.53,
+    "prelude": 52.44,
+    "summaries": 31.8,
+    "program": 85.56,
+    "refs": 84.98,
+    "app crate": 820.43,
+    "link": 23.58
+   },
+   "tools": {
+    "cargo": {
+     "cold_ms": 4625.813838999989,
+     "times": {
+      "no-op": 21.52514700003394,
+      "edit-app": 517.4534750000248,
+      "edit-type": 948.1853040000487,
+      "edit-field": 839.9128489999157,
+      "error": 182.82840000006217,
+      "fix": 280.27053100004196,
+      "check": 166.26245200006906,
+      "test": 237.3108909999928
+     },
+     "run": "pass"
+    },
+    "forge": {
+     "cold_ms": 4542.778253000051,
+     "times": {
+      "no-op": 22.460022999894136,
+      "edit-app": 576.6521020000255,
+      "edit-type": 864.4795149999709
+     },
+     "run": "pass"
+    }
+   }
+  },
+  {
+   "app": "errors",
+   "lines": 320,
+   "times": {
+    "no-op": 6.350724999947488,
+    "edit-app": 100.04011099999843,
+    "edit-type": 149.98185199999625,
+    "edit-field": 142.57147399996484,
+    "error": 67.90065500001674,
+    "fix": 10.75741800002561,
+    "check": 74.16534499998306,
+    "test": 135.23208100002648
+   },
+   "instructions": {},
+   "by_process": {},
+   "cold_ms": 3521.5549859999555,
+   "crates": 4,
+   "run": "pass",
+   "phases": {
+    "(prepare)": 21.49,
+    "(fp2)": 1.02,
+    "prep": 6.97,
+    "split": 0.97,
+    "prelude": 3.95,
+    "summaries": 4.42,
+    "program": 5.88,
+    "refs": 2.41,
+    "app crate": 38.44,
+    "link": 17.1
+   },
+   "tools": {
+    "cargo": {
+     "cold_ms": 2284.5528180000656,
+     "times": {
+      "no-op": 18.884748999994372,
+      "edit-app": 172.62750400004734,
+      "edit-type": 201.68392499999754,
+      "edit-field": 221.97814499998003,
+      "error": 73.86465900003714,
+      "fix": 130.75085400009812,
+      "check": 80.56265000004714,
+      "test": 141.2442780000447
+     },
+     "run": "pass"
+    },
+    "forge": {
+     "cold_ms": 2422.5287169999774,
+     "times": {
+      "no-op": 16.679698999951142,
+      "edit-app": 275.9266700001035,
+      "edit-type": 228.63760299992464
+     },
+     "run": "pass"
+    }
+   }
+  },
+  {
+   "app": "service",
+   "lines": 472,
+   "times": {
+    "no-op": 13.555016999930558,
+    "edit-app": 4479.128716000105,
+    "edit-type": 4629.247164000162,
+    "edit-field": 4126.162620000059,
+    "error": 3590.7643410000674,
+    "fix": 379.36005100004877,
+    "test": 4377.169275999904
+   },
+   "instructions": {},
+   "by_process": {},
+   "cold_ms": 29200.662405000003,
+   "crates": 26,
+   "run": "pass",
+   "failed": {
+    "check": "error: crate `chrono`: /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/chrono-0.4.45/src/date.rs:544:21: the method `fmt` exists for `<Tz as TimeZone>::Offset`, but its trait bounds were no"
+   },
+   "phases": {
+    "(prepare)": 259.2,
+    "(fp2)": 70.89,
+    "prep": 1273.86,
+    "split": 244.22,
+    "prelude": 302.75,
+    "summaries": 102.52,
+    "program": 499.46,
+    "refs": 762.29,
+    "app crate": 3989.26,
+    "link": 40.03
+   },
+   "tools": {
+    "cargo": {
+     "cold_ms": 7674.699975000067,
+     "times": {
+      "no-op": 30.329225999821574,
+      "edit-app": 315.0756279999314,
+      "edit-type": 534.8314960001517,
+      "edit-field": 752.4543170000015,
+      "error": 136.81520700015426,
+      "fix": 315.24094900009914,
+      "check": 106.6148779998457,
+      "test": 244.90729199987982
+     },
+     "run": "pass"
+    },
+    "forge": {
+     "cold_ms": 6259.0031560000625,
+     "times": {
+      "no-op": 30.456676999847332,
+      "edit-app": 570.6080600000405,
+      "edit-type": 462.13020200002575
+     },
+     "run": "pass"
+    }
+   }
+  }
+ ]
+}
