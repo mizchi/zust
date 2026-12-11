@@ -2586,7 +2586,7 @@ impl Cx<'_> {
     /// Context for a conversion or a generic function item under `?`.
     fn try_operand_hint(&self, operand: &Expr, output: Option<Ty>) -> Option<Ty> {
         let operand = strip_paren(operand);
-        let known = |&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty);
+        let known = |&ty: &Ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty);
         if let Expr::MethodCall(receiver, method, generics, args, _) = operand
             && method == "try_into" && generics.is_empty() && args.is_empty()
             && let Some(target) = output.filter(known)
