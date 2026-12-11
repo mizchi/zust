@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-11 15:59 UTC on `03e97d9`: 241 of 273 crates build (89.1% of their downloads); 359 errors in 32 packages.
+Survey of 2026-12-11 16:47 UTC on `5d89130`: 242 of 273 crates build (90.0% of their downloads); 357 errors in 31 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.1% | 3 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.1% | 2 |
 | 2 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.7% | 0 |
 | 3 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
 | 4 | macro `…` is not supported | none yet | 0.6% | 0 |
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.1% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.1% | 1 | mismatched types (to sort by cause) |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
