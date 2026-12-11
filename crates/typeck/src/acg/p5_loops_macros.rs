@@ -4012,11 +4012,26 @@ impl Cx<'_> {
         Some((id, ty))
     }
 
-    /// The standard `Ord::cmp` of sized built-in or derived types is supplied by comparison glue.
+    fn has_self_partial_ord_bound(&self, bounds: &[String]) -> bool {
+        bounds.iter().any(|bound| {
+            crate::ast_summary::bound_args(bound).is_some_and(|(name, args)| {
+                matches!(name.as_str(), "Ord" | "PartialOrd") && args.is_empty()
+                    && !self.prog.user_traits.contains(&name)
+            })
+        })
+    }
+
+    /// Built-in ordering methods without a written impl can use comparison glue as a function value.
     #[cold]
     fn qualified_ord_value(&mut self, qualifier: &crate::parse::Ty, path: &Path, expected: Option<Ty>) -> Option<R<V>> {
         let [modules @ .., trait_name, member] = path.segs.as_slice() else { return None };
-        if trait_name.name != "Ord" || member.name != "cmp" || self.prog.user_traits.contains("Ord")
+        let partial = trait_name.name == "PartialOrd";
+        let helper = match (trait_name.name.as_str(), member.name.as_str()) {
+            ("Ord", "cmp") => "__exr_cmp_m",
+            ("PartialOrd", method) => crate::prelude::partial_order_fn(method)?,
+            _ => return None,
+        };
+        if self.prog.user_traits.contains(&trait_name.name)
             || path.segs.iter().any(|segment| !segment.args.is_empty())
         {
             return None;
@@ -4026,9 +4041,10 @@ impl Cx<'_> {
             [root, module] if matches!(root.name.as_str(), "std" | "core") && module.name == "cmp" => {}
             _ => return None,
         }
-        let &id = self.prog.index.get("__exr_cmp_m")?;
+        let &id = self.prog.index.get(helper)?;
         let ty = self.parse_ty(qualifier).ok()?;
         let caller = &self.prog.sigs[self.root as usize];
+        let mut partial_bound = false;
         if caller.is_generic() {
             let written = crate::ast_types::tysyn(qualifier, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
             let names: Vec<_> = caller.generics.iter().map(|(name, _)| name.as_str()).collect();
@@ -4036,17 +4052,23 @@ impl Cx<'_> {
             // Look for the declared bound before considering a concrete recheck with a type that happens to implement Ord.
             if let Ty::Param(index) = declared {
                 let (_, bounds) = caller.generics.get(index as usize)?;
-                if !bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Ord"], false, 0)) {
+                if partial {
+                    partial_bound = self.has_self_partial_ord_bound(bounds);
+                    if !partial_bound { return None; }
+                } else if !bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Ord"], false, 0)) {
                     return None;
                 }
             } else if self.prog.has_param(declared) {
                 return None;
             }
         }
-        if self.prog.maybe_unsized(ty) || self.prog.tdb.holds(self.prog, ty, "Ord") != crate::traits::Ans::Yes {
+        if (!partial && self.prog.maybe_unsized(ty)
+            || partial && !partial_bound && !matches!(ty, Ty::Bool | Ty::Char | Ty::Str) && !ty.is_int() && !ty.is_float())
+            || self.prog.tdb.holds(self.prog, ty, &trait_name.name) != crate::traits::Ans::Yes
+        {
             return None;
         }
-        let mut helper = path_of("__exr_cmp_m");
+        let mut helper = path_of(helper);
         helper.pos = path.pos;
         helper.segs[0].args.push(GArg::Ty(qualifier.clone()));
         let helper = self.keep_expr(Expr::Path(None, helper));
@@ -4351,6 +4373,20 @@ impl Cx<'_> {
         if let Some(ci) = self.const_of(e) {
             let ci = self.pick_const_expr(e, ci, _expected);
             return self.const_value(e, ci, _expected);
+        }
+        // An Ord bound also names PartialOrd's methods. Qualify the function item
+        // so a written impl takes precedence over the built-in comparison glue.
+        if q.is_none() && let [owner, member] = p.segs.as_slice()
+            && owner.args.is_empty() && member.args.is_empty()
+            && crate::prelude::partial_order_fn(&member.name).is_some()
+            && !self.prog.user_traits.contains("PartialOrd")
+            && let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.iter().find(|(name, _)| name == &owner.name)
+            && self.has_self_partial_ord_bound(bounds) && self.method_in_bounds(bounds, &member.name).is_none()
+        {
+            let source = format!("<{} as PartialOrd>::{}", owner.name, member.name);
+            let qualified = crate::parse::parse_expr_at(&source, p.pos)?;
+            let qualified = self.keep_expr(qualified);
+            return self.expr(qualified, _expected);
         }
         // (`T::parse` of a type parameter `T: Parse` as a value: its bound's trait's fn, `<T as Parse>::parse`, not
         // another trait's of the name (syn's blanket `impl<F: FnOnce(ParseStream) -> Result<T>> Parser for F` with its
