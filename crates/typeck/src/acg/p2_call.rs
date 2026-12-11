@@ -7608,7 +7608,6 @@ impl Cx<'_> {
         if cg.iter().all(|g| g.1.is_empty()) {
             return;
         }
-        let cn: Vec<&str> = cg.iter().map(|g| g.0.as_str()).collect();
         let Some(cargs) = cg.iter().map(|g| self.env.params.iter().find(|(n, _)| *n == g.0).map(|p| p.1)).collect::<Option<Vec<Ty>>>() else { return };
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         for gi in 0..sig.generics.len() {
@@ -7640,7 +7639,7 @@ impl Cx<'_> {
                         if n != tr || ys.len() != want.len() {
                             continue;
                         }
-                        if let Some(a) = ys.iter().map(|y| self.prog.resolve_g(y, &cn).ok().map(|t| self.prog.subst(t, &cargs))).collect::<Option<Vec<Ty>>>() {
+                        if let Some(a) = ys.iter().map(|y| self.prog.resolve_env(y, &self.env).ok()).collect::<Option<Vec<Ty>>>() {
                             cands.push(a);
                         }
                     }
