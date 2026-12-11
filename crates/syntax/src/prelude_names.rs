@@ -19,6 +19,11 @@ pub(crate) const VALUE_OPERATOR_METHODS: &[(&str, &str)] = &[
     ("BitAnd", "bitand"), ("BitOr", "bitor"), ("BitXor", "bitxor"), ("Shl", "shl"), ("Shr", "shr"),
 ];
 
+/// Path segments that can request the PartialOrd function items.
+pub(crate) const PARTIAL_ORDER_METHOD_NAMES: &[&str] = &[
+    "lt", "le", "gt", "ge", "r#lt", "r#le", "r#gt", "r#ge",
+];
+
 /// When these names appear, the program is taken to use Iterator
 pub(crate) const ITER_NAMES: &[&str] = &[
     "Iterator", "next", "map", "filter", "filter_map", "collect", "sum", "product", "count",

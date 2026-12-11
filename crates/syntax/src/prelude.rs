@@ -1828,6 +1828,17 @@ fn type_function_path(scan: &PreludeScan<'_>, owner: &str, function: &str) -> bo
     scan.any_text_match(owner, is_path)
 }
 
+/// The prelude function used for a standard PartialOrd method item.
+pub fn partial_order_fn(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "lt" => "__exr_lt_m",
+        "le" => "__exr_le_m",
+        "gt" => "__exr_gt_m",
+        "ge" => "__exr_ge_m",
+        _ => return None,
+    })
+}
+
 fn has_fmt_write(source: &str) -> bool {
     crate::lexer::may_have_module_function(source, "fmt", "write") && has_module_function(source, b"fmt", b"write")
 }
@@ -2459,6 +2470,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if has_cstr_literal(user_src) {
         need.insert("__exr_cstr_lit");
         need.insert("CStr");
+    }
+    if crate::prelude_names::PARTIAL_ORDER_METHOD_NAMES.iter().any(|&method| need.contains(method))
+        && sc.has_text("Ord")
+    {
+        sc.any_text_match("::", |at| {
+            let segment = skip_trivia(&user_src[at + 2..]);
+            let segment = segment.strip_prefix("r#").unwrap_or(segment);
+            if let Some(helper) = segment.get(..2).and_then(partial_order_fn)
+                && !segment[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            {
+                need.insert(helper);
+            }
+            false
+        });
     }
     // (an `async fn` / block's `__AsyncFut<T>`, which the parser names: before the `no_std` return too (the rest of
     //  its items below))
