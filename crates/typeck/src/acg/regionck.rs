@@ -920,15 +920,28 @@ pub fn assoc_value_wf(prog: &Program) -> Option<(u32, String)> {
 /// the message. Only methods with no type parameter but the trait's `Self`, of traits with no lifetime parameter
 pub fn impl_method_wf(prog: &Program) -> Option<(u32, bool, String)> {
     let opaque = |s: &crate::program::FnSig| s.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM;
+    // (a path's last segment: by `:`, a char, which is cheaper to search for than `::`)
+    fn last(s: &str) -> &str {
+        s.rsplit(':').next().unwrap_or("")
+    }
     for (mi, ms) in prog.sigs.iter().enumerate() {
-        let Some(ii) = prog.item_of.get(mi).copied().flatten().filter(|&ii| ii < prog.prelude_from) else { continue };
         let (Some(tr), Some(isid), Some(r), true) = (ms.impl_trait.as_deref(), ms.impl_of, ms.regions.as_deref(), ms.has_body) else { continue };
-        let m = prog.names[mi].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
-        let Some(&d) = prog.traits.get(tr).and_then(|ds| ds.iter().find(|&&d| d as usize != mi && prog.names[d as usize].rsplit("::").next() == Some(m))) else { continue };
+        let Some(ii) = prog.item_of.get(mi).copied().flatten().filter(|&ii| ii < prog.prelude_from) else { continue };
+        if ms.params.iter().chain([&ms.ret]).any(|&t| prog.has_param(t)) {
+            continue;
+        }
+        // (a trait with lifetime parameters (serde's `Visitor<'de>`): its declarations have them as outer ones. Before
+        // the search of its declarations by name)
+        let Some(decls) = prog.traits.get(tr) else { continue };
+        if decls.iter().find_map(|&d| prog.sigs[d as usize].regions.as_deref()).map_or(true, |dr| dr.outer != 0) {
+            continue;
+        }
+        let m = last(&prog.names[mi]).split('#').next().unwrap_or("");
+        let Some(&d) = decls.iter().find(|&&d| d as usize != mi && last(&prog.names[d as usize]) == m) else { continue };
         let ds = &prog.sigs[d as usize];
         let Some(dr) = ds.regions.as_deref() else { continue };
         let self_slot = ds.generics.iter().position(|g| g.0 == "Self");
-        if dr.outer != 0 || ds.generics.len() != usize::from(self_slot.is_some()) || ds.params.len() != ms.params.len() || ms.params.iter().chain([&ms.ret]).any(|&t| prog.has_param(t)) {
+        if dr.outer != 0 || ds.generics.len() != usize::from(self_slot.is_some()) || ds.params.len() != ms.params.len() {
             continue;
         }
         let self_ty = ms.self_ty.unwrap_or(Ty::Struct(isid));
