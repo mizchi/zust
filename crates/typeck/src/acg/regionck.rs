@@ -958,8 +958,10 @@ pub fn impl_method_wf(prog: &Program) -> Option<(u32, bool, String)> {
         let Some(st) = rg.instantiate(prog, self_ty, Some(&r.self_slots), &ilts, &[], &mut |me| univ(me, "'_")) else { continue };
         rg.implied(prog, self_ty, &st, 0);
         let code = |lts: &[u32], c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
+        // (what the impl method's projections' self types imply (`#wf`): to be proved below, not known)
+        let wf: Vec<(u8, u8)> = r.derived.iter().filter(|d| d.0 == "#wf").map(|d| (d.1, d.2)).collect();
         for &(a, b) in &r.outlives {
-            if a < r.outer && (b < r.outer || b == R_STATIC) {
+            if a < r.outer && (b < r.outer || b == R_STATIC) && !wf.contains(&(a, b)) {
                 if let (Some(x), Some(y)) = (code(&ilts, a), code(&ilts, b)) {
                     rg.known.push((x, y));
                 }
@@ -1038,6 +1040,25 @@ pub fn impl_method_wf(prog: &Program) -> Option<(u32, bool, String)> {
             rg.wf(prog, *it, t, Sp::default());
             if rg.check().is_some() {
                 return Some((ii, i == n && ret_differs, "reference has a longer lifetime than the data it references (E0491)".to_string()));
+            }
+        }
+        // (a parameter's projection, normalized away: its self type well formed too (`<&'static &'s () as Tr>::Ty`
+        // needs 's: 'static), as rustc checks the unnormalized signature. Of the impl header's lifetimes, E0491; of the
+        // method's own, which are inferred, only one to 'static (rustc's region resolution finds the others a value,
+        // implied-bounds/impl-implied-bounds-compatibility-unnormalized.rs)
+        for &(a, b) in &wf {
+            let own = a >= r.outer;
+            if own && b != R_STATIC || b != R_STATIC && b >= r.outer {
+                continue;
+            }
+            let (Some(x), Some(y)) = (code(&ilts, a), code(&ilts, b)) else { continue };
+            rg.edge(x, y, Sp::default());
+            if rg.check().is_some() {
+                let msg = match r.lts.get(a as usize).filter(|_| own) {
+                    Some(l) => format!("cannot infer an appropriate lifetime for lifetime parameter {l} in generic type due to conflicting requirements (E0803)"),
+                    None => "reference has a longer lifetime than the data it references (E0491)".to_string(),
+                };
+                return Some((ii, false, msg));
             }
         }
     }
@@ -3153,7 +3174,9 @@ impl Cx<'_> {
                 rg.implied(prog, ret_t, &tr, 0);
             }
             if let Some(r) = rs {
-                for &(a, b) in &r.outlives {
+                // (and what a projection's self type implies of 'static, `<&'static &'s () as Tr>::Ty`: 's: 'static)
+                let wf = r.derived.iter().filter(|d| d.0 == "#wf" && d.2 == R_STATIC).map(|d| (d.1, d.2));
+                for (a, b) in r.outlives.iter().copied().chain(wf) {
                     let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
                     if let (Some(x), Some(y)) = (m(a), m(b)) {
                         rg.known.push((x, y));
@@ -3655,7 +3678,7 @@ impl Cx<'_> {
     pub(crate) fn callee_needs_static(r: &RSigSyn) -> bool {
         let n = r.slots.len().saturating_sub(1);
         r.slots[..n].iter().flatten().any(|&c| c == R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == R_STATIC) || r.outlives.iter().any(|x| x.1 == R_STATIC) || r.self_slots.contains(&R_STATIC)
-            || r.derived.iter().any(|d| d.2 == R_STATIC && d.0.starts_with("#proj:"))
+            || r.derived.iter().any(|d| d.2 == R_STATIC && (d.0 == "#wf" || d.0.starts_with("#proj:")))
     }
 
     /// A parameter borrowed for a lifetime its referent's type names too (`x: &'a mut &'a str`, `&'a mut Vec<&'a T>`):
@@ -3670,6 +3693,7 @@ impl Cx<'_> {
 
     pub(crate) fn needs_static(r: &RSigSyn) -> bool {
         r.slots.iter().flatten().any(|&c| c == R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == R_STATIC) || r.outlives.iter().any(|x| x.1 == R_STATIC) || r.self_slots.contains(&R_STATIC)
+            || r.derived.iter().any(|d| d.2 == R_STATIC && d.0 == "#wf")
     }
 
     /// The tree of a place, and the regions of the references it goes through
@@ -4312,7 +4336,7 @@ impl Cx<'_> {
             let sig = &self.prog.sigs[id as usize];
             let Some(r) = sig.regions.as_deref() else { return false };
             r.slots.iter().take(sig.params.len()).filter_map(|slots| slots.first().copied()).any(|c| {
-                c < R_STATIC && (c < r.outer || r.outlives.iter().any(|&(a, b)| a == c || b == c) || r.ty_outlives.iter().any(|(_, b)| *b == c))
+                c < R_STATIC && (c < r.outer || r.bounds_lifetime(c))
             })
         })
     }
@@ -4326,14 +4350,15 @@ impl Cx<'_> {
         let lts: Vec<u32> = rs.as_deref().map(|r| r.lts.iter().map(|_| self.rg.var()).collect()).unwrap_or_default();
         // (but not one its bounds name (`'a: 'b`, also as a projection's implied bound): early-bound, the item's
         // instance's, which proves the bound where it is taken, as a call does)
-        let early = |c: usize| rs.as_deref().is_some_and(|r| c < r.outer as usize || r.outlives.iter().any(|&(a, b)| a as usize == c || b as usize == c) || r.ty_outlives.iter().any(|(_, b)| *b as usize == c));
+        let early = |c: usize| rs.as_deref().is_some_and(|r| c < r.outer as usize || r.bounds_lifetime(c as u8) || r.derived.iter().any(|d| d.0 == "#wf" && (d.1 as usize == c || d.2 as usize == c)));
         for (k, &v) in lts.iter().enumerate() {
             if !early(k) {
                 self.rg.late_bound.push(v);
             }
         }
         if let Some(r) = rs.as_deref() {
-            for &(a, b) in &r.outlives {
+            let wf = r.derived.iter().filter(|d| d.0 == "#wf" && d.2 == R_STATIC).map(|d| (d.1, d.2));
+            for (a, b) in r.outlives.iter().copied().chain(wf) {
                 let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
                 if let (Some(x), Some(y)) = (m(a), m(b)) {
                     self.rg.edge(x, y, sp);
@@ -5954,7 +5979,9 @@ impl Cx<'_> {
         let through_trait = !rg.inst_args.is_empty() && (sig0.impl_trait.is_some() || sig0.trait_of.is_some()) && !ph_self;
         if let Some(r) = rs.as_deref().filter(|_| !through_trait) {
             let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
-            for &(a, b) in &r.outlives {
+            // (with what its parameters' projections' self types imply of 'static: the call proves them well formed)
+            let wf = r.derived.iter().filter(|d| d.0 == "#wf" && d.2 == R_STATIC).map(|d| (d.1, d.2));
+            for (a, b) in r.outlives.iter().copied().chain(wf) {
                 if let (Some(x), Some(y)) = (m(a), m(b)) {
                     rg.edge(x, y, sp);
                 }

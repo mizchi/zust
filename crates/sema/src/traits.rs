@@ -223,6 +223,105 @@ fn trait_name(b: &str) -> &str {
 
 /// A bound's trait and its lifetime arguments (`Foo < 'tcx , 'x >`: Foo, ['tcx, 'x]); None where it has other
 /// arguments (types, bindings, `Fn(..)` sugar)
+/// A closure bound's kind (`Fn`, `FnMut`, `FnOnce`), its text without lifetimes, and the lifetimes of its parameters
+/// in order: None for one in scope or 'static, which is one region; Some(k) for one the bound binds (elided, `'_`,
+/// or named and not in scope: a `for<'x>` binder's), numbered by name, an elided one a fresh one each. A path that
+/// writes none of its type's lifetimes (`V<T>` for `struct V<'a, T>`) elides each of them. None for a bound of
+/// another kind, or a parameter type whose lifetimes this does not read (a projection, a trait object, a fn pointer)
+fn callable_lts(p: &Program, b: &str, scope: &[String]) -> Option<(String, String, Vec<Option<u32>>)> {
+    use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
+    let body = b.trim();
+    let body = match body.strip_prefix("for<") {
+        Some(rest) => rest.split_once('>')?.1.trim(),
+        None => body,
+    };
+    let kind = ["FnOnce", "FnMut", "Fn"].into_iter().find(|k| body.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('(')))?;
+    let f = crate::parse::parse_file(&format!("type __B = dyn {body};")).ok()?;
+    let ItemKind::Type(_, _, _, Some(PTy::Dyn(bs))) = &f.items.first()?.kind else { return None };
+    let [Bound::Trait(_, path)] = bs.as_slice() else { return None };
+    let (params, _) = path.segs.last()?.fn_args.as_ref()?;
+    fn walk(p: &Program, t: &PTy, scope: &[String], named: &mut Vec<String>, fresh: &mut u32, out: &mut Vec<Option<u32>>, depth: u32) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        let lt = |l: Option<&str>, named: &mut Vec<String>, fresh: &mut u32, out: &mut Vec<Option<u32>>| {
+            out.push(match l {
+                None | Some("'_") => {
+                    *fresh += 1;
+                    Some(1000 + *fresh)
+                }
+                Some("'static") => None,
+                Some(l) if scope.iter().any(|x| x == l) => None,
+                Some(l) => Some(named.iter().position(|x| x == l).unwrap_or_else(|| {
+                    named.push(l.to_string());
+                    named.len() - 1
+                }) as u32),
+            })
+        };
+        match t {
+            PTy::Ref(l, _, i) => {
+                lt(l.as_deref(), named, fresh, out);
+                walk(p, i, scope, named, fresh, out, depth + 1)
+            }
+            PTy::Path(None, path) => {
+                for (k, sg) in path.segs.iter().enumerate() {
+                    if sg.fn_args.is_some() {
+                        return None;
+                    }
+                    let written: Vec<&str> = sg.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+                    // (a type of the program's that writes none of its lifetimes: each elided)
+                    let hidden = if k + 1 == path.segs.len() && written.is_empty() {
+                        p.struct_index.get(&sg.name).and_then(|&sid| p.adt_regions.get(&p.base_of(sid))).map_or(0, |r| r.lts.len())
+                    } else {
+                        0
+                    };
+                    for l in written {
+                        lt(Some(l), named, fresh, out);
+                    }
+                    for _ in 0..hidden {
+                        lt(None, named, fresh, out);
+                    }
+                    for a in &sg.args {
+                        match a {
+                            GArg::Ty(x) => walk(p, x, scope, named, fresh, out, depth + 1)?,
+                            GArg::Lifetime(_) => {}
+                            _ => return None,
+                        }
+                    }
+                }
+                Some(())
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(p, i, scope, named, fresh, out, depth + 1),
+            PTy::Tuple(ts) => ts.iter().try_for_each(|x| walk(p, x, scope, named, fresh, out, depth + 1)),
+            PTy::Path(Some(_), _) | PTy::Dyn(_) | PTy::Impl(_) | PTy::Fn(..) => None,
+            _ => Some(()),
+        }
+    }
+    let (mut named, mut fresh, mut out) = (vec![], 0u32, vec![]);
+    for t in params {
+        walk(p, t, scope, &mut named, &mut fresh, &mut out, 0)?;
+    }
+    // (the text without lifetimes, nor spaces)
+    let mut shape = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            while chars.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                chars.next();
+            }
+            while chars.peek().is_some_and(|c| *c == ',' || c.is_whitespace()) {
+                chars.next();
+            }
+            continue;
+        }
+        if !c.is_whitespace() {
+            shape.push(c);
+        }
+    }
+    let shape = shape.replace("<>", "").replace(",>", ">");
+    Some((kind.to_string(), shape, out))
+}
+
 fn lt_args_of(b: &str) -> Option<(&str, Vec<&str>)> {
     let b = b.trim();
     if b.contains('(') || b.contains('=') {
@@ -1230,6 +1329,107 @@ impl TraitDb {
     pub fn holds_auto_with(&self, p: &Program, t: Ty, name: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
         let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
         cx.auto_goal(t, name, predicates)
+    }
+
+    /// A closure bound whose parameters' lifetimes the bound binds (`F: FnOnce(&mut UIView<T>)`, which is `for<'r, 's>
+    /// FnOnce(&'r mut UIView<'s, T>`; `own`: the callee's lifetimes, which it does not bind) of a type parameter's
+    /// placeholder whose bounds give a closure trait of that signature only for some lifetime (`F: FnOnce(&mut
+    /// UIView<'a, T>)`, 'a the caller's): Some(the bound as rustc shows it), rustc's E0277 (implied-bounds/issue-
+    /// 100690.rs). `names`/`args`: the callee's type parameters and what the call gives them. None where a bound the
+    /// check cannot read may give it (a trait of the program's, a closure trait of another signature)
+    pub fn hr_callable_env_lacks(&self, p: &Program, callee: u32, t: Ty, tr: &str, own: &[String], names: &[&str], args: &[Ty]) -> Option<String> {
+        let Ty::Struct(sid) = t else { return None };
+        let d = &p.structs[sid as usize];
+        let bs = d.placeholder.as_ref()?;
+        if d.name.starts_with('<') || ["Fn", "FnMut", "FnOnce"].iter().any(|n| self.user.contains(*n)) {
+            return None;
+        }
+        // (the callee's type parameters by what the call gives them: the caller's parameters' placeholders by name)
+        let arg_text = |k: usize| -> Option<String> {
+            match args.get(k)? {
+                Ty::Struct(a) if p.structs[*a as usize].placeholder.is_some() => Some(p.structs[*a as usize].name.clone()).filter(|n| !n.starts_with('<')),
+                &a if !p.has_param(a) && !p.holds_placeholder(a, 0) => Some(p.tn(a)),
+                _ => None,
+            }
+        };
+        let mut want = String::new();
+        let mut word = String::new();
+        let flush = |word: &mut String, out: &mut String| -> Option<()> {
+            match names.iter().position(|n| *n == word.as_str()) {
+                Some(k) => out.push_str(&arg_text(k)?),
+                None => out.push_str(word),
+            }
+            word.clear();
+            Some(())
+        };
+        let mut in_lt = false;
+        for c in tr.chars() {
+            if c.is_alphanumeric() || c == '_' {
+                word.push(c);
+                continue;
+            }
+            if in_lt || word.is_empty() {
+                want.push_str(&word);
+                word.clear();
+            } else {
+                flush(&mut word, &mut want)?;
+            }
+            in_lt = c == '\'';
+            want.push(c);
+        }
+        if !in_lt && !word.is_empty() {
+            flush(&mut word, &mut want)?;
+        } else {
+            want.push_str(&word);
+        }
+        let (kind, shape, goal) = callable_lts(p, &want, own)?;
+        if goal.iter().all(Option::is_none) {
+            return None;
+        }
+        // (not the fn's own instance, whose bounds are the goals; nor a closure's, whose bounds are the fn's it is in,
+        // whose lifetimes it does not list as its own)
+        let (owner, _) = p.placeholder_owner(sid)?;
+        if owner == callee || p.names.get(callee as usize).is_none_or(|n| n.contains("::{closure#")) {
+            return None;
+        }
+        let scope: Vec<String> = p.sigs.get(owner as usize)?.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+        let mut saw = false;
+        for b in bs {
+            let b = b.trim();
+            if b.starts_with('\'') || b.starts_with('?') || matches!(b, "Send" | "Sync" | "Sized" | "Unpin" | "Copy" | "Clone") {
+                continue;
+            }
+            let Some((k, sh, given)) = callable_lts(p, b, &scope) else {
+                // (a trait of the program's may have a closure trait as a supertrait; std's others do not)
+                if self.user.contains(trait_name(b)) || b.contains("Fn") {
+                    return None;
+                }
+                continue;
+            };
+            let implies_kind = k == kind || k == "Fn" || kind == "FnOnce";
+            if !implies_kind || sh != shape || given.len() != goal.len() {
+                return None;
+            }
+            saw = true;
+            // (general enough: each of the goal's binder's lifetimes at one of the bound's, which stands for that one
+            // alone (a bound's `for<'x> Fn(&'x u8, &'x u8)` is not `Fn(&u8, &u8)`'s))
+            let mut map: Vec<(u32, Option<u32>)> = vec![];
+            let ok = goal.iter().zip(&given).all(|(g, h)| match (g, h) {
+                (_, None) => g.is_none(),
+                (g, Some(h)) => match map.iter().find(|m| m.0 == *h) {
+                    Some(m) => m.1 == *g && g.is_some(),
+                    None => {
+                        map.push((*h, *g));
+                        true
+                    }
+                },
+            });
+            if ok {
+                return None;
+            }
+        }
+        // (as rustc shows it: `FnOnce(&mut V<T>)`)
+        saw.then(|| bound_text(tr).replace(" (", "(").replace("( ", "(").replace(" )", ")").replace("& ", "&").replace("' ", "'"))
     }
 
     /// A goal of a trait of the program's whose binder binds lifetime arguments (`for<'tcx> F: Foo<'tcx>`; `own`: the
