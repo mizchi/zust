@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796979000096,
+  "lastUpdate": 1796979861865,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -183644,6 +183644,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 34.71,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b7f55a5a37f510652345b7aade7d637e7b428d13",
+          "message": "ZUSTC_RMETA: prune dependencies and leave their bodies out as without it (#1716)\n\n* prep skeleton: a raw pointer's const is no const item\n\nskeleton() took the `const` of `*const Entry` in a signature (syn's\nCursor::create) for a const item, and blanked from the next `=` (a\n`while let` in the body) to the chunk's end, braces included. A\ndependent's reduced source (ZUSTC_RMETA's prep_reusing, and prep_inc)\nthen did not balance, the modules' flattening gave up, and every crate\ndepending on syn failed with \"unsupported item\" — the serde_derive\nworker too, which fell back to rustc on every build (+8 s per edit on\nthe derive app).\n\nA const generic's `const` (after `<` or `,`) is skipped as well.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* prep skeleton test: a const generic's default, after < and after ,\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* ZUSTC_RMETA: prune dependencies and leave their bodies out as without it\n\nA dependency with a prepared interface was given to its dependent whole:\nno pruning of unreachable items, no bodies left out. Steady edits of the\nrealworld derive app took 1.45 s against 1.2-1.3 s without ZUSTC_RMETA\n(about 1000 more items through split, the prelude selection and refs).\n\nThe kept chunks' results are those of the whole interface, which may say\nmore than the pruned text would (`Override::Inherit` where an enum the\npruning blanks shares the variant): the same items written out. Only\nZUSTC_RMETA_VERIFY, which compares them with the full preparation of the\nsame text, still gets the whole interface.\n\nSteady edits are now at parity (derive ~1.2 s, errors ~0.12 s, service\n~5.4 s in both modes); the programs' output is the same.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T08:38:24Z",
+          "tree_id": "25cc6ce6767b1249e3d6e61781593751c62e3dfc",
+          "url": "https://github.com/mizchi/zust/commit/b7f55a5a37f510652345b7aade7d637e7b428d13"
+        },
+        "date": 1796979860300,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 177.477,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.166,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 26.866,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 78.939,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 30.59,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.385,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.378,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 811.959,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 774.602,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.13,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 94.053,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 356.987,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.051,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.01,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 629.633,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4001.878,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 73.542,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 172.021,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 49.347,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 83.837,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 100.084,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 239.768,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 74.719,
             "unit": "ms"
           }
         ]
