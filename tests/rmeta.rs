@@ -95,5 +95,12 @@ fn prepared_interfaces_build_as_the_full_preparation() {
     assert!(dir.join("rmeta/opts.rmeta").exists() && dir.join("rmeta/shapes.rmeta").exists());
     std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{:?} {}!\", opts::run(), shapes::Shape::Inherit.code()); }\n").unwrap();
     assert_eq!(build_and_run(&dir, "rmeta"), "(Some(3), 7, 3) 0!\n");
+    // (without the verification the dependencies are pruned as without ZUSTC_RMETA: the prepared interfaces' kept
+    // chunks, with the pruned text around them, build the same program)
+    // SAFETY: as above
+    unsafe { std::env::remove_var("ZUSTC_RMETA_VERIFY") };
+    assert_eq!(build_and_run(&dir, "pruned"), "(Some(3), 7, 3) 0!\n");
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{:?} {}?\", opts::run(), shapes::Shape::Explicit(9).code()); }\n").unwrap();
+    assert_eq!(build_and_run(&dir, "pruned"), "(Some(3), 7, 3) 9?\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
