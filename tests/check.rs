@@ -6721,21 +6721,48 @@ where
     map.get(key)
 }
 "#;
-    std::fs::write(&source, valid).unwrap();
     let library = zustc::session::CrateSpec {
         name: "borrowed_keys".into(), root: source.clone(), display: "lib.rs".into(), lib: true,
         edition: None, exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![],
         env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
     };
-    let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
-    let checked = session.check_workspace(std::slice::from_ref(&library), &dir.join("target"), vec![]).unwrap();
-    assert!(checked[0].errors.is_empty(), "{:?}", checked[0].errors);
+    let check = |text: &str| {
+        std::fs::write(&source, text).unwrap();
+        let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+        let mut checked = session.check_workspace(std::slice::from_ref(&library), &dir.join("target"), vec![]).unwrap();
+        std::mem::take(&mut checked[0].errors)
+    };
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
     let invalid = valid.replace("where\n    String: Borrow<Q>,\n", "");
-    std::fs::write(&source, invalid).unwrap();
-    let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
-    let checked = session.check_workspace(&[library], &dir.join("target"), vec![]).unwrap();
-    assert!(checked[0].errors.iter().any(|error| error.contains("String: Borrow<") && error.contains("E0277")),
-        "{:?}", checked[0].errors);
+    let errors = check(&invalid);
+    assert!(errors.iter().any(|error| error.contains("String: Borrow<") && error.contains("E0277")), "{errors:?}");
+
+    let errors = check(r#"
+use std::collections::BTreeMap;
+pub fn get(map: &BTreeMap<String, i32>) -> Option<&i32> {
+    map.get(&0u8)
+}
+"#);
+    assert!(errors.iter().any(|error| error.contains("String: Borrow<u8>") && error.contains("E0277")), "{errors:?}");
+
+    let errors = check(r#"
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct Query(u8);
+impl Borrow<Query> for String {
+    fn borrow(&self) -> &Query { unreachable!() }
+}
+pub fn get<'a>(map: &'a BTreeMap<String, i32>, key: &Query) -> Option<&'a i32> {
+    map.get(key)
+}
+pub fn get_cstr<'a>(map: &'a BTreeMap<CString, i32>, key: &CStr) -> Option<&'a i32> {
+    map.get(key)
+}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]

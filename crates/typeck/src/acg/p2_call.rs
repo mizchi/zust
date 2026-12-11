@@ -5665,7 +5665,13 @@ impl Cx<'_> {
         }
         match (self.prog.structs[b as usize].name.as_str(), q) {
             ("String", Ty::Str) => Some((mcall(r, "as_str", vec![]), qr)),
-            ("__CowStr", Ty::Str) => Some((mcall(r, "deref", vec![]), qr)),
+            ("__CowStr" | "Cow" | "__CowSized", _) if crate::traits::standard_borrows(self.prog, base, q) => {
+                Some((mcall(r, "deref", vec![]), qr))
+            }
+            ("PathBuf", Ty::Str) => Some((mcall(r, "as_path", vec![]), qr)),
+            ("CString", _) if crate::traits::standard_borrows(self.prog, base, q) => {
+                Some((mcall(r, "as_c_str", vec![]), qr))
+            }
             ("Vec", Ty::Slice(e)) if self.vec_fields(sid).is_some_and(|f| f.2 == *e) => Some(slice(r)),
             _ => None,
         }
@@ -8104,20 +8110,22 @@ impl Cx<'_> {
                 return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
             }
         };
-        // A fixed standard-library key cannot borrow a free type parameter without a caller bound.
+        // Check the lookup's Borrow goal with the selected Q and the caller's where clauses.
         if self.user_code && self.env_rigid && sig.has_self
-            && let [receiver, Ty::Ref(_, query)] = arg_tys
-            && self.prog.is_placeholder_ty(**query)
+            && let [receiver, _] = arg_tys
             && sig.generics.last().is_some_and(|(name, _)| name == "Q")
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
             && let Ty::Struct(map) = self.strip_refs(*receiver)
             && self.std_struct_name(map) == "BTreeMap"
             && let [key, _] = self.prog.structs[map as usize].args.as_slice()
-            && !self.prog.names_placeholder(*key, 0) && !self.prog.has_param(*key) && self.prog.is_prelude_ty(*key)
-            && !self.has_structured_bound("Borrow", *key, &[**query])
+            && let Some(&query) = args.last()
+            && !self.has_structured_bound("Borrow", *key, &[query])
+            && (self.prog.tdb.excludes_standard_borrow(self.prog, *key, query)
+                || self.prog.is_placeholder_ty(query) && !self.prog.names_placeholder(*key, 0)
+                    && !self.prog.has_param(*key) && self.prog.is_prelude_ty(*key))
         {
             return err(span, format!("the trait bound `{}: Borrow<{}>` is not satisfied {}",
-                crate::traits::display_ty(self.prog, *key), crate::traits::display_ty(self.prog, **query), crate::traits::SOLVED_NO));
+                crate::traits::display_ty(self.prog, *key), crate::traits::display_ty(self.prog, query), crate::traits::SOLVED_NO));
         }
         // A generic caller can use a conditional Debug impl through its where bound.
         // During checking the bound supplies the method even when the impl's own
