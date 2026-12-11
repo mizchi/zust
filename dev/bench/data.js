@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797005889444,
+  "lastUpdate": 1797006510663,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -184439,6 +184439,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 34.666,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e460fc5144c886ae755ed1e2686d0c873379634e",
+          "message": "site: /compare/, zust against cargo (rustc), forge and blaze (#1720)\n\n* site: /compare/, zust against cargo (rustc), forge and blaze\n\nA page on the build times of the edit loop:\n- the real-world apps (bench/realworld.py --json, on main 60bfced30) under zago, cargo and forge, as dot plots on a\n  log axis and a table, with the scenarios zust fails on shown as such;\n- every path against cargo (the libraries of the 2026-12-10 dev-loop report and the apps above) as a heatmap;\n- blaze from PERFORMANCE.md (generated programs, disk, memory, tests/ui), with why it is not on the apps;\n- forge's own published numbers, marked as not comparable.\n\nbench/realworld.py: a dev scenario (edit-field, error/fix, check, test) that fails no longer drops the app's other\nnumbers; it is named in \"failed\". The JSON gets a \"meta\" block (date, commit, machine, versions) the page shows.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* compare: review fixes (ratio wording, cell contrast, missing timings, rustc label, meta commit)\n\n- the tooltip's ratio is of build times, not speed;\n- the heatmap's cell text takes the color with the higher contrast ratio;\n- no ratio from a missing timing (async, where zust fails, showed Infinity);\n- the blaze charts name rustc -C incremental as it is, not cargo;\n- realworld.py's meta names the checkout's commit only when zago is the one built from it, not one $ZAGO chose.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T01:15:59+09:00",
+          "tree_id": "61c3ccc113eac49ef9265ec0a6919f472bee4837",
+          "url": "https://github.com/mizchi/zust/commit/e460fc5144c886ae755ed1e2686d0c873379634e"
+        },
+        "date": 1797006508457,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 110.989,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.035,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.823,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 40.21,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 30.609,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.385,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.623,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 812.14,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 446.99,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.967,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 64.431,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 177.066,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.391,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.01,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 630.827,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4007.669,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 44.778,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 94.669,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 28.662,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 49.486,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 50.226,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 149.917,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 41.148,
             "unit": "ms"
           }
         ]
