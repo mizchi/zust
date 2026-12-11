@@ -860,6 +860,8 @@ pub struct Program {
     pub hr_outlives: FxMap<u32, Vec<String>>,
     pub structs: AdtTable,
     pub struct_index: FxMap<String, u32>,
+    cow_slice_base: Option<u32>,
+    pub(crate) cow_sized_base: Option<u32>,
     /// Variant name → (enum, index): finds variants from `use E::*;` by short name (not when several share it)
     pub variant_names: FxMap<String, Option<(u32, usize)>>,
     /// The prelude enums' variants a variant of the program's own enum took the short name from, (name, (enum,
@@ -2925,6 +2927,8 @@ impl Program {
             item_of: vec![],
             structs: AdtTable::new(),
             struct_index: FxMap::default(),
+            cow_slice_base: None,
+            cow_sized_base: None,
             variant_names: FxMap::default(),
             variant_shadowed: vec![],
             opaque: vec![],
@@ -3582,7 +3586,15 @@ impl Program {
                     // (rustc's E0428, at the second's name: the driver moves it to that line)
                     return Err(format!("{}:1: the name `{name}` is defined multiple times (E0428)", it.line));
                 }
-                p.struct_index.insert(name.clone(), sdefs.len() as u32);
+                let id = sdefs.len() as u32;
+                p.struct_index.insert(name.clone(), id);
+                if ii >= user {
+                    match name.as_str() {
+                        "Cow" => p.cow_slice_base = Some(id),
+                        "__CowSized" => p.cow_sized_base = Some(id),
+                        _ => {}
+                    }
+                }
                 if let Some(r) = &sm.adt_regions {
                     p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new((**r).clone()));
                 } else if ii >= user && crate::prelude::unrenamed(name) == "Iter" {
@@ -14096,21 +14108,41 @@ impl Program {
     }
 
     fn is_prelude_cow_slice(&self, base: u32) -> bool {
-        self.struct_index.get("Cow") == Some(&base)
-            && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        self.cow_slice_base == Some(base)
+    }
+
+    /// Recover the borrowed type when an open Cow<B> meets its slice or string representation.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn cow_match_args(&self, pattern: &StructDef, value: u32) -> Option<(Ty, Ty)> {
+        if !pattern.symbolic {
+            return None;
+        }
+        let [borrowed] = pattern.args.as_slice() else { return None };
+        let value_base = self.base_of(value);
+        let actual = if self.is_prelude_cow_slice(value_base) {
+            let [element] = self.structs[value as usize].args.as_slice() else { return None };
+            Ty::Slice(intern(*element))
+        } else if self.structs[value_base as usize].name == "__CowStr"
+            && self.struct_item.get(value_base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            Ty::Str
+        } else {
+            return None;
+        };
+        Some((*borrowed, actual))
     }
 
     pub fn instantiate(&self, mut base: u32, mut args: Vec<Ty>) -> R<u32> {
         // A substituted `Cow<B>` still chooses its representation by the borrowed type.
         // String Cows use `__CowStr`; slice Cows use the prelude's `Cow<T>` over the element type.
         if let [borrowed @ (Ty::Str | Ty::Slice(_))] = args.as_slice()
-            && (self.struct_index.get("Cow") == Some(&base) || self.struct_index.get("__CowSized") == Some(&base))
-            && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+            && (self.cow_slice_base == Some(base) || self.cow_sized_base == Some(base))
         {
             match *borrowed {
                 Ty::Str => return self.struct_index.get("__CowStr").copied().ok_or_else(|| "cannot find type `Cow`".into()),
                 Ty::Slice(element) => {
-                    base = self.struct_index["Cow"];
+                    base = self.cow_slice_base.ok_or("cannot find type `Cow`")?;
                     args[0] = *element;
                 }
                 _ => unreachable!(),
@@ -16143,11 +16175,10 @@ impl Program {
             (Ty::Struct(a), Ty::Struct(b)) if a != b => {
                 let (sa, sb) = (&self.structs[a as usize], &self.structs[b as usize]);
                 // A solved borrowed type can change the representation of a symbolic Cow.
-                if let [Ty::Param(param)] = sa.args.as_slice()
+                if let Some(base) = sa.base
+                    && (self.cow_slice_base == Some(base) || self.cow_sized_base == Some(base))
+                    && let [Ty::Param(param)] = sa.args.as_slice()
                     && matches!(sol.get(*param as usize), Some(Some(Ty::Str | Ty::Slice(_))))
-                    && let Some(base) = sa.base
-                    && (self.struct_index.get("Cow") == Some(&base) || self.struct_index.get("__CowSized") == Some(&base))
-                    && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
                     && self.partial_subst(pt, sol) == at
                 {
                     return true;
@@ -16158,6 +16189,9 @@ impl Program {
                         .iter()
                         .zip(&sb.args)
                         .all(|(&p, &q)| self.match_ty_in(p, q, sol, exact)),
+                    (Some(base), _) if self.cow_sized_base == Some(base) => self
+                        .cow_match_args(sa, b)
+                        .is_some_and(|(pattern, value)| self.match_ty_in(pattern, value, sol, exact)),
                     _ => false,
                 }
             }
