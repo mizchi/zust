@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797006519314,
+  "lastUpdate": 1797006536615,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -356296,6 +356296,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/187434bc7cfff0f679b22207dd2826cf6021530a"
         },
         "date": 1797005878758,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.323,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.304,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.346,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e460fc5144c886ae755ed1e2686d0c873379634e",
+          "message": "site: /compare/, zust against cargo (rustc), forge and blaze (#1720)\n\n* site: /compare/, zust against cargo (rustc), forge and blaze\n\nA page on the build times of the edit loop:\n- the real-world apps (bench/realworld.py --json, on main 60bfced30) under zago, cargo and forge, as dot plots on a\n  log axis and a table, with the scenarios zust fails on shown as such;\n- every path against cargo (the libraries of the 2026-12-10 dev-loop report and the apps above) as a heatmap;\n- blaze from PERFORMANCE.md (generated programs, disk, memory, tests/ui), with why it is not on the apps;\n- forge's own published numbers, marked as not comparable.\n\nbench/realworld.py: a dev scenario (edit-field, error/fix, check, test) that fails no longer drops the app's other\nnumbers; it is named in \"failed\". The JSON gets a \"meta\" block (date, commit, machine, versions) the page shows.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* compare: review fixes (ratio wording, cell contrast, missing timings, rustc label, meta commit)\n\n- the tooltip's ratio is of build times, not speed;\n- the heatmap's cell text takes the color with the higher contrast ratio;\n- no ratio from a missing timing (async, where zust fails, showed Infinity);\n- the blaze charts name rustc -C incremental as it is, not cargo;\n- realworld.py's meta names the checkout's commit only when zago is the one built from it, not one $ZAGO chose.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T01:15:59+09:00",
+          "tree_id": "61c3ccc113eac49ef9265ec0a6919f472bee4837",
+          "url": "https://github.com/mizchi/zust/commit/e460fc5144c886ae755ed1e2686d0c873379634e"
+        },
+        "date": 1797006526737,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
