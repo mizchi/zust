@@ -1706,7 +1706,7 @@ impl Cx<'_> {
                 name,
                 "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
             );
-        if matches!((name, t.signed()), ("saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned", false) | ("next_multiple_of", true))
+        if matches!((name, t.signed()), ("saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned", false) | ("next_multiple_of", true))
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
             || euclid_128
         {
@@ -1714,6 +1714,14 @@ impl Cx<'_> {
         }
         if matches!(name, "is_multiple_of" | "saturating_add_signed") && args.len() != 1 {
             return err(SP, format!("expected 1 argument, found {}", args.len()));
+        }
+        if matches!(name, "checked_add_unsigned" | "checked_sub_unsigned") {
+            if !mc_tf.is_empty() {
+                return err(expr_start(mc), format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+            }
+            if args.len() != 1 {
+                return err(expr_start(mc), format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+            }
         }
         // (a `try_into`'s target left by the use around it, `usize::try_from(x)` / `x.try_into().unwrap()`, is this
         // call's: taken before the receiver is lowered, which may hold a `try_into` of its own (a call inlined there,
@@ -1785,6 +1793,19 @@ impl Cx<'_> {
             "wrapping_add_unsigned" | "wrapping_sub_unsigned" => {
                 let b = arg(self, 0, crate::ast_infer::unsigned_of(t))?;
                 (Some(if name == "wrapping_add_unsigned" { self.b.ins().iadd(a, b) } else { self.b.ins().isub(a, b) }), t)
+            }
+            "checked_add_unsigned" | "checked_sub_unsigned" => {
+                let b = arg(self, 0, crate::ast_infer::unsigned_of(t))?;
+                let add = name == "checked_add_unsigned";
+                let edge = self.int_const(t, crate::program::prim_assoc_const(t, if add { "MAX" } else { "MIN" }).unwrap());
+                // The distance from a to the signed limit fits in its unsigned counterpart.
+                let (value, distance) = if add {
+                    (self.b.ins().iadd(a, b), self.b.ins().isub(edge, a))
+                } else {
+                    (self.b.ins().isub(a, b), self.b.ins().isub(a, edge))
+                };
+                let overflow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, b, distance);
+                self.option_if(value, t, overflow)?
             }
             "wrapping_sub" => {
                 let b = arg(self, 0, t)?;
@@ -2552,7 +2573,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "is_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed", "saturating_add_signed",
-    "wrapping_add_unsigned", "wrapping_sub_unsigned",
+    "wrapping_add_unsigned", "wrapping_sub_unsigned", "checked_add_unsigned", "checked_sub_unsigned",
     "next_power_of_two", "checked_next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",

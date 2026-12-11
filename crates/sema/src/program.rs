@@ -8796,7 +8796,7 @@ impl Program {
                     Ty::Char => CHAR.contains(&m) || helper("__exr_char_"),
                     u if u.is_float() => FLOAT.contains(&m),
                     u => {
-                        let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg" | "cast_unsigned" | "wrapping_add_unsigned" | "wrapping_sub_unsigned");
+                        let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg" | "cast_unsigned" | "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned");
                         let unsigned_only = matches!(m, "is_multiple_of" | "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" | "checked_next_power_of_two" | "cast_signed");
                         (INT.contains(&m) || signed_only || unsigned_only || (crate::ast_infer::is_builtin_scalar_method(m) && !NOT_NUM.contains(&m)))
                             && !(signed_only && !u.signed())
