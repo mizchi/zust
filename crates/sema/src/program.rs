@@ -1137,6 +1137,8 @@ pub struct Program {
     pub repr_c: HashSet<String>,
     /// `const fn` bodies a constant may call: name -> (parameter names, body text)
     pub const_fns: HashMap<String, (Vec<String>, String)>,
+    /// The prelude assertion is available to const evaluation before function indexing during layout.
+    early_std_assert_unchecked: bool,
     /// Functions whose const parameters can be inferred from the result before evaluation.
     pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
     const_scalar_fns: FxMap<String, ScalarConstFn>,
@@ -3107,6 +3109,7 @@ impl Program {
             min_align: Default::default(),
             repr_c: Default::default(),
             const_fns: Default::default(),
+            early_std_assert_unchecked: false,
             const_generic_fns: Default::default(),
             const_scalar_fns: Default::default(),
             const_unit_fns: Default::default(),
@@ -3230,6 +3233,9 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if si >= user && n == "__core_assert_unchecked" {
+                    p.early_std_assert_unchecked = true;
+                }
                 if let Some(name) = n.strip_suffix("#const-unit") {
                     if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
                         && let Some(body) = Self::unit_const_body(b)
@@ -11207,8 +11213,9 @@ impl Program {
                 function.name.as_str()
             }
             [function] if let Some(name @ ("assert_unchecked" | "unreachable_unchecked")) = function.name.strip_prefix("__core_")
-                && self.index.get(&function.name).and_then(|&id| self.item_of[id as usize])
-                    .is_some_and(|item| item >= self.prelude_from) =>
+                && ((name == "assert_unchecked" && self.prelude_from == u32::MAX && self.early_std_assert_unchecked)
+                    || self.index.get(&function.name).and_then(|&id| self.item_of[id as usize])
+                        .is_some_and(|item| item >= self.prelude_from)) =>
             {
                 name
             }

@@ -1596,6 +1596,20 @@ fn main() { unsafe { guaranteed(OK) }; }
 }
 
 #[test]
+fn imported_const_hints_keep_their_standard_path_in_modules() {
+    let source = include_str!("acg/qualified_hints_in_module_const_layout.rs");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    for call in ["struct Early([u8; assumed(", "type Late = [u8; guard::assumed("] {
+        let false_hint = source.replace(&format!("{call}true)"), &format!("{call}false)"));
+        let diagnostics = check(&false_hint);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("`assume` called with `false` (E0080)")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn const_parameter_types_follow_aliases() {
     let src = r#"
 mod widths { pub type Register = core::ffi::c_uint; }
