@@ -1436,7 +1436,14 @@ impl Cx<'_> {
         }
         let sig = self.prog.sigs.get(self.root as usize)?;
         // A and B can instantiate to the same concrete type with different Into targets.
-        let declared = self.gen_ty(recv, 0).filter(|t| matches!(t, Ty::Param(_))).unwrap_or(t);
+        let declared = match self.gen_ty(recv, 0) {
+            Some(Ty::Assoc(projection)) => match self.projected_bound_args(projection, trait_name)?.as_slice() {
+                [target] => return Some(*target),
+                _ => return None,
+            },
+            Some(param @ Ty::Param(_)) => param,
+            _ => t,
+        };
         let mut found = None;
         for (i, (g, bs)) in sig.generics.iter().enumerate() {
             // (x's type as the type inference left it, the parameter (by its index alone), or as the instance makes it)
@@ -1464,6 +1471,21 @@ impl Cx<'_> {
             }
         }
         found
+    }
+
+    /// A projected Into bound can give a receiver type to the next method in a chain.
+    pub(crate) fn projected_into_result(&self, receiver: &Expr) -> Option<Ty> {
+        if self.env.params.is_empty() || self.prog.user_traits.contains("Into") {
+            return None;
+        }
+        let Ty::Assoc(projection) = self.gen_ty(receiver, 0)? else { return None };
+        if self.inherent_into_on(self.peek(receiver)?) {
+            return None;
+        }
+        match self.projected_bound_args(projection, "Into")?.as_slice() {
+            [target] => Some(*target),
+            _ => None,
+        }
     }
 
     /// A trait method supplied by a where clause for a structured type during generic checking.
@@ -7895,17 +7917,24 @@ impl Cx<'_> {
 
     /// The concrete arguments supplied by a bound on a generic associated type.
     #[cold]
-    pub(crate) fn projected_bound_args(&self, projection: &crate::types::AssocTy, trait_name: &str) -> Option<Vec<Ty>> {
-        let Ty::Param(owner) = projection.base else { return None };
+    pub(crate) fn projected_bound_args(&self, projection: &'static crate::types::AssocTy, trait_name: &str) -> Option<Vec<Ty>> {
         let generics = &self.prog.sigs[self.root as usize].generics;
-        let (owner_name, owner_bounds) = generics.get(owner as usize)?;
-        let owner = self.env.params.iter().find(|(name, _)| name == owner_name)?.1;
+        let bounds = self.declared_type_bounds(Ty::Assoc(projection))?;
+        let value = |index: usize| -> Option<Ty> {
+            let (name, _) = generics.get(index)?;
+            self.env.params.iter().find(|(param, _)| param == name).map(|(_, ty)| *ty)
+        };
+        let owner = match projection.base {
+            Ty::Param(index) => value(index as usize)?,
+            Ty::Assoc(_) => {
+                let args = (0..generics.len()).map(|index| value(index).unwrap_or(Ty::Param(index as u8))).collect::<Vec<_>>();
+                self.prog.subst(projection.base, &args)
+            }
+            _ => return None,
+        };
         let short = |bound: &str| {
             bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next().unwrap_or("").to_string()
         };
-        let bounds = owner_bounds.iter().find_map(|bound| {
-            self.prog.assoc_bounds_of(&short(bound), &projection.name)
-        })?;
         let environment = TyEnv {
             self_ty: Some(owner),
             self_sid: match owner { Ty::Struct(sid) => Some(sid), _ => None },
@@ -11966,16 +11995,15 @@ impl Cx<'_> {
     /// fields. A borrow of what it cannot follow is the borrow's type here: for a reference to a type parameter the
     /// probe's steps are the same either way (ref_impl_walk). None for any other expression, or where the program has
     /// no impls for references to dispatch to
-    /// The declared result of `x.m(..)`, x of a type parameter T and m a method of one of T's bounds' traits, when it is
-    /// one of Self's associated types (`Self::A`, or with `ok` the T of a `Result<Self::A, _>`): `T::A`
+    /// The projection returned by a method on a bounded type parameter or associated type.
+    /// With `ok`, look through the successful variant of a Result or Option.
     pub(crate) fn gen_bound_assoc_ret(&self, e: &Expr, ok: bool, depth: u32) -> Option<Ty> {
         if self.prog.assoc_bounds.is_empty() {
             return None;
         }
         let Expr::MethodCall(r, m, ..) = strip_paren(e) else { return None };
-        let (Ty::Param(i) | Ty::Ref(_, &Ty::Param(i))) = self.gen_ty(r, depth + 1)? else { return None };
-        let gens = &self.prog.sigs.get(self.root as usize)?.generics;
-        for b in &gens.get(i as usize)?.1 {
+        let receiver = self.strip_refs(self.gen_ty(r, depth + 1)?);
+        for b in self.declared_type_bounds(receiver)? {
             let head = b.split('<').next().unwrap_or(b).trim();
             // (only a trait whose associated types have bounds of their own: those choose the methods)
             if !self.prog.has_assoc_bounds(head) {
@@ -11994,13 +12022,35 @@ impl Cx<'_> {
                 t if !ok => t,
                 _ => continue,
             };
-            if let Ty::Assoc(a) = ret
-                && a.base == Ty::Param(0)
-            {
-                return Some(Ty::Assoc(crate::types::intern_assoc(crate::types::AssocTy { base: Ty::Param(i), name: a.name.clone() })));
+            // Preserve the projection under references and the Option that an
+            // `if let Some` can destructure after a fallible method call.
+            let mut projected = ret;
+            loop {
+                match projected {
+                    Ty::Ref(_, inner) => projected = *inner,
+                    Ty::Struct(sid) if self.std_struct_name(sid) == "Option" => {
+                        projected = *self.prog.structs[sid as usize].args.first()?;
+                    }
+                    Ty::Assoc(a) if a.base == Ty::Param(0) => return Some(self.prog.subst(ret, &[receiver])),
+                    _ => break,
+                }
             }
         }
         None
+    }
+
+    fn declared_type_bounds(&self, ty: Ty) -> Option<&[String]> {
+        match ty {
+            Ty::Param(index) => Some(&self.prog.sigs.get(self.root as usize)?.generics.get(index as usize)?.1),
+            Ty::Assoc(projection) => self.declared_type_bounds(projection.base)?.iter().find_map(|bound| {
+                let head = bound.split('<').next().unwrap_or(bound).trim();
+                self.prog.assoc_bounds_of(head, &projection.name).or_else(|| {
+                    let (_, short) = head.rsplit_once("::")?;
+                    self.prog.assoc_bounds_of(short, &projection.name)
+                }).map(Vec::as_slice)
+            }),
+            _ => None,
+        }
     }
 
     fn trait_for_assoc_bound(&self, head: &str) -> Option<(&String, &[u32])> {
