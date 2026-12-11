@@ -14083,7 +14083,7 @@ impl Program {
             return None;
         }
         let target_base = self.base_of(target);
-        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized").then_some(target)
+        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned").then_some(target)
     }
 
     /// Select the standard Cow's representation from its constructor argument.
@@ -14097,6 +14097,13 @@ impl Program {
         match argument {
             Ty::Ref(_, Ty::Str) => self.struct_index.get("__CowStr").copied(),
             Ty::Struct(id) if self.struct_index.get("String") == Some(&id) => self.struct_index.get("__CowStr").copied(),
+            Ty::Ref(_, borrowed @ Ty::Struct(_))
+                if self.structs[base as usize].variants[variant].name == "Borrowed"
+                    && self.maybe_unsized(*borrowed) && !self.has_param(*borrowed) =>
+            {
+                let ty = self.instantiate(self.cow_sized_base?, vec![*borrowed]).ok()?;
+                (self.struct_index.get("__CowOwned") == Some(&self.base_of(ty))).then_some(ty)
+            }
             Ty::Ref(_, borrowed)
                 if infer_sized && self.structs[base as usize].variants[variant].name == "Borrowed"
                     && !self.has_param(*borrowed) && !self.maybe_unsized(*borrowed) =>
@@ -14127,6 +14134,10 @@ impl Program {
             && self.struct_item.get(value_base as usize).is_some_and(|&item| item >= self.std_items_from)
         {
             Ty::Str
+        } else if self.structs[value_base as usize].name == "__CowOwned"
+            && self.struct_item.get(value_base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            *self.structs[value as usize].args.first()?
         } else {
             return None;
         };
@@ -14147,6 +14158,17 @@ impl Program {
                 }
                 _ => unreachable!(),
             }
+        }
+        if self.cow_sized_base == Some(base)
+            && let [borrowed @ Ty::Struct(_)] = args.as_slice()
+            && !self.has_param(*borrowed)
+            && !self.user_traits.contains("ToOwned")
+            && let Some(&custom) = self.struct_index.get("__CowOwned")
+            && let Some(owned) = self.assoc_of_trait(*borrowed, "Owned", "ToOwned")
+            && owned != *borrowed && !self.has_param(owned)
+        {
+            base = custom;
+            args.push(owned);
         }
         if let Some(&id) = self.structs.inst.lock().unwrap().get(&(base, args.clone())) {
             return Ok(id);
