@@ -2204,6 +2204,10 @@ impl Bk {
                     }
                     st.kill_loans_of(*l, &self.loans);
                     // A binding on a loop back edge starts a new storage lifetime.
+                    // Loans through its old reference do not overlap the new value.
+                    if !st.escaped.is_empty() && !super::no_polonius() {
+                        st.kill_loans_through(&BPlace { local: *l, proj: vec![] }, &self.loans);
+                    }
                     st.dead.retain(|&ln| self.loans[ln as usize].place.local != *l);
                 }
                 Ev::Dead(l, sp) => {
