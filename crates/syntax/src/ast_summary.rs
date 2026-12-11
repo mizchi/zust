@@ -1240,9 +1240,19 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         }
         _ => String::new(),
     };
+    // Trait impls for `Box<dyn A>` and `Box<dyn B>` need distinct symbols across crates.
+    // The written Box name can be a dependency's reexport in both impls.
+    let mut dyn_self = String::new();
+    if let Some(o) = owner.filter(|o| o.impl_trait.is_some())
+        && let TySyn::App(_, args) = &o.self_ty
+        && let [object @ TySyn::Dyn(_)] = args.as_slice()
+    {
+        syn_mangle(object, &mut dyn_self);
+        dyn_self.push('.');
+    }
     let symbol = match owner {
         _ if is_extern || is_main => name.clone(),
-        Some(o) => format!("_x{}.{disc}{refs}{name}", o.base),
+        Some(o) => format!("_x{}.{dyn_self}{disc}{refs}{name}", o.base),
         None => format!("_x{name}"),
     };
     let is_trait = owner.is_some_and(|o| o.is_trait);
@@ -5110,11 +5120,11 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
     // (or an impl whose header requires `'d: 'a` of its lifetimes: a projection that selects it requires it of
     // the lifetimes its self type and trait write (nll/normalization-bounds-error.rs), whatever its value)
     let hdr_outlives = ow.regions.as_deref().is_some_and(|r| !r.outlives.is_empty());
-    if !ow.is_trait && (crate::regions::names_lt(t) || hdr_outlives) {
-        let (lts, self_slots) = ow.regions.as_deref().map(|r| (r.lts.clone(), r.self_slots.as_slice())).unwrap_or_default();
+    let (lts, self_slots) = ow.regions.as_deref().map(|r| (r.lts.as_slice(), r.self_slots.as_slice())).unwrap_or_default();
+    if !ow.is_trait && (crate::regions::names_lt(t) || hdr_outlives || (!self_slots.is_empty() && names_self(t, 0))) {
         {
             let tps: Vec<&str> = ow.generics.iter().map(|g| g.0.as_str()).collect();
-            let mut s = crate::regions::Slots { lts, tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+            let mut s = crate::regions::Slots { lts: lts.to_vec(), tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
             let mut v = vec![];
             s.slots(t, false, &mut v);
             // (a value the codes do not follow (`<() as Base>::Out`) keeps the header's outlives all the same:
@@ -5350,6 +5360,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     let mut self_outlives = vec![];
     let mut sup = vec![];
     let mut auto_supers = vec![];
+    let mut sized_super = None;
     // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
     // is the same)
     let mut msup = vec![];
@@ -5366,6 +5377,19 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
                 && !auto_supers.iter().any(|existing| existing == name)
             {
                 auto_supers.push(name.to_string());
+            }
+            if p.segs.last().is_some_and(|s| s.name == "Sized" && s.args.is_empty()) {
+                // The marker participates in Sized queries, separately from method lookup.
+                let marker = match p.segs.as_slice() {
+                    [_] if !p.global => Some("Sized"),
+                    [root, module, _] if matches!(root.name.as_str(), "core" | "std") && module.name == "marker" => {
+                        Some("core::marker::Sized")
+                    }
+                    _ => None,
+                };
+                if marker.is_some() && sized_super != Some("core::marker::Sized") {
+                    sized_super = marker;
+                }
             }
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
             if matches!(p.segs.last().map(|s| s.name.as_str()), Some("Copy" | "Clone")) && from_where {
@@ -5448,6 +5472,9 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }
     if !auto_supers.is_empty() {
         sm.trait_generics.push(("#auto_supers".to_string(), auto_supers));
+    }
+    if let Some(marker) = sized_super {
+        sm.trait_generics.push(("#sized_super".to_string(), vec![marker.to_string()]));
     }
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));

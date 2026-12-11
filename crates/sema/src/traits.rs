@@ -429,7 +429,9 @@ impl TraitDb {
     /// `header`: an item's impl header when the item is an impl's members (their associated types are the impl's)
     pub fn build(p: &Program, sums: &[Summary], user: usize, header: &dyn Fn(usize) -> Option<usize>) -> TraitDb {
         let mut db = TraitDb::default();
+        let mut borrow_impls = false;
         for s in &sums[..user.min(sums.len())] {
+            borrow_impls |= s.impl_trait.as_deref().is_some_and(|name| trait_name(name) == "Borrow");
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
             }
@@ -468,7 +470,7 @@ impl TraitDb {
                 }
             }
         }
-        if db.user.is_empty() {
+        if db.user.is_empty() && !borrow_impls {
             return db;
         }
         // (the program's own aliases, for the heads written through them: aliased_head)
@@ -478,7 +480,7 @@ impl TraitDb {
             // (`impl a::Tr<u8> for S`: the trait's own name)
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.rsplit("::").next().unwrap_or(tr).to_string();
-            if !db.user.contains(&tr) {
+            if tr != "Borrow" && !db.user.contains(&tr) {
                 continue;
             }
             // (nor one for a type of a length zustc cannot hold, which would wrap onto another's: syn_long_len)
@@ -1671,6 +1673,16 @@ impl TraitDb {
         cx.solve_pred(FUEL, &pr)
     }
 
+    /// Whether neither the standard impls nor a program's Borrow impl can supply this view.
+    #[cold]
+    pub fn excludes_standard_borrow(&self, p: &Program, key: Ty, query: Ty) -> bool {
+        if self.user.contains("Borrow") {
+            return false;
+        }
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.solve(FUEL, key, "Borrow", "Borrow", Some(std::slice::from_ref(&query))) == Ans::No
+    }
+
     /// A default method still requires an impl of the trait with its inferred arguments.
     #[cold]
     pub fn excludes_default_call(&self, p: &Program, t: Ty, tr: &str, args: &[Ty], strict: bool) -> bool {
@@ -2580,7 +2592,14 @@ impl Cx<'_> {
         if matches!(tr, "Send" | "Sync") && raw.trim() == tr {
             return self.auto_goal(t, tr, &[]);
         }
-        if !self.db.user.contains(tr) {
+        let borrow_query = match args {
+            Some([query]) if tr == "Borrow" && !self.db.user.contains(tr) => Some(*query),
+            _ => None,
+        };
+        if let Some(query) = borrow_query && (t == query || standard_borrows(self.p, t, query)) {
+            return Ans::Yes;
+        }
+        if borrow_query.is_none() && !self.db.user.contains(tr) {
             if let Some(bs) = self.rigid_bounds(t) {
                 // (an impl's parameter: a std trait only by its bounds)
                 let iterator_trait = iterator_supertraits(tr).is_some();
@@ -2610,14 +2629,14 @@ impl Cx<'_> {
             return self.std_goal(t, tr, raw);
         }
         // (the environment: a placeholder's own bounds, the traits a trait object names, through their supertraits)
-        let mut rigid = false;
+        let mut rigid = borrow_query.is_some_and(|query| self.p.names_placeholder(t, 0) || self.p.names_placeholder(query, 0));
         if let Ty::Struct(sid) = t {
             if let Some(bs) = &self.p.structs[sid as usize].placeholder {
                 if let Some((assumed, complete)) = self.assumed_trait_arguments(t, tr, args, bs) {
                     if assumed {
                         return Ans::Yes;
                     }
-                    rigid = !complete;
+                    rigid |= !complete;
                 } else if self.strict && self.rigid_env {
                     if bs.iter().any(|b| self.p.bound_implies(b, &[tr], false, 0)) {
                         // A matching trait name is enough for a marker trait. Keep
@@ -2630,13 +2649,13 @@ impl Cx<'_> {
                             Ans::Overflow
                         };
                     }
-                    rigid = !(self.rigid_env && bs.iter().all(|b| {
+                    rigid |= !(self.rigid_env && bs.iter().all(|b| {
                         self.known(b) || self.known_associated_bindings(t, b)
                     }));
                 } else if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
                     return if self.strict { Ans::Overflow } else { Ans::Yes };
                 } else {
-                    rigid = !(self.rigid_env && bs.iter().all(|b| self.known(b)));
+                    rigid |= !(self.rigid_env && bs.iter().all(|b| self.known(b)));
                 }
             }
         }
@@ -3505,6 +3524,30 @@ impl Cx<'_> {
         } else {
             Ans::Overflow
         }
+    }
+}
+
+/// Match a non-reflexive standard Borrow impl for a type represented by the prelude.
+pub fn standard_borrows(p: &Program, key: Ty, query: Ty) -> bool {
+    let std_name = |id| {
+        let base = p.base_of(id);
+        p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from)
+            .then(|| p.structs[base as usize].name.as_str()).unwrap_or("")
+    };
+    match (key, query) {
+        (Ty::Ref(_, target) | Ty::Box(target), _) => *target == query,
+        (Ty::Array(element, _), Ty::Slice(target)) => element == target,
+        (Ty::Struct(id), _) => {
+            let args = &p.structs[id as usize].args;
+            match (std_name(id), query) {
+                ("String" | "__CowStr" | "PathBuf", Ty::Str) => true,
+                ("Vec" | "Cow", Ty::Slice(target)) => args.first() == Some(target),
+                ("Rc" | "Arc" | "__CowSized", _) => args.first() == Some(&query),
+                ("CString", Ty::Struct(target)) => std_name(target) == "CStr",
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 

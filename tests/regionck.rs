@@ -210,6 +210,37 @@ fn main() {
     }
 }
 
+#[test]
+fn captured_callable_binds_the_borrow_of_a_type_parameter() {
+    let source = r#"
+#[derive(Clone)]
+struct Slice<'r>(&'r [u8]);
+trait Reader<'r>: Clone {
+    fn nested<T, F: FnOnce(&mut Self) -> T>(&mut self, f: F) -> T;
+}
+impl<'r> Reader<'r> for Slice<'r> {
+    fn nested<T, F: FnOnce(&mut Self) -> T>(&mut self, f: F) -> T { f(self) }
+}
+fn with_header<'r, R: Reader<'r>, T, F: FnOnce(&mut R, u8) -> T>(reader: &mut R, header: u8, f: F) -> T {
+    reader.nested(|r| f(r, header))
+}
+fn read(reader: &mut Slice<'_>, header: u8) -> u8 { reader.0[0] + header }
+fn main() {
+    let bytes = [1];
+    let mut reader = Slice(&bytes);
+    assert_eq!(with_header(&mut reader, 3, read), 4);
+}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    for (lifetimes, borrow) in [("", "&'static mut Slice<'_>"), ("<'r>", "&'r mut Slice<'r>")] {
+        let invalid = source.replace("fn read(reader: &mut Slice<'_>", &format!("fn read{lifetimes}(reader: {borrow}"));
+        let errors = check(&invalid);
+        assert!(errors.iter().any(|(_, msg)| msg.contains("not general enough")), "{invalid}\n{errors:?}");
+    }
+}
+
 /// check in an edition
 fn check_ed(src: &str, edition: u16) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, edition, ..Options::default() });
@@ -11861,4 +11892,31 @@ fn part133_drop_bounds_and_dyn_drop_lints_when_denied() {
         ("#![deny(drop_bounds, dyn_drop)]\n#![allow(dead_code)]\nstruct S<T>(T);\nimpl<T: Drop> S<T> {}\n", Some((4, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped")), Some((4, "bounds on `T: Drop` are most likely incorrect, consider instead using `std::mem::needs_drop` to detect whether a type can be trivially dropped"))),
         ("#![deny(drop_bounds, dyn_drop)]\n#![allow(dead_code)]\nstruct S;\nimpl S {\n    fn m(&self, _: &dyn Drop) {}\n}\n", Some((5, "types that do not implement `Drop` can still have drop glue")), Some((5, "types that do not implement `Drop` can still have drop glue"))),
     ]);
+}
+
+#[test]
+fn associated_type_keeps_lifetimes_from_self() {
+    let source = r#"
+struct Position<T>(T);
+trait Stream {
+    type Position;
+    fn position(&self) -> Self::Position;
+    fn reset(&mut self, position: &Self::Position);
+}
+impl<'i, T> Stream for &'i [T] {
+    type Position = Position<Self>;
+    fn position(&self) -> Self::Position { Position(*self) }
+    fn reset(&mut self, position: &Self::Position) { *self = position.0; }
+}
+fn main() {
+    let data = [1u8, 2];
+    let mut input = data.as_slice();
+    let position = input.position();
+    input = &input[1..];
+    input.reset(&position);
+    assert_eq!(input, &[1, 2]);
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

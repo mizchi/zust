@@ -886,29 +886,28 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
     }
     let Some(Ty::Ref(true, Ty::Struct(sid))) = sig.params.first() else { return None };
     let args = &prog.structs[*sid as usize].args;
-    let inner = if owner == "FlatMap" {
-        let [_, _, source, _, storage] = args.as_slice() else { return None };
-        if source != storage {
-            if method != "next" {
-                return None;
-            }
-            let body = "loop {
-                if let Some(inner) = &mut self.cur {
-                    if let Some(item) = inner.__flat_next(&mut self.cursor) { return Some(item); }
-                }
-                match self.iter.next() {
-                    Some(item) => self.cur = Some(IntoIterator::into_iter((self.f)(item))),
-                    None => return None,
-                }
-            }";
-            let mut item = f.clone();
-            item.block.stmts = vec![Stmt::Expr(crate::parse::parse_expr(body).ok()?, false)];
-            return Some(item);
-        }
-        source
-    } else {
-        args.get(1)?
+    let (inner, storage, update) = match (owner, args.as_slice()) {
+        ("FlatMap", [_, _, source, _, storage]) => (source, storage, "(self.f)(item)"),
+        ("Flatten", [_, source, _, storage]) => (source, storage, "item"),
+        _ => return None,
     };
+    if inner != storage {
+        if method != "next" {
+            return None;
+        }
+        let body = format!("loop {{
+            if let Some(inner) = &mut self.cur {{
+                if let Some(item) = inner.__flat_next(&mut self.cursor) {{ return Some(item); }}
+            }}
+            match self.iter.next() {{
+                Some(item) => self.cur = Some(IntoIterator::into_iter({update})),
+                None => return None,
+            }}
+        }}");
+        let mut item = f.clone();
+        item.block.stmts = vec![Stmt::Expr(crate::parse::parse_expr(&body).ok()?, false)];
+        return Some(item);
+    }
     // Take the whole Result out so that the next call cannot yield its Ok value again.
     let Ty::Struct(inner) = inner else { return None };
     if prog.struct_index.get("Result") != Some(&prog.base_of(*inner)) {
@@ -917,7 +916,6 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
     let mut item = f.clone();
     item.block.stmts.clear();
     if method == "next" {
-        let update = if owner == "FlatMap" { "(self.f)(item)" } else { "item" };
         let body = format!("loop {{
             if let Some(Ok(item)) = self.cur.take() {{ return Some(item); }}
             match self.iter.next() {{
@@ -5617,7 +5615,7 @@ impl Cx<'_> {
     /// コード生成せずに型だけ推測する (整数リテラルの型決定用)。
     pub fn peek(&self, e: &Expr) -> Option<Ty> {
         // (組み込みの AsRef: 型推論の結果より先に)
-        if let Expr::MethodCall(r, m, _, a, _) = e {
+        if let Expr::MethodCall(r, m, type_args, a, _) = e {
             if m == "as_ref" && a.is_empty() {
                 if let Some(t) = self.as_ref_ty(r, None) {
                     return Some(t);
@@ -5633,6 +5631,16 @@ impl Cx<'_> {
             // `vec![0; input.len().saturating_mul(2)]`'s length read again from the macro's text (miniz_oxide))
             if m == "len" && a.is_empty() && matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str)) {
                 return Some(Ty::Usize);
+            }
+            // Recover the slice method's return type before an integer hint can turn a pointer's `add` into `+`.
+            if matches!(m.as_str(), "as_ptr" | "as_mut_ptr") && a.is_empty() && type_args.is_empty()
+                && self.explicit_trait.is_none()
+                && let Some(receiver) = self.peek(r)
+                && let target @ (Ty::Array(element, _) | Ty::Slice(element)) = self.strip_refs(receiver)
+                && self.prog.prim_self_method(target, m).is_none()
+                && self.prog.ref_own_method(receiver, m).is_none()
+            {
+                return Some(Ty::Ptr(m == "as_mut_ptr", element));
             }
             // (and a number's methods that give its own type, `n.saturating_mul(2).min(max)`)
             if matches!(

@@ -22,3 +22,9 @@ rw errors edit-type	613.842	0.5	61c86dbe
 rw derive no-op	13.932	2	61c86dbe
 rw derive edit-app	11396.956	0.5	032d0158
 rw derive edit-type	9996.33	0.5	032d0158
+rw async no-op	20.301	2	06c37db6
+rw async edit-app	17901.137	0.5	06c37db6
+rw async edit-type	17600.568	0.5	06c37db6
+rw service no-op	39.015	2	06c37db6
+rw service edit-app	35718.784	0.5	06c37db6
+rw service edit-type	34928.228	0.5	06c37db6

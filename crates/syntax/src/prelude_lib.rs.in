@@ -3632,6 +3632,9 @@ impl String {
             vec: Vec::with_capacity(n),
         }
     }
+    pub unsafe fn from_raw_parts(ptr: *mut u8, len: usize, capacity: usize) -> String {
+        String { vec: unsafe { __exr_vec_from_raw_parts(ptr, len, capacity) } }
+    }
     pub fn from(s: &str) -> String {
         let mut r = String::with_capacity(s.len());
         r.push_str(s);
@@ -4061,10 +4064,10 @@ pub trait Iterator {
     {
         FlatMap { iter: self, f: f, cur: None, cursor: 0 }
     }
-    fn flatten<U, B>(self) -> Flatten<Self, U, B>
+    fn flatten<U, B, S>(self) -> Flatten<Self, U, B, S>
     where
         Self: Iterator<Item = U>,
-        U: __Flat<__FlatItem = B>,
+        U: __Flat<__FlatItem = B, __FlatStorage = S>,
     {
         Flatten { iter: self, cur: None, cursor: 0 }
     }
@@ -4947,13 +4950,13 @@ impl<I, F, U, B, S> Drop for FlatMap<I, F, U, B, S> {
     }
 }
 
-pub struct Flatten<I, U, B> {
+pub struct Flatten<I, U, B, S> {
     iter: I,
-    cur: Option<U>,
+    cur: Option<S>,
     cursor: usize,
 }
 
-impl<I, U, B> Drop for Flatten<I, U, B> {
+impl<I, U, B, S> Drop for Flatten<I, U, B, S> {
     fn drop(&mut self) {
         if let Some(u) = &mut self.cur {
             u.__flat_prep();
@@ -4961,7 +4964,7 @@ impl<I, U, B> Drop for Flatten<I, U, B> {
     }
 }
 
-impl<I: Iterator, U, B> Iterator for Flatten<I, U, B> {
+impl<I: Iterator, U, B, S> Iterator for Flatten<I, U, B, S> {
     type Item = B;
     fn next(&mut self) -> Option<B> {
         loop {
@@ -18301,6 +18304,9 @@ impl<T> NonNull<T> {
     pub fn as_ptr(self) -> *mut T {
         self.p
     }
+    pub const unsafe fn add(self, count: usize) -> NonNull<T> {
+        NonNull { p: unsafe { self.p.add(count) } }
+    }
     pub unsafe fn as_ref<'a>(&self) -> &'a T {
         &*self.p
     }
@@ -21617,19 +21623,19 @@ impl<K, V> BTreeMap<K, V> {
             None
         }
     }
-    pub fn get(&self, k: &K) -> Option<&V> {
-        let (i, found) = self.bt_find(k);
+    pub fn get<Q: ?Sized + Ord>(&self, k: &Q) -> Option<&V> where K: Borrow<Q> {
+        let (i, found) = self.__bt_find_borrowed(k);
         if found { Some(unsafe { &*self.vs.ptr.add(i) }) } else { None }
     }
-    pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
-        let (i, found) = self.bt_find(k);
+    pub fn get_mut<Q: ?Sized + Ord>(&mut self, k: &Q) -> Option<&mut V> where K: Borrow<Q> {
+        let (i, found) = self.__bt_find_borrowed(k);
         if found { Some(unsafe { &mut *self.vs.ptr.add(i) }) } else { None }
     }
-    pub fn contains_key(&self, k: &K) -> bool {
-        self.bt_find(k).1
+    pub fn contains_key<Q: ?Sized + Ord>(&self, k: &Q) -> bool where K: Borrow<Q> {
+        self.__bt_find_borrowed(k).1
     }
-    pub fn remove(&mut self, k: &K) -> Option<V> {
-        let (i, found) = self.bt_find(k);
+    pub fn remove<Q: ?Sized + Ord>(&mut self, k: &Q) -> Option<V> where K: Borrow<Q> {
+        let (i, found) = self.__bt_find_borrowed(k);
         if found {
             self.ks.remove(i);
             Some(self.vs.remove(i))
@@ -21637,48 +21643,30 @@ impl<K, V> BTreeMap<K, V> {
             None
         }
     }
-    pub fn remove_entry(&mut self, k: &K) -> Option<(K, V)> {
-        let (i, found) = self.bt_find(k);
+    pub fn remove_entry<Q: ?Sized + Ord>(&mut self, k: &Q) -> Option<(K, V)> where K: Borrow<Q> {
+        let (i, found) = self.__bt_find_borrowed(k);
         if found { Some(self.remove_pair_at(i)) } else { None }
     }
     fn remove_pair_at(&mut self, index: usize) -> (K, V) {
         (self.ks.remove(index), self.vs.remove(index))
     }
-    // (`m.get(q)` with `q: &Q` of a map keyed by a program's type K with `impl Borrow<Q> for K` (#304): acg passes the
-    // impl's `borrow` as f. The keys are compared through it one by one, as HashMap's are)
-    fn __find_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<usize> {
-        let mut i = 0;
-        while i < self.ks.len {
-            if unsafe { f(&*self.ks.ptr.add(i)) == q } {
-                return Some(i);
+    fn __bt_find_borrowed<Q: ?Sized + Ord>(&self, key: &Q) -> (usize, bool) where K: Borrow<Q> {
+        let mut lo = 0;
+        let mut hi = self.ks.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let stored: &K = unsafe { &*self.ks.ptr.add(mid) };
+            let borrowed: &Q = Borrow::borrow(stored);
+            let c = __exr_cmp::<&Q>(&borrowed, &key);
+            if c == 0 {
+                return (mid, true);
+            } else if c < 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
-            i += 1;
         }
-        None
-    }
-    pub fn __get_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<&V> {
-        match self.__find_by_borrow(q, f) {
-            Some(i) => Some(unsafe { &*self.vs.ptr.add(i) }),
-            None => None,
-        }
-    }
-    pub fn __get_mut_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<&mut V> {
-        match self.__find_by_borrow(q, f) {
-            Some(i) => Some(unsafe { &mut *self.vs.ptr.add(i) }),
-            None => None,
-        }
-    }
-    pub fn __contains_key_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> bool {
-        self.__find_by_borrow(q, f).is_some()
-    }
-    pub fn __remove_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<V> {
-        let i = self.__find_by_borrow(q, f)?;
-        self.ks.remove(i);
-        Some(self.vs.remove(i))
-    }
-    pub fn __remove_entry_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<(K, V)> {
-        let i = self.__find_by_borrow(q, f)?;
-        Some(self.remove_pair_at(i))
+        (lo, false)
     }
     pub fn len(&self) -> usize {
         self.ks.len
@@ -21732,7 +21720,7 @@ impl<K, V> BTreeMap<K, V> {
         __BtIntoValues { it: self.into_iter() }
     }
     // `m[&k]`
-    pub fn index(&self, k: &K) -> &V {
+    pub fn index<Q: ?Sized + Ord>(&self, k: &Q) -> &V where K: Borrow<Q> {
         match self.get(k) {
             Some(v) => v,
             None => panic!("key not found"),

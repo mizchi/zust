@@ -1712,6 +1712,37 @@ fn from_impls_of_one_type_in_two_crates_link() {
 }
 
 #[test]
+fn boxed_trait_object_impls_keep_distinct_symbols_across_crates() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("workspace_box_clone_symbols");
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib common common.rs\nlib a a.rs common\nlib b b.rs common\nbin app app.rs a b\n").unwrap();
+    std::fs::write(dir.join("common.rs"), "pub use std::boxed::Box as Owned;\n").unwrap();
+    let implementation = r#"
+trait Value { fn read(&self) -> u32; }
+struct Number(u32);
+impl Value for Number { fn read(&self) -> u32 { self.0 } }
+impl Clone for common::Owned<dyn Value> {
+    fn clone(&self) -> Self { Box::new(Number(self.read() + DELTA)) }
+}
+pub fn read() -> u32 {
+    let value: common::Owned<dyn Value> = Box::new(Number(10));
+    let values = vec![value].clone();
+    values[0].read()
+}
+"#;
+    std::fs::write(dir.join("a.rs"), implementation.replace("DELTA", "1")).unwrap();
+    std::fs::write(dir.join("b.rs"), implementation.replace("DELTA", "2")).unwrap();
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{} {}\", a::read(), b::read()); }\n").unwrap();
+
+    let target = dir.join("target");
+    let crates = zustc::session::read_workspace(&workspace).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { no_cache: true, ..Default::default() });
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0), ("11 12\n".to_string(), String::new(), Some(0)));
+}
+
+#[test]
 fn inherent_and_consumer_trait_methods_keep_distinct_symbols() {
     use zustc::session::{Options, Session, read_workspace};
 

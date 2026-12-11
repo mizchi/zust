@@ -197,7 +197,7 @@ impl Cx<'_> {
         matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.drop_impls.contains(&self.prog.base_of(sid)))
     }
 
-    /// The key type K of `r`, a prelude `HashMap<K, _>` / `BTreeMap<K, _>` / `HashSet<K>` / `BTreeSet<K>` (through
+    /// The key type K of `r`, a prelude `HashMap<K, _>` / `HashSet<K>` / `BTreeSet<K>` (through
     /// references) whose K is a program's type with an `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q
     /// (#304). Only where m is a lookup or removal method of that collection.
     fn borrow_key_fns(&self, r: &Expr, m: &str) -> Option<(Ty, Vec<(u32, Ty)>)> {
@@ -205,7 +205,6 @@ impl Cx<'_> {
         let base = self.prog.base_of(ms);
         let lookup = match self.prog.structs[base as usize].name.as_str() {
             "HashMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove"),
-            "BTreeMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove" | "remove_entry"),
             "HashSet" | "BTreeSet" => matches!(m, "contains" | "remove"),
             _ => false,
         };
@@ -378,13 +377,13 @@ impl Cx<'_> {
             return self.method_call(ne, expected);
         }
         // (`m.get(q)` (`get_mut`, `contains_key`, `remove`, a set's `contains`) with `q: &Q` of a prelude HashMap,
-        // BTreeMap, HashSet or BTreeSet keyed by a program's K with `impl Borrow<Q> for K` (#304): the
+        // HashSet or BTreeSet keyed by a program's K with `impl Borrow<Q> for K` (#304): the
         // map's `__get_by_borrow(q, K::borrow)`, which compares the keys through that impl. The argument is lowered
         // first, as inference typed it by the map's `get(&K)`: by its own type, a `&K` still takes `get`. Only of a map
         // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument; a
         // place through an index is borrowed before the argument: `maps[i].get({ i = 1; k })` reads `maps[0]`)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
-            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key" | "contains" | "remove" | "remove_entry") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
+            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key" | "contains" | "remove") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
                 if let Some((kt, fs)) = self.borrow_key_fns(r, m) {
                     // (a place through an index is taken before the argument, as the receiver is: a reference the
                     // place holds is reborrowed into a local (`&*maps[0]` of `[&a, &b]`: an argument that stores another
@@ -393,7 +392,7 @@ impl Cx<'_> {
                     // receiver is a two-phase borrow that an argument may read, only the indices are evaluated first
                     // (`maps[i].get_mut({ let _ = maps[i].len(); k })`); a Vec's `index_mut` borrows it at once)
                     let r: Box<Expr> = if place_has_index(r) {
-                        let mutable = matches!(m.as_str(), "get_mut" | "remove" | "remove_entry");
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
                         let held = self.peek(r).and_then(|t| if let Ty::Ref(rm, _) = t { Some(rm) } else { None });
                         match held {
                             None if mutable && self.builtin_indexing(r) => match self.hoist_indices(r)? {
@@ -433,7 +432,7 @@ impl Cx<'_> {
                         let x = if let Expr::Ref(_, i) = &a[0] { &**i } else { &a[0] };
                         !(matches!(x, Expr::Lit(..)) || self.pure_place(x))
                     }) {
-                        let mutable = matches!(m.as_str(), "get_mut" | "remove" | "remove_entry");
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
                         if mutable && !rm {
                             r.clone()
                         } else {
@@ -4360,7 +4359,7 @@ impl Cx<'_> {
                 self.scopes.pop();
                 return result;
             }
-            if let Some((receiver, tr)) = missing_bound {
+            if let Some((receiver, tr)) = missing_bound.filter(|&(receiver, _)| !self.bounds_may_give(receiver, &name)) {
                 let receiver = crate::traits::display_ty(prog, receiver);
                 return err(SP, format!("the method `{name}` exists for `{receiver}`, but its trait bounds were not satisfied: `{receiver}: {tr}` {}", super::RIGID_METHOD_BOUND));
             }
@@ -5071,6 +5070,62 @@ impl Cx<'_> {
         self.method_in_bounds(bounds, name)
     }
 
+    /// Whether a bound of placeholder `receiver`, or a supertrait of one, may give a method `name`: rustc's probe takes
+    /// it where a trait the receiver does not implement has one of the name too (chrono's `self.offset.fmt(f)` of
+    /// `Tz::Offset: Offset` with `trait Offset: fmt::Debug`, beside serde's `impl<T: Visitor> Expected for T`). A trait
+    /// zustc's table leaves out is taken by its methods' names where std's is known, as giving it otherwise
+    fn bounds_may_give(&self, receiver: Ty, name: &str) -> bool {
+        let Ty::Struct(sid) = receiver else { return false };
+        let Some(bounds) = self.prog.structs[sid as usize].placeholder.as_ref() else { return false };
+        let mut seen: Vec<String> = vec![];
+        let mut stack: Vec<String> = bounds.clone();
+        while let Some(b) = stack.pop() {
+            let b = b.trim().trim_start_matches('?');
+            if b.starts_with('\'') {
+                continue;
+            }
+            let tr = b.split('<').next().unwrap_or(b).trim();
+            let short = tr.rsplit("::").next().unwrap_or(tr).to_string();
+            if seen.contains(&short) {
+                continue;
+            }
+            seen.push(short.clone());
+            let decls = self.prog.traits.get(tr).or_else(|| self.prog.traits.get(short.as_str())).or_else(|| {
+                let tail = format!("::{short}");
+                self.prog.traits.iter().find(|(k, _)| k.ends_with(&tail)).map(|(_, v)| v)
+            });
+            let gives = match decls {
+                Some(ds) => ds.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(name)),
+                None => match short.as_str() {
+                    "Sized" | "Send" | "Sync" | "Unpin" | "Copy" | "Eq" => false,
+                    "Debug" | "Display" | "LowerHex" | "UpperHex" | "Octal" | "Binary" | "LowerExp" | "UpperExp" | "Pointer" => name == "fmt",
+                    "Clone" => matches!(name, "clone" | "clone_from"),
+                    "PartialEq" => matches!(name, "eq" | "ne"),
+                    "PartialOrd" => matches!(name, "partial_cmp" | "lt" | "le" | "gt" | "ge"),
+                    "Ord" => matches!(name, "cmp" | "max" | "min" | "clamp"),
+                    "Hash" => matches!(name, "hash" | "hash_slice"),
+                    "Default" => name == "default",
+                    _ => true,
+                },
+            };
+            if gives {
+                return true;
+            }
+            if let Some(supers) = self.prog.trait_supers.get(tr).or_else(|| self.prog.trait_supers.get(short.as_str())) {
+                stack.extend(supers.iter().cloned());
+            }
+            // (std's supertraits: Ord's PartialOrd and Eq, Eq's PartialEq, PartialOrd's PartialEq, Copy's Clone)
+            let std_supers: &[&str] = match short.as_str() {
+                "Ord" => &["PartialOrd", "Eq"],
+                "Eq" | "PartialOrd" => &["PartialEq"],
+                "Copy" => &["Clone"],
+                _ => &[],
+            };
+            stack.extend(std_supers.iter().map(|s| s.to_string()));
+        }
+        false
+    }
+
     fn rigid_trait_receiver_error(&self, receiver: Ty, tr: &str) -> Option<String> {
         if !self.env_rigid || !self.prog.is_placeholder_ty(receiver)
             || !self.prog.tdb.user.contains(tr) || self.prog.targ_traits.contains(tr)
@@ -5459,6 +5514,10 @@ impl Cx<'_> {
         };
         let t = name.and_then(|n| self.lookup(n)).map(|x| x.1).or(deref_local).or_else(|| self.peek(recv))?;
         let base = self.strip_refs(t);
+        if named && let (Ty::Ref(_, source), Some(Ty::Ref(false, target))) = (t, expected) && source == target {
+            // Borrow::borrow on &T can use the reflexive impl regardless of other methods named borrow.
+            return self.borrow_as(recv, t, base, *target);
+        }
         if let Ty::Struct(sid) = base {
             if self.prog.method(sid, "borrow").is_some() {
                 return None;
@@ -5662,6 +5721,13 @@ impl Cx<'_> {
         }
         match (self.prog.structs[b as usize].name.as_str(), q) {
             ("String", Ty::Str) => Some((mcall(r, "as_str", vec![]), qr)),
+            ("__CowStr" | "Cow" | "__CowSized", _) if crate::traits::standard_borrows(self.prog, base, q) => {
+                Some((mcall(r, "deref", vec![]), qr))
+            }
+            ("PathBuf", Ty::Str) => Some((mcall(r, "as_path", vec![]), qr)),
+            ("CString", _) if crate::traits::standard_borrows(self.prog, base, q) => {
+                Some((mcall(r, "as_c_str", vec![]), qr))
+            }
             ("Vec", Ty::Slice(e)) if self.vec_fields(sid).is_some_and(|f| f.2 == *e) => Some(slice(r)),
             _ => None,
         }
@@ -8015,7 +8081,10 @@ impl Cx<'_> {
                 // Vec<i32>`), `_` for what they did not, as rustc prints it; not a placeholder's (a generic body's
                 // instance), whose error names the parameter as it is)
                 let known: Vec<Option<Ty>> = sol.iter().map(|s| Some(s.unwrap_or(Ty::Param(crate::program::HOLE)))).collect();
-                let pt = Some(self.prog.partial_subst(pt, &known)).filter(|&t| !self.prog.holds_placeholder(t, 0)).unwrap_or(pt);
+                // (nor where the argument is a placeholder's (`&Q#` given to std's `contains_key(&self, key: &K)`,
+                // where rustc's takes `&Q` with `K: Borrow<Q>`): the parameter as it is, a mismatch the placeholder
+                // check passes over as zustc's gap, not `&String`'s, which it would report)
+                let pt = Some(self.prog.partial_subst(pt, &known)).filter(|&t| !self.prog.holds_placeholder(t, 0) && !self.prog.holds_placeholder(at, 0)).unwrap_or(pt);
                 return err(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(pt), self.prog.tn(at)));
             }
         }
@@ -8100,6 +8169,23 @@ impl Cx<'_> {
                 return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
             }
         };
+        // Check the lookup's Borrow goal with the selected Q and the caller's where clauses.
+        if self.user_code && self.env_rigid && sig.has_self
+            && let [receiver, _] = arg_tys
+            && sig.generics.last().is_some_and(|(name, _)| name == "Q")
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            && let Ty::Struct(map) = self.strip_refs(*receiver)
+            && self.std_struct_name(map) == "BTreeMap"
+            && let [key, _] = self.prog.structs[map as usize].args.as_slice()
+            && let Some(&query) = args.last()
+            && !self.has_structured_bound("Borrow", *key, &[query])
+            && (self.prog.tdb.excludes_standard_borrow(self.prog, *key, query)
+                || self.prog.is_placeholder_ty(query) && !self.prog.names_placeholder(*key, 0)
+                    && !self.prog.has_param(*key) && self.prog.is_prelude_ty(*key))
+        {
+            return err(span, format!("the trait bound `{}: Borrow<{}>` is not satisfied {}",
+                crate::traits::display_ty(self.prog, *key), crate::traits::display_ty(self.prog, query), crate::traits::SOLVED_NO));
+        }
         // A generic caller can use a conditional Debug impl through its where bound.
         // During checking the bound supplies the method even when the impl's own
         // parameter bounds cannot be proved for the placeholders.
@@ -10633,7 +10719,7 @@ impl Cx<'_> {
                 }
             }
             if let (Some((_, _, bound)), true) = (&fbt, self.user_code) {
-                if !self.rg_callable_accepts_any_borrow(a, t, bound) {
+                if !self.rg_callable_accepts_any_borrow(a, t, bound, &sig0.generics) {
                     let kind = bound.split('(').next().unwrap_or("FnOnce").trim();
                     return Err(self.at(super::borrowck::pos(a), format!("implementation of `{kind}` is not general enough (the function must accept the reference for any lifetime)")));
                 }

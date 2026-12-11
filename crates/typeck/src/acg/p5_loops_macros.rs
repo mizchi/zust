@@ -2645,6 +2645,65 @@ impl Cx<'_> {
         }
     }
 
+    /// Prove the `From` conversion of a generic `?` from its declared bounds.
+    #[cold]
+    fn try_from_bound(&self, target: Ty, source: Ty) -> bool {
+        let prog = self.prog;
+        if !prog.any_placeholder()
+            || !(prog.holds_placeholder(target, 0) || prog.holds_placeholder(source, 0))
+            || !self.insts.lock().unwrap().lenient
+        {
+            return false;
+        }
+
+        let matches_source = |bound: &str, env: &crate::program::TyEnv| {
+            let Some((head, _)) = bound.split_once('<') else { return false };
+            let head = head.trim().trim_start_matches("::");
+            if !matches!(head, "std::convert::From" | "core::convert::From")
+                && !(head == "From" && !prog.user_traits.contains("From"))
+            {
+                return false;
+            }
+            crate::ast_summary::bound_args(bound).is_some_and(|(_, args)| {
+                matches!(args.as_slice(), [arg] if prog.resolve_env_edition(arg, env, self.edition()).ok() == Some(source))
+            })
+        };
+
+        let sig = &prog.sigs[self.root as usize];
+        for (name, bounds) in sig.generics.iter() {
+            if self.env.params.iter().any(|(n, ty)| n == name && *ty == target)
+                && bounds.iter().any(|bound| matches_source(bound, &self.env))
+            {
+                return true;
+            }
+        }
+        if let Some(preds) = prog.fn_preds.get(&self.root) {
+            let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+            let args: Option<Vec<_>> = names.iter().map(|&name| {
+                self.env.params.iter().find_map(|(n, ty)| (n == name).then_some(*ty))
+            }).collect();
+            if let Some(args) = args
+                && preds.iter().any(|(syn, qualifier, bounds)| {
+                    bounds.iter().any(|bound| matches_source(bound, &self.env))
+                        && prog.pred_subject(syn, qualifier, sig, &names, &args) == Some(target)
+                })
+            {
+                return true;
+            }
+        }
+
+        let Ty::Struct(id) = target else { return false };
+        let Some((receiver, owner_bound, member)) = prog.assoc_placeholder_of(id) else { return false };
+        let Some((owner, args)) = crate::ast_summary::bound_args(&owner_bound) else { return false };
+        let Some(bounds) = prog.assoc_bounds_of(&owner, &member) else { return false };
+        let params = prog.trait_parameters(&owner).iter().zip(&args).map(|(name, arg)| {
+            Some((name.clone(), self.resolve_body_ty(arg).ok()?))
+        }).collect::<Option<Vec<_>>>();
+        let Some(params) = params else { return false };
+        let env = crate::program::TyEnv { self_sid: None, self_ty: Some(Ty::Struct(receiver)), params };
+        bounds.iter().any(|bound| matches_source(bound, &env))
+    }
+
     /// `e?`: returns None for an Option, or converts a Result's error to the enclosing return type.
     pub(crate) fn try_(&mut self, t: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
@@ -2807,6 +2866,8 @@ impl Cx<'_> {
                         self.call_named(&name, targs, &[(v, ety)], SP)?.0
                     }
                     None if dyn_err.is_some() => dyn_err,
+                    // Only the generic check needs a stand-in value. Concrete instances call the impl.
+                    None if self.try_from_bound(rety, ety) => self.zero_of(rety).0,
                     None => {
                         self.same(SP, ety, rety)?;
                         ev
@@ -2916,33 +2977,42 @@ impl Cx<'_> {
         };
         let last = p.segs.last().unwrap();
         let name = last.name.clone();
-        // `u32::from_le_bytes([..])` / `from_be_bytes` / `from_ne_bytes`
-        if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") && p.segs.len() == 2 && cargs.len() == 1 {
-            if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_int()) {
-                let n = t.bits() / 8;
-                let (v, _) = self.expr(&cargs[0], Some(Ty::Array(intern(Ty::U8), n)))?;
-                let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
-                let mut fl = MemFlagsData::new();
-                fl.set_notrap();
-                let x = self.b.ins().load(clif_ty(t).unwrap(), fl, a, 0);
-                let x = if name == "from_be_bytes" && n > 1 { self.b.ins().bswap(x) } else { x };
-                return Ok(Some((Some(x), t)));
+        if name == "unreachable" && self.prog.target.is_wasm()
+            && let [root, arch, target, _] = p.segs.as_slice()
+            && matches!(root.name.as_str(), "core" | "std") && arch.name == "arch" && target.name == "wasm32"
+            && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
+        {
+            if !cargs.is_empty() || !last.args.is_empty() {
+                return err(p.pos, "`unreachable` takes no arguments");
             }
+            if self.const_fn {
+                return err(p.pos, "cannot call non-const function `wasm32::unreachable` in constant functions (E0015)");
+            }
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+            return Ok(Some((None, Ty::Never)));
         }
-        // (`f64::from_ne_bytes(b)`: the integer of its width's, as bits)
-        if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") && p.segs.len() == 2 && cargs.len() == 1 {
-            if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_float()) {
-                let f32 = t == Ty::F32;
-                let n = if f32 { 4 } else { 8 };
-                let (v, _) = self.expr(&cargs[0], Some(Ty::Array(intern(Ty::U8), n)))?;
-                let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
-                let mut fl = MemFlagsData::new();
-                fl.set_notrap();
-                let x = self.b.ins().load(if f32 { types::I32 } else { types::I64 }, fl, a, 0);
-                let x = if name == "from_be_bytes" { self.b.ins().bswap(x) } else { x };
-                let ft = if f32 { types::F32 } else { types::F64 };
-                return Ok(Some((Some(self.b.ins().bitcast(ft, MemFlagsData::new(), x)), t)));
-            }
+        // Interpret the input bytes as integer bits before constructing the primitive result.
+        if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes")
+            && let [owner, method] = p.segs.as_slice()
+            && owner.args.is_empty() && method.args.is_empty()
+            && let [input] = cargs.as_slice()
+            && let Some(t) = self.prog.numeric_associated_owner(&owner.name, Some(self.root))
+        {
+            let result = clif_ty(t).unwrap();
+            let storage = match t {
+                Ty::F32 => types::I32,
+                Ty::F64 => types::I64,
+                _ => result,
+            };
+            let n = storage.bytes();
+            let (v, _) = self.expr(input, Some(Ty::Array(intern(Ty::U8), n)))?;
+            let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
+            let mut flags = MemFlagsData::new();
+            flags.set_notrap();
+            let bits = self.b.ins().load(storage, flags, a, 0);
+            let bits = if name == "from_be_bytes" && n > 1 { self.b.ins().bswap(bits) } else { bits };
+            let value = if t.is_float() { self.b.ins().bitcast(result, MemFlagsData::new(), bits) } else { bits };
+            return Ok(Some((Some(value), t)));
         }
         // `u32::from_be(x)` / `from_le` (x86-64 is little-endian)
         if matches!(name.as_str(), "from_be" | "from_le") && p.segs.len() == 2 && cargs.len() == 1 {
@@ -3505,14 +3575,16 @@ impl Cx<'_> {
                     self.peek(value) == Some(self.prog.subst(param, &types))
                 })
             };
+            // A default trait method's Self still uses the existing default-method dispatch.
+            let can_qualify = !args.is_empty() || parameter.name != "Self" && self.prog.tdb.user.contains(&name);
             self.prog.traits.get(&name)?.iter().any(|&id| {
                 let signature = &self.prog.sigs[id as usize];
                 !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
                     && matches_call(signature)
-            }).then_some((bound, args))
+            }).then_some((bound, can_qualify))
         });
-        let (selected, args) = candidates.next()?;
-        if args.is_empty() || candidates.next().is_some() {
+        let (selected, can_qualify) = candidates.next()?;
+        if !can_qualify || candidates.next().is_some() {
             return None;
         }
         let Expr::Path(owner, mut path) = crate::parse::parse_expr_at(
@@ -3609,7 +3681,7 @@ impl Cx<'_> {
                 return None;
             }
         }
-        if let Some(id) = self.prog.box_fn_value(p) {
+        if let Some(id) = self.prog.box_fn_value(p, Some(self.root)) {
             return Some(id);
         }
         let mut id = match self.prog.fn_by_p(&PPath::of(p), self.self_sid) {

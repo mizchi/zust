@@ -3048,12 +3048,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("BTreeMap") || need.contains("BTreeSet") {
         need.extend(["__exr_cmp", "Vec", "insert", "remove", "next"]);
-        // (and a BTreeMap's, as HashMap's above)
-        if borrow_impl(&mut sc, user_src) {
+        // (a BTreeSet's borrowed-key helpers, as HashMap's above)
+        if need.contains("BTreeSet") && borrow_impl(&mut sc, user_src) {
             need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "__contains_by_borrow", "__remove_by_borrow", "is_some"]);
-            if need.contains("remove_entry") {
-                need.insert("__remove_entry_by_borrow");
-            }
         }
         // (a `Cow<str>` key orders by its text)
         if need.contains("__CowStr") {
@@ -3313,9 +3310,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("flat_map") || need.contains("flatten") {
         need.extend(["__flat_prep", "__flat_next", "__Flat", "reverse", "pop", "take"]);
     }
-    // (a flat_map callback that returns an array (`[Cow::Borrowed("::"), s.into()]`): gone through by its owning
-    // iterator, as `IntoIterator::into_iter` of it)
-    if need.contains("flat_map") && !need.contains("__ArrayIntoIter") {
+    // A flattened array is traversed by its owning iterator.
+    if (need.contains("flat_map") || need.contains("flatten")) && !need.contains("__ArrayIntoIter") {
         need.extend(["__ArrayIntoIter", "__exr_array_into_iter", "__exr_string_from_utf8_unchecked"]);
     }
     // (flatten over a sequence of references becomes `flat_map(|x| x.iter())`)
@@ -4528,9 +4524,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     continue;
                 }
             }
-            if let (ItemKind::ImplMember(h), Some(n @ ("reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
+            if let (ItemKind::ImplMember(h), Some(n @ ("from_raw_parts" | "reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
                 let user_only = match n {
-                    "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),
+                    "from_raw_parts" | "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),
                     "shrink_to_fit" => matches!(owner(h as usize), Some("String" | "Vec")),
                     _ => owner(h as usize) == Some("Vec"),
                 };

@@ -6706,6 +6706,66 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn btreemap_lookup_uses_borrow_bounds_in_library_bodies() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("btreemap_borrow_bounds");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("lib.rs");
+    let valid = r#"
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
+
+pub fn get<'a, Q: ?Sized + Ord>(map: &'a BTreeMap<String, i32>, key: &Q) -> Option<&'a i32>
+where
+    String: Borrow<Q>,
+{
+    map.get(key)
+}
+"#;
+    let library = zustc::session::CrateSpec {
+        name: "borrowed_keys".into(), root: source.clone(), display: "lib.rs".into(), lib: true,
+        edition: None, exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![],
+        env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
+    };
+    let check = |text: &str| {
+        std::fs::write(&source, text).unwrap();
+        let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+        let mut checked = session.check_workspace(std::slice::from_ref(&library), &dir.join("target"), vec![]).unwrap();
+        std::mem::take(&mut checked[0].errors)
+    };
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = valid.replace("where\n    String: Borrow<Q>,\n", "");
+    let errors = check(&invalid);
+    assert!(errors.iter().any(|error| error.contains("String: Borrow<") && error.contains("E0277")), "{errors:?}");
+
+    let errors = check(r#"
+use std::collections::BTreeMap;
+pub fn get(map: &BTreeMap<String, i32>) -> Option<&i32> {
+    map.get(&0u8)
+}
+"#);
+    assert!(errors.iter().any(|error| error.contains("String: Borrow<u8>") && error.contains("E0277")), "{errors:?}");
+
+    let errors = check(r#"
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct Query(u8);
+impl Borrow<Query> for String {
+    fn borrow(&self) -> &Query { unreachable!() }
+}
+pub fn get<'a>(map: &'a BTreeMap<String, i32>, key: &Query) -> Option<&'a i32> {
+    map.get(key)
+}
+pub fn get_cstr<'a>(map: &'a BTreeMap<CString, i32>, key: &CStr) -> Option<&'a i32> {
+    map.get(key)
+}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn std_function_and_macro_reexports_in_check_and_build() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
     std::fs::create_dir_all(&dir).unwrap();
@@ -6915,6 +6975,19 @@ fn where_a_value_that_is_not_the_type_its_place_wants_is() {
     // the assignment)
     assert_eq!(first("fn ok() -> Result<Option<bool>, ()> { Ok(Some(true)) }\nfn main() {\n    match ok() {\n        Ok(x) if let Err(_) = x => {},\n        _ => {}\n    }\n}\n"), Some(4));
     assert_eq!(first("fn main() {\n    let mut x\n        =\n        2;\n    x = 5.0;\n    let _ = x;\n}\n"), Some(5));
+}
+
+#[test]
+fn layout_queries_accept_a_sized_supertrait() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for requirement in [": Sized", ": core::marker::Sized", "where Self: core::marker::Sized"] {
+        let source = format!("trait Parent {requirement} {{}}\ntrait Child: Parent {{}}\nconst fn measure<T: Child + ?core::marker::Sized>() -> usize {{\n    core::mem::size_of::<T>()\n}}\nfn main() {{}}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    let source = "mod local { pub trait Sized {} }\ntrait Child: local::Sized {}\nconst fn measure<T: Child + ?core::marker::Sized>() -> usize {\n    core::mem::size_of::<T>()\n}\nfn main() {}\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("`T` cannot be known")), "{diagnostics:?}");
 }
 
 /// Review of #180, each checked against rustc: a struct whose tail is a `?Sized` parameter is unsized by value in a
@@ -8200,6 +8273,64 @@ fn competing_reference_trait_defaults_are_ambiguous() {
 }
 
 #[test]
+fn question_mark_uses_declared_from_argument() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+pub struct ParseError(u8);
+fn read() -> Result<u8, ParseError> { Err(ParseError(1)) }
+pub fn parse<E: From<ParseError>>() -> Result<u8, E> { Ok(read()?) }
+fn parse_generic<E, Source>(value: Result<u8, Source>) -> Result<u8, E>
+where E: core::convert::From<Source> + From<()> {
+    Ok(value?)
+}
+trait Decoder {
+    type Error: From<ParseError>;
+    fn decode() -> Result<u8, Self::Error> { Ok(read()?) }
+}
+fn main() {}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_argument = source.replace("parse<E: From<ParseError>>", "parse<E: From<()>>")
+        .replace("fn main() {}", "struct Other; impl From<()> for Other { fn from(_: ()) -> Self { Self } } fn main() { let _ = parse::<Other>(); }");
+    let wrong_trait = format!("mod other {{ pub trait From<T> {{}} }}\n{source}")
+        .replace("parse<E: From<ParseError>>", "parse<E: other::From<ParseError>>");
+    for (source, line) in [(wrong_argument, 4), (wrong_trait, 5)] {
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|error| error.line == line && error.msg.contains("ParseError")), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn primitive_self_uses_numeric_from_conversion() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+trait Convert: Sized {
+    fn convert(high: i64, low: u64) -> Self;
+}
+impl Convert for i128 {
+    fn convert(high: i64, low: u64) -> Self {
+        Some(high).map(|high| Self::from(high) << 64 | Self::from(low)).unwrap()
+    }
+}
+fn main() { assert_eq!(i128::convert(-1, 0), -(1i128 << 64)); }
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let narrows = r#"
+trait Convert { fn convert(value: u16) -> Self; }
+impl Convert for u8 {
+    fn convert(value: u16) -> Self { Self::from(value) }
+}
+fn main() { let _ = u8::convert(10); }
+"#;
+    let diagnostics = check(narrows);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("From<u16>") && d.msg.contains("E0277")), "{diagnostics:?}");
+}
+
+#[test]
 fn competing_numeric_from_uses_the_call_sites_trait_scope() {
     let definition = "mod cast {
         pub trait NumCast: Sized { fn from(arg: u8) -> Option<Self>; }
@@ -9089,6 +9220,33 @@ fn main() {}
 }
 
 #[test]
+fn async_default_method_moves_an_unbounded_associated_type() {
+    let source = r#"
+use std::future::Future;
+
+trait Task {
+    type Params;
+
+    fn start(&self, params: Self::Params) -> impl Future<Output = Start<Self>>
+    where
+        Self: Sized,
+    {
+        async { Start { params } }
+    }
+}
+
+struct Start<T: Task> { params: T::Params }
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let copy = source.replace("type Params;", "type Params: Copy;");
+    let errors = Session::new(Options::default()).check(&copy);
+    assert!(errors.iter().any(|error| error.msg.contains("E0373")), "{errors:?}");
+}
+
+#[test]
 fn boxed_futures_keep_borrows_from_async_captures() {
     let source = r#"
 use std::future::Future;
@@ -9481,6 +9639,18 @@ fn suffixed_arguments_keep_their_types_in_trait_goals() {
         assert_eq!(diagnostics[0].line, 5, "{diagnostics:?}");
         assert!(diagnostics[0].msg.contains("the trait bound `i32: Convert"), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn associated_call_types_unsuffixed_arithmetic_arguments() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "trait Number: Sized { fn take(value: Self) -> Self { value } }\nimpl Number for u32 {}\nimpl Number for u64 {}\n";
+    let source = format!("{prefix}fn main() {{ let _ = u32::take(32 - 23); let _ = <u64 as Number>::take((70 - 6) - 52); }}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let source = format!("{prefix}fn main() {{ let _ = u32::take(32i32 - 23); }}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("expected `u32`, found `i32`")), "{diagnostics:?}");
 }
 
 #[test]
@@ -9955,4 +10125,26 @@ fn main() { let _ = (get(&[1], 0), field(&[1])); }
     let rejected = check("&record.off");
     assert_eq!(rejected.len(), 1, "{rejected:?}");
     assert!(rejected[0].msg.contains("E0373") && rejected[0].line == 11, "{rejected:?}");
+}
+
+#[test]
+fn borrowed_key_lookups_of_an_uncalled_generic_fn_are_not_reported() {
+    // (serde_json's `Map::contains_key<Q>(&self, key: &Q) where String: Borrow<Q>, Q: Ord` of a `BTreeMap<String, _>`,
+    // which nothing calls: its placeholder instance gives `&Q` to the prelude's `contains_key(&K)`. A gap of zustc's
+    // model, not the program's error: the mismatch names the parameter, `&K`, which the placeholder check passes
+    // over, not `&String`, which it would report. A program's `impl Ord` puts Ord's declaration in the table, so the
+    // fn is made with placeholders)
+    let source = "use std::borrow::Borrow;\nuse std::cmp::Ordering;\nuse std::collections::BTreeMap;\npub struct Map { map: BTreeMap<String, i32> }\nimpl Map {\n    pub fn contains_key<Q>(&self, key: &Q) -> bool\n    where\n        String: Borrow<Q>,\n        Q: ?Sized + Ord,\n    {\n        self.map.contains_key(key)\n    }\n}\nstruct Key(u8);\nimpl PartialEq for Key { fn eq(&self, o: &Key) -> bool { self.0 == o.0 } }\nimpl Eq for Key {}\nimpl PartialOrd for Key { fn partial_cmp(&self, o: &Key) -> Option<Ordering> { Some(self.cmp(o)) } }\nimpl Ord for Key { fn cmp(&self, o: &Key) -> Ordering { self.0.cmp(&o.0) } }\nfn main() {\n    let mut m = Map { map: BTreeMap::new() };\n    m.map.insert(String::new(), 1);\n    assert!(m.map.contains_key(&String::new()) && Key(1) < Key(2));\n}\n";
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_supertrait_method_of_an_associated_type_bound_is_found_beside_another_traits_blanket_impl() {
+    // (chrono's `self.offset.fmt(f)` of `Tz::Offset: Offset` with `trait Offset: fmt::Debug`, while serde's
+    // `impl<T: Visitor> Expected for T` has a `fmt` too: rustc takes Debug's, through the bound's supertrait. Not
+    // "the method `fmt` exists for `<Tz as TimeZone>::Offset`, but its trait bounds were not satisfied")
+    let source = "use std::fmt;\npub trait Visitor {\n    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result;\n}\npub trait Expected {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result;\n}\nimpl<T: Visitor> Expected for T {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.expecting(f)\n    }\n}\npub trait Offset: Sized + Clone + fmt::Debug {\n    fn fix(&self) -> i32;\n}\npub trait TimeZone: Sized + Clone {\n    type Offset: Offset;\n}\npub struct Date<Tz: TimeZone> {\n    offset: Tz::Offset,\n}\nimpl<Tz: TimeZone> fmt::Debug for Date<Tz> {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.offset.fmt(f)\n    }\n}\nfn main() {}\n";
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
