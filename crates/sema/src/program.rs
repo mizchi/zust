@@ -10318,9 +10318,9 @@ impl Program {
                 _ => None,
             };
             if let Some(value) = value {
-                // A tail block can use the enclosing bindings, including in
-                // assertion arguments that are parsed during evaluation.
-                if let Expr::Block(None, _, block) = strip_parens(value) {
+                // Keep enclosing bindings available to assertion arguments
+                // that are parsed only while evaluating a tail block.
+                if !env.is_empty() && let Expr::Block(None, _, block) = strip_parens(value) {
                     return self.eval_block_in(block, env, depth + 1, function_body, false, types, finish);
                 }
                 let value = subst_consts(value, env);
