@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797027378957,
+  "lastUpdate": 1797027387432,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -364278,6 +364278,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c00b63af811a7b38b87a312bcef3f324dfc994c2"
         },
         "date": 1797026405082,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.125,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90.476,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.485,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bdae4fecf2d1a4494c8ddfda68a548db757fa0a5",
+          "message": "Evaluate scalar tuple patterns in const blocks (#1766)\n\n* Evaluate scalar tuple patterns in const blocks\n\n* Keep character types in constant tuple calls",
+          "timestamp": "2026-12-12T07:04:48+09:00",
+          "tree_id": "88d7f12061360bbf375ec1bdc175548616bb968e",
+          "url": "https://github.com/mizchi/zust/commit/bdae4fecf2d1a4494c8ddfda68a548db757fa0a5"
+        },
+        "date": 1797027386608,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
