@@ -1334,7 +1334,7 @@ impl Inf<'_> {
                         continue;
                     }
                     for (name, ty) in names {
-                        if let Some(assoc) = self.opaque_assoc_var(var, &seg.name, &trait_args, name) {
+                        if let Some(assoc) = self.projection_var(var, &seg.name, &trait_args, name) {
                             let expected = self.ty_var(ty);
                             self.unify(assoc, expected);
                         }
@@ -1357,51 +1357,6 @@ impl Inf<'_> {
             }
             _ => {}
         }
-    }
-
-    /// Keep unresolved receiver arguments rigid while matching the impl, then
-    /// reconnect the selected associated type to their inference variables.
-    fn opaque_assoc_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
-        let root = self.find(var);
-        if tr == "Deref" && trait_args.is_empty() && name == "Target" && !self.prog.user_traits.contains(tr) {
-            match self.shape[root as usize] {
-                Some(Shape::Ref(_, target) | Shape::Bx(target)) => return Some(target),
-                Some(Shape::Known(Ty::Ref(_, target) | Ty::Box(target))) => return Some(self.known(*target)),
-                _ => {}
-            }
-        }
-        let mut params = Vec::new();
-        let receiver = match self.shape[root as usize]? {
-            Shape::Adt(base, start, len) => {
-                // Keep the temporary parameters distinct from parameters in the impl
-                // patterns. An identical symbolic type would bypass pattern binding.
-                let impl_params = self.prog.assocs.iter()
-                    .filter(|a| a.trait_name == tr && a.name == name)
-                    .map(|a| a.ngen)
-                    .max()
-                    .unwrap_or_default();
-                params.resize(impl_params, None);
-                let mut args = Vec::new();
-                for arg in self.adt_vars_of(start, len) {
-                    if self.known_in_full(arg, 0) {
-                        args.push(self.resolve(arg)?);
-                    } else {
-                        let arg = self.find(arg);
-                        let id = params.iter().position(|slot| *slot == Some(arg)).unwrap_or_else(|| {
-                            params.push(Some(arg));
-                            params.len() - 1
-                        });
-                        let id = u8::try_from(id).ok().filter(|&i| i < crate::program::HOLE)?;
-                        args.push(Ty::Param(id));
-                    }
-                }
-                Ty::Struct(self.prog.instantiate(base, args).ok()?)
-            }
-            _ if self.known_in_full(var, 0) => self.resolve(var)?,
-            _ => return None,
-        };
-        let assoc = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name)?;
-        Some(self.known_g(assoc, &mut params))
     }
 
     fn apply(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize) -> u32 {
@@ -6250,11 +6205,11 @@ impl Inf<'_> {
                         let k = if self.prog.has_param(p) { self.known_g(p, &mut pv) } else { self.known(p) };
                         self.unify(a, k);
                     }
+                    self.unify_assoc_bounds(&sig.generics, &mut pv);
                     let ret = self.prog.partial_subst(ret, &sol);
-                    if !self.prog.has_param(ret) {
-                        return self.known(ret);
-                    }
-                    return self.known_g(ret, &mut pv);
+                    let result = self.known_g(ret, &mut pv);
+                    self.late_bounds(d, pv);
+                    return result;
                 }
             }
         }

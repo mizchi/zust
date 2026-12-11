@@ -938,6 +938,55 @@ impl Solver<'_> {
             self.unify(v, f);
         }
     }
+    /// Keep unresolved receiver arguments rigid while matching the impl, then
+    /// reconnect the selected associated type to their inference variables.
+    pub(crate) fn projection_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
+        let root = self.find(var);
+        if tr == "Deref" && trait_args.is_empty() && name == "Target" && !self.prog.user_traits.contains(tr) {
+            match self.shape[root as usize] {
+                Some(Shape::Ref(_, target) | Shape::Bx(target)) => return Some(target),
+                Some(Shape::Known(Ty::Ref(_, target) | Ty::Box(target))) => return Some(self.known(*target)),
+                _ => {}
+            }
+        }
+        let mut params = Vec::new();
+        let receiver = match self.shape[root as usize]? {
+            Shape::Adt(base, start, len) => {
+                // Keep the temporary parameters distinct from parameters in the impl
+                // patterns. An identical symbolic type would bypass pattern binding.
+                let impl_params = self.prog.assocs.iter()
+                    .filter(|a| a.trait_name == tr && a.name == name)
+                    .map(|a| a.ngen)
+                    .max()
+                    .unwrap_or_default();
+                params.resize(impl_params, None);
+                let mut args = Vec::new();
+                for arg in self.adt_vars_of(start, len) {
+                    if self.known_in_full(arg, 0) {
+                        args.push(self.resolve(arg)?);
+                    } else {
+                        let arg = self.find(arg);
+                        let id = params.iter().position(|slot| *slot == Some(arg)).unwrap_or_else(|| {
+                            params.push(Some(arg));
+                            params.len() - 1
+                        });
+                        let id = u8::try_from(id).ok().filter(|&i| i < crate::program::HOLE)?;
+                        args.push(Ty::Param(id));
+                    }
+                }
+                Ty::Struct(self.prog.instantiate(base, args).ok()?)
+            }
+            _ if self.known_in_full(var, 0) => self.resolve(var)?,
+            Shape::Arr(..) if trait_args.is_empty() => {
+                let qualified = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
+                return self.assoc_var(var, &qualified);
+            }
+            _ => return None,
+        };
+        let assoc = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name)?;
+        Some(self.known_g(assoc, &mut params))
+    }
+
     /// 型変数 v の関連型 name の型変数 (`Range<?T>` の Item → ?T、`Filter<I, P>` の Item → I の Item)
     pub fn assoc_var(&mut self, v: u32, name: &str) -> Option<u32> {
         self.assoc_var_at(v, name, 0)
@@ -1188,26 +1237,32 @@ impl Solver<'_> {
                     }
                 }
                 let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
-                if self.prog.tdb.user.contains(tr) && self.known_in_full(v, 0)
-                    && let Some(subject) = self.resolve(v)
-                    && !self.prog.holds_placeholder(subject, 0) && !matches!(subject, Ty::Dyn(_))
-                    && self.prog.callable_sig(subject).is_none()
-                {
-                    let Some((_, arguments)) = crate::ast_summary::bound_args(b) else { continue };
-                    let Some(args) = arguments.iter().map(|argument| {
-                        let written = self.prog.resolve_g(argument, &names).ok()?;
-                        let variable = self.known_g(written, pv);
-                        self.known_in_full(variable, 0).then(|| self.resolve(variable)).flatten()
-                    }).collect::<Option<Vec<_>>>() else { continue };
-                    for (member, wanted) in crate::ast_summary::assoc_bindings(b) {
-                        let Ok(wanted) = self.prog.resolve_g(&wanted, &names) else { continue };
-                        if let Some(value) = self.prog.tdb.infer_binding(self.prog, subject, tr, &member, &args) {
-                            let bound = self.known_g(wanted, pv);
-                            let value = self.known(value);
-                            self.unify(bound, value);
+                if self.prog.tdb.user.contains(tr) {
+                    let complete = self.known_in_full(v, 0);
+                    let subject = complete.then(|| self.resolve(v)).flatten().filter(|&ty| {
+                        !self.prog.holds_placeholder(ty, 0) && !matches!(ty, Ty::Dyn(_))
+                            && self.prog.callable_sig(ty).is_none()
+                    });
+                    if !complete || subject.is_some() {
+                        let Some((_, arguments)) = crate::ast_summary::bound_args(b) else { continue };
+                        let Some(args) = arguments.iter().map(|argument| {
+                            let written = self.prog.resolve_g(argument, &names).ok()?;
+                            let variable = self.known_g(written, pv);
+                            self.known_in_full(variable, 0).then(|| self.resolve(variable)).flatten()
+                        }).collect::<Option<Vec<_>>>() else { continue };
+                        for (member, wanted) in crate::ast_summary::assoc_bindings(b) {
+                            let Ok(wanted) = self.prog.resolve_g(&wanted, &names) else { continue };
+                            let actual = match subject {
+                                Some(ty) => self.prog.tdb.infer_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
+                                None => self.projection_var(v, tr, &args, &member),
+                            };
+                            if let Some(actual) = actual {
+                                let bound = self.known_g(wanted, pv);
+                                self.unify(bound, actual);
+                            }
                         }
+                        continue;
                     }
-                    continue;
                 }
                 // (a number's own arithmetic, `T: Add<Output = U>` given f32: its Output is the number, which the
                 // program writes no impl of (taffy's `Rect::horizontal_axis_sum`))
