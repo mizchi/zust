@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797028695485,
+  "lastUpdate": 1797028702836,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -440508,6 +440508,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3db8a06e4d9ec140aa9e878899c800dea7f21f59"
         },
         "date": 1797028164058,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6426,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4a8de63d309cf668cc11ca824a3a90124d45a68d",
+          "message": "Preserve local bindings in constant tail blocks (#1767)\n\n* Preserve local bindings in constant tail blocks\n\n* Skip scoped tail evaluation without bindings\n\n* Walk nested constant tail blocks without recursion",
+          "timestamp": "2026-12-12T07:17:34+09:00",
+          "tree_id": "e4b2405fa067d963c514113dc208f63ef2fffab0",
+          "url": "https://github.com/mizchi/zust/commit/4a8de63d309cf668cc11ca824a3a90124d45a68d"
+        },
+        "date": 1797028701962,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
