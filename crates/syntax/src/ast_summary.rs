@@ -4850,11 +4850,11 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
     // (or an impl whose header requires `'d: 'a` of its lifetimes: a projection that selects it requires it of
     // the lifetimes its self type and trait write (nll/normalization-bounds-error.rs), whatever its value)
     let hdr_outlives = ow.regions.as_deref().is_some_and(|r| !r.outlives.is_empty());
-    if !ow.is_trait && (crate::regions::names_lt(t) || hdr_outlives) {
-        let (lts, self_slots) = ow.regions.as_deref().map(|r| (r.lts.clone(), r.self_slots.as_slice())).unwrap_or_default();
+    let (lts, self_slots) = ow.regions.as_deref().map(|r| (r.lts.as_slice(), r.self_slots.as_slice())).unwrap_or_default();
+    if !ow.is_trait && (crate::regions::names_lt(t) || hdr_outlives || (!self_slots.is_empty() && names_self(t, 0))) {
         {
             let tps: Vec<&str> = ow.generics.iter().map(|g| g.0.as_str()).collect();
-            let mut s = crate::regions::Slots { lts, tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+            let mut s = crate::regions::Slots { lts: lts.to_vec(), tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
             let mut v = vec![];
             s.slots(t, false, &mut v);
             // (a value the codes do not follow (`<() as Base>::Out`) keeps the header's outlives all the same:
