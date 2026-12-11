@@ -270,6 +270,7 @@ thread_local! {
 /// The aliases inside one another whose names are not kept: the chains programs write end well before it, so they pay
 /// a count and no more
 const ALIAS_UNNAMED: u32 = 64;
+const CONST_RECORD_LAYOUT_PENDING: &str = "constant record layout is pending";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AliasExpansionStage {
@@ -1133,6 +1134,7 @@ pub struct Program {
     const_callable_obligations: CloneMutex<FxSet<ConstCallableObligation>>,
     const_callable_traits_ready: bool,
     early_const_fn_items: FxMap<String, SigSyn>,
+    early_record_methods: FxMap<String, TySyn>,
     /// Same-named fns of separate trait impls for one type (`impl From<&str> for P`, `impl From<String> for P`):
     /// the first name → the candidates (later ones are named like `P::from#1`). The caller picks by argument types
     pub overloads: FxMap<String, Vec<u32>>,
@@ -3097,6 +3099,7 @@ impl Program {
             const_callable_obligations: Default::default(),
             const_callable_traits_ready: false,
             early_const_fn_items: Default::default(),
+            early_record_methods: Default::default(),
             overloads: Default::default(),
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
@@ -3249,7 +3252,15 @@ impl Program {
                 // evaluator reads paths (zmij's `const fn splat32(x: u32) -> u128 { Self::splat64(..) }`))
                 let body = n.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
                 let inherent = sm.fns.iter().find(|(name, sig)| name == n && sig.impl_trait.is_none())
-                    .and_then(|(_, sig)| sig.self_ty.as_ref().filter(|ty| matches!(ty, TySyn::App(..))).map(|ty| (sig, ty)));
+                    .and_then(|(_, sig)| sig.self_ty.as_ref().map(|ty| (sig, ty)));
+                if let Some((sig, owner @ TySyn::Named(_))) = inherent
+                    && sig.has_self && !sig.is_unsafe && sig.generics.is_empty()
+                    && matches!(sig.params.as_slice(), [parameter] if parameter == owner)
+                    && matches!(sig.ret, TySyn::Named(_) | TySyn::Prim(_) | TySyn::Tuple(_))
+                {
+                    p.early_record_methods.insert(n.clone(), sig.ret.clone());
+                }
+                let inherent = inherent.filter(|(_, ty)| matches!(ty, TySyn::App(..)));
                 if let Some((_, sig)) = sm.fns.iter().find(|(name, sig)| name == n
                     && sig.self_ty.is_none() && sig.generics.is_empty() && !sig.is_unsafe && matches!(&sig.ret, TySyn::Tuple(_)))
                 {
@@ -3862,9 +3873,9 @@ impl Program {
         let mut held = HeldMemo::default();
         // (an enum whose discriminant names a variant of an enum laid out later, `None = ffi::MZ_NO_FLUSH as isize`
         // with `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress), or a type that
-        // holds such an enum, generic or not: tried again after the others, while that helps. The type, and each it was
-        // laying out on the way, is tried from scratch; what was settled stays)
-        let late = |e: &String| e.contains("unsupported path in constant");
+        // holds such an enum, generic or not, may need a later layout. So may a const method that reads record fields.
+        // Retry those layouts after the others, while that helps. The type and each unfinished dependency start over.)
+        let late = |e: &String| e.contains("unsupported path in constant") || e.contains(CONST_RECORD_LAYOUT_PENDING);
         let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
@@ -9972,6 +9983,73 @@ impl Program {
         })
     }
 
+    fn early_record_method(&self, receiver: &crate::parse::Expr, method: &str, depth: u32) -> Option<(u32, &str, Ty)> {
+        if self.early_record_methods.is_empty() || depth > 64 {
+            return None;
+        }
+        let Ty::Struct(owner) = self.early_record_receiver_ty(receiver, depth + 1)? else { return None };
+        let definition = &self.structs[owner as usize];
+        if definition.is_enum || !definition.generics.is_empty() {
+            return None;
+        }
+        let name = format!("{}::{method}", definition.name);
+        let result = self.resolve(self.early_record_methods.get(&name)?).ok()?;
+        let (_, body) = self.const_fns.get(&name)?;
+        Some((owner, body, result))
+    }
+
+    fn early_record_receiver_ty(&self, receiver: &crate::parse::Expr, depth: u32) -> Option<Ty> {
+        use crate::parse::Expr;
+        if depth > 64 {
+            return None;
+        }
+        match strip_parens(receiver) {
+            Expr::MethodCall(receiver, method, types, args, _) if types.is_empty() && args.is_empty() => {
+                self.early_record_method(receiver, method, depth + 1).map(|(_, _, ty)| ty)
+            }
+            Expr::Field(record, name, _) => {
+                let Ty::Struct(owner) = self.early_record_receiver_ty(record, depth + 1)? else { return None };
+                self.field(owner, name).map(|(ty, _)| ty)
+            }
+            Expr::Path(None, path) => {
+                let index = crate::ast_consteval::assoc_const(self, path).map(|(index, _)| index).or_else(|| {
+                    let [name] = path.segs.as_slice() else { return None };
+                    if path.global || !name.args.is_empty() { return None; }
+                    self.const_index.get(&name.name).copied()
+                })?;
+                let constant = &self.consts[index as usize];
+                if constant.stat.is_some() { return None; }
+                if constant.ty == Ty::Unit {
+                    self.resolve(self.early_syn.get(&index)?).ok()
+                } else {
+                    Some(constant.ty)
+                }
+            }
+            other => self.const_ty_of(other),
+        }
+    }
+
+    fn eval_early_record_method<T>(
+        &self, owner: u32, receiver: &crate::parse::Expr, body: &str, depth: u32, at: crate::parse::Pos,
+        finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+    ) -> R<T> {
+        use crate::parse::Expr;
+        if !self.structs[owner as usize].laid {
+            return Err(CONST_RECORD_LAYOUT_PENDING.into());
+        }
+        let receiver = if let Expr::Path(None, path) = strip_parens(receiver)
+            && let Some((index, name)) = crate::ast_consteval::assoc_const(self, path)
+        {
+            self.const_record_value(&self.const_initializer(name, &self.consts[index as usize].expr)?, depth + 1)?
+        } else {
+            self.const_record_value(receiver, depth + 1)?
+        };
+        let Expr::Block(_, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+        let mut bindings = vec![("self".into(), 0, None, Some(receiver))];
+        self.eval_block_with(&block, &mut bindings, depth + 1, None, true, None, finish)
+            .map_err(|error| placed_at(unplaced(error), at))
+    }
+
     /// The part `pick` takes from the value of the constant expression b (through `&`, `*`, parentheses and other
     /// consts), and whether it is another constant's (parsed from that constant's text)
     fn const_part<T>(&self, b: &crate::parse::Expr, depth: u32, pick: &dyn Fn(&crate::parse::Expr) -> Option<T>) -> R<(T, bool)> {
@@ -9993,6 +10071,15 @@ impl Program {
             Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, None, |tail| {
                 self.const_part(tail, depth + 1, pick)
             }),
+            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
+                && let Some((owner, body, Ty::Struct(result))) = self.early_record_method(receiver, method, depth + 1)
+                && !self.is_tuple(result) && !self.structs[result as usize].is_enum =>
+            {
+                let record = self.eval_early_record_method(owner, receiver, body, depth + 1, span.start, |tail| {
+                    self.const_record_value(tail, depth + 1)
+                })?;
+                self.const_part(&record, depth + 1, pick).map(|(part, _)| (part, true))
+            }
             Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
                 && let Some(result) = crate::ast_consteval::const_tuple_constructor(self, path, args, None, depth + 1) =>
             {
@@ -10184,6 +10271,9 @@ impl Program {
         use crate::parse::Expr;
         let mut record = self.const_record_initializer(expr, depth)?;
         let Some(Ty::Struct(sid)) = self.const_ty_of(&record) else { return Err("unsupported constant record".into()) };
+        if !self.structs[self.base_of(sid) as usize].laid {
+            return Err(CONST_RECORD_LAYOUT_PENDING.into());
+        }
         let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
         for (name, field) in fields {
             let (ty, _) = self.field(sid, name).ok_or("unsupported constant record field")?;
@@ -10801,6 +10891,16 @@ impl Program {
                     return Err("mismatched tuple type in constant".into());
                 }
                 self.eval_const_tuple_in(&value, Some(result), depth + 1, types)
+            }
+            Expr::MethodCall(receiver, method, generics, args, span) if generics.is_empty() && args.is_empty()
+                && let Some((owner, body, result)) = self.early_record_method(receiver, method, depth + 1) =>
+            {
+                if shape.is_some_and(|expected| expected != result) {
+                    return Err("mismatched tuple type in constant".into());
+                }
+                self.eval_early_record_method(owner, receiver, body, depth + 1, span.start, |tail| {
+                    self.eval_const_tuple_in(tail, Some(result), depth + 1, None)
+                })
             }
             _ => Err("unsupported tuple expression in constant".into()),
         }
@@ -12987,6 +13087,15 @@ impl Program {
             {
                 let (value, ty) = result?;
                 self.eval_t(&value, depth + 1, It::of_ty(ty))
+            }
+            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
+                && let Some((owner, body, ty)) = self.early_record_method(receiver, method, depth + 1)
+                && let Some(kind) = It::of_ty(ty).or_else(|| (ty == Ty::Bool).then_some(It::BOOL)) =>
+            {
+                let (value, _) = self.eval_early_record_method(owner, receiver, body, depth + 1, span.start, |tail| {
+                    self.eval_t(tail, depth + 1, Some(kind))
+                })?;
+                Ok((kind.wrap(value), Some(kind)))
             }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
