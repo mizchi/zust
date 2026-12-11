@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797007266197,
+  "lastUpdate": 1797007275053,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -430491,6 +430491,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e460fc5144c886ae755ed1e2686d0c873379634e"
         },
         "date": 1797006544661,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6413,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5d89130a37eb0c9a80e35c75be3fe3af4a95247a",
+          "message": "Select associated functions from non-generic trait bounds (#1723)\n\n* Select associated functions from non-generic trait bounds\n\n* Preserve default method dispatch for Self\n\n* Register expected output for the regression fixture",
+          "timestamp": "2026-12-12T01:31:36+09:00",
+          "tree_id": "d09edaa6016db9257ae29459355dabf6fb80d4e3",
+          "url": "https://github.com/mizchi/zust/commit/5d89130a37eb0c9a80e35c75be3fe3af4a95247a"
+        },
+        "date": 1797007273875,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
