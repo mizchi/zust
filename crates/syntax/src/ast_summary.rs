@@ -5310,9 +5310,9 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             && matches!(&ow.self_ty, TySyn::Named(_) | TySyn::App(..));
         let value_method = sig.has_self && sig.params.first() == Some(&ow.self_ty);
         // The static's type supplies the fields of a constructor of the generic owner.
-        let generic_constructor = !sig.has_self && sig.ret == ow.self_ty
-            && matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
-                && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
+        let generic_owner = matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
+            && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
+        let generic_constructor = generic_owner && !sig.has_self && sig.ret == ow.self_ty;
         let const_generic_result = match &sig.ret {
             TySyn::App(ret, _) => !sig.is_unsafe && matches!(ret.as_str(), "Option" | "Result"),
             TySyn::Array(..) => true,
@@ -5323,6 +5323,15 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         let returns_array = matches!(&sig.ret, TySyn::Array(..))
             || matches!(&sig.ret, TySyn::Ref(false, result) if matches!(&**result, TySyn::Array(..)));
         let array_view = returns_array && matches!(sig.params.as_slice(), [TySyn::Ref(false, owner)] if **owner == ow.self_ty);
+        if sig.is_const && !sig.is_unsafe && sig.has_self && sig.preds.is_empty()
+            && !ow.generics.is_empty() && sig.generics.len() == ow.generics.len()
+            && generic_owner
+            && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound.starts_with(CONST_GENERIC)))
+            && (matches!(sig.params.as_slice(), [param] if param == &ow.self_ty)
+                || matches!(sig.params.as_slice(), [TySyn::Ref(false, param)] if **param == ow.self_ty))
+        {
+            note_const_fn(item, sm, fs, &format!("{name}#const-record-method"), true);
+        }
         let const_generic_method = bool_method || array_view
             || value_method && sig.params.len() == 1 && sig.ret == ow.self_ty;
         if sig.is_const && generic_constructor && sig.preds.is_empty()

@@ -467,6 +467,20 @@ pub struct GenericConst {
     pub(crate) constructor: Option<u32>,
 }
 
+#[derive(Clone)]
+struct EarlyGenericRecordMethod {
+    result: TySyn,
+    parameters: Vec<(String, Option<It>)>,
+    body: String,
+}
+
+struct EarlyRecordMethod<'a> {
+    owner: u32,
+    body: &'a str,
+    result: Ty,
+    generics: Option<(&'a EarlyGenericRecordMethod, TyEnv)>,
+}
+
 /// The impl block of an associated const of a group (Program::const_groups)
 #[derive(Clone, Debug)]
 pub struct ConstImpl {
@@ -1143,6 +1157,7 @@ pub struct Program {
     const_callable_traits_ready: bool,
     early_const_fn_items: FxMap<String, SigSyn>,
     early_record_methods: FxMap<String, TySyn>,
+    early_generic_record_methods: FxMap<String, EarlyGenericRecordMethod>,
     /// Same-named fns of separate trait impls for one type (`impl From<&str> for P`, `impl From<String> for P`):
     /// the first name → the candidates (later ones are named like `P::from#1`). The caller picks by argument types
     pub overloads: FxMap<String, Vec<u32>>,
@@ -3109,6 +3124,7 @@ impl Program {
             const_callable_traits_ready: false,
             early_const_fn_items: Default::default(),
             early_record_methods: Default::default(),
+            early_generic_record_methods: Default::default(),
             overloads: Default::default(),
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
@@ -3221,6 +3237,19 @@ impl Program {
                         let member = name.rsplit("::").next().unwrap_or(name);
                         p.const_unit_fns.entry(member.to_string()).or_default()
                             .push(UnitConstFn { sig: sig.clone(), body, line: items[si].line });
+                    }
+                    continue;
+                }
+                if let Some(name) = n.strip_suffix("#const-record-method") {
+                    if let Some((_, signature)) = sm.fns.iter().find(|(function, _)| function == name) {
+                        let body = name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
+                        p.early_generic_record_methods.insert(name.to_string(), EarlyGenericRecordMethod {
+                            result: signature.ret.clone(),
+                            parameters: signature.generics.iter().map(|(name, bounds)| {
+                                (name.clone(), declared_const_param(bounds).and_then(It::of_name))
+                            }).collect(),
+                            body,
+                        });
                     }
                     continue;
                 }
@@ -10001,19 +10030,31 @@ impl Program {
         })
     }
 
-    fn early_record_method(&self, receiver: &crate::parse::Expr, method: &str, depth: u32) -> Option<(u32, &str, Ty)> {
-        if self.early_record_methods.is_empty() || depth > 64 {
+    fn early_record_method(&self, receiver: &crate::parse::Expr, method: &str, depth: u32) -> Option<EarlyRecordMethod<'_>> {
+        if depth > 64 || (self.early_record_methods.is_empty() && self.early_generic_record_methods.is_empty()) {
             return None;
         }
-        let Ty::Struct(owner) = self.early_record_receiver_ty(receiver, depth + 1)? else { return None };
-        let definition = &self.structs[owner as usize];
-        if definition.is_enum || !definition.generics.is_empty() {
+        let ty @ Ty::Struct(owner) = self.early_record_receiver_ty(receiver, depth + 1)? else { return None };
+        let base = self.base_of(owner);
+        let definition = &self.structs[base as usize];
+        if definition.is_enum {
             return None;
         }
         let name = format!("{}::{method}", definition.name);
-        let result = self.resolve(self.early_record_methods.get(&name)?).ok()?;
-        let (_, body) = self.const_fns.get(&name)?;
-        Some((owner, body, result))
+        if definition.generics.is_empty() {
+            let result = self.resolve(self.early_record_methods.get(&name)?).ok()?;
+            let (_, body) = self.const_fns.get(&name)?;
+            return Some(EarlyRecordMethod { owner, body, result, generics: None });
+        }
+        let declaration = self.early_generic_record_methods.get(&name)?;
+        let args = &self.structs[owner as usize].args;
+        if self.has_param(ty) || args.len() != declaration.parameters.len() {
+            return None;
+        }
+        let params = declaration.parameters.iter().zip(args).map(|((name, _), &ty)| (name.clone(), ty)).collect();
+        let env = TyEnv { self_sid: Some(base), self_ty: Some(ty), params };
+        let result = self.resolve_env(&declaration.result, &env).ok()?;
+        Some(EarlyRecordMethod { owner, body: &declaration.body, result, generics: Some((declaration, env)) })
     }
 
     fn early_record_receiver_ty(&self, receiver: &crate::parse::Expr, depth: u32) -> Option<Ty> {
@@ -10023,13 +10064,26 @@ impl Program {
         }
         match strip_parens(receiver) {
             Expr::MethodCall(receiver, method, types, args, _) if types.is_empty() && args.is_empty() => {
-                self.early_record_method(receiver, method, depth + 1).map(|(_, _, ty)| ty)
+                self.early_record_method(receiver, method, depth + 1).map(|call| call.result)
             }
             Expr::Field(record, name, _) => {
                 let Ty::Struct(owner) = self.early_record_receiver_ty(record, depth + 1)? else { return None };
-                self.field(owner, name).map(|(ty, _)| ty)
+                self.field(owner, name).map(|(ty, _)| ty).or_else(|| {
+                    let instance = &self.structs[owner as usize];
+                    let (ty, _) = self.field(instance.base?, name)?;
+                    Some(self.subst(ty, &instance.args))
+                })
             }
             Expr::Path(None, path) => {
+                if !self.early_record_consts.is_empty() && let [owner, member] = path.segs.as_slice()
+                    && !path.global && member.args.is_empty()
+                {
+                    let base = self.alias_base(&owner.name);
+                    let name = format!("{}::{}", base.as_deref().unwrap_or(&owner.name), member.name);
+                    if self.const_index.get(&name).is_some_and(|index| self.early_record_consts.contains_key(index)) {
+                        return self.path_self(path, &TyEnv::default());
+                    }
+                }
                 let index = crate::ast_consteval::assoc_const(self, path).map(|(index, _)| index).or_else(|| {
                     let [name] = path.segs.as_slice() else { return None };
                     if path.global || !name.args.is_empty() { return None; }
@@ -10048,11 +10102,11 @@ impl Program {
     }
 
     fn eval_early_record_method<T>(
-        &self, owner: u32, receiver: &crate::parse::Expr, body: &str, depth: u32, at: crate::parse::Pos,
+        &self, receiver: &crate::parse::Expr, call: EarlyRecordMethod<'_>, depth: u32, at: crate::parse::Pos,
         finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         use crate::parse::Expr;
-        if !self.structs[owner as usize].laid {
+        if !self.structs[self.base_of(call.owner) as usize].laid {
             return Err(CONST_RECORD_LAYOUT_PENDING.into());
         }
         let receiver = if let Expr::Path(None, path) = strip_parens(receiver)
@@ -10062,9 +10116,17 @@ impl Program {
         } else {
             self.const_record_value(receiver, depth + 1)?
         };
-        let Expr::Block(_, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+        let Expr::Block(_, _, block) = crate::parse::parse_expr(call.body)? else { return Err("unsupported const fn".into()) };
         let mut bindings = vec![("self".into(), 0, None, Some(receiver))];
-        self.eval_block_with(&block, &mut bindings, depth + 1, None, true, None, finish)
+        if let Some((declaration, env)) = &call.generics {
+            for ((name, kind), (_, argument)) in declaration.parameters.iter().zip(&env.params) {
+                if let Some(kind) = *kind {
+                    let bits = argument.const_argument_bits().ok_or("unresolved constant method parameter")?;
+                    bindings.push((name.clone(), kind.wrap(bits as i128), Some(kind), None));
+                }
+            }
+        }
+        self.eval_block_with(&block, &mut bindings, depth + 1, None, true, call.generics.as_ref().map(|(_, env)| env), finish)
             .map_err(|error| placed_at(unplaced(error), at))
     }
 
@@ -10090,10 +10152,10 @@ impl Program {
                 self.const_part(tail, depth + 1, pick)
             }),
             Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
-                && let Some((owner, body, Ty::Struct(result))) = self.early_record_method(receiver, method, depth + 1)
+                && let Some(call @ EarlyRecordMethod { result: Ty::Struct(result), .. }) = self.early_record_method(receiver, method, depth + 1)
                 && !self.is_tuple(result) && !self.structs[result as usize].is_enum =>
             {
-                let record = self.eval_early_record_method(owner, receiver, body, depth + 1, span.start, |tail| {
+                let record = self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
                     self.const_record_value(tail, depth + 1)
                 })?;
                 self.const_part(&record, depth + 1, pick).map(|(part, _)| (part, true))
@@ -11047,12 +11109,13 @@ impl Program {
                 self.eval_const_tuple_in(&value, Some(result), depth + 1, types)
             }
             Expr::MethodCall(receiver, method, generics, args, span) if generics.is_empty() && args.is_empty()
-                && let Some((owner, body, result)) = self.early_record_method(receiver, method, depth + 1) =>
+                && let Some(call) = self.early_record_method(receiver, method, depth + 1) =>
             {
+                let result = call.result;
                 if shape.is_some_and(|expected| expected != result) {
                     return Err("mismatched tuple type in constant".into());
                 }
-                self.eval_early_record_method(owner, receiver, body, depth + 1, span.start, |tail| {
+                self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
                     self.eval_const_tuple_in(tail, Some(result), depth + 1, None)
                 })
             }
@@ -12857,6 +12920,18 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
+                if op == "*"
+                    && let Expr::MethodCall(receiver, method, types, args, span) = strip_parens(x)
+                    && types.is_empty() && args.is_empty()
+                    && let Some(call @ EarlyRecordMethod { result: Ty::Ref(false, pointee), .. }) =
+                        self.early_record_method(receiver, method, depth + 1)
+                    && let Some(kind) = It::of_ty(*pointee)
+                {
+                    return self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
+                        let Expr::Ref(false, value) = strip_parens(tail) else { return Err("unsupported constant reference result".into()) };
+                        self.eval_t(value, depth + 1, Some(kind))
+                    });
+                }
                 if op == "*" && env.is_some() {
                     match strip_parens(x) {
                         Expr::Ref(false, inner) => return eval(inner, depth + 1, want),
@@ -13243,10 +13318,10 @@ impl Program {
                 self.eval_t(&value, depth + 1, It::of_ty(ty))
             }
             Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
-                && let Some((owner, body, ty)) = self.early_record_method(receiver, method, depth + 1)
+                && let Some(call @ EarlyRecordMethod { result: ty, .. }) = self.early_record_method(receiver, method, depth + 1)
                 && let Some(kind) = It::of_ty(ty).or_else(|| (ty == Ty::Bool).then_some(It::BOOL)) =>
             {
-                let (value, _) = self.eval_early_record_method(owner, receiver, body, depth + 1, span.start, |tail| {
+                let (value, _) = self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
                     self.eval_t(tail, depth + 1, Some(kind))
                 })?;
                 Ok((kind.wrap(value), Some(kind)))
