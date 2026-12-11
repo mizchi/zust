@@ -2122,6 +2122,15 @@ impl Cx<'_> {
                 }
             },
         };
+        let def = &self.prog.structs[inst as usize];
+        let variant = match vi {
+            Some(vi) => match def.variants.get(vi) {
+                Some(variant) => Some(variant),
+                // Unresolved associated types can leave a generic instance without variants.
+                None => return err(span, format!("cannot determine the layout of `{}`", def.name)),
+            },
+            None => None,
+        };
         let t = Ty::Struct(inst);
         // Even a fieldless constructor has to obey the enum's generic parameter bounds.
         // A struct constructor also needs storage for a sized value before any coercion.
@@ -2136,13 +2145,13 @@ impl Cx<'_> {
             Some(d) if t == self.ret => d,
             _ => self.temp_fresh(t),
         };
-        let fields = fields_of(self, inst);
-        if let Some(vi) = vi {
-            let sd = &self.prog.structs[inst as usize];
-            let (tag, discr) = (sd.tag, sd.variants[vi].discr);
-            let tv = self.b.ins().iconst(clif_ty(tag).unwrap(), discr);
+        let fields = if let Some(variant) = variant {
+            let tv = self.b.ins().iconst(clif_ty(def.tag).unwrap(), variant.discr);
             self.b.ins().store(mf(), tv, a, 0);
-        }
+            &variant.fields
+        } else {
+            &def.fields
+        };
         for (fi, v, vt, sp) in vals {
             // (a type whose fields are not known (of a placeholder's associated type): an error, not a panic)
             let Some(&(_, fty, off)) = fields.get(fi) else {
