@@ -5080,6 +5080,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     let mut self_outlives = vec![];
     let mut sup = vec![];
     let mut auto_supers = vec![];
+    let mut sized_super = None;
     // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
     // is the same)
     let mut msup = vec![];
@@ -5096,6 +5097,19 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
                 && !auto_supers.iter().any(|existing| existing == name)
             {
                 auto_supers.push(name.to_string());
+            }
+            if p.segs.last().is_some_and(|s| s.name == "Sized" && s.args.is_empty()) {
+                // The marker participates in Sized queries, separately from method lookup.
+                let marker = match p.segs.as_slice() {
+                    [_] if !p.global => Some("Sized"),
+                    [root, module, _] if matches!(root.name.as_str(), "core" | "std") && module.name == "marker" => {
+                        Some("core::marker::Sized")
+                    }
+                    _ => None,
+                };
+                if marker.is_some() && sized_super != Some("core::marker::Sized") {
+                    sized_super = marker;
+                }
             }
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
             if matches!(p.segs.last().map(|s| s.name.as_str()), Some("Copy" | "Clone")) && from_where {
@@ -5178,6 +5192,9 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }
     if !auto_supers.is_empty() {
         sm.trait_generics.push(("#auto_supers".to_string(), auto_supers));
+    }
+    if let Some(marker) = sized_super {
+        sm.trait_generics.push(("#sized_super".to_string(), vec![marker.to_string()]));
     }
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));
