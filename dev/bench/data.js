@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796978984533,
+  "lastUpdate": 1796978992167,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -354454,6 +354454,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/574163a7d75793f1cb79afc6fa1787df051b4ada"
         },
         "date": 1796962615554,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 92.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 88.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.97,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.833,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 95.433,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2ef4fd13912f6010225cdf6ecb6d4d3940416319",
+          "message": "prep skeleton: a raw pointer's const is no const item (ZUSTC_RMETA with syn) (#1715)\n\n* prep skeleton: a raw pointer's const is no const item\n\nskeleton() took the `const` of `*const Entry` in a signature (syn's\nCursor::create) for a const item, and blanked from the next `=` (a\n`while let` in the body) to the chunk's end, braces included. A\ndependent's reduced source (ZUSTC_RMETA's prep_reusing, and prep_inc)\nthen did not balance, the modules' flattening gave up, and every crate\ndepending on syn failed with \"unsupported item\" — the serde_derive\nworker too, which fell back to rustc on every build (+8 s per edit on\nthe derive app).\n\nA const generic's `const` (after `<` or `,`) is skipped as well.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* prep skeleton test: a const generic's default, after < and after ,\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T08:38:08Z",
+          "tree_id": "1fe9d201528148d40df7379925cebd3ef4a1ac38",
+          "url": "https://github.com/mizchi/zust/commit/2ef4fd13912f6010225cdf6ecb6d4d3940416319"
+        },
+        "date": 1796978991193,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
