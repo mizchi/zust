@@ -17,12 +17,12 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-11 15:40 UTC on `2468cfc`: 236 of 273 crates build (87.2% of their downloads); 360 errors in 33 packages.
+Survey of 2026-12-11 15:59 UTC on `03e97d9`: 241 of 273 crates build (89.1% of their downloads); 359 errors in 32 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.1% | 3 |
-| 2 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 2.5% | 5 |
+| 2 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.7% | 0 |
 | 3 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
 | 4 | macro `…` is not supported | none yet | 0.6% | 0 |
 | 5 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 0 |
@@ -50,7 +50,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
-No issue yet, the next to file: the size for values of type `…` cannot be known at compilati… (2.5%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.6%); use of moved value: `…` (moved at N:N) (0.4%); cannot infer the return type of this closure; annotate it (`… (0.4%).
+No issue yet, the next to file: the size for values of type `…` cannot be known at compilati… (0.7%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.6%); use of moved value: `…` (moved at N:N) (0.4%); cannot infer the return type of this closure; annotate it (`… (0.4%).
 
 <!-- /crate-priorities -->
 
