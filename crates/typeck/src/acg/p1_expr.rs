@@ -8635,6 +8635,18 @@ impl Cx<'_> {
                     let self_num = ts.name == "Self" && !self.prog.sigs.get(self.root as usize).is_some_and(|s| s.trait_of.is_some());
                     let t = if self_num { self.env.self_ty } else { Ty::prim(&ts.name) };
                     if let Some(t) = t.filter(|t| t.is_int() || t.is_float()) {
+                        if self_num
+                            && self.peek_syn(strip_paren(x)).or_else(|| self.peek(x))
+                                .is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
+                        {
+                            // A concrete Self in a numeric impl uses the same From lookup as its primitive name.
+                            let mut concrete = p.clone();
+                            let name = self.prog.tn(t);
+                            concrete.segs[0].name = name.clone();
+                            concrete.segs[0].text = name;
+                            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, concrete)), cargs.clone()));
+                            return self.expr(call, expected);
+                        }
                         if !self_num && !self.prog.numeric_from_scopes.is_empty() {
                             self.check_numeric_from_path(p)?;
                         }

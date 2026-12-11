@@ -8213,6 +8213,34 @@ fn competing_reference_trait_defaults_are_ambiguous() {
 }
 
 #[test]
+fn primitive_self_uses_numeric_from_conversion() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+trait Convert: Sized {
+    fn convert(high: i64, low: u64) -> Self;
+}
+impl Convert for i128 {
+    fn convert(high: i64, low: u64) -> Self {
+        Some(high).map(|high| Self::from(high) << 64 | Self::from(low)).unwrap()
+    }
+}
+fn main() { assert_eq!(i128::convert(-1, 0), -(1i128 << 64)); }
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let narrows = r#"
+trait Convert { fn convert(value: u16) -> Self; }
+impl Convert for u8 {
+    fn convert(value: u16) -> Self { Self::from(value) }
+}
+fn main() { let _ = u8::convert(10); }
+"#;
+    let diagnostics = check(narrows);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("From<u16>") && d.msg.contains("E0277")), "{diagnostics:?}");
+}
+
+#[test]
 fn competing_numeric_from_uses_the_call_sites_trait_scope() {
     let definition = "mod cast {
         pub trait NumCast: Sized { fn from(arg: u8) -> Option<Self>; }
