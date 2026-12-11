@@ -16,7 +16,27 @@ fn head<const N: usize>(header: Header) -> Result<usize, RangeError> {
     debug_assert_eq!(len, header.length().try_into()?);
     Ok(len)
 }
+
+struct Input(u8);
+trait Parse: Sized {
+    fn parse(input: &Input) -> Result<Self, RangeError>;
+}
+impl Input {
+    fn parse<T: Parse>(&self) -> Result<T, RangeError> { T::parse(self) }
+}
+struct Record { marker: u8, value: u8 }
+impl Parse for Record {
+    fn parse(input: &Input) -> Result<Self, RangeError> {
+        Ok(Record { marker: 0, value: input.0 })
+    }
+}
+fn update(input: Input) -> Result<Record, RangeError> {
+    Ok(Record { marker: 1, ..input.parse()? })
+}
+
 fn main() {
     assert_eq!(head::<3>(Header(Length(1))).ok(), Some(1));
     assert!(head::<3>(Header(Length(5))).is_err());
+    let record = update(Input(7)).ok().unwrap();
+    assert_eq!((record.marker, record.value), (1, 7));
 }

@@ -2606,30 +2606,34 @@ impl Cx<'_> {
         }
         let Ty::Struct(ret) = self.ret else { return None };
         let base = self.prog.base_of(ret);
-        let callback = args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic()));
-        let inferred_method = match operand {
+        let method = match operand {
             Expr::MethodCall(_, name, generics, _, _) if output.is_some() && args.is_empty() && generics.is_empty() => {
-                self.prog.fns_named(name).is_some_and(|methods| methods.iter().any(|&method| {
-                    let sig = &self.prog.sigs[method as usize];
-                    sig.has_self && sig.is_generic()
-                        && matches!(sig.ret, Ty::Struct(result) if self.prog.base_of(result) == base
-                            && self.prog.structs[result as usize].args.first().is_some_and(|&ty| self.prog.has_param(ty)))
-                }))
+                Some(name)
             }
-            _ => false,
+            _ => None,
         };
-        if !callback && !inferred_method {
+        if method.is_none() && !args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic())) {
             return None;
         }
         let family = self.std_struct_name(ret);
         // Inference can resolve the operand's error through a unique `From`
-        // impl. Keep that source type when lowering the generic callback.
-        if family == "Result"
-            && let Some(ty @ Ty::Struct(id)) = inferred
-            && self.prog.base_of(id) == base
-            && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
-            && output.is_none_or(|want| self.prog.structs[id as usize].args.first() == Some(&want))
-        {
+        // impl. Keep that source type when lowering a generic call.
+        let resolved = inferred.filter(|&ty| {
+            matches!(ty, Ty::Struct(id) if self.prog.base_of(id) == base
+                && output.is_none_or(|want| self.prog.structs[id as usize].args.first() == Some(&want))) && known(&ty)
+        });
+        if let Some(name) = method {
+            // A no-argument method may still be inferred by the normal method lookup.
+            // Give it a hint only when inference has resolved the whole operand.
+            let resolved = resolved?;
+            return (matches!(family, "Result" | "Option") && self.prog.fns_named(name).is_some_and(|methods| methods.iter().any(|&method| {
+                let sig = &self.prog.sigs[method as usize];
+                sig.has_self && sig.is_generic()
+                    && matches!(sig.ret, Ty::Struct(result) if self.prog.base_of(result) == base
+                        && self.prog.structs[result as usize].args.first().is_some_and(|&ty| self.prog.has_param(ty)))
+            }))).then_some(resolved);
+        }
+        if family == "Result" && let Some(ty) = resolved {
             return Some(ty);
         }
         let output = output.filter(known)?;
