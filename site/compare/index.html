@@ -168,9 +168,10 @@
 <script>
 (() => {
   const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-  const TOOLS = [['zust', 'zust (zago)'], ['cargo', 'cargo (rustc)'], ['forge', 'forge'], ['blaze', 'blaze']];
+  // (rustc: rustc -C incremental run directly, without cargo, in the blaze comparison; it shares cargo's color)
+  const TOOLS = [['zust', 'zust (zago)'], ['cargo', 'cargo (rustc)'], ['forge', 'forge'], ['blaze', 'blaze'], ['rustc', 'rustc -C incremental']];
   const toolName = (k) => (TOOLS.find((t) => t[0] === k) || [k, k])[1];
-  const color = (k) => css(`--t-${k}`);
+  const color = (k) => css(`--t-${k === 'rustc' ? 'cargo' : k}`);
   const el = (tag, props = {}, ...kids) => {
     const e = document.createElement(tag);
     for (const [k, v] of Object.entries(props)) {
@@ -225,7 +226,7 @@
             ...tools.filter((t) => r.vals[t] != null).map((t) => el('div', {},
               el('span', {style: `display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:${color(t)}`}),
               `${toolName(t)}: ${fmtMs(r.vals[t])}`,
-              t !== 'zust' && z > 0 ? el('span', {className: 'mute'}, `  (${fmtX(r.vals[t] / z)} zust's speed)`) : '')),
+              t !== 'zust' && z > 0 ? el('span', {className: 'mute'}, `  (${fmtX(r.vals[t] / z)} zust's build time)`) : '')),
             r.note ? el('div', {className: 'mute'}, r.note) : '']);
         })
         .on('mouseleave', () => tip.hide());
@@ -251,7 +252,14 @@
       const v = Math.max(-1, Math.min(1, Math.log10(r)));
       return v >= 0 ? d3.interpolateLab(mid, ahead)(v) : d3.interpolateLab(mid, behind)(-v);
     };
-    const ink = (bg) => (d3.lab(bg).l > 58 ? '#161a1d' : '#ffffff');
+    // (the text color with the higher contrast ratio against the cell)
+    const lum = (c) => {
+      const {r, g, b} = d3.rgb(c);
+      const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+    const ink = (bg) => (contrast(bg, '#161a1d') >= contrast(bg, '#ffffff') ? '#161a1d' : '#ffffff');
     // (on a narrow screen the grid keeps its cells readable and scrolls sideways)
     host.style.overflowX = 'auto';
     const svg = d3.select(host).append('svg').attr('width', width).attr('height', H).style('max-width', 'none').attr('role', 'img')
@@ -383,7 +391,7 @@
     table(document.getElementById('apps-table'), ['app', 'scenario', ...tools.map(toolName), 'cargo / zust'],
       apps.flatMap((a) => [...allSc.map((sc) => {
         const z = appTime(byApp[a], 'zust', sc), c = appTime(byApp[a], 'cargo', sc);
-        const rr = c / z;
+        const rr = z > 0 && c > 0 ? c / z : NaN;
         return [a, sc, ...tools.map((t) => cellOf(byApp[a], t, sc)), {v: fmtX(rr), cls: isNaN(rr) ? '' : rr >= 1 ? 'ahead' : 'behind'}];
       }), [a, 'program output', {v: runs(a), cls: 'l', span: tools.length + 1}]]), 2);
 
@@ -416,14 +424,14 @@
     document.getElementById('blaze-note').textContent =
       `${B.version} against zustc and rustc -C incremental on generated programs, ${B.date} (${B.machine}; ${B.source}). ` +
       `blaze's daemon stays up between builds, as it is meant to be used; its cold build also compiles the standard library.`;
-    legend(document.getElementById('blaze-legend'), ['zust', 'cargo', 'blaze']);
+    legend(document.getElementById('blaze-legend'), ['zust', 'rustc', 'blaze']);
     const bp = document.getElementById('blaze-panels');
     bp.replaceChildren();
     const rowsOf = (prog) => B.rows.filter((x) => x.prog === prog);
     for (const [k, name] of [['cold', 'cold'], ['noop', 'no-op'], ['edit', 'edit one function']]) {
       const host = el('div', {className: 'chart dots'});
       bp.append(el('figure', {}, el('figcaption', {}, name), host));
-      dots(host, name, ['gen1000', 'gen5000'].map((p) => ({label: p, vals: Object.fromEntries(rowsOf(p).map((x) => [x.tool === 'rustc' ? 'cargo' : x.tool, x[k]]))})), ['zust', 'cargo', 'blaze']);
+      dots(host, name, ['gen1000', 'gen5000'].map((p) => ({label: p, vals: Object.fromEntries(rowsOf(p).map((x) => [x.tool, x[k]]))})), ['zust', 'rustc', 'blaze']);
     }
     table(document.getElementById('blaze-table'), ['program', 'tool', 'cold', 'no-op', 'edit', 'on disk', 'memory'],
       [...B.rows.map((x) => [x.prog, x.tool === 'rustc' ? 'rustc -C incremental' : x.tool === 'zust' ? 'zustc' : x.tool, fmtMs(x.cold), fmtMs(x.noop), fmtMs(x.edit), x.disk, x.mem]),

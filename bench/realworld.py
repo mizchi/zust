@@ -618,8 +618,11 @@ def main():
         commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
         cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?") \
             if os.path.exists("/proc/cpuinfo") else "?"
-        meta = {"date": time.strftime("%Y-%m-%d", time.gmtime()), "commit": commit,
-                "machine": f"{os.cpu_count()} CPUs, {cpu}.", "versions": {"zust": f"main {commit}", **{t: version(t) for t in tools}}}
+        # (the checkout's commit names the zago measured only when zago is the one built from it, not one $ZAGO chose)
+        built = "ZAGO" not in os.environ
+        meta = {"date": time.strftime("%Y-%m-%d", time.gmtime()), "commit": commit if built else None,
+                "machine": f"{os.cpu_count()} CPUs, {cpu}.",
+                "versions": {"zust": f"main {commit}" if built else f"$ZAGO={ZAGO}", **{t: version(t) for t in tools}}}
         json.dump({"rustc": rustc, "tools": {t: version(t) for t in tools}, "reps": a.reps, "meta": meta, "results": results},
                   open(a.json, "w"), indent=1)
 
