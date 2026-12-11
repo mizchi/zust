@@ -14100,6 +14100,30 @@ impl Program {
             && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
     }
 
+    /// Recover the borrowed type when an open Cow<B> meets its slice or string representation.
+    pub(crate) fn cow_match_args(&self, pattern: u32, value: u32) -> Option<(Ty, Ty)> {
+        let definition = &self.structs[pattern as usize];
+        let [borrowed] = definition.args.as_slice() else { return None };
+        let base = definition.base?;
+        if self.structs[base as usize].name != "__CowSized" || !self.has_param(*borrowed)
+            || self.struct_item.get(base as usize).is_none_or(|&item| item < self.std_items_from)
+        {
+            return None;
+        }
+        let value_base = self.base_of(value);
+        let actual = if self.is_prelude_cow_slice(value_base) {
+            let [element] = self.structs[value as usize].args.as_slice() else { return None };
+            Ty::Slice(intern(*element))
+        } else if self.structs[value_base as usize].name == "__CowStr"
+            && self.struct_item.get(value_base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            Ty::Str
+        } else {
+            return None;
+        };
+        Some((*borrowed, actual))
+    }
+
     pub fn instantiate(&self, mut base: u32, mut args: Vec<Ty>) -> R<u32> {
         // A substituted `Cow<B>` still chooses its representation by the borrowed type.
         // String Cows use `__CowStr`; slice Cows use the prelude's `Cow<T>` over the element type.
@@ -16158,7 +16182,7 @@ impl Program {
                         .iter()
                         .zip(&sb.args)
                         .all(|(&p, &q)| self.match_ty_in(p, q, sol, exact)),
-                    _ => false,
+                    _ => self.cow_match_args(a, b).is_some_and(|(pattern, value)| self.match_ty_in(pattern, value, sol, exact)),
                 }
             }
             // (`dyn A<T>` against `dyn A<i32>`: their type arguments)
