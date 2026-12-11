@@ -291,7 +291,20 @@ impl Cx<'_> {
         }
         let same = match recv_ty {
             Some(rt) => self.peek(recv).map(|t| self.strip_refs(t)) == Some(self.strip_refs(rt)),
-            None => by_ref && first.is_some(),
+            None => first.is_some_and(|first| {
+                if by_ref {
+                    return true;
+                }
+                if !self.prog.sigs[id as usize].has_self || borrowck::pos(first) != borrowck::pos(recv) {
+                    return false;
+                }
+                // A bound can lower the method to a qualified call with an explicit receiver.
+                let hash = crate::ast_infer::expr_hash;
+                let first = strip_paren(first);
+                let receiver = hash(strip_paren(recv));
+                hash(first) == receiver
+                    || matches!(first, Expr::Ref(_, inner) if hash(strip_paren(inner)) == receiver)
+            }),
         };
         if !same {
             return false;
@@ -1795,9 +1808,17 @@ impl Cx<'_> {
             }
         }
         // (E0624: a private fn of the receiver's inherent impl, where the program has such)
-        if self.prog.field_priv.as_deref().is_some_and(|fp| !fp.methods.is_empty()) {
-            if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {
-                self.method_privacy(sid, method, msp.at)?;
+        if self.explicit_trait.is_none()
+            && self.prog.field_priv.as_deref().is_some_and(|fp| !fp.methods.is_empty())
+            && let Some(receiver) = self.peek(recv)
+            && let Ty::Struct(sid) = self.strip_refs(receiver)
+            && let Err(private) = self.method_privacy(sid, method, msp.at)
+        {
+            let wrap = if let Ty::Ref(mutable, _) = receiver { Some(mutable) } else { None };
+            if self.prog.self_method_at(sid, method, wrap).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_none())
+                && self.prog.self_default_method(sid, method).is_none()
+            {
+                return Err(private);
             }
         }
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
@@ -5721,7 +5742,7 @@ impl Cx<'_> {
         }
         match (self.prog.structs[b as usize].name.as_str(), q) {
             ("String", Ty::Str) => Some((mcall(r, "as_str", vec![]), qr)),
-            ("__CowStr" | "Cow" | "__CowSized", _) if crate::traits::standard_borrows(self.prog, base, q) => {
+            ("__CowStr" | "Cow" | "__CowSized" | "__CowOwned", _) if crate::traits::standard_borrows(self.prog, base, q) => {
                 Some((mcall(r, "deref", vec![]), qr))
             }
             ("PathBuf", Ty::Str) => Some((mcall(r, "as_path", vec![]), qr)),
@@ -8703,6 +8724,18 @@ impl Cx<'_> {
         let cands: &Vec<u32> = if self.prog.disambiguate_numeric_from && recv.is_none() && self.prog.number_from_trait(id) == Some(true) {
             std_from = cands.iter().copied().filter(|&c| self.prog.number_from_trait(c) != Some(false)).collect();
             &std_from
+        } else {
+            cands
+        };
+        // A previous receiver probe may have skipped a private inherent method.
+        let accessible;
+        let cands = if self.prog.field_priv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty())
+            && let Some(Ty::Struct(sid)) = recv.map(|ty| self.strip_refs(ty))
+            && let Some((_, member)) = gname.split('#').next().unwrap_or(gname).rsplit_once("::")
+            && self.prog.inherent_method_hidden(sid, member)
+        {
+            accessible = cands.iter().copied().filter(|&id| self.prog.sigs[id as usize].impl_trait.is_some()).collect();
+            &accessible
         } else {
             cands
         };

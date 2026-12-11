@@ -2730,6 +2730,11 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         items.get(usize::try_from(index).map_err(|_| "index out of bounds in constant")?)
                             .ok_or("index out of bounds in constant")?.clone()
                     }
+                    None if !p.global
+                        && prog.const_index.get(&p.segs[0].name).is_some_and(|&index| prog.consts[index as usize].stat != Some(true)) =>
+                    {
+                        Expr::Index(a.clone(), r(k)?, *span)
+                    }
                     _ => return Err("unsupported array constant".to_string()),
                 },
                 Expr::Field(..) => {

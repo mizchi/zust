@@ -9557,6 +9557,59 @@ impl<T: Clone> Cow<[T]> {
     }
 }
 
+// A Cow whose borrowed and owned types have distinct representations.
+pub enum __CowOwned<B: ?Sized, O> {
+    Borrowed(&B),
+    Owned(O),
+}
+
+impl<B: ?Sized, O: Borrow<B>> Deref for __CowOwned<B, O> {
+    type Target = B;
+
+    fn deref(&self) -> &B {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => Borrow::borrow(value),
+        }
+    }
+}
+
+impl<B: ?Sized + ToOwned<Owned = O>, O: Borrow<B>> __CowOwned<B, O> {
+    pub fn to_mut(&mut self) -> &mut O {
+        if let Self::Borrowed(value) = self {
+            *self = Self::Owned(ToOwned::to_owned(*value));
+        }
+        match self {
+            Self::Owned(value) => value,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    pub fn into_owned(self) -> O {
+        match self {
+            Self::Borrowed(value) => ToOwned::to_owned(value),
+            Self::Owned(value) => value,
+        }
+    }
+
+    pub fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(value) => Self::Borrowed(*value),
+            Self::Owned(value) => Self::Owned(ToOwned::to_owned(Borrow::borrow(value))),
+        }
+    }
+}
+
+impl<B: ?Sized, O> __CowOwned<B, O> {
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+}
+
 // For sized types with the standard Clone-based ToOwned, the owned value is a T.
 pub enum __CowSized<T> {
     Borrowed(&T),

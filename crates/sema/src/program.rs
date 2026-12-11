@@ -2452,7 +2452,11 @@ impl Program {
     /// While the result lives, blanket_method goes by the traits in scope at the item of the fn `body` (a closure's is
     /// its fn's). None when no blanket method's name is given twice, where nothing depends on it
     pub fn scope_guard(&self, body: u32) -> Option<ScopeGuard> {
-        if self.hoisted_traits.is_empty() && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty())) && self.own_src.is_empty() {
+        if self.hoisted_traits.is_empty()
+            && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()))
+            && self.own_src.is_empty()
+            && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty())
+        {
             return None;
         }
         let mut b = body;
@@ -14117,7 +14121,7 @@ impl Program {
             return None;
         }
         let target_base = self.base_of(target);
-        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized").then_some(target)
+        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned").then_some(target)
     }
 
     /// Select the standard Cow's representation from its constructor argument.
@@ -14131,6 +14135,13 @@ impl Program {
         match argument {
             Ty::Ref(_, Ty::Str) => self.struct_index.get("__CowStr").copied(),
             Ty::Struct(id) if self.struct_index.get("String") == Some(&id) => self.struct_index.get("__CowStr").copied(),
+            Ty::Ref(_, borrowed @ Ty::Struct(_))
+                if self.structs[base as usize].variants[variant].name == "Borrowed"
+                    && self.maybe_unsized(*borrowed) && !self.has_param(*borrowed) =>
+            {
+                let ty = self.instantiate(self.cow_sized_base?, vec![*borrowed]).ok()?;
+                (self.struct_index.get("__CowOwned") == Some(&self.base_of(ty))).then_some(ty)
+            }
             Ty::Ref(_, borrowed)
                 if infer_sized && self.structs[base as usize].variants[variant].name == "Borrowed"
                     && !self.has_param(*borrowed) && !self.maybe_unsized(*borrowed) =>
@@ -14161,6 +14172,10 @@ impl Program {
             && self.struct_item.get(value_base as usize).is_some_and(|&item| item >= self.std_items_from)
         {
             Ty::Str
+        } else if self.structs[value_base as usize].name == "__CowOwned"
+            && self.struct_item.get(value_base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            *self.structs[value as usize].args.first()?
         } else {
             return None;
         };
@@ -14181,6 +14196,17 @@ impl Program {
                 }
                 _ => unreachable!(),
             }
+        }
+        if self.cow_sized_base == Some(base)
+            && let [borrowed @ Ty::Struct(_)] = args.as_slice()
+            && !self.has_param(*borrowed)
+            && !self.user_traits.contains("ToOwned")
+            && let Some(&custom) = self.struct_index.get("__CowOwned")
+            && let Some(owned) = self.assoc_of_trait(*borrowed, "Owned", "ToOwned")
+            && owned != *borrowed && !self.has_param(owned)
+        {
+            base = custom;
+            args.push(owned);
         }
         if let Some(&id) = self.structs.inst.lock().unwrap().get(&(base, args.clone())) {
             return Ok(id);
@@ -17528,7 +17554,9 @@ impl Program {
     /// self_method for a receiver that reaches sid's type last through `wrap`: a `&` (Some(false)) or a `&mut`
     /// (Some(true)), or None by value (also through a Box or a deref)
     pub fn self_method_at(&self, sid: u32, name: &str, wrap: Option<bool>) -> Option<u32> {
-        let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
+        let base = self.base_of(sid);
+        let owner = &self.structs[base as usize].name;
+        let key = format!("{owner}::{name}");
         let Some(&id) = self.index.get(&key) else {
             return if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None };
         };
@@ -17536,7 +17564,8 @@ impl Program {
         // with `impl Big { fn pow(&self, u32) }` beside `impl Pow<u8> for Big { fn pow(self, u8) }` is Pow's (num-bigint))
         // (only among plain receivers, `self` / `&self` / `&mut self`: one of `self: Pin<&mut Self>` beside BufRead's
         // `consume(&mut self)` is for a receiver the steps below do not rank)
-        let base = self.base_of(sid);
+        let hidden_inherent = self.inherent_method_hidden(sid, name);
+        let accessible = |c: u32| !hidden_inherent || self.sigs[c as usize].impl_trait.is_some();
         let plain = |c: u32| match self.sigs[c as usize].params.first() {
             Some(Ty::Ref(..) | Ty::Param(_)) => true,
             Some(Ty::Struct(s)) => self.base_of(*s) == base,
@@ -17546,7 +17575,7 @@ impl Program {
             let mut with_self = g.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
             with_self.clone().any(|c| c != id) && with_self.all(plain)
         };
-        if self.sigs[id as usize].has_self && self.overloads.get(&key).is_none_or(|g| !others(g)) {
+        if accessible(id) && self.sigs[id as usize].has_self && self.overloads.get(&key).is_none_or(|g| !others(g)) {
             return Some(id);
         }
         // (one with `self` among the fns of the name in other impls of the type, as rustc's probe picks it: the receiver
@@ -17603,8 +17632,25 @@ impl Program {
             let sig = &self.sigs[c as usize];
             sig.self_ty.is_some_and(|st| self.match_ty(st, t, &mut vec![None; sig.generics.len()]) && self.arg_refs_agree(st, t))
         };
-        let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
+        let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self && accessible(c)
+            && (!hidden_inherent || !out_of_scope(c) && !std_op(c)));
         with_self().filter(|&c| fits(c)).min_by_key(|&c| rank(c)).or_else(|| with_self().min_by_key(|&c| rank(c)))
+    }
+
+    /// Whether the inherent method is private at the item being compiled.
+    pub fn inherent_method_hidden(&self, sid: u32, method: &str) -> bool {
+        let Some(privacy) = self.field_priv.as_deref() else { return false };
+        let base = self.base_of(sid);
+        let owner = self.structs[base as usize].name.as_str();
+        let members = privacy.methods.get(owner).or_else(|| {
+            let (_, short) = owner.rsplit_once("__")?;
+            let item = *self.struct_item.get(base as usize)?;
+            let line = *self.item_lines.get(item as usize)?;
+            (line != 0 && line <= self.own_last_line).then(|| privacy.methods.get(short)).flatten()
+        });
+        let Some((_, scope)) = members.and_then(|members| members.iter().find(|(name, _)| name == method)) else { return false };
+        let Some(line) = SCOPE_ITEM.with(|item| item.get()).and_then(|item| self.item_lines.get(item as usize).copied()) else { return false };
+        line != 0 && line <= self.own_last_line && privacy.module_of(line).is_some_and(|site| !privacy.within(site, *scope))
     }
 
     /// self_method resolved for a receiver of sid's own instance: of inherent methods of the name in impls for other
