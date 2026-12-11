@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797008726433,
+  "lastUpdate": 1797008733924,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -431233,6 +431233,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9b4de167d02713963d30e8530ba4e06b0c568996"
         },
         "date": 1797008037592,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6413,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "677e66ab9c259b77e1b42c2a2b1937a1b8bf28ad",
+          "message": "Support borrowed keys in ordered map lookups (#1722)\n\n* Support borrowed keys in ordered map lookups\n\n* Diagnose missing borrowed-key bounds in generic map callers\n\n* Register expected output for the regression fixture\n\n* Prove the borrowed key type of BTreeMap lookups",
+          "timestamp": "2026-12-12T01:53:36+09:00",
+          "tree_id": "a483a69ebe1b8677a1f559625b8f2def63a7ae55",
+          "url": "https://github.com/mizchi/zust/commit/677e66ab9c259b77e1b42c2a2b1937a1b8bf28ad"
+        },
+        "date": 1797008733144,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
