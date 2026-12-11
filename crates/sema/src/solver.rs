@@ -1004,6 +1004,19 @@ impl Solver<'_> {
             }
             Some(Shape::Adt(b, st, l)) => {
                 let prog = self.prog;
+                if let Some(qualified) = name.strip_prefix(crate::ast_types::TARGS_PREFIX)
+                    && let Some((tr, member)) = qualified.split_once('#')
+                    && prog.is_tuple(b)
+                {
+                    let vars = self.adt_vars_of(st, l);
+                    let (&receiver, args) = vars.split_first()?;
+                    let args = args.iter().map(|&arg| {
+                        if !self.known_in_full(arg, 0) { return None; }
+                        self.resolve(arg)
+                    }).collect::<Option<Vec<_>>>()?;
+                    let member = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
+                    return self.projection_var(receiver, tr, &args, member);
+                }
                 let qualified = name;
                 let (name, tr) = crate::ast_types::split_trait_assoc(qualified);
                 if name == "__FlatStorage" && tr.is_none_or(|tr| tr == "__Flat") {
