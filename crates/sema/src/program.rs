@@ -9601,7 +9601,7 @@ impl Program {
         Some(match (self.structs[id as usize].name.as_str(), args) {
             ("Map", &[i, f]) => {
                 let output = self.callable_sig(f).map(|(_, result)| result)
-                    .or_else(|| self.has_param(f).then(|| proj(f, "__FnOutput")))?;
+                    .or_else(|| self.has_param(f).then(|| proj(f, crate::ast_types::FN_OUTPUT)))?;
                 (id, vec![i, f, output])
             }
             ("FilterMap", &[i, f]) => (id, vec![i, f, opt(ret(f)?)?]),
@@ -15303,7 +15303,7 @@ impl Program {
     }
 
     fn assoc_of_qualified(&self, t: Ty, name: &str, tr: Option<&str>, std_impls: bool) -> Option<Ty> {
-        if name == "__FnOutput" && tr.is_none() {
+        if name == crate::ast_types::FN_OUTPUT && tr.is_none() {
             return self.callable_sig(t).map(|(_, result)| result);
         }
         if let Some((member, count)) = crate::ast_types::gat_name(name) {
