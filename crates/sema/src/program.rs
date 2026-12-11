@@ -11050,17 +11050,18 @@ impl Program {
     /// Check a scalar argument's literal before the evaluator truncates it to the parameter's width.
     fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
         use crate::parse::Expr;
+        let exact_kind = kind == It::BOOL || kind == It::CHAR;
         let (literal, negative) = match strip_parens(expression) {
             Expr::Unary(op, operand, _) if op == "-" => (strip_parens(operand), true),
             other => (other, false),
         };
         if let Expr::Lit(text, pos) = literal {
-            if text.starts_with('\'') || const_float_literal(text) {
+            if text.starts_with('\'') && (kind != It::CHAR || negative) || const_float_literal(text) {
                 return Err(placed_at(mismatch.into(), *pos));
             }
             if text.starts_with(|c: char| c.is_ascii_digit()) && let Some(magnitude) = lit_int(text).map(|v| v as u128) {
                 let written = self.static_ty(literal).unwrap_or(kind);
-                if kind == It::BOOL || written.name() != kind.name() || negative && !kind.signed {
+                if exact_kind || written.name() != kind.name() || negative && !kind.signed {
                     return Err(placed_at(mismatch.into(), *pos));
                 }
                 self.check_const_literal_range(magnitude, kind, negative, *pos)?;
@@ -11068,7 +11069,7 @@ impl Program {
                 return Ok(kind.wrap(if negative { value.wrapping_neg() } else { value }));
             }
         }
-        let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)
+        let (value, actual) = self.eval_t_in(expression, depth, (!exact_kind).then_some(kind), types)
             .map_err(|error| if error == "reference is not a scalar constant" { mismatch.into() } else { error })?;
         if (kind == It::BOOL && actual != Some(It::BOOL)) || actual.is_some_and(|actual| actual.name() != kind.name()) {
             return Err(mismatch.into());

@@ -2,6 +2,10 @@ const fn parts(year: i32) -> (i32, u16) {
     (year, 1)
 }
 
+const fn marker(input: char) -> (char, u8) {
+    (input, 0)
+}
+
 const fn days(input: i32) -> i32 {
     let (year, _): (i32, u8) = (input, 0);
     let extra = {
@@ -9,7 +13,8 @@ const fn days(input: i32) -> i32 {
         year + day as i32
     };
     let (year, day) = parts(year);
-    year * 365 + day as i32 + extra
+    let (check, _) = marker('€');
+    year * 365 + day as i32 + extra + check as i32 - 8364
 }
 
 struct Span<const N: i32>;
