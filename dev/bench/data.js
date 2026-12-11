@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797012190880,
+  "lastUpdate": 1797012203364,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -432717,6 +432717,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/06c37db6e85fa831bbbbeab61ec370dfcc2890e0"
         },
         "date": 1797011191003,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6414,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "72ffbd36275039938da38c93301643adc5b9fe03",
+          "message": "Honor declared From conversions for generic question marks (#1732)",
+          "timestamp": "2026-12-12T02:46:31+09:00",
+          "tree_id": "8a84368da86f497f8d2c46ed73bcdf78edb463c5",
+          "url": "https://github.com/mizchi/zust/commit/72ffbd36275039938da38c93301643adc5b9fe03"
+        },
+        "date": 1797012202311,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
