@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796960209150,
+  "lastUpdate": 1796960217694,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -426410,6 +426410,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/032d01582e5fe06812edf939b3eb11bf5aafee5a"
         },
         "date": 1796959488784,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1670,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 86.57,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6394,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f2b9a7a28cc54594f82bcd37a8a0f27ef68ea112",
+          "message": "Defer enum layout for unresolved trait projections (#1712)",
+          "timestamp": "2026-12-11T12:21:22+09:00",
+          "tree_id": "5493811037952367505b7ad815e0c9959329dfb3",
+          "url": "https://github.com/mizchi/zust/commit/f2b9a7a28cc54594f82bcd37a8a0f27ef68ea112"
+        },
+        "date": 1796960216596,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
