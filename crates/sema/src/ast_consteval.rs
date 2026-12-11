@@ -3159,6 +3159,20 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             step(steps)?;
             let tail_returns = implicit_return && k + 1 == stmts.len();
             match st {
+                Stmt::Let(Pat::Tuple(patterns), annotation, Some(init), None, _) => {
+                    let init = put(prog, init, env)?;
+                    let values = prog.eval_const_tuple(&init, annotation.as_ref(), 0, None)?;
+                    if values.len() != patterns.len() {
+                        return Err("tuple pattern length does not match the constant".into());
+                    }
+                    for (pattern, (value, kind)) in patterns.iter().zip(values) {
+                        match pattern {
+                            Pat::Ident(false, _, name, None) => env.push((name.clone(), CVal::Int(value, kind))),
+                            Pat::Wild => {}
+                            _ => return Err("unsupported tuple pattern in a constant".into()),
+                        }
+                    }
+                }
                 Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), ty, Some(init), None, _) => {
                     if matches!(strip_parens(init), Expr::Lit(..) | Expr::Macro(..) | Expr::MethodCall(..))
                         && let Ok(value) = put(prog, init, env)
