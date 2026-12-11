@@ -8,6 +8,21 @@ fn paren(e: &Expr) -> Expr {
     Expr::Paren(Box::new(e.clone()))
 }
 
+/// An integer expression whose result can take its type from the surrounding context.
+fn unsuffixed_integer_expression(expression: &Expr, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    match strip_paren(expression) {
+        Expr::Binary(op, left, right, _) if promotable_int_op(op) => {
+            unsuffixed_integer_expression(left, depth - 1)
+                && (matches!(op.as_str(), "<<" | ">>") || unsuffixed_integer_expression(right, depth - 1))
+        }
+        Expr::Unary(op, inner, _) if matches!(op.as_str(), "-" | "!") => unsuffixed_integer_expression(inner, depth - 1),
+        expression => super::p2_call::is_unsuffixed_int_lit(expression),
+    }
+}
+
 impl Cx<'_> {
     /// The place an operator's error is reported at: the binary expression's start
     fn op_pos(&self, e: &Expr) -> Sp {
@@ -701,6 +716,16 @@ impl Cx<'_> {
             t => t,
         };
         let hint = deref_num(hint);
+        // The inference record can contain the default i32 if it missed a call's
+        // signature. Its known integer parameter still determines bare operands.
+        let hint = if hint == Some(Ty::I32)
+            && expected.is_some_and(|ty| ty.is_int() && ty != Ty::I32)
+            && unsuffixed_integer_expression(e, 16)
+        {
+            expected
+        } else {
+            hint
+        };
         // An unsuffixed left operand's f64 is only the default. A written f32 on the right, or an f32
         // result with two unsuffixed literals, determines the type even when the expression was reparsed.
         let hint = if hint == Some(Ty::F64) && !is_shift && super::p2_call::is_float_lit(left)

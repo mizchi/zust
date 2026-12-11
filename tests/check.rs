@@ -9484,6 +9484,18 @@ fn suffixed_arguments_keep_their_types_in_trait_goals() {
 }
 
 #[test]
+fn associated_call_types_unsuffixed_arithmetic_arguments() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let prefix = "trait Number: Sized { fn take(value: Self) -> Self { value } }\nimpl Number for u32 {}\nimpl Number for u64 {}\n";
+    let source = format!("{prefix}fn main() {{ let _ = u32::take(32 - 23); let _ = <u64 as Number>::take((70 - 6) - 52); }}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let source = format!("{prefix}fn main() {{ let _ = u32::take(32i32 - 23); }}");
+    let diagnostics = check(&source);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("expected `u32`, found `i32`")), "{diagnostics:?}");
+}
+
+#[test]
 fn generic_slice_comparisons_need_an_element_bound() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "fn compare<T>(a: &[T], b: &[T]) -> bool {\n    a == b\n}\nfn main() {}";
