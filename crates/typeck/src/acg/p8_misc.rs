@@ -1642,7 +1642,7 @@ pub(crate) fn prim_builtin(t: Ty, m: &str) -> bool {
     if t.is_float() {
         FLOAT_BUILTINS.contains(&m) || FLOAT_LIB1.contains(&m) || FLOAT_LIB2.contains(&m)
     } else {
-        t.is_int() && (m != "cast_unsigned" || t.signed())
+        t.is_int() && (!matches!(m, "cast_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned") || t.signed())
             && (!matches!(m, "checked_next_power_of_two" | "cast_signed") || !t.signed()) && crate::acg::p4_methods::INT_BUILTINS.contains(&m)
     }
 }

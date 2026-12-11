@@ -136,6 +136,8 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "saturating_add_signed"
             | "wrapping_add_unsigned"
             | "wrapping_sub_unsigned"
+            | "checked_add_unsigned"
+            | "checked_sub_unsigned"
             | "next_power_of_two"
             | "checked_next_power_of_two"
             | "isqrt"
@@ -7125,14 +7127,14 @@ impl Inf<'_> {
                 }
             }
             // (the argument is the unsigned type of the receiver's width: `pos.wrapping_sub_unsigned(n)`, zlib-rs's)
-            "wrapping_add_unsigned" | "wrapping_sub_unsigned" => {
+            "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned" => {
                 if let Some(ut) = self.resolve(rv).filter(|t| t.is_int() && t.signed()).map(unsigned_of) {
                     for a in avs {
                         let k = self.known(ut);
                         self.unify(a, k);
                     }
                 }
-                rv
+                if name.starts_with("checked_") { self.option_of(rv) } else { rv }
             }
             "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
                 for a in avs {
