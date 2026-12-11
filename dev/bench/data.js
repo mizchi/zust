@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797024783644,
+  "lastUpdate": 1797024792014,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -438653,6 +438653,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/486126ab5726c7d0d3d0e60dd5ece183bea4fedc"
         },
         "date": 1797023923338,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6426,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1dd55fb7b1fad7c01e86cad9ffa9bf4ee657e5b2",
+          "message": "Keep inferred method results after qualified call lowering (#1761)",
+          "timestamp": "2026-12-12T06:13:06+09:00",
+          "tree_id": "fd13d56b9f7038bd763375a8d2280d686aff000a",
+          "url": "https://github.com/mizchi/zust/commit/1dd55fb7b1fad7c01e86cad9ffa9bf4ee657e5b2"
+        },
+        "date": 1797024790878,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
