@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797034957150,
+  "lastUpdate": 1797034965060,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -443476,6 +443476,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/db60fe77639bb96d3ed4cb834284915a7c2b5620"
         },
         "date": 1797034195516,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5da4eb4bda0586004cb171c5b8916ce245ef5367",
+          "message": "Preserve imported const assertions across module flattening (#1780)",
+          "timestamp": "2026-12-12T09:03:53+09:00",
+          "tree_id": "80741bdd4b5c7cdd85fd3586f031862aac9faae8",
+          "url": "https://github.com/mizchi/zust/commit/5da4eb4bda0586004cb171c5b8916ce245ef5367"
+        },
+        "date": 1797034964051,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
