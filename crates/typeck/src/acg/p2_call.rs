@@ -8322,10 +8322,11 @@ impl Cx<'_> {
             }
             let held_debug = tr0 == Some("Debug")
                 && matches!(args.as_slice(), [receiver] if self.has_structured_bound("Debug", *receiver, &[]));
-            let held_user = tr0.filter(|tr| self.prog.tdb.user.contains(*tr)).is_some_and(|tr| {
-                let count = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
-                args.get(1..count).is_some_and(|trait_args| self.has_structured_bound(tr, args[0], trait_args))
-            });
+            let held_user = !self.env.params.is_empty() && self.prog.fn_preds.contains_key(&self.root)
+                && tr0.filter(|tr| self.prog.tdb.user.contains(*tr)).is_some_and(|tr| {
+                    let count = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
+                    args.get(1..count).is_some_and(|trait_args| self.has_structured_bound(tr, args[0], trait_args))
+                });
             let from_where = held_debug || held_user || (self.is_prelude_sub_declaration(id)
                 && matches!(args.as_slice(), [lhs, rhs] if self.has_structured_sub_bound(*lhs, *rhs)));
             let imp = match args[0] {

@@ -9206,7 +9206,8 @@ impl Cx<'_> {
                         fixed_trait_args = true;
                         let tr = &p.segs[0].name;
                         // The caller's bound supplies the trait method while its type parameters are still rigid.
-                        if self.prog.tdb.user.contains(tr) && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa))
+                        if !self.env.params.is_empty() && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa))
+                            && self.prog.tdb.user.contains(tr)
                             && let Some(declaration) = self.prog.traits.get(tr).and_then(|methods| methods.iter().copied().find(|&d| {
                                 self.prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str())
                             }))
