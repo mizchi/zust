@@ -1133,7 +1133,7 @@ impl Cx<'_> {
             // (a value of a type parameter with a Display or Debug bound, `x: T` with `T: Debug`, in its instance: the
             // bound's, as rustc's lookup takes it, whatever is imported (bound_method_call's choice for other methods))
             None if bound.is_some() => bound.unwrap_or("Display").to_string(),
-            None => match self.fmt_trait_for_type(base, pos)? {
+            None => match self.fmt_trait_for_type(base, pos, false)? {
                 Some(tr) => tr.to_string(),
                 None => return Ok(None),
             },
@@ -1176,7 +1176,7 @@ impl Cx<'_> {
         self.prog.fmt_imports_at((line, column - 1))
     }
 
-    pub(crate) fn fmt_trait_for_type(&self, ty: Ty, pos: Sp) -> R<Option<&'static str>> {
+    pub(crate) fn fmt_trait_for_type(&self, ty: Ty, pos: Sp, visible_only: bool) -> R<Option<&'static str>> {
         let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref())
             .map(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t));
         let (display, debug) = (self.prog.implements(ty, "Display"), self.prog.implements(ty, "Debug"));
@@ -1195,7 +1195,8 @@ impl Cx<'_> {
             (true, true) => Some("Display"),
             _ => None,
         };
-        Ok(pick(visible_display, visible_debug).or_else(|| pick(display, debug)))
+        let visible = pick(visible_display, visible_debug);
+        Ok(if visible_only { visible } else { visible.or_else(|| pick(display, debug)) })
     }
 
     /// `a.clone_from(&b)` of a type with no `clone_from` of its own (a number, a String, a collection, a derive):
@@ -4448,11 +4449,24 @@ impl Cx<'_> {
             // (a trait's method implemented for another instance of a type that derefs, `impl Automaton for
             // Arc<dyn AcAutomaton>` on an `Arc<Patterns>`: none of this receiver's, as rustc's probe; it goes on to what
             // the type derefs to (aho-corasick's `self.patterns.match_kind()`))
-            let found = found.filter(|&id| !self.trait_impl_of_other_instance(id, sid));
-            if let Some(id) = found {
-                // (inherent overloads, in impls for other instances of the type: the one for this receiver's, before its
-                // receiver is borrowed (or not) as that method takes self)
-                let c = self.prog.inherent_overload_for(id, Ty::Struct(sid));
+            let found = found.filter(|&id| !self.trait_impl_of_other_instance(id, sid))
+                .map(|id| prog.inherent_overload_for(id, receiver));
+            // The receiver may only be known after evaluating the place. Display and Debug take
+            // &self, which can occur before the receiver of the otherwise selected method.
+            if name == "fmt" && gargs.is_empty() && self.explicit_trait.is_none()
+                && (found.is_some() || margs.len() == 1)
+                && found.is_none_or(|id| match prog.sigs[id as usize].params.first() {
+                    Some(Ty::Ref(true, _)) => wrap != Some(true),
+                    Some(Ty::Struct(_)) => wrap == Some(false),
+                    _ => false,
+                })
+                && let Some(tr) = self.fmt_trait_for_type(receiver, msp.at, found.is_some())?
+                && let Some(&id) = prog.index.get(&format!("{}::<{tr}>::fmt", prog.structs[prog.base_of(sid) as usize].name))
+                && prog.impl_bounds_hold(id, receiver)
+            {
+                break (a, o, sid, id);
+            }
+            if let Some(c) = found {
                 // Inherent methods on other instances do not stop the dereference search.
                 if !self.other_instances_only(c, sid) {
                     break (a, o, sid, c);
@@ -4462,15 +4476,6 @@ impl Cx<'_> {
                     let what = if self.prog.structs[b as usize].is_enum { "enum" } else { "struct" };
                     return err(SP, format!("no method named `{name}` found for {what} `{}` in the current scope (E0599)", self.prog.tn(Ty::Struct(sid))));
                 }
-            }
-            // The receiver's concrete type can become available only after
-            // lowering an inferred aggregate. It is already evaluated here.
-            if name == "fmt" && margs.len() == 1 && gargs.is_empty() && self.explicit_trait.is_none()
-                && let Some(tr) = self.fmt_trait_for_type(Ty::Struct(sid), SP)?
-                && let Some(&id) = self.prog.index.get(&format!("{}::<{tr}>::fmt", self.prog.structs[self.prog.base_of(sid) as usize].name))
-                && self.prog.impl_bounds_hold(id, Ty::Struct(sid))
-            {
-                break (a, o, sid, id);
             }
             // ExactSizeIterator is in the Rust prelude. For an inclusive range the
             // concrete element type is enough to select its len without loading

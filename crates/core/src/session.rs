@@ -3640,7 +3640,7 @@ impl Session {
         let user_end = items[..user].last().map_or(0, |it| it.end.min(src.len()));
         if src[..user_end].contains(".fmt") {
             prog.fmt_imports = fmt_imports(&src, &items[..user]);
-            if prog.fmt_imports & 3 == 3 {
+            if prog.fmt_imports & 3 != 0 {
                 prog.fmt_scopes = lexer::fmt_trait_scopes(src0, src0_toks.as_deref());
             }
         }
