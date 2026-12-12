@@ -1728,7 +1728,7 @@ impl<T: Clone> Vec<T> {
             let mut i = 0;
             while i < n {
                 unsafe {
-                    core::ptr::write(self.ptr.add(self.len), xs[i].clone());
+                    core::ptr::write(self.ptr.add(self.len), <T as Clone>::clone(&xs[i]));
                 }
                 self.len += 1;
                 i += 1;
@@ -1761,7 +1761,7 @@ impl<T: Clone> Vec<T> {
         let mut i = lo;
         while i < hi {
             unsafe {
-                let x = (*self.ptr.add(i)).clone();
+                let x = <T as Clone>::clone(&*self.ptr.add(i));
                 core::ptr::write(self.ptr.add(self.len), x);
             }
             self.len += 1;
@@ -1951,7 +1951,7 @@ impl<T: Clone> Vec<T> {
         let mut v = Vec::with_capacity(self.len);
         let mut i = 0;
         while i < self.len {
-            v.push(unsafe { (*self.ptr.add(i)).clone() });
+            v.push(unsafe { <T as Clone>::clone(&*self.ptr.add(i)) });
             i += 1;
         }
         v
@@ -1964,7 +1964,7 @@ impl<T: Clone> Vec<T> {
             return;
         }
         while self.len + 1 < n {
-            self.push(value.clone());
+            self.push(<T as Clone>::clone(&value));
         }
         self.push(value);
     }
@@ -1973,7 +1973,7 @@ impl<T: Clone> Vec<T> {
         while i < self.len {
             unsafe {
                 __exr_drop_in_place(self.ptr.add(i));
-                self.ptr.add(i).write(value.clone());
+                self.ptr.add(i).write(<T as Clone>::clone(&value));
             }
             i += 1;
         }
