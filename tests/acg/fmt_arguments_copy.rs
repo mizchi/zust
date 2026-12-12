@@ -6,6 +6,15 @@ fn write_twice<W: Write>(writer: &mut W, args: Arguments<'_>) {
     writer.write_fmt(args).unwrap();
 }
 
+struct Writer<'a>(&'a mut String);
+
+impl fmt::Write for Writer<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
 fn literal() -> Arguments<'static> {
     format_args!("{{ready}}")
 }
@@ -36,4 +45,9 @@ fn main() {
     let args = { format_args!("{number}") };
     assert_eq!(fmt::format(args), "4");
     assert_eq!(fmt::format(args), "4");
+
+    let mut text = String::new();
+    let mut writer = Writer(&mut text);
+    fmt::Write::write_fmt(&mut writer, format_args!("number={number}")).unwrap();
+    assert_eq!(writer.0.as_str(), "number=4");
 }
