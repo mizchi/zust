@@ -11596,6 +11596,10 @@ impl Cx<'_> {
         match t {
             Ty::Struct(sid) => {
                 let sd = &self.prog.structs[sid as usize];
+                if sd.nullable_fn_pointer {
+                    out.push((off, false, sd.size));
+                    return Some(());
+                }
                 if sd.is_enum {
                     return None;
                 }
@@ -11733,6 +11737,12 @@ impl Cx<'_> {
                 continue;
             }
             if sig.extern_rust && self.prog.size_align(pt).0 == 0 {
+                continue;
+            }
+            if let Ty::Struct(id) = pt && self.prog.structs[id as usize].nullable_fn_pointer {
+                // This scalar can still go on the stack after the argument registers are full.
+                args.push(self.b.ins().load(PTR, mf(), v, 0));
+                ngrn += 1;
                 continue;
             }
             let Some(cls) = self.c_classes(pt) else {

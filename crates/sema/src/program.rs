@@ -198,8 +198,10 @@ pub struct StructDef {
     pub variants: Vec<VariantDef>,
     pub is_enum: bool,
     pub default_variant: Option<usize>,
-    /// The type of the enum's tag (U8 or I32), placed at offset 0
+    /// The integer type of the enum's logical discriminant.
     pub tag: Ty,
+    /// The standard Option of a function pointer stores None as null and Some as the pointer.
+    pub nullable_fn_pointer: bool,
     /// For a generic definition (`Option<T>`), its type parameter names. Field types hold Param; no layout
     pub generics: Vec<String>,
     /// For an instance (`Option<i64>`), the base definition and the type arguments
@@ -230,6 +232,7 @@ impl StructDef {
             is_enum,
             default_variant: None,
             tag: Ty::U8,
+            nullable_fn_pointer: false,
             generics: vec![],
             base: None,
             args: vec![],
@@ -14991,12 +14994,13 @@ impl Program {
                         vs.push((v.name.clone(), v.kind, fs, v.discr));
                     }
                     let tag = b.tag;
-                    let (vs, size, align) = self.enum_layout(&b.name, vs, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, tag);
                     let d = self.structs.get_mut(id as usize);
                     if d.size != size || d.align != align {
                         changed = true;
                     }
                     d.variants = vs;
+                    d.nullable_fn_pointer = nullable_fn_pointer;
                     d.size = size;
                     d.align = align;
                 } else {
@@ -15026,13 +15030,14 @@ impl Program {
                         .map(|v| (v.name.clone(), v.kind, v.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect::<Vec<(String, Ty)>>(), v.discr))
                         .collect();
                     let tag = b.tag;
-                    let (vs, size, align) = self.enum_layout(&b.name, vs, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, tag);
                     let d = self.structs.get_mut(id);
                     let moved = d.variants.iter().zip(&vs).any(|(a, b)| a.fields.iter().zip(&b.fields).any(|(x, y)| x.2 != y.2));
                     if d.size != size || d.align != align || moved {
                         changed = true;
                     }
                     d.variants = vs;
+                    d.nullable_fn_pointer = nullable_fn_pointer;
                     d.size = size;
                     d.align = align;
                 } else {
@@ -15362,8 +15367,9 @@ impl Program {
                         .collect();
                     vs.push((v.name.clone(), v.kind, fs, v.discr));
                 }
-                let (vs, size, align) = self.enum_layout(&b.name, vs, b.tag);
+                let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, b.tag);
                 d.variants = vs;
+                d.nullable_fn_pointer = nullable_fn_pointer;
                 d.size = size;
                 d.align = align;
             } else {
@@ -15445,16 +15451,32 @@ impl Program {
         (out, off.next_multiple_of(align), align)
     }
 
-    /// The tag (discriminant) goes first, and the payload in an area all variants share
+    /// Lay out the discriminant and payload, or use the null function pointer to encode None.
     fn enum_layout(
         &self,
         name: &str,
         vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
         tag: Ty,
-    ) -> (Vec<VariantDef>, u32, u32) {
+    ) -> (Vec<VariantDef>, u32, u32, bool) {
         // (an enum of no variants has no values: no tag, size 0, as rustc lays it out)
         if vs.is_empty() {
-            return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1));
+            return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1), false);
+        }
+        if matches!(name, "Option" | "__p_Option")
+            && self.struct_index.get(name).and_then(|&id| self.struct_item.get(id as usize))
+                .is_some_and(|&item| item >= self.std_items_from)
+            && let [(absent, VariantKind::Unit, empty, 0), (present, VariantKind::Tuple, payload, 1)] = vs.as_slice()
+            && absent == "None" && present == "Some" && empty.is_empty()
+            && let [(_, ty @ Ty::Fn(_))] = payload.as_slice()
+        {
+            let (size, align) = self.size_align(*ty);
+            let variants = vs.into_iter().map(|(name, kind, fields, discr)| VariantDef {
+                name,
+                kind,
+                fields: fields.into_iter().map(|(name, ty)| (name, ty, 0)).collect(),
+                discr,
+            }).collect();
+            return (variants, size, align, true);
         }
         let tag_size = tag.bits() / 8;
         // (`#[repr(u8)]` and the like on an enum with fields (RFC 2195): each variant is laid out as a `#[repr(C)]`
@@ -15470,7 +15492,7 @@ impl Program {
                 align = align.max(al);
                 out.push(VariantDef { name: vn, kind, fields: f.into_iter().skip(1).collect(), discr });
             }
-            return (out, size.next_multiple_of(align), align);
+            return (out, size.next_multiple_of(align), align, false);
         }
         let mut laid = vec![];
         let (mut pmax, mut palign) = (0u32, 1u32);
@@ -15492,7 +15514,7 @@ impl Program {
                 discr,
             })
             .collect();
-        (out, (poff + pmax).next_multiple_of(align), align)
+        (out, (poff + pmax).next_multiple_of(align), align, false)
     }
 
     /// Whether the result of fn id may hold a value of its type parameter k: the result names k, or another type
@@ -17791,10 +17813,11 @@ impl Program {
                         })
                         .collect();
                 } else {
-                    let (vs, size, align) = self.enum_layout(&sdefs[id].1, rv, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&sdefs[id].1, rv, tag);
                     let sd = self.structs.get_mut(id);
                     sd.tag = tag;
                     sd.variants = vs;
+                    sd.nullable_fn_pointer = nullable_fn_pointer;
                     sd.size = size;
                     sd.align = align;
                 }
