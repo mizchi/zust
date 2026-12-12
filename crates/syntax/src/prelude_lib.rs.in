@@ -17362,11 +17362,31 @@ impl Duration {
         Duration { secs: ns / 1000000000, nanos: (ns % 1000000000) as u32 }
     }
     pub fn from_secs_f64(s: f64) -> Duration {
+        if !(s >= 0.0 && s < (u64::MAX as f64)) {
+            panic!("duration is negative or exceeds the representable range");
+        }
         let secs = s as u64;
-        Duration { secs: secs, nanos: ((s - secs as f64) * 1000000000.0) as u32 }
+        let bits = (s - secs as f64).to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as u32;
+        // Fractions below 2^-31 are below half a nanosecond.
+        if exponent < 992 {
+            return Duration::from_secs(secs);
+        }
+        // Convert the binary fraction exactly before rounding to even.
+        let significand = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+        let scaled = (significand as u128) * 1000000000u128;
+        let shift = 1075 - exponent;
+        let nanos = (scaled >> shift) as u32;
+        let half = 1u128 << (shift - 1);
+        let remainder = scaled & ((half << 1) - 1);
+        let round_up = remainder > half || (remainder == half && nanos & 1 != 0);
+        Duration::new(secs, nanos + round_up as u32)
     }
     pub fn from_secs_f32(s: f32) -> Duration {
         Duration::from_secs_f64(s as f64)
+    }
+    pub fn mul_f32(self, factor: f32) -> Duration {
+        Duration::from_secs_f64(self.as_secs_f64() * (factor as f64))
     }
     pub const fn is_zero(&self) -> bool {
         self.secs == 0 && self.nanos == 0
@@ -22951,14 +22971,19 @@ impl<T> VecDeque<T> {
         if n <= self.cap {
             return;
         }
-        let c = if n < 4 { 4 } else { n };
-        let sz = core::mem::size_of::<T>();
-        // (a block past isize::MAX bytes, or `c * sz` past usize, is a panic as in std: wrapped, it would be a
-        // small block the pushes then overrun)
-        if sz != 0 && c > isize::MAX as usize / sz {
+        self.dq_reallocate(n.max(4));
+    }
+    // Move each live element in logical order, including when the buffer wraps.
+    fn dq_reallocate(&mut self, capacity: usize) {
+        let size = core::mem::size_of::<T>();
+        if size != 0 && capacity > isize::MAX as usize / size {
             panic!("capacity overflow");
         }
-        let np = unsafe { __exr_realloc_ok(0usize as *mut u8, if sz == 0 { 1 } else { c * sz }) } as *mut T;
+        let np = if capacity == 0 {
+            core::ptr::null_mut()
+        } else {
+            unsafe { __exr_realloc_ok(core::ptr::null_mut(), (capacity * size).max(1)) as *mut T }
+        };
         let mut i = 0;
         while i < self.len {
             unsafe {
@@ -22972,11 +22997,16 @@ impl<T> VecDeque<T> {
             }
         }
         self.ptr = np;
-        self.cap = c;
+        self.cap = capacity;
         self.head = 0;
     }
     pub fn capacity(&self) -> usize {
         self.cap
+    }
+    pub fn shrink_to_fit(&mut self) {
+        if core::mem::size_of::<T>() != 0 && self.len < self.cap {
+            self.dq_reallocate(self.len);
+        }
     }
     pub fn as_slices(&self) -> (&[T], &[T]) {
         let first = self.len.min(self.cap - self.head);
@@ -23003,24 +23033,10 @@ impl<T> VecDeque<T> {
     // layouts: here a wrapped buffer is copied in order into a new block of the same size, each element read once)
     pub fn make_contiguous(&mut self) -> &mut [T] {
         if self.head + self.len > self.cap {
-            let c = self.cap;
-            let sz = core::mem::size_of::<T>();
-            let np = unsafe { __exr_realloc_ok(0usize as *mut u8, if sz == 0 { 1 } else { c * sz }) } as *mut T;
-            let mut i = 0;
-            while i < self.len {
-                unsafe {
-                    np.add(i).write(self.dq_at(i).read());
-                }
-                i += 1;
-            }
-            unsafe {
-                __exr_free(self.ptr as *mut u8);
-            }
-            self.ptr = np;
-            self.head = 0;
+            self.dq_reallocate(self.cap);
         }
-        if self.len == 0 {
-            return unsafe { core::slice::from_raw_parts_mut(self.ptr, 0) };
+        if self.len == 0 || core::mem::size_of::<T>() == 0 {
+            return unsafe { core::slice::from_raw_parts_mut(NonNull::<T>::dangling().as_ptr(), self.len) };
         }
         unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.head), self.len) }
     }
