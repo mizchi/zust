@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797064204139,
+  "lastUpdate": 1797064212881,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -279232,6 +279232,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 273.129,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb2fd7ac584692bc332e69297c47a939a735a0ef",
+          "message": "zago check: leave out dependency bodies; fn keys hold their own item's macro spans (#1838)\n\n* zago check: leave out dependency bodies; fn keys hold their own item's macro spans\n\n- zago check of a workspace crate reads the bodies record its last build wrote\n  (session/bodies.rs) and leaves those dependency bodies out, as build_one does. A\n  diagnostic outside the crate's own lines checks it again with every body. Service:\n  prep 1.8 s -> 1.3 s.\n- A fn's cache key held the hash of the whole source's macro spans, whose offsets every\n  edit that changes a length before them moves: one edit of a crate's own code made\n  every fn miss in a crate with a dependency with spans (tokio, chrono). It now holds\n  the spans of the fn's own item, at offsets from its start, their expansions numbered\n  in order (MacroSpans::range_key). Service's check of an edit: 1408 of 2023 fns\n  checked -> 10 of 2002.\n\nrealworld service, an edit of the app: zago check 5.8 s -> 4.3 s, build 4.9 s -> 4.2 s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* fn keys: inlined bodies' macro spans too\n\nAn -O caller takes in the bodies of the user fns it inlines (two deep). The\nwhole-source span key covered their spans before; with the key cut to the\ncaller's own item, an inlined body's spans (an edition among them) left the\ncaller's key. Each inlined body's range key now goes in.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T17:12:17+09:00",
+          "tree_id": "6fad331e6bedc6c32dc32d287563507f610822b2",
+          "url": "https://github.com/mizchi/zust/commit/bb2fd7ac584692bc332e69297c47a939a735a0ef"
+        },
+        "date": 1797064212150,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.105,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.591,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.156,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.601,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.752,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.348,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 16.836,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 501.301,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 271.367,
             "unit": "MiB"
           }
         ]
