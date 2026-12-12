@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797097744878,
+  "lastUpdate": 1797097752529,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -287440,6 +287440,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 264.723,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "86905dccba69c087ee67f4b6c8fca225c0c05673",
+          "message": "Use C aggregate lowering for foreign function pointers (#1906)\n\n* Use C aggregate lowering for foreign function pointers\n\n* Declare the panic caller initializer with the C ABI",
+          "timestamp": "2026-12-13T02:28:03+09:00",
+          "tree_id": "6a7c9098e8027d38205fdd8e6ff1325647ba19d8",
+          "url": "https://github.com/mizchi/zust/commit/86905dccba69c087ee67f4b6c8fca225c0c05673"
+        },
+        "date": 1797097751478,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.942,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.678,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.166,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 44.93,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.973,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.243,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 15.551,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 465.881,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 282.23,
             "unit": "MiB"
           }
         ]
