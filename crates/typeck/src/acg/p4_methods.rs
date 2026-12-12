@@ -161,6 +161,8 @@ impl Cx<'_> {
             "first_chunk_mut" => Some(("__exr_slice_first_chunk_mut", true)),
             "last_chunk_mut" => Some(("__exr_slice_last_chunk_mut", true)),
             "split_last_chunk" => Some(("__exr_slice_split_last_chunk", false)),
+            "align_to" => Some(("__exr_slice_align_to", false)),
+            "align_to_mut" => Some(("__exr_slice_align_to_mut", true)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
             "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
@@ -518,9 +520,10 @@ impl Cx<'_> {
                     let flows = self.bk_on() && self.bk_ret_from(id, 0);
                     self.bk_builtin_recv(mc, mc_recv, m, flows);
                 }
-                // Chunk and split views borrow the backing storage from any slice receiver.
+                // Chunk, aligned and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
+                        | "__exr_slice_align_to" | "__exr_slice_align_to_mut"
                         | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
@@ -537,7 +540,24 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                let result = if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
+                let result = if matches!(f, "__exr_slice_align_to" | "__exr_slice_align_to_mut") {
+                    if mc_tf.len() > 1 {
+                        return err(expr_start(mc), format!("method takes 1 generic argument but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                    }
+                    let result = expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied());
+                    let target = match mc_tf.as_slice() {
+                        [GArg::Ty(ty)] if !matches!(ty, crate::parse::Ty::Infer) => Some(self.parse_ty(ty)?),
+                        _ => result.and_then(|ty| {
+                            let Ty::Struct(tuple) = ty else { return None };
+                            let (Ty::Ref(_, Ty::Slice(element)), _) = self.prog.field(tuple, "1")? else { return None };
+                            Some(**element)
+                        }),
+                    };
+                    if let Some(target) = target && self.prog.maybe_unsized(target) {
+                        return err(expr_start(mc), format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(target)));
+                    }
+                    result
+                } else if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
                     expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
                 } else if tf.is_none()
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")

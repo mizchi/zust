@@ -3470,6 +3470,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first_mut", "__exr_slice_split_first_mut"),
         ("split_last", "__exr_slice_split_last"),
         ("split_last_mut", "__exr_slice_split_last_mut"),
+        ("align_to", "__exr_slice_align_to"),
+        ("align_to_mut", "__exr_slice_align_to_mut"),
         ("as_chunks", "__exr_slice_as_chunks"),
         ("as_chunks_mut", "__exr_slice_as_chunks_mut"),
         ("as_rchunks", "__exr_slice_as_rchunks"),
