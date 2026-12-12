@@ -618,9 +618,9 @@ fn main() {}
     let diagnostics = session.check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
-    let wrong = source.replace("&'a [u8]: Compare<T>,", "&'a [u8]: Compare<u16>,");
+    let wrong = source.replace("bytes.compare(other)", "bytes.compare(0u16)");
     let diagnostics = session.check(&wrong);
-    assert!(!diagnostics.is_empty(), "a bound with different arguments cannot justify the call");
+    assert!(diagnostics.iter().any(|diagnostic| diagnostic.msg.contains("mismatched types")), "{diagnostics:?}");
 }
 
 #[test]

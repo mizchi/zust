@@ -1499,7 +1499,7 @@ impl Cx<'_> {
             Ty::Struct(id) if !self.prog.is_placeholder(id) && self.prog.holds_placeholder(pointee, 0) => Some(self.prog.base_of(id)),
             _ => None,
         };
-        let allow_ref = operator_trait.is_none() && matches!(receiver_ty, Ty::Ref(..));
+        let allow_ref = operator_trait.is_none() && matches!(receiver_ty, Ty::Ref(..)) && !Program::std_inherent(pointee, method);
         if base.is_none() && !allow_ref {
             return None;
         }
@@ -1532,20 +1532,13 @@ impl Cx<'_> {
             });
             let Some(self_ty) = subject_ty else { continue };
             let reference = matches!(self_ty, Ty::Ref(..));
-            if !(base.is_some() && self_ty == pointee || allow_ref && reference && !Program::std_inherent(pointee, method)) {
+            if !(base.is_some() && self_ty == pointee || allow_ref && reference) {
                 continue;
             }
             let Some(depth) = depth_of(self_ty) else { continue };
             for bound in bounds {
                 let Some((trait_name, trait_args)) = crate::ast_summary::bound_args(bound) else { continue };
                 if self.explicit_trait.as_ref().is_some_and(|(name, tr)| name == method && tr != &trait_name) {
-                    continue;
-                }
-                if reference && (self.prog.ref_trait_hidden(&trait_name)
-                    || !(self.prog.holds_placeholder(self_ty, 0) || trait_args.iter().any(|ty| {
-                        self.prog.resolve_g(ty, &names).ok().is_some_and(|ty| self.prog.holds_placeholder(self.prog.subst(ty, &types), 0))
-                    })))
-                {
                     continue;
                 }
                 if let Some(wanted) = operator_trait {
@@ -1571,6 +1564,13 @@ impl Cx<'_> {
                         && self.prog.names[id as usize].rsplit("::").next() == Some(method)
                 });
                 let Some(id) = id else { continue };
+                if reference && (self.prog.ref_trait_hidden(&trait_name)
+                    || !(self.prog.holds_placeholder(self_ty, 0) || trait_args.iter().any(|ty| {
+                        self.prog.resolve_g(ty, &names).ok().is_some_and(|ty| self.prog.holds_placeholder(self.prog.subst(ty, &types), 0))
+                    })))
+                {
+                    continue;
+                }
                 let borrow = self.prog.recv_code(id);
                 let receiver = match borrow {
                     0 => self_ty,
@@ -1578,11 +1578,12 @@ impl Cx<'_> {
                     2 => Ty::Ref(true, intern(self_ty)),
                     _ => continue,
                 };
-                let adjustment = depth_of(receiver).map_or((depth, borrow), |d| (d, 0));
-                if selected.is_none_or(|(current, _, _)| adjustment < current) {
-                    selected = Some((adjustment, self_ty, bound));
+                // Probe an existing reference before the autoref that would recreate it after dereferencing.
+                let rank = depth_of(receiver).map_or((depth, borrow), |d| (d, 0));
+                if selected.is_none_or(|(current, _, _, _)| rank < current) {
+                    selected = Some((rank, (depth, borrow), self_ty, bound));
                     ambiguous = false;
-                } else if selected.is_some_and(|(current, _, _)| adjustment == current) {
+                } else if selected.is_some_and(|(current, _, _, _)| rank == current) {
                     ambiguous = true;
                 }
             }
@@ -1590,7 +1591,7 @@ impl Cx<'_> {
         if ambiguous {
             return None;
         }
-        let ((derefs, borrow), self_ty, bound) = selected?;
+        let (_, (derefs, borrow), self_ty, bound) = selected?;
         let self_source = self.prog.dyn_src(self_ty, "")?;
         let Expr::Path(qualified, mut path) = crate::parse::parse_expr(&format!("<{self_source} as {bound}>::{method}")).ok()? else { return None };
         let (method_segment, trait_segments) = path.segs.split_last_mut()?;
