@@ -15463,11 +15463,11 @@ impl Program {
             return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1), false);
         }
         if matches!(name, "Option" | "__p_Option")
+            && let [(absent, VariantKind::Unit, empty, 0), (present, VariantKind::Tuple, payload, 1)] = vs.as_slice()
+            && let [(_, ty @ Ty::Fn(_))] = payload.as_slice()
+            && absent == "None" && present == "Some" && empty.is_empty()
             && self.struct_index.get(name).and_then(|&id| self.struct_item.get(id as usize))
                 .is_some_and(|&item| item >= self.std_items_from)
-            && let [(absent, VariantKind::Unit, empty, 0), (present, VariantKind::Tuple, payload, 1)] = vs.as_slice()
-            && absent == "None" && present == "Some" && empty.is_empty()
-            && let [(_, ty @ Ty::Fn(_))] = payload.as_slice()
         {
             let (size, align) = self.size_align(*ty);
             let variants = vs.into_iter().map(|(name, kind, fields, discr)| VariantDef {
