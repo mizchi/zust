@@ -2854,6 +2854,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Cow") {
         need.extend(["Cow", "__CowStr", "__CowSized", "__CowOwned", "Deref", "deref", "into_owned", "to_vec", "__exr_slice_to_vec", "Vec", "String"]);
     }
+    if need.contains("CStr") && (need.contains("Cow") || need.contains("ToOwned")) {
+        need.extend(["CString", "ToOwned", "Owned", "to_owned", "Borrow", "borrow", "as_c_str"]);
+    }
     // (`String::from_utf8_lossy(b)` is a `Cow<str>`, the prelude's __CowStr, with its deref to the text and its
     // conversions, #303)
     if sc.has("from_utf8_lossy") {
