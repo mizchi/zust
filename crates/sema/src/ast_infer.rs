@@ -6017,6 +6017,14 @@ impl Inf<'_> {
         }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
+        let io_position = if self.user && named.is_none() && at.line != 0 && self.prog.has_scoped_io_method(n) {
+            self.source_origin.map(|(line_base, first_col)| {
+                let col = at.col + if at.line == 1 { first_col } else { 0 };
+                self.prog.trait_import_position(line_base + at.line, col)
+            })
+        } else {
+            None
+        };
         if let Some(id) = self.prog.path_strip_prefix
             && n == "strip_prefix" && named.is_none()
             && let [prefix] = args
@@ -6043,7 +6051,7 @@ impl Inf<'_> {
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
             let root = self.find(receiver);
             if self.shape[root as usize].is_none() && self.int_lit[root as usize] && self.prog.impl_targs.contains_key("From") {
-                let result = self.method_call_rest(recv, n, tf, args, expected);
+                let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
                 self.int_into_conversions.push((receiver, result));
                 return result;
             }
@@ -6051,7 +6059,7 @@ impl Inf<'_> {
                 && self.is_vec(base) && self.prog.self_method(base, n).is_none()
             {
                 let element = self.adt_args[start as usize];
-                let result = self.method_call_rest(recv, n, tf, args, expected);
+                let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
                 self.vec_box_conversions.push((element, result));
                 return result;
             }
@@ -6061,7 +6069,7 @@ impl Inf<'_> {
                 && count > 0 && !self.is_vec(base) && self.prog.self_method(base, n).is_none()
                 && self.resolve(receiver).is_none()
             {
-                let result = self.method_call_rest(recv, n, tf, args, expected);
+                let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
                 self.adt_into_conversions.push((receiver, result));
                 return result;
             }
@@ -6122,7 +6130,7 @@ impl Inf<'_> {
                     }
                     Some(crate::program::PrimPick::Own) => {
                         self.prim_own = true;
-                        let v = self.method_call_rest(recv, n, tf, args, expected);
+                        let v = self.method_call_rest(recv, n, tf, args, expected, io_position);
                         self.pre_recv = None;
                         return v;
                     }
@@ -6136,11 +6144,11 @@ impl Inf<'_> {
             if let Some(r) = self.ref_impl_method(recv, n, tf, args, named.as_deref(), expected) {
                 return r;
             }
-            let r = self.method_call_rest(recv, n, tf, args, expected);
+            let r = self.method_call_rest(recv, n, tf, args, expected, io_position);
             self.pre_recv = None;
             return r;
         }
-        self.method_call_rest(recv, n, tf, args, expected)
+        self.method_call_rest(recv, n, tf, args, expected, io_position)
     }
 
     /// method_call's for a method in Program::ref_dispatch: the probe's walk (Program::ref_impl_walk) of the receiver's
@@ -6305,7 +6313,9 @@ impl Inf<'_> {
         }
     }
 
-    fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<u32>) -> u32 {
+    fn method_call_rest(
+        &mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<u32>, io_position: Option<(u32, u32)>,
+    ) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let prim_own = std::mem::take(&mut self.prim_own);
         // (`it.flatten()` of the program's IntoIterator values: through their into_iter)
@@ -6718,7 +6728,11 @@ impl Inf<'_> {
             self.turbofish = None;
             return res;
         }
-        let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
+        let mut callee = sid.and_then(|sid| {
+            self.prog.self_method_at(sid, n, wrap).map(|id| {
+                io_position.and_then(|position| self.prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
+            }).or_else(|| self.prog.self_default_method(sid, n))
+        });
         if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)

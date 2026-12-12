@@ -4567,6 +4567,13 @@ impl Cx<'_> {
             // (of impls for several instances, `impl AW for C<u8>` and `impl AW for C<u16>`, the one whose `self: Pin<&mut
             //  Self>` is this pin's: the lookup gives the first of them (tokio's AsyncWrite for the io::Cursor kinds))
             let own = self.prog.self_method_at(sid, &name, wrap).and_then(|id| {
+                let id = if self.user_code && !explicit && msp.at.line != 0 && prog.has_scoped_io_method(&name) {
+                    let (line, column) = self.origin.diagnostic_pos(msp.at);
+                    let position = prog.trait_import_position(line, column.saturating_sub(1));
+                    prog.scoped_io_blanket_method(sid, &name, id, position).unwrap_or(id)
+                } else {
+                    id
+                };
                 if fits_pin(id, sid) {
                     return Some(id);
                 }
