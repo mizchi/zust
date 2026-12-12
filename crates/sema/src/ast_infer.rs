@@ -1827,25 +1827,7 @@ impl Inf<'_> {
             if self.shape[root].is_some() || !self.int_lit[root] {
                 continue;
             }
-            let Some(target @ Ty::Struct(sid)) = self.resolve(result) else { continue };
-            if self.prog.impl_targs.get("Into").into_iter().flatten().any(|(source, arguments, generics)| {
-                (source.is_int() || self.prog.has_param(*source)) && matches!(arguments.as_slice(), [result]
-                    if self.prog.match_ty_exact(*result, target, &mut vec![None; *generics]))
-            }) {
-                continue;
-            }
-            let name = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
-            let mut candidates = self.prog.index.get(&name).into_iter().chain(self.prog.overloads.get(&name).into_iter().flatten())
-                .filter_map(|&id| {
-                    let sig = &self.prog.sigs[id as usize];
-                    let [input] = sig.params.as_slice() else { return None };
-                    if sig.impl_trait.as_deref() != Some("From") || !input.is_int() {
-                        return None;
-                    }
-                    let mut solved = vec![None; sig.generics.len()];
-                    (self.prog.match_ty_exact(sig.self_ty?, target, &mut solved) && self.prog.impl_bounds_hold(id, target)).then_some(*input)
-                });
-            if let Some(input) = candidates.next() && candidates.all(|other| other == input) {
+            if let Some(input) = self.resolve(result).and_then(|target| self.prog.unique_integer_from_source(target)) {
                 let known = self.known(input);
                 self.unify(receiver, known);
             }

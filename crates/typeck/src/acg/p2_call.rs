@@ -8344,6 +8344,19 @@ impl Cx<'_> {
             inferred.push(Some(ty));
             index
         });
+        if let [bound] = bounds.as_slice()
+            && let Some((tr, args)) = crate::ast_summary::bound_args(bound)
+            && tr == "Into"
+            && let [target] = args.as_slice()
+            && let Ok(target) = self.prog.resolve_g(target, &names)
+        {
+            let target = self.prog.partial_subst(target, &inferred);
+            if !self.prog.has_param(target) && !self.prog.names_placeholder(target, 0)
+                && let Some(ty) = self.prog.unique_integer_from_source(target)
+            {
+                return Some(ty);
+            }
+        }
         let inst: Vec<Ty> = inferred.iter().enumerate().map(|(i, t)| t.unwrap_or(Ty::Param(i as u8))).collect();
         let mut typed_bounds = Vec::new();
         let mut shared_parameter = false;
