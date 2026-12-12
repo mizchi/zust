@@ -2862,7 +2862,7 @@ impl Cx<'_> {
                             self.requested.push(iid);
                             let fr = self.fref(iid, &sig);
                             let v = self.b.ins().func_addr(PTR, fr);
-                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: sig.params.clone(), ret: sig.ret }));
+                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }));
                             self.same(SP, t, to)?;
                             return Ok((Some(v), t));
                         }
@@ -4980,7 +4980,7 @@ impl Cx<'_> {
             self.requested.push(iid);
             let fr = self.fref(iid, &sig);
             let v = self.b.ins().func_addr(PTR, fr);
-            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: sig.params.clone(), ret: sig.ret }));
+            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }));
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
@@ -5940,6 +5940,8 @@ impl Cx<'_> {
         sig.ret = ret;
         sig.is_main = false;
         sig.is_extern = false;
+        sig.extern_rust = false;
+        sig.variadic = false;
         let data = match callee {
             Indirect::Vtable { object, pinned, .. } => {
                 let pointer = self.b.ins().load(PTR, mf(), object, 0);
@@ -5952,7 +5954,7 @@ impl Cx<'_> {
                     Some(pointer)
                 }
             }
-            Indirect::Ptr(_) => None,
+            Indirect::Ptr(..) => None,
         };
         let mut vals = vec![];
         let mut reborrows = vec![];
@@ -5996,7 +5998,7 @@ impl Cx<'_> {
                 let vt = self.b.ins().load(PTR, mf(), object, 8);
                 self.b.ins().load(PTR, mf(), vt, 8 * index as i32)
             }
-            Indirect::Ptr(fp) => fp,
+            Indirect::Ptr(fp, _) => fp,
         };
         let mut cv = vec![];
         let sret = if is_sret(&sig) {
@@ -6011,6 +6013,9 @@ impl Cx<'_> {
             if let Some(v) = v {
                 self.push_arg(&mut cv, v, pt);
             }
+        }
+        if matches!(callee, Indirect::Ptr(_, true)) && (ret.is_agg() || params.iter().any(|t| t.is_agg())) {
+            return self.c_call(CCall::Pointer(fp), &sig, cv, sret, span);
         }
         let sr = self.b.import_signature(clif_sig(&sig));
         let previous = if let Indirect::Vtable { caller: Some(pos), .. } = callee {
@@ -6614,7 +6619,7 @@ impl Cx<'_> {
     #[inline(never)]
     pub(crate) fn generic_fn_fnptr(&self, ann: &crate::parse::Ty, init: &Expr) -> bool {
         let prog = self.prog;
-        let crate::parse::Ty::Fn(ps, _) = ann else { return false };
+        let crate::parse::Ty::Fn(ps, _, _) = ann else { return false };
         let Expr::Path(None, p) = init else { return false };
         if p.segs.len() != 1 || !p.segs[0].args.is_empty() {
             return false;
@@ -6845,7 +6850,7 @@ impl Cx<'_> {
         if !any_closure && !kinds.iter().any(|k| matches!(k, Some(Ty::Param(_)))) {
             return None;
         }
-        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret })))
+        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret })))
     }
 
     /// If t is a closure type (a struct instance), its argument and return types
@@ -7667,7 +7672,7 @@ impl Cx<'_> {
                     let context = if self.const_initializer { "constants" } else { "constant functions" };
                     return Err(self.at(expr_start(func), format!("function pointer calls are not allowed in {context}")));
                 }
-                let r = self.indirect_call(Indirect::Ptr(v), &f.params, f.ret, &args, SP);
+                let r = self.indirect_call(Indirect::Ptr(v, f.foreign_abi), &f.params, f.ret, &args, SP);
                 self.rg_fnptr_call(func, t, &args);
                 self.rg_took_call(c);
                 // (a result that holds references may hold what the arguments of such types borrow, as an elided

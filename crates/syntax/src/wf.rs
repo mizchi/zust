@@ -361,7 +361,7 @@ impl Known {
                 }
                 None
             }
-            PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).find_map(|t| self.check(t, statics, depth + 1)),
+            PTy::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).find_map(|t| self.check(t, statics, depth + 1)),
             PTy::Dyn(bs) | PTy::Impl(bs) => bs.iter().find_map(|b| match b {
                 Bound::Trait(_, p) => self.check(&PTy::Path(None, p.clone()), statics, depth + 1),
                 Bound::Lifetime(_) => None,
@@ -463,7 +463,7 @@ pub fn bounds_have_refs(g: &Generics) -> bool {
             PTy::Ref(l, _, i) => l.is_some() || has(i),
             PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has(i),
             PTy::Tuple(ts) => ts.iter().any(has),
-            PTy::Fn(ps, r) => ps.iter().any(has) || has(r),
+            PTy::Fn(ps, r, _) => ps.iter().any(has) || has(r),
             PTy::Path(q, p) => q.as_deref().is_some_and(has) || path_has(p),
             _ => false,
         }
@@ -489,7 +489,7 @@ pub(crate) fn names(t: &PTy, out: &mut Vec<String>) {
         }
         PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => names(i, out),
         PTy::Tuple(ts) => ts.iter().for_each(|t| names(t, out)),
-        PTy::Fn(ps, r) => {
+        PTy::Fn(ps, r, _) => {
             ps.iter().for_each(|t| names(t, out));
             names(r, out);
         }
@@ -578,7 +578,7 @@ fn self_ty_params(t: &crate::types::TySyn, tparams: &[String], out: &mut Vec<Str
         }
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self_ty_params(i, tparams, out, depth + 1),
         TySyn::App(_, args) | TySyn::Tuple(args) => args.iter().all(|a| self_ty_params(a, tparams, out, depth + 1)),
-        TySyn::Dyn(_) | TySyn::FnPtr(_) | TySyn::Assoc(..) | TySyn::Infer => false,
+        TySyn::Dyn(_) | TySyn::FnPtr(_, _) | TySyn::Assoc(..) | TySyn::Infer => false,
     }
 }
 

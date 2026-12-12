@@ -3100,7 +3100,7 @@ impl Cx<'_> {
             let pt = self.peek(recv).or_else(|| {
                 let sig = &self.prog.sigs[self.fn_item(strip_paren(recv))? as usize];
                 (!sig.is_generic() && !sig.is_unsafe && !sig.is_extern).then(|| {
-                    Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: sig.params.clone(), ret: sig.ret }))
+                    Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }))
                 })
             });
             let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
@@ -10314,7 +10314,7 @@ impl Cx<'_> {
                 Expr::Path(..) => match self.fn_item(a) {
                     Some(fid) if self.prog.sigs[fid as usize].generics.is_empty() => {
                         let fs = &self.prog.sigs[fid as usize];
-                        Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: fs.params.clone(), ret: fs.ret })))
+                        Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: fs.foreign_abi, params: fs.params.clone(), ret: fs.ret })))
                     }
                     Some(_) => None,
                     None => known_pointer(),
@@ -10327,7 +10327,7 @@ impl Cx<'_> {
                         let pts: Option<Vec<Ty>> = ps.iter().map(|(p, _)| self.lets.get(&(p as *const Pat as usize)).copied()).collect();
                         match (pts, self.peek(tail)) {
                             (Some(pts), Some(r)) if !pts.iter().chain([&r]).any(|&t| self.prog.has_param(t) || has_hole(self.prog, t)) => {
-                                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: pts, ret: r })))
+                                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params: pts, ret: r })))
                             }
                             _ => None,
                         }
@@ -11010,6 +11010,7 @@ impl Cx<'_> {
             // 関数アイテム (`or_insert_with(Vec::new)`) なら、境界を関数ポインタの期待型にして型引数を決める
             if let (Some((bps, bret)), None, Expr::Path(..)) = (&fb, exp, strip_paren(a)) {
                 let ft = crate::types::FnTy {
+                    foreign_abi: false,
                     params: bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect(),
                     ret: self.prog.partial_subst(*bret, &sol),
                 };
@@ -11028,7 +11029,7 @@ impl Cx<'_> {
                 if matches!(a_path, Expr::Path(..)) {
                     if let Some(ps) = self.blanket_fn_params(&sig0, pt) {
                         if self.fn_item(a_path).is_some_and(|f| self.prog.sigs[f as usize].is_generic()) {
-                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: ps, ret: Ty::Param(0) })));
+                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params: ps, ret: Ty::Param(0) })));
                         }
                     }
                 }
@@ -11165,7 +11166,7 @@ impl Cx<'_> {
                     if ps.is_empty() && exp.is_none() && ident_of(path).is_none_or(|name| self.lookup(name).is_none()) {
                         let ret = self.prog.partial_subst(*result, &sol);
                         if !self.prog.has_param(ret) && !has_hole(self.prog, ret) {
-                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: vec![], ret })));
+                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params: vec![], ret })));
                         }
                     }
                     (!ps.iter().any(|&t| self.prog.has_param(t))).then_some(ps)
@@ -12021,7 +12022,7 @@ impl Cx<'_> {
         let result = if dyn_bindings.is_empty() { sig.ret } else { super::dyn_call_result(self.prog, sig.ret, &dyn_bindings) };
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
-            return self.c_call(target, &sig, cv, sret, span).map(|(v, _)| (v, result));
+            return self.c_call(CCall::Symbol(target), &sig, cv, sret, span).map(|(v, _)| (v, result));
         }
         // (-O: 小さい prelude の関数は呼ばずに本体を展開する)
         if let Some(r) = self.try_inline(target, &sig, &cv)? {
@@ -12210,7 +12211,7 @@ impl Cx<'_> {
 
     /// Lowers aggregate values at a foreign call. Rust fat pointers use a pair of scalar registers and zero-sized
     /// values are ignored. C aggregates use the target's aggregate classification and may return through sret.
-    fn c_call(&mut self, target: u32, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
+    pub(crate) fn c_call(&mut self, target: CCall, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
         let mut it = cv.into_iter();
         let mut args = vec![];
         let ret_regs = match sret {
@@ -12301,10 +12302,22 @@ impl Cx<'_> {
             None if !sig.ret.is_agg() => clif_ty(sig.ret).into_iter().collect(),
             None => vec![],
         };
-        // (a variadic fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
-        let name = if sig.variadic { format!("\u{2}{}", sym_name('f', target)) } else { sym_name('f', target) };
-        let f = self.b.import_function(&name, rets);
-        let call = self.b.ins().call(f, &args);
+        let call = match target {
+            CCall::Symbol(target) => {
+                // The variadic trampoline sets the register count for a named C symbol.
+                let name = if sig.variadic { format!("\u{2}{}", sym_name('f', target)) } else { sym_name('f', target) };
+                let f = self.b.import_function(&name, rets);
+                self.b.ins().call(f, &args)
+            }
+            CCall::Pointer(pointer) => {
+                let signature = Signature {
+                    params: args.iter().map(|&arg| AbiParam::new(self.b.value_type(arg))).collect(),
+                    returns: rets.into_iter().map(AbiParam::new).collect(),
+                };
+                let signature = self.b.import_signature(signature);
+                self.b.ins().call_indirect(signature, pointer, &args)
+            }
+        };
         if sig.ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());

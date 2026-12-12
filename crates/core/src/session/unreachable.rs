@@ -87,7 +87,7 @@ pub(super) fn first_error(
 }
 
 fn never_function(pat: &Pat, ty: &Ty) -> bool {
-    matches!(pat, Pat::Ident(false, _, _, None)) && matches!(ty, Ty::Fn(_, output) if matches!(**output, Ty::Never))
+    matches!(pat, Pat::Ident(false, _, _, None)) && matches!(ty, Ty::Fn(_, output, _) if matches!(**output, Ty::Never))
 }
 
 fn offset_at(text: &str, pos: Pos) -> Option<usize> {

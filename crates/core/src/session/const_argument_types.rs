@@ -214,7 +214,7 @@ impl Checker<'_> {
             ParsedTy::Array(ty, len) => self.ty(ty).or_else(|| self.value(len, Ty::Usize))
                 .or_else(|| self.expr(len)),
             ParsedTy::Tuple(types) => types.iter().find_map(|ty| self.ty(ty)),
-            ParsedTy::Fn(params, ret) => params.iter().find_map(|ty| self.ty(ty)).or_else(|| self.ty(ret)),
+            ParsedTy::Fn(params, ret, _) => params.iter().find_map(|ty| self.ty(ty)).or_else(|| self.ty(ret)),
             ParsedTy::Dyn(bounds) | ParsedTy::Impl(bounds) => self.bounds(bounds),
             _ => None,
         }

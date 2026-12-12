@@ -170,6 +170,7 @@ pub fn intern_str(s: &str) -> &'static String {
 /// The contents of a fn pointer type `fn(A, B) -> R`
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FnTy {
+    pub foreign_abi: bool,
     pub params: Vec<Ty>,
     pub ret: Ty,
 }
@@ -300,7 +301,7 @@ pub enum TySyn {
     /// `dyn Trait` (the string of the bound)
     Dyn(String),
     /// `fn(A, B) -> R` (the last is the return value)
-    FnPtr(Vec<TySyn>),
+    FnPtr(Vec<TySyn>, bool),
     /// An associated type `T::Item` / `Self::Item`
     Assoc(Box<TySyn>, String),
     /// `_`, left to type inference (`collect::<Vec<_>>()`)

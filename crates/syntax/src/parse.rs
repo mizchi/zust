@@ -610,7 +610,7 @@ pub enum Ty {
     Slice(Box<Ty>),
     Array(Box<Ty>, Box<Expr>),
     Tuple(Vec<Ty>),
-    Fn(Vec<Ty>, Box<Ty>),
+    Fn(Vec<Ty>, Box<Ty>, bool),
     Impl(Vec<Bound>),
     Dyn(Vec<Bound>),
     Never,
@@ -2348,7 +2348,7 @@ impl Parser<'_> {
             let t = self.ty_inner(plus)?;
             // (E0581: a lifetime the fn pointer type's binder declares that its result names but none of its
             // parameters: no call can choose it (`for<'a> fn() -> &'a u32`). At the result's first use of it)
-            if !self.fragment && let Ty::Fn(ps, r) = &t {
+            if !self.fragment && let Ty::Fn(ps, r, _) = &t {
                 if let Some(l) = binder.iter().find(|l| crate::regions::mentions_lt(r, l) && !ps.iter().any(|p| crate::regions::constrains_lt(p, l))) {
                     let arrow = (at..self.i).find(|&k| self.toks[k].text == "-" && self.toks.get(k + 1).is_some_and(|t| t.text == ">"));
                     let pos = arrow.and_then(|a| (a..self.i).find(|&k| self.toks[k].kind == TokKind::Lifetime && self.toks[k].text == *l)).and_then(|k| self.toks.get(k));
@@ -2506,10 +2506,11 @@ impl Parser<'_> {
         let safe_fn = self.fragment && self.is_ident("safe") && self.peek_ident(1, "fn");
         if self.is_ident("fn") || self.is_ident("unsafe") || self.is_ident("extern") || safe_fn {
             self.i += usize::from(safe_fn);
-            while self.eat_ident("unsafe") || self.eat_ident("extern") {
-                if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
-                    self.i += 1;
-                }
+            self.eat_ident("unsafe");
+            let mut foreign_abi = self.eat_ident("extern");
+            if foreign_abi && let Some(abi) = self.tok(0).filter(|t| t.kind == TokKind::Lit) {
+                foreign_abi = crate::cfg::str_value(&abi.text).as_deref() != Some("Rust");
+                self.i += 1;
             }
             if !self.eat_ident("fn") {
                 return Err(self.err("expected `fn`"));
@@ -2542,7 +2543,7 @@ impl Parser<'_> {
             }
             self.expect_close(")")?;
             let ret = if self.eat_punct("->") { self.ty_no_bounds()? } else { Ty::Tuple(Vec::new()) };
-            return Ok(Ty::Fn(ps, Box::new(ret)));
+            return Ok(Ty::Fn(ps, Box::new(ret), foreign_abi));
         }
         if self.is_punct("<") {
             // `<T as Trait>::Name`
@@ -5584,7 +5585,7 @@ fn opaque_bound_pos(ty: &Ty) -> Option<Pos> {
         Ty::Path(q, path) => q.as_deref().and_then(opaque_bound_pos).or_else(|| path_opaque_bound_pos(path)),
         Ty::Ref(_, _, inner) | Ty::Ptr(_, inner) | Ty::Slice(inner) | Ty::Array(inner, _) => opaque_bound_pos(inner),
         Ty::Tuple(types) => types.iter().find_map(opaque_bound_pos),
-        Ty::Fn(params, ret) => params.iter().find_map(opaque_bound_pos).or_else(|| opaque_bound_pos(ret)),
+        Ty::Fn(params, ret, _) => params.iter().find_map(opaque_bound_pos).or_else(|| opaque_bound_pos(ret)),
         Ty::Dyn(bounds) => bounds.iter().find_map(|bound| match bound {
             Bound::Trait(_, path) => path_opaque_bound_pos(path),
             _ => None,
@@ -5669,9 +5670,10 @@ pub fn ty_text(t: &Ty) -> String {
             let v: Vec<String> = v.iter().map(ty_text).collect();
             format!("({})", v.join(", "))
         }
-        Ty::Fn(ps, r) => {
+        Ty::Fn(ps, r, foreign_abi) => {
             let v: Vec<String> = ps.iter().map(ty_text).collect();
-            format!("fn({}) -> {}", v.join(", "), ty_text(r))
+            let abi = if *foreign_abi { "extern \"C\" " } else { "" };
+            format!("{abi}fn({}) -> {}", v.join(", "), ty_text(r))
         }
         Ty::Impl(bs) => format!("impl {}", bounds_text(bs)),
         Ty::Dyn(bs) => format!("dyn {}", bounds_text(bs)),
@@ -6040,7 +6042,7 @@ fn ty_has_infer(t: &Ty) -> bool {
         // (`[i32; _]`: its length too)
         Ty::Array(i, n) => ty_has_infer(i) || matches!(&**n, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_"),
         Ty::Tuple(ts) => ts.iter().any(ty_has_infer),
-        Ty::Fn(ps, r) => ps.iter().any(ty_has_infer) || ty_has_infer(r),
+        Ty::Fn(ps, r, _) => ps.iter().any(ty_has_infer) || ty_has_infer(r),
         // (`&dyn Fn(_)`: the arguments of a bound's trait)
         Ty::Dyn(bs) | Ty::Impl(bs) => bs.iter().any(|b| match b {
             Bound::Trait(_, p) => p.segs.iter().any(|s| {
