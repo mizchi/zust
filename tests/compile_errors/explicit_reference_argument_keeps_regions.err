@@ -1,0 +1,1 @@
+24:5: cannot return a reference to a local variable: `events` is dropped when the function returns (E0515)

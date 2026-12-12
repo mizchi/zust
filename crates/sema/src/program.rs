@@ -477,10 +477,18 @@ struct EarlyGenericRecordMethod {
     body: String,
 }
 
+#[derive(Clone)]
+struct EarlyRecordMethodSignature {
+    result: TySyn,
+    arguments: Vec<TySyn>,
+}
+
 struct EarlyRecordMethod<'a> {
     owner: u32,
     body: &'a str,
     result: Ty,
+    arguments: &'a [TySyn],
+    argument_names: &'a [String],
     generics: Option<(&'a EarlyGenericRecordMethod, TyEnv)>,
 }
 
@@ -882,6 +890,29 @@ struct ConstCallableObligation {
     static_return: Option<Ty>,
 }
 
+/// A standard Path behind references, smart pointers, or Option, as written before Path becomes str.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathNesting(u32);
+
+#[derive(Clone, Copy)]
+pub(crate) enum PathWrapper {
+    Pointer = 1,
+    Option = 2,
+}
+
+impl PathNesting {
+    pub(crate) const PATH: Self = Self(0);
+
+    fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
+        // Each wrapper uses two bits. The outermost wrapper is in the low bits.
+        (self.0 <= u32::MAX >> 2).then_some(Self((self.0 << 2) | wrapper as u32))
+    }
+
+    pub(crate) fn unwrap(self, wrapper: PathWrapper) -> Option<Self> {
+        (self.0 & 3 == wrapper as u32).then_some(Self(self.0 >> 2))
+    }
+}
+
 #[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
@@ -896,6 +927,7 @@ pub struct Program {
     pub track_path_values: bool,
     /// Parameters written as `Path`, before resolution erases the prelude alias.
     pub path_params: FxMap<u32, Vec<usize>>,
+    path_fields: FxMap<u32, Vec<(String, PathNesting)>>,
     pub path_returns: FxSet<u32>,
     pub os_string_push: Option<u32>,
     pub os_string_into_vec: Option<u32>,
@@ -1185,7 +1217,7 @@ pub struct Program {
     const_callable_obligations: CloneMutex<FxSet<ConstCallableObligation>>,
     const_callable_traits_ready: bool,
     early_const_fn_items: FxMap<String, SigSyn>,
-    early_record_methods: FxMap<String, TySyn>,
+    early_record_methods: FxMap<String, EarlyRecordMethodSignature>,
     early_generic_record_methods: FxMap<String, EarlyGenericRecordMethod>,
     /// Same-named fns of separate trait impls for one type (`impl From<&str> for P`, `impl From<String> for P`):
     /// the first name → the candidates (later ones are named like `P::from#1`). The caller picks by argument types
@@ -2101,8 +2133,21 @@ impl Insts {
                 // and `T: Bar<&'b isize>`, higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs)
                 // (the solver's answer, asked once: the check below asks the same goal again)
                 let mut held: Option<crate::traits::Ans> = None;
+                let holds = |bound: &str| {
+                    if own && let Some(owner) = b.self_ty && !gn.contains(&"Self") && names_word(bound, "Self") {
+                        let owner = prog.subst(owner, &args);
+                        if !prog.has_param(owner) && !prog.names_placeholder(owner, 0) {
+                            let mut names = gn.clone();
+                            names.push("Self");
+                            let mut arguments = args.clone();
+                            arguments.push(owner);
+                            return prog.tdb.holds_in(prog, t, bound, &names, &arguments);
+                        }
+                    }
+                    prog.tdb.holds_in(prog, t, bound, &gn, &args)
+                };
                 if own && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
-                    let h = prog.tdb.holds_in(prog, t, tr, &gn, &args);
+                    let h = holds(tr);
                     held = Some(h);
                     match h {
                         crate::traits::Ans::No => {
@@ -2216,7 +2261,7 @@ impl Insts {
                     let r = !blanket && !fn_of_ref && !unit_known && inst_tr().as_deref().is_none_or(|b| b == tr || !prog.implements(t, b));
                     r
                 };
-                if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| prog.tdb.holds_in(prog, t, tr, &gn, &args)) == crate::traits::Ans::No) {
+                if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| holds(tr)) == crate::traits::Ans::No) {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",
                         // (without zustc's mark of std's types: `String`, not `__u_String`)
@@ -3085,6 +3130,7 @@ impl Program {
             path_to_owned: None,
             track_path_values: false,
             path_params: FxMap::default(),
+            path_fields: FxMap::default(),
             path_returns: FxSet::default(),
             os_string_push: None,
             os_string_into_vec: None,
@@ -3414,10 +3460,15 @@ impl Program {
                     .and_then(|(_, sig)| sig.self_ty.as_ref().map(|ty| (sig, ty)));
                 if let Some((sig, owner @ TySyn::Named(_))) = inherent
                     && sig.has_self && !sig.is_unsafe && sig.generics.is_empty()
-                    && matches!(sig.params.as_slice(), [parameter] if parameter == owner)
-                    && matches!(sig.ret, TySyn::Named(_) | TySyn::Prim(_) | TySyn::Tuple(_))
+                    && let [receiver, arguments @ ..] = sig.params.as_slice()
+                    && receiver == owner && ps.len() == sig.params.len()
+                    && (matches!(sig.ret, TySyn::Named(_))
+                        || arguments.is_empty() && matches!(sig.ret, TySyn::Prim(_) | TySyn::Tuple(_)))
                 {
-                    p.early_record_methods.insert(n.clone(), sig.ret.clone());
+                    p.early_record_methods.insert(n.clone(), EarlyRecordMethodSignature {
+                        result: sig.ret.clone(),
+                        arguments: arguments.to_vec(),
+                    });
                 }
                 let inherent = inherent.filter(|(_, ty)| matches!(ty, TySyn::App(..)));
                 if let Some((_, sig)) = sm.fns.iter().find(|(name, sig)| name == n
@@ -4568,6 +4619,7 @@ impl Program {
                 // (a generic associated type, `type Output<O> = O`: its own parameters after the mark, which the
                 // signature's `Self::Output<X>` gives)
                 let mut borrowed_assoc_regions = vec![];
+                let mut result_assoc_regions = None;
                 let mut own: Vec<(String, Vec<String>, TySyn)> = match (it.kind, &ss.self_ty) {
                     (crate::lexer::ItemKind::ImplMember(h), Some(self_ty)) => own_assocs
                         .get(&(h as usize))
@@ -4579,6 +4631,9 @@ impl Program {
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
                                 if k == g.len() && let Some(codes) = regions {
+                                    if matches!(&ss.ret, TySyn::Assoc(base, name) if &**base == self_ty && name == n) {
+                                        result_assoc_regions = Some(*codes);
+                                    }
                                     for (i, ty) in ss.params.iter().chain([&ss.ret]).enumerate() {
                                         if matches!(ty, TySyn::Ref(_, inner)
                                             if matches!(&**inner, TySyn::Assoc(base, name) if &**base == self_ty && name == n))
@@ -4853,6 +4908,14 @@ impl Program {
                                 slots.truncate(1);
                                 slots.extend_from_slice(codes);
                             }
+                        }
+                        // The impl's associated value supplies the regions of a bare `Self::Assoc` result.
+                        if let Some(codes) = result_assoc_regions
+                            && let Some(slots) = r.slots.last_mut()
+                            && slots.as_slice() == [crate::types::R_UNKNOWN]
+                        {
+                            slots.clear();
+                            slots.extend_from_slice(codes);
                         }
                         // (a result that is a projection: the slots of its part that is the result's type, the value
                         // its impl gives (`<&'b &'a () as ToArg<&'b str>>::Arg` with `type Arg = T;`: `&'b str`'s))
@@ -6182,6 +6245,16 @@ impl Program {
             }
         }
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
+        if p.track_path_values {
+            for (name, fields) in sums.iter().take(user).flat_map(|sm| &sm.structs) {
+                let Some(&id) = p.struct_index.get(name) else { continue };
+                for (name, ty) in fields {
+                    if let Some(path) = p.path_nesting(ty, |name| p.structs[id as usize].generics.iter().any(|param| param == name)) {
+                        p.path_fields.entry(id).or_default().push((name.clone(), path));
+                    }
+                }
+            }
+        }
         if let Some(checks) = p.scalar_const_bound_checks.take() {
             for ScalarConstBoundCheck { ty, bound, line } in checks.lock().unwrap().iter() {
                 if !p.scalar_const_bound_holds(*ty, bound) {
@@ -6846,6 +6919,63 @@ impl Program {
         for (m, e) in add {
             self.ref_dispatch.entry(m).or_default().push(e);
         }
+    }
+
+    pub(crate) fn path_nesting(&self, ty: &TySyn, is_parameter: impl Fn(&str) -> bool) -> Option<PathNesting> {
+        self.path_nesting_at(ty, &is_parameter, 0)
+    }
+
+    fn path_nesting_at(&self, mut ty: &TySyn, is_parameter: &impl Fn(&str) -> bool, depth: u32) -> Option<PathNesting> {
+        if depth == 16 {
+            return None;
+        }
+        while let TySyn::Ref(_, inner) = ty {
+            ty = inner;
+        }
+        if let TySyn::Named(name) = ty && is_parameter(name) {
+            return None;
+        }
+        if self.std_path_type(ty) {
+            return Some(PathNesting::PATH);
+        }
+        match ty {
+            TySyn::Named(name) => {
+                let (params, target) = self.aliases.get(name)?;
+                if self.struct_index.contains_key(name) || !params.is_empty() {
+                    return None;
+                }
+                self.path_nesting_at(target, is_parameter, depth + 1)
+            }
+            TySyn::App(name, args) if let [inner] = args.as_slice() => {
+                let wrapper = match name.as_str() {
+                    "Box" if !self.struct_index.contains_key(name) => PathWrapper::Pointer,
+                    "std::boxed::Box" | "alloc::boxed::Box" => PathWrapper::Pointer,
+                    "Arc" | "Rc" => {
+                        let &id = self.struct_index.get(name)?;
+                        if *self.struct_item.get(id as usize)? < self.std_items_from {
+                            return None;
+                        }
+                        PathWrapper::Pointer
+                    }
+                    "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc" => PathWrapper::Pointer,
+                    "Option" => {
+                        let &id = self.struct_index.get(name)?;
+                        if *self.struct_item.get(id as usize)? < self.std_items_from {
+                            return None;
+                        }
+                        PathWrapper::Option
+                    }
+                    "std::option::Option" | "core::option::Option" => PathWrapper::Option,
+                    _ => return None,
+                };
+                self.path_nesting_at(inner, is_parameter, depth + 1)?.wrap(wrapper)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn field_path(&self, base: u32, field: &str) -> Option<PathNesting> {
+        self.path_fields.get(&base)?.iter().find_map(|(name, path)| (name == field).then_some(*path))
     }
 
     /// Whether a type's text names std's Path or OsStr (`Path`, `std::path::Path`, `OsStr`), which the prelude has as
@@ -10280,7 +10410,7 @@ impl Program {
         })
     }
 
-    fn early_record_method(&self, receiver: &crate::parse::Expr, method: &str, depth: u32) -> Option<EarlyRecordMethod<'_>> {
+    fn early_record_method(&self, receiver: &crate::parse::Expr, method: &str, arity: usize, depth: u32) -> Option<EarlyRecordMethod<'_>> {
         if depth > 64 || (self.early_record_methods.is_empty() && self.early_generic_record_methods.is_empty()) {
             return None;
         }
@@ -10292,9 +10422,18 @@ impl Program {
         }
         let name = format!("{}::{method}", definition.name);
         if definition.generics.is_empty() {
-            let result = self.resolve(self.early_record_methods.get(&name)?).ok()?;
-            let (_, body) = self.const_fns.get(&name)?;
-            return Some(EarlyRecordMethod { owner, body, result, generics: None });
+            let signature = self.early_record_methods.get(&name)?;
+            if signature.arguments.len() != arity {
+                return None;
+            }
+            let result = self.resolve(&signature.result).ok()?;
+            let (parameters, body) = self.const_fns.get(&name)?;
+            return Some(EarlyRecordMethod {
+                owner, body, result, arguments: &signature.arguments, argument_names: &parameters[1..], generics: None,
+            });
+        }
+        if arity != 0 {
+            return None;
         }
         let declaration = self.early_generic_record_methods.get(&name)?;
         let args = &self.structs[owner as usize].args;
@@ -10304,7 +10443,9 @@ impl Program {
         let params = declaration.parameters.iter().zip(args).map(|((name, _), &ty)| (name.clone(), ty)).collect();
         let env = TyEnv { self_sid: Some(base), self_ty: Some(ty), params };
         let result = self.resolve_env(&declaration.result, &env).ok()?;
-        Some(EarlyRecordMethod { owner, body: &declaration.body, result, generics: Some((declaration, env)) })
+        Some(EarlyRecordMethod {
+            owner, body: &declaration.body, result, arguments: &[], argument_names: &[], generics: Some((declaration, env)),
+        })
     }
 
     fn early_record_receiver_ty(&self, receiver: &crate::parse::Expr, depth: u32) -> Option<Ty> {
@@ -10313,8 +10454,8 @@ impl Program {
             return None;
         }
         match strip_parens(receiver) {
-            Expr::MethodCall(receiver, method, types, args, _) if types.is_empty() && args.is_empty() => {
-                self.early_record_method(receiver, method, depth + 1).map(|call| call.result)
+            Expr::MethodCall(receiver, method, types, args, _) if types.is_empty() => {
+                self.early_record_method(receiver, method, args.len(), depth + 1).map(|call| call.result)
             }
             Expr::Field(record, name, _) => {
                 let Ty::Struct(owner) = self.early_record_receiver_ty(record, depth + 1)? else { return None };
@@ -10351,23 +10492,50 @@ impl Program {
         }
     }
 
+    fn const_record_method_operand(&self, operand: &crate::parse::Expr, depth: u32) -> R<crate::parse::Expr> {
+        if let crate::parse::Expr::Path(None, path) = strip_parens(operand)
+            && let Some((index, name)) = crate::ast_consteval::assoc_const(self, path)
+        {
+            let initializer = self.const_initializer(name, &self.consts[index as usize].expr)?;
+            return self.const_record_value(&initializer, depth);
+        }
+        self.const_record_value(operand, depth)
+    }
+
     fn eval_early_record_method<T>(
-        &self, receiver: &crate::parse::Expr, call: EarlyRecordMethod<'_>, depth: u32, at: crate::parse::Pos,
+        &self, receiver: &crate::parse::Expr, arguments: &[crate::parse::Expr], call: EarlyRecordMethod<'_>, depth: u32, at: crate::parse::Pos,
         finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         use crate::parse::Expr;
         if !self.structs[self.base_of(call.owner) as usize].laid {
             return Err(CONST_RECORD_LAYOUT_PENDING.into());
         }
-        let receiver = if let Expr::Path(None, path) = strip_parens(receiver)
-            && let Some((index, name)) = crate::ast_consteval::assoc_const(self, path)
-        {
-            self.const_record_value(&self.const_initializer(name, &self.consts[index as usize].expr)?, depth + 1)?
-        } else {
-            self.const_record_value(receiver, depth + 1)?
-        };
+        let receiver = self.const_record_method_operand(receiver, depth + 1)?;
         let Expr::Block(_, _, block) = crate::parse::parse_expr(call.body)? else { return Err("unsupported const fn".into()) };
         let mut bindings = vec![("self".into(), 0, None, Some(receiver))];
+        if !arguments.is_empty() {
+            let env = TyEnv { self_ty: Some(Ty::Struct(call.owner)), ..Default::default() };
+            for ((name, syntax), argument) in call.argument_names.iter().zip(call.arguments).zip(arguments) {
+                let ty = self.resolve_env(syntax, &env)?;
+                let kind = match ty {
+                    Ty::Bool => Some(It::BOOL),
+                    Ty::Char => Some(It::CHAR),
+                    ty => It::of_ty(ty),
+                };
+                if let Some(kind) = kind {
+                    let value = self.typed_const_argument(argument, kind, depth + 1, "mismatched constant method argument", None)?;
+                    bindings.push((name.clone(), value, Some(kind), None));
+                } else if matches!(ty, Ty::Struct(id) if !self.structs[id as usize].is_enum) {
+                    let value = self.const_record_method_operand(argument, depth + 1)?;
+                    if self.const_ty_of(&value) != Some(ty) {
+                        return Err("mismatched record argument type in constant method".into());
+                    }
+                    bindings.push((name.clone(), 0, None, Some(value)));
+                } else {
+                    return Err("unsupported argument type in constant record method".into());
+                }
+            }
+        }
         if let Some((declaration, env)) = &call.generics {
             for ((name, kind), (_, argument)) in declaration.parameters.iter().zip(&env.params) {
                 if let Some(kind) = *kind {
@@ -10378,6 +10546,23 @@ impl Program {
         }
         self.eval_block_with(&block, &mut bindings, depth + 1, None, true, call.generics.as_ref().map(|(_, env)| env), finish)
             .map_err(|error| placed_at(unplaced(error), at))
+    }
+
+    pub(crate) fn const_record_method_value(
+        &self, expression: &crate::parse::Expr, expected: Option<Ty>, depth: u32,
+    ) -> Option<R<crate::parse::Expr>> {
+        let crate::parse::Expr::MethodCall(receiver, method, types, arguments, span) = expression else { return None };
+        if !types.is_empty() {
+            return None;
+        }
+        let call = self.early_record_method(receiver, method, arguments.len(), depth)?;
+        let Ty::Struct(result) = call.result else { return None };
+        if self.is_tuple(result) || self.structs[result as usize].is_enum || expected.is_some_and(|ty| ty != call.result) {
+            return None;
+        }
+        Some(self.eval_early_record_method(receiver, arguments, call, depth, span.start, |tail| {
+            self.const_record_value(tail, depth + 1)
+        }))
     }
 
     /// The part `pick` takes from the value of the constant expression b (through `&`, `*`, parentheses and other
@@ -10401,14 +10586,17 @@ impl Program {
             Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, None, |tail| {
                 self.const_part(tail, depth + 1, pick)
             }),
-            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
-                && let Some(call @ EarlyRecordMethod { result: Ty::Struct(result), .. }) = self.early_record_method(receiver, method, depth + 1)
-                && !self.is_tuple(result) && !self.structs[result as usize].is_enum =>
+            Expr::MethodCall(..) if let Some(record) = self.const_record_method_value(b, None, depth + 1) => {
+                self.const_part(&record?, depth + 1, pick).map(|(part, _)| (part, true))
+            }
+            // A constructor called on a concrete alias carries its result type even
+            // when no surrounding field or initializer supplies an expected type.
+            Expr::Call(function, _) if let Expr::Path(None, path) = strip_parens(function)
+                && let Some(ty) = self.early_record_constructor_type(path)
+                && let Some(result_path) = self.const_record_type_path(ty)
+                && let Some(record) = self.eval_early_record_constructor(b, ty, &result_path, &[], depth + 1) =>
             {
-                let record = self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
-                    self.const_record_value(tail, depth + 1)
-                })?;
-                self.const_part(&record, depth + 1, pick).map(|(part, _)| (part, true))
+                self.const_part(&record?, depth + 1, pick).map(|(part, _)| (part, true))
             }
             Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
                 && let Some(result) = crate::ast_consteval::const_tuple_constructor(self, path, args, None, depth + 1) =>
@@ -10743,6 +10931,19 @@ impl Program {
             Some(self.const_record_value(&Expr::Struct(record_path.clone(), fields, None), depth + 1))
         })?;
         value
+    }
+
+    fn early_record_constructor_type(&self, path: &crate::parse::Path) -> Option<Ty> {
+        if self.early_record_constructors.is_empty() || path.global {
+            return None;
+        }
+        let [owner, constructor] = path.segs.as_slice() else { return None };
+        if owner.args.is_empty() && constructor.args.is_empty() && !self.aliases.contains_key(&owner.name) {
+            return None;
+        }
+        let ty @ Ty::Struct(sid) = self.path_self(path, &TyEnv::default())? else { return None };
+        let base = &self.structs[self.base_of(sid) as usize].name;
+        self.early_record_constructors.contains_key(&format!("{base}::{}", constructor.name)).then_some(ty)
     }
 
     fn eval_early_record_constructor(
@@ -11137,6 +11338,11 @@ impl Program {
                         env.push((name.clone(), 0, None, Some(value)));
                         continue;
                     }
+                    // A record method's record result stays a record for a later receiver (`let next = self.plus(n);`).
+                    if let Some(record) = self.const_record_method_value(strip_parens(&x), None, depth + 1) {
+                        env.push((name.clone(), 0, None, Some(record?)));
+                        continue;
+                    }
                     let lt = ty.as_ref().and_then(|t| {
                         if let Some(types) = types && let Ok(syntax) = crate::ast_types::tysyn(t, None)
                             && let Ok(ty) = self.resolve_env(&syntax, types)
@@ -11369,13 +11575,13 @@ impl Program {
                 self.eval_const_tuple_in(&value, Some(result), depth + 1, types)
             }
             Expr::MethodCall(receiver, method, generics, args, span) if generics.is_empty() && args.is_empty()
-                && let Some(call) = self.early_record_method(receiver, method, depth + 1) =>
+                && let Some(call) = self.early_record_method(receiver, method, 0, depth + 1) =>
             {
                 let result = call.result;
                 if shape.is_some_and(|expected| expected != result) {
                     return Err("mismatched tuple type in constant".into());
                 }
-                self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
+                self.eval_early_record_method(receiver, &[], call, depth + 1, span.start, |tail| {
                     self.eval_const_tuple_in(tail, Some(result), depth + 1, None)
                 })
             }
@@ -13216,10 +13422,10 @@ impl Program {
                     && let Expr::MethodCall(receiver, method, types, args, span) = strip_parens(x)
                     && types.is_empty() && args.is_empty()
                     && let Some(call @ EarlyRecordMethod { result: Ty::Ref(false, pointee), .. }) =
-                        self.early_record_method(receiver, method, depth + 1)
+                        self.early_record_method(receiver, method, 0, depth + 1)
                     && let Some(kind) = It::of_ty(*pointee)
                 {
-                    return self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
+                    return self.eval_early_record_method(receiver, &[], call, depth + 1, span.start, |tail| {
                         let Expr::Ref(false, value) = strip_parens(tail) else { return Err("unsupported constant reference result".into()) };
                         self.eval_t(value, depth + 1, Some(kind))
                     });
@@ -13610,10 +13816,10 @@ impl Program {
                 self.eval_t(&value, depth + 1, It::of_ty(ty))
             }
             Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
-                && let Some(call @ EarlyRecordMethod { result: ty, .. }) = self.early_record_method(receiver, method, depth + 1)
+                && let Some(call @ EarlyRecordMethod { result: ty, .. }) = self.early_record_method(receiver, method, 0, depth + 1)
                 && let Some(kind) = It::of_ty(ty).or_else(|| (ty == Ty::Bool).then_some(It::BOOL)) =>
             {
-                let (value, _) = self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
+                let (value, _) = self.eval_early_record_method(receiver, &[], call, depth + 1, span.start, |tail| {
                     self.eval_t(tail, depth + 1, Some(kind))
                 })?;
                 Ok((kind.wrap(value), Some(kind)))
@@ -13847,6 +14053,9 @@ impl Program {
                 (!self.structs[sid as usize].is_enum && self.structs[sid as usize].generics.is_empty()).then_some(Ty::Struct(sid))
             }
             Expr::Call(function, _) if let Expr::Path(None, path) = strip_parens(function) => {
+                if let Some(ty) = self.early_record_constructor_type(path) {
+                    return Some(ty);
+                }
                 if !self.const_generic_fns.is_empty()
                     && let Some(id) = self.fn_by_p(&PPath::of(path), None)
                     && self.const_generic_fns.contains_key(&self.names[id as usize])
@@ -14291,11 +14500,11 @@ impl Program {
             TySyn::FnPtr(ts) => take(pos, out, R_FN) && ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, true, depth + 1)),
             TySyn::Named(n) | TySyn::App(n, _) => {
                 let args: &[TySyn] = if let TySyn::App(_, a) = t { a } else { &[] };
-                if n == "Self" {
-                    return false;
-                }
                 if args.is_empty() && tps.contains(&n.as_str()) {
                     return true;
+                }
+                if n == "Self" {
+                    return false;
                 }
                 // (an alias with lifetime parameters: its codes with each of its own lifetimes the use's, elided ones
                 // where the use writes none; type arguments only of no region, whose codes (none, or a path's mark) are
@@ -14320,7 +14529,29 @@ impl Program {
                             return false;
                         }
                     }
-                    out.extend(ac.iter().map(|&x| if (x as usize) < k { given[x as usize] } else { x }));
+                    let code_at_use = |code: u8| given.get(code as usize).copied().unwrap_or(code);
+                    let mut alias_codes = ac.iter().copied();
+                    while let Some(code) = alias_codes.next() {
+                        if code != R_DYN_ARGS {
+                            out.push(code_at_use(code));
+                            continue;
+                        }
+                        let Some(count) = alias_codes.next() else { return false };
+                        // A trait object's side table lists distinct named lifetimes at this use site.
+                        let marker = out.len();
+                        out.extend([R_DYN_ARGS, 0]);
+                        let start = out.len();
+                        for arg in alias_codes.by_ref().take(count as usize).map(code_at_use) {
+                            if arg < R_STATIC && !out[start..].contains(&arg) {
+                                out.push(arg);
+                            }
+                        }
+                        if out.len() == start {
+                            out.truncate(marker);
+                        } else {
+                            out[marker + 1] = (out.len() - start) as u8;
+                        }
+                    }
                     return true;
                 }
                 if let (Some(ac), true) = (self.alias_rcodes.get(n), args.is_empty()) {
