@@ -7660,7 +7660,21 @@ fn rename_module_collisions_pass(
             // can refer to a module imported under an alias at the crate root.
             deferred_module_imports.retain(|(at, path, local)| {
                 let sc = scope_of(*at);
-                let Some(target) = resolve_path(sc, path, *at, &names, use_lead(*at)).filter(|&m| importable_module(sc, m)) else {
+                let lead = use_lead(*at);
+                let roots = if lead { 0 } else {
+                    match path[0].as_slice() {
+                        b"self" | b"crate" => 1,
+                        b"super" => path.iter().take_while(|name| name.as_slice() == b"super").count(),
+                        _ => 0,
+                    }
+                };
+                // Once the explicit scope is known, resolve its path in one walk.
+                let target = if roots != 0 {
+                    resolve_mod(sc, &path[..roots]).and_then(|module| names.walk(sc, module, &path[roots..]))
+                } else {
+                    resolve_path(sc, path, *at, &names, lead)
+                };
+                let Some(target) = target.filter(|&m| importable_module(sc, m)) else {
                     return true;
                 };
                 aliases.push((*at, sc, local.clone(), target));
