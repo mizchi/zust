@@ -1328,6 +1328,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_child_imports_an_external_module_alias_from_its_parent() {
+        let src = "
+            mod dep { pub mod api { pub struct Value; } }
+            mod consumer { mod provider {
+                mod child {
+                    use super::engine;
+                    pub fn accept(_: engine::api::Value) {}
+                }
+                pub(crate) use dep as engine;
+            }}";
+        for crates in [vec!["dep".into()], vec!["dep".into(), "consumer".into()]] {
+            let out = flatten_modules_in(src, &crates).unwrap();
+            assert!(out.contains("(_: dep__api__Value)"), "{out}");
+        }
+    }
+
     /// An import from outside the program is not one of its modules, though its last name is one's (#254, bumpalo:
     /// `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`, whose `alloc::AllocErr` stays its own)
     #[test]
@@ -7363,7 +7380,8 @@ fn rename_module_collisions_pass(
                         }
                     }
                 } else if path.len() > 1 && (path.first() == path.last()
-                    || matches!(path.as_slice(), [root, _] if !lead && root == b"crate")
+                    // An explicitly scoped import can name another module's alias, declared later.
+                    || !lead && matches!(path[0].as_slice(), b"crate" | b"self" | b"super")
                     // An intermediate module can be a re-export, as in
                     // `pub use common::typenum::consts`.
                     || path.last().is_some_and(|name| module_names.contains(name.as_slice())))
@@ -7663,7 +7681,21 @@ fn rename_module_collisions_pass(
             // can refer to a module imported under an alias at the crate root.
             deferred_module_imports.retain(|(at, path, local)| {
                 let sc = scope_of(*at);
-                let Some(target) = resolve_path(sc, path, *at, &names, use_lead(*at)).filter(|&m| importable_module(sc, m)) else {
+                let lead = use_lead(*at);
+                let roots = if lead { 0 } else {
+                    match path[0].as_slice() {
+                        b"self" | b"crate" => 1,
+                        b"super" => path.iter().take_while(|name| name.as_slice() == b"super").count(),
+                        _ => 0,
+                    }
+                };
+                // Once the explicit scope is known, resolve its path in one walk.
+                let target = if roots != 0 {
+                    resolve_mod(sc, &path[..roots]).and_then(|module| names.walk(sc, module, &path[roots..]))
+                } else {
+                    resolve_path(sc, path, *at, &names, lead)
+                };
+                let Some(target) = target.filter(|&m| importable_module(sc, m)) else {
                     return true;
                 };
                 aliases.push((*at, sc, local.clone(), target));
@@ -9984,6 +10016,7 @@ impl<'a> Names<'a> {
     /// The module seg that m's globs bring in (libc: `pub use new::*;` at the root, `pub(crate) use linux_uapi::*;` in
     /// new, so `crate::linux`)
     fn module_via_globs(&self, viewer: usize, m: usize, seg: &[u8]) -> ModHit {
+        let Some(globs) = self.adj.get(&m) else { return ModHit::None };
         let key = (viewer, m, seg.to_vec());
         if let Some(&r) = self.modules.borrow().get(&key) {
             if r == ModHit::None && self.active_mods.borrow().contains(&key) {
@@ -9995,8 +10028,9 @@ impl<'a> Names<'a> {
         self.active_mods.borrow_mut().insert(key.clone());
         self.modules.borrow_mut().insert(key.clone(), ModHit::None);
         let mut found = ModHit::None;
-        let targets: Vec<usize> = self.globs_of(viewer, m).collect();
-        for t in targets {
+        let inner = self.within(viewer, m);
+        for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
+            let t = entry.1;
             let r = match self.child(viewer, t, seg) {
                 Some(c) => ModHit::One(c),
                 None => self.module_via_globs(viewer, t, seg),
