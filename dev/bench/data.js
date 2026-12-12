@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797089459794,
+  "lastUpdate": 1797089467487,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -384540,6 +384540,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/daa713aa5171a0c49e9abcc1982468c178986429"
         },
         "date": 1797088710221,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 81.481,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 76.19,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.591,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f521b4a19cc996284b03f8f166f0fa4ae607dc40",
+          "message": "Evaluate scalar const methods on records when emission is unsupported (#1897)",
+          "timestamp": "2026-12-13T00:16:05+09:00",
+          "tree_id": "cb8dbf8adab62faea327f888f45a15ae9f77a004",
+          "url": "https://github.com/mizchi/zust/commit/f521b4a19cc996284b03f8f166f0fa4ae607dc40"
+        },
+        "date": 1797089466408,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
