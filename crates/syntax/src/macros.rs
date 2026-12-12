@@ -1824,6 +1824,7 @@ fn attributed_block_statement(mut body: String) -> String {
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
 fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>) {
+    let arrow_at = |i| matches!((body.get(i), body.get(i + 1)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>');
     let mut i = 0;
     while i < body.len() {
         match &body[i] {
@@ -1865,7 +1866,7 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             }
             // (a match arm binding just a name, `_x => ..`)
             Pt::Tok(TokenTree::Ident(n))
-                if matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>')
+                if arrow_at(i + 1)
                     && !(i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ':' || c.as_char() == '\'')) =>
             {
                 let n = n.to_string();
@@ -1893,7 +1894,8 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             Pt::Group(Delimiter::Parenthesis, inner, _)
                 if i > 0
                     && matches!(&body[i - 1], Pt::Tok(TokenTree::Ident(_)))
-                    && matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>') =>
+                    && (arrow_at(i + 1) || matches!(body.get(i + 1), Some(Pt::Tok(TokenTree::Ident(k))) if k == "if")
+                        && (i + 2..body.len()).take_while(|&j| !matches!(&body[j], Pt::Tok(TokenTree::Punct(p)) if matches!(p.as_char(), ',' | ';'))).any(arrow_at)) =>
             {
                 let names: Vec<&Pt> = inner.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
                 if let [Pt::Tok(TokenTree::Ident(n))] = names[..] {
@@ -7379,6 +7381,27 @@ const VALUE: V = include!("value.rs");
         let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
         let norm: String = out.split_whitespace().collect();
         assert!(norm.contains("letcurrent__mh=module::current();current__mh"), "{norm}");
+    }
+
+    #[test]
+    fn hygiene_keeps_a_macro_argument_outside_a_guarded_arm_binding() {
+        let src = r#"
+macro_rules! combine {
+    ($previous:expr, $next:expr) => {{
+        match $next {
+            Err(e) if !e.is_empty() => Err::<(), _>($previous + e.as_str()),
+            res => res,
+        }
+    }};
+}
+fn main() {
+    let e = String::from("a");
+    let _ = combine!(e, Err(String::from("b")));
+}
+"#;
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("Err(e__mh)if!e__mh.is_empty()=>Err::<(),_>(e+e__mh.as_str())"), "{norm}");
     }
 
     /// A call among the items of `impl .. for [T; N]` is an item there (the `;` in the head's brackets ends nothing):
