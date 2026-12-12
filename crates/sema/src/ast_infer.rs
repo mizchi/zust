@@ -3425,7 +3425,13 @@ impl Inf<'_> {
             Expr::Unary(op, x, _) => {
                 let v = self.expr(x);
                 if op == "*" {
-                    self.deref_var(v)
+                    let target = self.deref_var(v);
+                    if self.prog.track_path_values
+                        && (self.path_vars.contains(&v) || self.is_std_path_buf(v))
+                    {
+                        self.path_vars.insert(target);
+                    }
+                    target
                 } else if op == "await" {
                     self.await_output(v, 0)
                 } else {
@@ -3446,7 +3452,11 @@ impl Inf<'_> {
             }
             Expr::Ref(m, x) => {
                 let v = self.expr(x);
-                self.with(Shape::Ref(*m, v))
+                let reference = self.with(Shape::Ref(*m, v));
+                if self.path_vars.contains(&v) {
+                    self.path_vars.insert(reference);
+                }
+                reference
             }
             Expr::RawRef(m, x) => {
                 let v = self.expr(x);
@@ -3586,7 +3596,12 @@ impl Inf<'_> {
                     && name == "to_owned" && tf.is_empty() && args.is_empty()
                 {
                     let path = self.path_value(recv);
-                    if path || !self.prog.path_returns.is_empty() {
+                    let mut source = crate::program::strip_parens(recv);
+                    while let Expr::Ref(_, inner) = source {
+                        source = crate::program::strip_parens(inner);
+                    }
+                    let dereferenced = matches!(source, Expr::Unary(op, _, _) if op == "*");
+                    if path || dereferenced || !self.prog.path_returns.is_empty() {
                         let receiver = self.expr(recv);
                         if path || self.path_vars.contains(&receiver) {
                             let result = self.apply_helper(id, tf, Vec::new());
@@ -5335,6 +5350,17 @@ impl Inf<'_> {
 
     fn written_path_type(&self, ty: &PTy) -> bool {
         crate::ast_types::tysyn(ty, None).is_ok_and(|ty| self.prog.std_path_type(&ty))
+    }
+
+    /// The standard PathBuf dereferences to Path, whose internal type is str.
+    fn is_std_path_buf(&mut self, value: u32) -> bool {
+        let root = self.find(value);
+        let sid = match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Struct(sid)) | Shape::Adt(sid, ..)) => self.prog.base_of(sid),
+            _ => return false,
+        };
+        crate::prelude::unrenamed(&self.prog.structs[sid as usize].name) == "PathBuf"
+            && self.prog.struct_item.get(sid as usize).is_some_and(|&item| item >= self.prog.std_items_from)
     }
 
     /// `&[&Path]`, `[&Path; N]`, `Vec<&Path>` (through references): the elements are paths
