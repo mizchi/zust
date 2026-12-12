@@ -696,6 +696,16 @@ impl It {
     }
 }
 
+/// The arithmetic operator for an integer method with a no-overflow precondition.
+pub fn unchecked_integer_operator(name: &str) -> Option<&'static str> {
+    match name {
+        "unchecked_add" => Some("+"),
+        "unchecked_sub" => Some("-"),
+        "unchecked_mul" => Some("*"),
+        _ => None,
+    }
+}
+
 /// An error of constant evaluation that is rustc's at the constant (E0080): an overflow or a division by zero
 pub fn const_eval_err(e: &str) -> bool {
     e.contains("overflow in constant") || e.ends_with("(E0080)")
@@ -11151,16 +11161,30 @@ impl Program {
         prim
     }
 
-    pub fn signedness_cast_path(&self, path: &crate::parse::Path) -> Option<(Ty, Ty)> {
+    fn primitive_integer_method_path<'a>(&self, path: &'a crate::parse::Path) -> Option<(Ty, &'a crate::parse::Seg)> {
         let (receiver, method) = match path.segs.as_slice() {
             [receiver, method] if !path.global => (receiver, method),
             [root, module, receiver, method] if matches!(root.name.as_str(), "std" | "core") && module.name == "primitive" => (receiver, method),
             _ => return None,
         };
-        if !receiver.args.is_empty() || !method.args.is_empty() {
+        if !receiver.args.is_empty() {
             return None;
         }
         let ty = Ty::prim(&receiver.name).filter(|t| t.is_int())?;
+        Some((ty, method))
+    }
+
+    pub fn unchecked_integer_path<'a>(&self, path: &'a crate::parse::Path) -> Option<(Ty, &'a crate::parse::Seg, &'static str)> {
+        let op = unchecked_integer_operator(&path.segs.last()?.name)?;
+        let (ty, method) = self.primitive_integer_method_path(path)?;
+        Some((ty, method, op))
+    }
+
+    pub fn signedness_cast_path(&self, path: &crate::parse::Path) -> Option<(Ty, Ty)> {
+        let (ty, method) = self.primitive_integer_method_path(path)?;
+        if !method.args.is_empty() {
+            return None;
+        }
         let result = match method.name.as_str() {
             "cast_unsigned" if ty.signed() => crate::ast_infer::unsigned_of(ty),
             "cast_signed" if !ty.signed() => crate::ast_infer::signed_of(ty),
@@ -12777,6 +12801,14 @@ impl Program {
                 }
             }
             Expr::Call(function, args)
+                if let (Expr::Path(None, path), [left, right]) = (strip_parens(function), args.as_slice())
+                    && let Some((ty, method, op)) = self.unchecked_integer_path(path)
+                    && method.args.is_empty() =>
+            {
+                let span = crate::parse::Span { start: path.pos, at: path.pos };
+                eval(&Expr::Binary(op.into(), Box::new(left.clone()), Box::new(right.clone()), span), depth + 1, It::of_ty(ty))
+            }
+            Expr::Call(function, args)
                 if let (Expr::Path(None, path), [arg]) = (&**function, args.as_slice())
                     && let Some((input, output)) = self.signedness_cast_path(path)
             => {
@@ -13336,6 +13368,12 @@ impl Program {
                     self.eval_t(tail, depth + 1, Some(kind))
                 })?;
                 Ok((kind.wrap(value), Some(kind)))
+            }
+            Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && let [rhs] = args.as_slice()
+                && let Some(op) = unchecked_integer_operator(method) =>
+            {
+                // Constant arithmetic detects a violated no-overflow precondition.
+                eval(&Expr::Binary(op.into(), recv.clone(), Box::new(rhs.clone()), *span), depth + 1, want)
             }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;

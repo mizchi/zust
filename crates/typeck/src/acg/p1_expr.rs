@@ -8057,6 +8057,22 @@ impl Cx<'_> {
             return Ok((value, if ty == Ty::Never { ty } else { output }));
         }
         if let Expr::Call(function, args) = c
+            && let Expr::Path(None, path) = strip_paren(function)
+            && let Some((ty, method, op)) = self.prog.unchecked_integer_path(path)
+        {
+            if !method.args.is_empty() {
+                return err(path.pos, format!("associated function takes 0 generic arguments but {} generic arguments were supplied (E0107)", method.args.len()));
+            }
+            let [left, right] = args.as_slice() else {
+                return err(path.pos, format!("this function takes 2 arguments but {} arguments were supplied (E0061)", args.len()));
+            };
+            self.check_unsafe_op(&method.name, path.pos)?;
+            let (value, left_ty) = self.expr(left, Some(ty))?;
+            let Some(value) = value else { return Ok((None, Ty::Never)) };
+            self.same(path.pos, left_ty, ty)?;
+            return self.unchecked_integer_rhs(value, right, ty, op, path.pos);
+        }
+        if let Expr::Call(function, args) = c
             && let (Expr::Path(Some(ty), path), [arg]) = (&**function, args.as_slice())
             && let crate::parse::Ty::Slice(item) = &**ty
             && let [method] = path.segs.as_slice()
