@@ -247,3 +247,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-12 | [Trait checking, part 139: trait items through a type's path, trait methods as values, and comparison methods of scalars](2026-12-12-04-trait-check-139.md) |
 | 2026-12-12 | [Trait checking, part 140: impls for references beside the type's, default methods of impls for references, and integer literals through impls](2026-12-12-05-trait-check-140.md) |
 | 2026-12-12 | [Trait checking, part 141: values coerced to trait objects, trait objects of the callee's type parameters, and defaults and const arguments of traits](2026-12-12-06-trait-check-141.md) |
+| 2026-12-12 | [Trait checking, part 142: upcasts to supertraits with type arguments, supertraits named twice, upcasts that drop the principal trait, and `Any` as a supertrait](2026-12-12-07-trait-check-142.md) |

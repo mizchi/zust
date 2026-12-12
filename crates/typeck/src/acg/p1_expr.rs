@@ -5601,11 +5601,21 @@ impl Cx<'_> {
         if self.dyn_coerces(got, want) {
             return Some(fat);
         }
-        let ((Some(g), gs, gy), (Some(w), ws, wy)) = (dyn_norm(got), dyn_norm(want)) else { return None };
+        let ((Some(g), gs, gy), (w, ws, wy)) = (dyn_norm(got), dyn_norm(want)) else { return None };
         let gives = |name| self.prog.tdb.gives_auto(self.prog, g, name) == Some(true);
         if ws && !gs && !gives("Send") || wy && !gy && !gives("Sync") {
             return None;
         }
+        let Some(w) = w else {
+            // (an object of auto traits alone, the principal dropped (`Box<dyn Any + Send>` as a `Box<dyn Send>`): such
+            // an object's table is the drop glue, the size and the alignment, which the principal's has after its
+            // methods)
+            let at = self.vtable_drop_index(crate::types::dyn_autos(got).0) * 8;
+            let table = self.b.ins().load(PTR, mf(), fat, 8);
+            let metadata = self.b.ins().iadd_imm(table, at as i64);
+            let data = self.b.ins().load(PTR, mf(), fat, 0);
+            return Some(self.make_fat_v(data, metadata));
+        };
         // The callable trait objects share their single call slot and the same metadata layout.
         if let (Some((gcall, gsig)), Some((wcall, wsig))) = (g.split_once('('), w.split_once('('))
             && gsig == wsig
@@ -5613,15 +5623,72 @@ impl Cx<'_> {
         {
             return Some(fat);
         }
-        let supers = plain_vtable_supers(self.prog, g);
-        let slot = supers.iter().position(|&name| name == w)?;
+        let supers = self.vtable_supers(g);
+        let slot = if supers.iter().all(|s| s.text == s.key) && !w.contains('<') {
+            supers.iter().position(|s| s.text == w)?
+        } else {
+            // (by the types of the trait's arguments, and the lifetimes as written where two have the same types)
+            let want = self.vtable_super_key(w);
+            supers.iter().position(|s| s.key == want.key).or_else(|| {
+                let mut same = supers.iter().enumerate().filter(|(_, s)| s.types == want.types);
+                match (same.next(), same.next()) {
+                    (Some((k, _)), None) => Some(k),
+                    _ => None,
+                }
+            })?
+        };
+        Some(self.dyn_super_table(fat, g, slot))
+    }
+
+    /// The object fat (the address of its pair) of trait object g with the table of its slot-th supertrait
+    /// (vtable_supers) as its metadata
+    fn dyn_super_table(&mut self, fat: Value, g: &str, slot: usize) -> Value {
         let table = self.b.ins().load(PTR, mf(), fat, 8);
-        let offset_slot = self.prog.dyn_vtable_methods(g).count() + 3 + slot;
+        let offset_slot = self.prog.dyn_vtable_methods(dyn_base(g)).count() + 3 + slot;
         let biased_offset = self.b.ins().load(PTR, mf(), table, (offset_slot * 8) as i32);
         let offset = self.b.ins().iadd_imm(biased_offset, -SUPER_VTABLE_BIAS);
         let upcast = self.b.ins().iadd(table, offset);
         let data = self.b.ins().load(PTR, mf(), fat, 0);
-        Some(self.make_fat_v(data, upcast))
+        self.make_fat_v(data, upcast)
+    }
+
+    /// The supertrait a call of method d through an object of `object` means, where the object's trait has d's trait
+    /// more than once with other arguments: the one whose method takes the types of the call's arguments, as rustc
+    /// selects it by them. The object with that supertrait's table, the supertrait's arguments and d's slot in its
+    /// table. None where d's trait is there once, or the arguments fit none or more than one
+    #[cold]
+    #[inline(never)]
+    fn repeated_super_call(&mut self, d: u32, object: &str, margs: &[Expr], fat: Value) -> Option<(Value, Vec<Ty>, usize)> {
+        let dt = self.prog.sigs[d as usize].trait_of.clone()?;
+        let dn = dt.rsplit("::").next().unwrap_or(&dt).to_string();
+        if dyn_base(object) == dn || !reaches_super_args(self.prog, dyn_base(object)) {
+            return None;
+        }
+        let supers = self.vtable_supers(object);
+        let named: Vec<usize> = (0..supers.len()).filter(|&k| dyn_base(&supers[k].text) == dn).collect();
+        if named.len() < 2 {
+            return None;
+        }
+        let given: Vec<Option<Ty>> = margs.iter().map(|a| self.peek(a)).collect();
+        let mut fits = vec![];
+        for k in named {
+            let (_, args) = self.dyn_trait_args(&supers[k].text);
+            let ds = &self.prog.sigs[d as usize];
+            let mut sol: Vec<Option<Ty>> = vec![None; ds.generics.len()];
+            for (j, &a) in args.iter().enumerate() {
+                if let Some(slot) = sol.get_mut(1 + j) {
+                    *slot = Some(a);
+                }
+            }
+            if ds.params.len() == margs.len() + 1
+                && ds.params[1..].iter().zip(&given).all(|(&p, g)| g.is_some_and(|g| self.prog.partial_subst(p, &sol) == g))
+            {
+                fits.push((k, args));
+            }
+        }
+        let [(k, args)] = <[_; 1]>::try_from(fits).ok()?;
+        let slot = self.prog.dyn_vtable_methods(&dn).position(|m| m == d)?;
+        Some((self.dyn_super_table(fat, object, k), args, slot))
     }
 
     /// A value converted into a `Box<dyn Error>` (`?`, `.into()`, `From::from`, `Box::new(e)`), as std's
@@ -5683,7 +5750,13 @@ impl Cx<'_> {
         Ok(fat)
     }
 
-    pub(super) fn vtable_entries(&mut self, t: Ty, tr: &str, (size, align): (u32, u32), span: Sp) -> R<Vec<u32>> {
+    pub(super) fn vtable_entries(&mut self, t: Ty, tr: &str, layout: (u32, u32), span: Sp) -> R<Vec<u32>> {
+        self.vtable_entries_of(t, tr, layout, span, true)
+    }
+
+    /// The table of t for the object of tr, with its supertraits' tables after it where `supers` (vtable_entries), or
+    /// alone: the methods, then the drop glue, the size and the alignment
+    fn vtable_entries_of(&mut self, t: Ty, tr: &str, (size, align): (u32, u32), span: Sp, supers: bool) -> R<Vec<u32>> {
         // (a `str` / `[T]` has no size for a vtable to give: `"test" as &dyn Any`, a `&[u8]` as a `&dyn Debug` (E0277,
         // cast/trait-object-size-error-14366.rs); a `dyn` itself is an upcast)
         if matches!(t, Ty::Str | Ty::Slice(_)) {
@@ -5922,23 +5995,36 @@ impl Cx<'_> {
             fns.push(VT_LIT | u32::from(owns_closure));
             return Ok(fns);
         }
-        self.append_super_vtables(tr, fns, span)
+        if !supers {
+            return Ok(fns);
+        }
+        self.append_super_vtables(t, tr, (size, align), fns, span)
     }
 
-    /// Each embedded table has its own method slots and relative offsets for further upcasts.
-    fn append_super_vtables(&self, root: &str, original: Vec<u32>, span: Sp) -> R<Vec<u32>> {
-        let supers = plain_vtable_supers(self.prog, root);
+    /// Each embedded table has its own method slots and relative offsets for further upcasts. A supertrait written with
+    /// type arguments has the methods of the impl of those arguments (`Bar<i32>` and `Bar<bool>` of a `trait Foo<T>:
+    /// Bar<i32> + Bar<T>` through `dyn Foo<bool>`), which the root's own slots do not tell apart
+    fn append_super_vtables(&mut self, t: Ty, root: &str, layout: (u32, u32), original: Vec<u32>, span: Sp) -> R<Vec<u32>> {
+        let supers = self.vtable_supers(root);
         if supers.is_empty() {
             return Ok(original);
         }
-        let root_methods: Vec<_> = self.prog.dyn_vtable_methods(root).collect();
-        let layout: Vec<_> = std::iter::once((root, root_methods.clone(), supers.clone()))
-            .chain(supers.iter().map(|&tr| (tr, self.prog.dyn_vtable_methods(tr).collect(), plain_vtable_supers(self.prog, tr))))
-            .collect();
-        let mut slots = std::collections::BTreeMap::new();
+        if supers.len() > VT_SUPERS_MAX {
+            return err(span, "trait object vtable is too large");
+        }
+        let root_methods: Vec<_> = self.prog.dyn_vtable_methods(dyn_base(root)).collect();
+        let mut tables = vec![(None, root_methods.clone(), supers.iter().map(|s| s.key.clone()).collect::<Vec<_>>())];
+        // (each supertrait's own parents with keys of the root's kind: by types where the root's are, `Leaf` of a `trait
+        // Mid: Leaf` under a `trait Root: Generic<u8> + Mid`)
+        let aware = reaches_super_args(self.prog, dyn_base(crate::types::dyn_autos(root).0));
+        for s in &supers {
+            let parents = self.vtable_supers_as(&s.text, aware).into_iter().map(|p| p.key).collect();
+            tables.push((Some(s), self.prog.dyn_vtable_methods(dyn_base(&s.text)).collect(), parents));
+        }
+        let mut slots = std::collections::HashMap::new();
         let mut total = 0;
-        for (tr, methods, parents) in &layout {
-            slots.insert(*tr, total);
+        for (s, methods, parents) in &tables {
+            slots.insert(s.map(|s| s.key.as_str()), total);
             total += methods.len() + 3 + parents.len();
         }
         if total >= (SUPER_VTABLE_BIAS as usize / 8) {
@@ -5946,20 +6032,84 @@ impl Cx<'_> {
         }
         let metadata = &original[root_methods.len()..];
         let mut entries = Vec::with_capacity(total);
-        for (tr, methods, parents) in &layout {
-            for decl in methods {
+        for (s, methods, parents) in &tables {
+            // (a supertrait with arguments: its own impl's methods, as its own object's table has them; where they do
+            // not resolve, the root's)
+            let own = match s {
+                Some(s) if s.text.contains('<') => self.vtable_entries_of(t, &s.text, layout, span, false).ok().filter(|own| own.len() >= methods.len()),
+                _ => None,
+            };
+            for (k, decl) in methods.iter().enumerate() {
+                if let Some(own) = &own {
+                    entries.push(own[k]);
+                    continue;
+                }
                 let Some(slot) = root_methods.iter().position(|d| d == decl) else {
                     return err(span, "missing supertrait method in trait object vtable");
                 };
                 entries.push(original[slot]);
             }
             entries.extend_from_slice(metadata);
+            let here = slots[&s.map(|s| s.key.as_str())];
             for parent in parents {
-                let delta = (slots[parent] as i64 - slots[tr] as i64) * 8;
+                let Some(&there) = slots.get(&Some(parent.as_str())) else {
+                    return err(span, "missing supertrait table in trait object vtable");
+                };
+                let delta = (there as i64 - here as i64) * 8;
                 entries.push(VT_LIT | ((delta + SUPER_VTABLE_BIAS) as u32));
             }
         }
         Ok(entries)
+    }
+
+    /// The supertraits whose tables the vtable of an object of `root` embeds, each once, in a fixed order. Where no
+    /// trait on the way writes type arguments for its supertraits, they are plain_vtable_supers', by name. Else a
+    /// supertrait written with type arguments is the object of those arguments, the writing trait's own parameters
+    /// replaced by the ones it is given (`trait Foo<T>: Bar<i32> + Bar<T>` through `dyn Foo<bool>`: `Bar < i32 >` and
+    /// `Bar < bool >`). Two that name the same types are one (through `dyn Foo<i32>`), unless their texts name
+    /// different lifetimes (`Super<fn(&'static ())>` and `Super<for<'a> fn(&'a ())>`)
+    fn vtable_supers(&mut self, root: &str) -> Vec<VtSuper> {
+        let aware = reaches_super_args(self.prog, dyn_base(crate::types::dyn_autos(root).0));
+        self.vtable_supers_as(root, aware)
+    }
+
+    /// vtable_supers, by the types of their arguments (`aware`) or by name
+    fn vtable_supers_as(&mut self, root: &str, aware: bool) -> Vec<VtSuper> {
+        let root = crate::types::dyn_autos(root).0;
+        let base = dyn_base(root);
+        if !aware {
+            return plain_vtable_supers(self.prog, base).into_iter().map(|name| VtSuper { text: name.to_string(), key: name.to_string(), types: name.to_string() }).collect();
+        }
+        let root_key = self.vtable_super_key(root);
+        let root_args = dyn_written_args(root);
+        let mut out: Vec<VtSuper> = vec![];
+        let mut pending = super_edges(self.prog, base, &root_args);
+        while let Some(text) = pending.pop() {
+            // (past VT_SUPERS_MAX the closure is not complete: append_super_vtables reports the table too large)
+            if out.len() > VT_SUPERS_MAX {
+                break;
+            }
+            let child = dyn_base(&text);
+            if !self.prog.traits.contains_key(child) {
+                continue;
+            }
+            let found = self.vtable_super_key(&text);
+            if found.key == root_key.key || out.iter().any(|o| o.key == found.key) {
+                continue;
+            }
+            pending.extend(super_edges(self.prog, child, &dyn_written_args(&text)));
+            out.push(found);
+        }
+        out
+    }
+
+    /// (vtable_supers: an object's trait with the types of its arguments, and its lifetimes as written where it names
+    /// any)
+    fn vtable_super_key(&mut self, text: &str) -> VtSuper {
+        let (name, args) = self.dyn_trait_args(text);
+        let types = format!("{name}{args:?}");
+        let key = if text.contains('\'') { format!("{types}{}", text.split_whitespace().collect::<String>()) } else { types.clone() };
+        VtSuper { text: text.to_string(), key, types }
     }
 
     /// Calls the vtable's idx-th entry. fat is the address of the `&dyn`'s (data, vtable)
@@ -6493,7 +6643,18 @@ impl Cx<'_> {
             }
         }
         // (a supertrait's method: the arguments the supertrait is written with)
-        let targs = self.dyn_decl_targs(decls[idx], tr, tr_full, &targs);
+        let mut targs = self.dyn_decl_targs(decls[idx], tr, tr_full, &targs);
+        // (a supertrait written twice with other arguments (`trait CompareToInts: CompareTo<i64> + CompareTo<u64>`):
+        // the one whose method takes the arguments' types, through its own table)
+        let mut fat = fat;
+        let mut super_slot = None;
+        if !self.prog.trait_super_args.is_empty()
+            && let Some((sub, sargs, slot)) = self.repeated_super_call(decls[idx], tr_full, margs, fat)
+        {
+            fat = sub;
+            targs = sargs;
+            super_slot = Some(slot);
+        }
         // (and what that supertrait binds as the object's trait writes it, `trait IterTrait<'a, T>: Iterator<Item = &'a
         // T>` (syn's punctuated.rs): `next`'s `Self::Item` through a `dyn IterTrait<'a, T>`)
         let mut binds = binds;
@@ -6616,7 +6777,7 @@ impl Cx<'_> {
         if !self.prog.dyn_method_has_slot(decl) {
             return err(SP, format!("`{name}` cannot be called through `dyn {tr}` (it uses `Self` or generics)"));
         }
-        let slot = decls[..idx].iter().filter(|&&d| self.prog.dyn_method_has_slot(d)).count();
+        let slot = super_slot.unwrap_or_else(|| decls[..idx].iter().filter(|&&d| self.prog.dyn_method_has_slot(d)).count());
         let receiver_temps = if let Some(mark) = recv_mark.filter(|_| self.bk_on() && self.static_result(ds)) {
             // Receiver evaluation may have borrowed an owner to reach this
             // object. Keep those loans alive through dispatch only.
@@ -8390,6 +8551,52 @@ impl Cx<'_> {
         r
     }
 
+    /// `<dyn Sub>::m(x, ..)` of a method of one of Sub's supertraits, with a `&self` / `&mut self` receiver: x coerced to
+    /// the object, and the method called through its vtable as `x.m(..)` of it is. That picks the supertrait a call
+    /// means where Sub has its trait twice (`<dyn CompareToInts>::same_as(c, 22_i64)` with `trait CompareToInts:
+    /// CompareTo<i64> + CompareTo<u64>`)
+    #[cold]
+    #[inline(never)]
+    fn dyn_path_super_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
+        let (Expr::Path(Some(q), path), [receiver, arguments @ ..]) = (strip_paren(func), args) else { return Ok(None) };
+        let [method] = path.segs.as_slice() else { return Ok(None) };
+        if !method.args.is_empty() {
+            return Ok(None);
+        }
+        let Ok(object @ Ty::Dyn(name)) = self.parse_ty(q) else { return Ok(None) };
+        let (principal, _) = self.dyn_trait_args(name);
+        if !self.prog.user_traits.contains(principal.as_str()) {
+            return Ok(None);
+        }
+        let Some(id) = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                && sig.has_self
+                && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(0))))
+                && sig.trait_of.as_deref().is_some_and(|t| t.rsplit("::").next() != Some(principal.as_str()))
+        }) else { return Ok(None) };
+        let Some(&Ty::Ref(mutable, _)) = self.prog.sigs[id as usize].params.first() else { return Ok(None) };
+        // (an unsafe method's call outside an unsafe block or fn: E0133, as the trait's own path call is)
+        self.check_unsafe_path_call(id, path)?;
+        let want = Ty::Ref(mutable, intern(object));
+        let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |frame| frame.len()));
+        let (value, ty) = self.expr(receiver, Some(want))?;
+        let Some(mut value) = value else { return Ok(Some((None, Ty::Never))) };
+        let span = crate::parse::Span { start: path.pos, at: path.pos };
+        match ty {
+            // (the object itself, or one the receiver's coercion made of a subtrait's: not an object of another
+            // trait, whose table has other methods in d's slot (`<dyn Sub>::m(x)` of an `x: &dyn Other`, E0308))
+            Ty::Ref(m, Ty::Dyn(d)) if *d == name && (m == mutable || !mutable) => {}
+            Ty::Ref(_, Ty::Dyn(_)) => {
+                return err(expr_start(receiver), format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(want), self.prog.tn(ty)));
+            }
+            Ty::Ref(m, inner) if m == mutable || !mutable => value = self.to_dyn(value, *inner, name, span.at)?,
+            _ => return Ok(None),
+        }
+        let call = self.keep_expr(Expr::MethodCall(Box::new(receiver.clone()), method.name.clone(), vec![], arguments.to_vec(), span));
+        self.dyn_method_call_on(value, name, call, Some(want), None, expected, Some(recv_mark)).map(Some)
+    }
+
     fn pinned_dyn_bound_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
         let (Expr::Path(None, path), [receiver, arguments @ ..]) = (func, args) else { return Ok(None) };
         let [owner, method] = path.segs.as_slice() else { return Ok(None) };
@@ -8626,6 +8833,13 @@ impl Cx<'_> {
             let np = crate::parse::Path { call_origin: None, global: false, segs: vec![head, m.clone()], pos: p.pos };
             let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
             return self.expr(ne, expected);
+        }
+        // (`<dyn Sub>::m(x, ..)` of a supertrait's method: a method call of the object x is coerced to)
+        if let Expr::Path(Some(q), _) = strip_paren(func)
+            && matches!(**q, crate::parse::Ty::Dyn(..))
+            && let Some(r) = self.dyn_path_super_call(func, cargs, expected)?
+        {
+            return Ok(r);
         }
         // (and the qualified form of it, `<libc::c_int>::try_from(x)`: as `<c_int>::try_from(x)`)
         if let Expr::Path(Some(q), p) = strip_paren(func) {
@@ -10101,7 +10315,86 @@ fn dyn_norm(s: &str) -> (Option<&str>, bool, bool) {
 
 // Vtable literals are unsigned. Bias relative byte offsets so that an embedded table can refer to an earlier one.
 const SUPER_VTABLE_BIAS: i64 = 1 << 29;
+/// The most supertraits a trait object's vtable embeds the tables of (Cx::vtable_supers)
+const VT_SUPERS_MAX: usize = 4096;
 const CALLABLE_CAPTURE_OWNER_OFFSET: i32 = 4 * 8;
+
+/// A supertrait an object's vtable embeds the table of (Cx::vtable_supers): the text of its object, what tells it
+/// apart from the others, and the trait with its argument types alone
+struct VtSuper {
+    text: String,
+    key: String,
+    types: String,
+}
+
+/// The trait of an object's text, without its arguments and auto traits (`Foo` of `Foo < u8 > + Send`)
+fn dyn_base(object: &str) -> &str {
+    let object = crate::types::dyn_autos(object).0;
+    object.split('<').next().unwrap_or(object).trim()
+}
+
+/// The arguments an object's text writes for its trait's parameters, lifetimes and bindings left out
+fn dyn_written_args(object: &str) -> Vec<String> {
+    let object = crate::types::dyn_autos(object).0;
+    let Some((_, rest)) = object.split_once('<') else { return vec![] };
+    crate::program::written_type_args(rest.trim_end().strip_suffix('>').unwrap_or(rest)).into_iter().map(String::from).collect()
+}
+
+/// Whether a trait or one of its supertraits writes type arguments for a supertrait (Program::trait_super_args)
+fn reaches_super_args(prog: &Program, trait_name: &str) -> bool {
+    if prog.trait_super_args.is_empty() {
+        return false;
+    }
+    let (mut pending, mut seen) = (vec![trait_name], vec![]);
+    while let Some(name) = pending.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        if prog.trait_super_args.contains_key(name) {
+            return true;
+        }
+        seen.push(name);
+        pending.extend(prog.trait_supers.get(name).into_iter().flatten().map(String::as_str));
+    }
+    false
+}
+
+/// A trait's direct supertraits as objects' texts, given the arguments of its own type parameters (args, as text): by
+/// name, or as written with the parameters replaced where it writes type arguments (Program::trait_super_args). One
+/// that names a parameter args do not give is left out
+fn super_edges(prog: &Program, trait_name: &str, args: &[String]) -> Vec<String> {
+    let written = prog.trait_super_args.get(trait_name);
+    let head = |w: &str| w.split('<').next().unwrap_or(w).trim().to_string();
+    let mut out = vec![];
+    let mut done: Vec<&str> = vec![];
+    let names = prog.trait_supers.get(trait_name).into_iter().flatten().map(String::as_str)
+        .chain(written.into_iter().flat_map(|(_, ws)| ws.iter().map(|w| w.split('<').next().unwrap_or(w).trim())));
+    for name in names {
+        if name.starts_with('#') || done.contains(&name) {
+            continue;
+        }
+        done.push(name);
+        let Some((params, ws)) = written.filter(|(_, ws)| ws.iter().any(|w| head(w) == name)) else {
+            out.push(name.to_string());
+            continue;
+        };
+        for w in ws.iter().filter(|w| head(w) == name) {
+            let mut text = vec![];
+            let mut known = true;
+            for tok in w.split(' ') {
+                match params.iter().position(|p| p == tok) {
+                    Some(i) if params.len() == args.len() => text.push(args[i].as_str()),
+                    Some(_) => known = false,
+                    None => text.push(tok),
+                }
+            }
+            if known {
+                out.push(text.join(" "));
+            }
+        }
+    }
+    out
+}
 
 /// The unique supertraits reachable through edges without type arguments.
 fn plain_vtable_supers<'a>(prog: &'a Program, trait_name: &str) -> Vec<&'a str> {
