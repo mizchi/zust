@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797038272060,
+  "lastUpdate": 1797038279627,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -444589,6 +444589,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8941ac94dd7bd6fc2a027187449a2b61d51d8d6a"
         },
         "date": 1797037438632,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a303ccd2d488446c907b614bf6a85d60f537c79d",
+          "message": "Preserve qualified standard const assertions after expansion (#1784)\n\n* Preserve qualified standard const assertions after expansion\n\n* Filter qualified const assert rewrites by the leaf name",
+          "timestamp": "2026-12-12T09:59:43+09:00",
+          "tree_id": "bc23d5e6279148eae920373e4066f764c2c3fc9c",
+          "url": "https://github.com/mizchi/zust/commit/a303ccd2d488446c907b614bf6a85d60f537c79d"
+        },
+        "date": 1797038278572,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
