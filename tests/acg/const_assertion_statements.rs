@@ -1,7 +1,21 @@
 const fn twice(n: i32) -> i32 {
-    debug_assert!(n >= 0);
-    assert!(n <= 3);
-    n * 2
+    let mut result = n * 2;
+    if n == 0 {
+        debug_assert!(n >= 0);
+    } else if n == 1 {
+        result += 1;
+    } else if n == 2 {
+        result += 2;
+    } else {
+        assert!(n == 3);
+        result += 3;
+    }
+    if n < 0 {
+        panic!("negative input");
+    } else if n > 3 {
+        panic!("input is too large");
+    }
+    result
 }
 static TABLE: [i32; 4] = {
     let mut values = [0; 4];

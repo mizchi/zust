@@ -656,13 +656,23 @@ impl<'a> Slots<'a> {
         Slots { any: !lts.is_empty(), lts, tparams, self_slots: outer.map(|o| o.self_slots.as_slice()).unwrap_or(&[]), self_paths: outer.map(|o| o.self_paths.as_slice()).unwrap_or(&[]), in_fn: 0, derived: None, bound: vec![] }
     }
 
-    /// The outlives relations the well-formedness of the self types of projections in t implies
-    pub fn qself_implied(&mut self, t: &PTy, out: &mut Vec<(u8, u8)>) {
+    /// The outlives relations the well-formedness of the self types of projections in t implies: those between
+    /// lifetimes in scope as declared bounds (out); each one not declared also in wf, marked `#wf`, to tell it from
+    /// one declared (an impl method's signature must be well formed under the trait's, crate::regionck's
+    /// impl_method_wf). One to 'static (`<&'static &'s () as Tr>::Ty`) only there: a declared one would make 's an
+    /// early-bound lifetime, which an implied one is not
+    pub fn qself_implied(&mut self, t: &PTy, out: &mut Vec<(u8, u8)>, wf: &mut Vec<(String, u8, u8)>) {
         let mut pairs = vec![];
         qself_outlives(t, &mut pairs, 0);
         for (a, b) in pairs {
             let (a, b) = (self.code(Some(&a)), self.code(Some(&b)));
-            if a < R_STATIC && b < R_STATIC && a != b && !out.contains(&(a, b)) {
+            if a >= R_STATIC || b > R_STATIC || a == b || out.contains(&(a, b)) {
+                continue;
+            }
+            if !wf.iter().any(|w| w.0 == "#wf" && w.1 == a && w.2 == b) {
+                wf.push(("#wf".to_string(), a, b));
+            }
+            if b < R_STATIC {
                 out.push((a, b));
             }
         }
@@ -1137,12 +1147,12 @@ pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str],
     // it, as rustc asks of the instantiated signature's well-formedness (implied-bounds/implied-bounds-on-nested-
     // references-plus-variance-unnormalized.rs))
     if let Some(r) = &sig.ret {
-        s.qself_implied(r, &mut outlives);
+        s.qself_implied(r, &mut outlives, &mut derived);
     }
     // (a parameter's type that is a projection (`<&'a &'b () as Tr>::Type`) is normalized away, and with it what its
     // well-formedness implies ('b: 'a): kept as declared bounds)
     for (_, t) in &sig.params {
-        s.qself_implied(t, &mut outlives);
+        s.qself_implied(t, &mut outlives, &mut derived);
         // (and what the trait's impls may ask of the self type, `&'a u8: Tr` with `impl<T: 'static> Tr for T`: each
         // lifetime the self type names, to outlive 'static where the program finds every impl asks it (Program),
         // marked with the trait (`#proj:Tr`))

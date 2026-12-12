@@ -1305,7 +1305,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let preds = {
         let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
         let mut ps = other_preds(&sig.generics, self_ty, &names);
-        // (and the header's on its parameters' associated types: the member's environment too)
+        // The header's predicates are also available in the member's environment.
         if let Some(o) = owner {
             ps.extend(o.preds.iter().cloned());
         }
@@ -5310,9 +5310,9 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             && matches!(&ow.self_ty, TySyn::Named(_) | TySyn::App(..));
         let value_method = sig.has_self && sig.params.first() == Some(&ow.self_ty);
         // The static's type supplies the fields of a constructor of the generic owner.
-        let generic_constructor = !sig.has_self && sig.ret == ow.self_ty
-            && matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
-                && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
+        let generic_owner = matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
+            && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
+        let generic_constructor = generic_owner && !sig.has_self && sig.ret == ow.self_ty;
         let const_generic_result = match &sig.ret {
             TySyn::App(ret, _) => !sig.is_unsafe && matches!(ret.as_str(), "Option" | "Result"),
             TySyn::Array(..) => true,
@@ -5323,8 +5323,22 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         let returns_array = matches!(&sig.ret, TySyn::Array(..))
             || matches!(&sig.ret, TySyn::Ref(false, result) if matches!(&**result, TySyn::Array(..)));
         let array_view = returns_array && matches!(sig.params.as_slice(), [TySyn::Ref(false, owner)] if **owner == ow.self_ty);
+        if sig.is_const && !sig.is_unsafe && sig.has_self && sig.preds.is_empty()
+            && !ow.generics.is_empty() && sig.generics.len() == ow.generics.len()
+            && generic_owner
+            && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound.starts_with(CONST_GENERIC)))
+            && (matches!(sig.params.as_slice(), [param] if param == &ow.self_ty)
+                || matches!(sig.params.as_slice(), [TySyn::Ref(false, param)] if **param == ow.self_ty))
+        {
+            note_const_fn(item, sm, fs, &format!("{name}#const-record-method"), true);
+        }
         let const_generic_method = bool_method || array_view
             || value_method && sig.params.len() == 1 && sig.ret == ow.self_ty;
+        if sig.is_const && generic_constructor && sig.preds.is_empty()
+            && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound.starts_with(CONST_GENERIC)))
+        {
+            note_const_fn(item, sm, fs, &format!("{name}#const-record"), sig.has_self);
+        }
         if (!sig.has_self && const_generic_result || const_generic_method || const_generic_tuple_constructor) && !sig.generics.is_empty()
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
         {
@@ -5384,7 +5398,7 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];
         s.slots(t, false, &mut codes);
-        if !codes.iter().any(|&c| c == crate::types::R_DYN_DEFAULT || c == crate::types::R_UNKNOWN || c == crate::types::R_DYN_ARGS || c == crate::types::R_ELIDED) {
+        if !codes.iter().any(|&c| c == crate::types::R_DYN_DEFAULT || c == crate::types::R_UNKNOWN || c == crate::types::R_ELIDED) {
             sm.alias_rcodes.push((n.clone(), codes));
         }
     }
@@ -5950,7 +5964,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     // (and each is in the signature, so a call determines it: not `const fn foo<T>() -> isize`, whose `foo()` is E0282)
     let in_signature = |n: &str| fs.params.iter().any(|(_, t)| crate::regions::mentions_ty(t, n)) || fs.ret.as_ref().is_some_and(|t| crate::regions::mentions_ty(t, n));
     let body_free_of_params = type_params.as_ref().is_some_and(|ns| ns.iter().filter(|n| !n.is_empty()).all(|n| !names_word(&item.init_text, n) && in_signature(n)));
-    if !fs.generics.params.is_empty() && !name.ends_with("#const-generic") && !body_free_of_params {
+    if !fs.generics.params.is_empty() && !name.ends_with("#const-generic") && !name.ends_with("#const-record") && !body_free_of_params {
         return;
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
@@ -6010,7 +6024,6 @@ fn note_unit_const_fn(item: &Item, sm: &mut Summary, sig: &SigSyn, fs: &PSig, bo
 /// [`summarize`] of a free fn with a body: its signature, and the closures in it
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let name = fs.name.clone();
-    note_const_fn(item, sm, fs, &name, false);
     let no_mangle = has_attr(&item.attrs, "no_mangle");
     // The executable uses the root main directly as its native entry point.
     // A renamed module function has already received its flattened Rust name.
@@ -6025,6 +6038,13 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
+    if sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty()
+        && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
+    {
+        note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
+    } else {
+        note_const_fn(item, sm, fs, &name, false);
+    }
     note_unit_const_fn(item, sm, &sig, fs, body, &name);
     // Layout helpers can require a named bound even when they take no value arguments.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
@@ -6069,6 +6089,21 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     Ok(())
 }
 
+/// Summary::const_slots of an associated constant of type t
+fn const_slots(owner: Option<&Owner>, t: &PTy) -> Option<Box<Vec<u8>>> {
+    let r = owner.and_then(|o| o.regions.as_deref());
+    let tps: Vec<&str> = owner.map(|o| o.generics.iter().map(|g| g.0.as_str()).collect()).unwrap_or_default();
+    let mut s = crate::regions::Slots {
+        lts: r.map(|r| r.lts.clone()).unwrap_or_default(), tparams: tps, self_slots: r.map_or(&[], |r| r.self_slots.as_slice()),
+        self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![],
+    };
+    let mut v = vec![];
+    s.slots(t, false, &mut v);
+    // (none: a type with no regions, unless it has `Self`'s)
+    let follows = !v.iter().any(|&c| c == crate::types::R_UNKNOWN || crate::types::is_bound_code(c) || c == crate::types::R_FN);
+    (follows && (!v.is_empty() || crate::regions::mentions_ty(t, "Self"))).then(|| Box::new(v))
+}
+
 /// [`summarize`] of a const with a type and a value
 fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &String, t: &PTy) -> R<()> {
     if let Some(u) = unsized_value(t) {
@@ -6087,6 +6122,9 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         if s.any && !v.contains(&crate::types::R_UNKNOWN) && v.iter().any(|&c| (c as usize) < r.lts.len()) {
             sm.const_regions.push((name.clone(), v));
         }
+    }
+    if owner.is_some_and(|o| o.impl_trait.is_some()) {
+        sm.const_slots = const_slots(owner, t);
     }
     let initializer = if owner.is_none() {
         // (an unnamed one's by its initializer, as the item is summarized from its own text (and kept by it): a
@@ -6625,8 +6663,12 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 if matches!(t, Some(crate::parse::Ty::Path(None, tp)) if tp.segs.len() == 1 && tp.segs[0].name == "Self" && tp.segs[0].args.is_empty()) {
                     sm.self_consts.push(format!("{}::{}", ow.base, n));
                 }
-                if let Some(t) = t.as_ref().and_then(|t| tysyn(t, None).ok()) {
+                // (`Self` as itself: each impl's self type, Program::check_associated_constant_types)
+                if let Some(t) = t.as_ref().and_then(|t| tysyn(t, Some(&ow.self_ty)).ok()) {
                     sm.assoc_const_decl = Some(Box::new((n.clone(), t)));
+                }
+                if let Some(t) = t {
+                    sm.const_slots = const_slots(Some(ow), t);
                 }
                 if let (Some(t), Some(_)) = (t, e) {
                     sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));
@@ -6788,6 +6830,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
             // (`(): PrivateDiv<N, D, ..>` (typenum's `impl Rem for UInt<..>`): the bound on `()` that chooses among the
             // impls of one trait for `()` at a member's `().m(..)` (the type checker's unit_trait_method)
             PTy::Tuple(v) if v.is_empty() => String::new(),
+            PTy::Ref(..) => String::new(),
             _ => continue,
         };
         let Ok(names) = bound_names(bs) else { continue };

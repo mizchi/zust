@@ -932,7 +932,7 @@ const SHADOWABLE: &[&str] = &[
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
-    "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
+    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError",
@@ -2118,9 +2118,7 @@ fn range_field(src: &str) -> bool {
     })
 }
 
-/// Whether the program names an Rc / Arc of a str or a slice: `Rc<str>`, `Arc<[u8]>`, as the byte index finds them
-/// written plainly, or spelled with a turbofish or spaces (`Arc::<str>::from`, `Arc <str>`), looked for only where the
-/// source has such a spelling at all
+/// Whether the program names an Rc / Arc of text or a slice, including the Path and OsStr aliases of str.
 fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
         return true;
@@ -2136,7 +2134,9 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     {
         return true;
     }
-    if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
+    let spaced = ["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p));
+    let path = !spaced && (sc.has("Path") || sc.has("OsStr")) && (sc.has("Rc<") || sc.has("Arc<"));
+    if !spaced && !path {
         return false;
     }
     ["Rc", "Arc"].iter().any(|name| src.match_indices(name).any(|(i, _)| {
@@ -2144,7 +2144,11 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
         let r = r.strip_prefix("::").map_or(r, str::trim_start);
         r.strip_prefix('<').is_some_and(|r| {
             let r = r.trim_start();
-            r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            r.starts_with('[')
+                || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+                || r.split_once(['>', ',']).is_some_and(|(ty, _)| {
+                    matches!(ty.trim_end(), "Path" | "OsStr" | "std::path::Path" | "std::ffi::OsStr")
+                })
         })
     }))
 }
@@ -2366,7 +2370,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                         continue;
                     }
                 }
-                if *n != "Iterator" && ITER_NAMES.contains(n) && !method_call_at(bytes, a as usize, b as usize) && !after_path {
+                let iterator_call = || after_path
+                    || method_call_at(bytes, a as usize, b as usize)
+                    || bytes[..a as usize].trim_ascii_end().ends_with(b"::");
+                if *n != "Iterator" && ITER_NAMES.contains(n) && !iterator_call() {
                     continue;
                 }
                 // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
@@ -2404,7 +2411,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
                     names.push(VEC_FROM);
                 }
-                if *n == "bytes" && (after_path || method_call_at(bytes, a as usize, b as usize)) && !names.contains(&BYTES_CALL) {
+                if *n == "bytes" && iterator_call() && !names.contains(&BYTES_CALL) {
                     names.push(BYTES_CALL);
                 }
                 if !names.contains(n) {
@@ -2442,6 +2449,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // IoError's and Formatter's members below): the names so far are the program's alone)
     let calls_bounds = |name| user_src.match_indices(name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
     let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
+    let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
     // Other prelude helpers can introduce Result even when user collects are infallible.
@@ -2854,6 +2862,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Cow") {
         need.extend(["Cow", "__CowStr", "__CowSized", "__CowOwned", "Deref", "deref", "into_owned", "to_vec", "__exr_slice_to_vec", "Vec", "String"]);
     }
+    if need.contains("CStr") && (need.contains("Cow") || need.contains("ToOwned")) {
+        need.extend(["CString", "ToOwned", "Owned", "to_owned", "Borrow", "borrow", "as_c_str"]);
+    }
     // (`String::from_utf8_lossy(b)` is a `Cow<str>`, the prelude's __CowStr, with its deref to the text and its
     // conversions, #303)
     if sc.has("from_utf8_lossy") {
@@ -2938,16 +2949,27 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("OsStrExt") && type_function_path(&sc, "OsStrExt", "as_bytes") {
         need.insert("__exr_os_str_as_bytes");
     }
-    if sc.has("create_dir_all") {
+    if need.contains("into_vec") && need.contains("OsString") {
+        need.extend(["__exr_os_string_into_vec", "into_bytes"]);
+    }
+    if sc.has("create_dir_all") || need.contains("DirBuilder") {
         need.extend(["metadata", "create_dir", "Metadata"]);
+    }
+    if need.contains("Cow") && need.contains("OsStr") {
+        need.insert("__CowOsStr");
     }
     if sc.has("is_separator") {
         need.insert("__exr_path_is_separator");
     }
+    if need.contains("push") && ["OsString", "as_os_str", "to_os_string", "into_os_string"]
+        .iter().any(|name| need.contains(name))
+    {
+        need.extend(["__push_os", "__AsPathStr", "push_str"]);
+    }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || need.contains("__vros") && need.contains("to_str")
-        || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename"]
+        || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename", "DirBuilder"]
         .iter()
         .any(|n| sc.has(n))
     {
@@ -2958,6 +2980,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
             "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
+        if need.contains("Cow") && sc.has("Path") {
+            need.insert("__CowPath");
+        }
         if need.contains("collect") && sc.has("PathBuf") {
             need.insert("__pathbuf_from_iter");
         }
@@ -2973,7 +2998,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
-        if sc.has("components") || sc.has("Component") || sc.has("Components") || need.contains("__exr_path_strip_prefix")
+        if sc.has("components") || sc.has("Component") || sc.has("Components") || sc.has("path::Iter") || need.contains("__exr_path_strip_prefix")
             || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
         {
             need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
@@ -3015,6 +3040,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("trim_start_matches", "__exr_str_trim_start_matches_chars"),
         ("trim_end_matches", "__exr_str_trim_end_matches_chars"),
         ("trim_matches", "__exr_str_trim_matches_chars"),
+        ("strip_prefix", "__exr_str_strip_prefix_chars"),
+        ("strip_suffix", "__exr_str_strip_suffix_chars"),
     ] {
         // (and the deprecated alias, which lowers to the method's helper: `trim_left_matches(['x', 'y'])`)
         let alias = match method {
@@ -3024,7 +3051,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         };
         for method in std::iter::once(method).chain(alias) {
             // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
-            let by_ref = method == "starts_with" || method == "ends_with";
+            let by_ref = matches!(method, "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix");
             // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
             // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
             // the index too)
@@ -3038,7 +3065,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref))
             } {
                 need.insert(helper);
-                if method != "starts_with" && method != "ends_with" {
+                if matches!(method, "strip_prefix" | "strip_suffix") {
+                    need.insert("__SplitCharsPattern");
+                } else if method != "starts_with" && method != "ends_with" {
                     need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
                 }
             }
@@ -3371,7 +3400,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["__exr_join_cow", "__exr_clone", "__exr_join_cowstr"]);
         }
         if need.contains("concat") {
-            need.insert("__exr_concat_vec");
+            need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_clone", "extend_from_slice"]);
         }
     }
     // (a map or set keyed by a Vec, looked up by a slice: `Vec<T>: Borrow<[T]>`, the slice copied into a Vec, #304)
@@ -3470,6 +3499,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first_mut", "__exr_slice_split_first_mut"),
         ("split_last", "__exr_slice_split_last"),
         ("split_last_mut", "__exr_slice_split_last_mut"),
+        ("align_to", "__exr_slice_align_to"),
+        ("align_to_mut", "__exr_slice_align_to_mut"),
         ("as_chunks", "__exr_slice_as_chunks"),
         ("as_chunks_mut", "__exr_slice_as_chunks_mut"),
         ("as_rchunks", "__exr_slice_as_rchunks"),
@@ -4052,6 +4083,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("reduce") {
         need.insert("fold");
     }
+    if need.contains("__CowOsStr") {
+        op_impls.push("AsRef");
+        need.extend(["AsRef", "as_ref"]);
+    }
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {
         op_impls.extend(["Deref", "From", "IntoIterator"]);
@@ -4352,6 +4387,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             changed = true;
             need.insert("__rangeincl_bounds");
         }
+        if range_default && need.contains("Range") && need.insert("__range_default") {
+            changed = true;
+            need.extend(["Default", "default"]);
+        }
         // (an option's iterator reversed or asked its length: OptIter's own methods, gated_impl's `__optiter_ext`)
         if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "len", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
             changed = true;
@@ -4481,13 +4520,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // A prelude impl can request its specific trait declaration.
                 if !cmp_impl && is_cmp_trait(h as usize)
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
-                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default))
+                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default || need.contains("__range_default")))
                 {
                     continue;
                 }
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))
                     // A selected prelude impl can add Deref after op_impls is computed.
                     && !(name.as_deref() == Some("deref") && need.contains("Deref"))
+                    // CString's Borrow impl can be selected while following dependencies.
+                    && !(name.as_deref() == Some("borrow") && need.contains("CString") && need.contains("Borrow"))
                     // (the Error trait for the prelude's own `impl Error for IoError ..`)
                     && !(name.as_deref() == Some("__err_mark") && need.contains("Error"))
                     // (Error methods where the program calls or defines them)
@@ -4822,6 +4863,21 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
     assert!(select(src, &items).contains("impl Debug for RangeFull"));
 }
 
+#[cfg(test)]
+#[test]
+fn range_default_selects_its_trait_with_the_impl() {
+    let impl_header = "impl<T: Default> Default for Range<T>";
+    let ordinary = "fn f() { let values: Vec<_> = (1..3).collect(); }";
+    let items = crate::lexer::split(ordinary).unwrap();
+    assert!(!select(ordinary, &items).contains(impl_header));
+
+    let using_default = "use std::ops::Range; fn f() -> Range<u32> { Default::default() }";
+    let items = crate::lexer::split(using_default).unwrap();
+    let prelude = select(using_default, &items);
+    assert!(prelude.contains(impl_header));
+    assert!(prelude.contains("pub trait Default"));
+}
+
 /// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /
 /// `impl Debug` (their impls of the two are members of an owner, build.rs's prelude_impl_owner), nor with a File
 #[cfg(test)]
@@ -4920,6 +4976,18 @@ fn manually_drop_clone_selects_its_trait() {
     let selected = select(src, &crate::lexer::split(src).unwrap());
     assert!(!selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
     assert!(!selected.contains("pub trait Clone {"));
+}
+
+#[test]
+fn create_method_selects_dir_builder_only_with_its_type() {
+    let src = "trait Factory { fn create(&self); } fn make(f: impl Factory) { f.create(); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(!selected.contains("impl DirBuilder"));
+
+    let src = "use std::fs::DirBuilder; fn main() { let _ = DirBuilder::new().create(\"dir\"); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(selected.contains("impl DirBuilder"));
+    assert!(selected.contains("__exr_create_dir_all_mode"));
 }
 
 #[cfg(test)]

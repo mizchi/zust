@@ -629,6 +629,12 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("OptIter".into(), vec![item]));
     }
+    if n == 3 && p.segs[0].name == "std" && p.segs[1].name == "path" && last.name == "Iter" {
+        if last.args.iter().any(|arg| !matches!(arg, GArg::Lifetime(_))) {
+            return Err("`std::path::Iter` takes no type or const arguments".into());
+        }
+        return Ok(TySyn::Named("__PathIter".into()));
+    }
     // `hash_map::Iter<'a, K, V>` / `btree_map::Keys<'a, K, V>` / `hash_set::Iter<'a, T>` / `vec_deque::IntoIter<T>`
     // (ahash's `type IntoIter = hash_map::Iter<'a, K, V>`): what the collections' methods give, the prelude's types of
     // them. Not a type of the program's own `mod hash_map` (std's path, or the module's own two segments)

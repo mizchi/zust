@@ -198,8 +198,10 @@ pub struct StructDef {
     pub variants: Vec<VariantDef>,
     pub is_enum: bool,
     pub default_variant: Option<usize>,
-    /// The type of the enum's tag (U8 or I32), placed at offset 0
+    /// The integer type of the enum's logical discriminant.
     pub tag: Ty,
+    /// The standard Option of a function pointer stores None as null and Some as the pointer.
+    pub nullable_fn_pointer: bool,
     /// For a generic definition (`Option<T>`), its type parameter names. Field types hold Param; no layout
     pub generics: Vec<String>,
     /// For an instance (`Option<i64>`), the base definition and the type arguments
@@ -230,6 +232,7 @@ impl StructDef {
             is_enum,
             default_variant: None,
             tag: Ty::U8,
+            nullable_fn_pointer: false,
             generics: vec![],
             base: None,
             args: vec![],
@@ -270,6 +273,7 @@ thread_local! {
 /// The aliases inside one another whose names are not kept: the chains programs write end well before it, so they pay
 /// a count and no more
 const ALIAS_UNNAMED: u32 = 64;
+const CONST_RECORD_LAYOUT_PENDING: &str = "constant record layout is pending";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AliasExpansionStage {
@@ -437,6 +441,19 @@ struct EarlyTraitConst {
     generics: Vec<(String, Vec<String>)>,
 }
 
+#[derive(Clone)]
+struct EarlyRecordConst {
+    owner: TySyn,
+    params: Vec<(String, It)>,
+}
+
+#[derive(Clone)]
+struct EarlyRecordConstructor {
+    signature: SigSyn,
+    parameters: Vec<String>,
+    body: String,
+}
+
 /// The types in a generic associated constant's declaration, over the impl's parameters.
 #[derive(Clone, Debug)]
 pub struct GenericConst {
@@ -451,6 +468,20 @@ pub struct GenericConst {
     pub init_uses_params: bool,
     /// A zero-argument const constructor called through Self in the same inherent impl.
     pub(crate) constructor: Option<u32>,
+}
+
+#[derive(Clone)]
+struct EarlyGenericRecordMethod {
+    result: TySyn,
+    parameters: Vec<(String, Option<It>)>,
+    body: String,
+}
+
+struct EarlyRecordMethod<'a> {
+    owner: u32,
+    body: &'a str,
+    result: Ty,
+    generics: Option<(&'a EarlyGenericRecordMethod, TyEnv)>,
 }
 
 /// The impl block of an associated const of a group (Program::const_groups)
@@ -668,6 +699,16 @@ impl It {
     }
 }
 
+/// The arithmetic operator for an integer method with a no-overflow precondition.
+pub fn unchecked_integer_operator(name: &str) -> Option<&'static str> {
+    match name {
+        "unchecked_add" => Some("+"),
+        "unchecked_sub" => Some("-"),
+        "unchecked_mul" => Some("*"),
+        _ => None,
+    }
+}
+
 /// An error of constant evaluation that is rustc's at the constant (E0080): an overflow or a division by zero
 pub fn const_eval_err(e: &str) -> bool {
     e.contains("overflow in constant") || e.ends_with("(E0080)")
@@ -745,7 +786,7 @@ pub const MUT_SLICE_METHODS: &[&str] = &[
     "sort", "sort_unstable", "sort_by", "sort_by_key", "sort_unstable_by", "sort_unstable_by_key", "sort_by_cached_key", "swap", "reverse",
     "fill", "fill_with", "rotate_left", "rotate_right", "copy_from_slice", "clone_from_slice", "copy_within", "swap_with_slice", "iter_mut",
     "as_mut_slice", "as_mut_ptr", "as_mut_ptr_range", "get_mut", "get_unchecked_mut", "first_mut", "last_mut", "split_at_mut", "split_at_mut_checked", "split_at_mut_unchecked",
-    "split_first_mut", "split_last_mut", "first_chunk_mut", "last_chunk_mut", "as_chunks_mut", "as_rchunks_mut", "chunks_mut", "chunks_exact_mut", "rchunks_mut", "rchunks_exact_mut", "split_mut", "splitn_mut",
+    "split_first_mut", "split_last_mut", "first_chunk_mut", "last_chunk_mut", "align_to_mut", "as_chunks_mut", "as_rchunks_mut", "chunks_mut", "chunks_exact_mut", "rchunks_mut", "rchunks_exact_mut", "split_mut", "splitn_mut",
     "rsplit_mut", "rsplitn_mut", "select_nth_unstable", "select_nth_unstable_by", "select_nth_unstable_by_key", "each_mut",
     "make_ascii_uppercase", "make_ascii_lowercase", "partition_dedup", "as_bytes_mut",
 ];
@@ -841,8 +882,28 @@ struct ConstCallableObligation {
     static_return: Option<Ty>,
 }
 
-/// The error of a constant record read before its type is laid out, which the layout tries again later
-const CONST_RECORD_NOT_LAID_OUT: &str = "constant record of a type not laid out yet";
+/// A standard Path behind references, smart pointers, or Option, as written before Path becomes str.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathNesting(u32);
+
+#[derive(Clone, Copy)]
+pub(crate) enum PathWrapper {
+    Pointer = 1,
+    Option = 2,
+}
+
+impl PathNesting {
+    pub(crate) const PATH: Self = Self(0);
+
+    fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
+        // Each wrapper uses two bits. The outermost wrapper is in the low bits.
+        (self.0 <= u32::MAX >> 2).then_some(Self((self.0 << 2) | wrapper as u32))
+    }
+
+    pub(crate) fn unwrap(self, wrapper: PathWrapper) -> Option<Self> {
+        (self.0 & 3 == wrapper as u32).then_some(Self(self.0 >> 2))
+    }
+}
 
 #[derive(Clone)]
 pub struct Program {
@@ -858,10 +919,22 @@ pub struct Program {
     pub track_path_values: bool,
     /// Parameters written as `Path`, before resolution erases the prelude alias.
     pub path_params: FxMap<u32, Vec<usize>>,
+    path_fields: FxMap<u32, Vec<(String, PathNesting)>>,
     pub path_returns: FxSet<u32>,
+    pub os_string_push: Option<u32>,
+    pub os_string_into_vec: Option<u32>,
+    pub os_string_receivers: FxSet<u32>,
+    pub os_string_ext_scopes: Vec<crate::lexer::UseScope>,
+    pub os_string_ext_hoists: Vec<(usize, usize)>,
+    pub os_string_ext_item_cols: Vec<u32>,
+    pub os_text_returns: FxMap<u32, OsText>,
+    std_os_string_alias: bool,
+    std_os_str_alias: bool,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
+    /// Impl headers for trait methods whose borrowed string-like Self may share the str representation.
+    pub str_ref_impl_headers: FxMap<u32, u32>,
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
@@ -884,8 +957,11 @@ pub struct Program {
     pub hr_outlives: FxMap<u32, Vec<String>>,
     pub structs: AdtTable,
     pub struct_index: FxMap<String, u32>,
+    cow_os_str_base: Option<u32>,
+    os_str_alias_shadowed: bool,
     cow_slice_base: Option<u32>,
     pub(crate) cow_sized_base: Option<u32>,
+    cow_path_base: Option<u32>,
     /// Variant name → (enum, index): finds variants from `use E::*;` by short name (not when several share it)
     pub variant_names: FxMap<String, Option<(u32, usize)>>,
     /// The prelude enums' variants a variant of the program's own enum took the short name from, (name, (enum,
@@ -1112,11 +1188,15 @@ pub struct Program {
     pub repr_c: HashSet<String>,
     /// `const fn` bodies a constant may call: name -> (parameter names, body text)
     pub const_fns: HashMap<String, (Vec<String>, String)>,
+    /// The prelude assertion is available to const evaluation before function indexing during layout.
+    early_std_assert_unchecked: bool,
     /// Functions whose const parameters can be inferred from the result before evaluation.
     pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
     const_scalar_fns: FxMap<String, ScalarConstFn>,
     const_unit_fns: FxMap<String, Vec<UnitConstFn>>,
     early_trait_consts: FxMap<u32, EarlyTraitConst>,
+    early_record_consts: FxMap<u32, EarlyRecordConst>,
+    early_record_constructors: FxMap<String, EarlyRecordConstructor>,
     scalar_const_bound_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<ScalarConstBoundCheck>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
@@ -1129,6 +1209,8 @@ pub struct Program {
     const_callable_obligations: CloneMutex<FxSet<ConstCallableObligation>>,
     const_callable_traits_ready: bool,
     early_const_fn_items: FxMap<String, SigSyn>,
+    early_record_methods: FxMap<String, TySyn>,
+    early_generic_record_methods: FxMap<String, EarlyGenericRecordMethod>,
     /// Same-named fns of separate trait impls for one type (`impl From<&str> for P`, `impl From<String> for P`):
     /// the first name → the candidates (later ones are named like `P::from#1`). The caller picks by argument types
     pub overloads: FxMap<String, Vec<u32>>,
@@ -1162,6 +1244,9 @@ pub struct Program {
     /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
     /// (method_named_traits), for self_method_at
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the traits whose impl gives a type a method taking `self: Pin<..>` (pin_named_traits), for
+    /// arbitrary_receiver_method
+    pub pin_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -1214,6 +1299,8 @@ pub struct Program {
     /// The trait arguments of the impl a method of the program's is of (`impl Get<u64> for S`'s `get`: `u64`), when
     /// the trait is generic and they name none of the impl's parameters
     pub impl_fn_targs: FxMap<u32, Vec<Ty>>,
+    /// Trait argument patterns that mention an impl parameter, indexed by the implementing function.
+    pub generic_impl_fn_targs: FxMap<u32, Vec<Ty>>,
     /// trait → its type parameters and its supertraits that write type arguments, as written (`trait Bar<X>:
     /// Foo<u8, X>` gives `X` and `Foo<u8, X>`)
     pub trait_super_args: FxMap<String, (Vec<String>, Vec<String>)>,
@@ -1389,6 +1476,13 @@ pub struct Program {
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+}
+
+/// Written OS text types that share their lowered representation with String and str.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OsText {
+    Owned,
+    Borrowed,
 }
 
 #[derive(Clone)]
@@ -1979,6 +2073,17 @@ impl Insts {
                 {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr), crate::traits::SOLVED_NO));
                 }
+                // (a closure bound whose parameters' lifetimes it binds, of a placeholder whose bounds give it for some
+                // lifetime only (`F: FnOnce(&mut V<'a, T>)` for `FnOnce(&mut V<T>)`): it holds whatever the caller's
+                // parameters are, so it is reported from a placeholder instance)
+                if self.lenient && (tr.starts_with("Fn") || tr.starts_with("for<")) && !own && prog.is_placeholder_ty(t)
+                    && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
+                {
+                    let lts = b.regions.as_deref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
+                    if let Some(goal) = prog.tdb.hr_callable_env_lacks(prog, base, t, tr, lts, &gn, &args) {
+                        return Err(format!("expected a `{goal}` closure, found `{pn}` (its bounds give it for one lifetime only) {}", crate::traits::SOLVED_NO));
+                    }
+                }
                 // (an auto trait of a type parameter's placeholder: only by its bounds (Coinductive.lean's csolve, with
                 // the bounds as the environment); it holds whatever the caller's parameters are, so it is reported from a
                 // placeholder instance too)
@@ -2020,8 +2125,21 @@ impl Insts {
                 // and `T: Bar<&'b isize>`, higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs)
                 // (the solver's answer, asked once: the check below asks the same goal again)
                 let mut held: Option<crate::traits::Ans> = None;
+                let holds = |bound: &str| {
+                    if own && let Some(owner) = b.self_ty && !gn.contains(&"Self") && names_word(bound, "Self") {
+                        let owner = prog.subst(owner, &args);
+                        if !prog.has_param(owner) && !prog.names_placeholder(owner, 0) {
+                            let mut names = gn.clone();
+                            names.push("Self");
+                            let mut arguments = args.clone();
+                            arguments.push(owner);
+                            return prog.tdb.holds_in(prog, t, bound, &names, &arguments);
+                        }
+                    }
+                    prog.tdb.holds_in(prog, t, bound, &gn, &args)
+                };
                 if own && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
-                    let h = prog.tdb.holds_in(prog, t, tr, &gn, &args);
+                    let h = holds(tr);
                     held = Some(h);
                     match h {
                         crate::traits::Ans::No => {
@@ -2044,22 +2162,35 @@ impl Insts {
                 // impls it does not know (the solver answers those))
                 // (`Self` in the bound of an inherent impl's method, `fn contains<T: Into<Self>>(self, other: T)` (tokio's
                 // Ready): the impl's type, which no parameter's name says)
-                let self_tr: Option<String> = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
-                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0)).map(|st| {
-                        let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
-                        let mut out = String::new();
-                        let mut rest = tr.as_str();
-                        while let Some(k) = rest.find("Self") {
-                            let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
-                            out.push_str(&rest[..k]);
-                            out.push_str(if whole { &name } else { "Self" });
-                            rest = &rest[k + 4..];
-                        }
-                        out + rest
-                    })
+                let bound_self = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
+                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0))
                 } else {
                     None
                 };
+                // Keep Self typed while solving Fn(Self::Token). Inserting a slice's spelling
+                // into the bound would produce a path like `&[u8]::Token`.
+                let callable = bound_self.and_then(|st| {
+                    let (kind, inputs, output) = parse_fn_bound(tr)?;
+                    let resolve = |syn: &TySyn| {
+                        let ty = prog.resolve_bound_g(syn, &gn, Some(st)).ok()?;
+                        let ty = prog.subst(ty, &args);
+                        (!prog.has_param(ty) && !prog.mentions_assoc(ty)).then(|| prog.tn(ty))
+                    };
+                    let inputs = inputs.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+                    Some(format!("{kind}({}) -> {}", inputs.join(", "), resolve(&output)?))
+                });
+                let self_tr = callable.or_else(|| bound_self.map(|st| {
+                    let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
+                    let mut out = String::new();
+                    let mut rest = tr.as_str();
+                    while let Some(k) = rest.find("Self") {
+                        let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
+                        out.push_str(&rest[..k]);
+                        out.push_str(if whole { &name } else { "Self" });
+                        rest = &rest[k + 4..];
+                    }
+                    out + rest
+                }));
                 let tr: &String = self_tr.as_ref().unwrap_or(tr);
                 let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
@@ -2122,7 +2253,7 @@ impl Insts {
                     let r = !blanket && !fn_of_ref && !unit_known && inst_tr().as_deref().is_none_or(|b| b == tr || !prog.implements(t, b));
                     r
                 };
-                if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| prog.tdb.holds_in(prog, t, tr, &gn, &args)) == crate::traits::Ans::No) {
+                if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| holds(tr)) == crate::traits::Ans::No) {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",
                         // (without zustc's mark of std's types: `String`, not `__u_String`)
@@ -2556,6 +2687,26 @@ impl Program {
         }).unwrap_or(self.fmt_imports)
     }
 
+    pub(crate) fn os_string_ext_at(&self, root: u32, position: crate::parse::Pos) -> bool {
+        let Some(item) = self.item_of[root as usize] else { return false };
+        let Some(&first) = self.item_lines.get(item as usize) else { return false };
+        let line = first + position.line.saturating_sub(1);
+        let line = crate::prep::hoisted_at(&self.os_string_ext_hoists, line as usize)
+            .map_or(line, |original| original as u32);
+        let first_col = if position.line == 1 {
+            self.os_string_ext_item_cols.get(item as usize).copied().unwrap_or_default()
+        } else {
+            0
+        };
+        let position = (line, first_col + position.col);
+        self.os_string_ext_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position < hi)
+            .is_some_and(|&(_, _, visible)| visible != 0)
+    }
+
+    pub(crate) fn track_os_text(&self) -> bool {
+        self.os_string_push.is_some() || self.os_string_into_vec.is_some()
+    }
+
     pub fn denies_future_collision_at(&self, position: (u32, u32)) -> bool {
         let mut deny = false;
         for &(start, end, level) in &self.future_collision_lints {
@@ -2671,6 +2822,25 @@ impl Program {
                 if declared.contains(short) && !out.iter().any(|o| o == short) {
                     out.push(short.to_string());
                 }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The traits of the program, by their own names, whose impl gives a type a method taking `self: Pin<..>`, with
+    /// or without an inherent method of the name beside it (two traits' `poll(self: Pin<&mut Self>)` for one type, of
+    /// which the call's module imports one)
+    fn pin_named_traits(&self) -> Vec<String> {
+        let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+        let mut out: Vec<String> = vec![];
+        for &c in self.overloads.values().flatten() {
+            let sig = &self.sigs[c as usize];
+            let Some(tr) = sig.impl_trait.as_deref().filter(|_| sig.has_self) else { continue };
+            let Some(&Ty::Struct(s)) = sig.params.first() else { continue };
+            let short = trait_short_name(tr);
+            if self.structs[self.base_of(s) as usize].name == "Pin" && declared.contains(short) && !out.iter().any(|o| o == short) {
+                out.push(short.to_string());
             }
         }
         out.sort();
@@ -2952,13 +3122,27 @@ impl Program {
             path_to_owned: None,
             track_path_values: false,
             path_params: FxMap::default(),
+            path_fields: FxMap::default(),
             path_returns: FxSet::default(),
+            os_string_push: None,
+            os_string_into_vec: None,
+            os_string_receivers: FxSet::default(),
+            os_string_ext_scopes: vec![],
+            os_string_ext_hoists: vec![],
+            os_string_ext_item_cols: vec![],
+            os_text_returns: FxMap::default(),
+            std_os_string_alias: false,
+            std_os_str_alias: false,
             sigs: vec![],
             item_of: vec![],
+            str_ref_impl_headers: FxMap::default(),
             structs: AdtTable::new(),
             struct_index: FxMap::default(),
+            cow_os_str_base: None,
+            os_str_alias_shadowed: false,
             cow_slice_base: None,
             cow_sized_base: None,
+            cow_path_base: None,
             variant_names: FxMap::default(),
             variant_shadowed: vec![],
             opaque: vec![],
@@ -2982,6 +3166,7 @@ impl Program {
             trait_super_args: FxMap::default(),
             trait_super_binds: FxMap::default(),
             impl_fn_targs: FxMap::default(),
+            generic_impl_fn_targs: FxMap::default(),
             trait_self_outlives: FxMap::default(),
             trait_object_defaults: FxMap::default(),
             any_immutable_static: false,
@@ -3067,10 +3252,13 @@ impl Program {
             min_align: Default::default(),
             repr_c: Default::default(),
             const_fns: Default::default(),
+            early_std_assert_unchecked: false,
             const_generic_fns: Default::default(),
             const_scalar_fns: Default::default(),
             const_unit_fns: Default::default(),
             early_trait_consts: Default::default(),
+            early_record_consts: Default::default(),
+            early_record_constructors: Default::default(),
             scalar_const_bound_checks: None,
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
@@ -3081,6 +3269,8 @@ impl Program {
             const_callable_obligations: Default::default(),
             const_callable_traits_ready: false,
             early_const_fn_items: Default::default(),
+            early_record_methods: Default::default(),
+            early_generic_record_methods: Default::default(),
             overloads: Default::default(),
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
@@ -3094,6 +3284,7 @@ impl Program {
             numeric_from_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
+            pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
             unit_traits: vec![],
@@ -3186,6 +3377,9 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if si >= user && n == "__core_assert_unchecked" {
+                    p.early_std_assert_unchecked = true;
+                }
                 if let Some(name) = n.strip_suffix("#const-unit") {
                     if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
                         && let Some(body) = Self::unit_const_body(b)
@@ -3193,6 +3387,19 @@ impl Program {
                         let member = name.rsplit("::").next().unwrap_or(name);
                         p.const_unit_fns.entry(member.to_string()).or_default()
                             .push(UnitConstFn { sig: sig.clone(), body, line: items[si].line });
+                    }
+                    continue;
+                }
+                if let Some(name) = n.strip_suffix("#const-record-method") {
+                    if let Some((_, signature)) = sm.fns.iter().find(|(function, _)| function == name) {
+                        let body = name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
+                        p.early_generic_record_methods.insert(name.to_string(), EarlyGenericRecordMethod {
+                            result: signature.ret.clone(),
+                            parameters: signature.generics.iter().map(|(name, bounds)| {
+                                (name.clone(), declared_const_param(bounds).and_then(It::of_name))
+                            }).collect(),
+                            body,
+                        });
                     }
                     continue;
                 }
@@ -3221,6 +3428,15 @@ impl Program {
                     }
                     continue;
                 }
+                if let Some(name) = n.strip_suffix("#const-record") {
+                    if let Some((_, signature)) = sm.fns.iter().find(|(function, _)| function == name) {
+                        let body = name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
+                        p.early_record_constructors.insert(name.to_string(), EarlyRecordConstructor {
+                            signature: signature.clone(), parameters: ps.clone(), body,
+                        });
+                    }
+                    continue;
+                }
                 if let Some(name) = n.strip_suffix("#const-generic") {
                     let body = name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
                     p.const_generic_fns.insert(name.to_string(), (ps.clone(), body));
@@ -3233,7 +3449,20 @@ impl Program {
                 // evaluator reads paths (zmij's `const fn splat32(x: u32) -> u128 { Self::splat64(..) }`))
                 let body = n.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
                 let inherent = sm.fns.iter().find(|(name, sig)| name == n && sig.impl_trait.is_none())
-                    .and_then(|(_, sig)| sig.self_ty.as_ref().filter(|ty| matches!(ty, TySyn::App(..))).map(|ty| (sig, ty)));
+                    .and_then(|(_, sig)| sig.self_ty.as_ref().map(|ty| (sig, ty)));
+                if let Some((sig, owner @ TySyn::Named(_))) = inherent
+                    && sig.has_self && !sig.is_unsafe && sig.generics.is_empty()
+                    && matches!(sig.params.as_slice(), [parameter] if parameter == owner)
+                    && matches!(sig.ret, TySyn::Named(_) | TySyn::Prim(_) | TySyn::Tuple(_))
+                {
+                    p.early_record_methods.insert(n.clone(), sig.ret.clone());
+                }
+                let inherent = inherent.filter(|(_, ty)| matches!(ty, TySyn::App(..)));
+                if let Some((_, sig)) = sm.fns.iter().find(|(name, sig)| name == n
+                    && sig.self_ty.is_none() && sig.generics.is_empty() && !sig.is_unsafe && matches!(&sig.ret, TySyn::Tuple(_)))
+                {
+                    p.early_const_fn_items.insert(n.clone(), sig.clone());
+                }
                 let key = if let Some((_, owner)) = inherent.filter(|(sig, owner)| sig.generics.is_empty()
                     && (!sig.has_self || !sig.is_unsafe && matches!(sig.params.as_slice(), [TySyn::Ref(false, param)] if &**param == *owner)
                         && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int() || ty == Ty::Bool)))
@@ -3580,6 +3809,17 @@ impl Program {
                         arguments: owner.impl_trait_args.clone(), generics: owner.impl_generics.clone(),
                     });
                 }
+                if stat.is_none() && early == Ty::Unit
+                    && let Some(owner) = header(ii).map(|index| &sums[index as usize])
+                    && owner.impl_trait.is_none() && !owner.impl_generics.is_empty()
+                    && owner.impl_self_ty.as_ref() == Some(t)
+                    && !owner.assoc_bounds.iter().any(|(_, _, bounds)| bounds.first().is_some_and(|b| b == "#hdr"))
+                    && let Some(params) = owner.impl_generics.iter().map(|(name, bounds)| {
+                        Some((name.clone(), It::of_name(declared_const_param(bounds)?)?))
+                    }).collect::<Option<Vec<_>>>()
+                {
+                    p.early_record_consts.insert(p.consts.len() as u32, EarlyRecordConst { owner: t.clone(), params });
+                }
                 if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
                 {
@@ -3641,8 +3881,15 @@ impl Program {
                 p.struct_index.insert(name.clone(), id);
                 if ii >= user {
                     match name.as_str() {
+                        "__CowOsStr" => {
+                            p.cow_os_str_base = Some(id);
+                            p.os_str_alias_shadowed = sums.iter().take(user).any(|summary| {
+                                summary.aliases.iter().any(|(name, _, _)| name == "OsStr")
+                            });
+                        }
                         "Cow" => p.cow_slice_base = Some(id),
                         "__CowSized" => p.cow_sized_base = Some(id),
+                        "__CowPath" => p.cow_path_base = Some(id),
                         _ => {}
                     }
                 }
@@ -3751,16 +3998,21 @@ impl Program {
                 p.impld_traits.insert(tr.split('<').next().unwrap_or(tr).trim().to_string());
             }
         }
-        // (and those with an associated type that the trait's arguments alone give, also known before: a projection
-        // of a parameter keeps the arguments for them)
+        // A projection keeps the trait arguments when an impl parameter absent
+        // from Self determines the associated type or has a trait bound to prove.
         for (ii, sm) in sums.iter().enumerate().take(user.min(sums.len())) {
+            if sm.assocs.is_empty() {
+                continue;
+            }
             let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { continue };
             let hd = &sums[h as usize];
             let Some(tr) = hd.impl_trait.as_deref().filter(|_| !hd.impl_trait_args.is_empty()) else { continue };
-            let by_args = |g: &String| {
-                hd.impl_generics.iter().any(|x| x.0 == *g) && hd.impl_trait_args.iter().any(|a| syn_names(a, g)) && !hd.impl_self_ty.as_ref().is_some_and(|t| syn_names(t, g))
-            };
-            if sm.assocs.iter().any(|a| a.generics.iter().any(|g| by_args(g) && syn_names(&a.value, g))) {
+            if hd.impl_generics.iter().any(|(name, bounds)| {
+                hd.impl_trait_args.iter().any(|arg| syn_names(arg, name))
+                    && !hd.impl_self_ty.as_ref().is_some_and(|ty| syn_names(ty, name))
+                    && (bounds.iter().any(|bound| !bound.starts_with(['\'', '?']) && !bound.starts_with(crate::types::CONST_GENERIC))
+                        || sm.assocs.iter().any(|assoc| assoc.generics.contains(name) && syn_names(&assoc.value, name)))
+            }) {
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
                 p.targ_traits.insert(tr.rsplit("::").next().unwrap_or(tr).to_string());
             }
@@ -3830,11 +4082,9 @@ impl Program {
         let mut held = HeldMemo::default();
         // (an enum whose discriminant names a variant of an enum laid out later, `None = ffi::MZ_NO_FLUSH as isize`
         // with `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress), or a type that
-        // holds such an enum, generic or not: tried again after the others, while that helps. The type, and each it was
-        // laying out on the way, is tried from scratch; what was settled stays)
-        // (and a type whose array length reads a constant record of a type laid out later, `struct A([u8; get(S::C)])`
-        // before `struct S`)
-        let late = |e: &String| e.contains("unsupported path in constant") || e.contains(CONST_RECORD_NOT_LAID_OUT);
+        // holds such an enum, generic or not, may need a later layout. So may a const method that reads record fields.
+        // Retry those layouts after the others, while that helps. The type and each unfinished dependency start over.)
+        let late = |e: &String| e.contains("unsupported path in constant") || e.contains(CONST_RECORD_LAYOUT_PENDING);
         let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
@@ -4240,6 +4490,7 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let erased_text_impls = p.aliases.contains_key("Path") || p.aliases.contains_key("OsStr");
         let mut user_impl_methods = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
@@ -4301,10 +4552,11 @@ impl Program {
                             };
                             return Err(format!("{line}:1: duplicate definition of `{name}`"));
                         }
-                        // A zero-argument constructor can also collide with a trait's on the same Self.
+                        // An inherent function can share the same Self and name with a trait method.
                         if group.iter().any(|&c| {
                             let other = &p.sigs[c as usize];
-                            other.self_ty != mine || (mine.is_some() && ss.params.is_empty() && other.params.is_empty()
+                            other.self_ty != mine || (mine.is_some()
+                                && (ss.has_self && other.has_self || ss.params.is_empty() && other.params.is_empty())
                                 && ss.impl_trait.is_some() != other.impl_trait.is_some())
                         }) {
                             p.self_ty_groups.insert(name.clone());
@@ -4354,6 +4606,7 @@ impl Program {
                 // (a generic associated type, `type Output<O> = O`: its own parameters after the mark, which the
                 // signature's `Self::Output<X>` gives)
                 let mut borrowed_assoc_regions = vec![];
+                let mut result_assoc_regions = None;
                 let mut own: Vec<(String, Vec<String>, TySyn)> = match (it.kind, &ss.self_ty) {
                     (crate::lexer::ItemKind::ImplMember(h), Some(self_ty)) => own_assocs
                         .get(&(h as usize))
@@ -4365,6 +4618,9 @@ impl Program {
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
                                 if k == g.len() && let Some(codes) = regions {
+                                    if matches!(&ss.ret, TySyn::Assoc(base, name) if &**base == self_ty && name == n) {
+                                        result_assoc_regions = Some(*codes);
+                                    }
                                     for (i, ty) in ss.params.iter().chain([&ss.ret]).enumerate() {
                                         if matches!(ty, TySyn::Ref(_, inner)
                                             if matches!(&**inner, TySyn::Assoc(base, name) if &**base == self_ty && name == n))
@@ -4601,6 +4857,12 @@ impl Program {
                         p.path_returns.insert(id);
                     }
                 }
+                if erased_text_impls && ii < user && ss.has_self && ss.impl_trait.is_some()
+                    && matches!(self_ty, Some(Ty::Ref(_, Ty::Str)))
+                    && let ItemKind::ImplMember(header) = it.kind
+                {
+                    p.str_ref_impl_headers.insert(p.sigs.len() as u32, header);
+                }
                 p.sigs.push(FnSig {
                     params,
                     ret,
@@ -4634,6 +4896,14 @@ impl Program {
                                 slots.extend_from_slice(codes);
                             }
                         }
+                        // The impl's associated value supplies the regions of a bare `Self::Assoc` result.
+                        if let Some(codes) = result_assoc_regions
+                            && let Some(slots) = r.slots.last_mut()
+                            && slots.as_slice() == [crate::types::R_UNKNOWN]
+                        {
+                            slots.clear();
+                            slots.extend_from_slice(codes);
+                        }
                         // (a result that is a projection: the slots of its part that is the result's type, the value
                         // its impl gives (`<&'b &'a () as ToArg<&'b str>>::Arg` with `type Arg = T;`: `&'b str`'s))
                         if !r.ret_proj.is_empty() && r.slots.last().is_some_and(|l| l.as_slice() == [crate::types::R_UNKNOWN]) {
@@ -4653,7 +4923,12 @@ impl Program {
                             // to decide by the trait's impls (regionck's rg_call))
                             let mut proj = vec![];
                             for (paths, a, c) in std::mem::take(&mut r.derived) {
-                                if let Some(rest) = paths.strip_prefix("#proj:") {
+                                // (what a projection's self type's well-formedness implies, `#wf`: kept, to tell it
+                                // from a declared bound (regionck's impl_method_wf); those of lifetimes in scope are
+                                // also in outlives, those to 'static not)
+                                if paths == "#wf" {
+                                    proj.push((paths, a, c));
+                                } else if let Some(rest) = paths.strip_prefix("#proj:") {
                                     // (but where the lifetime is inside an alias, which may erase it: `<Erased<'a> as
                                     // Tr>::Ty` with `type Erased<'a> = ()`)
                                     if !rest.split_once('#').is_some_and(|(_, ps)| alias(ps)) {
@@ -4809,15 +5084,17 @@ impl Program {
         };
         include_overloads(&mut p.peq);
         include_overloads(&mut p.pord);
-        // (the trait arguments of the program's impls of its generic traits, for each of their methods, when they name
-        // none of the impl's parameters: `impl Get<u64> for S`'s `get` is not `Get<u8>`'s (Cx::impl_targs_differ))
+        // Keep the trait argument patterns of each implementing function. Concrete trait arguments
+        // can select an overload directly, while generic patterns also bind the impl's parameters.
         for i in 0..p.names.len() {
             let Some(ii) = p.item_of.get(i).copied().flatten().map(|x| x as usize).filter(|&x| x < user) else { continue };
             let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) else { continue };
             let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.is_some() && !hs.impl_trait_args.is_empty()) else { continue };
             let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
             if let (_, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
-                if !args.iter().any(|&a| p.has_param(a)) {
+                if args.iter().any(|&a| p.has_param(a)) {
+                    p.generic_impl_fn_targs.insert(i as u32, args);
+                } else {
                     p.impl_fn_targs.insert(i as u32, args);
                 }
             }
@@ -5238,7 +5515,7 @@ impl Program {
         };
         let box_meets = |tr: &str, boxed: usize, st: &Option<TySyn>, of_dyn: &Option<TySyn>| {
             let unmet = |b: &String| match (st, of_dyn) {
-                (Some(st), _) => bound_unmet_syn(b, st, sums, user),
+                (Some(st), _) => bound_unmet_syn(b, st, sums, user) || boxed_local_unmet(b, st, sums, user),
                 // (the generic impl for a Box of a trait object: only a closure bound, which says nothing of the
                 // impl's own parameters)
                 (None, Some(d)) => is_closure_bound(b) && bound_unmet_syn(b, d, sums, user),
@@ -5331,7 +5608,13 @@ impl Program {
             let i = ii as usize;
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
         };
+        let impl_head = |ii: u32| {
+            let i = ii as usize;
+            sums.get(header(i).unwrap_or(i)).and_then(|s| s.impl_head.as_deref())
+        };
         p.check_trait_signature_types(items, sums, &user_impl_methods, dependency_items)?;
+        // (self_regions_mismatch's variances and ADT outlives, computed once for all the program's methods)
+        let mut self_walks = SelfRegionWalks::default();
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
         let captures_all = |s: &FnSig| {
@@ -5366,6 +5649,9 @@ impl Program {
                 }
                 if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii as u32), user as u32) {
                     return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii].line));
+                }
+                if self_regions_mismatch(&p, ds, ms, impl_regions(ii as u32).zip(impl_head(ii as u32)), user as u32, &mut self_walks) {
+                    return Err(format!("{}:1: method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", items[ii].line));
                 }
             }
         }
@@ -5451,6 +5737,10 @@ impl Program {
                                     return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                                 }
                             }
+                        }
+                        let item = p.item_of[mi as usize];
+                        if self_regions_mismatch(&p, ds, ms, item.and_then(impl_regions).zip(item.and_then(impl_head)), user as u32, &mut self_walks) {
+                            return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                         }
                     }
                 }
@@ -5911,7 +6201,47 @@ impl Program {
         p.unwind_safe = p.struct_index.get("AssertUnwindSafe").copied().filter(|&s| p.struct_item.get(s as usize).is_some_and(|&i| i >= p.std_items_from));
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
+        p.os_string_push = p.index.get("String::__push_os").copied();
+        p.os_string_into_vec = p.index.get("__exr_os_string_into_vec").copied();
+        if p.track_os_text() {
+            p.std_os_string_alias = true;
+            p.std_os_str_alias = true;
+            for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
+                match name.as_str() {
+                    "OsString" => p.std_os_string_alias = false,
+                    "OsStr" => p.std_os_str_alias = false,
+                    _ => {}
+                }
+            }
+            // Initial function IDs follow each item's functions and closures in summary order.
+            let signatures = sums.iter().enumerate().take(items.len()).flat_map(|(item, summary)| {
+                summary.fns.iter().map(move |(_, sig)| (item, sig))
+                    .chain(summary.closures.iter().map(move |closure| (item, &closure.sig)))
+            });
+            for (id, (item, sig)) in signatures.enumerate() {
+                if let Some(kind) = p.os_text_type(&sig.ret) {
+                    p.os_text_returns.insert(id as u32, kind);
+                }
+                if p.os_string_into_vec.is_some() && sig.has_self
+                    && let ItemKind::ImplMember(header) = items[item].kind
+                    && let Some(owner) = &sums[header as usize].impl_self_ty
+                    && p.os_text_type(owner) == Some(OsText::Owned)
+                {
+                    p.os_string_receivers.insert(id as u32);
+                }
+            }
+        }
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
+        if p.track_path_values {
+            for (name, fields) in sums.iter().take(user).flat_map(|sm| &sm.structs) {
+                let Some(&id) = p.struct_index.get(name) else { continue };
+                for (name, ty) in fields {
+                    if let Some(path) = p.path_nesting(ty, |name| p.structs[id as usize].generics.iter().any(|param| param == name)) {
+                        p.path_fields.entry(id).or_default().push((name.clone(), path));
+                    }
+                }
+            }
+        }
         if let Some(checks) = p.scalar_const_bound_checks.take() {
             for ScalarConstBoundCheck { ty, bound, line } in checks.lock().unwrap().iter() {
                 if !p.scalar_const_bound_holds(*ty, bound) {
@@ -5919,6 +6249,7 @@ impl Program {
                 }
             }
         }
+        p.track_path_values |= p.cow_path_base.is_some();
         Ok(p)
     }
 
@@ -6577,11 +6908,89 @@ impl Program {
         }
     }
 
+    pub(crate) fn path_nesting(&self, ty: &TySyn, is_parameter: impl Fn(&str) -> bool) -> Option<PathNesting> {
+        self.path_nesting_at(ty, &is_parameter, 0)
+    }
+
+    fn path_nesting_at(&self, mut ty: &TySyn, is_parameter: &impl Fn(&str) -> bool, depth: u32) -> Option<PathNesting> {
+        if depth == 16 {
+            return None;
+        }
+        while let TySyn::Ref(_, inner) = ty {
+            ty = inner;
+        }
+        if let TySyn::Named(name) = ty && is_parameter(name) {
+            return None;
+        }
+        if self.std_path_type(ty) {
+            return Some(PathNesting::PATH);
+        }
+        match ty {
+            TySyn::Named(name) => {
+                let (params, target) = self.aliases.get(name)?;
+                if self.struct_index.contains_key(name) || !params.is_empty() {
+                    return None;
+                }
+                self.path_nesting_at(target, is_parameter, depth + 1)
+            }
+            TySyn::App(name, args) if let [inner] = args.as_slice() => {
+                let wrapper = match name.as_str() {
+                    "Box" if !self.struct_index.contains_key(name) => PathWrapper::Pointer,
+                    "std::boxed::Box" | "alloc::boxed::Box" => PathWrapper::Pointer,
+                    "Arc" | "Rc" => {
+                        let &id = self.struct_index.get(name)?;
+                        if *self.struct_item.get(id as usize)? < self.std_items_from {
+                            return None;
+                        }
+                        PathWrapper::Pointer
+                    }
+                    "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc" => PathWrapper::Pointer,
+                    "Option" => {
+                        let &id = self.struct_index.get(name)?;
+                        if *self.struct_item.get(id as usize)? < self.std_items_from {
+                            return None;
+                        }
+                        PathWrapper::Option
+                    }
+                    "std::option::Option" | "core::option::Option" => PathWrapper::Option,
+                    _ => return None,
+                };
+                self.path_nesting_at(inner, is_parameter, depth + 1)?.wrap(wrapper)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn field_path(&self, base: u32, field: &str) -> Option<PathNesting> {
+        self.path_fields.get(&base)?.iter().find_map(|(name, path)| (name == field).then_some(*path))
+    }
+
     /// Whether a type's text names std's Path or OsStr (`Path`, `std::path::Path`, `OsStr`), which the prelude has as
     /// str: not a program's own type of the name
     pub fn std_text_alias(&self, x: &str) -> bool {
         let last = x.rsplit("::").next().unwrap_or(x);
         matches!(last, "Path" | "OsStr") && !self.struct_index.contains_key(last)
+    }
+
+    fn std_os_str_type<'a>(&'a self, mut name: &'a str) -> bool {
+        for _ in 0..16 {
+            if name == "std::ffi::OsStr" {
+                return true;
+            }
+            if self.struct_index.contains_key(name) {
+                return false;
+            }
+            let Some((params, ty)) = self.aliases.get(name) else { return false };
+            if !params.is_empty() {
+                return false;
+            }
+            if name == "OsStr" && !self.os_str_alias_shadowed && matches!(ty, TySyn::Str) {
+                return true;
+            }
+            let TySyn::Named(alias) = ty else { return false };
+            name = alias;
+        }
+        false
     }
 
     pub fn std_path_type(&self, ty: &TySyn) -> bool {
@@ -6592,6 +7001,37 @@ impl Program {
         matches!(ty, TySyn::Named(name) if name == "std::path::Path"
             || name == "Path" && self.std_text_alias(name)
                 && self.aliases.get(name).is_none_or(|(_, ty)| matches!(ty, TySyn::Str)))
+    }
+
+    pub fn os_text_type<'a>(&'a self, mut ty: &'a TySyn) -> Option<OsText> {
+        // Follow non-generic aliases while bounding cycles in erroneous input.
+        for _ in 0..16 {
+            match ty {
+                TySyn::Ref(_, inner) => ty = inner,
+                TySyn::Named(name) => {
+                    if name == "std::ffi::OsString" {
+                        return Some(OsText::Owned);
+                    }
+                    if name == "std::ffi::OsStr" {
+                        return Some(OsText::Borrowed);
+                    }
+                    if self.struct_index.contains_key(name) {
+                        return None;
+                    }
+                    let (params, target) = self.aliases.get(name)?;
+                    if !params.is_empty() {
+                        return None;
+                    }
+                    match (name.as_str(), target) {
+                        ("OsString", TySyn::Named(target)) if self.std_os_string_alias && target == "String" => return Some(OsText::Owned),
+                        ("OsStr", TySyn::Str) if self.std_os_str_alias => return Some(OsText::Borrowed),
+                        _ => ty = target,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     pub fn implements(&self, t: Ty, tr: &str) -> bool {
@@ -8703,7 +9143,7 @@ impl Program {
                     Ty::Char => CHAR.contains(&m) || helper("__exr_char_"),
                     u if u.is_float() => FLOAT.contains(&m),
                     u => {
-                        let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg" | "cast_unsigned" | "wrapping_add_unsigned" | "wrapping_sub_unsigned");
+                        let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg" | "cast_unsigned" | "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned");
                         let unsigned_only = matches!(m, "is_multiple_of" | "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" | "checked_next_power_of_two" | "cast_signed");
                         (INT.contains(&m) || signed_only || unsigned_only || (crate::ast_infer::is_builtin_scalar_method(m) && !NOT_NUM.contains(&m)))
                             && !(signed_only && !u.signed())
@@ -8891,7 +9331,7 @@ impl Program {
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
                     | "clone_from_slice" | "copy_from_slice" | "copy_within" | "swap_with_slice" | "to_vec" | "into_vec" | "repeat"
-                    | "concat" | "join" | "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
+                    | "concat" | "join" | "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
             ),
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
@@ -8954,7 +9394,7 @@ impl Program {
         matches!(
             name,
             "first_mut" | "last_mut" | "split_first_mut" | "split_last_mut" | "get_mut" | "get_unchecked_mut" | "as_mut_ptr" | "swap"
-                | "reverse" | "iter_mut" | "first_chunk_mut" | "last_chunk_mut" | "as_chunks_mut" | "as_rchunks_mut" | "chunks_mut" | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_at_mut_unchecked" | "split_mut" | "sort" | "sort_by"
+                | "reverse" | "iter_mut" | "first_chunk_mut" | "last_chunk_mut" | "align_to_mut" | "as_chunks_mut" | "as_rchunks_mut" | "chunks_mut" | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_at_mut_unchecked" | "split_mut" | "sort" | "sort_by"
                 | "sort_by_key" | "sort_by_cached_key" | "sort_unstable" | "sort_unstable_by" | "sort_unstable_by_key"
                 | "rotate_left" | "rotate_right" | "fill" | "fill_with" | "clone_from_slice" | "copy_from_slice" | "copy_within"
                 | "swap_with_slice"
@@ -9546,7 +9986,7 @@ impl Program {
                 }
                 // (`zeros::<K>()` / `Buf<K>`: a const's name is a const generic argument)
                 if self.const_index.contains_key(n) {
-                    Ty::const_argument(u128::from(self.const_usize(n)?))
+                    Ty::const_argument(self.const_int(n, 0)? as u128)
                 } else {
                     // (core::arch's vector types, when the program has no type of the name: `v128`, `__m256`)
                     crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
@@ -9598,6 +10038,22 @@ impl Program {
                 let Some(&id) = self.struct_index.get(n) else {
                     return Err(format!("cannot find type `{n}`"));
                 };
+                if n == "Cow"
+                    && let [borrowed @ TySyn::Named(_)] = args.as_slice()
+                    && self.cow_slice_base == Some(id)
+                    && self.std_path_type(borrowed)
+                    && let Some(&path_cow) = self.struct_index.get("__CowPath")
+                {
+                    return Ok(Ty::Struct(path_cow));
+                }
+                if self.cow_slice_base == Some(id)
+                    && let Some(os_str_cow) = self.cow_os_str_base
+                    && let [TySyn::Named(borrowed)] = args.as_slice()
+                    && names(borrowed).is_none()
+                    && self.std_os_str_type(borrowed)
+                {
+                    return Ok(Ty::Struct(os_str_cow));
+                }
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 if let Some(declarations) = self.const_param_tys.get(&id) {
@@ -9841,7 +10297,11 @@ impl Program {
     }
 
     pub fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
-        let TySyn::ConstExpr(name) = argument else { return Ok(()) };
+        let name = match argument {
+            TySyn::ConstExpr(name) => name,
+            TySyn::Named(name) if !self.struct_index.contains_key(name) && !self.aliases.contains_key(name) => name,
+            _ => return Ok(()),
+        };
         if is_parameter(name) {
             return Ok(());
         }
@@ -9937,6 +10397,106 @@ impl Program {
         })
     }
 
+    fn early_record_method(&self, receiver: &crate::parse::Expr, method: &str, depth: u32) -> Option<EarlyRecordMethod<'_>> {
+        if depth > 64 || (self.early_record_methods.is_empty() && self.early_generic_record_methods.is_empty()) {
+            return None;
+        }
+        let ty @ Ty::Struct(owner) = self.early_record_receiver_ty(receiver, depth + 1)? else { return None };
+        let base = self.base_of(owner);
+        let definition = &self.structs[base as usize];
+        if definition.is_enum {
+            return None;
+        }
+        let name = format!("{}::{method}", definition.name);
+        if definition.generics.is_empty() {
+            let result = self.resolve(self.early_record_methods.get(&name)?).ok()?;
+            let (_, body) = self.const_fns.get(&name)?;
+            return Some(EarlyRecordMethod { owner, body, result, generics: None });
+        }
+        let declaration = self.early_generic_record_methods.get(&name)?;
+        let args = &self.structs[owner as usize].args;
+        if self.has_param(ty) || args.len() != declaration.parameters.len() {
+            return None;
+        }
+        let params = declaration.parameters.iter().zip(args).map(|((name, _), &ty)| (name.clone(), ty)).collect();
+        let env = TyEnv { self_sid: Some(base), self_ty: Some(ty), params };
+        let result = self.resolve_env(&declaration.result, &env).ok()?;
+        Some(EarlyRecordMethod { owner, body: &declaration.body, result, generics: Some((declaration, env)) })
+    }
+
+    fn early_record_receiver_ty(&self, receiver: &crate::parse::Expr, depth: u32) -> Option<Ty> {
+        use crate::parse::Expr;
+        if depth > 64 {
+            return None;
+        }
+        match strip_parens(receiver) {
+            Expr::MethodCall(receiver, method, types, args, _) if types.is_empty() && args.is_empty() => {
+                self.early_record_method(receiver, method, depth + 1).map(|call| call.result)
+            }
+            Expr::Field(record, name, _) => {
+                let Ty::Struct(owner) = self.early_record_receiver_ty(record, depth + 1)? else { return None };
+                self.field(owner, name).map(|(ty, _)| ty).or_else(|| {
+                    let instance = &self.structs[owner as usize];
+                    let (ty, _) = self.field(instance.base?, name)?;
+                    Some(self.subst(ty, &instance.args))
+                })
+            }
+            Expr::Path(None, path) => {
+                if !self.early_record_consts.is_empty() && let [owner, member] = path.segs.as_slice()
+                    && !path.global && member.args.is_empty()
+                {
+                    let base = self.alias_base(&owner.name);
+                    let name = format!("{}::{}", base.as_deref().unwrap_or(&owner.name), member.name);
+                    if self.const_index.get(&name).is_some_and(|index| self.early_record_consts.contains_key(index)) {
+                        return self.path_self(path, &TyEnv::default());
+                    }
+                }
+                let index = crate::ast_consteval::assoc_const(self, path).map(|(index, _)| index).or_else(|| {
+                    let [name] = path.segs.as_slice() else { return None };
+                    if path.global || !name.args.is_empty() { return None; }
+                    self.const_index.get(&name.name).copied()
+                })?;
+                let constant = &self.consts[index as usize];
+                if constant.stat.is_some() { return None; }
+                if constant.ty == Ty::Unit {
+                    self.resolve(self.early_syn.get(&index)?).ok()
+                } else {
+                    Some(constant.ty)
+                }
+            }
+            other => self.const_ty_of(other),
+        }
+    }
+
+    fn eval_early_record_method<T>(
+        &self, receiver: &crate::parse::Expr, call: EarlyRecordMethod<'_>, depth: u32, at: crate::parse::Pos,
+        finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+    ) -> R<T> {
+        use crate::parse::Expr;
+        if !self.structs[self.base_of(call.owner) as usize].laid {
+            return Err(CONST_RECORD_LAYOUT_PENDING.into());
+        }
+        let receiver = if let Expr::Path(None, path) = strip_parens(receiver)
+            && let Some((index, name)) = crate::ast_consteval::assoc_const(self, path)
+        {
+            self.const_record_value(&self.const_initializer(name, &self.consts[index as usize].expr)?, depth + 1)?
+        } else {
+            self.const_record_value(receiver, depth + 1)?
+        };
+        let Expr::Block(_, _, block) = crate::parse::parse_expr(call.body)? else { return Err("unsupported const fn".into()) };
+        let mut bindings = vec![("self".into(), 0, None, Some(receiver))];
+        if let Some((declaration, env)) = &call.generics {
+            for ((name, kind), (_, argument)) in declaration.parameters.iter().zip(&env.params) {
+                if let Some(kind) = *kind {
+                    let bits = argument.const_argument_bits().ok_or("unresolved constant method parameter")?;
+                    bindings.push((name.clone(), kind.wrap(bits as i128), Some(kind), None));
+                }
+            }
+        }
+        self.eval_block_with(&block, &mut bindings, depth + 1, None, true, call.generics.as_ref().map(|(_, env)| env), finish)
+            .map_err(|error| placed_at(unplaced(error), at))
+    }
+
     /// The part `pick` takes from the value of the constant expression b (through `&`, `*`, parentheses and other
     /// consts), and whether it is another constant's (parsed from that constant's text)
     fn const_part<T>(&self, b: &crate::parse::Expr, depth: u32, pick: &dyn Fn(&crate::parse::Expr) -> Option<T>) -> R<(T, bool)> {
@@ -9958,6 +10518,15 @@ impl Program {
             Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, None, |tail| {
                 self.const_part(tail, depth + 1, pick)
             }),
+            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
+                && let Some(call @ EarlyRecordMethod { result: Ty::Struct(result), .. }) = self.early_record_method(receiver, method, depth + 1)
+                && !self.is_tuple(result) && !self.structs[result as usize].is_enum =>
+            {
+                let record = self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
+                    self.const_record_value(tail, depth + 1)
+                })?;
+                self.const_part(&record, depth + 1, pick).map(|(part, _)| (part, true))
+            }
             Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
                 && let Some(result) = crate::ast_consteval::const_tuple_constructor(self, path, args, None, depth + 1) =>
             {
@@ -9999,6 +10568,9 @@ impl Program {
                 } else {
                     self.const_part(x, depth + 1, pick)
                 }
+            }
+            Expr::Path(None, p) if let Some(value) = self.const_generic_record(p, depth + 1) => {
+                self.const_part(&value?, depth + 1, pick).map(|(part, _)| (part, true))
             }
             Expr::Field(x, f, _) => {
                 let (field, from_const) = self.const_field(x, f, depth + 1)?;
@@ -10171,23 +10743,287 @@ impl Program {
         use crate::parse::Expr;
         let mut record = self.const_record_initializer(expr, depth)?;
         let Some(Ty::Struct(sid)) = self.const_ty_of(&record) else { return Err("unsupported constant record".into()) };
-        let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
-        // (a record whose type is not laid out yet has no fields to read: `struct A([u8; get(S::C)])` before `struct
-        // S`. The layout tries A again once S is laid out)
-        if !self.structs[sid as usize].laid && self.structs[sid as usize].fields.is_empty() {
-            return Err(CONST_RECORD_NOT_LAID_OUT.into());
+        if !self.structs[self.base_of(sid) as usize].laid {
+            return Err(CONST_RECORD_LAYOUT_PENDING.into());
         }
+        let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
         for (name, field) in fields {
-            let (ty, _) = self.field(sid, name).ok_or("unsupported constant record field")?;
-            *field = if matches!(ty, Ty::Array(..)) {
-                crate::ast_consteval::const_array_value(self, field, ty, depth + 1)?
-            } else {
-                let ty = It::of_ty(ty).ok_or("unsupported constant record field")?;
-                let (value, _) = self.eval_t(field, depth + 1, Some(ty))?;
-                typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(field))
+            let ty = self.field(sid, name).map(|(ty, _)| ty).or_else(|| {
+                // An instance created before its generic definition was laid out can have stale fields.
+                let instance = &self.structs[sid as usize];
+                let (ty, _) = self.field(instance.base?, name)?;
+                Some(self.subst(ty, &instance.args))
+            }).ok_or("unsupported constant record field")?;
+            *field = match ty {
+                Ty::Array(..) => crate::ast_consteval::const_array_value(self, field, ty, depth + 1)?,
+                Ty::Struct(id) if let Some(kind) = self.const_nonzero_kind(ty) => {
+                    let payload = self.const_nonzero_payload(field, ty, kind, depth + 1)?;
+                    let base = &self.structs[self.base_of(id) as usize].name;
+                    let Expr::Path(None, path) = crate::parse::parse_expr(&format!("{base}::<{}>", kind.name()))?
+                        else { return Err("unsupported NonZero type in constant".into()) };
+                    Expr::Struct(path, vec![("0".into(), typed_lit(payload, Some(kind), crate::parse::expr_pos(field)))], None)
+                }
+                Ty::Struct(id) if self.structs[id as usize].is_enum => {
+                    let (owner, variant) = self.const_unit_variant_value(field, depth + 1)
+                        .ok_or("unsupported constant record enum field")?;
+                    if owner != id {
+                        return Err("mismatched enum field in constant record".into());
+                    }
+                    variant
+                }
+                Ty::Struct(_) => {
+                    let mut constructor = strip_parens(field);
+                    if let Expr::Block(None, _, block) = constructor
+                        && let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice()
+                    {
+                        constructor = strip_parens(tail);
+                    }
+                    let record = if !self.early_record_constructors.is_empty() && matches!(constructor, Expr::Call(..))
+                        && let Some(path) = self.const_record_type_path(ty)
+                        && let Some(record) = self.eval_early_record_constructor(constructor, ty, &path, &[], depth + 1)
+                    {
+                        record?
+                    } else {
+                        self.const_record_value(field, depth + 1)?
+                    };
+                    if self.const_ty_of(&record) != Some(ty) {
+                        return Err("mismatched nested constant record type".into());
+                    }
+                    record
+                }
+                _ => {
+                    let ty = It::of_ty(ty).ok_or("unsupported constant record field")?;
+                    let (value, _) = self.eval_t(field, depth + 1, Some(ty))?;
+                    typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(field))
+                }
             };
         }
         Ok(record)
+    }
+
+    /// Resolve a generic associated record constant before function signatures are available.
+    fn const_generic_record(&self, path: &crate::parse::Path, depth: u32) -> Option<R<crate::parse::Expr>> {
+        if self.early_record_consts.is_empty() || depth > 64 {
+            return None;
+        }
+        let [owner, member] = path.segs.as_slice() else { return None };
+        if path.global || owner.fn_args.is_some() || member.fn_args.is_some() || !member.args.is_empty() {
+            return None;
+        }
+        let alias;
+        let base_name = if self.struct_index.contains_key(&owner.name) {
+            owner.name.as_str()
+        } else {
+            alias = self.alias_base(&owner.name)?;
+            alias.as_str()
+        };
+        let base = *self.struct_index.get(base_name)?;
+        let index = *self.const_index.get(&format!("{base_name}::{}", member.name))?;
+        let declaration = self.early_record_consts.get(&index)?;
+        if self.const_group.contains_key(&index) {
+            return None;
+        }
+        let ty @ Ty::Struct(sid) = self.path_self(path, &TyEnv::default())? else { return None };
+        if self.base_of(sid) != base || self.has_param(ty) {
+            return None;
+        }
+        let names: Vec<_> = declaration.params.iter().map(|(name, _)| name.as_str()).collect();
+        let template = self.resolve_g(&declaration.owner, &names).ok()?;
+        let mut inferred = vec![None; names.len()];
+        if !self.match_ty_exact(template, ty, &mut inferred) {
+            return None;
+        }
+        let bindings = declaration.params.iter().zip(inferred).map(|((name, kind), ty)| {
+            let bits = ty?.const_argument_bits()?;
+            Some((name.clone(), kind.wrap(bits as i128), Some(*kind), None))
+        }).collect::<Option<Vec<_>>>()?;
+        let mut record_path = path.clone();
+        record_path.segs.pop();
+        Some((|| {
+            let constant = &self.consts[index as usize];
+            let initializer = self.const_initializer(&constant.name, &constant.expr)?;
+            self.const_record_with_expected_type(&initializer, ty, record_path, &bindings, depth + 1)
+        })())
+    }
+
+    fn const_record_with_expected_type(
+        &self, initializer: &crate::parse::Expr, ty: Ty, record_path: crate::parse::Path,
+        bindings: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32,
+    ) -> R<crate::parse::Expr> {
+        use crate::parse::Expr;
+        let Ty::Struct(sid) = ty else { return Err("expected a record in constant".into()) };
+        let base = self.base_of(sid);
+        let initializer = subst_consts(initializer, bindings);
+        let definition = &self.structs[base as usize];
+        let record_constructor = |constructor: &crate::parse::Path| {
+            if self.struct_by_p(&PPath::of(constructor), None) != Some(base) {
+                return false;
+            }
+            if constructor.segs.last().is_some_and(|owner| owner.args.is_empty()) {
+                return true;
+            }
+            let written = crate::parse::Ty::Path(None, constructor.clone());
+            crate::ast_types::tysyn(&written, None).ok()
+                .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty)
+        };
+        let (value, _) = self.const_part(&initializer, depth + 1, &|value| {
+            if let Some(record) = self.eval_early_record_constructor(value, ty, &record_path, bindings, depth + 1) {
+                return Some(record);
+            }
+            let fields = match value {
+                Expr::Call(target, values)
+                    if let Expr::Path(None, constructor) = strip_parens(target)
+                        && record_constructor(constructor) && definition.fields.len() == values.len()
+                        && definition.fields.iter().enumerate().all(|(i, (name, _, _))| name.parse::<usize>() == Ok(i)) =>
+                {
+                    definition.fields.iter().zip(values).map(|((name, _, _), value)| (name.clone(), value.clone())).collect()
+                }
+                Expr::Struct(constructor, fields, None)
+                    if record_constructor(constructor) && definition.fields.len() == fields.len() => fields.clone(),
+                _ => return None,
+            };
+            Some(self.const_record_value(&Expr::Struct(record_path.clone(), fields, None), depth + 1))
+        })?;
+        value
+    }
+
+    fn eval_early_record_constructor(
+        &self, expr: &crate::parse::Expr, ty: Ty, result_path: &crate::parse::Path,
+        caller: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32,
+    ) -> Option<R<crate::parse::Expr>> {
+        use crate::parse::{Expr, GArg, Ty as SyntaxTy};
+        if self.early_record_constructors.is_empty() || depth > 64 {
+            return None;
+        }
+        let Expr::Call(function, args) = strip_parens(expr) else { return None };
+        let Expr::Path(None, path) = strip_parens(function) else { return None };
+        let [owner, constructor] = path.segs.as_slice() else { return None };
+        let Ty::Struct(sid) = ty else { return None };
+        let base = self.base_of(sid);
+        let base_name = &self.structs[base as usize].name;
+        let resolves = || self.path_self(path, &TyEnv::default()) == Some(ty);
+        if path.global || !(owner.name == *base_name && owner.args.is_empty() || resolves()) {
+            return None;
+        }
+        let ctor = self.early_record_constructors.get(&format!("{base_name}::{}", constructor.name))?;
+        let signature = &ctor.signature;
+        let names: Vec<_> = signature.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let owner = self.resolve_g(signature.self_ty.as_ref()?, &names).ok()?;
+        let mut inferred = vec![None; names.len()];
+        if !self.match_ty_exact(owner, ty, &mut inferred) {
+            return None;
+        }
+        Some((|| {
+            let mut explicit = constructor.args.iter();
+            for (inferred, (_, bounds)) in inferred.iter_mut().zip(&signature.generics) {
+                if inferred.is_some() {
+                    continue;
+                }
+                let kind = declared_const_param(bounds).and_then(It::of_name).ok_or("unsupported generic constructor parameter")?;
+                let argument = match explicit.next() {
+                    Some(GArg::Const(value)) => value.clone(),
+                    Some(GArg::Ty(SyntaxTy::Path(None, path))) => Expr::Path(None, path.clone()),
+                    _ => return Err("missing constant constructor argument".into()),
+                };
+                let number = self.typed_const_argument(&subst_consts(&argument, caller), kind, depth + 1, "invalid constant constructor argument", None)?;
+                *inferred = Some(Ty::const_argument(number as u128));
+            }
+            if explicit.next().is_some() || args.len() != signature.params.len() || args.len() != ctor.parameters.len() {
+                return Err("wrong number of arguments in constant constructor".into());
+            }
+            let types = inferred.into_iter().collect::<Option<Vec<_>>>().ok_or("unresolved constant constructor argument")?;
+            let params = signature.generics.iter().zip(&types).map(|((name, _), &ty)| (name.clone(), ty)).collect();
+            let type_env = TyEnv { self_sid: Some(base), self_ty: Some(ty), params };
+            let generic_bindings: Vec<_> = signature.generics.iter().zip(&types).filter_map(|((name, bounds), ty)| {
+                let kind = It::of_name(declared_const_param(bounds)?)?;
+                Some((name.clone(), kind.wrap(ty.const_argument_bits()? as i128), Some(kind), None))
+            }).collect();
+            let mut values = generic_bindings.clone();
+            for ((name, param), value) in ctor.parameters.iter().zip(&signature.params).zip(args) {
+                let expected = self.resolve_env(param, &type_env)?;
+                let kind = It::of_ty(expected).ok_or("unsupported value parameter in constant constructor")?;
+                let number = self.typed_const_argument(value, kind, depth + 1, "mismatched constant constructor value", None)?;
+                values.push((name.clone(), number, Some(kind), None));
+            }
+            let Expr::Block(_, _, block) = crate::parse::parse_expr(&ctor.body)? else { return Err("unsupported const constructor".into()) };
+            self.eval_block_with(&block, &mut values, depth + 1, None, true, Some(&type_env), |tail| {
+                self.const_record_with_expected_type(tail, ty, result_path.clone(), &generic_bindings, depth + 1)
+            })
+        })())
+    }
+
+    fn const_record_type_path(&self, ty: Ty) -> Option<crate::parse::Path> {
+        use crate::parse::Expr;
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        let name = &self.structs[base as usize].name;
+        let text = if self.structs[id as usize].args.is_empty() {
+            name.clone()
+        } else {
+            let bindings = self.const_param_tys.get(&base);
+            let args = self.structs[id as usize].args.iter().enumerate().map(|(i, &arg)| {
+                if let Some((_, declared)) = bindings.and_then(|bindings| bindings.iter().find(|(index, _)| *index == i)) {
+                    let kind = It::of_name(declared)?;
+                    let bits = arg.const_argument_bits()?;
+                    return Some(if kind.signed { kind.wrap(bits as i128).to_string() } else { bits.to_string() });
+                }
+                self.dyn_src(arg, "")
+            }).collect::<Option<Vec<_>>>()?;
+            format!("{name}::<{}>", args.join(", "))
+        };
+        let Expr::Path(None, path) = crate::parse::parse_expr(&text).ok()? else { return None };
+        Some(path)
+    }
+
+    /// The payload type of the prelude's NonZero wrapper, including during layout.
+    fn const_nonzero_kind(&self, ty: Ty) -> Option<It> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        if crate::prelude::unrenamed(&self.structs[base as usize].name) != "NonZero"
+            || !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            return None;
+        }
+        match self.structs[id as usize].args.as_slice() {
+            [inner] => It::of_ty(*inner),
+            _ => None,
+        }
+    }
+
+    fn const_nonzero_payload(&self, expr: &crate::parse::Expr, ty: Ty, kind: It, depth: u32) -> R<i128> {
+        use crate::parse::{Expr, Ty as SyntaxTy};
+        let (value, _) = self.const_part(expr, depth, &|expr| {
+            matches!(expr, Expr::Call(..) | Expr::Struct(..)).then(|| expr.clone())
+        })?;
+        let Ty::Struct(id) = ty else { return Err("expected NonZero in constant".into()) };
+        let base = self.base_of(id);
+        let field = match &value {
+            Expr::Struct(_, fields, None) if self.const_ty_of(&value) == Some(ty)
+                && let [(name, field)] = fields.as_slice() && name == "0" => field,
+            Expr::Call(function, fields) if let Expr::Path(None, path) = strip_parens(function)
+                && let [owners @ .., constructor] = path.segs.as_slice()
+                && !owners.is_empty() && constructor.name == "new_unchecked" && constructor.args.is_empty()
+                && let [field] = fields.as_slice() =>
+            {
+                let mut owner = path.clone();
+                owner.segs.pop();
+                let syntax = SyntaxTy::Path(None, owner.clone());
+                let owner_is_expected = crate::ast_types::tysyn(&syntax, None).ok()
+                    .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty);
+                let owner_is_generic = owners.last().is_some_and(|owner| owner.args.is_empty())
+                    && self.struct_by_p(&PPath::of(&owner), None) == Some(base);
+                if !owner_is_expected && !owner_is_generic {
+                    return Err("mismatched NonZero constructor in constant".into());
+                }
+                field
+            }
+            _ => return Err("unsupported NonZero initializer in constant".into()),
+        };
+        let value = self.typed_const_argument(field, kind, depth + 1, "mismatched NonZero payload in constant", None)?;
+        if value == 0 {
+            return Err("zero is invalid for NonZero (E0080)".into());
+        }
+        Ok(value)
     }
 
     /// A nongeneric const method taking a shared receiver from a named constant and returning bool.
@@ -10338,26 +11174,54 @@ impl Program {
     }
 
     fn eval_block_in<T>(
-        &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
-        depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+        &self, mut b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
+        mut depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         use crate::parse::{Expr, Pat, Stmt};
         if depth > 64 {
             return Err("constant is too deeply nested".into());
         }
-        let n = b.stmts.len();
-        for (k, s) in b.stmts.iter().enumerate() {
+        let mut next = 0;
+        while let Some(s) = b.stmts.get(next) {
+            let k = next;
+            next += 1;
             let value = match s {
                 Stmt::Expr(crate::parse::Expr::Return(Some(value), _), _) if function_body => Some(value.as_ref()),
-                Stmt::Expr(value, false) if !statement_block && k + 1 == n => Some(value),
+                Stmt::Expr(value, false) if !statement_block && next == b.stmts.len() => Some(value),
                 _ => None,
             };
             if let Some(value) = value {
+                // Keep enclosing bindings available to assertion arguments
+                // that are parsed only while evaluating a tail block.
+                if !env.is_empty() && let Expr::Block(None, _, block) = strip_parens(value) {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err("constant is too deeply nested".into());
+                    }
+                    b = block;
+                    next = 0;
+                    continue;
+                }
                 let value = subst_consts(value, env);
                 self.note_refs(&value);
                 return finish(&value);
             }
             match s {
+                Stmt::Let(Pat::Tuple(patterns), annotation, Some(init), None, _) => {
+                    let init = subst_consts(init, env);
+                    self.note_refs(&init);
+                    let values = self.eval_const_tuple(&init, annotation.as_ref(), depth + 1, types)?;
+                    if values.len() != patterns.len() {
+                        return Err("tuple pattern length does not match the constant".into());
+                    }
+                    for (pattern, (value, kind)) in patterns.iter().zip(values) {
+                        match pattern {
+                            Pat::Ident(false, _, name, None) => env.push((name.clone(), value, kind, None)),
+                            Pat::Wild => {}
+                            _ => return Err("unsupported tuple pattern in a constant".into()),
+                        }
+                    }
+                }
                 Stmt::Let(Pat::Ident(false, _, name, None), ty, Some(init), None, ..) => {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
@@ -10512,12 +11376,29 @@ impl Program {
                     }
                 }
                 Stmt::Expr(Expr::If(condition, yes, no), _) => {
-                    if self.const_statement_condition(condition, env, depth + 1, types)? {
-                        self.eval_const_statement_block(yes, env, depth + 1, types)?;
-                    } else if let Some(no) = no {
-                        let Expr::Block(None, _, no) = &**no else { return Err("unsupported statement in a const fn".into()) };
-                        self.eval_const_statement_block(no, env, depth + 1, types)?;
+                    let mut branch = (condition, yes, no);
+                    let selected = loop {
+                        let (condition, yes, no) = branch;
+                        if self.const_statement_condition(condition, env, depth + 1, types)? {
+                            break Some(yes);
+                        }
+                        match no.as_deref() {
+                            Some(Expr::If(condition, yes, no)) => branch = (condition, yes, no),
+                            Some(Expr::Block(None, _, block)) => break Some(block),
+                            None => break None,
+                            _ => return Err("unsupported statement in a const fn".into()),
+                        }
+                    };
+                    if let Some(block) = selected {
+                        self.eval_const_statement_block(block, env, depth + 1, types)?;
                     }
+                }
+                Stmt::Expr(Expr::Const(block), _) if let Some(types) = types => {
+                    let mut constants: Vec<_> = types.params.iter().filter_map(|(name, ty)| {
+                        ty.const_argument_bits()?;
+                        env.iter().find(|(local, ..)| local == name).cloned()
+                    }).collect();
+                    self.eval_const_statement_block(block, &mut constants, depth + 1, Some(types))?;
                 }
                 Stmt::Expr(x, _) => {
                     if let Some(result) = self.const_assert_statement(x, |condition| {
@@ -10553,6 +11434,97 @@ impl Program {
         Ok(value != 0)
     }
 
+    pub(crate) fn eval_const_tuple(
+        &self, expr: &crate::parse::Expr, annotation: Option<&crate::parse::Ty>, depth: u32, types: Option<&TyEnv>,
+    ) -> R<Vec<(i128, Option<It>)>> {
+        let empty = TyEnv::default();
+        let shape = annotation.map(|ty| {
+            let syntax = crate::ast_types::tysyn(ty, None)?;
+            self.resolve_env(&syntax, types.unwrap_or(&empty))
+        }).transpose()?;
+        self.eval_const_tuple_in(expr, shape, depth, types)
+    }
+
+    fn eval_const_tuple_in(
+        &self, expr: &crate::parse::Expr, shape: Option<Ty>, depth: u32, types: Option<&TyEnv>,
+    ) -> R<Vec<(i128, Option<It>)>> {
+        use crate::parse::Expr;
+        if depth > 64 {
+            return Err("constant is too deeply nested".into());
+        }
+        let scalar = |ty| match ty {
+            Ty::Bool => Some(It::BOOL),
+            Ty::Char => Some(It::CHAR),
+            ty => It::of_ty(ty),
+        };
+        match strip_parens(expr) {
+            Expr::Tuple(items) => {
+                let fields = match shape {
+                    Some(Ty::Struct(sid)) if self.is_tuple(sid) && self.structs[sid as usize].args.len() == items.len() =>
+                        Some(self.structs[sid as usize].args.as_slice()),
+                    Some(Ty::Unit) if items.is_empty() => None,
+                    None => None,
+                    _ => return Err("mismatched tuple type in constant".into()),
+                };
+                items.iter().enumerate().map(|(i, field)| {
+                    if let Some(fields) = fields {
+                        let kind = scalar(fields[i]).ok_or("unsupported tuple element in a constant")?;
+                        let value = self.typed_const_argument(field, kind, depth + 1, "mismatched tuple element in constant", types)?;
+                        Ok((value, Some(kind)))
+                    } else {
+                        self.eval_t_in(field, depth + 1, None, types)
+                    }
+                }).collect()
+            }
+            Expr::Call(callee, args) if let Expr::Path(None, path) = strip_parens(callee)
+                && let Some(name) = self.const_fn_name(path)
+                && let Some(signature) = self.early_const_fn_items.get(name)
+                && matches!(signature.ret, TySyn::Tuple(_)) =>
+            {
+                let (params, body) = &self.const_fns[name];
+                if args.len() != params.len() {
+                    return Err("wrong number of arguments in a constant call".into());
+                }
+                let result = self.resolve(&signature.ret)?;
+                if shape.is_some_and(|expected| expected != result) {
+                    return Err("mismatched tuple type in constant".into());
+                }
+                let mut env = Vec::with_capacity(args.len());
+                for ((parameter, arg), declared) in params.iter().zip(args).zip(&signature.params) {
+                    let kind = scalar(self.resolve(declared)?).ok_or("unsupported parameter in a constant tuple call")?;
+                    let value = self.typed_const_argument(arg, kind, depth + 1, "mismatched argument in constant tuple call", types)?;
+                    env.push((parameter.clone(), value, Some(kind), None));
+                }
+                let Expr::Block(_, _, body) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+                self.eval_block_with(&body, &mut env, depth + 1, None, true, None, |tail| {
+                    self.eval_const_tuple_in(tail, Some(result), depth + 1, None)
+                })
+            }
+            Expr::MethodCall(receiver, method, generics, args, _)
+                if generics.is_empty() && args.is_empty()
+                    && let Some(value) = crate::ast_consteval::expand_const_view(self, receiver, method, depth + 1) =>
+            {
+                let (value, result) = value?;
+                if shape.is_some_and(|expected| expected != result) {
+                    return Err("mismatched tuple type in constant".into());
+                }
+                self.eval_const_tuple_in(&value, Some(result), depth + 1, types)
+            }
+            Expr::MethodCall(receiver, method, generics, args, span) if generics.is_empty() && args.is_empty()
+                && let Some(call) = self.early_record_method(receiver, method, depth + 1) =>
+            {
+                let result = call.result;
+                if shape.is_some_and(|expected| expected != result) {
+                    return Err("mismatched tuple type in constant".into());
+                }
+                self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
+                    self.eval_const_tuple_in(tail, Some(result), depth + 1, None)
+                })
+            }
+            _ => Err("unsupported tuple expression in constant".into()),
+        }
+    }
+
     /// A one-segment type name's primitive integer name, through aliases (`type Lane = i32` -> "i32"); "" for another
     pub fn prim_of_name(&self, n: &str) -> String {
         let mut prim = n.to_string();
@@ -10571,16 +11543,30 @@ impl Program {
         prim
     }
 
-    pub fn signedness_cast_path(&self, path: &crate::parse::Path) -> Option<(Ty, Ty)> {
+    fn primitive_integer_method_path<'a>(&self, path: &'a crate::parse::Path) -> Option<(Ty, &'a crate::parse::Seg)> {
         let (receiver, method) = match path.segs.as_slice() {
             [receiver, method] if !path.global => (receiver, method),
             [root, module, receiver, method] if matches!(root.name.as_str(), "std" | "core") && module.name == "primitive" => (receiver, method),
             _ => return None,
         };
-        if !receiver.args.is_empty() || !method.args.is_empty() {
+        if !receiver.args.is_empty() {
             return None;
         }
         let ty = Ty::prim(&receiver.name).filter(|t| t.is_int())?;
+        Some((ty, method))
+    }
+
+    pub fn unchecked_integer_path<'a>(&self, path: &'a crate::parse::Path) -> Option<(Ty, &'a crate::parse::Seg, &'static str)> {
+        let op = unchecked_integer_operator(&path.segs.last()?.name)?;
+        let (ty, method) = self.primitive_integer_method_path(path)?;
+        Some((ty, method, op))
+    }
+
+    pub fn signedness_cast_path(&self, path: &crate::parse::Path) -> Option<(Ty, Ty)> {
+        let (ty, method) = self.primitive_integer_method_path(path)?;
+        if !method.args.is_empty() {
+            return None;
+        }
         let result = match method.name.as_str() {
             "cast_unsigned" if ty.signed() => crate::ast_infer::unsigned_of(ty),
             "cast_signed" if !ty.signed() => crate::ast_infer::signed_of(ty),
@@ -10594,14 +11580,23 @@ impl Program {
     /// (`fn make<Word: Default>() -> Word { Word::default() }`), which is the instance's type
     pub fn prim_alias_path(&self, p: &crate::parse::Path, env: &TyEnv) -> Option<crate::parse::Path> {
         let [ty, _] = &p.segs[..] else { return None };
-        // (one lookup for a path that names no alias: this is asked of every two-segment call)
-        if p.global || !ty.args.is_empty() || !self.aliases.contains_key(ty.name.as_str()) {
+        if p.global || !ty.args.is_empty() {
             return None;
         }
+        let name = ty.name.as_str();
+        let prim = if self.aliases.contains_key(name) {
+            self.prim_of_name(name)
+        } else {
+            // Imported C aliases also resolve as primitives when used as types.
+            let ffi = name.starts_with("c_").then(|| crate::ast_types::ffi_alias(name)).flatten()?;
+            if self.struct_index.contains_key(name) || self.traits.contains_key(name) {
+                return None;
+            }
+            self.tn(ffi)
+        };
         if env.params.iter().any(|(n, _)| *n == ty.name) {
             return None;
         }
-        let prim = self.prim_of_name(&ty.name);
         if prim == ty.name || crate::types::Ty::prim(&prim).is_none() {
             return None;
         }
@@ -10637,8 +11632,9 @@ impl Program {
                 function.name.as_str()
             }
             [function] if let Some(name @ ("assert_unchecked" | "unreachable_unchecked")) = function.name.strip_prefix("__core_")
-                && self.index.get(&function.name).and_then(|&id| self.item_of[id as usize])
-                    .is_some_and(|item| item >= self.prelude_from) =>
+                && ((name == "assert_unchecked" && self.prelude_from == u32::MAX && self.early_std_assert_unchecked)
+                    || self.index.get(&function.name).and_then(|&id| self.item_of[id as usize])
+                        .is_some_and(|item| item >= self.prelude_from)) =>
             {
                 name
             }
@@ -10779,8 +11775,8 @@ impl Program {
     }
 
     /// Parse an associated constant in the context of its declaring implementation.
-    pub(crate) fn const_initializer(&self, name: &str, text: &str) -> R<crate::parse::Expr> {
-        if !text.contains("Self") {
+    pub fn const_initializer(&self, name: &str, text: &str) -> R<crate::parse::Expr> {
+        if !name.as_bytes().contains(&b':') || !text.contains("Self") {
             return crate::parse::parse_expr(text);
         }
         // (`Self` as a type argument in an associated const of a type without parameters, `impl Group { const WIDTH:
@@ -11029,17 +12025,18 @@ impl Program {
     /// Check a scalar argument's literal before the evaluator truncates it to the parameter's width.
     fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
         use crate::parse::Expr;
+        let exact_kind = kind == It::BOOL || kind == It::CHAR;
         let (literal, negative) = match strip_parens(expression) {
             Expr::Unary(op, operand, _) if op == "-" => (strip_parens(operand), true),
             other => (other, false),
         };
         if let Expr::Lit(text, pos) = literal {
-            if text.starts_with('\'') || const_float_literal(text) {
+            if text.starts_with('\'') && (kind != It::CHAR || negative) || const_float_literal(text) {
                 return Err(placed_at(mismatch.into(), *pos));
             }
             if text.starts_with(|c: char| c.is_ascii_digit()) && let Some(magnitude) = lit_int(text).map(|v| v as u128) {
                 let written = self.static_ty(literal).unwrap_or(kind);
-                if kind == It::BOOL || written.name() != kind.name() || negative && !kind.signed {
+                if exact_kind || written.name() != kind.name() || negative && !kind.signed {
                     return Err(placed_at(mismatch.into(), *pos));
                 }
                 self.check_const_literal_range(magnitude, kind, negative, *pos)?;
@@ -11047,7 +12044,7 @@ impl Program {
                 return Ok(kind.wrap(if negative { value.wrapping_neg() } else { value }));
             }
         }
-        let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)
+        let (value, actual) = self.eval_t_in(expression, depth, (!exact_kind).then_some(kind), types)
             .map_err(|error| if error == "reference is not a scalar constant" { mismatch.into() } else { error })?;
         if (kind == It::BOOL && actual != Some(It::BOOL)) || actual.is_some_and(|actual| actual.name() != kind.name()) {
             return Err(mismatch.into());
@@ -12195,6 +13192,14 @@ impl Program {
                 }
             }
             Expr::Call(function, args)
+                if let (Expr::Path(None, path), [left, right]) = (strip_parens(function), args.as_slice())
+                    && let Some((ty, method, op)) = self.unchecked_integer_path(path)
+                    && method.args.is_empty() =>
+            {
+                let span = crate::parse::Span { start: path.pos, at: path.pos };
+                eval(&Expr::Binary(op.into(), Box::new(left.clone()), Box::new(right.clone()), span), depth + 1, It::of_ty(ty))
+            }
+            Expr::Call(function, args)
                 if let (Expr::Path(None, path), [arg]) = (&**function, args.as_slice())
                     && let Some((input, output)) = self.signedness_cast_path(path)
             => {
@@ -12353,6 +13358,18 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
+                if op == "*"
+                    && let Expr::MethodCall(receiver, method, types, args, span) = strip_parens(x)
+                    && types.is_empty() && args.is_empty()
+                    && let Some(call @ EarlyRecordMethod { result: Ty::Ref(false, pointee), .. }) =
+                        self.early_record_method(receiver, method, depth + 1)
+                    && let Some(kind) = It::of_ty(*pointee)
+                {
+                    return self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
+                        let Expr::Ref(false, value) = strip_parens(tail) else { return Err("unsupported constant reference result".into()) };
+                        self.eval_t(value, depth + 1, Some(kind))
+                    });
+                }
                 if op == "*" && env.is_some() {
                     match strip_parens(x) {
                         Expr::Ref(false, inner) => return eval(inner, depth + 1, want),
@@ -12701,6 +13718,11 @@ impl Program {
             {
                 Ok((i128::from(len), It::of_name("usize")))
             }
+            Expr::MethodCall(recv, method, types, args, _) if method == "get" && types.is_empty() && args.is_empty()
+                && let Some(ty) = self.const_ty_of(recv) && let Some(kind) = self.const_nonzero_kind(ty) =>
+            {
+                Ok((self.const_nonzero_payload(recv, ty, kind, depth + 1)?, Some(kind)))
+            }
             Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
                 && let Some(result) = self.const_unit_variant_method(recv, method, depth, span.start) =>
             {
@@ -12732,6 +13754,39 @@ impl Program {
             {
                 let (value, ty) = result?;
                 self.eval_t(&value, depth + 1, It::of_ty(ty))
+            }
+            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
+                && let Some(call @ EarlyRecordMethod { result: ty, .. }) = self.early_record_method(receiver, method, depth + 1)
+                && let Some(kind) = It::of_ty(ty).or_else(|| (ty == Ty::Bool).then_some(It::BOOL)) =>
+            {
+                let (value, _) = self.eval_early_record_method(receiver, call, depth + 1, span.start, |tail| {
+                    self.eval_t(tail, depth + 1, Some(kind))
+                })?;
+                Ok((kind.wrap(value), Some(kind)))
+            }
+            Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && let [rhs] = args.as_slice()
+                && let Some(op) = unchecked_integer_operator(method) =>
+            {
+                // Constant arithmetic detects a violated no-overflow precondition.
+                eval(&Expr::Binary(op.into(), recv.clone(), Box::new(rhs.clone()), *span), depth + 1, want)
+            }
+            Expr::MethodCall(recv, method, types, args, span) if method == "rem_euclid"
+                && types.is_empty() && let [divisor] = args.as_slice() =>
+            {
+                let (value, kind) = eval(recv, depth, None)?;
+                let kind = kind.filter(|&kind| kind != It::BOOL && kind != It::CHAR)
+                    .ok_or("expected an integer receiver in constant method call")?;
+                let divisor = self.typed_const_argument(
+                    divisor, kind, depth + 1, "mismatched argument type in constant method call", env,
+                )?;
+                let remainder = if !kind.signed {
+                    (value as u128).checked_rem(divisor as u128).map(|remainder| remainder as i128)
+                } else if divisor == -1 && value == kind.wrap(1i128 << (kind.bits - 1)) {
+                    None
+                } else {
+                    value.checked_rem_euclid(divisor)
+                };
+                Ok((remainder.ok_or_else(|| kind.arith_err("%", value, divisor, None, *span))?, Some(kind)))
             }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
@@ -12898,7 +13953,12 @@ impl Program {
             return (len < CONST_LEN_BASE).then_some(u64::from(len));
         }
         let crate::parse::Expr::Path(None, path) = strip_parens(e) else { return None };
-        let (index, _) = crate::ast_consteval::assoc_const(self, path)?;
+        let index = match path.segs.as_slice() {
+            [name] if !path.global && name.args.is_empty() && name.fn_args.is_none() => {
+                self.const_index.get(&name.name).copied()
+            }
+            _ => self.root_const(path).or_else(|| crate::ast_consteval::assoc_const(self, path).map(|(index, _)| index)),
+        }?;
         let mut ty = self.consts[index as usize].ty;
         while let Ty::Ref(_, inner) = ty {
             ty = *inner;
@@ -12921,7 +13981,10 @@ impl Program {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_ty_of(x),
             Expr::Unary(op, x, _) if op == "*" => self.const_array_pointer_element(x),
             Expr::Struct(path, _, _) => {
-                if path.segs.last().is_some_and(|name| !name.args.is_empty()) {
+                if path.segs.last().is_some_and(|name| !name.args.is_empty())
+                    || matches!(path.segs.as_slice(), [name] if !path.global && self.aliases.contains_key(&name.name)
+                        && !self.struct_index.contains_key(&name.name))
+                {
                     let written = crate::parse::Ty::Path(None, path.clone());
                     let ty @ Ty::Struct(id) = self.resolve(&crate::ast_types::tysyn(&written, None).ok()?).ok()? else { return None };
                     return (!self.structs[id as usize].is_enum).then_some(ty);
@@ -13401,11 +14464,11 @@ impl Program {
             TySyn::FnPtr(ts) => take(pos, out, R_FN) && ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, true, depth + 1)),
             TySyn::Named(n) | TySyn::App(n, _) => {
                 let args: &[TySyn] = if let TySyn::App(_, a) = t { a } else { &[] };
-                if n == "Self" {
-                    return false;
-                }
                 if args.is_empty() && tps.contains(&n.as_str()) {
                     return true;
+                }
+                if n == "Self" {
+                    return false;
                 }
                 // (an alias with lifetime parameters: its codes with each of its own lifetimes the use's, elided ones
                 // where the use writes none; type arguments only of no region, whose codes (none, or a path's mark) are
@@ -13430,7 +14493,29 @@ impl Program {
                             return false;
                         }
                     }
-                    out.extend(ac.iter().map(|&x| if (x as usize) < k { given[x as usize] } else { x }));
+                    let code_at_use = |code: u8| given.get(code as usize).copied().unwrap_or(code);
+                    let mut alias_codes = ac.iter().copied();
+                    while let Some(code) = alias_codes.next() {
+                        if code != R_DYN_ARGS {
+                            out.push(code_at_use(code));
+                            continue;
+                        }
+                        let Some(count) = alias_codes.next() else { return false };
+                        // A trait object's side table lists distinct named lifetimes at this use site.
+                        let marker = out.len();
+                        out.extend([R_DYN_ARGS, 0]);
+                        let start = out.len();
+                        for arg in alias_codes.by_ref().take(count as usize).map(code_at_use) {
+                            if arg < R_STATIC && !out[start..].contains(&arg) {
+                                out.push(arg);
+                            }
+                        }
+                        if out.len() == start {
+                            out.truncate(marker);
+                        } else {
+                            out[marker + 1] = (out.len() - start) as u8;
+                        }
+                    }
                     return true;
                 }
                 if let (Some(ac), true) = (self.alias_rcodes.get(n), args.is_empty()) {
@@ -14331,12 +15416,13 @@ impl Program {
                         vs.push((v.name.clone(), v.kind, fs, v.discr));
                     }
                     let tag = b.tag;
-                    let (vs, size, align) = self.enum_layout(&b.name, vs, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, tag);
                     let d = self.structs.get_mut(id as usize);
                     if d.size != size || d.align != align {
                         changed = true;
                     }
                     d.variants = vs;
+                    d.nullable_fn_pointer = nullable_fn_pointer;
                     d.size = size;
                     d.align = align;
                 } else {
@@ -14366,13 +15452,14 @@ impl Program {
                         .map(|v| (v.name.clone(), v.kind, v.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect::<Vec<(String, Ty)>>(), v.discr))
                         .collect();
                     let tag = b.tag;
-                    let (vs, size, align) = self.enum_layout(&b.name, vs, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, tag);
                     let d = self.structs.get_mut(id);
                     let moved = d.variants.iter().zip(&vs).any(|(a, b)| a.fields.iter().zip(&b.fields).any(|(x, y)| x.2 != y.2));
                     if d.size != size || d.align != align || moved {
                         changed = true;
                     }
                     d.variants = vs;
+                    d.nullable_fn_pointer = nullable_fn_pointer;
                     d.size = size;
                     d.align = align;
                 } else {
@@ -14401,7 +15488,11 @@ impl Program {
             return None;
         }
         let target_base = self.base_of(target);
-        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned").then_some(target)
+        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr").then_some(target)
+    }
+
+    pub fn path_cow_constructor(&self, constructor: u32) -> Option<u32> {
+        self.cow_path_base.filter(|_| self.is_prelude_cow_slice(self.base_of(constructor)))
     }
 
     /// Select the standard Cow's representation from its constructor argument.
@@ -14702,8 +15793,9 @@ impl Program {
                         .collect();
                     vs.push((v.name.clone(), v.kind, fs, v.discr));
                 }
-                let (vs, size, align) = self.enum_layout(&b.name, vs, b.tag);
+                let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, b.tag);
                 d.variants = vs;
+                d.nullable_fn_pointer = nullable_fn_pointer;
                 d.size = size;
                 d.align = align;
             } else {
@@ -14785,16 +15877,32 @@ impl Program {
         (out, off.next_multiple_of(align), align)
     }
 
-    /// The tag (discriminant) goes first, and the payload in an area all variants share
+    /// Lay out the discriminant and payload, or use the null function pointer to encode None.
     fn enum_layout(
         &self,
         name: &str,
         vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
         tag: Ty,
-    ) -> (Vec<VariantDef>, u32, u32) {
+    ) -> (Vec<VariantDef>, u32, u32, bool) {
         // (an enum of no variants has no values: no tag, size 0, as rustc lays it out)
         if vs.is_empty() {
-            return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1));
+            return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1), false);
+        }
+        if matches!(name, "Option" | "__p_Option")
+            && let [(absent, VariantKind::Unit, empty, 0), (present, VariantKind::Tuple, payload, 1)] = vs.as_slice()
+            && let [(_, ty @ Ty::Fn(_))] = payload.as_slice()
+            && absent == "None" && present == "Some" && empty.is_empty()
+            && self.struct_index.get(name).and_then(|&id| self.struct_item.get(id as usize))
+                .is_some_and(|&item| item >= self.std_items_from)
+        {
+            let (size, align) = self.size_align(*ty);
+            let variants = vs.into_iter().map(|(name, kind, fields, discr)| VariantDef {
+                name,
+                kind,
+                fields: fields.into_iter().map(|(name, ty)| (name, ty, 0)).collect(),
+                discr,
+            }).collect();
+            return (variants, size, align, true);
         }
         let tag_size = tag.bits() / 8;
         // (`#[repr(u8)]` and the like on an enum with fields (RFC 2195): each variant is laid out as a `#[repr(C)]`
@@ -14810,7 +15918,7 @@ impl Program {
                 align = align.max(al);
                 out.push(VariantDef { name: vn, kind, fields: f.into_iter().skip(1).collect(), discr });
             }
-            return (out, size.next_multiple_of(align), align);
+            return (out, size.next_multiple_of(align), align, false);
         }
         let mut laid = vec![];
         let (mut pmax, mut palign) = (0u32, 1u32);
@@ -14832,7 +15940,7 @@ impl Program {
                 discr,
             })
             .collect();
-        (out, (poff + pmax).next_multiple_of(align), align)
+        (out, (poff + pmax).next_multiple_of(align), align, false)
     }
 
     /// Whether the result of fn id may hold a value of its type parameter k: the result names k, or another type
@@ -17131,10 +18239,11 @@ impl Program {
                         })
                         .collect();
                 } else {
-                    let (vs, size, align) = self.enum_layout(&sdefs[id].1, rv, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&sdefs[id].1, rv, tag);
                     let sd = self.structs.get_mut(id);
                     sd.tag = tag;
                     sd.variants = vs;
+                    sd.nullable_fn_pointer = nullable_fn_pointer;
                     sd.size = size;
                     sd.align = align;
                 }
@@ -17288,7 +18397,7 @@ impl Program {
             let Some((name, ty)) = summary.assoc_const_decl.as_deref() else { continue };
             let header = &sums[owner as usize];
             if let Some(trait_name) = header.trait_decl.as_deref() {
-                declared.insert((trait_name, name.as_str()), (ty, header));
+                declared.insert((trait_name, name.as_str()), (ty, header, summary.const_slots.as_deref()));
             }
         }
         if declared.is_empty() {
@@ -17315,7 +18424,7 @@ impl Program {
             };
             for (name, ty, _) in &summary.consts {
                 let name = name.rsplit("::").next().unwrap_or(name).split('#').next().unwrap_or(name);
-                let Some(&(decl, trait_header)) = declared.get(&(trait_name.as_str(), name)) else { continue };
+                let Some(&(decl, trait_header, decl_slots)) = declared.get(&(trait_name.as_str(), name)) else { continue };
                 let params: Vec<_> = trait_header.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).collect();
                 if params.len() != args.len() {
                     continue;
@@ -17325,9 +18434,17 @@ impl Program {
                     self_ty: Some(self_ty),
                     params: params.into_iter().zip(&args).map(|((name, _), &ty)| (name.clone(), ty)).collect(),
                 };
-                let (Ok(expected), Ok(actual)) = (self.resolve_env(decl, &expected), self.resolve_env(ty, &actual)) else { continue };
-                if expected != actual && !self.has_param(expected) && !self.has_param(actual) {
+                let (Ok(expected_ty), Ok(actual_ty)) = (self.resolve_env(decl, &expected), self.resolve_env(ty, &actual)) else { continue };
+                if expected_ty != actual_ty && !self.has_param(expected_ty) && !self.has_param(actual_ty) {
                     return Err(format!("{}:1: implemented const `{name}` has an incompatible type for trait (E0326)", item.line));
+                }
+                // (E0308: the impl's type with other lifetimes than the trait's, `&'a str` for `&'static str`)
+                if expected_ty == actual_ty
+                    && let (Some(decl_slots), Some(own_slots)) = (decl_slots, summary.const_slots.as_deref())
+                    && let Ok(declared_ty) = self.resolve_env(decl, &TyEnv { self_ty: Some(Ty::Param(CONST_SELF)), ..expected })
+                    && const_regions_mismatch(self, (declared_ty, decl_slots), (actual_ty, own_slots), (trait_header, implementation, self_ty), sums.len() as u32)
+                {
+                    return Err(format!("{}:1: const not compatible with trait: lifetime mismatch in `{name}` of `{trait_name}` (E0308)", item.line));
                 }
             }
         }
@@ -17475,25 +18592,29 @@ impl Program {
             return id;
         }
         let sig = &self.sigs[id as usize];
-        if sig.impl_trait.is_some() && sig.params.is_empty() && let Some(overloads) = self.overloads.get(group) {
-            // A bare constructor such as Vec::new is inherent even when a trait for Vec<u8>
-            // declares a function of the same name and was indexed first.
-            let owner = self.path_self(p, env);
+        let owner = self.path_self(p, env);
+        if sig.impl_trait.is_some() && let Some(overloads) = self.overloads.get(group) {
             let concrete = owner.filter(|&ty| !self.has_param(ty)
                 && !matches!(ty, Ty::Struct(s) if !self.structs[s as usize].generics.is_empty() && self.structs[s as usize].args.is_empty()));
-            let mut inherent = overloads.iter().copied().filter(|&candidate| {
-                let sig = &self.sigs[candidate as usize];
-                sig.impl_trait.is_none() && sig.trait_of.is_none() && sig.params.is_empty()
-                    && sig.self_ty.is_some_and(|ty| concrete.is_none_or(|owner| {
-                        let mut args = vec![None; sig.generics.len()];
-                        self.match_ty_exact(ty, owner, &mut args) && self.impl_sized_args_fit(candidate, &args)
-                    }))
-            });
-            if let (Some(candidate), None) = (inherent.next(), inherent.next()) {
-                return candidate;
+            // A concrete owner selects its inherent receiver method. A bare constructor such as Vec::new
+            // can also provide the type of Self.
+            let receiver_method = concrete.is_some() && sig.has_self;
+            if receiver_method || sig.params.is_empty() {
+                let mut inherent = overloads.iter().copied().filter(|&candidate| {
+                    let sig = &self.sigs[candidate as usize];
+                    sig.impl_trait.is_none() && sig.trait_of.is_none()
+                        && (if receiver_method { sig.has_self } else { sig.params.is_empty() })
+                        && sig.self_ty.is_some_and(|ty| concrete.is_none_or(|owner| {
+                            let mut args = vec![None; sig.generics.len()];
+                            self.match_ty_exact(ty, owner, &mut args) && self.impl_sized_args_fit(candidate, &args)
+                        }))
+                });
+                if let (Some(candidate), None) = (inherent.next(), inherent.next()) {
+                    return candidate;
+                }
             }
         }
-        match self.path_self(p, env) {
+        match owner {
             Some(t) => self.fn_for_self_ty(id, t),
             None => id,
         }
@@ -17938,6 +19059,32 @@ impl Program {
     /// (inherent_overload_for), for what reads how the call takes its receiver
     pub fn self_method_of(&self, sid: u32, name: &str) -> Option<u32> {
         self.self_method(sid, name).map(|id| self.inherent_overload_for(id, Ty::Struct(sid)))
+    }
+
+    /// Select an overload at a single receiver step, checking trait visibility and ambiguity.
+    pub fn arbitrary_receiver_method(&self, method: u32, fits: impl Fn(u32) -> bool) -> Result<Option<u32>, ()> {
+        let Some(group) = self.overloads.get(&self.names[method as usize]) else {
+            return Ok(fits(method).then_some(method));
+        };
+        // (a trait the call's module surely does not have in scope is passed over, as rustc's probe does, whatever its
+        // position in the group)
+        let hidden = |tr: &str| self.hidden_traits(&self.pin_trait_scopes, || self.pin_named_traits(), std::iter::once(tr)) != 0;
+        let mut chosen = None;
+        let mut ambiguous = false;
+        for &id in group {
+            if !fits(id) {
+                continue;
+            }
+            let Some(trait_name) = self.sigs[id as usize].impl_trait.as_deref() else {
+                return Ok(Some(id));
+            };
+            if hidden(trait_name) {
+                continue;
+            }
+            let (_, first_trait) = chosen.get_or_insert((id, trait_name));
+            ambiguous |= *first_trait != trait_name;
+        }
+        if ambiguous { Err(()) } else { Ok(chosen.map(|(id, _)| id)) }
     }
 
     /// The size and alignment of t when its layout is final, for a constant's `size_of::<T>()`, which may be
@@ -18766,6 +19913,44 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     false
 }
 
+/// A std trait bound that `Box<X>` (Boxes nested) cannot meet, with X a type of the program's without an impl or a
+/// derive of the trait (nor the program one for a Box): std implements these for `Box<X>` only when X has them, and the goal is knowable, Box being
+/// fundamental and X local, so no other crate adds the impl (`impl<T: Iterator> Tr for T` beside `impl Tr for
+/// Box<L>` do not overlap)
+fn boxed_local_unmet(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
+    const FORWARDED: [&str; 18] = [
+        "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "Display", "Debug", "Clone", "Default", "Error", "Hash",
+        "Hasher", "PartialEq", "Eq", "PartialOrd", "Ord", "Read", "Write", "BufRead", "Future",
+    ];
+    let user = user.min(sums.len());
+    let b = b.trim();
+    // (a bound that binds the trait's associated types only, `Iterator<Item = u8>`: the trait is still unmet)
+    let (path, bindings) = b.split_once('<').unwrap_or((b, ""));
+    let path = path.trim();
+    let tr = path.rsplit("::").next().unwrap_or(path);
+    if path.contains(['(', '+']) || b.contains('+') || !bindings.is_empty() && !bindings.split(',').all(|x| x.contains('='))
+        || !FORWARDED.contains(&tr) || sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(tr))
+    {
+        return false;
+    }
+    let mut c = c;
+    let mut boxed = false;
+    while let TySyn::App(n, args) = c
+        && n == "Box"
+        && let [inner] = args.as_slice()
+    {
+        c = inner;
+        boxed = true;
+    }
+    let (TySyn::Named(name) | TySyn::App(name, _)) = c else { return false };
+    let local = sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == *name) || s.enums.iter().any(|d| d.0 == *name));
+    let of_trait = |s: &Summary| s.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr));
+    boxed
+        && local
+        && !sums[..user].iter().any(|s| of_trait(s) && matches!(s.impl_self.as_deref(), Some(n) if n == name || n == "Box"))
+        && !sums[..user].iter().any(|s| s.derives.iter().any(|(t, ds)| t == name && ds.iter().any(|d| d.rsplit("::").next() == Some(tr))))
+}
+
 /// A bound written `Fn(..)`, `FnMut(..)` or `FnOnce(..)`
 fn is_closure_bound(b: &str) -> bool {
     // (as the summary writes it, its tokens apart: `FnMut (& mut I) -> Result < O , E >`)
@@ -19081,7 +20266,7 @@ fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], o
     let used = |i: usize| by_use.is_some_and(|all| !ins.iter().flatten().any(|&c| c as usize == i) && (all || out.iter().flatten().any(|&c| c as usize == i)));
     // (also a lifetime a where clause bounds a type by, of the trait's parameters too: `where T: 'a`)
     let idx: Vec<usize> = (r.outer as usize..r.lts.len())
-        .filter(|&i| in_bounds(&r.lts[i]) || r.outlives.iter().any(|&(a, b)| a as usize == i || b as usize == i) || r.ty_outlives.iter().any(|x| x.1 as usize == i) || used(i))
+        .filter(|&i| in_bounds(&r.lts[i]) || r.bounds_lifetime(i as u8) || used(i))
         .collect();
     let mut ord = |c: u8| match idx.iter().position(|&k| k == c as usize) {
         Some(p) => Some(p as i32),
@@ -19381,6 +20566,9 @@ struct MethodRegionSlots {
     paired: Vec<(u8, u8, Var)>,
     /// A missing slot denotes 'static in an ADT's written outlives bounds.
     implied: Vec<(Option<usize>, Option<usize>)>,
+    /// The entries of paired where the declaration has `Self` (MethodRegionWalk::self_sub): their first code is of
+    /// the impl's self type, a code of the implementation's signature
+    from_self: Vec<usize>,
 }
 
 impl MethodRegionSlots {
@@ -19396,6 +20584,9 @@ struct MethodRegionWalk<'p> {
     program: &'p Program,
     variances: VarianceCache,
     adt_outlives: FxMap<u32, Vec<(u8, u8)>>,
+    /// The declaration's `Self` (its type parameter), the impl's self type and its region slots: where the declaration
+    /// has `Self` and the implementation that type, the walk pairs the implementation's slots with the self type's
+    self_sub: Option<(u8, Ty, Vec<u8>)>,
 }
 
 impl MethodRegionWalk<'_> {
@@ -19520,11 +20711,276 @@ fn visit_method_regions(
             }
             visit_method_regions(walk, (df.ret, mf.ret), slots, variance, depth + 1, (outer, true), regions)?;
         }
+        // (the declaration's `Self` where the implementation has the impl's self type: the self type's slots, of the
+        // implementation's codes, against the implementation's)
+        (Ty::Param(s), _) if walk.self_sub.as_ref().is_some_and(|&(k, t, _)| k == s && t == m) => {
+            let own = walk.self_sub.as_ref().map(|(_, _, own)| own.clone())?;
+            let (before, first) = (slots.1.len(), regions.paired.len());
+            let mut sub = (own.as_slice(), slots.1);
+            visit_method_regions(walk, (m, m), &mut sub, variance, depth + 1, scope, regions)?;
+            if !sub.0.is_empty() { return None; }
+            let used = before - sub.1.len();
+            slots.1 = &slots.1[used..];
+            regions.from_self.extend(first..regions.paired.len());
+        }
         (Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_), _) => return None,
         _ if d == m => {}
         _ => return None,
     }
     Some(())
+}
+
+/// The region slots of t written with no lifetime (in visit_method_regions' order); None where the walk would not
+/// follow t
+fn elided_slots(p: &Program, t: Ty, out: &mut Vec<u8>, depth: u32) -> Option<()> {
+    if depth > 24 { return None; }
+    match t {
+        Ty::Ref(_, inner) => {
+            out.push(R_ELIDED);
+            elided_slots(p, *inner, out, depth + 1)?;
+        }
+        Ty::Ptr(_, inner) | Ty::Array(inner, _) | Ty::Slice(inner) => elided_slots(p, *inner, out, depth + 1)?,
+        Ty::Box(inner) => {
+            out.push(R_ELIDED_ADT);
+            elided_slots(p, *inner, out, depth + 1)?;
+        }
+        Ty::Struct(sid) if !t.is_dst_struct() => {
+            if !p.is_tuple(sid) { out.push(R_ELIDED_ADT); }
+            for &arg in &p.structs[sid as usize].args {
+                elided_slots(p, arg, out, depth + 1)?;
+            }
+        }
+        Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_) | Ty::Dyn(_) => return None,
+        _ => {}
+    }
+    Some(())
+}
+
+/// The type parameter that stands for `Self` in an associated constant's declared type (const_regions_mismatch)
+const CONST_SELF: u8 = 0xF0;
+
+/// E0308 (const not compatible with trait): an impl's associated constant whose type is the trait's but for its
+/// regions (`const NAME: &'a str` for the trait's `&'static str`, associated-consts/associated-const-impl-wrong-
+/// lifetime.rs): the impl's type must be a subtype of the declaration's, with the impl's self type for `Self` and the
+/// lifetimes its trait path writes for the trait's. An elided region of a constant's type is 'static. Under the
+/// outlives the header declares (not those its types imply: `impl<'a, 'b> Foo<'a> for &'a &'b ()` may not give its
+/// `&'b str` for `&'a str`); a trait path whose type arguments name lifetimes is left alone
+fn const_regions_mismatch(p: &Program, declared: (Ty, &[u8]), own: (Ty, &[u8]), (trait_header, header, self_ty): (&Summary, &Summary, Ty), prelude_from: u32) -> bool {
+    let (Some(h), Some(head)) = (header.hdr_regions.as_deref(), header.impl_head.as_deref()) else { return false };
+    if head.trait_args.iter().flatten().any(|&code| code <= R_STATIC) {
+        return false;
+    }
+    let trait_lts = trait_header.hdr_regions.as_deref().map_or(0, |r| r.lts.len());
+    if trait_lts != h.trait_lts.len() {
+        return false;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Region { Static, Header(u8) }
+    let region = |code: u8| match code {
+        R_STATIC | R_ELIDED => Some(Region::Static),
+        code if (code as usize) < h.lts.len() => Some(Region::Header(code)),
+        _ => None,
+    };
+    // (the declaration's: the trait's lifetimes are those the impl's trait path writes)
+    let declared_region = |code: u8| match code {
+        R_STATIC | R_ELIDED => Some(Region::Static),
+        code if (code as usize) < trait_lts => region(h.trait_lts[code as usize]).filter(|_| h.trait_lts[code as usize] != R_ELIDED),
+        _ => None,
+    };
+    let mut walk = MethodRegionWalk {
+        program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+        self_sub: Some((CONST_SELF, self_ty, h.self_slots.clone())),
+    };
+    // (only the outlives the header declares: rustc's comparison of constants assumes none its types imply)
+    let assumptions: Vec<(Region, Region)> = h.outlives.iter().filter_map(|&(long, short)| Some((region(long)?, region(short)?))).collect();
+    let mut slots = MethodRegionSlots::default();
+    if visit_method_regions(&mut walk, (declared.0, own.0), &mut (declared.1, own.1), Var::Co, 0, (None, false), &mut slots).is_none() {
+        return false;
+    }
+    let outlives = |long: Region, short: Region| {
+        if long == Region::Static || long == short { return true; }
+        let mut reachable = vec![long];
+        let mut i = 0;
+        while let Some(&current) = reachable.get(i) {
+            for &(a, b) in &assumptions {
+                if a != current { continue; }
+                if b == short || b == Region::Static { return true; }
+                if !reachable.contains(&b) { reachable.push(b); }
+            }
+            i += 1;
+        }
+        false
+    };
+    slots.paired.iter().enumerate().any(|(at, &(d, m, variance))| {
+        let d = if slots.from_self.contains(&at) { region(d) } else { declared_region(d) };
+        let (Some(d), Some(m)) = (d, region(m)) else { return false };
+        // (the impl's type a subtype of the declaration's: the impl's region outlives the declaration's where covariant)
+        matches!(variance, Var::Co | Var::Inv) && !outlives(m, d) || matches!(variance, Var::Contra | Var::Inv) && !outlives(d, m)
+    })
+}
+
+/// E0308 (method not compatible with trait): a parameter or the result that the trait's declaration writes with
+/// `Self` (`x: Self`, `&Self`, `Option<Self>`) and the impl with its self type of other lifetimes (`fn foo(x: Foo<'b,
+/// 'a>)` in `impl<'a, 'b> Tr for Foo<'a, 'b>`, traits/matching-lifetimes.rs). The impl's signature must be a subtype of
+/// the declaration's with the self type for `Self`: a parameter's region of the self type must outlive the impl's
+/// there, and the impl's result's region its self type's, by variance. Only regions that are the header's lifetimes
+/// or 'static are compared (the method's own are the impl's to choose), under the outlives the header declares or its
+/// self type implies, and those the declaration's parameters imply with the self type for `Self` (not what the impl's
+/// own signature implies: rustc reads the trait's). A declaration with where clauses of its own is left alone
+fn self_regions_mismatch(
+    p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&RImplSyn, &RHeadSyn)>, prelude_from: u32, cache: &mut SelfRegionWalks,
+) -> bool {
+    let (Some(mr), Some(self_ty), Some((header, head))) = (ms.regions.as_deref(), ms.self_ty, header) else { return false };
+    // (what the trait path's type arguments imply (`impl<'a, 'b> Tr<&'a &'b ()> for ..`) is not read: left alone)
+    if head.trait_args.iter().flatten().any(|&code| code <= R_STATIC) {
+        return false;
+    }
+    if mr.self_slots.is_empty() || ds.params.len() != ms.params.len() || ds.has_self != ms.has_self || mr.slots.len() != ms.params.len() + 1 {
+        return false;
+    }
+    let dr = ds.regions.as_deref();
+    if dr.is_some_and(|r| !r.outlives.is_empty() || !r.ty_outlives.is_empty()) {
+        return false;
+    }
+    // (a declaration that names no lifetime has no regions: its slots are all elided ones)
+    let elided;
+    let dslots = match dr {
+        Some(dr) => &dr.slots,
+        None => {
+            let mut all = Vec::with_capacity(ds.params.len() + 1);
+            for &t in ds.params.iter().chain([&ds.ret]) {
+                let mut v = vec![];
+                if elided_slots(p, t, &mut v, 0).is_none() { return false; }
+                all.push(v);
+            }
+            elided = all;
+            &elided
+        }
+    };
+    if dslots.len() != ds.params.len() + 1 {
+        return false;
+    }
+    let Some(k) = ds.generics.iter().position(|(name, _)| name == "Self") else { return false };
+    // (only a parameter or the result the declaration writes with `Self` (not in a projection, which the walk does
+    // not follow) can differ: none, or only a receiver whose slots end with the self type's (`&self`, `self:
+    // Box<Self>`), which is the self type itself, leaves nothing to compare)
+    fn names_self(p: &Program, t: Ty, k: u8) -> bool {
+        match t {
+            Ty::Assoc(_) => false,
+            Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Box(x) | Ty::Array(x, _) => names_self(p, *x, k),
+            Ty::Struct(sid) => p.structs[sid as usize].args.iter().any(|&a| names_self(p, a, k)),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&t| names_self(p, t, k)),
+            _ => p.names_param(t, k),
+        }
+    }
+    let receiver = |i: usize| i == 0 && ds.has_self && mr.slots[0].ends_with(&mr.self_slots);
+    if !ds.params.iter().chain([&ds.ret]).enumerate().any(|(i, &t)| !receiver(i) && names_self(p, t, k as u8)) {
+        return false;
+    }
+    /// The regions compared are Static and Header ones (codes of the impl's signature); the declaration's own
+    /// lifetimes (Own, by code) and elided ones (Elided, by parameter and slot) only relate them
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Region { Static, Header(u8), Own(u8), Elided(usize, usize) }
+    let region = |code: u8| match code {
+        R_STATIC => Some(Region::Static),
+        code if code < mr.outer => Some(Region::Header(code)),
+        _ => None,
+    };
+    let d_outer = dr.map_or(0, |r| r.outer);
+    // (a declaration's code: the trait's lifetimes are those the impl's trait path writes)
+    let declared = |code: u8, parameter: usize, slot: usize| match code {
+        R_STATIC => Some(Region::Static),
+        code if code < d_outer => {
+            let h = Some(header).filter(|h| h.trait_lts.len() == d_outer as usize)?;
+            let name = h.lts.get(*h.trait_lts.get(code as usize)? as usize);
+            match h.trait_lts[code as usize] {
+                R_STATIC => Some(Region::Static),
+                _ => region(mr.lts[..mr.outer as usize].iter().position(|l| Some(l) == name)? as u8),
+            }
+        }
+        code if dr.is_some_and(|r| (code as usize) < r.lts.len()) => Some(Region::Own(code)),
+        R_ELIDED => Some(Region::Elided(parameter, slot)),
+        _ => None,
+    };
+    let mut walk = MethodRegionWalk {
+        program: p,
+        variances: cache.variances.take().unwrap_or_else(|| VarianceCache::before_driver_setup(prelude_from)),
+        adt_outlives: std::mem::take(&mut cache.adt_outlives),
+        self_sub: Some((k as u8, self_ty, mr.self_slots.clone())),
+    };
+    // (the rest with the walk's caches, which go back to `cache` after)
+    let mismatch = 'walk: {
+        let mut assumptions: Vec<(Region, Region)> = mr.outlives.iter().filter_map(|&(long, short)| Some((region(long)?, region(short)?))).collect();
+        // (what the self type's well-formedness implies: `&'a &'b u8`, a struct's `&'a &'b` field: 'b: 'a)
+        {
+            let mut slots = MethodRegionSlots::default();
+            let own = mr.self_slots.as_slice();
+            if visit_method_regions(&mut walk, (self_ty, self_ty), &mut (own, own), Var::Co, 0, (None, false), &mut slots).is_some() {
+                let code = |slot: Option<usize>| match slot {
+                    None => Some(Region::Static),
+                    Some(slot) => region(slots.paired.get(slot)?.0),
+                };
+                assumptions.extend(slots.implied.iter().filter_map(|&(long, short)| Some((code(long)?, code(short)?))));
+            }
+        }
+        let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
+        let mut requirements = Vec::new();
+        for (i, ((dt, mt), (dslots, mslots))) in types.zip(dslots.iter().zip(&mr.slots)).enumerate() {
+            let input = i < ds.params.len();
+            let mut slots = MethodRegionSlots::default();
+            if visit_method_regions(&mut walk, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots).is_none() {
+                // (a parameter the walk does not follow may imply what the comparison would need)
+                if input && p.has_param(dt) { break 'walk false; }
+                continue;
+            }
+            if input {
+                // (the declaration's parameter types are well formed: `&'x Self` implies Self's regions outlive 'x)
+                let at = |slot: Option<usize>| match slot {
+                    None => Some(Region::Static),
+                    Some(slot) => {
+                        let &(code, _, _) = slots.paired.get(slot)?;
+                        if slots.from_self.contains(&slot) { region(code) } else if is_bound_code(code) { None } else { declared(code, i, slot) }
+                    }
+                };
+                for &(long, short) in &slots.implied {
+                    let (Some(long), Some(short)) = (at(long), at(short)) else { break 'walk false };
+                    assumptions.push((long, short));
+                }
+            }
+            for &at in &slots.from_self {
+                let (own, written, variance) = slots.paired[at];
+                let (Some(own), Some(written)) = (region(own), region(written)) else { continue };
+                let variance = if input { variance } else { variance.then(Var::Contra) };
+                if matches!(variance, Var::Co | Var::Inv) { requirements.push((own, written)); }
+                if matches!(variance, Var::Contra | Var::Inv) { requirements.push((written, own)); }
+            }
+        }
+        let outlives = |long: Region, short: Region| {
+            if long == Region::Static || long == short { return true; }
+            let mut reachable = vec![long];
+            let mut i = 0;
+            while let Some(&current) = reachable.get(i) {
+                for &(a, b) in &assumptions {
+                    if a != current { continue; }
+                    if b == short || b == Region::Static { return true; }
+                    if !reachable.contains(&b) { reachable.push(b); }
+                }
+                i += 1;
+            }
+            false
+        };
+        requirements.iter().any(|&(long, short)| !outlives(long, short))
+    };
+    cache.variances = Some(walk.variances);
+    cache.adt_outlives = walk.adt_outlives;
+    mismatch
+}
+
+/// The variances and ADT outlives of self_regions_mismatch's walks, kept from one method to the next
+#[derive(Default)]
+struct SelfRegionWalks {
+    variances: Option<VarianceCache>,
+    adt_outlives: FxMap<u32, Vec<(u8, u8)>>,
 }
 
 /// E0053 beyond the receiver: `unsafe` on one side only, or a parameter's or the result's type other than the
@@ -19632,7 +21088,7 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         let decl_region = |code| region(ds, dr, code, ds.params.len(), 0, &decl_static, true);
         assumptions.extend(dr.outlives.iter().filter_map(|&(long, short)| Some((decl_region(long)?, decl_region(short)?))));
         let mut walk = MethodRegionWalk {
-            program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+            program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(), self_sub: None,
         };
         let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
         for (i, ((dt, mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
@@ -20963,6 +22419,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Ref(mutable, referent) => Expr::Ref(*mutable, r(referent)),
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
+        Expr::Tuple(elements) => Expr::Tuple(elements.iter().map(|element| subst_consts(element, env)).collect()),
         Expr::Array(elements) => Expr::Array(elements.iter().map(|element| subst_consts(element, env)).collect()),
         Expr::Struct(path, fields, rest) => Expr::Struct(
             path.clone(), fields.iter().map(|(name, value)| (name.clone(), subst_consts(value, env))).collect(),
@@ -20997,6 +22454,10 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
                         let init = init.as_ref().map(|x| subst_consts(x, &env));
                         if let crate::parse::Pat::Ident(_, _, n, _) = &*pat {
                             env.retain(|(x, ..)| x != n);
+                        } else if let crate::parse::Pat::Tuple(fields) = &*pat {
+                            env.retain(|(x, ..)| !fields.iter().any(|field| {
+                                matches!(field, crate::parse::Pat::Ident(false, _, name, None) if x == name)
+                            }));
                         }
                         *st = crate::parse::Stmt::Let(pat.clone(), ty.clone(), init, els.clone(), *pos);
                     }
@@ -21113,7 +22574,7 @@ const BUILTIN_STR: &[&str] = &[
 /// Program::builtin_static: std's own methods of a slice (by reference)
 const BUILTIN_SLICE: &[&str] = &[
     "len", "is_empty", "first", "last", "split_first", "split_last", "get", "get_unchecked", "as_ptr", "as_ptr_range", "iter", "windows", "chunks", "chunks_exact",
-    "rchunks", "rchunks_exact", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "split_inclusive", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
+    "rchunks", "rchunks_exact", "align_to", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "split_inclusive", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
 ];

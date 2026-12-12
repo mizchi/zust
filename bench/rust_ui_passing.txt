@@ -150,6 +150,7 @@ run-pass	associated-consts/associated-const-access.rs
 compile-fail	associated-consts/associated-const-array-len.rs
 run-pass	associated-consts/associated-const-const-eval.rs
 compile-fail	associated-consts/associated-const-dead-code.rs
+compile-fail	associated-consts/associated-const-impl-wrong-lifetime.rs
 compile-fail	associated-consts/associated-const-impl-wrong-type.rs
 compile-fail	associated-consts/associated-const-in-enum-discriminant.rs
 run-pass	associated-consts/associated-const-in-global-const.rs
@@ -1864,6 +1865,7 @@ compile-fail	coherence/coherence-inherited-subtyping.rs
 check-pass	coherence/coherence-multidispatch-tuple.rs
 compile-fail	coherence/coherence-no-direct-lifetime-dispatch.rs
 compile-fail	coherence/coherence-overlap-all-t-and-tuple.rs
+compile-fail	coherence/coherence-overlap-downstream-fundamental.rs
 compile-fail	coherence/coherence-overlap-downstream-inherent.rs
 compile-fail	coherence/coherence-overlap-downstream.rs
 compile-fail	coherence/coherence-overlap-issue-23516-inherent.rs
@@ -2620,6 +2622,7 @@ run-pass	derives/clone-copy/derive-clone-basic.rs
 compile-fail	derives/clone-copy/derive-copy-clone-non-copy-field-diagnostic.rs
 compile-fail	derives/clone-copy/derives-span-Clone.rs
 compile-fail	derives/clone-copy/deriving-copyclone.rs
+compile-fail	derives/clone-copy/duplicate-derive-copy-clone-diagnostics.rs
 run-pass	derives/clone-copy/misbehaving-clone-impl.rs
 compile-fail	derives/clone-debug-dead-code.rs
 check-pass	derives/clone-include-gat-hrtb.rs
@@ -3767,6 +3770,10 @@ check-pass	generic-associated-types/issue-62326-parameter-out-of-range.rs
 check-pass	generic-associated-types/issue-67424.rs
 compile-fail	generic-associated-types/issue-67510.rs
 compile-fail	generic-associated-types/issue-68641-check-gat-bounds.rs
+compile-fail	generic-associated-types/issue-68642-broken-llvm-ir.rs
+compile-fail	generic-associated-types/issue-68643-broken-mir.rs
+compile-fail	generic-associated-types/issue-68644-codegen-selection.rs
+compile-fail	generic-associated-types/issue-68645-codegen-fulfillment.rs
 check-pass	generic-associated-types/issue-68648-1.rs
 compile-fail	generic-associated-types/issue-68648-2.rs
 check-pass	generic-associated-types/issue-68649-pass.rs
@@ -4294,6 +4301,7 @@ compile-fail	implied-bounds/hrlt-implied-trait-bounds-guard.rs
 check-pass	implied-bounds/hrlt-implied-trait-bounds-roundtrip.rs
 check-pass	implied-bounds/ice-unbound-region-vars.rs
 compile-fail	implied-bounds/impl-header-unnormalized-types.rs
+compile-fail	implied-bounds/impl-implied-bounds-compatibility-unnormalized.rs
 compile-fail	implied-bounds/impl-implied-bounds-compatibility.rs
 check-pass	implied-bounds/implied-bounds-entailment-wf-vars-issue-114783-1.rs
 check-pass	implied-bounds/implied-bounds-entailment-wf-vars-issue-114783-2.rs
@@ -5754,6 +5762,7 @@ compile-fail	methods/suggest-convert-ptr-to-ref.rs
 compile-fail	methods/suggest-method-on-call-for-ambig-receiver.rs
 compile-fail	methods/suggest-method-on-call-with-macro-rcvr.rs
 run-pass	methods/trait-method-resolution-7575.rs
+compile-fail	methods/trait-method-resolution-over-inherent-22684.rs
 compile-fail	methods/tuple-suggestions-issue-142488.rs
 compile-fail	methods/untrimmed-path-type.rs
 compile-fail	methods/vec-autoderef-autoref.rs
@@ -6468,6 +6477,7 @@ compile-fail	parallel-rustc/infer-unwrap-none-issue-120786.rs
 run-pass	parallel-rustc/read-stolen-value-issue-111520.rs
 compile-fail	parallel-rustc/recursive-struct-oncelock-issue-151226.rs
 compile-fail	parallel-rustc/recursive-trait-fn-sig-issue-142064.rs
+compile-fail	parallel-rustc/trait-solver-global-cache.rs
 compile-fail	parallel-rustc/ty-variance-issue-124423.rs
 compile-fail	parallel-rustc/ty-variance-issue-127971.rs
 compile-fail	parallel-rustc/undefined-function-issue-120760.rs
@@ -8804,6 +8814,8 @@ compile-fail	suggestions/correct-binder-for-arbitrary-bound-sugg.rs
 compile-fail	suggestions/count2len.rs
 compile-fail	suggestions/crate-or-module-typo.rs
 compile-fail	suggestions/derive-clone-already-present-issue-146515.rs
+compile-fail	suggestions/derive-clone-for-eq.rs
+compile-fail	suggestions/derive-macro-missing-bounds.rs
 compile-fail	suggestions/derive-trait-for-method-call.rs
 compile-fail	suggestions/do-not-attempt-to-add-suggestions-with-no-changes.rs
 compile-fail	suggestions/dont-suggest-borrowing-existing-borrow.rs
@@ -9085,6 +9097,7 @@ compile-fail	suggestions/trait-impl-bound-suggestions.rs
 compile-fail	suggestions/trait-with-missing-associated-type-restriction.rs
 compile-fail	suggestions/try-operator-dont-suggest-semicolon.rs
 run-pass	suggestions/try-removing-the-field.rs
+compile-fail	suggestions/tuple-struct-where-clause-suggestion-91520.rs
 compile-fail	suggestions/type-ascription-and-other-error.rs
 compile-fail	suggestions/type-ascription-instead-of-let.rs
 compile-fail	suggestions/type-ascription-instead-of-method.rs
@@ -9479,9 +9492,11 @@ run-pass	traits/item-inside-macro.rs
 compile-fail	traits/lifetime-mismatch-trait-impl-16048.rs
 check-pass	traits/make-sure-to-filter-projections-by-def-id.rs
 compile-fail	traits/map-types.rs
+compile-fail	traits/matching-lifetimes.rs
 compile-fail	traits/method-argument-mismatch-variance-ice-119867.rs
 run-pass	traits/method-on-deeply-nested-struct-perf.rs
 compile-fail	traits/method-on-unbounded-type-param.rs
+compile-fail	traits/method-private.rs
 compile-fail	traits/missing-trait-bounds/missing-trait-bound-for-op.rs
 compile-fail	traits/missing-trait-bounds/missing-trait-bounds-for-method-call.rs
 run-pass	traits/monad.rs

@@ -161,6 +161,8 @@ impl Cx<'_> {
             "first_chunk_mut" => Some(("__exr_slice_first_chunk_mut", true)),
             "last_chunk_mut" => Some(("__exr_slice_last_chunk_mut", true)),
             "split_last_chunk" => Some(("__exr_slice_split_last_chunk", false)),
+            "align_to" => Some(("__exr_slice_align_to", false)),
+            "align_to_mut" => Some(("__exr_slice_align_to_mut", true)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
             "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
@@ -227,6 +229,11 @@ impl Cx<'_> {
                 let r = &*mc_recv;
                 let re: Expr = if is_place_expr(r) { r.clone() } else { Expr::Ref(false, Box::new(Expr::Paren(Box::new(r.clone())))) };
                 let (base, len, elem) = self.indexable(&re)?;
+                if name == "concat" && mc_args.is_empty() && let Ty::Ref(false, Ty::Slice(inner)) = elem {
+                    let fat = self.make_fat_v(base, len);
+                    let st = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
+                    return self.call_named("__exr_concat_slices", vec![**inner], &[(fat, st)], SP).map(Some);
+                }
                 // concat of a Vec of Vecs: clone the elements into one Vec
                 if let (Ty::Struct(es), "concat") = (elem, name.as_str()) {
                     if let Some((_, _, inner)) = self.vec_fields(es) {
@@ -518,9 +525,10 @@ impl Cx<'_> {
                     let flows = self.bk_on() && self.bk_ret_from(id, 0);
                     self.bk_builtin_recv(mc, mc_recv, m, flows);
                 }
-                // Chunk and split views borrow the backing storage from any slice receiver.
+                // Chunk, aligned and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
+                        | "__exr_slice_align_to" | "__exr_slice_align_to_mut"
                         | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
@@ -537,7 +545,24 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                let result = if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
+                let result = if matches!(f, "__exr_slice_align_to" | "__exr_slice_align_to_mut") {
+                    if mc_tf.len() > 1 {
+                        return err(expr_start(mc), format!("method takes 1 generic argument but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                    }
+                    let result = expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied());
+                    let target = match mc_tf.as_slice() {
+                        [GArg::Ty(ty)] if !matches!(ty, crate::parse::Ty::Infer) => Some(self.parse_ty(ty)?),
+                        _ => result.and_then(|ty| {
+                            let Ty::Struct(tuple) = ty else { return None };
+                            let (Ty::Ref(_, Ty::Slice(element)), _) = self.prog.field(tuple, "1")? else { return None };
+                            Some(**element)
+                        }),
+                    };
+                    if let Some(target) = target && self.prog.maybe_unsized(target) {
+                        return err(expr_start(mc), format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(target)));
+                    }
+                    result
+                } else if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
                     expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
                 } else if tf.is_none()
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
@@ -1177,7 +1202,9 @@ impl Cx<'_> {
                 // (splitn's pattern is its second argument)
                 let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
                 let mut empty_pattern_types = None;
-                let h = if m == "split" && !fn_pat {
+                if !fn_pat && (m == "split" || matches!(m, "strip_prefix" | "strip_suffix")
+                    && self.prog.index.contains_key(&format!("__exr_str_{chars_name}")))
+                {
                     if let Some(p) = mc_args.first() {
                         let array = match strip_paren(p) {
                             Expr::Ref(false, inner) => strip_paren(inner),
@@ -1193,6 +1220,8 @@ impl Cx<'_> {
                             empty_pattern_types = Some([(pattern_key, pattern_type), (array_key, array_type)]);
                         }
                     }
+                }
+                let h = if m == "split" && !fn_pat {
                     if mc_args.first().and_then(|a| self.peek(a)).is_some_and(crate::program::is_split_chars_pattern) {
                         "split_chars"
                     } else {
@@ -1223,6 +1252,17 @@ impl Cx<'_> {
                 }
                 if let Some(r) = result? {
                     return Ok(Some(r));
+                }
+                // Path and OS string views share the representation of str, and the prelude provides their methods.
+                if self.explicit_trait.is_none()
+                    && let Some(id) = self.trait_candidate_where(&format!("str::{mc_name}"), "__PathExt", |id| {
+                        self.prog.is_inherent_standin(id) && self.prog.sigs[id as usize].params.len() == mc_args.len() + 1
+                    })
+                {
+                    let args: Vec<_> = mc_args.iter().collect();
+                    let tf = (!mc_tf.is_empty()).then_some(mc_tf.as_slice());
+                    let receiver = (fat, Ty::Ref(false, intern(Ty::Str)));
+                    return self.call_fn(id, Some(receiver), &args, tf, None, SP).map(Some);
                 }
                 return err(SP, format!("no method `{mc_name}` on `&str`"));
             }
@@ -1335,6 +1375,35 @@ impl Cx<'_> {
             let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
             return self.option_if(value, referent, null).map(Some);
         }
+        if let Some(count_ty) = crate::ast_infer::raw_ptr_byte_offset(mc_name) {
+            if !mc_tf.is_empty() {
+                return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+            }
+            let [count] = mc_args.as_slice() else {
+                return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", mc_args.len()));
+            };
+            if !mc_name.starts_with("wrapping_") {
+                self.check_unsafe_op(mc_name, span.at)?;
+            }
+            let Some(pointer) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
+            let (address, metadata) = if pt.is_fat() {
+                let data = self.b.ins().load(PTR, mf(), pointer, 0);
+                let metadata = self.b.ins().load(PTR, mf(), pointer, 8);
+                (data, Some(metadata))
+            } else {
+                (pointer, None)
+            };
+            let (delta, ty) = self.expr(count, Some(count_ty))?;
+            let Some(delta) = delta else { return Ok(Some((None, Ty::Never))) };
+            self.same(span.at, ty, count_ty)?;
+            let address = if mc_name.ends_with("sub") {
+                self.b.ins().isub(address, delta)
+            } else {
+                self.b.ins().iadd(address, delta)
+            };
+            let result = metadata.map_or(address, |metadata| self.make_fat_v(address, metadata));
+            return Ok(Some((Some(result), pt)));
+        }
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
         if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "offset_from_unsigned" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
@@ -1345,6 +1414,32 @@ impl Cx<'_> {
         let args: Vec<&Expr> = mc_args.iter().collect();
         let name = mc_name.to_string();
         Ok(Some(match name.as_str() {
+            "min" | "max" if self.prog.prim_method(pt, &name).is_none() => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                let [right] = args.as_slice() else {
+                    return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+                };
+                if self.user_code && (self.const_fn || self.const_initializer) {
+                    return err(span.at, "pointers cannot be reliably compared during const eval");
+                }
+                // Preserve the wide receiver's value if evaluating the argument overwrites its slot.
+                let left = if pt.is_fat() {
+                    let snapshot = self.temp(pt);
+                    self.copy(snapshot, p, pt);
+                    snapshot
+                } else {
+                    p
+                };
+                let (value, ty) = self.expr(right, Some(pt))?;
+                let (value, ty) = self.deref_coerce(value, ty, pt);
+                self.same(span.at, ty, pt)?;
+                let Some(right) = value else { return Ok(Some((None, Ty::Never))) };
+                let ordered = self.raw_ptr_less(left, right, pt, true);
+                let (first, second) = if name == "min" { (left, right) } else { (right, left) };
+                (Some(self.b.ins().select(ordered, first, second)), pt)
+            }
             "replace" if matches!(pt, Ty::Ptr(true, _)) => {
                 if !mc_tf.is_empty() {
                     return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
@@ -1637,8 +1732,21 @@ impl Cx<'_> {
         Ok(self.b.ins().select(neg, adj, q))
     }
 
+    pub(crate) fn unchecked_integer_rhs(&mut self, left: Value, rhs: &Expr, ty: Ty, op: &str, pos: Sp) -> R<V> {
+        let (right, right_ty) = self.expr(rhs, Some(ty))?;
+        let Some(right) = right else { return Ok((None, Ty::Never)) };
+        self.same(pos, right_ty, ty)?;
+        let result = match op {
+            "+" => self.b.ins().iadd(left, right),
+            "-" => self.b.ins().isub(left, right),
+            "*" => self.b.ins().imul(left, right),
+            _ => unreachable!(),
+        };
+        Ok((Some(result), ty))
+    }
+
     pub(crate) fn int_method(&mut self, mc: &Expr, t: Ty) -> R<Option<V>> {
-        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
+        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let name = mc_name.as_str();
         if matches!(name, "make_ascii_uppercase" | "make_ascii_lowercase") {
@@ -1706,7 +1814,7 @@ impl Cx<'_> {
                 name,
                 "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
             );
-        if matches!((name, t.signed()), ("saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned", false) | ("next_multiple_of", true))
+        if matches!((name, t.signed()), ("saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned", false) | ("next_multiple_of", true))
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
             || euclid_128
         {
@@ -1714,6 +1822,18 @@ impl Cx<'_> {
         }
         if matches!(name, "is_multiple_of" | "saturating_add_signed") && args.len() != 1 {
             return err(SP, format!("expected 1 argument, found {}", args.len()));
+        }
+        let unchecked = crate::program::unchecked_integer_operator(name);
+        if unchecked.is_some() || matches!(name, "checked_add_unsigned" | "checked_sub_unsigned") {
+            if !mc_tf.is_empty() {
+                return err(expr_start(mc), format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+            }
+            if args.len() != 1 {
+                return err(expr_start(mc), format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+            }
+        }
+        if unchecked.is_some() {
+            self.check_unsafe_op(name, span.at)?;
         }
         // (a `try_into`'s target left by the use around it, `usize::try_from(x)` / `x.try_into().unwrap()`, is this
         // call's: taken before the receiver is lowered, which may hold a `try_into` of its own (a call inlined there,
@@ -1732,6 +1852,9 @@ impl Cx<'_> {
         while let Ty::Ref(_, i) = at {
             a = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), a, 0);
             at = *i;
+        }
+        if let Some(op) = unchecked {
+            return self.unchecked_integer_rhs(a, args[0], t, op, span.at).map(Some);
         }
         let ct = clif_ty(t).unwrap();
         let s = t.signed();
@@ -1785,6 +1908,19 @@ impl Cx<'_> {
             "wrapping_add_unsigned" | "wrapping_sub_unsigned" => {
                 let b = arg(self, 0, crate::ast_infer::unsigned_of(t))?;
                 (Some(if name == "wrapping_add_unsigned" { self.b.ins().iadd(a, b) } else { self.b.ins().isub(a, b) }), t)
+            }
+            "checked_add_unsigned" | "checked_sub_unsigned" => {
+                let b = arg(self, 0, crate::ast_infer::unsigned_of(t))?;
+                let add = name == "checked_add_unsigned";
+                let edge = self.int_const(t, crate::program::prim_assoc_const(t, if add { "MAX" } else { "MIN" }).unwrap());
+                // The distance from a to the signed limit fits in its unsigned counterpart.
+                let (value, distance) = if add {
+                    (self.b.ins().iadd(a, b), self.b.ins().isub(edge, a))
+                } else {
+                    (self.b.ins().isub(a, b), self.b.ins().isub(a, edge))
+                };
+                let overflow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, b, distance);
+                self.option_if(value, t, overflow)?
             }
             "wrapping_sub" => {
                 let b = arg(self, 0, t)?;
@@ -2549,10 +2685,11 @@ impl Cx<'_> {
 /// The integer methods int_method builds in (std's inherent ones: before a trait's method of the name, by path too)
 pub(crate) const INT_BUILTINS: &[&str] = &[
     "cast_signed", "cast_unsigned", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_neg", "checked_add", "checked_sub", "checked_mul",
+    "unchecked_add", "unchecked_sub", "unchecked_mul",
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "is_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed", "saturating_add_signed",
-    "wrapping_add_unsigned", "wrapping_sub_unsigned",
+    "wrapping_add_unsigned", "wrapping_sub_unsigned", "checked_add_unsigned", "checked_sub_unsigned",
     "next_power_of_two", "checked_next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",

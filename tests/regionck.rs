@@ -12131,3 +12131,269 @@ fn part134_by_value_arguments_whose_regions_do_not_reach_the_result() {
         ("use std::cell::Cell;\nfn exploit<'a, 'b>(a: Cell<&'a str>, _y: &'b &'a ()) -> &'b str {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a: Cell<&str> = Cell::new(&local[..]);\n    let u = &&();\n    let r = exploit(a, u);\n    drop(local);\n    let _ = r;\n}\n", Some((10, "cannot move out of `local` because it is borrowed")), Some((10, "cannot move out of `local` because it is borrowed"))),
     ]);
 }
+
+#[test]
+fn part135_unnormalized_projection_arguments_imply_their_bounds() {
+    // (a parameter's unnormalized projection `<&'static &'s () as Project>::Ty` is well formed only if `'s: 'static`,
+    // which the signature then implies: the fn may return `s` as `&'static str`, and its callers must pass a
+    // `'static` string (E0597); `<&'a &'b () as Project>::Ty` implies `'b: 'a` without making the lifetimes early
+    // bound (the fn still coerces to a higher-ranked fn pointer). An impl method's unnormalized types must be well
+    // formed under the trait method's bounds: `'s: 'static` for a method lifetime is E0803, for an impl lifetime
+    // E0491; `'b: 'a` between method lifetimes is fine. As rustc 1.97)
+    const PROJECT: &str = "trait Project { type Ty; }\nimpl Project for &'_ &'_ () { type Ty = (); }\n";
+    const E0597: &str = "does not live long enough";
+    const E0803: &str = "cannot infer an appropriate lifetime for lifetime parameter 's in generic type due to conflicting requirements";
+    const E0491: &str = "reference has a longer lifetime than the data it references (E0491)";
+    let cases = [
+        ("fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str { s }\nfn g() {\n    let l = String::from(\"x\");\n    let v = get(&l, ());\n    let _ = v;\n}\n", Some((6, E0597))),
+        ("fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str { s }\nfn g() {\n    let v = get(\"x\", ());\n    let _ = v;\n}\n", None),
+        ("fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str { y }\nfn g() {\n    let s = String::from(\"a\");\n    let r;\n    {\n        let t = String::from(\"b\");\n        r = get(&s, &t, ());\n    }\n    let _ = r;\n}\n", Some((9, E0597))),
+        ("fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str { y }\nfn g() {\n    let f: for<'x, 'y> fn(&'x str, &'y str, ()) -> &'x str = get;\n    let _ = f;\n}\n", None),
+        ("trait Trait {\n    fn get<'s>(s: &'s str, _: ()) -> &'static str;\n}\nimpl Trait for () {\n    fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str {\n        s\n    }\n}\n", Some((7, E0803))),
+        ("trait Trait {\n    fn get<'s>(s: &'s str, _: ()) -> &'static str;\n}\nstruct S<'s>(&'s ());\nimpl<'s> Trait for S<'s> {\n    fn get<'t>(s: &'t str, _: <&'static &'s () as Project>::Ty) -> &'static str {\n        \"\"\n    }\n}\n", Some((8, E0491))),
+        ("trait Trait {\n    fn get<'a, 'b>(x: &'a str, y: &'b str, _: ()) -> &'a str;\n}\nimpl Trait for () {\n    fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str {\n        y\n    }\n}\n", None),
+    ];
+    let cases: Vec<(String, _)> = cases.iter().map(|(s, e)| (format!("{PROJECT}{s}"), *e)).collect();
+    let cases: Vec<(&str, _, _)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part135_closure_bounds_for_one_lifetime_against_higher_ranked_bounds() {
+    // (a type parameter bounded by `FnOnce(&mut V<'a>)` or `FnOnce(&'a u8)` for one lifetime, `'static` too, is no
+    // closure for every lifetime, as a callee's elided or `for<'x>` bound asks (E0277, at the argument); a
+    // higher-ranked bound (`for<'r>`, elided, `impl Fn(&u8)`, in a where clause) meets it, a callee whose bound
+    // names its own lifetime takes one for that lifetime, and a recursive call through a closure is fine. As
+    // rustc 1.97)
+    const E0277: &str = "closure, found `F`";
+    part118_cases(&[
+        ("struct V<'a>(&'a u8);\nfn need<F: FnOnce(&mut V)>(_f: F) {}\nfn have<'a, F: FnOnce(&mut V<'a>)>(f: F) {\n    need(f)\n}\n", Some((4, E0277)), Some((4, E0277))),
+        ("struct V<'a>(&'a u8);\nfn need<F: FnOnce(&mut V<'_>)>(_f: F) {}\nfn have<'a, F: FnOnce(&mut V<'a>)>(f: F) {\n    need(f)\n}\n", Some((4, E0277)), Some((4, E0277))),
+        ("fn need<F: for<'x> FnOnce(&'x u8)>(_f: F) {}\nfn have<'a, F: FnOnce(&'a u8)>(f: F) {\n    need(f)\n}\n", Some((3, E0277)), Some((3, E0277))),
+        ("fn need<F: for<'x> FnOnce(&'x u8)>(_f: F) {}\nfn have<F: FnOnce(&'static u8)>(f: F) {\n    need(f)\n}\n", Some((3, E0277)), Some((3, E0277))),
+        ("fn need<F: FnOnce(&u8)>(_f: F) {}\nfn need2<'b, F: FnOnce(&'b u8)>(_f: F, _x: &'b u8) {}\nfn need3<F: Fn(&u8) -> usize>(_f: F) {}\nfn w2<'a, F: Fn(&'a u8)>(f: F, x: &'a u8) { need2(f, x) }\nfn w3<F: for<'r> Fn(&'r u8)>(f: F) { need(f) }\nfn w4<F: Fn(&u8)>(f: F) { need(f) }\nfn w5<F>(f: F) where F: for<'r> FnMut(&'r u8) { need(f) }\nfn w6<F: Fn(&u8) -> usize + Clone>(f: F) { need3(f.clone()); need3(f) }\nfn w8(f: impl Fn(&u8)) { need(f) }\nfn w9<'a>(f: impl Fn(&'a u8)) { need2(f, &0) }\n", None, None),
+        ("#[derive(Copy, Clone)]\nstruct Path<'a: 'b, 'b> {\n    x: &'a i32,\n    tail: Option<&'b Path<'a, 'b>>,\n}\n#[allow(unconditional_recursion)]\nfn foo<'a, 'b, F>(p: Path<'a, 'b>, mut f: F)\nwhere\n    F: for<'c> FnMut(Path<'a, 'c>),\n{\n    foo(p, |x| f(x))\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part136_coherence_goals_another_crate_may_implement() {
+    // (an overlap check's goal that no impl here gives may still hold when another crate can add the impl: the
+    // impls conflict (E0119, at the later impl). Upstream: neither the trait nor an input, under the fundamental `&`,
+    // `&mut`, `Box` and `Pin`, is the program's, so std may add it (`Vec<u8>: Display`, `String: Copy`, `Rc<u8>:
+    // Send`, `(): Iterator`, `Option<L>: Display`, `(L, u8): Iterator`, `String: Clone` holding for a parameter).
+    // Downstream: an input under those wrappers is left open by the unifier (`A: Bar<X>`, `A: Trait2<Box<X>>`,
+    // `Pin<U>: Display`), which a downstream crate may make its own type. As rustc 1.97)
+    const E0119: &str = "conflicting implementations of trait `Foo`";
+    part118_cases(&[
+        ("use std::fmt::Display;\ntrait Foo {}\nimpl<T: Display> Foo for T {}\nimpl Foo for Vec<u8> {}\n", Some((4, E0119)), Some((4, E0119))),
+        ("trait Foo {}\nimpl<T: Copy> Foo for T {}\nimpl Foo for String {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo {}\nimpl<T: Send> Foo for T {}\nimpl Foo for std::rc::Rc<u8> {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo {}\nimpl<T: Iterator> Foo for T {}\nimpl Foo for () {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("use std::fmt::Display;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for Option<L> {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator> Foo for T {}\nimpl Foo for (L, u8) {}\n", Some((4, E0119)), Some((4, E0119))),
+        ("trait Foo<X> {}\nimpl<T, X: Clone> Foo<X> for T {}\nimpl Foo<String> for u8 {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<X> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<Box<X>> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<&'static X> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("use std::fmt::Display;\nuse std::pin::Pin;\ntrait Foo {}\nimpl<T: Display> Foo for T {}\nimpl<U> Foo for Pin<U> {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo {}\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for Vec<u8> {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo<X> {}\nimpl<T: Iterator<Item = X>, X> Foo<X> for T {}\nimpl Foo<u8> for () {}\n", Some((3, E0119)), Some((3, E0119))),
+    ]);
+}
+
+#[test]
+fn part136_coherence_goals_only_this_crate_can_implement() {
+    // (a goal of the overlap check that is knowable, no other crate being able to add an impl for it, tells the
+    // impls apart when it fails: the program's trait, a fundamental one (Sized, the Fn traits), an input of the
+    // program's under `&`, `Box` or `Pin` (`&L: Display`, `Box<L>: Iterator`, `Pin<Box<L>>: Display`), a binding the
+    // type's own impl does not meet (`L: Iterator<Item = u8>` with u16 items); and an argument
+    // the unifier leaves open under a type that is not fundamental (`A: Foo<Vec<X>>`), the implicit `T: Sized`
+    // (`str`), a supertrait the goal's self type lacks (`A: Super`). As rustc 1.97)
+    part118_cases(&[
+        ("use std::fmt::Display;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for L {}\nimpl Foo for &L {}\nimpl Foo for Box<L> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator> Foo for T {}\nimpl Foo for Box<L> {}\nimpl Foo for str {}\n", None, None),
+        ("use std::fmt::Display;\nuse std::pin::Pin;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for Pin<Box<L>> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Fn()> Foo for T {}\nimpl Foo for L {}\nimpl Foo for u8 {}\nimpl<U> Foo for Vec<U> {}\n", None, None),
+        ("trait Foo {}\ntrait Foo2 {}\nimpl<T: Foo2> Foo for T {}\nimpl<U: Foo2> Foo2 for Vec<U> {}\nimpl Foo for u8 {}\nimpl Foo for Vec<String> {}\n", None, None),
+        ("trait Foo {}\n#[derive(Clone)]\nstruct L;\nimpl<T: Copy> Foo for T {}\nimpl Foo for L {}\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<Vec<X>> for A {}\n", None, None),
+        ("trait Super {}\ntrait Sub<X>: Super {}\npub struct A;\ntrait Foo<X> {}\nimpl<X, T: Sub<X>> Foo<X> for T {}\nimpl<X> Foo<Box<X>> for A {}\n", None, None),
+        ("trait Foo<X> {}\nstruct L;\nimpl<T: Into<X>, X> Foo<X> for T {}\nimpl Foo<L> for u8 {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for Box<L> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl Iterator for L {\n    type Item = u16;\n    fn next(&mut self) -> Option<u16> { None }\n}\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for L {}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part137_impl_items_with_other_lifetimes_than_the_trait() {
+    // (an impl's method whose parameter or result has the impl's self type where the trait's declaration has `Self`
+    // (`x: Self`, `&Self`, `Option<Self>`, `[Self; 2]`, `Box<Self>`, `&mut Self`), with lifetimes that do not fit:
+    // the impl's signature must be a subtype of the declaration's, a parameter's self type outliving the impl's there
+    // and the impl's result outliving the self type, by variance (`Cell` invariant); an impl's associated constant
+    // whose type is the trait's but for its regions, which must be a subtype of the declaration's with the impl's self
+    // type for `Self` and the lifetimes the trait path writes for the trait's, under the header's declared outlives
+    // only (`&'a &'b ()` does not give `&'b str` for `&'a str`); and a constant whose declared type has `Self`, of
+    // another type (E0326). As rustc 1.97)
+    const METHOD: &str = "method not compatible with trait";
+    const CONST: &str = "const not compatible with trait";
+    const E0326: &str = "has an incompatible type for trait (E0326)";
+    part118_cases(&[
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> {\n    fn foo(x: Foo<'b, 'a>) {}\n}\n", Some((4, METHOD)), Some((4, METHOD))),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(x: Foo<'a, 'a>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(x: Foo<'static, 'b>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(self) -> Self; }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(self) -> Foo<'a, 'a> { loop {} } }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("use std::cell::Cell;\nstruct Foo<'a, 'b> { x: Cell<&'a isize>, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b: 'a> Tr for Foo<'a, 'b> { fn foo(x: Foo<'b, 'b>) {} }\n", Some((4, METHOD)), Some((4, METHOD))),
+        ("struct Foo<'a> { x: &'a isize }\ntrait Tr: Sized { fn foo(x: &Self) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: &Foo<'static>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a> { x: &'a isize }\ntrait Tr: Sized { fn foo(x: Option<Self>) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: Option<Foo<'static>>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for (&'a u8, &'b u8) { fn foo(x: (&'b u8, &'a u8)) {} }\n", Some((2, METHOD)), Some((2, METHOD))),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a> Tr for &'a u8 { fn foo(x: &'static u8) {} }\n", Some((2, METHOD)), Some((2, METHOD))),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: [Self; 2]) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: [Foo<'static>; 2]) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: Box<Self>) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: Box<Foo<'static>>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: &mut Self) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: &mut Foo<'static>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("trait Tr<'x>: Sized { fn foo(self) -> Option<Self>; }\nstruct Foo<'a>(&'a u8);\nimpl<'a, 'b> Tr<'b> for Foo<'a> { fn foo(self) -> Option<Foo<'b>> { None } }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\ntype A<'a> = &'a u8;\nimpl<'a> Tr for A<'a> { fn foo(x: &'static u8) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("trait Tr: Sized { fn foo(x: &[Self]) {} }\nimpl<'a> Tr for &'a u8 { fn foo(x: &[&'static u8]) {} }\n", Some((2, METHOD)), Some((2, METHOD))),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a> Tr for Box<&'a u8> { fn foo(x: Box<&'static u8>) {} }\n", Some((2, METHOD)), Some((2, METHOD))),
+        ("trait Foo { const NAME: &'static str; }\nimpl<'a> Foo for &'a () {\n    const NAME: &'a str = \"unit\";\n}\n", Some((3, CONST)), Some((3, CONST))),
+        ("trait Foo<'x> { const NAME: &'x str; }\nimpl<'a, 'b> Foo<'a> for &'b () { const NAME: &'b str = \"unit\"; }\n", Some((2, CONST)), Some((2, CONST))),
+        ("use std::cell::Cell;\ntrait Foo<'x> { const NAME: Option<Cell<&'x str>>; }\nimpl<'a> Foo<'a> for () { const NAME: Option<Cell<&'static str>> = None; }\n", Some((3, CONST)), Some((3, CONST))),
+        ("trait Foo { const N: &'static [&'static str]; }\nimpl<'a> Foo for &'a () { const N: &'static [&'a str] = &[]; }\n", Some((2, CONST)), Some((2, CONST))),
+        ("use std::cell::Cell;\nstruct S<'a>(Cell<&'a str>);\ntrait Foo: Sized { const N: Option<Self>; }\nimpl<'a> Foo for S<'a> { const N: Option<S<'static>> = None; }\n", Some((4, CONST)), Some((4, CONST))),
+        ("trait Foo<'x> { const N: &'x str = \"\"; }\nimpl<'a, 'b> Foo<'a> for &'a &'b () { const N: &'b str = \"\"; }\n", Some((2, CONST)), Some((2, CONST))),
+        ("trait Foo { const N: Option<&'static str>; }\nstruct X<'a>(&'a ());\nimpl<'a> Foo for X<'a> { const N: Option<&'a str> = None; }\n", Some((3, CONST)), Some((3, CONST))),
+        ("trait Foo: Sized { const N: Option<Self>; }\nstruct S(u8);\nimpl Foo for S { const N: Option<u8> = None; }\n", Some((3, E0326)), Some((3, E0326))),
+        ("trait Foo: Sized { const N: Self; }\nimpl Foo for u8 { const N: u16 = 0; }\n", Some((2, E0326)), Some((2, E0326))),
+    ]);
+}
+
+#[test]
+fn part137_impl_items_whose_lifetimes_fit_the_trait() {
+    // (the same comparisons where the impl's lifetimes fit: bounds the header declares (`'b: 'a`, `'a: 'static`), what
+    // the self type implies (`&'a &'b u8`, a struct's `&'a &'b` field), what the declaration's parameters imply with
+    // the self type for `Self` (`&'x Self`, `&'static Self`) or its where clauses (`Self: 'x`), the impl's own or
+    // elided lifetimes, a contravariant self type (`fn(&'a u8)`), a result outliving the self type (`Foo<'static>`),
+    // the self type written as `Self`; constants of a `'static` type for the trait's lifetime, or of a declared
+    // `'b: 'a`, or `S<'static>` for `Self` = `S<'a>`. As rustc 1.97)
+    part118_cases(&[
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b: 'a> Tr for Foo<'a, 'b> { fn foo(x: Foo<'a, 'a>) {} }\n", None, None),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(x: Foo<'_, '_>) {} }\nimpl<'a> Tr for &'a Foo<'a, 'a> { fn foo<'c>(x: &'c Foo<'c, 'c>) {} }\n", None, None),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(&self) -> Self; fn bar(x: Self) -> Self { x } }\nimpl<'a, 'b> Tr for Foo<'a, 'b> {\n    fn foo(&self) -> Foo<'a, 'b> { loop {} }\n    fn bar(x: Self) -> Self { x }\n}\n", None, None),
+        ("struct Foo<'a, 'b> { x: &'a &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(x: Foo<'a, 'a>) {} }\nimpl<'a, 'b> Tr for &'a &'b u8 { fn foo(x: &'a &'a u8) {} }\n", None, None),
+        ("trait Tr: Sized { fn foo() -> Self; }\nimpl<'a> Tr for &'a u8 { fn foo() -> &'static u8 { &0 } }\n", None, None),
+        ("trait Tr: Sized { fn foo(&self) -> Option<Self>; fn bar(&self, x: Vec<Self>); fn baz(&self) -> (Self, u8); }\nstruct Foo<'a>(&'a u8);\nimpl<'a> Tr for Foo<'a> {\n    fn foo(&self) -> Option<Foo<'static>> { None }\n    fn bar(&self, x: Vec<Foo<'a>>) {}\n    fn baz(&self) -> (Foo<'static>, u8) { loop {} }\n}\n", None, None),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\nstruct Foo<'a>(fn(&'a u8));\nimpl<'a> Tr for Foo<'a> { fn foo(x: Foo<'static>) {} }\nimpl<'a> Tr for &'a mut u8 { fn foo(x: &'a mut u8) {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr<'x>: Sized { fn foo(x: Self, y: &'x Self); }\nimpl<'a, 'b> Tr<'b> for Foo<'a> { fn foo(x: Foo<'b>, y: &'b Foo<'a>) {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: Self, y: &'static Self); }\nimpl<'a> Tr for Foo<'a> { fn foo(x: Foo<'static>, y: &'static Foo<'a>) {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr<'x>: Sized { fn foo(x: Self) where Self: 'x; }\nimpl<'a, 'b> Tr<'b> for Foo<'a> { fn foo(x: Foo<'b>) where Self: 'b {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a> Tr for Foo<'a> where 'a: 'static { fn foo(x: Foo<'static>) {} }\n", None, None),
+        ("struct Foo<'a, 'b>(&'a u8, &'b u8);\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> where 'a: 'b, 'b: 'a { fn foo(x: Foo<'b, 'a>) {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: Self, f: fn(Self)) {} fn bar(&self) -> &Self; }\nimpl<'a> Tr for Foo<'a> {\n    fn foo(x: Foo<'a>, f: fn(Foo<'static>)) {}\n    fn bar(&self) -> &Foo<'a> { self }\n}\n", None, None),
+        ("trait Tr: Sized { fn foo(self, other: Self) -> bool; }\n#[derive(Clone, Copy)]\nstruct Foo<'a>(&'a u8);\nimpl<'a> Tr for Foo<'a> { fn foo(self, other: Foo<'_>) -> bool { true } }\n", None, None),
+        ("trait Tr<T>: Sized { fn foo(x: Self, t: T); }\nstruct Foo<'a>(&'a u8);\nimpl<'a, 'b> Tr<&'b &'a u8> for Foo<'a> { fn foo(x: Foo<'b>, t: &'b &'a u8) {} }\n", None, None),
+        ("trait Foo<'x> { const NAME: &'x str; }\nimpl<'a> Foo<'a> for () { const NAME: &'static str = \"unit\"; }\nimpl<'a, 'b: 'a> Foo<'a> for &'b () { const NAME: &'b str = \"unit\"; }\n", None, None),
+        ("trait Foo { const NAME: Self; }\nstruct S<'a>(&'a str);\nimpl<'a> Foo for S<'a> { const NAME: S<'static> = S(\"\"); }\n", None, None),
+        ("trait Foo<T> { const N: Option<T>; }\nimpl<'a> Foo<&'a u8> for () { const N: Option<&'static u8> = None; }\n", None, None),
+        ("trait Foo<'x> { const N: &'x str; }\nimpl Foo<'static> for () { const N: &'static str = \"\"; }\n", None, None),
+        ("struct S<'a>(&'a str);\ntrait Foo: Sized { const N: Option<Self>; }\nimpl<'a> Foo for S<'a> { const N: Option<Self> = None; }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part138_impl_and_derive_obligations_that_are_not_met() {
+    // (an impl's associated type whose definition cannot meet a callable bound of the trait's on it (`type A:
+    // Fn()`): one of the impl's type parameters no bound of which can make it callable, or a scalar; a derive whose
+    // field is an instance of a generic type of the program's that has not the derived trait under the derive's impl
+    // (`impl<T: Clone> Clone for O<T>`): no impl of the trait for that instance (`I<T>`, `I<u16>` with only `impl Clone
+    // for I<u8>`), or one whose bound on an argument the derive's parameter does not meet (`impl<T: Copy> Clone for
+    // I<T>`); and a derive whose trait's supertrait the type has not under the derive's impl (`#[derive(Eq)]` without
+    // PartialEq, `impl<T: Ord> PartialEq for O<T>` under `#[derive(PartialOrd)]`); a trait derived twice, or derived
+    // and implemented for every instance of the type (E0119). As rustc 1.97)
+    const CALL0: &str = "expected an `Fn()` closure, found `T` (E0277)";
+    const CALL1: &str = "expected an `FnMut(u8)` closure, found `T` (E0277)";
+    const CALL2: &str = "expected an `Fn()` closure, found `u8` (E0277)";
+    const IMPL_IT: &str = "the trait bound `I<T>: Clone` is not satisfied (E0277)";
+    const IMPL_U16: &str = "the trait bound `I<u16>: Clone` is not satisfied (E0277)";
+    const IMPL_U16B: &str = "the trait bound `I<T, u16>: Clone` is not satisfied (E0277)";
+    const E0369: &str = "binary operation `==` cannot be applied to type `I<T>` (E0369)";
+    const DEBUG: &str = "`I<T>` doesn't implement `Debug` (E0277)";
+    const COPY: &str = "the trait bound `T: Copy` is not satisfied (E0277)";
+    const CLONE: &str = "the trait bound `T: Clone` is not satisfied (E0277)";
+    const ORD: &str = "the trait bound `T: Ord` is not satisfied (E0277)";
+    const COMPARE: &str = "can't compare";
+    const EQ: &str = "the trait bound `S: Eq` is not satisfied (E0277)";
+    const CLONE_OF: &str = ": Clone` is not satisfied (E0277)";
+    const CONFLICT: &str = "conflicting implementations of trait";
+    part118_cases(&[
+        ("trait Tr { type A: Fn() -> u32; }\nimpl<T> Tr for T { type A = T; }\n", Some((2, CALL0)), Some((2, CALL0))),
+        ("trait Tr { type A<'a>: Fn() -> u32; }\nimpl<T> Tr for T { type A<'a> = Self; }\n", Some((2, CALL0)), Some((2, CALL0))),
+        ("trait Tr { type A: FnMut(u8) -> u32; }\nimpl<T: Clone + Send> Tr for T { type A = T; }\n", Some((2, CALL1)), Some((2, CALL1))),
+        ("trait Tr { type A: Fn(); }\nimpl Tr for u8 { type A = u8; }\n", Some((2, CALL2)), Some((2, CALL2))),
+        ("struct I<T>(T);\nimpl Clone for I<()> { fn clone(&self) -> Self { I(()) } }\n#[derive(Clone)] struct O<T>(I<T>);\n", Some((3, IMPL_IT)), Some((3, IMPL_IT))),
+        ("struct I<T>(T);\nimpl Clone for I<u8> { fn clone(&self) -> Self { I(0) } }\n#[derive(Clone)] struct O(I<u16>);\n", Some((3, IMPL_U16)), Some((3, IMPL_U16))),
+        ("struct I<T, U>(T, U);\nimpl<T: Clone> Clone for I<T, u8> { fn clone(&self) -> Self { I(self.0.clone(), self.1) } }\n#[derive(Clone)] struct O<T>(I<T, u8>);\n#[derive(Clone)] struct P<T>(I<T, u16>);\n", Some((4, IMPL_U16B)), Some((4, IMPL_U16B))),
+        ("struct I<T>(T);\n#[derive(PartialEq)] struct O<T>(I<T>);\n", Some((2, E0369)), Some((2, E0369))),
+        ("struct I<T>(T);\n#[derive(Debug)] struct O<T>(I<T>);\n", Some((2, DEBUG)), Some((2, DEBUG))),
+        ("struct I<T>(T);\nimpl<T: Copy> Clone for I<T> { fn clone(&self) -> Self { I(self.0) } }\n#[derive(Clone)] struct O<T>(I<T>);\n", Some((3, COPY)), Some((3, COPY))),
+        ("struct I<T>(T);\nimpl<T: Copy> std::fmt::Debug for I<T> { fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\n#[derive(Debug)] struct O<T>(I<T>);\n", Some((3, COPY)), Some((3, COPY))),
+        ("struct I<T>(T);\nimpl<T> Clone for I<T> where T: Copy { fn clone(&self) -> Self { I(self.0) } }\n#[derive(Clone)] struct O<T>(I<T>);\n", Some((3, COPY)), Some((3, COPY))),
+        ("struct I<T>(T);\nimpl<T: Copy> PartialEq for I<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(PartialEq)] struct O<T>(I<T>);\n", Some((3, E0369)), Some((3, E0369))),
+        ("struct I<T>(T);\nimpl<T: Ord> PartialOrd for I<T> { fn partial_cmp(&self, _: &Self) -> Option<std::cmp::Ordering> { None } }\nimpl<T: Ord> PartialEq for I<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(PartialEq, PartialOrd)] struct O<T>(I<T>);\n", Some((4, E0369)), Some((4, E0369))),
+        ("struct I<T>(T);\nimpl<T: Eq> PartialEq for I<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(PartialEq, Eq)] struct O<T>(I<T>);\n", Some((3, E0369)), Some((3, E0369))),
+        ("#[derive(Clone, Eq)]\npub struct Struct<T>(T);\nimpl<T: Clone, U> PartialEq<U> for Struct<T> where U: Into<Struct<T>> + Clone {\n    fn eq(&self, _other: &U) -> bool { todo!() }\n}\n", Some((2, CLONE)), Some((2, CLONE))),
+        ("#[derive(Eq)] struct S<T>(T);\n", Some((1, COMPARE)), Some((1, COMPARE))),
+        ("#[derive(PartialOrd)] struct S<T>(T);\n", Some((1, COMPARE)), Some((1, COMPARE))),
+        ("#[derive(PartialEq, Eq)] struct S<T>(T);\nstruct I<T>(T);\nimpl<T: Copy> PartialEq for I<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(Eq)] struct O<T>(T);\nimpl<T: Copy> PartialEq for O<T> { fn eq(&self, _: &Self) -> bool { true } }\n", Some((4, COPY)), Some((4, COPY))),
+        ("#[derive(PartialEq, PartialOrd, Eq, Ord)] struct S<T>(T);\n#[derive(PartialOrd)] struct O<T>(T);\nimpl<T: Ord> PartialEq for O<T> { fn eq(&self, _: &Self) -> bool { true } }\n", Some((2, ORD)), Some((2, ORD))),
+        ("#[derive(Ord, Eq, PartialEq)] struct O<T>(T);\nimpl<T: Ord + Copy> PartialOrd for O<T> { fn partial_cmp(&self, _: &Self) -> Option<std::cmp::Ordering> { None } }\n", Some((1, COPY)), Some((1, COPY))),
+        ("#[derive(PartialEq, PartialOrd, Ord)]\nstruct S;\n", Some((2, EQ)), Some((2, EQ))),
+        ("#[derive(PartialEq, Eq, Ord)]\nstruct O;\n", Some((2, COMPARE)), Some((2, COMPARE))),
+        ("#[derive(Copy)]\nstruct C;\n", Some((2, CLONE_OF)), Some((2, CLONE_OF))),
+        ("#[derive(Copy)]\nstruct D<T>(T);\n", Some((2, CLONE_OF)), Some((2, CLONE_OF))),
+        ("#[derive(Eq)]\nstruct N;\n", Some((2, COMPARE)), Some((2, COMPARE))),
+        ("#[derive(Eq)]\nenum N { A }\nimpl PartialEq<u8> for N { fn eq(&self, _: &u8) -> bool { true } }\n", Some((2, COMPARE)), Some((2, COMPARE))),
+        ("#[derive(Copy, Clone)]\n#[derive(Copy, Clone)]\nenum E {}\n", Some((2, CONFLICT)), Some((2, CONFLICT))),
+        ("#[derive(Clone)]\nstruct S;\nimpl Clone for S { fn clone(&self) -> Self { S } }\n", Some((1, CONFLICT)), Some((1, CONFLICT))),
+        ("#[derive(Debug, Debug)]\nstruct S;\n", Some((1, CONFLICT)), Some((1, CONFLICT))),
+        ("#[derive(PartialEq)]\n#[derive(Eq, PartialEq)]\nstruct S<T>(T);\n", Some((2, CONFLICT)), Some((2, CONFLICT))),
+        ("#[derive(Clone)]\nstruct S<T>(T);\nimpl<T: Copy> Clone for S<T> { fn clone(&self) -> Self { loop {} } }\n", Some((1, CONFLICT)), Some((1, CONFLICT))),
+        ("#[derive(Clone)]\nstruct S<T>(T);\nimpl<T> Clone for S<T> where T: Copy { fn clone(&self) -> Self { loop {} } }\n", Some((1, CONFLICT)), Some((1, CONFLICT))),
+    ]);
+}
+
+#[test]
+fn part138_impl_and_derive_obligations_that_hold() {
+    // (a callable definition: a parameter bounded by a callable trait, a where clause on it or on Self, a trait of the
+    // program's with a callable supertrait, a fn pointer, a higher-ranked bound, FnMut for FnOnce; derives whose
+    // fields' impls are met by the derive's bounds and the declared ones (`struct O<T: Copy>`), a derive on the field's
+    // type, a comparison for any right-hand side (`impl<U> PartialEq<U>`), impls in fn bodies, macros and modules, an
+    // alias's impl, derives by paths, in cfg_attr and on unions; a derive with an impl for an instance the derive's
+    // impl is not for, or of another trait, or of a comparison with another right-hand side. As rustc 1.97)
+    part118_cases(&[
+        ("trait Tr { type A: Fn() -> u32; }\nimpl<T> Tr for T where T: Fn() -> u32 { type A = T; }\n", None, None),
+        ("trait Tr { type A: Fn() -> u32; }\nimpl<T> Tr for T where Self: Fn() -> u32 { type A = Self; }\n", None, None),
+        ("trait Call: Fn() -> u32 {}\ntrait Tr { type A: Fn() -> u32; }\nimpl<T: Call> Tr for T { type A = T; }\n", None, None),
+        ("trait Tr { type A: Fn(); }\nimpl Tr for u8 { type A = fn(); }\n", None, None),
+        ("trait Tr { type A<'a>: Fn(&'a u8); }\nimpl<T: for<'x> Fn(&'x u8)> Tr for T { type A<'a> = T; }\n", None, None),
+        ("trait Tr { type A: FnOnce() -> u8; }\nimpl<F: FnMut() -> u8> Tr for F { type A = F; }\n", None, None),
+        ("trait Tr { type A: Fn() -> u8; }\nstruct W<T>(T);\nimpl<T> Tr for W<T> where T: Fn() -> u8 { type A = T; }\n", None, None),
+        ("struct I<T>(T);\nimpl<T: Clone> Clone for I<T> { fn clone(&self) -> Self { I(self.0.clone()) } }\n#[derive(Clone)] struct O<T>(I<T>);\n", None, None),
+        ("struct I<T>(T);\nimpl<T> std::fmt::Debug for I<T> where T: std::fmt::Debug { fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\n#[derive(Debug)] struct O<T> { a: I<T>, b: Vec<T> }\n", None, None),
+        ("#[derive(Clone)] struct I<T>(T);\n#[derive(Clone)] enum O<T> { A(I<T>), B(I<u8>) }\n", None, None),
+        ("struct I<T>(T);\nimpl Clone for I<u8> { fn clone(&self) -> Self { I(0) } }\n#[derive(Clone)] struct O(I<u8>);\n", None, None),
+        ("struct I<T>(T);\nimpl<T: Copy> Clone for I<T> { fn clone(&self) -> Self { I(self.0) } }\n#[derive(Clone)] struct O<T: Copy>(I<T>);\n", None, None),
+        ("struct I<T>(T);\nimpl<T: Clone> Clone for I<T> { fn clone(&self) -> Self { I(self.0.clone()) } }\n#[derive(Clone)] enum O<T> { A, B(u8, I<T>) }\n#[derive(Clone)] struct P<T> { x: Option<I<T>>, y: (I<T>, u8) }\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord)] struct S<T>(T);\n#[derive(Eq, PartialEq)] struct O<T: Copy>(T);\n#[derive(Eq)] struct P<T>(T);\nimpl<T: PartialEq> PartialEq for P<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(Eq)] struct Q<T>(T);\nimpl<U, T: Eq> PartialEq<U> for Q<T> { fn eq(&self, _: &U) -> bool { true } }\n#[derive(Eq)] struct R<T>(T);\nimpl<T: Eq> PartialEq<u8> for R<T> { fn eq(&self, _: &u8) -> bool { true } }\nimpl<T: Eq> PartialEq for R<T> { fn eq(&self, _: &Self) -> bool { true } }\n", None, None),
+        ("#[derive(Eq)]\nstruct N;\nimpl PartialEq for N { fn eq(&self, _: &Self) -> bool { true } }\n", None, None),
+        ("#[derive(Eq)] struct N;\nfn f() { impl PartialEq for N { fn eq(&self, _: &Self) -> bool { true } } }\n", None, None),
+        ("#[derive(Eq)] struct N;\nmacro_rules! peq { ($t:ty) => { impl PartialEq for $t { fn eq(&self, _: &Self) -> bool { true } } } }\npeq!(N);\n", None, None),
+        ("#[derive(Eq)] struct N;\nmod m { impl PartialEq for super::N { fn eq(&self, _: &Self) -> bool { true } } }\n", None, None),
+        ("mod m { #[derive(Eq, Copy)] pub struct N; }\nimpl PartialEq for m::N { fn eq(&self, _: &Self) -> bool { true } }\nimpl Clone for m::N { fn clone(&self) -> Self { *self } }\n", None, None),
+        ("#[derive(std::cmp::Eq, core::cmp::PartialEq, std::marker::Copy, Clone, std::cmp::PartialOrd, Ord)] struct N;\n#[derive(Eq)]\n#[derive(PartialEq)]\nstruct M<T>(T);\n", None, None),
+        ("#[cfg_attr(all(), derive(PartialEq))]\n#[derive(Eq)]\nstruct N;\n", None, None),
+        ("#[derive(Eq)] enum N { A }\ntype A = N;\nimpl PartialEq for A { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(Clone, Copy)] union U { a: u8, b: u16 }\n#[derive(Copy)] union V { a: u8 }\nimpl Clone for V { fn clone(&self) -> Self { *self } }\n", None, None),
+        ("#[derive(Clone)] struct I<T>(T);\n#[derive(Clone)] struct O<T>(Box<I<T>>, Vec<I<T>>, Option<I<T>>, [I<T>; 2], (I<T>,));\n#[derive(Debug)] struct Q<T>(std::marker::PhantomData<T>);\n#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)] struct R<T>(I2<T>);\n#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)] struct I2<T>(T);\n", None, None),
+        ("#[derive(Copy)] struct D<T>(T);\nimpl<T: Clone> Clone for D<T> { fn clone(&self) -> Self { D(self.0.clone()) } }\n#[derive(Copy)] struct E<T>(T);\nimpl<T> Clone for E<T> where T: Copy { fn clone(&self) -> Self { *self } }\n#[derive(Eq)] struct G<T: Clone>(T);\nimpl<T: Clone + PartialEq> PartialEq for G<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(Eq)] struct H<T>(T) where T: Copy;\nimpl<T: Copy> PartialEq for H<T> { fn eq(&self, _: &Self) -> bool { true } }\n", None, None),
+        ("#[derive(Clone)]\nstruct S<T>(T);\nstruct N;\nimpl Clone for S<N> { fn clone(&self) -> Self { loop {} } }\n#[derive(Debug)]\nstruct D;\nimpl Clone for D { fn clone(&self) -> Self { D } }\n#[derive(Clone, PartialEq)]\nstruct P;\nimpl PartialEq<u8> for P { fn eq(&self, _: &u8) -> bool { true } }\n", None, None),
+    ]);
+}

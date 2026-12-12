@@ -296,10 +296,7 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
                 kind = TokKind::Lifetime;
             }
         } else if c.is_ascii_digit() {
-            let hex = src[i..].starts_with("0x") || src[i..].starts_with("0b") || src[i..].starts_with("0o");
-            // (by the tokens already out, not the raw text: a comment ending in `.` before the literal is not a dot)
-            let is_dot = |t: Option<&Tok>| t.is_some_and(|t| t.kind == TokKind::Punct && t.text == ".");
-            let after_dot = is_dot(out.last()) && !(out.len() >= 2 && is_dot(out.get(out.len() - 2)) && out[out.len() - 2].joint);
+            let hex = c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'b' | b'o'));
             while i < b.len() {
                 let d = b[i];
                 if d.is_ascii_alphanumeric() || d == b'_' {
@@ -314,10 +311,16 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
                         i += 1;
                     // (nor a tuple index's, `self . 0. add (..)` as a macro's `self.0.$method(..)` is written out
                     // (ordered-float): the field, then the method)
-                    } else if n != b'.' && !(n == b'_' || n.is_ascii_alphabetic()) && !after_dot {
-                        i += 1;
-                        break;
                     } else {
+                        if n != b'.' && !(n == b'_' || n.is_ascii_alphabetic()) {
+                            // A tuple index can follow a dot, but a range ends in two joined dots.
+                            let is_dot = |t: &Tok| t.kind == TokKind::Punct && t.text == ".";
+                            let after_dot = out.last().is_some_and(is_dot)
+                                && !(out.len() >= 2 && is_dot(&out[out.len() - 2]) && out[out.len() - 2].joint);
+                            if !after_dot {
+                                i += 1;
+                            }
+                        }
                         break;
                     }
                 } else {

@@ -444,6 +444,15 @@ pub struct RSigSyn {
     pub ret_proj: Vec<Vec<u8>>,
 }
 
+impl RSigSyn {
+    /// A declared bound names lifetime c (`'a: 'b`, `T: 'a`), which makes it early-bound; not one that the
+    /// well-formedness of a projection's self type implies (`#wf` in derived), which a late-bound one may be in
+    pub fn bounds_lifetime(&self, c: u8) -> bool {
+        let implied = |a: u8, b: u8| self.derived.iter().any(|d| d.0 == "#wf" && d.1 == a && d.2 == b);
+        self.outlives.iter().any(|&(a, b)| (a == c || b == c) && !implied(a, b)) || self.ty_outlives.iter().any(|x| x.1 == c)
+    }
+}
+
 /// The regions of an impl header of a trait, as a trait obligation selecting the impl relates them to its goal's
 /// (the head: its self type and its trait's arguments; the where clause's outlives). Codes are of `lts`; an elided
 /// region of the header is one of its own (a fresh one), a region a fn pointer type binds is R_BOUND
@@ -614,6 +623,10 @@ pub struct Summary {
     /// An impl's constants whose types name its lifetimes (`impl<'a> Foo<'a> { const C: &'a u32 }`): the region codes of
     /// the type against the impl's lifetimes (a use instantiates them with those its path writes: `<Foo<'a>>::C`)
     pub const_regions: Vec<(String, Vec<u8>)>,
+    /// A trait's associated constant, or a trait impl's: the region slots of its type, against the trait's or the
+    /// impl's lifetimes (an impl's `Self` the self type's slots; an elided region is 'static), for the impl's against
+    /// the trait's (Program::check_associated_constant_types). None where a slot is not followed
+    pub const_slots: Option<Box<Vec<u8>>>,
     /// An impl's associated types whose values name its lifetimes (`impl<'a> Foo for &'a () { type Out = &'a u32; }`,
     /// `type Out = &'static u32`): by the index in assocs, the region codes of the value against the impl's lifetimes
     /// (a projection written in a body instantiates them with those its self type writes: `<&'static () as Foo>::Out`)
