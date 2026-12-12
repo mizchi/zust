@@ -11404,7 +11404,7 @@ impl Program {
 
     /// Parse an associated constant in the context of its declaring implementation.
     pub fn const_initializer(&self, name: &str, text: &str) -> R<crate::parse::Expr> {
-        if !text.contains("Self") {
+        if !name.as_bytes().contains(&b':') || !text.contains("Self") {
             return crate::parse::parse_expr(text);
         }
         // (`Self` as a type argument in an associated const of a type without parameters, `impl Group { const WIDTH:

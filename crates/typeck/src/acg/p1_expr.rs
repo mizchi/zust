@@ -3361,14 +3361,14 @@ impl Cx<'_> {
                         Some(c) if !matches!(c, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && !has_hole(self.prog, c) => self.promote_blocked_at(x, c, depth + 1, in_const),
                         _ => true,
                     },
-                    i if of_static(Some(i)) => false,
-                    Ty::Slice(element) if let Some(ci) = self.const_of(x)
-                        && let array @ Ty::Array(actual, _) = self.prog.consts[ci as usize].ty
-                        && actual == element =>
-                    {
-                        self.promote_blocked_at(x, array, depth + 1, in_const)
+                    Ty::Slice(element) if matches!(x, Expr::Path(..)) => {
+                        if of_static(Some(*i)) { return false; }
+                        let target = self.const_of(x).map(|ci| self.prog.consts[ci as usize].ty)
+                            .filter(|ty| matches!(*ty, Ty::Array(actual, _) if actual == element))
+                            .unwrap_or(*i);
+                        self.promote_blocked_at(x, target, depth + 1, in_const)
                     }
-                    i => self.promote_blocked_at(x, i, depth + 1, in_const),
+                    i => !of_static(Some(i)) && self.promote_blocked_at(x, i, depth + 1, in_const),
                 }
             }
             (Expr::Ref(..), _) => true,
