@@ -1333,12 +1333,21 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     None => sd.fields.clone(),
                 }
             };
-            let tag_bytes = sd.tag.bits() / 8;
+            let write_tag = |value: &mut DataVal, variant: usize| {
+                let discr = sd.variants[variant].discr;
+                if sd.nullable_fn_pointer {
+                    if discr == 0 {
+                        put_int(value, off, prog.size_align(Ty::Usize).0, 0);
+                    }
+                } else {
+                    put_int(value, off, sd.tag.bits() / 8, discr as i128);
+                }
+            };
             match e {
                 Expr::Struct(p, fvs, rest) => {
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
                     if let Some(vi) = vi {
-                        put_int(v, off, tag_bytes, sd.variants[vi].discr as i128);
+                        write_tag(v, vi);
                     }
                     let fs = fields_of(vi);
                     for (name, x) in fvs {
@@ -1448,7 +1457,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         }
                     }
                     if let Some(vi) = vi {
-                        put_int(v, off, tag_bytes, sd.variants[vi].discr as i128);
+                        write_tag(v, vi);
                     }
                     // (a prelude const fn whose arguments are not its type's fields in order (`LazyLock::new(f)`): its
                     // body, inlined, when they cannot be its fields)
@@ -1468,7 +1477,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 }
                 Expr::Path(None, p) if sd.is_enum => {
                     let vi = vi_of(p)?;
-                    put_int(v, off, tag_bytes, sd.variants[vi].discr as i128);
+                    write_tag(v, vi);
                     Ok(())
                 }
                 // A unit struct (`static K: Key = Key;`): no contents

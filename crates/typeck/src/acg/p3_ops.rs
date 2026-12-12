@@ -1547,10 +1547,9 @@ impl Cx<'_> {
                     return Ok(res);
                 }
                 // enum: the tags are equal, and so are that variant's fields
-                let (tag, variants) = (sd.tag, sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect::<Vec<_>>());
-                let ct = clif_ty(tag).unwrap();
-                let ta = self.b.ins().load(ct, mf(), a, 0);
-                let tb = self.b.ins().load(ct, mf(), b, 0);
+                let variants = sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect::<Vec<_>>();
+                let ta = self.load_tag(a, 0, sid);
+                let tb = self.load_tag(b, 0, sid);
                 let tag_eq = self.b.ins().icmp(IntCC::Equal, ta, tb);
                 // If the fields are all numbers, compare all variants without branching (safe to read)
                 let plain = variants
@@ -2187,9 +2186,8 @@ impl Cx<'_> {
             Some(d) if t == self.ret => d,
             _ => self.temp_fresh(t),
         };
-        let fields = if let Some(variant) = variant {
-            let tv = self.b.ins().iconst(clif_ty(def.tag).unwrap(), variant.discr);
-            self.b.ins().store(mf(), tv, a, 0);
+        let fields = if let Some((vi, variant)) = vi.zip(variant) {
+            self.store_tag(a, inst, vi);
             &variant.fields
         } else {
             &def.fields

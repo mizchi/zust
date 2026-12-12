@@ -2576,11 +2576,29 @@ impl Cx<'_> {
         self.b.switch_to_block(ok);
     }
 
-    pub(crate) fn store_tag(&mut self, a: Value, inst: u32, vi: usize) {
+    pub(crate) fn load_tag(&mut self, addr: Value, offset: i32, inst: u32) -> Value {
         let sd = &self.prog.structs[inst as usize];
-        let (tag, discr) = (sd.tag, sd.variants[vi].discr);
-        let tv = self.b.ins().iconst(clif_ty(tag).unwrap(), discr);
-        self.b.ins().store(mf(), tv, a, 0);
+        if sd.nullable_fn_pointer {
+            let pointer = self.b.ins().load(PTR, mf(), addr, offset);
+            return self.b.ins().icmp_imm(IntCC::NotEqual, pointer, 0);
+        }
+        self.b.ins().load(clif_ty(sd.tag).unwrap(), mf(), addr, offset)
+    }
+
+    pub(crate) fn store_tag(&mut self, addr: Value, inst: u32, vi: usize) {
+        let sd = &self.prog.structs[inst as usize];
+        let discr = sd.variants[vi].discr;
+        let tag = if sd.nullable_fn_pointer {
+            // The Some payload is the function pointer itself.
+            if discr != 0 {
+                return;
+            }
+            PTR
+        } else {
+            clif_ty(sd.tag).unwrap()
+        };
+        let value = self.b.ins().iconst(tag, discr);
+        self.b.ins().store(mf(), value, addr, 0);
     }
 
     /// Context for a conversion or a generic function item under `?`.
@@ -3261,7 +3279,7 @@ impl Cx<'_> {
                 (Some(a), Ty::Ref(_, Ty::Struct(sid))) if self.prog.structs[*sid as usize].is_enum => {
                     let tag = self.prog.structs[*sid as usize].tag;
                     let ct = clif_ty(tag).unwrap();
-                    let x = self.b.ins().load(ct, mf(), a, 0);
+                    let x = self.load_tag(a, 0, *sid);
                     if ct == types::I64 {
                         x
                     } else if tag.signed() {
