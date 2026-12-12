@@ -9215,6 +9215,43 @@ fn map_entries_keep_the_map_borrowed() {
 }
 
 #[test]
+fn callable_blanket_impl_fills_unwritten_closure_inputs() {
+    let source = r#"
+struct Uri;
+struct Request;
+trait Resolve {
+    fn resolve(&self, uri: &Uri) -> Result<u32, String>;
+}
+
+impl<F, E> Resolve for F
+where
+    F: Fn(&Uri) -> Result<u32, E>,
+    E: Into<String>,
+{
+    fn resolve(&self, uri: &Uri) -> Result<u32, String> {
+        self(uri).map_err(Into::into)
+    }
+}
+
+impl Request {
+    fn resolved(self, resolver: impl Resolve + 'static + Sync + Send) -> u32 {
+        resolver.resolve(&Uri).unwrap()
+    }
+
+    fn with_override(self, override_value: u32) -> u32 {
+        self.resolved(move |_: &_| Ok::<u32, String>(override_value))
+    }
+}
+
+fn main() {
+    assert_eq!(Request.with_override(42), 42);
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn impl_types_use_associated_equalities_to_constrain_parameters() {
     let checked = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let input = checked("trait Marker {}\nimpl<F, T> Marker for F where F: Fn(T) {}\nfn main() {}\n");
