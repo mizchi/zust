@@ -8015,7 +8015,8 @@ impl Cx<'_> {
                     if m && !n {
                         return None;
                     }
-                    (want, got) = (*inner, *g);
+                    want = *inner;
+                    got = *g;
                 }
                 // (a reference argument derefs to the parameter's: `Vec::f(&&v)` for `&self`)
                 while by_ref && let Ty::Ref(_, g) = got {
