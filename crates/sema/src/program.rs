@@ -1594,11 +1594,11 @@ fn bound_projection_owner(
 
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
 fn qualify_bound_projections(
-    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>,
+    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>, depth: u32,
 ) {
     match ty {
         TySyn::Assoc(base, name) => {
-            qualify_bound_projections(p, base, generics, names, self_ty);
+            qualify_bound_projections(p, base, generics, names, self_ty, depth);
             if let TySyn::Named(param) = &**base
                 && param != "Self" && names.contains(name)
                 && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
@@ -1613,6 +1613,18 @@ fn qualify_bound_projections(
                 }
                 if owners.len() == 1 && let Some((tr, args)) = owners.pop() {
                     if !args.is_empty() && p.targ_traits.contains(&tr) {
+                        let mut args = args;
+                        // (an inherited argument's own projections keep their traits too: `C::Item` from
+                        // `trait Child: ItemOwner + Consumer<Self::Item>`)
+                        if depth < 4 {
+                            for argument in &mut args {
+                                let mut nested = FxSet::default();
+                                param_projection_names(argument, &mut nested);
+                                if !nested.is_empty() {
+                                    qualify_bound_projections(p, argument, generics, &nested, self_ty, depth + 1);
+                                }
+                            }
+                        }
                         let args = if let Some(self_ty) = self_ty {
                             let name = ["Self".to_string()];
                             args.iter().map(|argument| subst_names_syn(argument, &name, std::slice::from_ref(self_ty), 0)).collect()
@@ -1629,16 +1641,35 @@ fn qualify_bound_projections(
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
-            qualify_bound_projections(p, inner, generics, names, self_ty);
+            qualify_bound_projections(p, inner, generics, names, self_ty, depth);
         }
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for ty in args {
-                qualify_bound_projections(p, ty, generics, names, self_ty);
+                qualify_bound_projections(p, ty, generics, names, self_ty, depth);
             }
         }
         _ => {}
     }
 }
+/// The names of the projections of parameters in ty (`C::Item`: Item).
+fn param_projection_names(ty: &TySyn, names: &mut FxSet<String>) {
+    match ty {
+        TySyn::Assoc(base, name) => {
+            if matches!(&**base, TySyn::Named(param) if param != "Self") {
+                names.insert(name.clone());
+            }
+            param_projection_names(base, names);
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => param_projection_names(inner, names),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+            for ty in args {
+                param_projection_names(ty, names);
+            }
+        }
+        _ => {}
+    }
+}
+
 
 /// Substitute the associated type's type and const parameters.
 fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
@@ -4010,7 +4041,7 @@ impl Program {
                 for (index, assoc) in summary.assocs.iter().enumerate() {
                     if has_bound_projection(&assoc.value, &associated_projection_names) {
                         let mut value = assoc.value.clone();
-                        qualify_bound_projections(&p, &mut value, generics, &associated_projection_names, Some(&assoc.self_ty));
+                        qualify_bound_projections(&p, &mut value, generics, &associated_projection_names, Some(&assoc.self_ty), 0);
                         qualified.push((ii, index, value));
                     }
                 }
@@ -4689,7 +4720,7 @@ impl Program {
                     }
                     if bound_projections {
                         for ty in c.params.iter_mut().chain([&mut c.ret]).chain(&mut c.self_ty) {
-                            qualify_bound_projections(&p, ty, &ss.generics, &bound_projection_names, ss.self_ty.as_ref());
+                            qualify_bound_projections(&p, ty, &ss.generics, &bound_projection_names, ss.self_ty.as_ref(), 0);
                         }
                     }
                     ss_own = c;

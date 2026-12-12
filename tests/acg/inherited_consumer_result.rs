@@ -101,6 +101,68 @@ fn pick_first<C: Pick<u8>>(c: C) -> C::Out {
     c.pick()
 }
 
+fn pick_with<A, C: Pick<A>>(c: C, _: A) -> C::Out {
+    c.pick()
+}
+
+trait Spread<A> {
+    type Out;
+    fn spread(self) -> Self::Out;
+}
+
+impl<T: Copy, A, const N: usize> Spread<A> for [T; N] {
+    type Out = (T, [u8; N]);
+
+    fn spread(self) -> Self::Out {
+        (self[0], [0; N])
+    }
+}
+
+fn spread<C: Spread<u8>>(c: C) -> C::Out {
+    c.spread()
+}
+
+// An inherited argument's own projection keeps its trait.
+trait ItemSource {
+    type Item;
+    fn item(&self) -> Self::Item;
+}
+
+trait Labelled {
+    type Item;
+}
+
+trait Feeder: ItemSource + Consumer<Self::Item> {}
+
+struct Feed;
+
+impl Labelled for Feed {
+    type Item = bool;
+}
+
+impl ItemSource for Feed {
+    type Item = u32;
+
+    fn item(&self) -> u32 {
+        7
+    }
+}
+
+impl<A> Consumer<A> for Feed {
+    type Result = A;
+
+    fn consume(self, item: A) -> A {
+        item
+    }
+}
+
+impl Feeder for Feed {}
+
+fn feed<C: Feeder>(c: C) -> C::Result {
+    let item = c.item();
+    c.consume(item)
+}
+
 fn main() {
     let got: u32 = collect(One(3u8));
     assert_eq!(got, 0);
@@ -110,4 +172,11 @@ fn main() {
     assert_eq!(both, 0);
     let wide: u64 = pick_first([4_000_000_000_000]);
     assert_eq!(wide, 4_000_000_000_000);
+    let open: u64 = pick_with([4_000_000_000_000], 0);
+    assert_eq!(open, 4_000_000_000_000);
+    let (first, lengths) = spread([5, 6, 7]);
+    let first: u64 = first;
+    assert_eq!((first, lengths.len()), (5, 3));
+    let fed: u32 = feed(Feed);
+    assert_eq!(fed, 7);
 }

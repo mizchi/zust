@@ -1036,13 +1036,21 @@ impl<'p> Solver<'p> {
                 if defs.next().is_some() {
                     return None;
                 }
-                let Ty::Array(Ty::Param(slot), _) = def.self_ty else { return None };
+                let Ty::Array(Ty::Param(slot), written_length) = def.self_ty else { return None };
                 let written = def.trait_args.as_deref()?;
                 let mut solution = vec![None; def.ngen];
                 if written.len() != trait_args.len()
                     || !written.iter().zip(trait_args).all(|(&pattern, &arg)| crate::traits::mtch(prog, pattern, arg, &mut solution, false, 0))
                 {
                     return None;
+                }
+                // (the impl's length parameter is the receiver's length, `[T; N]` of a `[_; 3]`)
+                if written_length >= crate::types::CONST_LEN_BASE {
+                    let length = Ty::Array(crate::types::intern(Ty::Unit), length);
+                    match solution.get_mut((written_length - crate::types::CONST_LEN_BASE) as usize)? {
+                        Some(bound) if *bound != length => return None,
+                        bound => *bound = Some(length),
+                    }
                 }
                 let mut pv: Vec<Option<u32>> = solution.into_iter().map(|ty| ty.map(|ty| self.known(ty))).collect();
                 match pv.get_mut(*slot as usize)? {
@@ -1083,11 +1091,20 @@ impl<'p> Solver<'p> {
                 {
                     let vars = self.adt_vars_of(st, l);
                     let (&receiver, args) = vars.split_first()?;
-                    let args = args.iter().map(|&arg| {
+                    let member = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
+                    let Some(args) = args.iter().map(|&arg| {
                         if !self.known_in_full(arg, 0) { return None; }
                         self.resolve(arg)
-                    }).collect::<Option<Vec<_>>>()?;
-                    let member = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
+                    }).collect::<Option<Vec<_>>>() else {
+                        // (an open array with trait arguments still open, `pick([4_000_000_000_000], 0)`: the one
+                        // array impl of the trait gives the element, as an unqualified projection does)
+                        let root = self.find(receiver);
+                        if matches!(self.shape[root as usize], Some(Shape::Arr(..))) && !self.known_in_full(receiver, 0) {
+                            let qualified = format!("{}{tr}:{member}", crate::ast_types::TRAIT_ASSOC);
+                            return self.assoc_var_at(receiver, &qualified, depth + 1);
+                        }
+                        return None;
+                    };
                     return self.projection_var(receiver, tr, &args, member);
                 }
                 let qualified = name;
