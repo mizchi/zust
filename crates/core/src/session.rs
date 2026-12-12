@@ -83,7 +83,8 @@ pub struct Analysis {
     /// First-line character offsets of the user items in the original source.
     item_cols: Vec<u32>,
     pub prog: Program,
-    numeric_from_scope_key: Option<Key>,
+    trait_import_scope_key: Option<Key>,
+    cache_numeric_from_scopes: bool,
     os_string_ext_scope_key: Option<Key>,
     must_use_key: Option<Key>,
     /// Bare variants whose resolution depends on an import, keyed by their resolved enum and layout.
@@ -1562,7 +1563,16 @@ impl Session {
                 !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             })
         });
-        let src0_toks = (self.ctx.map.inputs.is_empty() && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
+        // Projected record literals in a single-file build need the original module privacy.
+        // Search the expanded user source so that ordinary uses of Self as a type keep the fast path.
+        let standalone_privacy = self.ctx.standalone_path && self.ctx.map.inputs.len() == 1 && modules && {
+            let end = items[..user_src].last().map_or(0, |item| item.end);
+            src[..end].match_indices("Self").any(|(at, name)| {
+                crate::cfg::trim_trivia(&src[at + name.len()..end]).starts_with("::")
+            })
+        };
+        let src0_toks = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
+            && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
             .then(|| crate::lexer::tokenize(src0.as_bytes()));
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)
@@ -3310,13 +3320,37 @@ impl Session {
         } else {
             false
         };
-        if has_competing_numeric_from && !has_no_implicit_prelude {
-            prog.numeric_from_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &competing_traits);
-            if !prog.numeric_from_scopes.is_empty() {
-                prog.numeric_from_hoists.clone_from(&marks);
+        let disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
+        let mut imported_traits: Vec<_> = prog.scalar_extension_traits().collect();
+        if disambiguate_numeric_from {
+            imported_traits.extend(competing_traits);
+        }
+        let mut deferred_trait_import_key = None;
+        if !imported_traits.is_empty() {
+            imported_traits.sort_unstable();
+            imported_traits.dedup();
+            if disambiguate_numeric_from {
+                prog.trait_import_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &imported_traits);
+            } else {
+                // A program may import competing extension methods without calling one
+                // on a scalar. Hash the scope input here for caching and resolve it on demand.
+                let mut hash = KeyHasher::new();
+                hash.add(src0);
+                hash.add(&self.ctx.lib);
+                hash.add(&crates);
+                hash.add(&imported_traits);
+                deferred_trait_import_key = Some(hash.finish());
+                let traits = imported_traits.into_iter().map(str::to_owned).collect();
+                prog.defer_trait_imports(src0, self.ctx.lib.as_deref(), &crates, traits);
+            }
+            if deferred_trait_import_key.is_some() || !prog.trait_import_scopes.is_empty() {
+                prog.trait_import_hoists.clone_from(&marks);
+                if prog.has_scoped_scalar_methods() {
+                    prog.trait_import_item_cols.clone_from(&item_cols);
+                }
             }
         }
-        prog.disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
+        prog.disambiguate_numeric_from = disambiguate_numeric_from;
         let own = if own_lines == 0 {
             src0
         } else {
@@ -3364,7 +3398,7 @@ impl Session {
         if scoped_methods {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
-        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || scoped_methods || !prog.os_string_ext_scopes.is_empty() {
+        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || scoped_methods || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
@@ -3640,7 +3674,7 @@ impl Session {
         let user_end = items[..user].last().map_or(0, |it| it.end.min(src.len()));
         if src[..user_end].contains(".fmt") {
             prog.fmt_imports = fmt_imports(&src, &items[..user]);
-            if prog.fmt_imports & 3 == 3 {
+            if prog.fmt_imports & 3 != 0 {
                 prog.fmt_scopes = lexer::fmt_trait_scopes(src0, src0_toks.as_deref());
             }
         }
@@ -4543,11 +4577,15 @@ impl Session {
                 }
             }
         }
-        let numeric_from_scope_key = (has_no_implicit_prelude || !prog.numeric_from_scopes.is_empty()).then(|| {
+        let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()
+            || deferred_trait_import_key.is_some()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
-            hash.add(&prog.numeric_from_scopes);
-            hash.add(&prog.numeric_from_hoists);
+            hash.add(&prog.trait_import_scopes);
+            if let Some(deferred_key) = deferred_trait_import_key {
+                hash.add(&deferred_key);
+            }
+            hash.add(&prog.trait_import_hoists);
             hash.finish()
         });
         let os_string_ext_scope_key = (!prog.os_string_ext_scopes.is_empty()).then(|| {
@@ -4565,7 +4603,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -13642,6 +13680,19 @@ impl Session {
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        let scalar_scopes = a.prog.has_scoped_scalar_methods();
+        let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
+            if let Some(key) = a.trait_import_scope_key && item < pf {
+                let source = &a.src[a.items[item].start..a.items[item].end];
+                if a.cache_numeric_from_scopes && source.contains("from")
+                    || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
+                {
+                    h.add(&key);
+                    h.add(&a.items[item].line);
+                    h.add(&a.item_cols.get(item));
+                }
+            }
+        };
         // (the macro spans of the fn's own item, at offsets from its start (MacroSpans::range_key): the origins of its tokens,
         // which its parse reads (parse_fn_with_spans). Not the whole source's, whose offsets every edit that changes a
         // length before them moves: one edit of the crate's own code made every fn of a dependency with spans miss)
@@ -13649,13 +13700,7 @@ impl Session {
         let item_spans = || spans_of(ii);
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
-            if let Some(key) = a.numeric_from_scope_key && ii < pf
-                && a.src[a.items[ii].start..a.items[ii].end].contains("from")
-            {
-                h.add(&key);
-                h.add(&a.items[ii].line);
-                h.add(&a.item_cols.get(ii));
-            }
+            hash_lexical_imports(ii, h);
             if let Some(key) = a.os_string_ext_scope_key && ii < pf
                 && a.src[a.items[ii].start..a.items[ii].end].contains("into_vec")
             {
@@ -13863,6 +13908,9 @@ impl Session {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
                     hash_variant_imports(r as usize, h);
+                    if scalar_scopes {
+                        hash_lexical_imports(ri as usize, h);
+                    }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
                     // reads them, an edition among them, as the caller's own (item_spans))
                     if a.macro_spans_key != 0 {
@@ -13878,13 +13926,16 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
+                                if scalar_scopes {
+                                    hash_lexical_imports(ri2 as usize, h);
+                                }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
                                     h.add(&mask);
                                 }
@@ -18104,7 +18155,7 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.numeric_from_scope_key.is_none()
+        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
         {
             a.iface_fp
@@ -18112,7 +18163,7 @@ impl Session {
             let mut h = KeyHasher::new();
             h.add(&a.iface_fp);
             h.add(&a.prog.const_transmute_lints);
-            h.add(&a.numeric_from_scope_key);
+            h.add(&a.trait_import_scope_key);
             h.add(&a.os_string_ext_scope_key);
             h.add(&a.must_use_key);
             h.finish() as u64
