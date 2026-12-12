@@ -2370,7 +2370,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                         continue;
                     }
                 }
-                if *n != "Iterator" && ITER_NAMES.contains(n) && !method_call_at(bytes, a as usize, b as usize) && !after_path {
+                let iterator_call = || after_path
+                    || method_call_at(bytes, a as usize, b as usize)
+                    || bytes[..a as usize].trim_ascii_end().ends_with(b"::");
+                if *n != "Iterator" && ITER_NAMES.contains(n) && !iterator_call() {
                     continue;
                 }
                 // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
@@ -2408,7 +2411,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
                     names.push(VEC_FROM);
                 }
-                if *n == "bytes" && (after_path || method_call_at(bytes, a as usize, b as usize)) && !names.contains(&BYTES_CALL) {
+                if *n == "bytes" && iterator_call() && !names.contains(&BYTES_CALL) {
                     names.push(BYTES_CALL);
                 }
                 if !names.contains(n) {
