@@ -18623,6 +18623,28 @@ impl Program {
         self.self_method(sid, name).map(|id| self.inherent_overload_for(id, Ty::Struct(sid)))
     }
 
+    /// Select an overload at a single receiver step, checking trait visibility and ambiguity.
+    pub fn arbitrary_receiver_method(&self, method: u32, fits: impl Fn(u32) -> bool) -> Result<Option<u32>, ()> {
+        let Some(group) = self.overloads.get(&self.names[method as usize]) else {
+            return Ok(fits(method).then_some(method));
+        };
+        let hidden = self.hidden_traits(&self.method_trait_scopes, || self.method_named_traits(),
+            group.iter().map(|&id| self.sigs[id as usize].impl_trait.as_deref().unwrap_or("")));
+        let mut chosen = None;
+        let mut ambiguous = false;
+        for (i, &id) in group.iter().enumerate() {
+            if (i < 64 && hidden & (1 << i) != 0) || !fits(id) {
+                continue;
+            }
+            let Some(trait_name) = self.sigs[id as usize].impl_trait.as_deref() else {
+                return Ok(Some(id));
+            };
+            let (_, first_trait) = chosen.get_or_insert((id, trait_name));
+            ambiguous |= *first_trait != trait_name;
+        }
+        if ambiguous { Err(()) } else { Ok(chosen.map(|(id, _)| id)) }
+    }
+
     /// The size and alignment of t when its layout is final, for a constant's `size_of::<T>()`, which may be
     /// evaluated while the definitions are still being laid out (an array length in a field): a primitive or a
     /// pointer; a struct or enum the build has laid out; an instance of a laid-out definition whose arguments are known,

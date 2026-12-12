@@ -3926,26 +3926,35 @@ impl Cx<'_> {
         // (of this instance's impl, not another's of the same name: `S<u8>`'s pinned method is none of `S<u16>`'s. And
         // not where the call names a trait, `Ext::consume(&mut p, 2)`: that trait's method is the one called)
         let explicit = self.explicit_trait.as_ref().is_some_and(|(m, _)| *m == name);
-        let pin_target_by_value = !explicit && pin_base.is_some_and(|pin| {
-            let Ty::Struct(ps) = p0_ty else { return false };
-            let Some(&Ty::Ref(true, inner)) = prog.structs[ps as usize].args.first() else { return false };
-            let Ty::Struct(ts) = *inner else { return false };
-            let fits = |c: u32| {
-                let sg = &prog.sigs[c as usize];
-                sg.self_ty.is_none_or(|st| prog.match_ty(st, Ty::Struct(ts), &mut vec![None; sg.generics.len().max(1)]))
-            };
-            let own = || {
-                let id = prog.self_method_at(ts, &name, None)?;
-                if fits(id) {
-                    return Some(id);
-                }
-                prog.overloads.get(&prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits(c))
-            };
-            self.placeholder_method(ts, &name).or_else(own).is_some_and(|id| {
-                matches!(prog.sigs[id as usize].params.first(), Some(&Ty::Struct(s)) if prog.base_of(s) == pin
-                    && matches!(prog.structs[s as usize].args.first(), Some(Ty::Ref(true, _) | Ty::Param(_))))
-            })
+        let pin_target = pin_base.filter(|_| !explicit).and_then(|pin| {
+            let Ty::Struct(ps) = p0_ty else { return None };
+            let Some(&Ty::Ref(true, inner)) = prog.structs[ps as usize].args.first() else { return None };
+            match *inner {
+                Ty::Struct(ts) => Some((pin, ts)),
+                _ => None,
+            }
         });
+        let pin_target_method = if let Some((pin, ts)) = pin_target {
+            let pinned = |c: u32| {
+                let sg = &prog.sigs[c as usize];
+                let Some(&receiver @ Ty::Struct(s)) = sg.params.first() else { return false };
+                sg.has_self && prog.base_of(s) == pin
+                    && prog.match_ty_exact(receiver, p0_ty, &mut vec![None; sg.generics.len()])
+                    && self.self_fits(c, Ty::Struct(ts))
+            };
+            if let Some(id) = self.placeholder_method(ts, &name).filter(|&id| pinned(id)) {
+                Some((ts, Ok(id)))
+            } else if let Some(id) = prog.method(ts, &name) {
+                match prog.arbitrary_receiver_method(id, |c| pinned(c) && prog.impl_bounds_hold(c, Ty::Struct(ts))) {
+                    Ok(candidate) => candidate.map(|id| (ts, Ok(id))),
+                    Err(()) => Some((ts, Err(()))),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // A method with `self: Pin<&mut Self>` needs the original pin of its Self. Merely finding a method
         // on the Pin wrapper does not make `Pin<&mut Pin<P>>` a candidate for `Pin<&mut Vec<u8>>`.
         // (and a receiver that is no Pin takes no `self: Pin<&mut Self>` method: rustc's probe makes no pin of it, so
@@ -3960,6 +3969,12 @@ impl Cx<'_> {
             };
             match sig.params.first().copied() {
                 Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => {
+                    // The original Pin receiver step already checked concrete methods on this pointee.
+                    if sig.trait_of.is_none() && pin_target.is_some_and(|(_, target)| target == owner)
+                        && pin_target_method != Some((owner, Ok(id)))
+                    {
+                        return false;
+                    }
                     let mut types = vec![None; sig.generics.len()];
                     // A selected default on a concrete owner has that owner as Self.
                     // A declaration reached through a bound can dispatch to a reference impl.
@@ -3970,7 +3985,7 @@ impl Cx<'_> {
                     }
                     t == p0_ty || prog.match_ty_exact(t, p0_ty, &mut types)
                 }
-                Some(Ty::Ref(..)) => !pin_target_by_value,
+                Some(Ty::Ref(..)) => pin_target_method.is_none(),
                 _ => true,
             }
         };
@@ -4189,6 +4204,12 @@ impl Cx<'_> {
             // (its instance is not compiled: zustc check's last round follows closures only))
             if let Some(id) = self.placeholder_method(sid, &name) {
                 break (a, o, sid, id);
+            }
+            if let Some((target, method)) = pin_target_method && sid == target {
+                match method {
+                    Ok(id) => break (a, o, sid, id),
+                    Err(()) => return err(SP, format!("multiple applicable items in scope for `{name}` (E0034)")),
+                }
             }
             // (`C::baz(&w)` of a trait of the program's: its default when the impl of C does not override it, not an
             // inherent `baz` or another trait's)
