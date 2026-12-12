@@ -410,6 +410,8 @@ struct Inf<'p> {
     // binding over one is a path value, `obj.strip_prefix(dir)` std's Path::strip_prefix (cc))
     path_slice_vars: crate::fxhash::FxSet<u32>,
     path_to_owned_calls: Vec<u64>,
+    os_texts: crate::fxhash::FxMap<u32, crate::program::OsText>,
+    os_string_push_calls: Vec<(crate::parse::Pos, u64)>,
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
@@ -489,6 +491,7 @@ pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 /// 式の構文木のハッシュ → 型 (同じ形の式で型が違うものは None)。コード生成が複製した式の型を引くため
 #[derive(Clone, Default)]
 pub struct TextTypes {
+    pub os_string_push: Vec<(crate::parse::Pos, u64)>,
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
@@ -671,6 +674,8 @@ fn infer_block(
         path_vars: Default::default(),
         path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
+        os_texts: Default::default(),
+        os_string_push_calls: Vec::new(),
         box_try_into: vec![],
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
@@ -744,6 +749,13 @@ fn infer_block(
                 s.path_vars.insert(variable);
             } else if matches!(pat, Pat::Ident(_, _, _, None)) && s.written_path_slice_type(ty) {
                 s.path_slice_vars.insert(variable);
+            }
+        }
+    }
+    if prog.os_string_push.is_some() {
+        for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
+            if matches!(pat, Pat::Ident(..)) {
+                s.record_written_os_text(variable, ty);
             }
         }
     }
@@ -906,7 +918,12 @@ fn infer_block(
             margs.insert(i, v);
         }
     }
-    let texts = TextTypes { types: texts, path_to_owned: s.path_to_owned_calls, opaque_call_types: s.opaque_call_types };
+    let texts = TextTypes {
+        types: texts,
+        path_to_owned: s.path_to_owned_calls,
+        os_string_push: s.os_string_push_calls,
+        opaque_call_types: s.opaque_call_types,
+    };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
 
@@ -1477,6 +1494,7 @@ impl Inf<'_> {
     fn apply_with(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize, self_ty: Option<Ty>, pre: Vec<Option<u32>>) -> u32 {
         let result = self.s.apply_with(callee, args, skip, self_ty, pre);
         if let Some(id) = callee {
+            self.record_os_text_result(id, result);
             self.record_path_result(id, result);
         }
         result
@@ -1522,6 +1540,7 @@ impl Inf<'_> {
             self.bound_hints.push((id, pv.clone()));
         }
         self.late_bounds(id, pv);
+        self.record_os_text_result(id, r);
         r
     }
 
@@ -2355,6 +2374,9 @@ impl Inf<'_> {
                                 )
                             {
                                 self.path_vars.insert(v);
+                            }
+                            if self.prog.os_string_push.is_some() && let Some(ty) = ann_ty {
+                                self.record_written_os_text(v, ty);
                             }
                             self.scopes.last_mut().unwrap().push((n.clone(), v));
                         }
@@ -3599,6 +3621,7 @@ impl Inf<'_> {
                     {
                         self.path_vars.insert(target);
                     }
+                    self.propagate_os_text(v, target);
                     target
                 } else if op == "await" {
                     self.await_output(v, 0)
@@ -3624,6 +3647,7 @@ impl Inf<'_> {
                 if self.path_vars.contains(&v) {
                     self.path_vars.insert(reference);
                 }
+                self.propagate_os_text(v, reference);
                 reference
             }
             Expr::RawRef(m, x) => {
@@ -3749,7 +3773,13 @@ impl Inf<'_> {
                 self.known(Ty::Never)
             }
             Expr::Continue(..) => self.known(Ty::Never),
-            Expr::Call(f, args) => self.call(f, args, self.aggregate_var(e)),
+            Expr::Call(f, args) => {
+                let result = self.call(f, args, self.aggregate_var(e));
+                if self.prog.os_string_push.is_some() && self.os_string_constructor(f) {
+                    self.os_texts.insert(result, crate::program::OsText::Owned);
+                }
+                result
+            },
             Expr::Closure(..) => self.closure(e),
             Expr::MethodCall(recv, name, tf, args, sp) => {
                 // These integer inherent methods need the receiver's type before their arguments
@@ -3764,6 +3794,29 @@ impl Inf<'_> {
                         self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{integer}}` (E0689)")));
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
+                }
+                if let Some(push) = self.prog.os_string_push && self.named_trait.is_none() {
+                    use crate::program::OsText;
+                    if name == "push" && let [argument] = args.as_slice() {
+                        let receiver = self.expr(recv);
+                        if self.os_texts.get(&receiver) == Some(&OsText::Owned) {
+                            if self.no_record == 0 || self.pos_record > 0 {
+                                self.os_string_push_calls.push((sp.at, expr_hash(e)));
+                            }
+                            let value = self.expr(argument);
+                            return self.apply_helper(push, tf, vec![value]);
+                        }
+                        self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                    }
+                    if matches!(name.as_str(), "to_owned" | "clone") && tf.is_empty() && args.is_empty() {
+                        let receiver = self.expr(recv);
+                        self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                        if self.os_texts.get(&receiver).is_some_and(|kind| name == "to_owned" || *kind == OsText::Owned) {
+                            let result = self.method_call(recv, name, tf, args);
+                            self.os_texts.insert(result, OsText::Owned);
+                            return result;
+                        }
+                    }
                 }
                 if let Some(id) = self.prog.path_to_owned
                     && name == "to_owned" && tf.is_empty() && args.is_empty()
@@ -5584,6 +5637,39 @@ impl Inf<'_> {
     fn record_path_result(&mut self, id: u32, result: u32) {
         if self.prog.track_path_values && self.prog.path_returns.contains(&id) {
             self.path_vars.insert(result);
+        }
+    }
+
+    fn record_os_text_result(&mut self, id: u32, result: u32) {
+        if let Some(&kind) = self.prog.os_text_returns.get(&id) {
+            self.os_texts.insert(result, kind);
+        }
+    }
+
+    fn record_written_os_text(&mut self, variable: u32, ty: &PTy) {
+        if let Ok(ty) = crate::ast_types::tysyn(ty, None)
+            && let Some(kind) = self.prog.os_text_type(&ty)
+        {
+            self.os_texts.insert(variable, kind);
+        }
+    }
+
+    fn propagate_os_text(&mut self, from: u32, to: u32) {
+        if let Some(&kind) = self.os_texts.get(&from) {
+            self.os_texts.insert(to, kind);
+        }
+    }
+
+    fn os_string_constructor(&self, callee: &Expr) -> bool {
+        let Expr::Path(None, path) = callee else { return false };
+        let [owner @ .., method] = path.segs.as_slice() else { return false };
+        if !matches!(method.name.as_str(), "new" | "from" | "default" | "with_capacity") {
+            return false;
+        }
+        match owner {
+            [owner] => self.prog.os_text_type(&crate::types::TySyn::Named(owner.name.clone())) == Some(crate::program::OsText::Owned),
+            [std, ffi, owner] => std.name == "std" && ffi.name == "ffi" && owner.name == "OsString",
+            _ => false,
         }
     }
 
