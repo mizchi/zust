@@ -2109,13 +2109,6 @@ impl Cx<'_> {
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.vec_fields(sid).is_none()
         {
-            // Resolve a generic receiver from its written bound before probing the Deref target.
-            if matches!(receiver_ty, Ty::Ref(..)) && self.explicit_trait.is_none()
-                && let Some(call) = self.bound_method_call(recv, method, gargs, margs)
-            {
-                let call = self.keep_expr(call);
-                return self.expr(call, expected);
-            }
             // (and `to_owned` of a Clone struct, std's `impl<T: Clone> ToOwned for T` at the receiver's own step: the
             // struct, not its target's owned form, `source.to_owned()` of num-bigint's `BigDigits: Deref<Target = [u64]>`)
             let own_clone = || self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"))
@@ -2133,6 +2126,13 @@ impl Cx<'_> {
                 }
             };
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none_or(|id| !default_applies(id)) {
+                // Resolve a generic receiver from its bound before falling back to the Deref target.
+                if !self.env.params.is_empty() && matches!(receiver_ty, Ty::Ref(..)) && self.explicit_trait.is_none()
+                    && let Some(call) = self.bound_method_call(recv, method, gargs, margs)
+                {
+                    let call = self.keep_expr(call);
+                    return self.expr(call, expected);
+                }
                 // A trait method on a reference to the wrapper may match before Deref's target is reached.
                 if matches!(receiver_ty, Ty::Ref(..)) && let Some(result) = self.prim_trait_method(e, expected)? {
                     self.rg_took_call(e);
