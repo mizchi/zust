@@ -8996,7 +8996,7 @@ impl Cx<'_> {
             for _ in 0..8 {
                 let Ty::Struct(sid) = target else { break };
                 if self.prog.base_of(sid) == base {
-                    if let Some(trait_name) = self.fmt_trait_for_type(target, path.pos)?
+                    if let Some(trait_name) = self.fmt_trait_for_type(target, path.pos, false)?
                         && let Some(id) = self.trait_candidate_where(&format!("{}::<{trait_name}>::fmt", owner.name),
                             trait_name, |id| self.self_fits(id, target) && self.prog.impl_bounds_hold(id, target))
                     {
