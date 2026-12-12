@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-12 21:37 UTC on `83a2d0c`: 265 of 273 crates build (97.5% of their downloads); 88 errors in 11 packages.
+Survey of 2026-12-12 23:42 UTC on `40f4f4b`: 265 of 273 crates build (97.5% of their downloads); 80 errors in 11 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -32,7 +32,7 @@ Survey of 2026-12-12 21:37 UTC on `83a2d0c`: 265 of 273 crates build (97.5% of t
 | 9 | cannot return value referencing local variable `…` (E0515) | none yet | 0.1% | 0 |
 | 10 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.1% | 0 |
 | 11 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.1% | 0 |
-| 12 | cannot infer the type of this closure parameter; add a type annotation | none yet | 0.1% | 0 |
+| 12 | cannot borrow data in a `…` reference as mutable (E0596) | none yet | 0.1% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
