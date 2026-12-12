@@ -3382,6 +3382,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if need.contains("join") && need.contains("Cow") {
             need.extend(["__exr_join_cow", "__exr_clone", "__exr_join_cowstr"]);
         }
+        // (a `Cow<str>` the prelude made without the word `Cow` written, `[c"a".to_string_lossy()].join(",")`)
+        if need.contains("join") && need.contains("__CowStr") {
+            need.insert("__exr_join_cowstr");
+        }
         if need.contains("concat") {
             need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_clone", "extend_from_slice"]);
         }
