@@ -8630,12 +8630,12 @@ impl Program {
         self.scalar_extension_methods.values().flatten().map(|(name, _)| name.as_str())
     }
 
-    pub fn defer_trait_imports(&mut self, source: &str, root: Option<&str>, crates: &[String], traits: &[&str]) {
+    pub fn defer_trait_imports(&mut self, source: &str, root: Option<&str>, crates: &[String], traits: Vec<String>) {
         self.deferred_trait_imports = Some(Arc::new(DeferredTraitImports {
             source: source.to_owned(),
             root: root.map(str::to_owned),
             crates: crates.to_vec(),
-            traits: traits.iter().map(|&name| name.to_owned()).collect(),
+            traits,
             scopes: OnceLock::new(),
         }));
     }
