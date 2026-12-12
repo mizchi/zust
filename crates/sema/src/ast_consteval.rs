@@ -922,11 +922,6 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             _ => break,
         }
     }
-    if matches!(ty, Ty::Struct(_)) && matches!(e, Expr::MethodCall(_, _, _, args, _) if !args.is_empty())
-        && let Some(record) = prog.const_record_method_value(e, Some(ty), depth + 1)
-    {
-        return write(prog, &record?, ty, v, off, depth + 1);
-    }
     // (a chain of a struct's builder-style const methods, `Style::new().bold().fg_color(Some(c))`: the struct literal
     // it builds)
     if let Ty::Struct(sid) = ty
@@ -935,6 +930,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         && let Some(Ok(record)) = const_builder_record(prog, e, depth + 1)
     {
         return write(prog, &record, ty, v, off, depth + 1);
+    }
+    if matches!(ty, Ty::Struct(_)) && matches!(e, Expr::MethodCall(_, _, _, args, _) if !args.is_empty())
+        && let Some(record) = prog.const_record_method_value(e, Some(ty), depth + 1)
+    {
+        return write(prog, &record?, ty, v, off, depth + 1);
     }
     if matches!(ty, Ty::Array(..) | Ty::Struct(_))
         && let Expr::MethodCall(receiver, name, generics, args, _) = e
