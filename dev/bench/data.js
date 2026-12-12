@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797038997146,
+  "lastUpdate": 1797039004864,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -444960,6 +444960,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a303ccd2d488446c907b614bf6a85d60f537c79d"
         },
         "date": 1797038278572,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8aa056a0775a96886442c24c071a629e3fffbe4f",
+          "message": "Resolve macro reexports through imported modules (#1786)\n\n* Resolve macro reexports through imported modules\n\n* Continue expansion for reexported macro names",
+          "timestamp": "2026-12-12T10:14:48+09:00",
+          "tree_id": "91eaf4f16d0eede074a63cd8aeeded2b2a86d445",
+          "url": "https://github.com/mizchi/zust/commit/8aa056a0775a96886442c24c071a629e3fffbe4f"
+        },
+        "date": 1797039003795,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
