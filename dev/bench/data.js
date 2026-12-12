@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797105487942,
+  "lastUpdate": 1797105495783,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -470188,6 +470188,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6e7937c8194ac7242396a18d0ee5e501fc0f74f4"
         },
         "date": 1797104702503,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2191,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.5,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1677,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6442,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b4a483fb2b7133f39525812eee5ba86ccd33a587",
+          "message": "Keep receiver loans out of static trait-object call results (#1921)",
+          "timestamp": "2026-12-13T04:39:53+09:00",
+          "tree_id": "4b3c7ac0bc22b863bb8ac3293d7bf4607d619ac1",
+          "url": "https://github.com/mizchi/zust/commit/b4a483fb2b7133f39525812eee5ba86ccd33a587"
+        },
+        "date": 1797105494943,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
