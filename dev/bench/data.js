@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797072533375,
+  "lastUpdate": 1797072540488,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -457203,6 +457203,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a2744a7f0008ce5654ce3650987247f7c1fcd3bd"
         },
         "date": 1797071655722,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.03,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6428,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "db77428704ec1eec88fb23c79402b6e8ebb87264",
+          "message": "tests/acg: forwarded_callable_trait_arguments compiles under rustc (#1853)\n\nacg_like_rustc compiles each fixture with rustc too, and rustc rejected this\none (E0277): wrap's closure is returned as impl Parser<I, O, E>, whose impl for\nclosures needs I: Input. wrap now has the bound. Output unchanged: 7 10.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T10:28:02Z",
+          "tree_id": "e89798a58c1599214182c1488b6eea7e66ae84d7",
+          "url": "https://github.com/mizchi/zust/commit/db77428704ec1eec88fb23c79402b6e8ebb87264"
+        },
+        "date": 1797072539429,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
