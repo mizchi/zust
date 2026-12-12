@@ -133,6 +133,7 @@ run-pass	array-slice-vec/vec-matching.rs
 compile-fail	array-slice-vec/vec-mut-iter-borrow.rs
 run-pass	array-slice-vec/vec-repeat-with-cast.rs
 compile-fail	array-slice-vec/vec-res-add.rs
+run-pass	array-slice-vec/vec-tail-matching.rs
 compile-fail	array-slice-vec/vector-cast-weirdness.rs
 run-pass	array-slice-vec/vector-no-ann-2.rs
 compile-fail	array-slice-vec/vector-no-ann.rs
@@ -1465,6 +1466,7 @@ check-pass	cast/dyn-tails-need-normalization.rs
 compile-fail	cast/enum-to-numeric-cast.rs
 compile-fail	cast/fat-ptr-cast.rs
 compile-fail	cast/func-pointer-issue-140491.rs
+run-pass	cast/generic-trait-object-call.rs
 compile-fail	cast/ice-cast-type-with-error-124848.rs
 compile-fail	cast/invalid-thin-to-fat-pointer-cast.rs
 compile-fail	cast/issue-106883-is-empty.rs
@@ -1848,6 +1850,7 @@ compile-fail	coercion/retslot-cast.rs
 check-pass	coercion/struct-literal-field-type-coercion-to-expected-type.rs
 compile-fail	coercion/subtyping-inhibits-deref-coercion.rs
 run-pass	coercion/trait-object-arrays-11205.rs
+run-pass	coercion/trait-object-coercion-distribution-9951.rs
 compile-fail	coercion/type-errors.rs
 run-pass	coercion/unsafe-coercion.rs
 check-pass	coercion/vec-macro-coercions.rs
@@ -2005,10 +2008,12 @@ compile-fail	const-generics/defaults/param-order-err-pretty-prints-default.rs
 run-pass	const-generics/defaults/repr-c-issue-82792.rs
 compile-fail	const-generics/defaults/self-referential.rs
 run-pass	const-generics/defaults/simple-defaults.rs
+run-pass	const-generics/defaults/trait_objects.rs
 compile-fail	const-generics/defaults/trait_objects_fail.rs
 compile-fail	const-generics/defaults/wfness.rs
 compile-fail	const-generics/defaults/wrong-order.rs
 check-pass	const-generics/deref-into-array-generic.rs
+run-pass	const-generics/dyn-supertraits.rs
 compile-fail	const-generics/early/closing-args-token.rs
 compile-fail	const-generics/early/const-expression-parameter.rs
 compile-fail	const-generics/early/const-param-from-outer-fn.rs
@@ -2134,6 +2139,7 @@ run-pass	const-generics/type-dependent/qpath.rs
 run-pass	const-generics/type-dependent/simple.rs
 compile-fail	const-generics/type_mismatch.rs
 compile-fail	const-generics/type_not_in_scope.rs
+run-pass	const-generics/type_of_anon_const.rs
 run-pass	const-generics/uninferred-consts-during-codegen-1.rs
 run-pass	const-generics/uninferred-consts-during-codegen-2.rs
 compile-fail	const-generics/unknown_adt.rs
@@ -2141,6 +2147,7 @@ check-pass	const-generics/unused-const-param.rs
 compile-fail	const-generics/unused-type-param-suggestion.rs
 check-pass	const-generics/unused_braces.rs
 check-pass	const-generics/using-static-as-const-arg.rs
+check-pass	const-generics/where-clauses.rs
 compile-fail	const-generics/wrong-normalization.rs
 compile-fail	const-ptr/out_of_bounds_read.rs
 run-pass	const-ptr/pointer-address-stability.rs
@@ -3262,6 +3269,7 @@ compile-fail	error-codes/E0799.rs
 compile-fail	error-codes/E0800.rs
 compile-fail	error-codes/e0119/conflict-with-std.rs
 compile-fail	error-codes/e0119/issue-28981.rs
+compile-fail	error-codes/ex-E0611.rs
 compile-fail	error-codes/ex-E0612.rs
 compile-fail	error-emitter/error-festival.rs
 compile-fail	error-emitter/multibyte-char-in-diagnostic-source-line.rs
@@ -3337,6 +3345,7 @@ build-pass	extern/extern-no-mangle.rs
 run-pass	extern/extern-prelude-core.rs
 run-pass	extern/extern-prelude-std.rs
 run-pass	extern/extern-pub.rs
+compile-fail	extern/extern-rust-fn-type-error-10764.rs
 check-pass	extern/extern-rust-trait-method.rs
 run-pass	extern/extern-rust.rs
 compile-fail	extern/extern-wrong-value-type.rs
@@ -5581,6 +5590,7 @@ check-pass	macros/none-delim-lookahead.rs
 check-pass	macros/out-of-scope-macro-calls-lint-registered.rs
 check-pass	macros/panic-temporaries.rs
 compile-fail	macros/paren-or-brace-expected.rs
+check-pass	macros/parse-complex-macro-invoc-op.rs
 compile-fail	macros/println-percent-prefix-num-issue-125002.rs
 compile-fail	macros/private-struct-member-macro-access-25386.rs
 check-pass	macros/pub-item-inside-macro.rs
@@ -7448,6 +7458,7 @@ compile-fail	pattern/usefulness/issue-13727.rs
 compile-fail	pattern/usefulness/issue-15129.rs
 compile-fail	pattern/usefulness/issue-2111.rs
 compile-fail	pattern/usefulness/issue-30240-b.rs
+run-pass	pattern/usefulness/issue-30240-rpass.rs
 compile-fail	pattern/usefulness/issue-30240.rs
 compile-fail	pattern/usefulness/issue-3096-1.rs
 compile-fail	pattern/usefulness/issue-3096-2.rs
@@ -9637,6 +9648,7 @@ run-pass	traits/trait-object-method-call-2935.rs
 compile-fail	traits/trait-object-method-receiver-rules.rs
 run-pass	traits/trait-object-mut-to-shared-coercion.rs
 run-pass	traits/trait-object-type-alias-3052.rs
+check-pass	traits/trait-objects-with-supertraits-56229.rs
 compile-fail	traits/trait-or-new-type-instead.rs
 compile-fail	traits/trait-selection-ice-84727.rs
 run-pass	traits/trait-upcasting/basic.rs
