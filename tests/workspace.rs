@@ -2451,6 +2451,45 @@ fn main() {
 }
 
 #[test]
+fn inaccessible_tuple_field_is_skipped_across_crates() {
+    let (got, want) = zustc_and_rustc(
+        "private_tuple_field",
+        &[
+            ("wrapper.rs", r#"pub struct Hidden<T>(T);
+pub struct Visible<T>(pub T);
+
+impl<T> Hidden<T> {
+    pub fn new(value: T) -> Self { Self(value) }
+    pub fn inner(&self) -> &T { &self.0 }
+}
+
+impl<T> std::ops::Deref for Hidden<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+impl<T> std::ops::Deref for Visible<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+"#),
+            ("app.rs", r#"struct Payload(pub Vec<u8>);
+
+fn main() {
+    let hidden = wrapper::Hidden::new(Payload(vec![11u8, 13]));
+    let visible = wrapper::Visible(Payload(vec![23u8, 29]));
+    let bytes: &[u8] = hidden.0.as_ref();
+    println!("{} {} {}", bytes[1], hidden.inner().0[0], visible.0.0[1]);
+}
+"#),
+            ("ws.txt", "lib wrapper wrapper.rs\nbin app app.rs wrapper\n"),
+        ],
+    );
+    assert_eq!(want, "13 11 29\n");
+    assert_eq!(got, want);
+}
+
+#[test]
 fn projected_bound_selects_pinned_trait_method() {
     let (got, want) = zustc_and_rustc(
         "pinned_trait_projection",

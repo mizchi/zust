@@ -1991,7 +1991,7 @@ impl<'p> Solver<'p> {
         };
         let b = self.prog.base_of(sid);
         let vars = self.adt_view(v, b);
-        match self.prog.field(b, name) {
+        match self.prog.field(b, name).filter(|_| self.prog.inaccessible_field(b, name, None).is_none()) {
             Some((ft, _)) => (self.field_var(ft, &vars), self.prog.field_path(b, name)),
             // (フィールドがなく Deref を実装した型 (`self.prog` で self: &Inf → Solver): deref の先のフィールド)
             None => match self.prog.method(sid, "deref").map(|d| (d, self.prog.sigs[d as usize].ret)) {

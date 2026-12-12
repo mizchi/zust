@@ -124,20 +124,20 @@ impl Cx<'_> {
     /// module it is visible within (`s.x` with `mod a { pub struct S { x: u8 } }`). Known for the program's own
     /// structs by Program::field_priv; a position of no line (a rewrite's) is not read
     pub(crate) fn field_privacy(&self, sid: u32, fname: &str, at: Sp) -> R<()> {
-        let Some(fp) = self.prog.field_priv.as_deref() else { return Ok(()) };
-        // (the root crate's own code: line_base is the item's line before its first, a dependency's is tagged above
-        // 1 << 20)
-        if !self.user_code || at.line == 0 || self.origin.line_base >= 1 << 20 {
-            return Ok(());
+        if let Some((kind, name)) = self.private_field_at(sid, fname, at) {
+            return Err(self.at(at, format!("field `{fname}` of {kind} `{name}` is private (E0616)")));
         }
-        let base = self.prog.structs[sid as usize].base.unwrap_or(sid);
-        let name = &self.prog.structs[base as usize].name;
-        let Some((what, fs)) = fp.fields.get(name.as_str()) else { return Ok(()) };
-        let Some(&(_, scope)) = fs.iter().find(|f| f.0 == fname) else { return Ok(()) };
-        match fp.module_of(self.origin.line_base + at.line) {
-            Some(site) if !fp.within(site, scope) => Err(self.at(at, format!("field `{fname}` of {what} `{name}` is private (E0616)"))),
-            _ => Ok(()),
+        Ok(())
+    }
+
+    pub(crate) fn private_field_at(&self, sid: u32, field: &str, at: Sp) -> Option<(&'static str, &str)> {
+        if !self.user_code || at.line == 0 {
+            return None;
         }
+        // A dependency's diagnostic line is encoded separately. Use the current item's
+        // physical line in the combined source when resolving its module.
+        let line = (self.origin.line_base < 1 << 20).then_some(self.origin.line_base + at.line);
+        self.prog.inaccessible_field(sid, field, line)
     }
 
     /// E0624: a method call `x.f()` of a fn of an inherent impl of another module, not `pub`, written outside the
@@ -170,6 +170,7 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(sid) = t else { return Ok(None) };
                 match self.prog.field(sid, f) {
+                    Some(_) if self.private_field_at(sid, f, sp.at).is_some() && self.prog.method(sid, "deref").is_some() => Ok(None),
                     Some((ft, _)) => {
                         self.field_privacy(sid, f, sp.at)?;
                         Ok(Some(ft))
@@ -622,15 +623,17 @@ impl Cx<'_> {
                 if crate::acg::infer_fallback() {
                     self.fallback_never_use(base)?;
                 }
-                // (a type without the field that implements Deref (`self.prog` with self: &Inf): `(*self.deref()).prog`)
+                // An inaccessible field can be shadowed by a visible field reached through Deref.
                 if let Some(Ty::Struct(sid)) = self.peek(base).map(|t| self.strip_refs(t)) {
-                    if self.prog.field(sid, fname).is_none() {
+                    let hidden = fsp.start != fsp.at && self.private_field_at(sid, fname, fsp.at).is_some();
+                    if hidden || self.prog.field(sid, fname).is_none() {
                         // (a Deref chain that does not reach a field of that name within rustc's default recursion
                         // limit (128): a cycle (`impl Deref for Foo { type Target = Foo }`), or a chain that long,
                         // through generic targets too (`W<W<..>>` with `Target = T`). The borrow check follows a
                         // place's derefs as far, the same way (bk_place, bk_overloaded_shr))
                         let mut t = sid;
                         let mut over = true;
+                        let mut found = false;
                         for _ in 0..128 {
                             let Some(d) = self.prog.method(t, "deref") else {
                                 over = false;
@@ -651,7 +654,10 @@ impl Cx<'_> {
                                 break;
                             };
                             t = n;
-                            if self.prog.field(t, fname).is_some() {
+                            if self.prog.field(t, fname).is_some()
+                                && (fsp.start == fsp.at || self.private_field_at(t, fname, fsp.at).is_none())
+                            {
+                                found = true;
                                 over = false;
                                 break;
                             }
@@ -661,8 +667,8 @@ impl Cx<'_> {
                             let sname = self.prog.structs[sid as usize].name.clone();
                             return err(SP, format!("reached the recursion limit while auto-dereferencing `{sname}` (E0055)"));
                         }
-                        if let Some(d) = self.user_deref_sid(base, sid) {
-                            let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), crate::parse::Span::default()));
+                        if (!hidden || found) && let Some(d) = self.user_deref_sid(base, sid) {
+                            let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), *fsp));
                             if let Expr::Field(p, _, _) = f2 {
                                 if let Expr::Paren(u) = &**p {
                                     self.deref_shared(u);
@@ -696,7 +702,7 @@ impl Cx<'_> {
                     // `new_table.growth_left`): its Deref's target's field, the base read again (a place without effects)
                     None if self.deref_depth < 128 && self.pure_place(base) && self.user_deref_sid(base, sid).is_some() => {
                         let d = self.user_deref_sid(base, sid).unwrap();
-                        let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), crate::parse::Span::default()));
+                        let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), *fsp));
                         if let Expr::Field(p, _, _) = f2 {
                             if let Expr::Paren(u) = &**p {
                                 self.deref_shared(u);

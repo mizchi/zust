@@ -3823,7 +3823,7 @@ impl Cx<'_> {
                 let proj = if self.bk.locals[l as usize].via_ref { vec![Proj::Deref(false)] } else { vec![] };
                 Some((BPlace { local: l, proj }, Some(t)))
             }
-            Expr::Field(b, name, _) => {
+            Expr::Field(b, name, span) => {
                 let (mut p, t) = self.bk_place(b)?;
                 let mut t = t?;
                 // (overloaded derefs followed: a `Deref` whose target is the type itself (`Target = S`) never reaches
@@ -3840,7 +3840,10 @@ impl Cx<'_> {
                             t = *i;
                         }
                         // (a field of what an overloaded `Deref` reaches: `rc.y` with `rc: Rc<Point>`)
-                        Ty::Struct(sid) if !self.prog.structs[sid as usize].is_enum && self.prog.field(sid, name).is_none() => {
+                        Ty::Struct(sid) if !self.prog.structs[sid as usize].is_enum
+                            && (self.prog.field(sid, name).is_none()
+                                || span.start != span.at && self.private_field_at(sid, name, span.at).is_some()) =>
+                        {
                             // (as far as rustc's recursion limit, past which it rejects the program (E0055): a chain
                             // that long is followed, and a cycle (`type Target = Self`) ends)
                             n += 1;
@@ -4267,7 +4270,7 @@ impl Cx<'_> {
     /// type before a coercion (peek gives what the field is coerced to). A prelude type's own fields are not seen from
     /// the program (`x.borrow().0` is of what the `Ref` derefs to)
     pub(crate) fn owned_field_ty(&self, e: &Expr) -> Option<Ty> {
-        let Expr::Field(b, name, _) = strip_paren(e) else { return None };
+        let Expr::Field(b, name, span) = strip_paren(e) else { return None };
         let mut t = self.peek(b)?;
         for _ in 0..4 {
             match t {
@@ -4277,7 +4280,9 @@ impl Cx<'_> {
                     let prelude = self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
                     let deref = self.prog.method(sid, "deref");
                     if !(prelude && deref.is_some()) {
-                        if let Some((ft, _)) = self.prog.field(sid, name) {
+                        if let Some((ft, _)) = self.prog.field(sid, name)
+                            && (span.start == span.at || self.private_field_at(sid, name, span.at).is_none())
+                        {
                             return Some(ft);
                         }
                     }

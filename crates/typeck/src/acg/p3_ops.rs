@@ -2403,8 +2403,11 @@ impl Cx<'_> {
                 _ => None,
             },
             Expr::Ref(m, x) => self.static_ty(x).map(|t| Ty::Ref(*m, intern(t))),
-            Expr::Field(base, name, _) => {
+            Expr::Field(base, name, span) => {
                 let Ty::Struct(sid) = self.strip_refs(self.static_ty(base)?) else { return None };
+                if span.start != span.at && self.private_field_at(sid, name, span.at).is_some() {
+                    return self.peek_syn(e);
+                }
                 if let Some((t, _)) = self.prog.field(sid, name) {
                     return Some(t);
                 }
