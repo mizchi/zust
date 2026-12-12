@@ -8496,7 +8496,12 @@ fn rename_module_collisions_pass(
                 let atomic_type = uses_atomic && kw == b"struct" && k + 1 < toks.len() && tok(k + 1) == b"atomic";
                 let future_type = kw == b"struct" && k + 1 < toks.len() && future_type_imports.contains(tok(k + 1));
                 let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type || future_type);
-                let value_item = track_block_values && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
+                let value_item = track_block_values && match kw {
+                    b"const" => k == 0 || !is_sym(k - 1, b'*'),
+                    b"static" => toks[k].1 == 0 || s[toks[k].1 - 1] != b'\'',
+                    b"fn" | b"struct" => true,
+                    _ => false,
+                };
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
