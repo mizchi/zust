@@ -1750,9 +1750,10 @@ impl Cx<'_> {
                 // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
                 // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
                 || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
-                // (and a PathBuf's to a `&Path` (the prelude's `str`) where that is the one type wanted: `let p: &Path =
-                // &buf;`, `f(&buf)` with `fn f(p: &Path)`; a call choosing among impls (`ToolA::from(&buf)`) wants none)
-                || (!m2 && !self.trait_pick && *wi == Ty::Str && self.prog.structs[base as usize].name == "PathBuf" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
+                // PathBuf and Cow<Path> can dereference to a shared Path when that type is already expected.
+                || (!m2 && !self.trait_pick && *wi == Ty::Str
+                    && matches!(self.prog.structs[base as usize].name.as_str(), "PathBuf" | "__CowPath")
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
                     return Ok((Some(r), want));
@@ -8745,7 +8746,7 @@ impl Cx<'_> {
                             let b = self.prog.base_of(sid);
                             let n = self.prog.structs[b as usize].name.as_str();
                             self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from)
-                                && (n == ty.name || (n == "__CowStr" && ty.name == "Cow"))
+                                && (n == ty.name || (matches!(n, "__CowStr" | "__CowOsStr") && ty.name == "Cow"))
                                 && self.lookup(&ty.name).is_none()
                         }
                         _ => false,
@@ -8760,14 +8761,18 @@ impl Cx<'_> {
                             Ty::Struct(sid) | Ty::Ref(false, &Ty::Struct(sid)) => self.std_struct_name(sid) == "String",
                             _ => false,
                         })
-                        && self.prog.index.contains_key("__CowStr::from")
                     {
-                        // The prelude represents the text Cow separately from the slice Cow.
-                        let mut path = p.clone();
-                        path.segs[0].name = "__CowStr".into();
-                        path.segs[0].text = "__CowStr".into();
-                        let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
-                        return self.expr(call, expected);
+                        let target = match expected {
+                            Some(Ty::Struct(id)) if self.std_struct_name(id) == "__CowOsStr" => "__CowOsStr",
+                            _ => "__CowStr",
+                        };
+                        if self.prog.struct_index.get(target).is_some_and(|&id| self.prog.method(id, "from").is_some()) {
+                            let mut path = p.clone();
+                            path.segs[0].name = target.into();
+                            path.segs[0].text = target.into();
+                            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+                            return self.expr(call, expected);
+                        }
                     }
                 }
             }
@@ -9069,6 +9074,10 @@ impl Cx<'_> {
                         self.adt_targs = Some(ts);
                     }
                 }
+                let expected = expected.or_else(|| {
+                    let path_cow = Ty::Struct(self.prog.path_cow_constructor(sid)?);
+                    self.peek(c).filter(|&ty| ty == path_cow)
+                });
                 let r = self.variant_value(sid, vi, &args, expected);
                 self.rg_took_call(c);
                 self.rg_written_ctor(c, p);
@@ -9435,9 +9444,9 @@ impl Cx<'_> {
         let id = chosen;
         // (arguments the trait's declaration takes at a type the path does not fix before them: moved if `&mut`)
         self.bk.open_args = if self.bk_on() { self.trait_open_args(func, id) } else { 0 };
-        let inferred = self.texts.opaque_call_types.as_ref()
-            .filter(|types| types.site == &**func as *const Expr as usize && types.callee == id)
-            .cloned();
+        let inferred = self.texts.opaque_call_types.as_deref()
+            .and_then(|calls| calls.iter().rev().find(|types| types.site == &**func as *const Expr as usize && types.callee == id))
+            .cloned().map(Box::new);
         let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None, inferred);
         if kept {
             self.keep_overload.set(None);
