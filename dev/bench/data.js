@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797048973050,
+  "lastUpdate": 1797048981985,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -448299,6 +448299,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/36396dfcdadd2becf3db1c912051f79cdc862c90"
         },
         "date": 1797047952698,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fa114bb4e3f91f480548ec77f4768811255fb9dc",
+          "message": "Substitute inherited const parameters in trait method signatures (#1807)\n\n* Substitute inherited const parameters in trait method signatures\n\n* Resolve trait signature arguments without copying parameter names",
+          "timestamp": "2026-12-12T13:00:34+09:00",
+          "tree_id": "95401b32b64a956ca95f3122507742d49d6a16c5",
+          "url": "https://github.com/mizchi/zust/commit/fa114bb4e3f91f480548ec77f4768811255fb9dc"
+        },
+        "date": 1797048980652,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
