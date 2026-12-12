@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797041713695,
+  "lastUpdate": 1797041722786,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -446073,6 +446073,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/066be6909efd445d669b1819cfbdb78943892507"
         },
         "date": 1797040618408,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1d22de0475c442d7aff475bdd74525517d5b432b",
+          "message": "Preserve block value items during module renaming (#1794)\n\n* Preserve block value items during module renaming\n\n* Exclude pointer qualifiers and lifetimes from block item lookup",
+          "timestamp": "2026-12-12T11:06:03+09:00",
+          "tree_id": "7486d92f110b6e03d393d50019dee97631dd6ba1",
+          "url": "https://github.com/mizchi/zust/commit/1d22de0475c442d7aff475bdd74525517d5b432b"
+        },
+        "date": 1797041721614,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
