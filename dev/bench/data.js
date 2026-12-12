@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797069983488,
+  "lastUpdate": 1797069992212,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -456090,6 +456090,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/51fc120a5e8ab37e0d90885d7f972903667f0c7e"
         },
         "date": 1797069150830,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.03,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6428,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "16a605556200da987ee59dd42e9014013765e1f9",
+          "message": "Infer closures from methods on an opaque return value (#1845)\n\n* Infer closures from methods on an opaque return value\n\n* Use supported Option operations for the receiver hint\n\n* Keep opaque call hints off the ordinary inference path",
+          "timestamp": "2026-12-12T18:49:08+09:00",
+          "tree_id": "e7893c3875f567e9884a5c6b3e1f9307a1dfa604",
+          "url": "https://github.com/mizchi/zust/commit/16a605556200da987ee59dd42e9014013765e1f9"
+        },
+        "date": 1797069991238,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
