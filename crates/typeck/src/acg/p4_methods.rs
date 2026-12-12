@@ -229,6 +229,11 @@ impl Cx<'_> {
                 let r = &*mc_recv;
                 let re: Expr = if is_place_expr(r) { r.clone() } else { Expr::Ref(false, Box::new(Expr::Paren(Box::new(r.clone())))) };
                 let (base, len, elem) = self.indexable(&re)?;
+                if name == "concat" && mc_args.is_empty() && let Ty::Ref(false, Ty::Slice(inner)) = elem {
+                    let fat = self.make_fat_v(base, len);
+                    let st = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
+                    return self.call_named("__exr_concat_slices", vec![**inner], &[(fat, st)], SP).map(Some);
+                }
                 // concat of a Vec of Vecs: clone the elements into one Vec
                 if let (Ty::Struct(es), "concat") = (elem, name.as_str()) {
                     if let Some((_, _, inner)) = self.vec_fields(es) {

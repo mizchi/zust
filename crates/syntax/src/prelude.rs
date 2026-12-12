@@ -3371,7 +3371,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["__exr_join_cow", "__exr_clone", "__exr_join_cowstr"]);
         }
         if need.contains("concat") {
-            need.insert("__exr_concat_vec");
+            need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_clone", "extend_from_slice"]);
         }
     }
     // (a map or set keyed by a Vec, looked up by a slice: `Vec<T>: Borrow<[T]>`, the slice copied into a Vec, #304)
