@@ -928,6 +928,7 @@ pub struct Program {
     pub track_path_values: bool,
     pub(crate) path_wrapped_returns: FxMap<u32, PathNesting>,
     pub(crate) path_result_ok: Option<u32>,
+    pub(crate) path_option_map: Option<u32>,
     /// Parameters written as `Path`, before resolution erases the prelude alias.
     pub path_params: FxMap<u32, Vec<usize>>,
     path_fields: FxMap<u32, Vec<(String, PathNesting)>>,
@@ -3134,6 +3135,7 @@ impl Program {
             track_path_values: false,
             path_wrapped_returns: FxMap::default(),
             path_result_ok: None,
+            path_option_map: None,
             path_params: FxMap::default(),
             path_fields: FxMap::default(),
             path_returns: FxSet::default(),
@@ -6272,6 +6274,11 @@ impl Program {
             }
         }
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
+        if p.track_path_values || p.struct_index.contains_key("__CowPath") {
+            p.path_option_map = p.index.get("Option::map").copied()
+                .filter(|&id| p.item_of[id as usize].is_some_and(|item| item as usize >= user));
+            p.track_path_values |= p.path_option_map.is_some();
+        }
         if p.track_path_values {
             for (name, fields) in sums.iter().take(user).flat_map(|sm| &sm.structs) {
                 let Some(&id) = p.struct_index.get(name) else { continue };
