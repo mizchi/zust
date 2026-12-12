@@ -98,6 +98,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "unsigned_abs"
             | "cast_unsigned"
             | "cast_signed"
+            | "clamp"
             | "checked_add"
             | "checked_sub"
             | "checked_mul"
@@ -7103,7 +7104,7 @@ impl Inf<'_> {
             };
         }
         match name {
-            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "saturating_add" | "saturating_sub" | "saturating_mul" => {
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "clamp" | "saturating_add" | "saturating_sub" | "saturating_mul" => {
                 for a in avs {
                     self.unify(a, rv);
                 }
