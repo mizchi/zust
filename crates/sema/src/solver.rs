@@ -2347,7 +2347,7 @@ impl Solver<'_> {
         let root = self.find(v);
         let literal = self.int_lit[root as usize] && self.shape[root as usize].is_none();
         if literal && !args.iter().all(|&arg| self.known_in_full(arg, 0))
-            || !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..))) || self.known_in_full(root, 0))
+            || !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..))) || self.known_in_full(root, 0))
         {
             return false;
         }
@@ -2401,7 +2401,7 @@ impl Solver<'_> {
                 return false;
             }
         }
-        if !literal && !matches!(st, Ty::Struct(_)) {
+        if !literal && !matches!(st, Ty::Struct(_) | Ty::Ptr(..)) {
             return false;
         }
         let mut vars = vec![None; *n];
