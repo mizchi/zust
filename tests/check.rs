@@ -9930,6 +9930,50 @@ fn main() {}
     assert!(errors.iter().any(|error| error.msg.contains("E0310")), "{errors:?}");
 }
 
+#[test]
+fn async_outlives_separates_captures_from_output() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let source = r#"
+use std::future::Future;
+use std::pin::Pin;
+
+struct Slot<'a, T>(Pin<Box<dyn Future<Output = T> + Send + 'a>>);
+
+impl<'a, T> Slot<'a, T> {
+    fn new<F: Future<Output = T> + Send + 'a>(future: F) -> Self {
+        Self(Box::pin(future))
+    }
+}
+
+struct NeedsStatic<T: 'static>(T);
+struct Holder<T>(Slot<'static, T>);
+
+impl<T: Send> Holder<T> {
+    fn empty(value: T) -> Self {
+        Self(Slot::new(async { unreachable!() }))
+    }
+}
+
+fn main() {
+    let local = 42;
+    let _ = Holder::empty(&local);
+    let _ = NeedsStatic(());
+}
+"#;
+    for block in [
+        "async { unreachable!() }",
+        "async { let pending: Option<T> = None; std::future::pending::<()>().await; pending.unwrap() }",
+    ] {
+        let modified = source.replace("async { unreachable!() }", block);
+        let diagnostics = check(&modified);
+        assert!(diagnostics.is_empty(), "{block}: {diagnostics:?}");
+    }
+
+    let captured = source.replace("async { unreachable!() }", "async move { value }");
+    let diagnostics = check(&captured);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0310")), "{diagnostics:?}");
+}
+
 /// A generic function that bounds its parameter by 'static (`S: 'static`) knows that in its closures too: a method of
 /// `impl<S: 'static> Task<S>` called on a capture there asks it of the capture's `S` (tokio's
 /// `LocalOwnedTasks::remove`, `self.with_inner(|inner| inner.list.remove(task.header_ptr()))`, #743). The closure's
