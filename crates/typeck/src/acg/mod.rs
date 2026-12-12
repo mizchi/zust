@@ -5761,7 +5761,12 @@ impl Cx<'_> {
                 let n = p.segs.len();
                 if p.segs[n - 1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[n - 2].name) }
             }
-            Expr::Path(None, p) if p.segs.len() == 2 && self.const_of(e).is_some() => Some(self.prog.consts[self.const_of(e)? as usize].ty),
+            Expr::Path(None, p) if p.segs.len() == 2 && let Some(ci) = self.const_of(e) => {
+                // The written owner can supply the type and const parameters of the value.
+                self.generic_const_inst(e, ci, None)
+                    .and_then(|(_, value_ty, _)| value_ty)
+                    .or(Some(self.prog.consts[ci as usize].ty))
+            }
             Expr::Path(None, _) if self.const_generic(e).is_some() => Some(self.const_generic_ty(e).unwrap_or(Ty::Usize)),
             Expr::Try(x) => {
                 let Ty::Struct(sid) = self.peek(x)? else { return None };
