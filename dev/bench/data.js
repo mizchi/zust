@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797062575720,
+  "lastUpdate": 1797062584518,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -453122,6 +453122,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9ec1fc4adbcfab4ba95dd6d9f5d48f842b4d19eb"
         },
         "date": 1797061829341,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a90df975d749d4901dd3c04d5574c7ffbbf78d97",
+          "message": "site/compare: realworld apps measured again on 1c8e808 (#1837)\n\nAll four apps now build, check and run under zago (the regressions fixed in\n#1731), so derive's check and async's every build are measured instead of\n\"fails\". bench/realworld.py --reps 3 --no-valgrind --tools cargo,forge --json\nsite/compare/data/realworld.json; cargo 1.100.1, forge v0.1.6.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T16:44:57+09:00",
+          "tree_id": "0028f85c1a4cfb98682d0da977e2cd0fcb304e2b",
+          "url": "https://github.com/mizchi/zust/commit/a90df975d749d4901dd3c04d5574c7ffbbf78d97"
+        },
+        "date": 1797062583133,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
