@@ -427,7 +427,11 @@ impl Cx<'_> {
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self
                         // (not a blanket impl's method whose bounds hold of the String itself, `impl<T: ?Sized +
                         // ToTokens> Spanned for T` (quote): rustc's probe takes it at the String, Self = String)
-                        && !self.blanket_holds_of(id, Ty::Struct(sid))))
+                        && !self.blanket_holds_of(id, rt)
+                        // The primitive lookup can return a different blanket method with the same name.
+                        && !(self.prog.blanket_all.contains_key(&name)
+                            && self.prog.self_default_method(sid, &name)
+                                .is_some_and(|candidate| self.blanket_holds_of(candidate, rt)))))
             {
                 let r = &*mc_recv;
                 if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
