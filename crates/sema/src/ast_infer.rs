@@ -891,6 +891,34 @@ fn item_like_name(n: &str) -> bool {
 }
 
 impl Inf<'_> {
+    /// Merge an array reference and a slice reference at a control-flow join.
+    fn branch_slice_meet(&mut self, a: u32, b: u32, array_lengths_agree: &mut bool) -> Option<u32> {
+        if !*array_lengths_agree {
+            return None;
+        }
+        let a_root = self.find(a);
+        let b_root = self.find(b);
+        let (Some(Shape::Ref(a_mut, a_inner)), Some(Shape::Ref(b_mut, b_inner))) =
+            (self.shape[a_root as usize], self.shape[b_root as usize])
+        else {
+            return None;
+        };
+        let a_inner = self.find(a_inner);
+        let b_inner = self.find(b_inner);
+        let (array_element, slice_element, slice) = match (self.shape[a_inner as usize], self.shape[b_inner as usize]) {
+            (Some(Shape::Arr(arr, _)), Some(Shape::Slc(slc))) if a_mut || !b_mut => (arr, slc, b),
+            (Some(Shape::Slc(slc)), Some(Shape::Arr(arr, _))) if b_mut || !a_mut => (arr, slc, a),
+            (Some(Shape::Arr(_, n)), Some(Shape::Arr(_, m))) => {
+                // A later slice cannot retroactively make two incompatible array arms agree.
+                *array_lengths_agree = n == m;
+                return None;
+            }
+            _ => return None,
+        };
+        self.unify(array_element, slice_element);
+        Some(slice)
+    }
+
     /// Where an if's two branches meet when one is a reference to a std owner of an unsized value and the other one
     /// to that value (`&String` / `&Arc<str>` / `&Box<str>` beside `&str`, `&Vec<T>` beside `&[T]`), in either
     /// order: the unsized one, by deref coercion (rustc's CoerceMany)
@@ -3224,6 +3252,7 @@ impl Inf<'_> {
                 let mut r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
+                let mut array_lengths_agree = true;
                 for arm in arms {
                     self.scopes.push(vec![]);
                     self.pat(&arm.pat, sv, None);
@@ -3258,7 +3287,7 @@ impl Inf<'_> {
                             _ => None,
                         });
                     }
-                    if let Some(result) = self.boxed_trait_arm(r, next) {
+                    if let Some(result) = self.branch_slice_meet(r, next, &mut array_lengths_agree).or_else(|| self.boxed_trait_arm(r, next)) {
                         r = result;
                     } else {
                         self.unify(r, next);
@@ -3397,7 +3426,7 @@ impl Inf<'_> {
                         let x = self.expr_expected_var(x, expected);
                         // (a branch of a reference to a std owner beside one of its `&str` / `&[T]`, in either order:
                         // the unsized target, as for a match's arms)
-                        if let Some(meet) = self.deref_unsized_meet(t, x) {
+                        if let Some(meet) = self.branch_slice_meet(t, x, &mut true).or_else(|| self.deref_unsized_meet(t, x)) {
                             return meet;
                         }
                         self.unify(t, x);
