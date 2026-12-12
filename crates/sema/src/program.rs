@@ -17757,6 +17757,64 @@ impl Program {
         }
     }
 
+    /// Select among one trait's array methods using the known input types of their callbacks.
+    pub fn array_callable_overload(
+        &self,
+        id: u32,
+        receiver: Ty,
+        arity: usize,
+        mut callback_inputs: impl FnMut(usize, usize) -> Option<Vec<Option<Ty>>>,
+    ) -> Option<u32> {
+        if arity == 0 || !matches!(receiver, Ty::Array(..) | Ty::Ref(_, Ty::Array(..))) || self.has_param(receiver) {
+            return None;
+        }
+        let name = &self.names[id as usize];
+        let group = self.overloads.get(name.split('#').next().unwrap_or(name)).filter(|ids| ids.len() > 1)?;
+        let trait_name = |id: u32| self.sigs[id as usize].impl_trait.as_deref().and_then(|name| name.split('<').next());
+        let original = &self.sigs[id as usize];
+        let tr = trait_name(id)?;
+        let receiver = match (receiver, original.params.first()) {
+            (array @ Ty::Array(..), Some(Ty::Ref(mutable, _))) => Ty::Ref(*mutable, intern(array)),
+            _ => receiver,
+        };
+        let mut selected = None;
+        for &candidate in group {
+            let sig = &self.sigs[candidate as usize];
+            let Some((&self_param, params)) = sig.params.split_first() else { continue };
+            if !sig.has_self || params.len() != arity {
+                continue;
+            }
+            let mut sol = vec![None; sig.generics.len()];
+            if !self.match_ty_exact(self_param, receiver, &mut sol) {
+                continue;
+            }
+            if trait_name(candidate) != Some(tr) {
+                return None;
+            }
+            let mut checked_input = false;
+            let fits = params.iter().enumerate().all(|(index, &param)| {
+                let Ty::Param(generic) = param else { return true };
+                let Some((_, bounds)) = sig.generics.get(generic as usize) else { return true };
+                let Some((_, expected, _)) = bounds.iter().find_map(|bound| parse_fn_bound(bound)) else { return true };
+                let Some(actual) = callback_inputs(index, expected.len()) else { return true };
+                let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+                expected.iter().zip(actual).all(|(expected, actual)| {
+                    let Some(actual) = actual.filter(|&ty| !self.has_param(ty)) else { return true };
+                    let Ok(expected) = self.resolve_bound_g(expected, &names, sig.self_ty) else { return true };
+                    checked_input = true;
+                    self.match_ty_exact(expected, actual, &mut sol)
+                })
+            });
+            if fits {
+                if selected.is_some() {
+                    return None;
+                }
+                selected = Some((candidate, checked_input));
+            }
+        }
+        selected.and_then(|(candidate, checked_input)| checked_input.then_some(candidate))
+    }
+
     /// Check the type of a hidden callable against its declared call signature.
     pub fn opaque_callable_error(&self, actual: Ty, declared: &crate::parse::Ty, env: &TyEnv) -> Option<String> {
         let (params, output) = self.callable_sig(actual)?;

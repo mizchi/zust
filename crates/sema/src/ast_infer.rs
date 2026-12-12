@@ -7540,6 +7540,19 @@ impl Inf<'_> {
                 } else {
                     return self.var();
                 };
+                let prog = self.prog;
+                let id = if matches!(ty, Ty::Array(..)) && !avs.is_empty() {
+                    self.resolve(receiver).and_then(|receiver| {
+                        prog.array_callable_overload(id, receiver, avs.len(), |index, arity| {
+                            let (inputs, _) = self.callable(avs[index], arity)?;
+                            (inputs.len() == arity).then(|| inputs.into_iter().map(|input| {
+                                self.known_in_full(input, 0).then(|| self.resolve(input)).flatten()
+                            }).collect())
+                        })
+                    }).unwrap_or(id)
+                } else {
+                    id
+                };
                 self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
                 self.apply_recv(Some(id), avs, receiver)
             }

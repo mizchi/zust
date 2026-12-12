@@ -9398,6 +9398,25 @@ impl Cx<'_> {
         if recv.is_some() && let Some(c) = self.overload_by_param_bound(cands, at, &fits) {
             return c;
         }
+        if let Some(receiver) = recv
+            && self.explicit_trait.is_none()
+            && let Some(c) = self.prog.array_callable_overload(id, receiver, args.len(), |index, arity| {
+                let arg = strip_paren(args[index]);
+                if let Expr::Closure(_, params, _, _, _) = arg {
+                    return (params.len() == arity).then(|| params.iter().map(|(_, ty)| self.parse_ty(ty.as_ref()?).ok()).collect());
+                }
+                if let Some(function) = self.fn_item(arg) {
+                    let sig = &self.prog.sigs[function as usize];
+                    if !sig.is_generic() && sig.params.len() == arity {
+                        return Some(sig.params.iter().copied().map(Some).collect());
+                    }
+                }
+                let (params, _) = self.prog.callable_sig(self.peek(arg)?)?;
+                (params.len() == arity).then(|| params.into_iter().map(Some).collect())
+            })
+        {
+            return c;
+        }
         // (impls of one trait with different arguments for one type (`impl Conv<u64> for u8`, `impl Conv<bool> for
         // u8`): the receiver fits both, the trait's argument tells them apart, as the trait solver's matching of the
         // impls' heads does. Here the argument is what the call's result must be: the one whose result is that type)
