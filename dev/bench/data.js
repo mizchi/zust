@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797069142655,
+  "lastUpdate": 1797069152227,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -455719,6 +455719,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/980839bc2d82855e19a938c9eafba79cef1469c2"
         },
         "date": 1797067914372,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.03,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6428,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "51fc120a5e8ab37e0d90885d7f972903667f0c7e",
+          "message": "Declare the input bound in the forwarded callable fixture (#1852)",
+          "timestamp": "2026-12-12T18:22:20+09:00",
+          "tree_id": "268db3eede31618b14f137d4bc418ad0e399e313",
+          "url": "https://github.com/mizchi/zust/commit/51fc120a5e8ab37e0d90885d7f972903667f0c7e"
+        },
+        "date": 1797069150830,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
