@@ -1202,7 +1202,9 @@ impl Cx<'_> {
                 // (splitn's pattern is its second argument)
                 let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
                 let mut empty_pattern_types = None;
-                let h = if m == "split" && !fn_pat {
+                if !fn_pat && (m == "split" || matches!(m, "strip_prefix" | "strip_suffix")
+                    && self.prog.index.contains_key(&format!("__exr_str_{chars_name}")))
+                {
                     if let Some(p) = mc_args.first() {
                         let array = match strip_paren(p) {
                             Expr::Ref(false, inner) => strip_paren(inner),
@@ -1218,6 +1220,8 @@ impl Cx<'_> {
                             empty_pattern_types = Some([(pattern_key, pattern_type), (array_key, array_type)]);
                         }
                     }
+                }
+                let h = if m == "split" && !fn_pat {
                     if mc_args.first().and_then(|a| self.peek(a)).is_some_and(crate::program::is_split_chars_pattern) {
                         "split_chars"
                     } else {
