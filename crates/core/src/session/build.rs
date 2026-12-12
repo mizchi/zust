@@ -862,6 +862,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut text_end = 0u64;
     let split_library = ctx.lib.is_some() && writer.is_none();
     let mut trap_functions = Vec::new();
+    let mut uses_linux_syscall = false;
     for &uid in &placed {
         let blob = &blobs[&uid];
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
@@ -906,7 +907,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     Target::Data(k) => data_names[k as usize].clone(),
                     Target::Static(c) => static_name(c),
                     Target::Vtable(k) => vt_names[k as usize].clone(),
-                    Target::Sym(ref n) => n.clone(),
+                    Target::Sym(ref n) => {
+                        uses_linux_syscall |= n == "__exr_x86_linux_syscall";
+                        n.clone()
+                    }
                 },
                 // (every Blob's kinds are checked where it is made: Compiled::into_blob, the cache's reader)
                 kind: acg::elf_reloc_kind(r.kind).expect("a Blob's relocation kind is one of RELOC_KINDS"),
@@ -1072,9 +1076,24 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     0xc3,                         // ret
                 ],
             ),
+            (
+                "__exr_x86_linux_syscall",
+                &[
+                    0x48, 0x89, 0xf8,             // mov rax, rdi (number)
+                    0x48, 0x89, 0xf7,             // mov rdi, rsi
+                    0x48, 0x89, 0xd6,             // mov rsi, rdx
+                    0x48, 0x89, 0xca,             // mov rdx, rcx
+                    0x4d, 0x89, 0xc2,             // mov r10, r8
+                    0x4d, 0x89, 0xc8,             // mov r8, r9
+                    0x4c, 0x8b, 0x4c, 0x24, 0x08, // mov r9, [rsp + 8]
+                    0x0f, 0x05,                   // syscall
+                    0xc3,                         // ret
+                ],
+            ),
         ];
         for &(name, code) in helpers {
-            if prog.index.contains_key(name) && !funcs.iter().any(|f| f.0 == name) {
+            let used = if name == "__exr_x86_linux_syscall" { uses_linux_syscall } else { prog.index.contains_key(name) };
+            if used && !funcs.iter().any(|f| f.0 == name) {
                 funcs.push((name.to_string(), code.to_vec(), vec![], false));
             }
         }
@@ -2200,13 +2219,28 @@ impl Session {
             self.disk = crate::build_cache::BuildCache::open(out_dir.join(format!("{}.cache", crates[i].name).as_str()).as_path());
             self.disk_check = marks.as_ref().map(|p| crate::build_cache::BuildCache::open(p.as_path())).unwrap_or_else(crate::build_cache::BuildCache::empty);
         }
-        let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
+        // (the dependency bodies the crate's last build reached none of are left out, as build_one leaves them out
+        // (session/bodies.rs): the check reads less. Only the record of a build, read, not written: the check compiles
+        // nothing. A diagnostic not in the crate's own lines may come of a body left out (one that only an own fn the
+        // build did not compile calls, a dead one): the crate is checked again with every body, whose diagnostics are
+        // the check's. Not for an editor's check (marks: zago check alone))
+        let record = (marks.is_some() && bodies::enabled())
+            .then(|| bodies::BodyRecord::read(out_dir.join(format!("{}.bodies", crates[i].name).as_str()).as_path()));
+        let mut src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, record.as_ref());
         // (record_types: this crate's records, not another's of the same fns' names)
         let name = &crates[i].name;
         if self.record_types {
             self.rec = self.ws_types.remove(name).unwrap_or_default();
         }
-        let diags = self.check(&src);
+        let mut diags = self.check(&src);
+        let own_lines = self.ctx.own_lines as usize;
+        if self.ctx.bodies_dropped > 0 && diags.iter().any(|d| bodies::may_need_a_body(Some(d.line).filter(|&l| l > 0), own_lines)) {
+            if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
+                eprintln!("crate `{name}`: checked again with every dependency body");
+            }
+            src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
+            diags = self.check(&src);
+        }
         if let Some(p) = &marks {
             let _ = self.save_check_cache(p.as_path(), !diags.is_empty());
         }

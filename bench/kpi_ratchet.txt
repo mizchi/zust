@@ -17,14 +17,14 @@ crates edit	321.895	0.5	5f7b75ec
 patterns check	805.754	0.5	61c86dbe
 patterns edit	267.627	0.5	61c86dbe
 rw errors no-op	10.913	2	61c86dbe
-rw errors edit-app	476.152	0.5	61c86dbe
+rw errors edit-app	478.775	0.5	9bfaf842
 rw errors edit-type	613.842	0.5	61c86dbe
 rw derive no-op	13.932	2	61c86dbe
 rw derive edit-app	11396.956	0.5	032d0158
 rw derive edit-type	9996.33	0.5	032d0158
 rw async no-op	20.301	2	06c37db6
-rw async edit-app	17901.137	0.5	06c37db6
-rw async edit-type	17600.568	0.5	06c37db6
+rw async edit-app	17728.607	0.5	b5182949
+rw async edit-type	16922.576	0.5	b5182949
 rw service no-op	39.015	2	06c37db6
-rw service edit-app	35718.784	0.5	06c37db6
-rw service edit-type	34928.228	0.5	06c37db6
+rw service edit-app	35298.994	0.5	b5182949
+rw service edit-type	34059.731	0.5	b5182949

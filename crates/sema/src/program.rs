@@ -198,8 +198,10 @@ pub struct StructDef {
     pub variants: Vec<VariantDef>,
     pub is_enum: bool,
     pub default_variant: Option<usize>,
-    /// The type of the enum's tag (U8 or I32), placed at offset 0
+    /// The integer type of the enum's logical discriminant.
     pub tag: Ty,
+    /// The standard Option of a function pointer stores None as null and Some as the pointer.
+    pub nullable_fn_pointer: bool,
     /// For a generic definition (`Option<T>`), its type parameter names. Field types hold Param; no layout
     pub generics: Vec<String>,
     /// For an instance (`Option<i64>`), the base definition and the type arguments
@@ -230,6 +232,7 @@ impl StructDef {
             is_enum,
             default_variant: None,
             tag: Ty::U8,
+            nullable_fn_pointer: false,
             generics: vec![],
             base: None,
             args: vec![],
@@ -919,8 +922,11 @@ pub struct Program {
     pub hr_outlives: FxMap<u32, Vec<String>>,
     pub structs: AdtTable,
     pub struct_index: FxMap<String, u32>,
+    cow_os_str_base: Option<u32>,
+    os_str_alias_shadowed: bool,
     cow_slice_base: Option<u32>,
     pub(crate) cow_sized_base: Option<u32>,
+    cow_path_base: Option<u32>,
     /// Variant name → (enum, index): finds variants from `use E::*;` by short name (not when several share it)
     pub variant_names: FxMap<String, Option<(u32, usize)>>,
     /// The prelude enums' variants a variant of the program's own enum took the short name from, (name, (enum,
@@ -1255,6 +1261,8 @@ pub struct Program {
     /// The trait arguments of the impl a method of the program's is of (`impl Get<u64> for S`'s `get`: `u64`), when
     /// the trait is generic and they name none of the impl's parameters
     pub impl_fn_targs: FxMap<u32, Vec<Ty>>,
+    /// Trait argument patterns that mention an impl parameter, indexed by the implementing function.
+    pub generic_impl_fn_targs: FxMap<u32, Vec<Ty>>,
     /// trait → its type parameters and its supertraits that write type arguments, as written (`trait Bar<X>:
     /// Foo<u8, X>` gives `X` and `Foo<u8, X>`)
     pub trait_super_args: FxMap<String, (Vec<String>, Vec<String>)>,
@@ -3009,8 +3017,11 @@ impl Program {
             item_of: vec![],
             structs: AdtTable::new(),
             struct_index: FxMap::default(),
+            cow_os_str_base: None,
+            os_str_alias_shadowed: false,
             cow_slice_base: None,
             cow_sized_base: None,
+            cow_path_base: None,
             variant_names: FxMap::default(),
             variant_shadowed: vec![],
             opaque: vec![],
@@ -3034,6 +3045,7 @@ impl Program {
             trait_super_args: FxMap::default(),
             trait_super_binds: FxMap::default(),
             impl_fn_targs: FxMap::default(),
+            generic_impl_fn_targs: FxMap::default(),
             trait_self_outlives: FxMap::default(),
             trait_object_defaults: FxMap::default(),
             any_immutable_static: false,
@@ -3747,8 +3759,15 @@ impl Program {
                 p.struct_index.insert(name.clone(), id);
                 if ii >= user {
                     match name.as_str() {
+                        "__CowOsStr" => {
+                            p.cow_os_str_base = Some(id);
+                            p.os_str_alias_shadowed = sums.iter().take(user).any(|summary| {
+                                summary.aliases.iter().any(|(name, _, _)| name == "OsStr")
+                            });
+                        }
                         "Cow" => p.cow_slice_base = Some(id),
                         "__CowSized" => p.cow_sized_base = Some(id),
+                        "__CowPath" => p.cow_path_base = Some(id),
                         _ => {}
                     }
                 }
@@ -3857,16 +3876,21 @@ impl Program {
                 p.impld_traits.insert(tr.split('<').next().unwrap_or(tr).trim().to_string());
             }
         }
-        // (and those with an associated type that the trait's arguments alone give, also known before: a projection
-        // of a parameter keeps the arguments for them)
+        // A projection keeps the trait arguments when an impl parameter absent
+        // from Self determines the associated type or has a trait bound to prove.
         for (ii, sm) in sums.iter().enumerate().take(user.min(sums.len())) {
+            if sm.assocs.is_empty() {
+                continue;
+            }
             let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { continue };
             let hd = &sums[h as usize];
             let Some(tr) = hd.impl_trait.as_deref().filter(|_| !hd.impl_trait_args.is_empty()) else { continue };
-            let by_args = |g: &String| {
-                hd.impl_generics.iter().any(|x| x.0 == *g) && hd.impl_trait_args.iter().any(|a| syn_names(a, g)) && !hd.impl_self_ty.as_ref().is_some_and(|t| syn_names(t, g))
-            };
-            if sm.assocs.iter().any(|a| a.generics.iter().any(|g| by_args(g) && syn_names(&a.value, g))) {
+            if hd.impl_generics.iter().any(|(name, bounds)| {
+                hd.impl_trait_args.iter().any(|arg| syn_names(arg, name))
+                    && !hd.impl_self_ty.as_ref().is_some_and(|ty| syn_names(ty, name))
+                    && (bounds.iter().any(|bound| !bound.starts_with(['\'', '?']) && !bound.starts_with(crate::types::CONST_GENERIC))
+                        || sm.assocs.iter().any(|assoc| assoc.generics.contains(name) && syn_names(&assoc.value, name)))
+            }) {
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
                 p.targ_traits.insert(tr.rsplit("::").next().unwrap_or(tr).to_string());
             }
@@ -4918,15 +4942,17 @@ impl Program {
         };
         include_overloads(&mut p.peq);
         include_overloads(&mut p.pord);
-        // (the trait arguments of the program's impls of its generic traits, for each of their methods, when they name
-        // none of the impl's parameters: `impl Get<u64> for S`'s `get` is not `Get<u8>`'s (Cx::impl_targs_differ))
+        // Keep the trait argument patterns of each implementing function. Concrete trait arguments
+        // can select an overload directly, while generic patterns also bind the impl's parameters.
         for i in 0..p.names.len() {
             let Some(ii) = p.item_of.get(i).copied().flatten().map(|x| x as usize).filter(|&x| x < user) else { continue };
             let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) else { continue };
             let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.is_some() && !hs.impl_trait_args.is_empty()) else { continue };
             let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
             if let (_, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
-                if !args.iter().any(|&a| p.has_param(a)) {
+                if args.iter().any(|&a| p.has_param(a)) {
+                    p.generic_impl_fn_targs.insert(i as u32, args);
+                } else {
                     p.impl_fn_targs.insert(i as u32, args);
                 }
             }
@@ -5347,7 +5373,7 @@ impl Program {
         };
         let box_meets = |tr: &str, boxed: usize, st: &Option<TySyn>, of_dyn: &Option<TySyn>| {
             let unmet = |b: &String| match (st, of_dyn) {
-                (Some(st), _) => bound_unmet_syn(b, st, sums, user),
+                (Some(st), _) => bound_unmet_syn(b, st, sums, user) || boxed_local_unmet(b, st, sums, user),
                 // (the generic impl for a Box of a trait object: only a closure bound, which says nothing of the
                 // impl's own parameters)
                 (None, Some(d)) => is_closure_bound(b) && bound_unmet_syn(b, d, sums, user),
@@ -6028,6 +6054,7 @@ impl Program {
                 }
             }
         }
+        p.track_path_values |= p.cow_path_base.is_some();
         Ok(p)
     }
 
@@ -6691,6 +6718,27 @@ impl Program {
     pub fn std_text_alias(&self, x: &str) -> bool {
         let last = x.rsplit("::").next().unwrap_or(x);
         matches!(last, "Path" | "OsStr") && !self.struct_index.contains_key(last)
+    }
+
+    fn std_os_str_type<'a>(&'a self, mut name: &'a str) -> bool {
+        for _ in 0..16 {
+            if name == "std::ffi::OsStr" {
+                return true;
+            }
+            if self.struct_index.contains_key(name) {
+                return false;
+            }
+            let Some((params, ty)) = self.aliases.get(name) else { return false };
+            if !params.is_empty() {
+                return false;
+            }
+            if name == "OsStr" && !self.os_str_alias_shadowed && matches!(ty, TySyn::Str) {
+                return true;
+            }
+            let TySyn::Named(alias) = ty else { return false };
+            name = alias;
+        }
+        false
     }
 
     pub fn std_path_type(&self, ty: &TySyn) -> bool {
@@ -9707,6 +9755,22 @@ impl Program {
                 let Some(&id) = self.struct_index.get(n) else {
                     return Err(format!("cannot find type `{n}`"));
                 };
+                if n == "Cow"
+                    && let [borrowed @ TySyn::Named(_)] = args.as_slice()
+                    && self.cow_slice_base == Some(id)
+                    && self.std_path_type(borrowed)
+                    && let Some(&path_cow) = self.struct_index.get("__CowPath")
+                {
+                    return Ok(Ty::Struct(path_cow));
+                }
+                if self.cow_slice_base == Some(id)
+                    && let Some(os_str_cow) = self.cow_os_str_base
+                    && let [TySyn::Named(borrowed)] = args.as_slice()
+                    && names(borrowed).is_none()
+                    && self.std_os_str_type(borrowed)
+                {
+                    return Ok(Ty::Struct(os_str_cow));
+                }
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 if let Some(declarations) = self.const_param_tys.get(&id) {
@@ -11403,8 +11467,8 @@ impl Program {
     }
 
     /// Parse an associated constant in the context of its declaring implementation.
-    pub(crate) fn const_initializer(&self, name: &str, text: &str) -> R<crate::parse::Expr> {
-        if !text.contains("Self") {
+    pub fn const_initializer(&self, name: &str, text: &str) -> R<crate::parse::Expr> {
+        if !name.as_bytes().contains(&b':') || !text.contains("Self") {
             return crate::parse::parse_expr(text);
         }
         // (`Self` as a type argument in an associated const of a type without parameters, `impl Group { const WIDTH:
@@ -14991,12 +15055,13 @@ impl Program {
                         vs.push((v.name.clone(), v.kind, fs, v.discr));
                     }
                     let tag = b.tag;
-                    let (vs, size, align) = self.enum_layout(&b.name, vs, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, tag);
                     let d = self.structs.get_mut(id as usize);
                     if d.size != size || d.align != align {
                         changed = true;
                     }
                     d.variants = vs;
+                    d.nullable_fn_pointer = nullable_fn_pointer;
                     d.size = size;
                     d.align = align;
                 } else {
@@ -15026,13 +15091,14 @@ impl Program {
                         .map(|v| (v.name.clone(), v.kind, v.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect::<Vec<(String, Ty)>>(), v.discr))
                         .collect();
                     let tag = b.tag;
-                    let (vs, size, align) = self.enum_layout(&b.name, vs, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, tag);
                     let d = self.structs.get_mut(id);
                     let moved = d.variants.iter().zip(&vs).any(|(a, b)| a.fields.iter().zip(&b.fields).any(|(x, y)| x.2 != y.2));
                     if d.size != size || d.align != align || moved {
                         changed = true;
                     }
                     d.variants = vs;
+                    d.nullable_fn_pointer = nullable_fn_pointer;
                     d.size = size;
                     d.align = align;
                 } else {
@@ -15061,7 +15127,11 @@ impl Program {
             return None;
         }
         let target_base = self.base_of(target);
-        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned").then_some(target)
+        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr").then_some(target)
+    }
+
+    pub fn path_cow_constructor(&self, constructor: u32) -> Option<u32> {
+        self.cow_path_base.filter(|_| self.is_prelude_cow_slice(self.base_of(constructor)))
     }
 
     /// Select the standard Cow's representation from its constructor argument.
@@ -15362,8 +15432,9 @@ impl Program {
                         .collect();
                     vs.push((v.name.clone(), v.kind, fs, v.discr));
                 }
-                let (vs, size, align) = self.enum_layout(&b.name, vs, b.tag);
+                let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, b.tag);
                 d.variants = vs;
+                d.nullable_fn_pointer = nullable_fn_pointer;
                 d.size = size;
                 d.align = align;
             } else {
@@ -15445,16 +15516,32 @@ impl Program {
         (out, off.next_multiple_of(align), align)
     }
 
-    /// The tag (discriminant) goes first, and the payload in an area all variants share
+    /// Lay out the discriminant and payload, or use the null function pointer to encode None.
     fn enum_layout(
         &self,
         name: &str,
         vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
         tag: Ty,
-    ) -> (Vec<VariantDef>, u32, u32) {
+    ) -> (Vec<VariantDef>, u32, u32, bool) {
         // (an enum of no variants has no values: no tag, size 0, as rustc lays it out)
         if vs.is_empty() {
-            return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1));
+            return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1), false);
+        }
+        if matches!(name, "Option" | "__p_Option")
+            && let [(absent, VariantKind::Unit, empty, 0), (present, VariantKind::Tuple, payload, 1)] = vs.as_slice()
+            && let [(_, ty @ Ty::Fn(_))] = payload.as_slice()
+            && absent == "None" && present == "Some" && empty.is_empty()
+            && self.struct_index.get(name).and_then(|&id| self.struct_item.get(id as usize))
+                .is_some_and(|&item| item >= self.std_items_from)
+        {
+            let (size, align) = self.size_align(*ty);
+            let variants = vs.into_iter().map(|(name, kind, fields, discr)| VariantDef {
+                name,
+                kind,
+                fields: fields.into_iter().map(|(name, ty)| (name, ty, 0)).collect(),
+                discr,
+            }).collect();
+            return (variants, size, align, true);
         }
         let tag_size = tag.bits() / 8;
         // (`#[repr(u8)]` and the like on an enum with fields (RFC 2195): each variant is laid out as a `#[repr(C)]`
@@ -15470,7 +15557,7 @@ impl Program {
                 align = align.max(al);
                 out.push(VariantDef { name: vn, kind, fields: f.into_iter().skip(1).collect(), discr });
             }
-            return (out, size.next_multiple_of(align), align);
+            return (out, size.next_multiple_of(align), align, false);
         }
         let mut laid = vec![];
         let (mut pmax, mut palign) = (0u32, 1u32);
@@ -15492,7 +15579,7 @@ impl Program {
                 discr,
             })
             .collect();
-        (out, (poff + pmax).next_multiple_of(align), align)
+        (out, (poff + pmax).next_multiple_of(align), align, false)
     }
 
     /// Whether the result of fn id may hold a value of its type parameter k: the result names k, or another type
@@ -17791,10 +17878,11 @@ impl Program {
                         })
                         .collect();
                 } else {
-                    let (vs, size, align) = self.enum_layout(&sdefs[id].1, rv, tag);
+                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&sdefs[id].1, rv, tag);
                     let sd = self.structs.get_mut(id);
                     sd.tag = tag;
                     sd.variants = vs;
+                    sd.nullable_fn_pointer = nullable_fn_pointer;
                     sd.size = size;
                     sd.align = align;
                 }
@@ -19424,6 +19512,44 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
             });
     }
     false
+}
+
+/// A std trait bound that `Box<X>` (Boxes nested) cannot meet, with X a type of the program's without an impl or a
+/// derive of the trait (nor the program one for a Box): std implements these for `Box<X>` only when X has them, and the goal is knowable, Box being
+/// fundamental and X local, so no other crate adds the impl (`impl<T: Iterator> Tr for T` beside `impl Tr for
+/// Box<L>` do not overlap)
+fn boxed_local_unmet(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
+    const FORWARDED: [&str; 18] = [
+        "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "Display", "Debug", "Clone", "Default", "Error", "Hash",
+        "Hasher", "PartialEq", "Eq", "PartialOrd", "Ord", "Read", "Write", "BufRead", "Future",
+    ];
+    let user = user.min(sums.len());
+    let b = b.trim();
+    // (a bound that binds the trait's associated types only, `Iterator<Item = u8>`: the trait is still unmet)
+    let (path, bindings) = b.split_once('<').unwrap_or((b, ""));
+    let path = path.trim();
+    let tr = path.rsplit("::").next().unwrap_or(path);
+    if path.contains(['(', '+']) || b.contains('+') || !bindings.is_empty() && !bindings.split(',').all(|x| x.contains('='))
+        || !FORWARDED.contains(&tr) || sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(tr))
+    {
+        return false;
+    }
+    let mut c = c;
+    let mut boxed = false;
+    while let TySyn::App(n, args) = c
+        && n == "Box"
+        && let [inner] = args.as_slice()
+    {
+        c = inner;
+        boxed = true;
+    }
+    let (TySyn::Named(name) | TySyn::App(name, _)) = c else { return false };
+    let local = sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == *name) || s.enums.iter().any(|d| d.0 == *name));
+    let of_trait = |s: &Summary| s.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr));
+    boxed
+        && local
+        && !sums[..user].iter().any(|s| of_trait(s) && matches!(s.impl_self.as_deref(), Some(n) if n == name || n == "Box"))
+        && !sums[..user].iter().any(|s| s.derives.iter().any(|(t, ds)| t == name && ds.iter().any(|d| d.rsplit("::").next() == Some(tr))))
 }
 
 /// A bound written `Fn(..)`, `FnMut(..)` or `FnOnce(..)`
