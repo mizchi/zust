@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797096272837,
+  "lastUpdate": 1797096280429,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -386382,6 +386382,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/31949688aaec50a08181b49ae807b60ff0573fe0"
         },
         "date": 1797095508128,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 81.481,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 76.19,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.591,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1375ccc2e99853b18a5304e8fd648ee252cef927",
+          "message": "Support exact size and cloning for iter::once (#1905)\n\n* Support exact size and cloning for iter::once\n\n* Record expected output for the runtime fixture",
+          "timestamp": "2026-12-13T02:08:21+09:00",
+          "tree_id": "daee38aaf0436d3e27b26d56a4d17f25313f73e3",
+          "url": "https://github.com/mizchi/zust/commit/1375ccc2e99853b18a5304e8fd648ee252cef927"
+        },
+        "date": 1797096279375,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
