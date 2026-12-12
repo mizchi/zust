@@ -3376,7 +3376,12 @@ impl Session {
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
         // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
-        if (has_mod_word || own_lines != 0) && src0.contains("trait") {
+        let scoped_io_methods = prog.enable_scoped_io_methods();
+        if scoped_io_methods {
+            prog.trait_import_hoists.clone_from(&marks);
+            prog.trait_import_item_cols.clone_from(&item_cols);
+        }
+        if scoped_io_methods || (has_mod_word || own_lines != 0) && src0.contains("trait") {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
@@ -4610,12 +4615,15 @@ impl Session {
             }
         }
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()
-            || deferred_trait_import_key.is_some()).then(|| {
+            || deferred_trait_import_key.is_some() || scoped_io_methods).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
             if let Some(deferred_key) = deferred_trait_import_key {
                 hash.add(&deferred_key);
+            }
+            if scoped_io_methods {
+                hash.add(&prog.own_src);
             }
             hash.add(&prog.trait_import_hoists);
             hash.finish()
@@ -13760,11 +13768,13 @@ impl Session {
         let pf = a.prog.prelude_from as usize;
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
+        let io_scopes = a.prog.has_scoped_io_methods();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if let Some(key) = a.trait_import_scope_key && item < pf {
                 let source = &a.src[a.items[item].start..a.items[item].end];
                 if a.cache_numeric_from_scopes && source.contains("from")
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
+                    || io_scopes && a.prog.may_call_scoped_io_method(source)
                 {
                     h.add(&key);
                     h.add(&a.items[item].line);
@@ -13987,7 +13997,7 @@ impl Session {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
                     hash_variant_imports(r as usize, h);
-                    if scalar_scopes {
+                    if scalar_scopes || io_scopes {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -14005,14 +14015,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes {
+                                if scalar_scopes || io_scopes {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
