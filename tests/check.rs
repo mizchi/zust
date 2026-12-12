@@ -9784,6 +9784,24 @@ fn main() {}
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+#[test]
+fn static_closure_checks_capture_types() {
+    let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let input = r#"
+async fn static_task<F: FnOnce() -> usize + Send + 'static>(f: F) -> usize { f() }
+async fn query<T: Send>(value: T) -> usize {
+    static_task(move || std::mem::size_of::<T>()).await
+}
+fn main() {}
+"#;
+    let errors = check(input);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let capture = input.replace("std::mem::size_of::<T>()", "{ drop(value); 0 }");
+    let errors = check(&capture);
+    assert!(errors.iter().any(|error| error.msg.contains("E0310")), "{errors:?}");
+}
+
 /// A generic function that bounds its parameter by 'static (`S: 'static`) knows that in its closures too: a method of
 /// `impl<S: 'static> Task<S>` called on a capture there asks it of the capture's `S` (tokio's
 /// `LocalOwnedTasks::remove`, `self.with_inner(|inner| inner.list.remove(task.header_ptr()))`, #743). The closure's

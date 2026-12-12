@@ -9637,7 +9637,14 @@ impl Cx<'_> {
         }
         match t {
             Ty::Struct(s) if self.prog.is_placeholder(s) => (!self.placeholder_static(s)).then_some(s),
-            Ty::Struct(s) => self.prog.structs[s as usize].args.iter().find_map(|&a| self.non_static_placeholder(a, depth + 1)),
+            Ty::Struct(s) => {
+                // Closure instantiations include parent parameters and call signature types.
+                // The capture types determine whether the closure itself outlives 'static.
+                let types = super::regionck::captures(self.prog, s)
+                    .map(|(captures, _)| captures)
+                    .unwrap_or(&self.prog.structs[s as usize].args);
+                types.iter().find_map(|&ty| self.non_static_placeholder(ty, depth + 1))
+            }
             Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Slice(i) | Ty::Array(i, _) => self.non_static_placeholder(*i, depth + 1),
             _ => None,
         }
