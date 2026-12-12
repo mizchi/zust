@@ -13577,7 +13577,12 @@ impl Program {
             return (len < CONST_LEN_BASE).then_some(u64::from(len));
         }
         let crate::parse::Expr::Path(None, path) = strip_parens(e) else { return None };
-        let (index, _) = crate::ast_consteval::assoc_const(self, path)?;
+        let index = match path.segs.as_slice() {
+            [name] if !path.global && name.args.is_empty() && name.fn_args.is_none() => {
+                self.const_index.get(&name.name).copied()
+            }
+            _ => self.root_const(path).or_else(|| crate::ast_consteval::assoc_const(self, path).map(|(index, _)| index)),
+        }?;
         let mut ty = self.consts[index as usize].ty;
         while let Ty::Ref(_, inner) = ty {
             ty = *inner;
