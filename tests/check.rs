@@ -586,6 +586,44 @@ fn foreign_signatures_check_value_layouts_and_fat_pointers() {
 }
 
 #[test]
+fn a_generic_where_bound_can_supply_methods_on_a_slice_reference() {
+    let source = r#"
+trait Compare<T> {
+    fn compare(&self, other: T) -> bool;
+}
+
+impl<'a, 'b> Compare<&'b [u8]> for &'a [u8] {
+    fn compare(&self, other: &'b [u8]) -> bool { *self == other }
+}
+
+struct Bytes(Vec<u8>);
+
+impl Bytes {
+    fn as_bytes(&self) -> &[u8] { &self.0 }
+}
+
+impl<'a, T> Compare<T> for &'a Bytes
+where
+    &'a [u8]: Compare<T>,
+{
+    fn compare(&self, other: T) -> bool {
+        let bytes = (*self).as_bytes();
+        bytes.compare(other)
+    }
+}
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong = source.replace("bytes.compare(other)", "let result: u16 = bytes.compare(other); result != 0");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.iter().any(|diagnostic| diagnostic.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};

@@ -1488,43 +1488,61 @@ impl Cx<'_> {
         }
     }
 
-    /// A trait method supplied by a where clause for a structured type during generic checking.
+    /// A trait method supplied by a where clause for a structured or reference receiver during generic checking.
     #[cold]
     pub(crate) fn method_from_where_bound(&self, e: &Expr, operator_trait: Option<&str>) -> Option<Expr> {
         let Expr::MethodCall(receiver, method, generics, args, span) = e else { return None };
         let predicates = self.prog.fn_preds.get(&self.root)?;
         let receiver_ty = self.peek(receiver)?;
-        let self_ty = self.strip_refs(receiver_ty);
-        let Ty::Struct(sid) = self_ty else { return None };
-        if self.prog.is_placeholder(sid) || !self.prog.holds_placeholder(self_ty, 0) {
+        let pointee = self.strip_refs(receiver_ty);
+        let base = match pointee {
+            Ty::Struct(id) if !self.prog.is_placeholder(id) && self.prog.holds_placeholder(pointee, 0) => Some(self.prog.base_of(id)),
+            _ => None,
+        };
+        // The reference-to-parameter method path retains higher-ranked region obligations.
+        let allow_ref = operator_trait.is_none() && matches!(receiver_ty, Ty::Ref(..))
+            && !self.prog.is_placeholder_ty(pointee) && !Program::std_inherent(pointee, method);
+        if base.is_none() && !allow_ref {
             return None;
         }
         if operator_trait.is_none() && self.prog.fns_named(method).is_some_and(|fns| fns.iter().any(|&id| {
             let sig = &self.prog.sigs[id as usize];
-            sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none() && self.self_fits(id, self_ty)
+            sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none() && self.self_fits(id, pointee)
         })) {
             return None;
         }
         let sig = &self.prog.sigs[self.root as usize];
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
-        let base = self.prog.base_of(sid);
+        let depth_of = |target| {
+            std::iter::successors(Some(receiver_ty), |ty| match *ty {
+                Ty::Ref(_, inner) => Some(*inner),
+                _ => None,
+            }).position(|ty| ty == target)
+        };
         let mut selected = None;
+        let mut ambiguous = false;
         for (subject, qualifier, bounds) in predicates {
             let subject_ty = self.prog.pred_subject(subject, qualifier, sig, &names, &types).or_else(|| {
                 // A projection within this receiver's type may still be rigid in the caller's environment.
                 if let crate::types::TySyn::App(name, _) = subject
-                    && self.prog.struct_index.get(name) == Some(&base)
+                    && base.is_some_and(|id| self.prog.struct_index.get(name) == Some(&id))
                 {
                     return self.resolve_body_ty(subject).ok();
                 }
                 None
             });
-            if subject_ty != Some(self_ty) {
+            let Some(self_ty) = subject_ty else { continue };
+            let reference = matches!(self_ty, Ty::Ref(..));
+            if !(base.is_some() && self_ty == pointee || allow_ref && reference) {
                 continue;
             }
+            let Some(depth) = depth_of(self_ty) else { continue };
             for bound in bounds {
                 let Some((trait_name, trait_args)) = crate::ast_summary::bound_args(bound) else { continue };
+                if self.explicit_trait.as_ref().is_some_and(|(name, tr)| name == method && tr != &trait_name) {
+                    continue;
+                }
                 if let Some(wanted) = operator_trait {
                     if trait_name != wanted {
                         continue;
@@ -1547,14 +1565,35 @@ impl Cx<'_> {
                     declaration.has_self && declaration.params.len() == args.len() + 1
                         && self.prog.names[id as usize].rsplit("::").next() == Some(method)
                 });
-                if let Some(id) = id {
-                    if selected.replace((bound, id)).is_some() {
-                        return None;
-                    }
+                let Some(id) = id else { continue };
+                if reference && (self.prog.ref_trait_hidden(&trait_name)
+                    || !(self.prog.holds_placeholder(self_ty, 0) || trait_args.iter().any(|ty| {
+                        self.prog.resolve_g(ty, &names).ok().is_some_and(|ty| self.prog.holds_placeholder(self.prog.subst(ty, &types), 0))
+                    })))
+                {
+                    continue;
+                }
+                let borrow = self.prog.recv_code(id);
+                let receiver = match borrow {
+                    0 => self_ty,
+                    1 => Ty::Ref(false, intern(self_ty)),
+                    2 => Ty::Ref(true, intern(self_ty)),
+                    _ => continue,
+                };
+                // Probe an existing reference before the autoref that would recreate it after dereferencing.
+                let rank = depth_of(receiver).map_or((depth, borrow), |d| (d, 0));
+                if selected.is_none_or(|(current, _, _, _)| rank < current) {
+                    selected = Some((rank, (depth, borrow), self_ty, bound));
+                    ambiguous = false;
+                } else if selected.is_some_and(|(current, _, _, _)| rank == current) {
+                    ambiguous = true;
                 }
             }
         }
-        let (bound, id) = selected?;
+        if ambiguous {
+            return None;
+        }
+        let (_, (derefs, borrow), self_ty, bound) = selected?;
         let self_source = self.prog.dyn_src(self_ty, "")?;
         let Expr::Path(qualified, mut path) = crate::parse::parse_expr(&format!("<{self_source} as {bound}>::{method}")).ok()? else { return None };
         let (method_segment, trait_segments) = path.segs.split_last_mut()?;
@@ -1562,16 +1601,11 @@ impl Cx<'_> {
         trait_segments.last_mut()?.args.retain(|arg| !matches!(arg, GArg::Bind(..)));
         path.pos = span.at;
         let mut receiver = (**receiver).clone();
-        let mut ty = receiver_ty;
-        while let Ty::Ref(_, inner) = ty {
+        for _ in 0..derefs {
             receiver = Expr::Unary("*".into(), Box::new(receiver), *span);
-            ty = *inner;
         }
-        match self.prog.recv_code(id) {
-            0 => {}
-            1 => receiver = Expr::Ref(false, Box::new(receiver)),
-            2 => receiver = Expr::Ref(true, Box::new(receiver)),
-            _ => return None,
+        if borrow != 0 {
+            receiver = Expr::Ref(borrow == 2, Box::new(receiver));
         }
         let args = std::iter::once(receiver).chain(args.iter().cloned()).collect();
         Some(Expr::Call(Box::new(Expr::Path(qualified, path)), args))
