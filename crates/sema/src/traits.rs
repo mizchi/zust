@@ -1975,8 +1975,14 @@ impl TraitDb {
     /// Fill holes in a trait bound by a unique impl whose predicates can be proved.
     /// A forwarding impl can determine its argument from a more specific predicate.
     pub fn infer_bound_args(&self, p: &Program, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        self.infer_bound_args_in(p, subject, name, args, None)
+    }
+
+    pub(crate) fn infer_bound_args_in(
+        &self, p: &Program, subject: Ty, name: &str, args: &[Ty], assumed_trait: Option<(Ty, &str, &[Ty])>,
+    ) -> Option<Vec<Ty>> {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
-        cx.infer_bound_args(subject, name, args, 8).ok().flatten()
+        cx.infer_bound_args(subject, name, args, 8, assumed_trait).ok().flatten()
     }
 
     pub fn holds_in(&self, p: &Program, t: Ty, b: &str, gn: &[&str], inst: &[Ty]) -> Ans {
@@ -2760,7 +2766,9 @@ impl BindingOwner<'_> {
 }
 
 impl Cx<'_> {
-    fn infer_bound_args(&mut self, subject: Ty, name: &str, args: &[Ty], depth: u32) -> Result<Option<Vec<Ty>>, ()> {
+    fn infer_bound_args(
+        &mut self, subject: Ty, name: &str, args: &[Ty], depth: u32, assumed_trait: Option<(Ty, &str, &[Ty])>,
+    ) -> Result<Option<Vec<Ty>>, ()> {
         if depth == 0 || !ground(self.p, subject, 0) || self.steps >= 128 {
             return Err(());
         }
@@ -2776,6 +2784,9 @@ impl Cx<'_> {
         let Some(clauses) = self.db.clauses.get(name) else { return Ok(None) };
         let mut found = None;
         for clause in clauses {
+            if self.db.callable_signatures.contains_key(&clause.item) && self.never_callable(subject) {
+                continue;
+            }
             let mut sol = vec![None; clause.n];
             if !mtch(self.p, clause.self_ty.ok_or(())?, subject, &mut sol, false, 0) {
                 continue;
@@ -2800,7 +2811,8 @@ impl Cx<'_> {
             }
 
             let mut excluded = false;
-            for pred in &clause.body {
+            let mut discharged = Vec::new();
+            for (index, pred) in clause.body.iter().enumerate() {
                 // Ground predicates can rule out an otherwise matching candidate.
                 let Some(subject) = self.isubst(pred.ty, &sol, 0) else { continue };
                 let Some(formals) = pred.args.as_ref() else { continue };
@@ -2808,6 +2820,12 @@ impl Cx<'_> {
                     .map(|(value, shape)| value.or(*shape).unwrap_or(Ty::Param(crate::program::HOLE)))
                     .collect();
                 let actual: Vec<_> = formals.iter().map(|&t| self.p.subst(t, &partial)).collect();
+                if pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none()
+                    && assumed_trait == Some((subject, pred.tr.as_str(), actual.as_slice()))
+                {
+                    discharged.push(index);
+                    continue;
+                }
                 if actual.iter().all(|&t| ground(self.p, t, 0)) {
                     let mut bound = pred.clone();
                     bound.ty = subject;
@@ -2818,7 +2836,7 @@ impl Cx<'_> {
                         excluded = true;
                         break;
                     }
-                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1)? {
+                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait)? {
                     if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
                         excluded = true;
                         break;
@@ -2835,7 +2853,15 @@ impl Cx<'_> {
             if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
                 continue;
             }
-            let result = self.body(FUEL, clause, &sol);
+            let result = if discharged.is_empty() {
+                self.body(FUEL, clause, &sol)
+            } else {
+                let mut remaining = clause.clone();
+                for index in discharged.into_iter().rev() {
+                    remaining.body.remove(index);
+                }
+                self.body(FUEL, &remaining, &sol)
+            };
             match result {
                 Ans::No => continue,
                 Ans::Overflow => return Err(()),
@@ -3744,21 +3770,20 @@ impl Cx<'_> {
         }
     }
 
+    fn never_callable(&self, t: Ty) -> bool {
+        t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::Array(..) | Ty::Slice(_))
+            || matches!(t, Ty::Struct(x) if {
+                let b = self.p.base_of(x);
+                self.p.structs[x as usize].placeholder.is_none() && !self.p.closure_of_struct.contains_key(&b)
+                    && self.p.struct_item.get(b as usize).is_some_and(|&i| i < self.p.prelude_from)
+            })
+    }
+
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
-        // (a Fn trait of a value that is never callable on stable Rust: a scalar, `()`, str, an array or slice, a struct
-        // of the program's that is not a closure)
-        if matches!(tr, "Fn" | "FnMut" | "FnOnce") {
-            let never = t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::Array(..) | Ty::Slice(_))
-                || matches!(t, Ty::Struct(x) if {
-                    let b = self.p.base_of(x);
-                    self.p.structs[x as usize].placeholder.is_none() && !self.p.closure_of_struct.contains_key(&b)
-                        && self.p.struct_item.get(b as usize).is_some_and(|&i| i < self.p.prelude_from)
-                });
-            if never {
-                return Ans::No;
-            }
+        if matches!(tr, "Fn" | "FnMut" | "FnOnce") && self.never_callable(t) {
+            return Ans::No;
         }
         // (an unsized type (str, a slice, a trait object) is never Copy, Clone, Sized or Default: those need a value of
         // the type itself)
