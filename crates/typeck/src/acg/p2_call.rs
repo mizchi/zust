@@ -2271,17 +2271,22 @@ impl Cx<'_> {
         // Probe it before looking for methods of the receiver's `Deref` target.
         if method == "into" && margs.is_empty() && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
-            && let Some(target @ (Ty::Array(..) | Ty::Bool)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(target @ (Ty::Array(..) | Ty::Bool | Ty::Box(_))) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
             && let Some(source) = self.peek(recv)
         {
-            if !self.inherent_into_on(source) {
-                let name = if target == Ty::Bool { "bool::from" } else { "__array::from" };
-                let selected = self.trait_candidate_where(name, "From", |id| {
-                    let sig = &self.prog.sigs[id as usize];
-                    let mut solved = vec![None; sig.generics.len()];
-                    sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
-                        && sig.params.first().is_some_and(|&ty| self.prog.match_ty_exact(ty, source, &mut solved))
-                });
+            if !self.inherent_into_on(source) || matches!(target, Ty::Box(_)) && self.explicit_trait.is_some() {
+                let selected = match target {
+                    Ty::Box(_) => self.user_from_for_box(target, source),
+                    _ => {
+                        let name = if target == Ty::Bool { "bool::from" } else { "__array::from" };
+                        self.trait_candidate_where(name, "From", |id| {
+                            let sig = &self.prog.sigs[id as usize];
+                            let mut solved = vec![None; sig.generics.len()];
+                            sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
+                                && sig.params.first().is_some_and(|&ty| self.prog.match_ty_exact(ty, source, &mut solved))
+                        })
+                    }
+                };
                 if let Some(id) = selected {
                     return self.call_fn(id, None, &[recv], None, Some(target), SP);
                 }
@@ -2657,13 +2662,6 @@ impl Cx<'_> {
             let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string());
             let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
             let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
-            // (a program's own `impl From<X> for Box<dyn Error + ..>` for the receiver's type: that impl, before std's
-            // `From<E: Error>`, which X need not meet (anyhow's `impl From<Error> for Box<dyn StdError + Send + Sync>`))
-            if std_into && matches!(target, Ty::Box(Ty::Dyn(_))) && let Some(t) = rt.filter(|&t| !self.prog.has_param(t))
-                && let Some(id) = self.user_from_for_box(target, t)
-            {
-                return self.call_fn(id, None, &[&**recv], None, Some(target), SP);
-            }
             // (into a `Box<dyn Error>`: std's `From<&str>` / `From<String>` / `From<E: Error>` of it)
             if std_into && matches!(target, Ty::Box(Ty::Dyn(tr)) if crate::types::dyn_autos(tr).0 == "Error") && !rt.is_some_and(|t| matches!(t, Ty::Struct(sid) if own(sid))) {
                 let (v, t) = self.expr(recv, None)?;
@@ -9301,20 +9299,23 @@ impl Cx<'_> {
         }
     }
 
-    /// 同じ名前の trait impl の関数 (`P::from` が `From<&str>` と `From<String>`) から、最初の引数の型で選ぶ
-    /// The program's own `impl From<t> for target`, target a `Box<dyn Tr + ..>` (anyhow's `impl From<Error> for
-    /// Box<dyn StdError + Send + Sync + 'static>`): of the `Box::from` fns, the one whose self type is target and whose
-    /// parameter t is
-    pub(crate) fn user_from_for_box(&self, target: Ty, t: Ty) -> Option<u32> {
+    /// A From implementation whose self type and argument match this conversion.
+    pub(crate) fn user_from_for_box(&self, target: Ty, source: Ty) -> Option<u32> {
         let key = "Box::from";
-        let group: Vec<u32> = self.prog.index.get(key).copied().into_iter().chain(self.prog.overloads.get(key).into_iter().flatten().copied()).collect();
-        group.into_iter().find(|&c| {
-            let sig = &self.prog.sigs[c as usize];
-            sig.generics.is_empty()
-                && sig.self_ty == Some(target)
-                && sig.params.len() == 1
-                && sig.params[0] == t
-                && sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == Some("From"))
+        self.prog.index.get(key).copied().into_iter().chain(self.prog.overloads.get(key).into_iter().flatten().copied()).find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            let (Some(self_ty), [input]) = (sig.self_ty, sig.params.as_slice()) else { return false };
+            if !sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("From")) {
+                return false;
+            }
+            if sig.generics.is_empty() {
+                return self_ty == target && *input == source;
+            }
+            let mut args = vec![None; sig.generics.len()];
+            self.prog.match_ty_exact(self_ty, target, &mut args)
+                && self.prog.match_ty_exact(*input, source, &mut args)
+                && args.iter().all(Option::is_some)
+                && self.prog.impl_sized_args_fit(id, &args)
         })
     }
 
