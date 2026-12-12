@@ -4923,25 +4923,24 @@ impl Cx<'_> {
     /// A shared reference argument whose outer borrow cannot flow into the result.
     pub(crate) fn bk_ret_skips_argument_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
-        // A generic lookup such as remove_entry<Q>(&mut self, key: &Q)
-        // -> Option<(K, V)> has no named regions. The known empty result
-        // mask rules out an outer loan, but K or V can still hold references.
-        if sig.regions.is_none() && sig.ret_from == 1 << 63
-            && sig.has_self && index > 0 && matches!(sig.params.first(), Some(Ty::Ref(..)))
-            && matches!(sig.params.get(index), Some(Ty::Ref(false, Ty::Param(_))))
-            && self.prog.has_param(sig.ret)
-        {
-            return true;
+        if !matches!(sig.params.get(index), Some(Ty::Ref(false, _))) {
+            return false;
         }
-        matches!(sig.params.get(index), Some(Ty::Ref(false, _)))
-            && sig.ret_from & crate::types::OPAQUE_FROM == 0
-            && !self.prog.has_param(sig.ret)
-            && sig.regions.as_deref().is_some_and(|regions| {
-                regions.ty_outlives.is_empty() && regions.derived_ty.is_empty()
-                    && regions.slots.get(index).and_then(|codes| codes.first()).is_some_and(|&outer| {
-                        !regions.derived.iter().any(|&(_, from, to)| from == outer || to == outer)
-                    })
+        let Some(regions) = &sig.regions else {
+            // With an elided lookup key such as remove_entry<Q>(&mut self, key: &Q),
+            // the empty result mask excludes the outer loan. A generic result can
+            // still hold references from the referent.
+            return sig.ret_from == 1 << 63
+                && sig.has_self && index > 0 && matches!(sig.params.first(), Some(Ty::Ref(..)))
+                && matches!(sig.params[index], Ty::Ref(false, Ty::Param(_)))
+                && self.prog.has_param(sig.ret);
+        };
+        sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && regions.ty_outlives.is_empty() && regions.derived_ty.is_empty()
+            && regions.slots.get(index).and_then(|codes| codes.first()).is_some_and(|&outer| {
+                !regions.derived.iter().any(|&(_, from, to)| from == outer || to == outer)
             })
+            && !self.prog.has_param(sig.ret)
             && self.bk_ret_skips_reference_region(id, index)
     }
 
