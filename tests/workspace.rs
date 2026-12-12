@@ -2563,7 +2563,8 @@ pub use hidden as provide;
             ("second.rs", r#"
 #[macro_export]
 macro_rules! hidden {
-    () => { 41u32 };
+    () => {{ $crate::visible::call!(@inner) }};
+    (@inner) => { 41u32 };
 }
 pub use hidden as provide;
 mod internal {
@@ -2571,6 +2572,11 @@ mod internal {
 }
 pub mod visible {
     pub use super::internal::call;
+}
+pub mod deeper {
+    pub mod child {
+        pub use crate::hidden as call;
+    }
 }
 "#),
             ("app.rs", r#"
@@ -2580,15 +2586,22 @@ const _: () = {
     provide!(Baked);
 };
 use ::second::provide as imported;
-use second::visible::call as nested;
+use second::visible::{self, call as nested};
+use second::deeper::{self as imported_parent};
+use second as imported_crate;
+mod local {
+    pub use second::visible::call;
+}
+use crate::local::{self as local_alias};
 fn main() {
     println!("{} {} {} {} {}", Baked::VALUE, second::provide!(), imported!(), second::visible::call!(), nested!());
+    println!("{} {} {} {} {}", visible::call!(), imported_parent::child::call!(), imported_crate::visible::call!(), local_alias::call!(), ::second::visible::call!());
 }
 "#),
             ("ws.txt", "lib first first.rs\nlib second second.rs\nbin app app.rs first second\n"),
         ],
     );
-    assert_eq!(want, "31 41 41 41 41\n");
+    assert_eq!(want, "31 41 41 41 41\n41 41 41 41 41\n");
     assert_eq!(got, want);
 }
 

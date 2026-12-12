@@ -3737,15 +3737,20 @@ struct MacroAliases<'a> {
 struct ModuleMacros<'a> {
     paths: HashMap<(usize, &'a str), usize>,
     exports: HashMap<usize, HashMap<String, &'a str>>,
-    imports: HashMap<String, Vec<ModuleImport>>,
+    imports: HashMap<String, Vec<ModuleImport<'a>>>,
     dependencies: Option<&'a DependencyMacroRoutes<'a>>,
 }
 
-struct ModuleImport {
+struct ModuleImport<'a> {
     start: usize,
     end: usize,
     owner: usize,
-    target: usize,
+    target: ImportedMacroModule<'a>,
+}
+
+enum ImportedMacroModule<'a> {
+    Local(usize),
+    Dependency { modules: &'a DependencyMacroModules<'a>, path: String },
 }
 
 struct MacroImport<'a> {
@@ -3764,6 +3769,7 @@ struct ExportedMacroImport {
     module: usize,
     public: bool,
     absolute: bool,
+    module_only: bool,
     path: Vec<String>,
     alias: String,
 }
@@ -3779,7 +3785,8 @@ enum MacroSources<'a> {
 }
 
 type MacroModuleExports<'a> = HashMap<&'a str, String>;
-type DependencyMacroRoutes<'a> = HashMap<&'a str, HashMap<String, MacroModuleExports<'a>>>;
+type DependencyMacroModules<'a> = HashMap<String, MacroModuleExports<'a>>;
+type DependencyMacroRoutes<'a> = HashMap<&'a str, DependencyMacroModules<'a>>;
 
 impl<'a> MacroAliases<'a> {
     fn new(text: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sources: MacroSources<'a>) -> Self {
@@ -3836,13 +3843,13 @@ impl<'a> MacroAliases<'a> {
                         let mut self_items = Vec::new();
                         crate::lexer::use_walk_in(toks, text.as_bytes(), k + 1, semi, vec![], &mut paths, &mut self_items);
                         for (i, (path, alias)) in paths.into_iter().enumerate() {
-                            if !self_items.contains(&i)
-                                && let (Ok(path), Ok(alias)) = (path.into_iter().map(String::from_utf8).collect(), String::from_utf8(alias))
+                            if let (Ok(path), Ok(alias)) = (path.into_iter().map(String::from_utf8).collect(), String::from_utf8(alias))
                                 && alias != "_"
                             {
                                 let absolute = tk(k + 1) == ":";
                                 if !absolute || dependencies.is_some() {
-                                    exported_imports.push(ExportedMacroImport { start, end, module, public, absolute, path, alias });
+                                    let module_only = self_items.contains(&i);
+                                    exported_imports.push(ExportedMacroImport { start, end, module, public, absolute, module_only, path, alias });
                                 }
                             }
                         }
@@ -3933,7 +3940,7 @@ impl<'a> MacroAliases<'a> {
         // Each pass resolves imports against the previous pass's module exports.
         // Named imports shadow a glob, and different glob targets are ambiguous.
         let mut prior: HashMap<usize, HashMap<String, &'a str>> = HashMap::default();
-        let mut module_imports: HashMap<String, Vec<ModuleImport>> = HashMap::default();
+        let mut module_imports: HashMap<String, Vec<ModuleImport<'_>>> = HashMap::default();
         for pass in 0..=imports.len() {
             let mut next: HashMap<usize, HashMap<String, (Option<&'a str>, bool)>> = HashMap::default();
             let mut bindings = Vec::new();
@@ -3963,10 +3970,29 @@ impl<'a> MacroAliases<'a> {
                     }
                 }
                 let from = (!import.absolute).then(|| path.iter().try_fold(start, |at, p| modules.get(&(at, p.as_str())).copied())).flatten();
-                if pass == 0 && !glob && let Some(target) = from.and_then(|from| modules.get(&(from, name))).copied() {
-                    module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
-                        start: import.start, end: import.end, owner: import.module, target,
+                if pass == 0 && !glob {
+                    let local = from.and_then(|from| modules.get(&(from, name))).copied().map(ImportedMacroModule::Local);
+                    let target = local.or_else(|| {
+                        if from.is_some() && import.path.len() > 1 {
+                            return None;
+                        }
+                        let (root, segments) = import.path.split_first()?;
+                        let modules = dependencies?.get(root.as_str())?;
+                        let path = segments.join("::");
+                        let has_exports = path.is_empty() || modules.contains_key(&path) || modules.keys().any(|export| {
+                            export.strip_prefix(&path).is_some_and(|suffix| suffix.starts_with("::"))
+                        });
+                        has_exports.then_some(ImportedMacroModule::Dependency { modules, path })
                     });
+                    if let Some(target) = target {
+                        module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
+                            start: import.start, end: import.end, owner: import.module, target,
+                        });
+                    }
+                }
+                // `use module::{self}` imports only the type namespace of the module.
+                if import.module_only {
+                    continue;
                 }
                 let mut add = |alias: &str, target| {
                     bindings.push((alias.to_string(), target, import, glob));
@@ -4029,11 +4055,13 @@ impl<'a> MacroAliases<'a> {
 
     #[cold]
     #[inline(never)]
-    fn exported_module_call(&self, macros: &ModuleMacros<'a>, call: usize, token: impl Fn(usize) -> &'a str) -> Option<&'a str> {
+    fn exported_module_call(
+        &self, macros: &ModuleMacros<'a>, call: usize, token: impl Fn(usize) -> &'a str, ident: impl Fn(usize) -> bool,
+    ) -> Option<&'a str> {
         let colons = |index| index >= 2 && token(index - 2) == ":" && token(index - 1) == ":";
         if !colons(call) { return None; }
         let mut start = call;
-        while start >= 3 && colons(start) && path_seg(token(start - 3).as_bytes()) {
+        while start >= 3 && colons(start) && ident(start - 3) && path_seg(token(start - 3).as_bytes()) {
             start -= 3;
         }
         let mut parts = (start..call).step_by(3).map(&token).peekable();
@@ -4055,11 +4083,25 @@ impl<'a> MacroAliases<'a> {
             }
             name => {
                 if let Some(import) = macros.imports.get(name).into_iter().flatten()
-                    .filter(|entry| entry.owner == current && entry.start <= call && call < entry.end)
+                    .filter(|entry| (!colons(start) || matches!(entry.target, ImportedMacroModule::Local(_)))
+                        && entry.owner == current && entry.start <= call && call < entry.end)
                     .max_by_key(|entry| entry.start)
                 {
-                    owner = import.target;
                     parts.next();
+                    match &import.target {
+                        ImportedMacroModule::Local(module) => owner = *module,
+                        ImportedMacroModule::Dependency { modules, path } => {
+                            if parts.peek().is_none() {
+                                return modules.get(path)?.get(token(call)).map(String::as_str);
+                            }
+                            let mut nested = path.clone();
+                            for part in parts {
+                                if !nested.is_empty() { nested.push_str("::"); }
+                                nested.push_str(part);
+                            }
+                            return modules.get(&nested)?.get(token(call)).map(String::as_str);
+                        }
+                    }
                 } else if (colons(start) || !macros.paths.contains_key(&(current, name)))
                     && let Some(target) = macros.dependencies.and_then(|dependencies| dependencies.get(name))
                         .and_then(|routes| routes.get(&parts.clone().skip(1).collect::<Vec<_>>().join("::")))
@@ -4684,7 +4726,9 @@ fn expand_joined(
             let is_stringify = name == "stringify";
             let bare_stringify = is_stringify && !colons(i);
             let key = if colons(i) { name } else { origins.scoped_name(name, ident_start) };
-            let module_target = aliases.module_macros.as_deref().and_then(|paths| aliases.exported_module_call(paths, i, tk_str));
+            let module_target = aliases.module_macros.as_deref().and_then(|paths| {
+                aliases.exported_module_call(paths, i, tk_str, |segment| toks[segment].0 == 0 && !label(segment))
+            });
             let mut rules = macros.get(module_target.unwrap_or(key)).or_else(|| {
                 if aliases.names.is_empty() {
                     return None;
