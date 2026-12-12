@@ -5096,7 +5096,7 @@ impl Cx<'_> {
             "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "sort_unstable_by" | "sort_unstable_by_key" | "sort_by_cached_key"
                 | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right"
                 | "as_mut_ptr" | "as_mut_slice" | "as_mut_str" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut"
-                | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "as_chunks_mut" | "as_rchunks_mut" | "first_chunk_mut" | "last_chunk_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
+                | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "align_to_mut" | "as_chunks_mut" | "as_rchunks_mut" | "first_chunk_mut" | "last_chunk_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
         )
     }
 

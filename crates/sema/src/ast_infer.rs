@@ -6016,7 +6016,7 @@ impl Inf<'_> {
         }
         // A struct that dereferences to a sequence can use its iteration, chunking and splitting methods.
         if callee.is_none() && hops > 0
-            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut") && args.is_empty()
+            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut") && args.is_empty()
                 || matches!(n, "split" | "rsplit" | "split_mut" | "split_at" | "split_at_mut") && args.len() == 1)
         {
             let root = self.find(rv);
@@ -6645,6 +6645,19 @@ impl Inf<'_> {
                 let tuple = self.prog.tuple_base(2);
                 let fields = if n.starts_with("as_rchunks") { vec![remainder, chunks] } else { vec![chunks, remainder] };
                 self.adt(tuple, fields)
+            }
+            "align_to" | "align_to_mut" if avs.is_empty() => {
+                let target = match tf.as_slice() {
+                    [GArg::Ty(ty)] => self.ty_var(ty),
+                    _ => self.var(),
+                };
+                let mutable = n == "align_to_mut";
+                let original_slice = self.with(Shape::Slc(el));
+                let target_slice = self.with(Shape::Slc(target));
+                let original = self.with(Shape::Ref(mutable, original_slice));
+                let middle = self.with(Shape::Ref(mutable, target_slice));
+                let tuple = self.prog.tuple_base(3);
+                self.adt(tuple, vec![original, middle, original])
             }
             "partition_point" => match self.prog.index.get("__exr_slice_partition_point").copied() {
                 Some(id) => self.apply_seq_helper(id, el, avs),
