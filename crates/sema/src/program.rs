@@ -17643,8 +17643,9 @@ impl Program {
             | (Ty::Ptr(_, a), Ty::Ref(_, b))
             | (Ty::Slice(a), Ty::Slice(b))
             | (Ty::Box(a), Ty::Box(b)) => self.match_ty_in(*a, *b, sol, exact),
-            // (a const generic length: solved with an array Ty::Array(Unit, m) carrying the length)
-            (Ty::Array(a, n), Ty::Array(b, m)) if n >= CONST_LEN_BASE && m < CONST_LEN_BASE => {
+            // Bind an impl's const parameter to the argument's length, including
+            // a symbolic length from a different generic parameter list.
+            (Ty::Array(a, n), Ty::Array(b, m)) if n >= CONST_LEN_BASE => {
                 self.match_ty_in(Ty::Param((n - CONST_LEN_BASE) as u8), Ty::Array(intern(Ty::Unit), m), sol, exact) && self.match_ty_in(*a, *b, sol, exact)
             }
             (Ty::Array(a, n), Ty::Array(b, m)) => n == m && self.match_ty_in(*a, *b, sol, exact),
