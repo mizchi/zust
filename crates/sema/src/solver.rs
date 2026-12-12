@@ -1680,6 +1680,33 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// int_lit_by_impl for a trait's default method called on recv, by the trait as the sig writes it (`Tr<T>`, a
+    /// path): the name is cut out only for a receiver with type arguments, the one that can have a literal in them
+    pub fn int_lit_by_trait_of(&mut self, recv: u32, trait_of: &str) {
+        let mut root = self.find(recv);
+        while let Some(Shape::Ref(_, inner)) = self.shape[root as usize] {
+            root = self.find(inner);
+        }
+        let Some(Shape::Adt(_, st, len)) = self.shape[root as usize] else { return };
+        // (a literal or an ADT, which can hold one, among the type arguments)
+        let mut open = false;
+        for i in st..st + len {
+            let r = self.find(self.adt_args[i as usize]);
+            open = match self.shape[r as usize] {
+                None => self.int_lit.get(r as usize).copied().unwrap_or(false),
+                Some(Shape::Adt(..)) => true,
+                _ => false,
+            };
+            if open {
+                break;
+            }
+        }
+        if open {
+            let tr = trait_of.split('<').next().unwrap_or(trait_of).trim();
+            self.int_lit_by_impl(recv, tr.rsplit("::").next().unwrap_or(tr), 0);
+        }
+    }
+
     /// An integer literal's variable among the type arguments of the receiver of a trait's default method (`Some(3).hi()`
     /// with `impl<T: Speak> Speak for Option<T>` and `impl Speak for isize` only): the one impl of the trait for the
     /// receiver's type asks its parameters' bounds of them, which take the one integer type that meets them, as rustc
@@ -1692,6 +1719,7 @@ impl<'p> Solver<'p> {
             root = self.find(inner);
         }
         if let Some(Shape::Adt(base, st, len)) = self.shape[root as usize]
+            && len > 0
             && depth < 4
             && self.prog.tdb.user.contains(tr)
         {

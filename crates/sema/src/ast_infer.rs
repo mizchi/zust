@@ -1534,8 +1534,7 @@ impl Inf<'_> {
         if prog.sigs[id as usize].has_body
             && let Some(tr) = prog.sigs[id as usize].trait_of.as_deref()
         {
-            let tr = tr.split('<').next().unwrap_or(tr).trim();
-            self.int_lit_by_impl(recv, tr.rsplit("::").next().unwrap_or(tr), 0);
+            self.int_lit_by_trait_of(recv, tr);
         }
         if let Some(tf) = self.turbofish.take() {
             // SAFETY: tf は推論の間生きている関数の構文木の中を指す

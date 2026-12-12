@@ -1882,7 +1882,8 @@ impl Cx<'_> {
         // (a method of an impl for a reference to the object, `impl Tr for &dyn Tr` (`__dyn_Tr::__ref_f`), whose self is
         // the receiver as it is: `(&x).f()` of an `x: &dyn Tr` (`f(&self)` at `&&dyn Tr`), `x.h()` of a `self` one.
         // rustc's probe takes it at its first step, before the object's own (the vtable's) a deref further)
-        if let Some(rt @ Ty::Ref(..)) = self.peek(recv)
+        if self.prog.any_dyn_ref_impl
+            && let Some(rt @ Ty::Ref(..)) = self.peek(recv)
             && Self::dyn_ref_principal(rt).is_some()
             && let Some(call) = self.dyn_ref_impl_call(recv, rt, method, gargs, margs)
         {
@@ -2132,9 +2133,8 @@ impl Cx<'_> {
         }
         // (a Box or a Deref struct over a scalar with `impl Get for &isize`'s `get(self)`: `(&*x).get()`, the probe's
         // autoref at the scalar's step (regions/rcvr-borrowed-to-region))
-        if !self.prog.ref_impls.is_empty() && self.explicit_trait.is_none() && !prim_own
+        if self.explicit_trait.is_none() && !prim_own && self.prog.scalar_ref_impls()
             && let Some(t @ (Ty::Box(_) | Ty::Struct(_) | Ty::Ref(_, Ty::Box(_) | Ty::Struct(_)))) = self.peek(recv)
-            && self.prog.ref_impls.iter().any(|(r, _)| matches!(r, Ty::Ref(false, p) if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char)))
             && let Some((k, id)) = self.deref_to_scalar_ref_impl(t, method)
         {
             let mut place = paren((**recv).clone());

@@ -392,6 +392,7 @@ check-pass	associated-types/issue-20763-1.rs
 check-pass	associated-types/issue-20763-2.rs
 check-pass	associated-types/issue-20825-2.rs
 compile-fail	associated-types/issue-20825.rs
+check-pass	associated-types/issue-21363.rs
 check-pass	associated-types/issue-21726.rs
 compile-fail	associated-types/issue-22037.rs
 check-pass	associated-types/issue-22066.rs
@@ -1620,6 +1621,7 @@ compile-fail	closures/closure-arg-type-mismatch-method-receiver.rs
 compile-fail	closures/closure-array-break-length.rs
 compile-fail	closures/closure-bounds-static-cant-capture-borrowed.rs
 compile-fail	closures/closure-bounds-subtype.rs
+run-pass	closures/closure-capture-after-clone.rs
 check-pass	closures/closure-capture-hrtb-gat-no-ice-120811.rs
 compile-fail	closures/closure-expected-type/expect-region-supply-region-2.rs
 compile-fail	closures/closure-expected-type/expect-region-supply-region.rs
@@ -2921,6 +2923,7 @@ compile-fail	dst/issue-90528-unsizing-suggestion-2.rs
 compile-fail	dst/issue-90528-unsizing-suggestion-3.rs
 compile-fail	dst/issue-90528-unsizing-suggestion-4.rs
 run-pass	dst/match-dst-struct.rs
+run-pass	dst/reborrow-mut-dyn-trait-field.rs
 check-pass	dst/tuple-with-unsized-tail-field.rs
 run-pass	dst/unsized-str-mutability.rs
 check-pass	dst/unsized-tuple-trait-tail.rs
@@ -5155,6 +5158,7 @@ check-pass	lint/non-local-defs/convoluted-locals-131474-with-mods.rs
 check-pass	lint/non-local-defs/convoluted-locals-131474.rs
 check-pass	lint/non-local-defs/convoluted-locals-132427.rs
 check-pass	lint/non-local-defs/exhaustive-trait.rs
+check-pass	lint/non-local-defs/exhaustive.rs
 check-pass	lint/non-local-defs/from-local-for-global.rs
 check-pass	lint/non-local-defs/inside-macro_rules.rs
 check-pass	lint/non-local-defs/local.rs
@@ -7704,6 +7708,7 @@ compile-fail	regions/lifetime-not-long-enough-suggestion-regression-test-124563.
 compile-fail	regions/multiple-sources-for-outlives-requirement.rs
 compile-fail	regions/outlives-with-missing.rs
 run-pass	regions/owned-implies-static.rs
+run-pass	regions/rcvr-borrowed-to-region.rs
 compile-fail	regions/region-borrow-params-issue-29793-big.rs
 compile-fail	regions/region-borrow-params-issue-29793-small.rs
 check-pass	regions/region-bound-extra-bound-in-inherent-impl.rs
@@ -9305,6 +9310,7 @@ check-pass	traits/bound/recursion.rs
 check-pass	traits/bound/recursive-trait-bound-on-type-param.rs
 compile-fail	traits/bound/sugar.rs
 compile-fail	traits/bound/unknown-assoc-with-const-arg.rs
+run-pass	traits/bug-7183-generics.rs
 run-pass	traits/bug-7295.rs
 run-pass	traits/cache-issue-18209.rs
 compile-fail	traits/cast-as-dyn-trait-wo-assoc-type-issue-21950.rs

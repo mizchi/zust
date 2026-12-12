@@ -8493,7 +8493,8 @@ impl Cx<'_> {
             }
         }
         // (`<dyn Tr as Tr>::f(x)` / `<dyn Tr>::f(x)`: the object's method, the vtable's, as `Tr::f(x)` calls it, not the
-        // trait's default that the path names for the object type)
+        // trait's default that the path names for the object type. Not a method with a bound on Self, `where Self:
+        // Sized` that the object does not meet or `where Self: Trait` that makes the trait not dyn compatible)
         if let Expr::Path(Some(q), p) = strip_paren(func)
             && !cargs.is_empty()
             && matches!(p.segs.len(), 1 | 2)
@@ -8505,7 +8506,9 @@ impl Cx<'_> {
             && let Some(m) = p.segs.last()
             && self.prog.traits.get(principal).is_some_and(|ds| ds.iter().any(|&d| {
                 let sg = &self.prog.sigs[d as usize];
-                sg.has_self && matches!(sg.params.first(), Some(Ty::Ref(..))) && self.prog.names[d as usize].rsplit("::").next() == Some(m.name.as_str())
+                let own = |b: &String| b == principal || sg.trait_of.as_deref() == Some(b.as_str());
+                sg.has_self && matches!(sg.params.first(), Some(Ty::Ref(..))) && sg.generics.first().is_none_or(|g| g.1.iter().all(own))
+                    && self.prog.names[d as usize].rsplit("::").next() == Some(m.name.as_str())
             }))
         {
             let head = crate::parse::Seg { name: principal.to_string(), args: vec![], fn_args: None, text: principal.to_string() };

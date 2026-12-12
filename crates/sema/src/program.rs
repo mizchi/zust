@@ -1301,6 +1301,12 @@ pub struct Program {
     /// The program's impls for references to objects, `impl<'a> Tr for &'a (dyn Tr + 'a)` (the reference type, the
     /// trait), told apart by the object's principal (same_dyn_ref), not its lifetime
     pub dyn_ref_impls: Vec<(Ty, String)>,
+    /// Whether the program has an impl for a reference to an object at all, generic ones included (`impl<'a> Tr for
+    /// &'a dyn Tr`, `__dyn_Tr::__ref_m`): a method call's look for one is skipped without
+    pub any_dyn_ref_impl: bool,
+    /// Whether an impl for a shared reference to a scalar is the program's (`impl Get for &isize`), the first time
+    /// scalar_ref_impls asks
+    pub scalar_ref_impls_cell: std::sync::OnceLock<bool>,
     /// generic impls for references: (self type with the impl's parameters, trait, number of parameters, each
     /// parameter's bounds)
     pub ref_impl_pats: Vec<(Ty, String, usize, Vec<Vec<String>>)>,
@@ -3373,6 +3379,8 @@ impl Program {
             impl_targs_lts: HashSet::default(),
             ref_impls: Default::default(),
             dyn_ref_impls: Vec::new(),
+            any_dyn_ref_impl: false,
+            scalar_ref_impls_cell: std::sync::OnceLock::new(),
             ref_impl_pats: vec![],
             slice_impl_pats: vec![],
             dyn_impls: FxSet::default(),
@@ -5429,6 +5437,9 @@ impl Program {
             // parameters by the object as written)
             if sn.starts_with("__dyn_") {
                 // (one for a reference to the object, `impl<'a> Tr for &'a (dyn Tr + 'a)`: the reference implements Tr)
+                if let Some(TySyn::Ref(..)) = &sm.impl_self_ty {
+                    p.any_dyn_ref_impl = true;
+                }
                 if let Some(TySyn::Ref(..)) = &sm.impl_self_ty
                     && p.traits.contains_key(tr)
                 {
@@ -19469,10 +19480,30 @@ impl Program {
         }
     }
 
+    /// Whether an impl for a shared reference to a scalar is the program's (`impl Get for &isize`), which a method call
+    /// on a Box or a Deref struct over that scalar may take by an autoref at the scalar's step
+    #[inline]
+    pub fn scalar_ref_impls(&self) -> bool {
+        *self.scalar_ref_impls_cell.get_or_init(|| {
+            self.ref_impls.iter().any(|(r, _)| matches!(r, Ty::Ref(false, p) if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char)))
+        })
+    }
+
     /// The impls for a reference whose trait, one of the program's, has a default method m taking self (see
     /// Program::ref_impl_defaults): the reference type and the trait
+    #[inline]
     pub fn ref_impl_defaults(&self, m: &str) -> &[(Ty, String)] {
-        let map = self.ref_impl_defaults.get_or_init(|| {
+        let map = self.ref_impl_defaults.get_or_init(|| self.build_ref_impl_defaults());
+        if map.is_empty() {
+            return &[];
+        }
+        map.get(m).map_or(&[], Vec::as_slice)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_ref_impl_defaults(&self) -> FxMap<String, Vec<(Ty, String)>> {
+        {
             let mut map: FxMap<String, Vec<(Ty, String)>> = FxMap::default();
             for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)) {
                 if !self.user_traits.contains(tr) {
@@ -19486,8 +19517,7 @@ impl Program {
                 }
             }
             map
-        });
-        map.get(m).map_or(&[], Vec::as_slice)
+        }
     }
 
     fn method_name(name: &str) -> &str {
