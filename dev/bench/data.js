@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797063450178,
+  "lastUpdate": 1797064204139,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -194615,6 +194615,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 55.405,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb2fd7ac584692bc332e69297c47a939a735a0ef",
+          "message": "zago check: leave out dependency bodies; fn keys hold their own item's macro spans (#1838)\n\n* zago check: leave out dependency bodies; fn keys hold their own item's macro spans\n\n- zago check of a workspace crate reads the bodies record its last build wrote\n  (session/bodies.rs) and leaves those dependency bodies out, as build_one does. A\n  diagnostic outside the crate's own lines checks it again with every body. Service:\n  prep 1.8 s -> 1.3 s.\n- A fn's cache key held the hash of the whole source's macro spans, whose offsets every\n  edit that changes a length before them moves: one edit of a crate's own code made\n  every fn miss in a crate with a dependency with spans (tokio, chrono). It now holds\n  the spans of the fn's own item, at offsets from its start, their expansions numbered\n  in order (MacroSpans::range_key). Service's check of an edit: 1408 of 2023 fns\n  checked -> 10 of 2002.\n\nrealworld service, an edit of the app: zago check 5.8 s -> 4.3 s, build 4.9 s -> 4.2 s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* fn keys: inlined bodies' macro spans too\n\nAn -O caller takes in the bodies of the user fns it inlines (two deep). The\nwhole-source span key covered their spans before; with the key cut to the\ncaller's own item, an inlined body's spans (an edition among them) left the\ncaller's key. Each inlined body's range key now goes in.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T17:12:17+09:00",
+          "tree_id": "6fad331e6bedc6c32dc32d287563507f610822b2",
+          "url": "https://github.com/mizchi/zust/commit/bb2fd7ac584692bc332e69297c47a939a735a0ef"
+        },
+        "date": 1797064201460,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 145.921,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.868,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.907,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 47.186,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 32.438,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.394,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.561,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.906,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 811.773,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 653.917,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.827,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 74.138,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 213.881,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.961,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.019,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.561,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.833,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4008.742,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.995,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 97.049,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.608,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 51.137,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 97.458,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 163.943,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.795,
             "unit": "ms"
           }
         ]
