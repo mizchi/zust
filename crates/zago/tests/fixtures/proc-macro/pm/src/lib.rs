@@ -101,7 +101,12 @@ pub fn derive_describe(item: TokenStream) -> TokenStream {
             k += 1;
         }
     }
-    format!("impl {name} {{ pub fn describe() -> String {{ ::re::label(\"{name}\", {fields}) }} }}").parse().unwrap()
+    format!(r#"impl {name} {{
+        pub fn describe() -> String {{ ::re::label("{name}", {fields}) }}
+        pub fn package() -> (&'static str, Option<&'static str>) {{
+            (::core::env!("CARGO_PKG_NAME"), ::std::option_env!("CARGO_PKG_NAME"))
+        }}
+    }}"#).parse().unwrap()
 }
 
 /// `sum!(a, b, ..)`: `(a + b + ..)`
