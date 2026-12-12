@@ -7054,7 +7054,7 @@ fn first_unused_import(src: &str, items: &[SrcItem], own_lines: usize, lint_deni
         "Mul", "Div", "Rem", "Neg", "Not", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "Index", "IndexMut", "Drop", "Clone", "Copy",
         "Default", "Fn", "FnMut", "FnOnce", "Future", "IntoFuture", "Sum", "Product", "Step", "Termination", "Pointer", "LowerHex", "UpperHex",
         "Octal", "Binary", "LowerExp", "UpperExp", "Send", "Sync", "Sized", "Unpin", "SliceIndex", "Pattern", "ToSocketAddrs", "OsStrExt",
-        "OsStringExt", "PermissionsExt", "MetadataExt", "FileExt", "CommandExt", "ExitStatusExt", "AsRawFd", "FromRawFd", "IntoRawFd",
+        "OsStringExt", "PermissionsExt", "MetadataExt", "FileExt", "DirBuilderExt", "CommandExt", "ExitStatusExt", "AsRawFd", "FromRawFd", "IntoRawFd",
     ];
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let marks = if own_lines == 0 { Vec::new() } else { crate::prep::hoist_marks(src) };
