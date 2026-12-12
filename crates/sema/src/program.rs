@@ -2122,22 +2122,35 @@ impl Insts {
                 // impls it does not know (the solver answers those))
                 // (`Self` in the bound of an inherent impl's method, `fn contains<T: Into<Self>>(self, other: T)` (tokio's
                 // Ready): the impl's type, which no parameter's name says)
-                let self_tr: Option<String> = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
-                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0)).map(|st| {
-                        let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
-                        let mut out = String::new();
-                        let mut rest = tr.as_str();
-                        while let Some(k) = rest.find("Self") {
-                            let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
-                            out.push_str(&rest[..k]);
-                            out.push_str(if whole { &name } else { "Self" });
-                            rest = &rest[k + 4..];
-                        }
-                        out + rest
-                    })
+                let bound_self = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
+                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0))
                 } else {
                     None
                 };
+                // Keep Self typed while solving Fn(Self::Token). Inserting a slice's spelling
+                // into the bound would produce a path like `&[u8]::Token`.
+                let callable = bound_self.and_then(|st| {
+                    let (kind, inputs, output) = parse_fn_bound(tr)?;
+                    let resolve = |syn: &TySyn| {
+                        let ty = prog.resolve_bound_g(syn, &gn, Some(st)).ok()?;
+                        let ty = prog.subst(ty, &args);
+                        (!prog.has_param(ty) && !prog.mentions_assoc(ty)).then(|| prog.tn(ty))
+                    };
+                    let inputs = inputs.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+                    Some(format!("{kind}({}) -> {}", inputs.join(", "), resolve(&output)?))
+                });
+                let self_tr = callable.or_else(|| bound_self.map(|st| {
+                    let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
+                    let mut out = String::new();
+                    let mut rest = tr.as_str();
+                    while let Some(k) = rest.find("Self") {
+                        let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
+                        out.push_str(&rest[..k]);
+                        out.push_str(if whole { &name } else { "Self" });
+                        rest = &rest[k + 4..];
+                    }
+                    out + rest
+                }));
                 let tr: &String = self_tr.as_ref().unwrap_or(tr);
                 let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
