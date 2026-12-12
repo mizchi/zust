@@ -11774,15 +11774,9 @@ impl __FromIter for PathBuf {
     }
 }
 
-impl From<&str> for PathBuf {
-    fn from(s: &str) -> PathBuf {
-        PathBuf { s: String::from(s) }
-    }
-}
-
-impl From<&PathBuf> for PathBuf {
-    fn from(path: &PathBuf) -> PathBuf {
-        PathBuf { s: path.s.clone() }
+impl<T: __AsPathStr + ?Sized> From<&T> for PathBuf {
+    fn from(path: &T) -> PathBuf {
+        PathBuf { s: String::from(path.__as_path_str()) }
     }
 }
 
