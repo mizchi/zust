@@ -13582,7 +13582,8 @@ impl Session {
         // (the macro spans of the fn's own item, at offsets from its start (MacroSpans::range_key): the origins of its tokens,
         // which its parse reads (parse_fn_with_spans). Not the whole source's, whose offsets every edit that changes a
         // length before them moves: one edit of the crate's own code made every fn of a dependency with spans miss)
-        let item_spans = || a.macro_spans.as_ref().map(|m| m.range_key(a.items[ii].start, a.items[ii].end)).unwrap_or_default();
+        let spans_of = |ri: usize| a.macro_spans.as_ref().map(|m| m.range_key(a.items[ri].start, a.items[ri].end)).unwrap_or_default();
+        let item_spans = || spans_of(ii);
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
             if let Some(key) = a.numeric_from_scope_key && ii < pf
@@ -13792,6 +13793,16 @@ impl Session {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
                     hash_variant_imports(r as usize, h);
+                    // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
+                    // reads them, an edition among them, as the caller's own (item_spans))
+                    if a.macro_spans_key != 0 {
+                        h.add(&spans_of(ri as usize));
+                        for r2 in a.ref_fns(r as usize) {
+                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
+                                h.add(&spans_of(ri2 as usize));
+                            }
+                        }
+                    }
                     if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri as usize) {
                         h.add(&mask);
                     }
