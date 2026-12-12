@@ -7616,6 +7616,19 @@ impl Cx<'_> {
         if sig.self_ty.is_some() {
             return;
         }
+        if let Ty::Struct(closure) = st
+            && self.prog.closure_of_struct.contains_key(&self.prog.base_of(closure))
+            && let Some(&count) = self.prog.trait_ngen.get(tr)
+            && let Some(known) = sol.get(1..count)
+            && let Some(arguments) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, known)
+        {
+            for (slot, argument) in sol.iter_mut().skip(1).zip(arguments) {
+                if slot.is_none() {
+                    *slot = Some(argument);
+                }
+            }
+            return;
+        }
         let Some(imps) = self.prog.impl_targs.get(tr) else { return };
         let fits: Vec<Vec<Ty>> = imps
             .iter()

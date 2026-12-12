@@ -1909,6 +1909,30 @@ impl TraitDb {
         Some((*self.callable_signatures.get(&clause.item)?, args))
     }
 
+    /// Recover arguments of a callable blanket impl from the concrete closure's signature.
+    #[cold]
+    pub fn callable_receiver_trait_args(&self, p: &Program, receiver: Ty, tr: &str, known: &[Option<Ty>]) -> Option<Vec<Ty>> {
+        let (signature, head) = self.callable_signature_template(tr, known.len())?;
+        let (params, ret) = p.callable_sig(receiver)?;
+        if params.len() != signature.params.len() {
+            return None;
+        }
+        let slots = head.iter().map(|&arg| match arg {
+            Ty::Param(index) => Some(index as usize),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()?;
+        let mut solution = vec![None; slots.iter().copied().max()? + 1];
+        for (&slot, &value) in slots.iter().zip(known) {
+            solution[slot] = value;
+        }
+        if !signature.params.iter().copied().zip(params).chain([(signature.ret, ret)])
+            .all(|(formal, actual)| p.match_ty_exact(formal, actual, &mut solution))
+        {
+            return None;
+        }
+        slots.into_iter().map(|slot| solution[slot]).collect()
+    }
+
     /// A closure has the signature required by an applicable blanket impl, if
     /// no other blanket head can match the same trait arguments.
     pub(crate) fn closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Ty> {
