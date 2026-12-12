@@ -556,7 +556,7 @@ fn strip_projections(t: &mut PTy, params: &[&str]) {
         PTy::Path(None, p) => path(p, params),
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => strip_projections(i, params),
         PTy::Tuple(ts) => ts.iter_mut().for_each(|t| strip_projections(t, params)),
-        PTy::Fn(args, ret) => {
+        PTy::Fn(args, ret, _) => {
             args.iter_mut().for_each(|t| strip_projections(t, params));
             strip_projections(ret, params);
         }
@@ -649,7 +649,7 @@ fn ty_path_names(t: &PTy, out: &mut Vec<String>, include_members: bool) {
         }
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty_path_names(i, out, include_members),
         PTy::Tuple(ts) => ts.iter().for_each(|t| ty_path_names(t, out, include_members)),
-        PTy::Fn(ps, r) => {
+        PTy::Fn(ps, r, _) => {
             ps.iter().for_each(|t| ty_path_names(t, out, include_members));
             ty_path_names(r, out, include_members);
         }
@@ -1654,7 +1654,7 @@ fn unsized_elem_hidden(t: &PTy, binder: bool, hidden: bool, depth: u32) -> Optio
         }
         PTy::Ref(_, _, e) | PTy::Ptr(_, e) => go(e, binder, hidden),
         PTy::Tuple(xs) => xs.iter().find_map(|x| go(x, binder, hidden)),
-        PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).find_map(|x| go(x, true, true)),
+        PTy::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).find_map(|x| go(x, true, true)),
         // (a trait object's `Fn(..)` sugar, `Box<dyn Fn(&[[u8]])>`: an `impl Fn(&[str])` parameter is a type parameter's
         // bound, which rustc accepts)
         PTy::Dyn(bs) => bs.iter().find_map(|b| match b {
@@ -2360,7 +2360,7 @@ pub fn static_field_unmet(src: &str, it: &SrcItem, statics: &crate::fxhash::FxMa
         match t {
             PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, k, statics, depth + 1),
             PTy::Tuple(ts) => ts.iter().find_map(|t| walk(t, k, statics, depth + 1)),
-            PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).find_map(|t| walk(t, k, statics, depth + 1)),
+            PTy::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).find_map(|t| walk(t, k, statics, depth + 1)),
             PTy::Path(None, p) => {
                 let s = p.segs.last()?;
                 // (one of the program's by its name alone: not a parameter of the item's of that name)
@@ -2535,7 +2535,7 @@ fn path_names(t: &PTy, depth: u32) -> Vec<String> {
         }
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => out.extend(path_names(i, depth + 1)),
         PTy::Tuple(ts) => ts.iter().for_each(|t| out.extend(path_names(t, depth + 1))),
-        PTy::Fn(ps, r) => {
+        PTy::Fn(ps, r, _) => {
             ps.iter().for_each(|t| out.extend(path_names(t, depth + 1)));
             out.extend(path_names(r, depth + 1));
         }
@@ -2619,7 +2619,7 @@ fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
                 || match t {
                     PTy::Slice(i) | PTy::Array(i, _) => has(i, depth + 1),
                     PTy::Tuple(ts) => ts.iter().any(|t| has(t, depth + 1)),
-                    PTy::Fn(ps, r) => ps.iter().any(|t| has(t, depth + 1)) || has(r, depth + 1),
+                    PTy::Fn(ps, r, _) => ps.iter().any(|t| has(t, depth + 1)) || has(r, depth + 1),
                     PTy::Path(None, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) if has(t, depth + 1)))),
                     _ => false,
                 })
@@ -2635,7 +2635,7 @@ fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
         match t {
             PTy::Slice(i) | PTy::Array(i, _) => mask(i, depth + 1),
             PTy::Tuple(ts) => ts.iter_mut().for_each(|t| mask(t, depth + 1)),
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 ps.iter_mut().for_each(|t| mask(t, depth + 1));
                 mask(r, depth + 1);
             }
@@ -3018,7 +3018,7 @@ pub fn gat_missing_bounds(src: &str, header: &SrcItem, members: &[&SrcItem], is_
                     walk(t, cx, in_fn, output, cur, uses, depth + 1);
                 }
             }
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 for t in ps.iter().chain(std::iter::once(&**r)) {
                     walk(t, cx, true, output, cur, uses, depth + 1);
                 }
@@ -3356,7 +3356,7 @@ fn implied_overflow(item: &Item, sn: &str, g: &Generics, tys: &[&PTy]) -> Option
             }
             PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => uses(i, sn, out, depth + 1),
             PTy::Tuple(ts) => ts.iter().for_each(|t| uses(t, sn, out, depth + 1)),
-            PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| uses(t, sn, out, depth + 1)),
+            PTy::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| uses(t, sn, out, depth + 1)),
             PTy::Dyn(bs) => bs.iter().for_each(|b| if let Bound::Trait(_, p) = b { uses_path(p, sn, out, depth) }),
             _ => {}
         }
@@ -3409,7 +3409,7 @@ fn implied_overflow(item: &Item, sn: &str, g: &Generics, tys: &[&PTy]) -> Option
             }
             PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => refs(i, out, depth + 1),
             PTy::Tuple(ts) => ts.iter().for_each(|t| refs(t, out, depth + 1)),
-            PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| refs(t, out, depth + 1)),
+            PTy::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| refs(t, out, depth + 1)),
             PTy::Path(_, p) => refs_path(p, out, depth),
             PTy::Dyn(bs) => bs.iter().for_each(|b| if let Bound::Trait(_, p) = b { refs_path(p, out, depth) }),
             _ => {}
@@ -3719,7 +3719,7 @@ fn names_self(t: &PTy, depth: u32) -> bool {
         PTy::Path(q, p) => q.as_deref().is_some_and(|q| names_self(q, depth + 1)) || in_path(p),
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => names_self(i, depth + 1),
         PTy::Tuple(ts) => ts.iter().any(|t| names_self(t, depth + 1)),
-        PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).any(|t| names_self(t, depth + 1)),
+        PTy::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).any(|t| names_self(t, depth + 1)),
         PTy::Impl(bs) | PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if in_path(p))),
         PTy::Macro(_) | PTy::Infer | PTy::Never => false,
     }
@@ -3774,7 +3774,7 @@ fn lifetimes(t: &PTy, out: &mut Vec<String>, elided: &mut bool, opaque: &mut boo
             }
         }
         PTy::Macro(_) | PTy::Infer => *opaque = true,
-        PTy::Fn(ps, r) => {
+        PTy::Fn(ps, r, _) => {
             // (the lifetimes of a fn pointer type are its own: only named ones count as uses)
             let (mut e, mut o) = (false, false);
             for t in ps {
@@ -4041,7 +4041,7 @@ pub fn opaque_fn_type(ty: &PTy) -> Option<PTy> {
             return None;
         }
         let (params, ret) = seg.fn_args.as_ref()?;
-        Some(PTy::Fn(params.clone(), ret.clone().unwrap_or_else(|| Box::new(PTy::Tuple(Vec::new())))))
+        Some(PTy::Fn(params.clone(), ret.clone().unwrap_or_else(|| Box::new(PTy::Tuple(Vec::new()))), false))
     })
 }
 
@@ -4339,7 +4339,7 @@ fn nested_impl(t: &PTy) -> bool {
         }
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => nested_impl(i),
         PTy::Tuple(v) => v.iter().any(nested_impl),
-        PTy::Fn(v, r) => v.iter().any(nested_impl) || nested_impl(r),
+        PTy::Fn(v, r, _) => v.iter().any(nested_impl) || nested_impl(r),
         _ => false,
     }
 }
@@ -4357,7 +4357,7 @@ pub fn has_infer(t: &PTy) -> bool {
         }
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_infer(i),
         PTy::Tuple(v) => v.iter().any(has_infer),
-        PTy::Fn(v, r) => v.iter().any(has_infer) || has_infer(r),
+        PTy::Fn(v, r, _) => v.iter().any(has_infer) || has_infer(r),
         _ => false,
     }
 }
@@ -4393,7 +4393,7 @@ fn impl_as_infer(t: &PTy) -> PTy {
         PTy::Slice(i) => PTy::Slice(b(i)),
         PTy::Array(i, n) => PTy::Array(b(i), n.clone()),
         PTy::Tuple(v) => PTy::Tuple(v.iter().map(impl_as_infer).collect()),
-        PTy::Fn(v, r) => PTy::Fn(v.iter().map(impl_as_infer).collect(), b(r)),
+        PTy::Fn(v, r, foreign_abi) => PTy::Fn(v.iter().map(impl_as_infer).collect(), b(r), *foreign_abi),
         t => t.clone(),
     }
 }
@@ -4451,7 +4451,7 @@ fn syn_mangle(t: &TySyn, out: &mut String) {
             }
             out.push('J');
         }
-        TySyn::Tuple(xs) | TySyn::FnPtr(xs) => {
+        TySyn::Tuple(xs) | TySyn::FnPtr(xs, _) => {
             out.push_str(if matches!(t, TySyn::Tuple(_)) { "T_" } else { "F_" });
             for x in xs {
                 syn_mangle(x, out);
@@ -4788,7 +4788,7 @@ fn elision_fails(ps: &[PTy]) -> bool {
 fn fn_elision_err(t: &PTy) -> bool {
     let sig = |ps: &[PTy], r: Option<&PTy>| r.is_some_and(|r| lifetime_positions(r).0 > 0) && elision_fails(ps);
     match t {
-        PTy::Fn(ps, r) => sig(ps, Some(r)) || ps.iter().any(fn_elision_err) || fn_elision_err(r),
+        PTy::Fn(ps, r, _) => sig(ps, Some(r)) || ps.iter().any(fn_elision_err) || fn_elision_err(r),
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fn_elision_err(i),
         PTy::Tuple(ts) => ts.iter().any(fn_elision_err),
         PTy::Path(q, p) => q.as_deref().is_some_and(fn_elision_err) || path_elision_err(p),
@@ -5052,7 +5052,7 @@ fn projection_error(item: &Item) -> Option<String> {
             }
             PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, g, in_bound),
             PTy::Tuple(ts) => ts.iter().find_map(|t| walk(t, g, in_bound)),
-            PTy::Fn(ps, r) => ps.iter().find_map(|t| walk(t, g, in_bound)).or_else(|| walk(r, g, in_bound)),
+            PTy::Fn(ps, r, _) => ps.iter().find_map(|t| walk(t, g, in_bound)).or_else(|| walk(r, g, in_bound)),
             PTy::Dyn(bs) | PTy::Impl(bs) => bounds_walk(bs, g, in_bound),
             _ => None,
         }
@@ -5145,7 +5145,7 @@ fn qualify_callable_output(ty: &mut TySyn, generics: &[(String, Vec<String>)]) {
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
             qualify_callable_output(inner, generics);
         }
-        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
             for arg in args {
                 qualify_callable_output(arg, generics);
             }

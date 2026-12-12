@@ -631,7 +631,7 @@ impl TraitDb {
                     && let Some(params) = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect()
                     && let Ok(ret) = p.resolve_g(&ret, &gn)
                 {
-                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { params, ret }));
+                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret }));
                 }
             }
             let mut assocs = vec![];
@@ -2504,7 +2504,7 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
                 S::Named(n) => named(n),
                 S::App(n, xs) => named(n) || xs.iter().any(|x| may(x, own, depth + 1)),
                 S::Ref(_, x) | S::Ptr(_, x) | S::Slice(x) | S::Array(x, _) | S::Assoc(x, _) => may(x, own, depth + 1),
-                S::Tuple(xs) | S::FnPtr(xs) => xs.iter().any(|x| may(x, own, depth + 1)),
+                S::Tuple(xs) | S::FnPtr(xs, _) => xs.iter().any(|x| may(x, own, depth + 1)),
                 _ => false,
             }
     }
@@ -2534,7 +2534,7 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
             S::Array(x, l) => return S::Array(Box::new(expand(x, gn, own, inside, depth + 1)), l.clone()),
             S::Assoc(x, n) => return S::Assoc(Box::new(expand(x, gn, own, inside, depth + 1)), n.clone()),
             S::Tuple(xs) => return S::Tuple(each(xs, inside)),
-            S::FnPtr(xs) => return S::FnPtr(each(xs, inside)),
+            S::FnPtr(xs, abi) => return S::FnPtr(each(xs, inside), *abi),
             _ => return t.clone(),
         };
         fn subst(t: &S, g: &[String], args: &[S], depth: u32) -> S {
@@ -2551,7 +2551,7 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
                 S::Array(x, l) => S::Array(Box::new(subst(x, g, args, depth + 1)), l.clone()),
                 S::Assoc(x, n) => S::Assoc(Box::new(subst(x, g, args, depth + 1)), n.clone()),
                 S::Tuple(xs) => S::Tuple(each(xs)),
-                S::FnPtr(xs) => S::FnPtr(each(xs)),
+                S::FnPtr(xs, abi) => S::FnPtr(each(xs), *abi),
                 _ => t.clone(),
             }
         }
@@ -2583,7 +2583,7 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
             S::Named(n) => named(n),
             S::App(n, xs) => named(n) || xs.iter().any(|x| names(p, x, gn, user, depth + 1)),
             S::Ref(_, x) | S::Ptr(_, x) | S::Slice(x) | S::Array(x, _) | S::Assoc(x, _) => names(p, x, gn, user, depth + 1),
-            S::Tuple(xs) | S::FnPtr(xs) => xs.iter().any(|x| names(p, x, gn, user, depth + 1)),
+            S::Tuple(xs) | S::FnPtr(xs, _) => xs.iter().any(|x| names(p, x, gn, user, depth + 1)),
             _ => false,
         }
     }
@@ -2627,10 +2627,13 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
         S::Tuple(xs) => format!("({})", list(xs)),
         S::Dyn(d) => format!("dyn {d}"),
         // (the last is the return value; `()` is not written)
-        S::FnPtr(xs) => match xs.split_last() {
-            Some((r, ps)) if matches!(r, S::Prim(Ty::Unit)) || matches!(r, S::Tuple(v) if v.is_empty()) => format!("fn({})", list(ps)),
-            Some((r, ps)) => format!("fn({}) -> {}", list(ps), ty_text(r, depth + 1)),
-            None => "fn()".into(),
+        S::FnPtr(xs, foreign_abi) => {
+            let abi = if *foreign_abi { "extern \"C\" " } else { "" };
+            match xs.split_last() {
+                Some((r, ps)) if matches!(r, S::Prim(Ty::Unit)) || matches!(r, S::Tuple(v) if v.is_empty()) => format!("{abi}fn({})", list(ps)),
+                Some((r, ps)) => format!("{abi}fn({}) -> {}", list(ps), ty_text(r, depth + 1)),
+                None => format!("{abi}fn()"),
+            }
         },
         // (`P::Pointer<String>`, `<S as Trait<usize>>::Assoc`, `<&J as BitAnd>::Output`, `T::Item`)
         S::Assoc(b, n) => match (&**b, gat_name(n), n.strip_prefix(TARGS_PREFIX)) {
@@ -2832,7 +2835,7 @@ fn unify(p: &Program, a: Ty, b: Ty, sol: &mut [Option<Ty>], depth: u32) -> Optio
             }
         }
         (Ty::Fn(f), Ty::Fn(g)) => {
-            if f.params.len() != g.params.len() {
+            if f.foreign_abi != g.foreign_abi || f.params.len() != g.params.len() {
                 return Some(false);
             }
             if has_ref(p, a, 0) || has_ref(p, b, 0) {
@@ -3807,7 +3810,7 @@ impl Cx<'_> {
                     ps.push(self.isubst(x, sol, depth + 1)?);
                 }
                 let ret = self.isubst(f.ret, sol, depth + 1)?;
-                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: ps, ret }))
+                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: f.foreign_abi, params: ps, ret }))
             }
             Ty::Struct(sid) if self.p.has_param(t) || has_assoc(self.p, t, 0) => {
                 let sd = &self.p.structs[sid as usize];
@@ -4150,7 +4153,8 @@ fn constrain_open_arg(p: &Program, formal: Ty, actual: Ty, shapes: &mut [Option<
         (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) | (Ty::Array(x, _), Ty::Array(y, _)) => {
             constrain_open_arg(p, *x, *y, shapes)
         }
-        (Ty::Assoc(_), _) | (Ty::Fn(_), Ty::Fn(_)) => true,
+        (Ty::Assoc(_), _) => true,
+        (Ty::Fn(a), Ty::Fn(b)) => a.foreign_abi == b.foreign_abi,
         _ => formal == actual,
     }
 }
@@ -4198,7 +4202,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
             }
         }
         (Ty::Fn(a), Ty::Fn(b)) => {
-            a.params.len() == b.params.len()
+            a.foreign_abi == b.foreign_abi && a.params.len() == b.params.len()
                 && a.params.iter().zip(&b.params).all(|(&x, &y)| mtch(p, x, y, sol, lenient, depth + 1))
                 && mtch(p, a.ret, b.ret, sol, lenient, depth + 1)
         }
@@ -4246,7 +4250,7 @@ mod tests {
     #[test]
     fn default_call_exclusion_requires_concrete_function_pointer_types() {
         let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
-        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: vec![param], ret: Ty::Unit }));
+        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params: vec![param], ret: Ty::Unit }));
         let generic = callback(Ty::Struct(p.placeholder(0, 0, "T", &[])));
         assert!(!p.tdb.excludes_default_call(&p, generic, "Choose", &[Ty::U8], true));
         assert!(!p.tdb.excludes_default_call(&p, Ty::Unit, "Choose", &[generic], true));

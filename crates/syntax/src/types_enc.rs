@@ -67,8 +67,8 @@ impl Enc for TySyn {
                 out.push(31);
                 n.enc(out);
             }
-            TySyn::FnPtr(v) => {
-                out.push(32);
+            TySyn::FnPtr(v, foreign_abi) => {
+                out.push(if *foreign_abi { 39 } else { 32 });
                 v.enc(out);
             }
             TySyn::Assoc(b, n) => {
@@ -92,7 +92,7 @@ impl Enc for TySyn {
             28 => TySyn::Str,
             c @ (29 | 30) => TySyn::Ptr(c == 30, Box::new(TySyn::dec(r)?)),
             31 => TySyn::Dyn(String::dec(r)?),
-            32 => TySyn::FnPtr(Vec::dec(r)?),
+            tag @ (32 | 39) => TySyn::FnPtr(Vec::dec(r)?, tag == 39),
             33 => TySyn::Assoc(Box::new(TySyn::dec(r)?), String::dec(r)?),
             34 => TySyn::Infer,
             35 => TySyn::Prim(Ty::Vec(u16::try_from(u64::dec(r)?).ok()?)),

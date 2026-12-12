@@ -4119,13 +4119,15 @@ impl Cx<'_> {
         } else {
             (id, sig0)
         };
-        // (a fn pointer is called with zustc's own convention, which passes structs by address)
-        if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
+        // An externally defined C function uses the same aggregate classification for either kind of call.
+        if sig.is_extern != sig.foreign_abi
+            && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))
+        {
             return err(SP, "a pointer to an extern fn that takes or returns a struct by value is not supported");
         }
         let f = self.fref(target, &sig);
         let v = self.b.ins().func_addr(PTR, f);
-        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: sig.params.clone(), ret: sig.ret }));
+        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }));
         Ok((Some(v), t))
     }
 
@@ -4142,7 +4144,7 @@ impl Cx<'_> {
             return None;
         }
         let &identity = self.prog.index.get("__core_identity")?;
-        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: vec![source], ret: source }));
+        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params: vec![source], ret: source }));
         let expression = self.keep_expr(path_expr("__core_identity"));
         Some(self.fn_value_with_owner(expression, identity, Some(signature), None))
     }
@@ -4454,6 +4456,7 @@ impl Cx<'_> {
             };
             if let Some(id) = function {
                 let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                    foreign_abi: false,
                     params: vec![source], ret: target,
                 }));
                 self.fn_value_bound = None;

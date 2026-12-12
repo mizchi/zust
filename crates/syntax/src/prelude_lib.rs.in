@@ -11,7 +11,7 @@ impl PanicInfo {
 
 unsafe extern "C" {
     #[link_name = "pthread_once"]
-    fn __exr_panic_pthread_once(once: *mut i32, init: fn()) -> i32;
+    fn __exr_panic_pthread_once(once: *mut i32, init: extern "C" fn()) -> i32;
 }
 
 static mut __EXR_PANIC_CALLER_ONCE: i32 = 0;
@@ -14542,6 +14542,28 @@ impl<T> Arc<T> {
     }
 }
 
+impl<T: Clone> Arc<T> {
+    pub fn make_mut(this: &mut Arc<T>) -> &mut T {
+        let h = this.__bx();
+        let strong = unsafe { &raw mut (*h).strong };
+        let weak = unsafe { &raw mut (*h).weak };
+        // Reserving the last strong reference makes a concurrent Weak upgrade fail.
+        if __exr_atomic_cas(strong, 1, 0) != 1 {
+            let value = unsafe { (*this.p).clone() };
+            *this = Arc::new(value);
+        } else if __exr_atomic_load(weak) != 1 {
+            let replacement = Arc::new(unsafe { this.p.read() });
+            // Transfer the old allocation's implicit weak count to its drop glue.
+            let old = __ArcWeak { p: this.p };
+            unsafe { (this as *mut Arc<T>).write(replacement); }
+            drop(old);
+        } else {
+            __exr_atomic_store(strong, 1);
+        }
+        unsafe { &mut *this.p }
+    }
+}
+
 // (std's `Arc<dyn Any + Send + Sync>::downcast`: the same allocation as an `Arc<T>` when the value is a T, its
 // count kept (clap's AnyValue::downcast_into))
 impl Arc<dyn Any + Send + Sync> {
@@ -23495,6 +23517,12 @@ impl<T> PeekMut<T> {
     pub fn deref_mut(&mut self) -> &mut T {
         self.__m = true;
         unsafe { &mut *(*self.__h).data.ptr }
+    }
+    pub fn pop(mut this: PeekMut<T>) -> T {
+        // The root still holds the selected element. The heap pop repairs the
+        // ordering after removing it, so the guard need not sift on drop.
+        this.__m = false;
+        unsafe { (*this.__h).pop().unwrap() }
     }
 }
 

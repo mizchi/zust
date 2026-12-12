@@ -5,23 +5,23 @@
 # another one nothing is checked, and the next push to main measures them anew.
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39
-no-op build	0.605	2	61c86dbe
-edit one fn	581.948	0.5	5f7b75ec
-check	3997.208	0.5	61c86dbe
+no-op build	0.607	2	cbb49bf7
+edit one fn	582.4	0.5	cbb49bf7
+check	4010.358	0.5	cbb49bf7
 cache	1902.0	0.5	61c86dbe
-LSP session	10.083	1	61c86dbe
-traits check	1219.394	0.5	61c86dbe
-traits edit	310.147	0.5	5f7b75ec
-crates no-op	2.995	2	61c86dbe
-crates edit	321.895	0.5	5f7b75ec
-patterns check	805.754	0.5	61c86dbe
-patterns edit	267.627	0.5	61c86dbe
-rw errors no-op	10.913	2	61c86dbe
-rw errors edit-app	478.775	0.5	9bfaf842
-rw errors edit-type	613.842	0.5	61c86dbe
-rw derive no-op	13.932	2	61c86dbe
-rw derive edit-app	11309.962	0.5	33101b05
-rw derive edit-type	9892.222	0.5	33101b05
+LSP session	10.091	1	cbb49bf7
+traits check	1229.504	0.5	cbb49bf7
+traits edit	311.652	0.5	cbb49bf7
+crates no-op	2.992	2	cbb49bf7
+crates edit	324.525	0.5	cbb49bf7
+patterns check	812.186	0.5	cbb49bf7
+patterns edit	269.486	0.5	cbb49bf7
+rw errors no-op	10.972	2	cbb49bf7
+rw errors edit-app	479.94	0.5	cbb49bf7
+rw errors edit-type	617.944	0.5	cbb49bf7
+rw derive no-op	13.895	2	cbb49bf7
+rw derive edit-app	11319.852	0.5	cbb49bf7
+rw derive edit-type	9906.032	0.5	cbb49bf7
 rw async no-op	20.301	2	06c37db6
 rw async edit-app	14949.386	0.5	dee139df
 rw async edit-type	14263.779	0.5	b16ec188

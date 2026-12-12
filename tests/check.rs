@@ -2,6 +2,25 @@
 use zustc::{Options, Session};
 
 #[test]
+fn foreign_function_pointers_keep_their_calling_convention() {
+    let declarations = r#"
+#[repr(transparent)]
+struct Count(u64);
+unsafe extern "C" { fn foreign(value: Count) -> Count; }
+type Callback = unsafe extern "C" fn(Count) -> Count;
+fn call(f: Callback, n: Count) -> Count { unsafe { f(n) } }
+"#;
+    let valid = format!("{declarations}fn main() {{ call(foreign, Count(2)); }}");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(&valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_abi = format!("{declarations}fn main() {{ let _: unsafe fn(Count) -> Count = foreign; }}");
+    let diagnostics = check(&wrong_abi);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("mismatched types") && error.msg.contains("extern \"C\"")), "{diagnostics:?}");
+}
+
+#[test]
 fn fn_trait_bounds_check_function_item_signatures() {
     let declarations = r##"
 extern "C" fn foreign() {}

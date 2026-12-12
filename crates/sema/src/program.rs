@@ -1587,7 +1587,7 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
         TySyn::Array(i, n) => TySyn::Array(Box::new(r(i)), n.clone()),
         TySyn::App(n, v) => TySyn::App(n.clone(), v.iter().map(r).collect()),
         TySyn::Tuple(v) => TySyn::Tuple(v.iter().map(r).collect()),
-        TySyn::FnPtr(v) => TySyn::FnPtr(v.iter().map(r).collect()),
+        TySyn::FnPtr(v, abi) => TySyn::FnPtr(v.iter().map(r).collect(), *abi),
         TySyn::Assoc(b, n) => TySyn::Assoc(Box::new(r(b)), n.clone()),
         t => t.clone(),
     }
@@ -1602,7 +1602,7 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
             has_bound_projection(inner, names)
         }
-        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => args.iter().any(|ty| has_bound_projection(ty, names)),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().any(|ty| has_bound_projection(ty, names)),
         _ => false,
     }
 }
@@ -1723,7 +1723,7 @@ fn qualify_bound_projections(
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
             qualify_bound_projections(p, inner, generics, names, self_ty, depth);
         }
-        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
             for ty in args {
                 qualify_bound_projections(p, ty, generics, names, self_ty, depth);
             }
@@ -1741,7 +1741,7 @@ fn param_projection_names(ty: &TySyn, names: &mut FxSet<String>) {
             param_projection_names(base, names);
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => param_projection_names(inner, names),
-        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
             for ty in args {
                 param_projection_names(ty, names);
             }
@@ -1780,7 +1780,7 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
         }
         TySyn::App(n, v) => TySyn::App(n.clone(), v.iter().map(r).collect()),
         TySyn::Tuple(v) => TySyn::Tuple(v.iter().map(r).collect()),
-        TySyn::FnPtr(v) => TySyn::FnPtr(v.iter().map(r).collect()),
+        TySyn::FnPtr(v, abi) => TySyn::FnPtr(v.iter().map(r).collect(), *abi),
         TySyn::Assoc(b, n) => TySyn::Assoc(Box::new(r(b)), n.clone()),
         t => t.clone(),
     }
@@ -3075,7 +3075,7 @@ fn rename_tysyn(t: &mut TySyn, from: &str, to: &str) {
             }
         }
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => rename_tysyn(i, from, to),
-        TySyn::Tuple(v) | TySyn::FnPtr(v) => {
+        TySyn::Tuple(v) | TySyn::FnPtr(v, _) => {
             for a in v {
                 rename_tysyn(a, from, to);
             }
@@ -3228,7 +3228,7 @@ impl Program {
             TySyn::Array(..) => "__array".to_string(),
             TySyn::Slice(_) => "__slice".to_string(),
             TySyn::Ptr(..) => "__ptr".to_string(),
-            TySyn::FnPtr(_) => "__fnptr".to_string(),
+            TySyn::FnPtr(_, _) => "__fnptr".to_string(),
             TySyn::Dyn(bound) => format!("__dyn_{}", bound.split(['<', '+']).next()?.trim()),
             _ => return None,
         };
@@ -6733,7 +6733,7 @@ impl Program {
             // (a reference, a pointer, a fn pointer: no rules of what it holds, but a type of its own, which an
             // argument nesting deeper each time (`S<fn(T)>` in S<T>'s fields) tells apart)
             Ty::Ref(m, i) | Ty::Ptr(m, i) if self.has_param(*i) => DTerm::Opaque(m as u32, vec![self.dterm(*i, env)]),
-            Ty::Fn(f) if self.has_param(t) => DTerm::Opaque(2, f.params.iter().chain(std::iter::once(&f.ret)).map(|&a| self.dterm(a, env)).collect()),
+            Ty::Fn(f) if self.has_param(t) => DTerm::Opaque(2 + u32::from(f.foreign_abi), f.params.iter().chain(std::iter::once(&f.ret)).map(|&a| self.dterm(a, env)).collect()),
             _ => DTerm::Inert,
         }
     }
@@ -7584,7 +7584,7 @@ impl Program {
             (Ty::Ptr(..), Ty::Ref(..)) | (Ty::Ref(..), Ty::Ptr(..)) => false,
             (Ty::Array(x, _), Ty::Array(y, _)) | (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) => self.refs_agree(*x, *y, depth + 1),
             (Ty::Fn(f), Ty::Fn(g)) if f != g && depth < 16 => {
-                f.params.len() == g.params.len() && f.params.iter().zip(&g.params).chain([(&f.ret, &g.ret)]).all(|(&p, &q)| self.refs_agree(p, q, depth + 1))
+                f.foreign_abi == g.foreign_abi && f.params.len() == g.params.len() && f.params.iter().zip(&g.params).chain([(&f.ret, &g.ret)]).all(|(&p, &q)| self.refs_agree(p, q, depth + 1))
             }
             (Ty::Struct(x), Ty::Struct(y)) if x != y && depth < 16 => {
                 self.structs[x as usize].args.iter().zip(&self.structs[y as usize].args).all(|(&p, &q)| self.refs_agree(p, q, depth + 1))
@@ -8103,8 +8103,9 @@ impl Program {
                 true
             }
             Ty::Fn(f) => match parse_fn_bound(tr) {
-                Some((_, ps, _)) => ps.len() == f.params.len(),
-                None => matches!(tr, "Fn" | "FnMut" | "FnOnce" | "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
+                Some((_, ps, _)) => !f.foreign_abi && ps.len() == f.params.len(),
+                None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => !f.foreign_abi,
+                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
             },
             Ty::Ref(_, Ty::Slice(_)) if tr == "Default" => true,
             Ty::Ref(false, Ty::Slice(_)) if self.ref_slice_traits.contains(tr) => true,
@@ -8214,9 +8215,10 @@ impl Program {
             TySyn::Slice(ty) => format!("[{}]", inner(ty)?),
             TySyn::Str => "str".to_string(),
             TySyn::Dyn(bounds) => format!("dyn {bounds}"),
-            TySyn::FnPtr(types) => {
+            TySyn::FnPtr(types, foreign_abi) => {
                 let (result, parameters) = types.split_last()?;
-                format!("fn({}) -> {}", list(parameters)?, inner(result)?)
+                let abi = if *foreign_abi { "extern \"C\" " } else { "" };
+                format!("{abi}fn({}) -> {}", list(parameters)?, inner(result)?)
             }
             TySyn::Infer => "_".to_string(),
             TySyn::Assoc(..) => return None,
@@ -10374,10 +10376,10 @@ impl Program {
                     }
                 }
             }
-            TySyn::FnPtr(v) => {
+            TySyn::FnPtr(v, abi) => {
                 let mut ts = v.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 let ret = ts.pop().unwrap_or(Ty::Unit);
-                Ty::Fn(intern_fn(FnTy { params: ts, ret }))
+                Ty::Fn(intern_fn(FnTy { foreign_abi: *abi, params: ts, ret }))
             }
             TySyn::Array(inner, len) => {
                 let n = match len {
@@ -13166,7 +13168,7 @@ impl Program {
         if item.regions.is_some() && static_return.is_none() {
             return None;
         }
-        let callback = Ty::Fn(intern_fn(FnTy { params, ret }));
+        let callback = Ty::Fn(intern_fn(FnTy { foreign_abi: false, params, ret }));
         if self.has_param(callback) || ret.is_unsized() {
             return None;
         }
@@ -13360,7 +13362,7 @@ impl Program {
         let crate::parse::Expr::Block(None, false, body) = crate::parse::parse_expr(source).ok()? else { return None };
         let (element, count, align) = crate::ast_summary::fn_pointer_array_layout(&body, source)?;
         let [(first, first_bounds), (second, second_bounds)] = signature.generics.as_slice() else { return None };
-        let [TySyn::FnPtr(pointer)] = signature.params.as_slice() else { return None };
+        let [TySyn::FnPtr(pointer, _)] = signature.params.as_slice() else { return None };
         if !signature.is_const || signature.is_unsafe || signature.foreign_abi || !signature.preds.is_empty()
             || !signature.hr_outlives.is_empty() || !signature.own_unsized.is_empty()
             || signature.ret != TySyn::Prim(Ty::Usize) || pointer.last() != Some(&TySyn::Named(element.to_owned()))
@@ -13412,7 +13414,7 @@ impl Program {
         let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;
         let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
         let ret = self.resolve(&item.ret).ok()?;
-        let actual = Ty::Fn(intern_fn(FnTy { params, ret }));
+        let actual = Ty::Fn(intern_fn(FnTy { foreign_abi: item.foreign_abi, params, ret }));
         let mut solved = [None; 2];
         solved[layout.count] = Some(Ty::Array(intern(Ty::Unit), count));
         if self.has_param(actual) || ret.is_unsized() || !self.match_ty_exact(expected, actual, &mut solved) {
@@ -14909,7 +14911,7 @@ impl Program {
                     TySyn::Named(n) => p.aliases.contains_key(n),
                     TySyn::App(n, a) => p.aliases.contains_key(n) || a.iter().any(|x| alias(p, x, depth + 1)),
                     TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => alias(p, i, depth + 1),
-                    TySyn::Tuple(ts) | TySyn::FnPtr(ts) => ts.iter().any(|x| alias(p, x, depth + 1)),
+                    TySyn::Tuple(ts) | TySyn::FnPtr(ts, _) => ts.iter().any(|x| alias(p, x, depth + 1)),
                     TySyn::Assoc(b, _) => alias(p, b, depth + 1),
                     _ => false,
                 }
@@ -14956,7 +14958,7 @@ impl Program {
                     TySyn::Named(n) => p.alias_rcodes.contains_key(n),
                     TySyn::App(n, a) => p.alias_rcodes.contains_key(n) || a.iter().any(|x| names(p, x, depth + 1)),
                     TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(p, i, depth + 1),
-                    TySyn::Tuple(ts) | TySyn::FnPtr(ts) => ts.iter().any(|x| names(p, x, depth + 1)),
+                    TySyn::Tuple(ts) | TySyn::FnPtr(ts, _) => ts.iter().any(|x| names(p, x, depth + 1)),
                     _ => false,
                 }
         }
@@ -15019,7 +15021,7 @@ impl Program {
             TySyn::Ref(_, i) => take(pos, out, elided) && self.splice_alias_codes(i, codes, pos, out, tps, in_fn, depth + 1),
             TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self.splice_alias_codes(i, codes, pos, out, tps, in_fn, depth + 1),
             TySyn::Tuple(ts) => ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, in_fn, depth + 1)),
-            TySyn::FnPtr(ts) => take(pos, out, R_FN) && ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, true, depth + 1)),
+            TySyn::FnPtr(ts, _) => take(pos, out, R_FN) && ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, true, depth + 1)),
             TySyn::Named(n) | TySyn::App(n, _) => {
                 let args: &[TySyn] = if let TySyn::App(_, a) = t { a } else { &[] };
                 if args.is_empty() && tps.contains(&n.as_str()) {
@@ -15267,7 +15269,7 @@ impl Program {
             match t {
                 TySyn::Assoc(b, a) => crate::ast_types::split_trait_assoc(a).0.trim_start_matches(crate::ast_types::NO_STD_ASSOC) == n || names(b, n, depth + 1),
                 TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(i, n, depth + 1),
-                TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs) => xs.iter().any(|x| names(x, n, depth + 1)),
+                TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs, _) => xs.iter().any(|x| names(x, n, depth + 1)),
                 TySyn::Dyn(d) => d.contains(n),
                 _ => false,
             }
@@ -17756,7 +17758,7 @@ impl Program {
             if params.iter().chain([&ret]).any(|&ty| self.has_param(ty)) {
                 continue;
             }
-            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret }));
+            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret }));
             if inferred.is_some_and(|previous| previous != candidate) {
                 return None;
             }
@@ -17858,7 +17860,7 @@ impl Program {
         let syn = crate::ast_types::tysyn(&written, None).ok()?;
         let Ty::Fn(expected) = self.resolve_env(&syn, env).ok()? else { return None };
         if params != expected.params {
-            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret: output }));
+            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret: output }));
             return Some(format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", self.tn(Ty::Fn(expected)), self.tn(got)));
         }
         (output != expected.ret).then(|| format!(
@@ -18129,6 +18131,7 @@ impl Program {
                 }
             }
             Ty::Fn(f) if self.has_param(t) => Ty::Fn(intern_fn(FnTy {
+                foreign_abi: f.foreign_abi,
                 params: f.params.iter().map(|&p| self.subst(p, args)).collect(),
                 ret: self.subst(f.ret, args),
             })),
@@ -18188,7 +18191,7 @@ impl Program {
                 let (sx, sy) = (&self.structs[x as usize], &self.structs[y as usize]);
                 sx.base.is_some() && sx.base == sy.base && sx.args.len() == sy.args.len() && sx.args.iter().zip(&sy.args).all(|(&a, &b)| go(a, b))
             }
-            (Ty::Fn(a), Ty::Fn(b)) => a.params.len() == b.params.len() && a.params.iter().zip(&b.params).chain([(&a.ret, &b.ret)]).all(|(&p, &q)| go(p, q)),
+            (Ty::Fn(a), Ty::Fn(b)) => a.foreign_abi == b.foreign_abi && a.params.len() == b.params.len() && a.params.iter().zip(&b.params).chain([(&a.ret, &b.ret)]).all(|(&p, &q)| go(p, q)),
             _ => false,
         }
     }
@@ -18256,7 +18259,7 @@ impl Program {
             }
             (Ty::Array(a, n), Ty::Array(b, m)) => n == m && self.match_ty_in(*a, *b, sol, exact),
             (Ty::Fn(a), Ty::Fn(b)) if a != b => {
-                a.params.len() == b.params.len()
+                a.foreign_abi == b.foreign_abi && a.params.len() == b.params.len()
                     && a.params
                         .iter()
                         .zip(&b.params)
@@ -18338,7 +18341,7 @@ impl Program {
             Ty::Box(i) => Ty::Box(intern(self.dyn_unmarked(*i))),
             Ty::Slice(i) => Ty::Slice(intern(self.dyn_unmarked(*i))),
             Ty::Array(i, n) => Ty::Array(intern(self.dyn_unmarked(*i)), n),
-            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
+            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { foreign_abi: f.foreign_abi, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
             Ty::Struct(sid) => match self.structs[sid as usize].base {
                 Some(b) => {
                     let args: Vec<Ty> = self.structs[sid as usize].args.iter().map(|&a| self.dyn_unmarked(a)).collect();
@@ -18450,7 +18453,7 @@ impl Program {
                     PTy::Ref(_, _, ty) | PTy::Ptr(_, ty) => self.ty(ty, true)?,
                     PTy::Slice(ty) | PTy::Array(ty, _) => self.ty(ty, false)?,
                     PTy::Tuple(types) => self.types(types)?,
-                    PTy::Fn(params, ret) => {
+                    PTy::Fn(params, ret, _) => {
                         self.types(params)?;
                         self.ty(ret, false)?;
                     }
@@ -18561,9 +18564,10 @@ impl Program {
             Ty::Dyn(s) => format!("dyn {s}"),
             Ty::Fn(f) => {
                 let ps: Vec<String> = f.params.iter().map(|&p| r(p)).collect::<Option<_>>()?;
+                let abi = if f.foreign_abi { "extern \"C\" " } else { "" };
                 match f.ret {
-                    Ty::Unit => format!("fn({})", ps.join(", ")),
-                    rt => format!("fn({}) -> {}", ps.join(", "), r(rt)?),
+                    Ty::Unit => format!("{abi}fn({})", ps.join(", ")),
+                    rt => format!("{abi}fn({}) -> {}", ps.join(", "), r(rt)?),
                 }
             }
             Ty::Struct(sid) => {
@@ -18604,6 +18608,7 @@ impl Program {
             Ty::Assoc(a) => TySyn::Assoc(Box::new(self.ty_syn(a.base)), a.name.clone()),
             Ty::Fn(f) => TySyn::FnPtr(
                 f.params.iter().chain([&f.ret]).map(|&t| self.ty_syn(t)).collect(),
+                f.foreign_abi,
             ),
             Ty::Struct(id) => {
                 let sd = &self.structs[id as usize];
@@ -18992,7 +18997,7 @@ impl Program {
                         lens && self.ty(sa, *x, sb, *y, depth + 1)
                     }
                     (Ty::Fn(f), Ty::Fn(g)) => {
-                        f.params.len() == g.params.len()
+                        f.foreign_abi == g.foreign_abi && f.params.len() == g.params.len()
                             && f.params.iter().zip(&g.params).all(|(&u, &v)| self.ty(sa, u, sb, v, depth + 1))
                             && self.ty(sa, f.ret, sb, g.ret, depth + 1)
                     }
@@ -19479,7 +19484,7 @@ impl Program {
                 (Ty::Array(x, _), Ty::Array(y, _)) | (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) => deep(p, *x, *y, depth + 1),
                 // (and in a function pointer's parameters and result: `W<fn(&i32)>` is not `W<fn(&mut i32)>`)
                 (Ty::Fn(f), Ty::Fn(g)) => {
-                    f.params.len() == g.params.len()
+                    f.foreign_abi == g.foreign_abi && f.params.len() == g.params.len()
                         && f.params.iter().zip(&g.params).all(|(&u, &v)| deep(p, u, v, depth + 1))
                         && deep(p, f.ret, g.ret, depth + 1)
                 }
@@ -19991,9 +19996,10 @@ impl Program {
             Ty::Assoc(a) => format!("<{}>::{}", self.tn(a.base), crate::ast_types::split_trait_assoc(&a.name).0),
             Ty::Fn(f) => {
                 let ps: Vec<String> = f.params.iter().map(|&p| self.tn(p)).collect();
+                let abi = if f.foreign_abi { "extern \"C\" " } else { "" };
                 match f.ret {
-                    Ty::Unit => format!("fn({})", ps.join(", ")),
-                    r => format!("fn({}) -> {}", ps.join(", "), self.tn(r)),
+                    Ty::Unit => format!("{abi}fn({})", ps.join(", ")),
+                    r => format!("{abi}fn({}) -> {}", ps.join(", "), self.tn(r)),
                 }
             }
             t => format!("{t:?}").to_lowercase(),
@@ -20467,7 +20473,7 @@ fn normalize_impl_header(p: &Program, ty: &mut TySyn, generics: &[String]) {
                 normalize_impl_header(p, arg, generics);
             }
         }
-        TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+        TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
             for arg in args {
                 normalize_impl_header(p, arg, generics);
             }
@@ -20572,7 +20578,7 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     }
     // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for, or a fn pointer
     // type: zerocopy's `impl<T: Immutable> Immutable for Option<T>` beside `.. for Option<fn() -> M>`)
-    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..) | TySyn::FnPtr(_)) {
+    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..) | TySyn::FnPtr(_, _)) {
         return false;
     }
     let user = user.min(sums.len());
@@ -20756,7 +20762,10 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             (TySyn::Slice(x), TySyn::Slice(y)) => go(x, sa, y, sb, g, sub, d + 1),
             (TySyn::Array(x, l), TySyn::Array(y, k)) => go(x, sa, y, sb, g, sub, d + 1) && (l == k || matches!((l, k), (ArrLen::Const(_), _) | (_, ArrLen::Const(_)))),
             (TySyn::App(n, xs), TySyn::App(m, ys)) => n == m && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| go(x, sa, y, sb, g, sub, d + 1)),
-            (TySyn::Tuple(xs), TySyn::Tuple(ys)) | (TySyn::FnPtr(xs), TySyn::FnPtr(ys)) => {
+            (TySyn::FnPtr(xs, a), TySyn::FnPtr(ys, b)) if a == b => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| go(x, sa, y, sb, g, sub, d + 1))
+            }
+            (TySyn::Tuple(xs), TySyn::Tuple(ys)) => {
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| go(x, sa, y, sb, g, sub, d + 1))
             }
             (x, y) => x == y,
@@ -20778,7 +20787,7 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
                 }
             }
             TySyn::Ref(_, x) | TySyn::Ptr(_, x) | TySyn::Slice(x) | TySyn::Array(x, _) => occurs(n, sn, x, st, g, sub, d + 1),
-            TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs) => xs.iter().any(|x| occurs(n, sn, x, st, g, sub, d + 1)),
+            TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs, _) => xs.iter().any(|x| occurs(n, sn, x, st, g, sub, d + 1)),
             _ => false,
         }
     }
@@ -20884,7 +20893,7 @@ fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
             TySyn::Array(Box::new(r(i)), len)
         }
         TySyn::Tuple(v) => TySyn::Tuple(v.iter().map(r).collect()),
-        TySyn::FnPtr(v) => TySyn::FnPtr(v.iter().map(r).collect()),
+        TySyn::FnPtr(v, abi) => TySyn::FnPtr(v.iter().map(r).collect(), *abi),
         TySyn::Assoc(b, n) => TySyn::Assoc(Box::new(r(b)), n.clone()),
         t => t.clone(),
     }
@@ -20898,7 +20907,7 @@ fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
 pub fn syn_long_len(t: &TySyn) -> bool {
     match t {
         TySyn::Array(i, len) => matches!(len, ArrLen::Lit(n) if *n >= crate::types::CONST_LEN_BASE as u64) || syn_long_len(i),
-        TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(syn_long_len),
+        TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(syn_long_len),
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Assoc(i, _) => syn_long_len(i),
         _ => false,
     }
@@ -20908,7 +20917,7 @@ pub fn syn_long_len(t: &TySyn) -> bool {
 fn syn_names(t: &TySyn, n: &str) -> bool {
     match t {
         TySyn::Named(m) => m == n || m.strip_prefix('?').is_some_and(|m| m == n),
-        TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| syn_names(x, n)),
+        TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(|x| syn_names(x, n)),
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => syn_names(i, n),
         _ => false,
     }
@@ -20919,7 +20928,7 @@ pub(crate) fn syn_has_assoc(t: &TySyn) -> bool {
         TySyn::Assoc(..) => true,
         TySyn::App(n, a) => n.contains("::") || a.iter().any(syn_has_assoc),
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => syn_has_assoc(i),
-        TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(syn_has_assoc),
+        TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(syn_has_assoc),
         _ => false,
     }
 }
@@ -21409,7 +21418,7 @@ fn visit_method_regions(
             }
         }
         (Ty::Dyn(_), Ty::Dyn(_)) => { skip_dyn(&mut slots.0)?; skip_dyn(&mut slots.1)?; }
-        (Ty::Fn(df), Ty::Fn(mf)) if df.params.len() == mf.params.len() => {
+        (Ty::Fn(df), Ty::Fn(mf)) if df.foreign_abi == mf.foreign_abi && df.params.len() == mf.params.len() => {
             if next(&mut slots.0)? != R_FN || next(&mut slots.1)? != R_FN { return None; }
             for (&dp, &mp) in df.params.iter().zip(&mf.params) {
                 visit_method_regions(walk, (dp, mp), slots, variance.then(Var::Contra), depth + 1, (outer, true), regions)?;
@@ -21992,7 +22001,7 @@ fn syn_has_app(t: &TySyn, aliases: &FxMap<String, (Vec<String>, TySyn)>) -> bool
         TySyn::App(..) | TySyn::Dyn(_) => true,
         TySyn::Named(n) => aliases.contains_key(n),
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => syn_has_app(i, aliases),
-        TySyn::Tuple(v) | TySyn::FnPtr(v) => v.iter().any(|x| syn_has_app(x, aliases)),
+        TySyn::Tuple(v) | TySyn::FnPtr(v, _) => v.iter().any(|x| syn_has_app(x, aliases)),
         _ => false,
     }
 }
@@ -23206,7 +23215,7 @@ fn alias_structs(t: &TySyn, index: &FxMap<String, u32>, out: &mut Vec<u32>) {
             args.iter().for_each(|a| alias_structs(a, index, out));
         }
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => alias_structs(i, index, out),
-        TySyn::Tuple(ts) | TySyn::FnPtr(ts) => ts.iter().for_each(|a| alias_structs(a, index, out)),
+        TySyn::Tuple(ts) | TySyn::FnPtr(ts, _) => ts.iter().for_each(|a| alias_structs(a, index, out)),
         _ => {}
     }
 }

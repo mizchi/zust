@@ -2144,7 +2144,12 @@ pub struct Cx<'p> {
 #[derive(Clone, Copy)]
 pub enum Indirect {
     Vtable { object: Value, index: usize, caller: Option<Sp>, pinned: bool },
-    Ptr(Value),
+    Ptr(Value, bool),
+}
+
+pub(crate) enum CCall {
+    Symbol(u32),
+    Pointer(Value),
 }
 
 /// 静的データに昇格できる定数式か
@@ -2222,7 +2227,7 @@ pub fn names_std_path(t: &crate::parse::Ty) -> bool {
         }
         P::Ref(_, _, x) | P::Ptr(_, x) | P::Slice(x) | P::Array(x, _) => names_std_path(x),
         P::Tuple(xs) => xs.iter().any(names_std_path),
-        P::Fn(ps, r) => ps.iter().any(names_std_path) || names_std_path(r),
+        P::Fn(ps, r, _) => ps.iter().any(names_std_path) || names_std_path(r),
         _ => false,
     }
 }
@@ -2249,7 +2254,7 @@ pub fn hole_fits(prog: &Program, pat: Ty, t: Ty) -> bool {
         (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) => m == n && hole_fits(prog, *a, *b),
         (Ty::Array(a, n), Ty::Array(b, k)) => n == k && hole_fits(prog, *a, *b),
         (Ty::Slice(a), Ty::Slice(b)) | (Ty::Box(a), Ty::Box(b)) => hole_fits(prog, *a, *b),
-        (Ty::Fn(f), Ty::Fn(g)) => f.params.len() == g.params.len() && f.params.iter().zip(&g.params).all(|(&a, &b)| hole_fits(prog, a, b)) && hole_fits(prog, f.ret, g.ret),
+        (Ty::Fn(f), Ty::Fn(g)) => f.foreign_abi == g.foreign_abi && f.params.len() == g.params.len() && f.params.iter().zip(&g.params).all(|(&a, &b)| hole_fits(prog, a, b)) && hole_fits(prog, f.ret, g.ret),
         (Ty::Struct(a), Ty::Struct(b)) => {
             let (sa, sb) = (&prog.structs[a as usize], &prog.structs[b as usize]);
             prog.base_of(a) == prog.base_of(b) && sa.args.len() == sb.args.len() && sa.args.iter().zip(&sb.args).all(|(&x, &y)| hole_fits(prog, x, y))
@@ -6743,9 +6748,9 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
             let args = wargs.iter().zip(iargs).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
             prog.instantiate(base, args).map(Ty::Struct).unwrap_or(written)
         }
-        (Ty::Fn(w), Ty::Fn(i)) if w.params.len() == i.params.len() => {
+        (Ty::Fn(w), Ty::Fn(i)) if w.foreign_abi == i.foreign_abi && w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret: fill_let_holes(prog, w.ret, i.ret) }))
+            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: w.foreign_abi, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
         }
         _ => written,
     }

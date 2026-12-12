@@ -499,7 +499,7 @@ impl<'s> Check<'s> {
                 self.ty(inner, scope)
             }
             Ty::Tuple(types) => types.iter().find_map(|t| self.ty(t, scope)),
-            Ty::Fn(args, ret) => {
+            Ty::Fn(args, ret, _) => {
                 args.iter().chain([ret.as_ref()]).find_map(|t| self.ty(t, scope))
             }
             _ => None,

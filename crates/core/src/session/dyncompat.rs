@@ -40,7 +40,7 @@ fn ty_names_self(t: &Ty) -> bool {
         Ty::Path(None, p) => path_names_self(p),
         Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => ty_names_self(i),
         Ty::Tuple(ts) => ts.iter().any(ty_names_self),
-        Ty::Fn(ps, r) => ps.iter().any(ty_names_self) || ty_names_self(r),
+        Ty::Fn(ps, r, _) => ps.iter().any(ty_names_self) || ty_names_self(r),
         Ty::Impl(bs) | Ty::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if path_names_self(p))),
         _ => false,
     }
