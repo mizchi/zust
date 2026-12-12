@@ -882,20 +882,21 @@ struct ConstCallableObligation {
     static_return: Option<Ty>,
 }
 
-/// A standard Path behind references, smart pointers, or Option, as written before Path becomes str.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A standard Path behind references, smart pointers, Option or Result, before Path becomes str.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PathNesting(u32);
 
 #[derive(Clone, Copy)]
 pub(crate) enum PathWrapper {
     Pointer = 1,
     Option = 2,
+    Result = 3,
 }
 
 impl PathNesting {
     pub(crate) const PATH: Self = Self(0);
 
-    fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
+    pub(crate) fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
         // Each wrapper uses two bits. The outermost wrapper is in the low bits.
         (self.0 <= u32::MAX >> 2).then_some(Self((self.0 << 2) | wrapper as u32))
     }
@@ -917,6 +918,8 @@ pub struct Program {
     /// The prelude `str::to_path_buf` implementation of `Path::to_owned`.
     pub path_to_owned: Option<u32>,
     pub track_path_values: bool,
+    pub(crate) path_wrapped_returns: FxMap<u32, PathNesting>,
+    pub(crate) path_result_ok: Option<u32>,
     /// Parameters written as `Path`, before resolution erases the prelude alias.
     pub path_params: FxMap<u32, Vec<usize>>,
     path_fields: FxMap<u32, Vec<(String, PathNesting)>>,
@@ -3108,6 +3111,8 @@ impl Program {
             path_strip_prefix: None,
             path_to_owned: None,
             track_path_values: false,
+            path_wrapped_returns: FxMap::default(),
+            path_result_ok: None,
             path_params: FxMap::default(),
             path_fields: FxMap::default(),
             path_returns: FxSet::default(),
@@ -4477,7 +4482,8 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
-        let erased_text_impls = p.aliases.contains_key("Path") || p.aliases.contains_key("OsStr");
+        let wrapped_path_returns = p.aliases.contains_key("Path");
+        let erased_text_impls = wrapped_path_returns || p.aliases.contains_key("OsStr");
         let mut user_impl_methods = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
@@ -4491,6 +4497,20 @@ impl Program {
                 .map(|(n, s)| (n, s))
                 .chain(cnames.iter().zip(sm.closures.iter().map(|c| &c.sig)));
             for (name, ss) in fns {
+                let path_return = if ii >= user {
+                    // These prelude methods implement the standard Path API over str.
+                    match (name.as_str(), ss.impl_trait.as_deref()) {
+                        ("str::parent", Some("__PathExt")) => PathNesting::PATH.wrap(PathWrapper::Option),
+                        ("PathBuf::strip_prefix", Some("__PathStripPrefix")) | ("__exr_path_strip_prefix", None) => {
+                            PathNesting::PATH.wrap(PathWrapper::Result)
+                        }
+                        _ => None,
+                    }
+                } else if wrapped_path_returns && matches!(ss.ret, TySyn::App(..)) {
+                    p.path_nesting(&ss.ret, |name| ss.generics.iter().any(|(param, _)| param == name))
+                } else {
+                    None
+                };
                 let mut sym_suffix = String::new();
                 let name = &if let Some(&prev) = p.index.get(name) {
                     if ss.is_extern && p.sigs[prev as usize].is_extern {
@@ -4822,6 +4842,9 @@ impl Program {
                         return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
                     }
                     p.track_caller.insert(p.sigs.len() as u32);
+                }
+                if let Some(path) = path_return {
+                    p.path_wrapped_returns.insert(p.sigs.len() as u32, path);
                 }
                 if ii < user {
                     let path = |written: &TySyn, mut resolved: Ty| {
@@ -6186,6 +6209,10 @@ impl Program {
         p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
         p.edition = edition;
         p.unwind_safe = p.struct_index.get("AssertUnwindSafe").copied().filter(|&s| p.struct_item.get(s as usize).is_some_and(|&i| i >= p.std_items_from));
+        if !p.path_wrapped_returns.is_empty() {
+            p.path_result_ok = p.index.get("Result::ok").copied()
+                .filter(|&id| p.item_of[id as usize].is_some_and(|item| item as usize >= user));
+        }
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.os_string_push = p.index.get("String::__push_os").copied();
@@ -6920,26 +6947,34 @@ impl Program {
                 }
                 self.path_nesting_at(target, is_parameter, depth + 1)
             }
-            TySyn::App(name, args) if let [inner] = args.as_slice() => {
+            TySyn::App(name, args) if let [inner, ..] = args.as_slice() => {
                 let wrapper = match name.as_str() {
-                    "Box" if !self.struct_index.contains_key(name) => PathWrapper::Pointer,
-                    "std::boxed::Box" | "alloc::boxed::Box" => PathWrapper::Pointer,
-                    "Arc" | "Rc" => {
+                    "Box" if args.len() == 1 && !self.struct_index.contains_key(name) => PathWrapper::Pointer,
+                    "std::boxed::Box" | "alloc::boxed::Box" if args.len() == 1 => PathWrapper::Pointer,
+                    "Arc" | "Rc" if args.len() == 1 => {
                         let &id = self.struct_index.get(name)?;
                         if *self.struct_item.get(id as usize)? < self.std_items_from {
                             return None;
                         }
                         PathWrapper::Pointer
                     }
-                    "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc" => PathWrapper::Pointer,
-                    "Option" => {
+                    "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc" if args.len() == 1 => PathWrapper::Pointer,
+                    "Option" if args.len() == 1 => {
                         let &id = self.struct_index.get(name)?;
                         if *self.struct_item.get(id as usize)? < self.std_items_from {
                             return None;
                         }
                         PathWrapper::Option
                     }
-                    "std::option::Option" | "core::option::Option" => PathWrapper::Option,
+                    "std::option::Option" | "core::option::Option" if args.len() == 1 => PathWrapper::Option,
+                    "Result" if args.len() == 2 => {
+                        let &id = self.struct_index.get(name)?;
+                        if *self.struct_item.get(id as usize)? < self.std_items_from {
+                            return None;
+                        }
+                        PathWrapper::Result
+                    }
+                    "std::result::Result" | "core::result::Result" if args.len() == 2 => PathWrapper::Result,
                     _ => return None,
                 };
                 self.path_nesting_at(inner, is_parameter, depth + 1)?.wrap(wrapper)
@@ -19322,6 +19357,9 @@ impl Program {
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !self.path_returns.is_empty() && self.path_returns.contains(&id) {
             h.add("path_return");
+        }
+        if let Some(path) = self.path_wrapped_returns.get(&id) {
+            h.add(&("wrapped_path_return", path));
         }
         if !self.path_params.is_empty() {
             if let Some(params) = self.path_params.get(&id) {
