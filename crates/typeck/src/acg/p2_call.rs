@@ -8276,6 +8276,12 @@ impl Cx<'_> {
                 if !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
                     continue;
                 }
+                if tr == "Into"
+                    && let [target] = want.as_slice()
+                    && self.prog.infer_cow_conversion(st, *target, sol)
+                {
+                    continue;
+                }
                 let cands = self.impl_args_for_bound(&tr, st);
                 if let [a] = cands.as_slice() {
                     if a.len() == want.len() {
@@ -10271,6 +10277,24 @@ impl Cx<'_> {
         collect(self, param, sig.ret, expected, bounds, &mut inferred).then_some(inferred).flatten()
     }
 
+    /// A unique callable blanket impl can fix a closure's inputs while its output stays inferred.
+    #[cold]
+    fn trait_closure_inputs(&self, sig: &FnSig, param: Ty, solution: &[Option<Ty>], arity: usize) -> Option<Vec<Ty>> {
+        let Ty::Param(index) = param else { return None };
+        let (_, bounds) = sig.generics.get(index as usize)?;
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut hints = bounds.iter().filter_map(|bound| {
+            let (tr, args) = crate::ast_summary::bound_args(bound)?;
+            let args = args.iter().map(|arg| {
+                let ty = self.prog.partial_subst(self.prog.resolve_bound_g(arg, &names, sig.self_ty).ok()?, solution);
+                (!self.prog.has_param(ty) && !self.prog.names_placeholder(ty, 0)).then_some(ty)
+            }).collect::<Option<Vec<_>>>()?;
+            self.prog.tdb.closure_input_hint(self.prog, &tr, &args)
+        });
+        let inputs = hints.next()?;
+        (inputs.len() == arity && hints.all(|other| inputs == other)).then(|| inputs.to_vec())
+    }
+
     /// Keep the identity of a trait's default function item until its arguments can coerce to a pointer.
     #[cold]
     fn check_qualified_default_items(&self, sig: &FnSig, skip: usize, args: &[&Expr], sol: &[Option<Ty>], hint: Option<Ty>) -> R<()> {
@@ -11272,12 +11296,13 @@ impl Cx<'_> {
                     }
                 }
             }
-            if fb.is_none() && exp.is_none() && matches!(strip_paren(a), Expr::Closure(..))
-                && let Some(result) = result_hint
-                && let Some(Ty::Fn(hint)) = self.projected_callable_hint(&sig0, pt, result)
-            {
-                // The projection fixes the signature of a capturing closure without coercing it to a fn pointer.
-                self.closure_hint = Some((hint.params.clone(), Some(hint.ret)));
+            if fb.is_none() && exp.is_none() && let Expr::Closure(_, inputs, ..) = strip_paren(a) {
+                if let Some(Ty::Fn(hint)) = result_hint.and_then(|result| self.projected_callable_hint(&sig0, pt, result)) {
+                    // The projection fixes the signature without coercing a capturing closure to a fn pointer.
+                    self.closure_hint = Some((hint.params.clone(), Some(hint.ret)));
+                } else if let Some(params) = self.trait_closure_inputs(&sig0, pt, &sol, inputs.len()) {
+                    self.closure_hint = Some((params, None));
+                }
             }
             let ref_self = hold_ref_self && i == 0;
             let pointee = if self.bk_on() {

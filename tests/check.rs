@@ -2,6 +2,33 @@
 use zustc::{Options, Session};
 
 #[test]
+fn format_arguments_cannot_outlive_their_temporary() {
+    let cases = [
+        (r#"
+fn escape(n: &u32) -> std::fmt::Arguments<'_> {
+    format_args!("{n}")
+}
+fn main() {}
+"#, "E0515"),
+        (r#"
+fn main() {
+    let escaped;
+    {
+        let n = 4;
+        let args = format_args!("{n}");
+        escaped = args;
+    }
+    println!("{escaped}");
+}
+"#, "E0716"),
+    ];
+    for (source, code) in cases {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn foreign_function_pointers_keep_their_calling_convention() {
     let declarations = r#"
 #[repr(transparent)]
@@ -4055,6 +4082,31 @@ fn qualified_const_patterns_require_resolved_paths() {
 }
 
 #[test]
+fn competing_cow_conversions_leave_the_borrowed_type_open() {
+    let source = r#"
+use std::borrow::Cow;
+
+struct Input;
+impl From<Input> for Cow<'static, str> {
+    fn from(_: Input) -> Self { Cow::Borrowed("text") }
+}
+impl From<Input> for Cow<'static, [u8]> {
+    fn from(_: Input) -> Self { Cow::Borrowed(&[1]) }
+}
+
+fn convert<'a, I, B: ToOwned + ?Sized + 'a>(input: I) -> Cow<'a, B>
+where I: Into<Cow<'a, B>>,
+{
+    input.into()
+}
+
+fn main() { let _ = convert(Input); }
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `B`")), "{diagnostics:?}");
+}
+
+#[test]
 fn field_privacy() {
     // (E0451 / E0616: a field a module may not see, in a struct literal or pattern, a `..base`, an access; each
     // expected line, column and message is rustc 1.100's on the same source, in both editions; None where rustc
@@ -4075,6 +4127,8 @@ fn field_privacy() {
         assert_eq!(check(edition, src), at(3, 13, "cannot construct `S` with struct literal syntax due to private fields"), "left_out");
         let src = "mod a {\n    pub struct Foo { x: u32 }\n    impl Foo { pub fn new() -> Foo { Foo { x: 0 } } }\n}\nfn main() {\n    let f = a::Foo::new();\n    let _ = f.x;\n}\n";
         assert_eq!(check(edition, src), at(7, 15, "field `x` of struct `Foo` is private (E0616)"), "access");
+        let src = "mod a {\n    pub struct Wrapper(u32);\n    pub fn make() -> Wrapper { Wrapper(2) }\n    impl std::ops::Deref for Wrapper { type Target = u32; fn deref(&self) -> &u32 { &self.0 } }\n}\nfn main() {\n    let f = a::make();\n    let _ = f.0;\n}\n";
+        assert_eq!(check(edition, src), at(8, 15, "field `0` of struct `Wrapper` is private (E0616)"), "tuple access");
         let src = "mod m { pub union U { pub a: u8, c: u8 } }\nfn main() {\n    let _ = m::U { c: 0 };\n}\n";
         assert_eq!(check(edition, src), at(3, 20, "field `c` of union `U` is private (E0451)"), "union");
         // (the type check's error first: rustc's privacy pass does not run after it)
@@ -9187,6 +9241,43 @@ fn map_entries_keep_the_map_borrowed() {
             );
         }
     }
+}
+
+#[test]
+fn callable_blanket_impl_fills_unwritten_closure_inputs() {
+    let source = r#"
+struct Uri;
+struct Request;
+trait Resolve {
+    fn resolve(&self, uri: &Uri) -> Result<u32, String>;
+}
+
+impl<F, E> Resolve for F
+where
+    F: Fn(&Uri) -> Result<u32, E>,
+    E: Into<String>,
+{
+    fn resolve(&self, uri: &Uri) -> Result<u32, String> {
+        self(uri).map_err(Into::into)
+    }
+}
+
+impl Request {
+    fn resolved(self, resolver: impl Resolve + 'static + Sync + Send) -> u32 {
+        resolver.resolve(&Uri).unwrap()
+    }
+
+    fn with_override(self, override_value: u32) -> u32 {
+        self.resolved(move |_: &_| Ok::<u32, String>(override_value))
+    }
+}
+
+fn main() {
+    assert_eq!(Request.with_override(42), 42);
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]

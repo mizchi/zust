@@ -742,7 +742,7 @@ pub fn direct_ref_recv(prog: &Program, a: &Expr, out: &mut Vec<usize>) {
 
 /// A path that names a tuple struct's or a variant's constructor, not a fn (`Some`, `W`, `Self`, `Option::Some::<T>`;
 /// not `some` of `let some = Some;`)
-fn is_ctor_path(prog: &Program, f: &Expr) -> bool {
+pub(crate) fn is_ctor_path(prog: &Program, f: &Expr) -> bool {
     let Expr::Path(_, p) = f else { return false };
     // (a path that names a variant or a tuple struct, not a local fn pointer written in upper case
     // (`let F: fn(&String) -> &String = id; F(&temp())`), whose arguments are a call's)
@@ -3823,7 +3823,7 @@ impl Cx<'_> {
                 let proj = if self.bk.locals[l as usize].via_ref { vec![Proj::Deref(false)] } else { vec![] };
                 Some((BPlace { local: l, proj }, Some(t)))
             }
-            Expr::Field(b, name, _) => {
+            Expr::Field(b, name, span) => {
                 let (mut p, t) = self.bk_place(b)?;
                 let mut t = t?;
                 // (overloaded derefs followed: a `Deref` whose target is the type itself (`Target = S`) never reaches
@@ -3840,7 +3840,10 @@ impl Cx<'_> {
                             t = *i;
                         }
                         // (a field of what an overloaded `Deref` reaches: `rc.y` with `rc: Rc<Point>`)
-                        Ty::Struct(sid) if !self.prog.structs[sid as usize].is_enum && self.prog.field(sid, name).is_none() => {
+                        Ty::Struct(sid) if !self.prog.structs[sid as usize].is_enum
+                            && (self.prog.field(sid, name).is_none()
+                                || span.start != span.at && self.private_tuple_field_at(sid, name, span.at).is_some()) =>
+                        {
                             // (as far as rustc's recursion limit, past which it rejects the program (E0055): a chain
                             // that long is followed, and a cycle (`type Target = Self`) ends)
                             n += 1;
@@ -4267,7 +4270,7 @@ impl Cx<'_> {
     /// type before a coercion (peek gives what the field is coerced to). A prelude type's own fields are not seen from
     /// the program (`x.borrow().0` is of what the `Ref` derefs to)
     pub(crate) fn owned_field_ty(&self, e: &Expr) -> Option<Ty> {
-        let Expr::Field(b, name, _) = strip_paren(e) else { return None };
+        let Expr::Field(b, name, span) = strip_paren(e) else { return None };
         let mut t = self.peek(b)?;
         for _ in 0..4 {
             match t {
@@ -4277,7 +4280,9 @@ impl Cx<'_> {
                     let prelude = self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
                     let deref = self.prog.method(sid, "deref");
                     if !(prelude && deref.is_some()) {
-                        if let Some((ft, _)) = self.prog.field(sid, name) {
+                        if let Some((ft, _)) = self.prog.field(sid, name)
+                            && (span.start == span.at || self.private_tuple_field_at(sid, name, span.at).is_none())
+                        {
                             return Some(ft);
                         }
                     }
@@ -4336,11 +4341,6 @@ impl Cx<'_> {
         if !self.bk_on() || self.bk.level < 2 || !(ext || self.bk.direct.contains(&key)) {
             return;
         }
-        let quiet = std::mem::take(&mut self.bk.no_loan_src);
-        let id = self.bk.locals.len() as u32;
-        let (copy, refs) = self.bk_ty(t);
-        self.bk.locals.push(Local { name: TEMP.to_string(), ty: t, copy, refs, mutable: Some(true), decl: super::SP, via_ref: false });
-        self.bk_ev(Ev::Bind(id, true));
         // (a block, which has no position: its first statement's, usually on the line of its `{`)
         let sp = match err_pos(e) {
             s if s.line != 0 => s,
@@ -4353,20 +4353,39 @@ impl Cx<'_> {
                 _ => s,
             },
         };
+        let depth = ext.then(|| self.scopes.len() - 1);
+        let loan = self.bk_register_temp_loan(m, t, depth, sp);
+        self.bk_use_temp_loan(key, loan);
+    }
+
+    /// Record the buffer of format_args!, before a branch if the let extends it.
+    pub(crate) fn bk_format_args_loan(&mut self, e: &Expr, t: Ty, depth: Option<usize>) -> u32 {
+        self.bk_register_temp_loan(false, t, depth, err_pos(e))
+    }
+
+    pub(crate) fn bk_use_temp_loan(&mut self, key: usize, loan: u32) {
+        self.bk.loan_of.insert(key, loan);
+        if !std::mem::take(&mut self.bk.no_loan_src) {
+            self.bk.src(Src::Loan(loan));
+        }
+    }
+
+    fn bk_register_temp_loan(&mut self, m: bool, t: Ty, depth: Option<usize>, sp: Sp) -> u32 {
+        let id = self.bk.locals.len() as u32;
+        let (copy, refs) = self.bk_ty(t);
+        self.bk.locals.push(Local { name: TEMP.to_string(), ty: t, copy, refs, mutable: Some(true), decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
         let p = BPlace { local: id, proj: vec![] };
         let ln = self.bk.loans.len() as u32;
-        self.bk.loan_of.insert(e as *const Expr as usize, ln);
         self.bk.loans.push(Loan { place: p.clone(), mutable: m, sp, at: sp, quiet: true, capture: false });
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
-        if !quiet {
-            self.bk.src(Src::Loan(ln));
-        }
         // (extended by the `let`: it goes away with the block's locals)
-        if ext {
-            self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
+        if let Some(depth) = depth {
+            self.bk.scope_temps.push((depth, id));
         } else {
             self.bk.stmt_temps.push(id);
         }
+        ln
     }
 
     /// `let _ = x;`: not a read of x (it may be moved out or borrowed), but rustc's fake read keeps x live there, so
@@ -6938,6 +6957,11 @@ impl Cx<'_> {
             // followed otherwise))
             Expr::Call(f, args) if args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[1].name == "new") => {
                 self.bk_direct(&args[0], out)
+            }
+            Expr::Macro(..) => {
+                if let Some(&loan) = self.bk.loan_of.get(&(e as *const Expr as usize)) {
+                    out.push(Src::Loan(loan));
+                }
             }
             // (a call of the program's fn: what its result borrows from, by its signature (`fn gimme(x: &T) -> &U`);
             // the prelude writes no lifetimes, so its fns are not followed)

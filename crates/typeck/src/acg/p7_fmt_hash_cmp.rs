@@ -839,7 +839,9 @@ impl Cx<'_> {
             }
         }
         if let Some((dest, value, ty, object, trait_name)) = dyn_writer {
-            let (args, args_ty) = self.call_named("__exr_fmt_arguments", vec![Ty::Unit], &[(owned_string.unwrap(), sty)], span)?;
+            let text = owned_string.unwrap();
+            self.own_temp_at(text, sty);
+            let (args, args_ty) = self.call_named("__exr_fmt_arguments", vec![Ty::Unit], &[(text, Ty::Ref(false, intern(sty)))], span)?;
             self.scopes.push(vec![]);
             self.bind("__exr_write_args".into(), args_ty, args);
             // (a `Box<dyn Write>`: its pair, as a `&mut dyn Write` of a local of the call's own, which the vtable call
@@ -862,7 +864,8 @@ impl Cx<'_> {
             let s = owned_string.unwrap();
             let recv = (wv, Ty::Ref(true, intern(wt)));
             if takes_arguments {
-                let (args, args_ty) = self.call_named("__exr_fmt_arguments", vec![Ty::Unit], &[(s, sty)], span)?;
+                self.own_temp_at(s, sty);
+                let (args, args_ty) = self.call_named("__exr_fmt_arguments", vec![Ty::Unit], &[(s, Ty::Ref(false, intern(sty)))], span)?;
                 let values = [recv, (args.unwrap(), args_ty)];
                 if self.prog.sigs[id as usize].trait_of.as_deref() == Some("Write") {
                     let name = self.prog.names[id as usize].clone();

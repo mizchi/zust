@@ -181,6 +181,13 @@ impl FieldPriv {
             m = self.mods[m as usize].2;
         }
     }
+
+    fn inaccessible_field(&self, owner: &str, field: &str, line: impl FnOnce() -> Option<u32>) -> Option<&'static str> {
+        let (kind, fields) = self.fields.get(owner)?;
+        let (_, scope) = fields.iter().find(|(name, _)| name == field)?;
+        let site = self.module_of(line()?)?;
+        (!self.within(site, *scope)).then_some(*kind)
+    }
 }
 
 /// Definitions of structs and enums (named aggregate types). Keeping enums in the same table lets them share
@@ -1042,6 +1049,10 @@ pub struct Program {
     /// The program's inline modules and the fields of its structs and unions it may not see everywhere, for E0616
     /// (set by the driver where it reads the modules)
     pub field_priv: Option<Box<FieldPriv>>,
+    /// Tuple field visibility from the combined source of a workspace crate.
+    pub tuple_field_priv: Option<Box<FieldPriv>>,
+    /// Lines of prepared items in that source, before hoisting.
+    pub tuple_field_item_lines: Vec<u32>,
     /// some trait other than Clone has a fn `clone` (`trait Duplicate { fn clone(&self) -> S { .. } }`), or a blanket
     /// impl one: only then can default_method find a `clone` for a type
     pub trait_clone_fns: bool,
@@ -2759,7 +2770,8 @@ impl Program {
         if self.hoisted_traits.is_empty()
             && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()))
             && self.own_src.is_empty()
-            && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty())
+            && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty() && privacy.fields.is_empty())
+            && self.tuple_field_priv.is_none()
         {
             return None;
         }
@@ -3511,6 +3523,8 @@ impl Program {
             nongeneric_struct_ids: Vec::new(),
             has_mods: false,
             field_priv: None,
+            tuple_field_priv: None,
+            tuple_field_item_lines: Vec::new(),
             trait_clone_fns: false,
             multi_trait_methods: FxSet::default(),
             scalar_extension_methods: FxMap::default(),
@@ -16096,6 +16110,59 @@ impl Program {
         self.cow_slice_base == Some(base)
     }
 
+    /// Infer the borrowed type of an open standard Cow from a conversion.
+    /// The selected From implementation can have a specialized Cow representation.
+    /// Returns true when the bound is handled here, including ambiguous conversions.
+    #[cold]
+    pub fn infer_cow_conversion(&self, source: Ty, target: Ty, known: &mut [Option<Ty>]) -> bool {
+        let Ty::Struct(id) = target else { return false };
+        let def = &self.structs[id as usize];
+        if self.cow_sized_base.is_none() || def.base != self.cow_sized_base || !def.symbolic
+            || self.user_traits.contains("From") || self.user_traits.contains("Into")
+        {
+            return false;
+        }
+        let mut answer = {
+            let mut solution = known.to_vec();
+            self.match_ty_exact(target, source, &mut solution).then_some(solution)
+        };
+        for (name, reversed) in [("From", true), ("Into", false)] {
+            let Some(impls) = self.impl_targs.get(name) else { continue };
+            let bounds = self.impl_targ_bounds.get(name);
+            for (index, (receiver, arguments, generics)) in impls.iter().enumerate() {
+                let [argument] = arguments.as_slice() else { continue };
+                let (input, output) = if reversed { (*argument, *receiver) } else { (*receiver, *argument) };
+                let mut substitutions = vec![None; *generics];
+                if !self.match_ty_exact(input, source, &mut substitutions) {
+                    continue;
+                }
+                let output = self.partial_subst(output, &substitutions);
+                let mut solution = known.to_vec();
+                if !self.match_ty_exact(target, output, &mut solution) {
+                    continue;
+                }
+                if self.has_param(output) {
+                    return true;
+                }
+                if bounds.and_then(|all| all.get(index)).is_some_and(|bounds| {
+                    bounds.iter().zip(&substitutions).any(|(bounds, ty)| {
+                        bounds.iter().any(|bound| !relaxed_bound(bound) && ty.is_none_or(|ty| !self.implements(ty, bound)))
+                    })
+                }) {
+                    continue;
+                }
+                if answer.as_ref().is_some_and(|previous| *previous != solution) {
+                    return true;
+                }
+                answer = Some(solution);
+            }
+        }
+        if let Some(solution) = answer {
+            known.copy_from_slice(&solution);
+        }
+        true
+    }
+
     /// Recover the borrowed type when an open Cow<B> meets its slice or string representation.
     #[cold]
     #[inline(never)]
@@ -19811,6 +19878,28 @@ impl Program {
         let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self && accessible(c)
             && (!hidden_inherent || !out_of_scope(c) && !std_op(c)));
         with_self().filter(|&c| fits(c)).min_by_key(|&c| rank(c)).or_else(|| with_self().min_by_key(|&c| rank(c)))
+    }
+
+    /// The kind and name of the type when its field is private at the access site.
+    #[inline]
+    pub fn inaccessible_field(&self, sid: u32, field: &str, line: Option<u32>) -> Option<(&'static str, &str)> {
+        if self.field_priv.is_none() && self.tuple_field_priv.is_none() {
+            return None;
+        }
+        self.scoped_field_access(sid, field, line)
+    }
+
+    #[cold]
+    fn scoped_field_access(&self, sid: u32, field: &str, line: Option<u32>) -> Option<(&'static str, &str)> {
+        let owner = self.structs[self.base_of(sid) as usize].name.as_str();
+        let item = || SCOPE_ITEM.with(|item| item.get()).map(|item| item as usize);
+        let kind = self.field_priv.as_deref().and_then(|privacy| {
+            privacy.inaccessible_field(owner, field, || line.or_else(|| self.item_lines.get(item()?).copied()))
+        }).or_else(|| {
+            let privacy = self.tuple_field_priv.as_deref()?;
+            privacy.inaccessible_field(owner, field, || self.tuple_field_item_lines.get(item()?).copied())
+        })?;
+        Some((kind, owner))
     }
 
     /// Whether the inherent method is private at the item being compiled.

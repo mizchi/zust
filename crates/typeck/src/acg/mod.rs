@@ -826,6 +826,8 @@ impl<'p> Cx<'p> {
             known_var: vec![],
             owned: vec![],
             temps: vec![],
+            format_args_scopes: vec![],
+            format_args_backing: None,
             owned_binds: 0,
             at_binds: vec![],
             at_pat_at: None,
@@ -2090,6 +2092,10 @@ pub struct Cx<'p> {
     pub known_var: Vec<(StackSlot, u32, usize)>,
     pub owned: Vec<Owned>,
     pub temps: Vec<Owned>,
+    /// Macro expressions whose formatting buffer is owned by a surrounding let initializer.
+    format_args_scopes: Vec<(usize, usize, Option<u32>)>,
+    /// Address of the lowered formatting expression and scope of its String.
+    format_args_backing: Option<(usize, usize)>,
     pub owned_binds: usize,
     /// The bindings the subpattern of each `x @ sub` being bound makes, innermost last: by move (not `Copy`), by copy,
     /// or by reference (whether `mut`), with their names (pat_bind, at_conflict)
@@ -2359,6 +2365,7 @@ pub fn extends_temps(e: &Expr) -> bool {
     };
     match e {
         Expr::Ref(..) => true,
+        Expr::Macro(path, ..) => path.segs.last().is_some_and(|segment| segment.name == "format_args"),
         Expr::Paren(x) | Expr::Cast(x, _) => extends_temps(x),
         Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(extends_temps),
         Expr::Struct(_, fs, _) => fs.iter().any(|f| extends_temps(&f.1)),
@@ -4723,7 +4730,9 @@ impl Cx<'_> {
                     if self.bk_on() {
                         borrowck::extended_refs(self.prog, init, &mut self.bk.extended);
                     }
+                    let args_start = self.mark_format_args_scopes(init);
                     let sc = self.scrut_place(init, ann, &[pat]);
+                    self.format_args_scopes.truncate(args_start);
                     self.bk.extended.truncate(ext1);
                     self.bk.let_scrut = false;
                     let Some(place) = sc? else {
@@ -5130,6 +5139,7 @@ impl Cx<'_> {
                     let plain = if ann_ty.is_none() && self.bk_on() { borrowck::value_tail(init) as *const Expr as usize } else { 0 };
                     let plain0 = std::mem::replace(&mut self.bk.plain_init, plain);
                     let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
+                    let args_start = self.mark_format_args_scopes(init);
                     let r = self.expr(init, ann.or(hint));
                     self.ann_init = ai0;
                     self.bk.plain_init = plain0;
@@ -5151,6 +5161,7 @@ impl Cx<'_> {
                         }
                     }
                     self.bk.macro_let = ml0;
+                    self.format_args_scopes.truncate(args_start);
                     self.bk.direct.truncate(ext0);
                     self.bk.extended.truncate(ext1);
                     // The initializer's borrows belong to its binding. A break value can
@@ -5304,7 +5315,7 @@ impl Cx<'_> {
                 Stmt::Expr(Expr::Macro(p, g, sp), semi) if *semi => {
                     let saved = std::mem::replace(&mut self.mbase, sp.at);
                     let saved_s = std::mem::replace(&mut self.mstart, sp.start);
-                    let r = self.macro_(p, g, None);
+                    let r = self.macro_(p, g, None, None);
                     self.mbase = saved;
                     self.mstart = saved_s;
                     let r = r?;
@@ -6052,13 +6063,29 @@ impl Cx<'_> {
                 }
             }
             Expr::Ref(m, x) => Some(Ty::Ref(*m, intern(self.peek(x)?))),
-            Expr::Field(b, name, _) => {
+            Expr::Field(b, name, span) => {
                 let mut t = self.peek(b)?;
                 while let Ty::Ref(_, i) = t {
                     t = *i;
                 }
-                let Ty::Struct(sid) = t else { return None };
-                self.prog.field(sid, name).map(|(t, _)| t)
+                let Ty::Struct(mut sid) = t else { return None };
+                let field = self.prog.field(sid, name);
+                if span.start == span.at || self.private_tuple_field_at(sid, name, span.at).is_none() {
+                    return field.map(|(t, _)| t);
+                }
+                for _ in 0..128 {
+                    let Ty::Struct(target) = self.strip_refs(self.deref_target(sid)?) else { return None };
+                    if target == sid {
+                        return None;
+                    }
+                    sid = target;
+                    if let Some((t, _)) = self.prog.field(sid, name)
+                        && self.private_tuple_field_at(sid, name, span.at).is_none()
+                    {
+                        return Some(t);
+                    }
+                }
+                None
             }
             Expr::Struct(p, _, _) => {
                 let pp = PPath::of(p);
