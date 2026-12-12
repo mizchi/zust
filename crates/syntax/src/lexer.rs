@@ -6811,7 +6811,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
-        (b"std", b"os" | b"path") | (b"unix", b"net") => NS_TYPE,
+        (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
         (b"linked_list" | b"result" | b"path", b"Iter") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
@@ -7802,7 +7802,7 @@ fn rename_module_collisions_pass(
     // A variant's owner can itself be a type import, including a subsequent use or a re-export.
     let mut pending_variants = vec![];
     let mut unchanged_block_imports = Vec::new();
-    let mut direct_ptr_imports = Vec::new();
+    let mut direct_std_module_imports = Vec::new();
     let mut block_globs: LMap<(usize, usize, usize), Vec<usize>> = LMap::default();
     let final_globs = globs.clone();
     let sync_names = names_with!(&final_globs, &no_imports);
@@ -8150,13 +8150,14 @@ fn rename_module_collisions_pass(
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future" || p == b"hint") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
-            // An unaliased standard ptr module only disambiguates ptr::replace. Adding it to
-            // the ordinary name map also rewrites value bindings and struct fields named ptr.
-            if std_item && local == b"ptr"
-                && matches!(path.as_slice(), [root, name] if matches!(root.as_slice(), b"std" | b"core") && name == b"ptr")
+            // Qualify these standard modules only at the members that need disambiguation.
+            // The ordinary name map would also rewrite value bindings and fields such as path.
+            if std_item && local == name[0]
+                && matches!(path.as_slice(), [root, name] if root == b"std" && name == b"path"
+                    || matches!(root.as_slice(), b"std" | b"core") && name == b"ptr")
                 && (use_lead(k) || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none())
             {
-                direct_ptr_imports.push((sc, in_block, path[0].clone()));
+                direct_std_module_imports.push((sc, in_block, path[0].clone(), local));
                 continue;
             }
             // Keep imports of shared function names tied to the module they name.
@@ -8769,7 +8770,9 @@ fn rename_module_collisions_pass(
         };
         // An imported standard module has no source module ID. Honor its lexical
         // binding before falling back to a same-named module at the crate root.
-        if !leading && segs.len() == 2 && matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace") {
+        if !leading && segs.len() == 2 && (matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace")
+            || segs[0] == b"path" && segs[1] == b"Iter")
+        {
             let first = segs[0].as_slice();
             let binding = block_imports.iter().filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc && b.5 & NS_TYPE != 0
@@ -8777,19 +8780,20 @@ fn rename_module_collisions_pass(
             let source_block = block_alias.iter().chain(&block_mods).filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc
             }).map(|b| b.0).max();
-            let direct_ptr = (first == b"ptr" && segs[1] == b"replace").then(|| {
-                direct_ptr_imports.iter().filter(|(module, range, _)| {
-                    *module == sc && range.is_none_or(|(start, end)| start < k && k < end)
-                }).max_by_key(|(_, range, _)| range.map(|(start, _)| start))
+            let direct = matches!((first, segs[1].as_slice()), (b"ptr", b"replace") | (b"path", b"Iter")).then(|| {
+                direct_std_module_imports.iter().filter(|(module, range, _, name)| {
+                    *module == sc && name == first && range.is_none_or(|(start, end)| start < k && k < end)
+                }).max_by_key(|(_, range, _, _)| range.map(|(start, _)| start))
             }).flatten();
-            let selected = if let Some((_, range, root)) = direct_ptr.filter(|(_, range, _)| {
+            let selected = if let Some((_, range, root, module)) = direct.filter(|(_, range, _, _)| {
                 let start = range.map(|(start, _)| start);
                 let other = binding.map(|b| b.0).max(source_block);
                 other.is_none() || other < start
             }) {
                 if range.is_some() || names.child(sc, sc, first).is_none() {
                     let mut path = root.clone();
-                    path.extend_from_slice(b"::ptr");
+                    path.extend_from_slice(b"::");
+                    path.extend_from_slice(module);
                     Some(path)
                 } else {
                     None
@@ -8805,6 +8809,7 @@ fn rename_module_collisions_pass(
                 match segs[1].as_slice() {
                     b"write" => matches!(path.as_slice(), b"std::fmt" | b"core::fmt"),
                     b"replace" => matches!(path.as_slice(), b"std::ptr" | b"core::ptr"),
+                    b"Iter" => path == b"std::path",
                     _ => matches!(path.as_slice(), b"std::sync::atomic" | b"core::sync::atomic")
                         || path.starts_with(b"atomic__h") && local_atomic_type(sc, k, path).is_some(),
                 }
