@@ -3525,8 +3525,11 @@ impl Cx<'_> {
                 if let Some(did) = self.prog.method(sid, "deref") {
                     // (or the receiver's instance gives it: `type Target = L::Target` of an `Either<String, &str>`)
                     let d = mcall(paren(recv.clone()), "deref", vec![]);
-                    let unsized_target = |t: Option<Ty>| matches!(t, Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))));
-                    if matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
+                    // Deref may refer to an existing sequence reference, as with LocatingSlice<&str>.
+                    let unsized_target = |t: Option<Ty>| t.is_some_and(|ty| {
+                        matches!(ty, Ty::Ref(..)) && matches!(self.strip_refs(ty), Ty::Str | Ty::Slice(_))
+                    });
+                    if unsized_target(Some(self.prog.sigs[did as usize].ret))
                         || self.prog.has_param(self.prog.sigs[did as usize].ret) && unsized_target(self.peek(&d))
                     {
                         let e = Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), crate::parse::Span::default());
