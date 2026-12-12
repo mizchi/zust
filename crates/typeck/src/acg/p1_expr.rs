@@ -3361,6 +3361,13 @@ impl Cx<'_> {
                         Some(c) if !matches!(c, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && !has_hole(self.prog, c) => self.promote_blocked_at(x, c, depth + 1, in_const),
                         _ => true,
                     },
+                    Ty::Slice(element) if matches!(x, Expr::Path(..)) => {
+                        if of_static(Some(*i)) { return false; }
+                        let target = self.const_of(x).map(|ci| self.prog.consts[ci as usize].ty)
+                            .filter(|ty| matches!(*ty, Ty::Array(actual, _) if actual == element))
+                            .unwrap_or(*i);
+                        self.promote_blocked_at(x, target, depth + 1, in_const)
+                    }
                     i => !of_static(Some(i)) && self.promote_blocked_at(x, i, depth + 1, in_const),
                 }
             }
@@ -3406,7 +3413,7 @@ impl Cx<'_> {
                     // literal is above: probe promote_tuple_const_for_struct's `r.partial_cmp(&T)`)
                     let as_struct = |t: Ty| matches!(t, Ty::Struct(s) if !self.prog.structs[s as usize].is_enum);
                     (c.ty != t && !has_hole(self.prog, c.ty) && !(as_struct(t) && as_struct(c.ty)))
-                        || match crate::parse::parse_expr(&c.expr) {
+                        || match self.prog.const_initializer(&c.name, &c.expr) {
                             Ok(ce) => self.promote_blocked_at(&ce, t, depth + 1, true),
                             Err(_) => self.promote_blocked(t),
                         }
