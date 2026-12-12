@@ -9310,6 +9310,45 @@ fn main() {}
 }
 
 #[test]
+fn generic_trait_calls_use_the_structured_caller_bound() {
+    let source = r#"
+struct Slots<T, S, A = ()>(T, S, A);
+
+trait Visit<N> {
+    fn visited(&self, node: &N) -> bool;
+}
+
+impl<N: Eq, S> Visit<N> for Slots<N, S> {
+    fn visited(&self, node: &N) -> bool { &self.0 == node }
+}
+
+trait Filter<N> {
+    fn by_method(&self, node: N) -> bool;
+    fn by_qualified_call(&self, node: N) -> bool;
+}
+
+impl<N, S> Filter<N> for Slots<N, S>
+where
+    Slots<N, S>: Visit<N>,
+{
+    fn by_method(&self, node: N) -> bool { self.visited(&node) }
+    fn by_qualified_call(&self, node: N) -> bool {
+        <Slots<N, S> as Visit<N>>::visited(self, &node)
+    }
+}
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_bound = source.replace("Slots<N, S>: Visit<N>,", "Slots<N, S>: Visit<u16>,");
+    let diagnostics = session.check(&wrong_bound);
+    assert!(!diagnostics.is_empty(), "a bound with different arguments cannot justify the calls");
+}
+
+#[test]
 fn structured_operator_bounds_select_the_right_operand_type() {
     let source = r#"
 use std::ops::Mul;
