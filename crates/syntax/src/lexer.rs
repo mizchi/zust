@@ -1310,6 +1310,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_child_imports_an_external_module_alias_from_its_parent() {
+        let src = "
+            mod dep { pub mod api { pub struct Value; } }
+            mod consumer { mod provider {
+                mod child {
+                    use super::engine;
+                    pub fn accept(_: engine::api::Value) {}
+                }
+                pub(crate) use dep as engine;
+            }}";
+        for crates in [vec!["dep".into()], vec!["dep".into(), "consumer".into()]] {
+            let out = flatten_modules_in(src, &crates).unwrap();
+            assert!(out.contains("(_: dep__api__Value)"), "{out}");
+        }
+    }
+
     /// An import from outside the program is not one of its modules, though its last name is one's (#254, bumpalo:
     /// `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`, whose `alloc::AllocErr` stays its own)
     #[test]
@@ -7342,7 +7359,8 @@ fn rename_module_collisions_pass(
                         }
                     }
                 } else if path.len() > 1 && (path.first() == path.last()
-                    || matches!(path.as_slice(), [root, _] if !lead && root == b"crate")
+                    // An explicitly scoped import can name another module's alias, declared later.
+                    || !lead && matches!(path[0].as_slice(), b"crate" | b"self" | b"super")
                     // An intermediate module can be a re-export, as in
                     // `pub use common::typenum::consts`.
                     || path.last().is_some_and(|name| module_names.contains(name.as_slice())))
