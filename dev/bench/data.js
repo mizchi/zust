@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797095509183,
+  "lastUpdate": 1797095517329,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -466107,6 +466107,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6d3f393ac5993b92bb02cba0e27aa3d99aee40f0"
         },
         "date": 1797093584853,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.97,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2186,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1674,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6439,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "31949688aaec50a08181b49ae807b60ff0573fe0",
+          "message": "Select array trait methods from callback input types (#1904)\n\n* Select array trait methods from callback input types\n\n* Record expected output for the runtime fixture",
+          "timestamp": "2026-12-13T01:55:13+09:00",
+          "tree_id": "357d97dd908e8706997ef3196e01eed16a4dd23d",
+          "url": "https://github.com/mizchi/zust/commit/31949688aaec50a08181b49ae807b60ff0573fe0"
+        },
+        "date": 1797095516327,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
