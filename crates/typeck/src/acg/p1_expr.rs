@@ -2889,6 +2889,14 @@ impl Cx<'_> {
                         }
                     }
                     Some(Ty::U8)
+                } else if let (Ty::Fn(_), Expr::Path(q, path)) = (to, strip_paren(x))
+                    && (q.is_some() || path.segs.len() > 1 || self.lookup(&path.segs[0].name).is_none())
+                    && self.fn_item(strip_paren(x)).is_none_or(|f| self.prog.sigs[f as usize].is_generic())
+                {
+                    // (a generic fn or a trait's method as a fn pointer, `Trait::foo as fn(&u8) -> u8` /
+                    // `ToString::to_string as fn(&u8) -> String`: its parameters, Self among them, from the pointer type,
+                    // as a `let` of the type gives them)
+                    Some(to)
                 } else {
                     self.peek(x).or(match &**x {
                         Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Float(_))) => Some(Ty::F64),
@@ -7995,6 +8003,77 @@ impl Cx<'_> {
         r
     }
 
+    /// A call by a type's path, `S::f(..)` / `G::<u8>::f(..)` / `<&u8>::f(..)` / `<(u8, u8)>::f(..)`, of a function
+    /// no impl for the type has but a blanket impl's trait does (`impl<T> Tr for T`, a default body): the call
+    /// `<S as Tr>::f(..)`, when exactly one such trait of the scope has an `f` of that many parameters and the type
+    /// implements it. A generic type's path without arguments (`Vec::f(&v)`) takes the type from the first argument,
+    /// with the references the declaration's first parameter has, when it is an instance of the type: `Tr::f(&v)`.
+    /// Only on the way to an error (no callee), so other calls pay nothing
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn blanket_assoc_call(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
+        let (qualifier, member, p) = match func {
+            Expr::Path(Some(q), p) if p.segs.len() == 1 => ((**q).clone(), &p.segs[0], p),
+            Expr::Path(None, p) if !p.global && p.segs.len() == 2 => {
+                (crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![p.segs[0].clone()], pos: p.pos }), &p.segs[1], p)
+            }
+            _ => return None,
+        };
+        let concrete = |t: Ty| !self.prog.holds_placeholder(t, 0) && !self.prog.has_param(t);
+        let (named, generic_owner) = match func {
+            Expr::Path(Some(_), _) => (self.parse_ty(&qualifier).ok().filter(|&t| concrete(t))?, false),
+            _ => match self.path_self_ty(p) {
+                Some(t) if concrete(t) => (t, false),
+                // (`Vec::f(..)`: an instance of Vec, from the first argument)
+                _ if p.segs[0].args.is_empty() && self.lookup(&p.segs[0].name).is_none() => {
+                    let owner = Path { call_origin: None, global: false, segs: vec![p.segs[0].clone()], pos: p.pos };
+                    (Ty::Struct(self.prog.struct_by_p(&PPath::of(&owner), self.self_sid)?), true)
+                }
+                _ => return None,
+            },
+        };
+        let first = generic_owner.then(|| cargs.first().and_then(|a| self.peek(a))).flatten();
+        let scope = self.traits_in_scope();
+        let mut candidates = self.prog.blanket_bounds.keys().filter_map(|trait_name| {
+            if self.prog.trait_ngen.get(trait_name) != Some(&1) || scope.is_some_and(|scope| !scope.contains(trait_name)) {
+                return None;
+            }
+            let decl = self.prog.traits.get(trait_name)?.iter().copied().find(|&id| {
+                self.prog.sigs[id as usize].params.len() == cargs.len() && self.prog.names[id as usize].rsplit("::").next() == Some(member.name.as_str())
+            })?;
+            let t = if generic_owner {
+                // (the first parameter's references, then Self)
+                let (mut want, mut got) = (*self.prog.sigs[decl as usize].params.first()?, first?);
+                let by_ref = matches!(want, Ty::Ref(..));
+                while let Ty::Ref(m, inner) = want {
+                    let Ty::Ref(n, g) = got else { return None };
+                    if m && !n {
+                        return None;
+                    }
+                    want = *inner;
+                    got = *g;
+                }
+                // (a reference argument derefs to the parameter's: `Vec::f(&&v)` for `&self`)
+                while by_ref && let Ty::Ref(_, g) = got {
+                    got = *g;
+                }
+                let (Ty::Param(0), Ty::Struct(sid), Ty::Struct(owner)) = (want, got, named) else { return None };
+                if self.prog.base_of(sid) != self.prog.base_of(owner) || !concrete(got) {
+                    return None;
+                }
+                got
+            } else {
+                named
+            };
+            self.prog.implements(t, trait_name).then_some(trait_name)
+        });
+        let (Some(trait_name), None) = (candidates.next(), candidates.next()) else { return None };
+        let qualifier_seg = crate::parse::Seg { name: trait_name.clone(), args: Vec::new(), fn_args: None, text: trait_name.clone() };
+        let path = Path { call_origin: p.call_origin, global: false, segs: vec![qualifier_seg, member.clone()], pos: p.pos };
+        let callee = if generic_owner { Expr::Path(None, path) } else { Expr::Path(Some(Box::new(qualifier)), path) };
+        Some(Expr::Call(Box::new(callee), cargs.to_vec()))
+    }
+
     /// The `&mut` place `Tr::m(v, ..)` passes for a `self` the trait's declaration takes by value (`Tr::h(v)` of an
     /// `impl Tr for &mut u8`, `IntoIterator::into_iter(v)`): its type is the unknown `Self`, no coercion site, so v is
     /// moved, not reborrowed as the receiver of `v.h()` is (E0382 when it is used after). Whatever the call is lowered
@@ -8495,7 +8574,7 @@ impl Cx<'_> {
                 segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos,
             });
             if self.parse_ty(&owner).ok() == Some(ty) {
-                if !self.prog.numeric_from_scopes.is_empty() && (ty.is_int() || ty.is_float()) {
+                if !self.prog.trait_import_scopes.is_empty() && (ty.is_int() || ty.is_float()) {
                     self.check_numeric_from_path(p)?;
                 }
                 let candidate = self.callee(func).map(|(id, _)| id).or_else(|| match ty {
@@ -8746,7 +8825,7 @@ impl Cx<'_> {
                             let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, concrete)), cargs.clone()));
                             return self.expr(call, expected);
                         }
-                        if !self_num && !self.prog.numeric_from_scopes.is_empty() {
+                        if !self_num && !self.prog.trait_import_scopes.is_empty() {
                             self.check_numeric_from_path(p)?;
                         }
                         // (the program's own `from` of the number is one of another trait's; its `impl From<J> for f64`
@@ -9173,34 +9252,10 @@ impl Cx<'_> {
         let Some((mut id, _)) = self.callee(func) else {
             // Resolve an associated function provided by the applicable blanket impl.
             if !self.prog.blanket_bounds.is_empty()
-                && let Expr::Path(None, p) = &**func
-                && !p.global
-                && let [owner, member] = p.segs.as_slice()
-                && owner.args.is_empty()
-                && let Some(ty @ Ty::Struct(_)) = self.path_self_ty(p)
-                && !self.prog.holds_placeholder(ty, 0)
-                && !self.prog.has_param(ty)
+                && let Some(call) = self.blanket_assoc_call(func, cargs)
             {
-                let scope = self.traits_in_scope();
-                let mut candidates = self.prog.blanket_bounds.keys().filter(|trait_name| {
-                    self.prog.trait_ngen.get(*trait_name) == Some(&1)
-                        && scope.is_none_or(|scope| scope.contains(trait_name))
-                        && self.prog.traits.get(*trait_name).is_some_and(|methods| methods.iter().any(|&id| {
-                            let sig = &self.prog.sigs[id as usize];
-                            !sig.has_self && sig.params.len() == cargs.len()
-                                && self.prog.names[id as usize].rsplit("::").next() == Some(member.name.as_str())
-                        }))
-                        && self.prog.implements(ty, trait_name)
-                });
-                if let (Some(trait_name), None) = (candidates.next(), candidates.next()) {
-                    let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![owner.clone()], pos: p.pos });
-                    let mut qualifier = owner.clone();
-                    qualifier.name = trait_name.clone();
-                    qualifier.text = trait_name.clone();
-                    let path = Path { call_origin: p.call_origin, global: false, segs: vec![qualifier, member.clone()], pos: p.pos };
-                    let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(Some(Box::new(ty)), path)), cargs.clone()));
-                    return self.expr(call, expected);
-                }
+                let call = self.keep_expr(call);
+                return self.expr(call, expected);
             }
             // A value call: a closure / `&dyn Fn`
             return self.call_value(c, expected);
@@ -9546,8 +9601,9 @@ impl Cx<'_> {
             return Ok(());
         }
         let (line, column) = self.origin.diagnostic_pos(path.pos);
-        let line = crate::prep::hoisted_at(&self.prog.numeric_from_hoists, line as usize).map_or(line, |original| original as u32);
-        if self.prog.ambiguous_number_from(path, &self.env, (line, column.saturating_sub(1))) {
+        let position = self.prog.trait_import_position(line, column.saturating_sub(1));
+        if self.prog.ambiguous_number_from(path, &self.env, position) {
+            let line = position.0;
             return Err(format!("{line}:{column}: multiple applicable items in scope (E0034)"));
         }
         Ok(())

@@ -5943,11 +5943,23 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
     if keys.is_empty() {
         return vec![];
     }
+    // The lexical import fixed point resolves the same module paths repeatedly.
+    // Keep the first declaration, as the positional lookup does.
+    let mut modules_by_path: LMap<&[Vec<u8>], usize> = LMap::default();
+    if LEXICAL {
+        for (index, (path, ..)) in mods.iter().enumerate() {
+            modules_by_path.entry(path.as_slice()).or_insert(index);
+        }
+    }
     let mod_of_path = |p: &[Vec<u8>]| -> Option<usize> {
         if p.is_empty() {
             return Some(usize::MAX);
         }
-        mods.iter().position(|m| m.0 == p)
+        if LEXICAL {
+            modules_by_path.get(p).copied()
+        } else {
+            mods.iter().position(|m| m.0 == p)
+        }
     };
     let scope_of = |k: usize| -> usize {
         // (the innermost module around token k: the last one opened before it that closes after it)

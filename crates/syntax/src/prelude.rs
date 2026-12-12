@@ -2636,6 +2636,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (`io::Error::new` / `other`, which format their payload's Display and Debug)
         || user_io_new && need.contains("IoError")
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
+        // (and by a path, `ToString::to_string(&x)` / `.map(u8::to_string)`: a method call `x.to_string()` there too)
+        || sc.has("::to_string")
         || sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args)
         // (a failing assert_eq! / assert_ne! prints left / right with {:?}; no_std only calls the panic_handler)
         || ((sc.has("assert_eq!(") || sc.has("assert_ne!(")) && uses_std)
@@ -2867,8 +2869,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`String::from_utf8_lossy(b)` is a `Cow<str>`, the prelude's __CowStr, with its deref to the text and its
     // conversions, #303)
-    if sc.has("from_utf8_lossy") {
-        need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
+    if sc.has("from_utf8_lossy")
+        || need.contains("to_string_lossy") && (need.contains("CStr") || need.contains("CString"))
+    {
+        need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "from_utf8_lossy", "__from_utf8_lossy_owned"]);
     }
     // (`std::rc::Weak` / `std::sync::Weak`: the word is no prelude item's name, and the path tells which of the two)
     // (the module's name as a path segment: `Arc` has "rc" in it, and `async` "sync")
@@ -3398,6 +3402,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_join_str", "__exr_join_string"]);
         if need.contains("join") && need.contains("Cow") {
             need.extend(["__exr_join_cow", "__exr_clone", "__exr_join_cowstr"]);
+        }
+        // (a `Cow<str>` the prelude made without the word `Cow` written, `[c"a".to_string_lossy()].join(",")`)
+        if need.contains("join") && need.contains("__CowStr") {
+            need.insert("__exr_join_cowstr");
         }
         if need.contains("concat") {
             need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_clone", "extend_from_slice"]);

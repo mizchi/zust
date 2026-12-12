@@ -191,6 +191,29 @@ fn proc_macros_run_like_cargo() {
 }
 
 #[test]
+fn derive_output_uses_compile_time_environment() {
+    let sc = Scratch::new("derive-env");
+    copy_dir(&fixture("proc-macro"), &sc.0);
+    std::fs::write(sc.0.join("src/main.rs"), r#"
+use re::Describe;
+
+#[derive(Describe)]
+struct Example;
+
+fn main() {
+    let (required, optional) = Example::package();
+    println!("{required} {}", optional.unwrap());
+}
+"#).unwrap();
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, want, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo-target"));
+    assert!(ok, "cargo run: {err}");
+    let (ok, got, err) = zago(&["run", "--proc-macro-compiler", "rustc"], &manifest, &sc.0.join("zago-target"));
+    assert!(ok, "zago run: {err}");
+    assert_eq!(got, want);
+}
+
+#[test]
 fn zustc_proc_macro_worker_matches_cargo() {
     let sc = Scratch::new("proc-macro-worker");
     let app = "use describe::Describe;\n#[derive(Describe)] struct Alpha { value: core::primitive::u8 }\n#[derive(Describe)] struct Beta;\nfn main() { println!(\"{} {}\", Alpha::describe(), Beta::describe()); }\n";
