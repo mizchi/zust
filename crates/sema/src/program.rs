@@ -16051,6 +16051,59 @@ impl Program {
         self.cow_slice_base == Some(base)
     }
 
+    /// Infer the borrowed type of an open standard Cow from a conversion.
+    /// The selected From implementation can have a specialized Cow representation.
+    /// Returns true when the bound is handled here, including ambiguous conversions.
+    #[cold]
+    pub fn infer_cow_conversion(&self, source: Ty, target: Ty, known: &mut [Option<Ty>]) -> bool {
+        let Ty::Struct(id) = target else { return false };
+        let def = &self.structs[id as usize];
+        if self.cow_sized_base.is_none() || def.base != self.cow_sized_base || !def.symbolic
+            || self.user_traits.contains("From") || self.user_traits.contains("Into")
+        {
+            return false;
+        }
+        let mut answer = {
+            let mut solution = known.to_vec();
+            self.match_ty_exact(target, source, &mut solution).then_some(solution)
+        };
+        for (name, reversed) in [("From", true), ("Into", false)] {
+            let Some(impls) = self.impl_targs.get(name) else { continue };
+            let bounds = self.impl_targ_bounds.get(name);
+            for (index, (receiver, arguments, generics)) in impls.iter().enumerate() {
+                let [argument] = arguments.as_slice() else { continue };
+                let (input, output) = if reversed { (*argument, *receiver) } else { (*receiver, *argument) };
+                let mut substitutions = vec![None; *generics];
+                if !self.match_ty_exact(input, source, &mut substitutions) {
+                    continue;
+                }
+                let output = self.partial_subst(output, &substitutions);
+                let mut solution = known.to_vec();
+                if !self.match_ty_exact(target, output, &mut solution) {
+                    continue;
+                }
+                if self.has_param(output) {
+                    return true;
+                }
+                if bounds.and_then(|all| all.get(index)).is_some_and(|bounds| {
+                    bounds.iter().zip(&substitutions).any(|(bounds, ty)| {
+                        bounds.iter().any(|bound| !relaxed_bound(bound) && ty.is_none_or(|ty| !self.implements(ty, bound)))
+                    })
+                }) {
+                    continue;
+                }
+                if answer.as_ref().is_some_and(|previous| *previous != solution) {
+                    return true;
+                }
+                answer = Some(solution);
+            }
+        }
+        if let Some(solution) = answer {
+            known.copy_from_slice(&solution);
+        }
+        true
+    }
+
     /// Recover the borrowed type when an open Cow<B> meets its slice or string representation.
     #[cold]
     #[inline(never)]

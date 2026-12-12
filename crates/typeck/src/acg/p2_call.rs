@@ -8173,6 +8173,12 @@ impl Cx<'_> {
                 if !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
                     continue;
                 }
+                if tr == "Into"
+                    && let [target] = want.as_slice()
+                    && self.prog.infer_cow_conversion(st, *target, sol)
+                {
+                    continue;
+                }
                 let cands = self.impl_args_for_bound(&tr, st);
                 if let [a] = cands.as_slice() {
                     if a.len() == want.len() {

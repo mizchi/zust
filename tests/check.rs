@@ -4055,6 +4055,31 @@ fn qualified_const_patterns_require_resolved_paths() {
 }
 
 #[test]
+fn competing_cow_conversions_leave_the_borrowed_type_open() {
+    let source = r#"
+use std::borrow::Cow;
+
+struct Input;
+impl From<Input> for Cow<'static, str> {
+    fn from(_: Input) -> Self { Cow::Borrowed("text") }
+}
+impl From<Input> for Cow<'static, [u8]> {
+    fn from(_: Input) -> Self { Cow::Borrowed(&[1]) }
+}
+
+fn convert<'a, I, B: ToOwned + ?Sized + 'a>(input: I) -> Cow<'a, B>
+where I: Into<Cow<'a, B>>,
+{
+    input.into()
+}
+
+fn main() { let _ = convert(Input); }
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `B`")), "{diagnostics:?}");
+}
+
+#[test]
 fn field_privacy() {
     // (E0451 / E0616: a field a module may not see, in a struct literal or pattern, a `..base`, an access; each
     // expected line, column and message is rustc 1.100's on the same source, in both editions; None where rustc
