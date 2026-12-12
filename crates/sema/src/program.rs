@@ -16694,6 +16694,32 @@ impl Program {
         matches.next().is_none().then_some(selected)
     }
 
+    /// The integer source of a known Into destination when one From impl determines it.
+    pub fn unique_integer_from_source(&self, target: Ty) -> Option<Ty> {
+        let Ty::Struct(sid) = target else { return None };
+        if self.user_traits.contains("Into") || self.user_traits.contains("From")
+            || self.impl_targs.get("Into").into_iter().flatten().any(|(source, arguments, generics)| {
+                (source.is_int() || self.has_param(*source)) && matches!(arguments.as_slice(), [result]
+                    if self.match_ty_exact(*result, target, &mut vec![None; *generics]))
+            })
+        {
+            return None;
+        }
+        let name = format!("{}::from", self.structs[self.base_of(sid) as usize].name);
+        let mut candidates = self.index.get(&name).into_iter().chain(self.overloads.get(&name).into_iter().flatten())
+            .filter_map(|&id| {
+                let sig = &self.sigs[id as usize];
+                let [source] = sig.params.as_slice() else { return None };
+                if sig.impl_trait.as_deref() != Some("From") || !source.is_int() {
+                    return None;
+                }
+                let mut solved = vec![None; sig.generics.len()];
+                (self.match_ty_exact(sig.self_ty?, target, &mut solved) && self.impl_bounds_hold(id, target)).then_some(*source)
+            });
+        let source = candidates.next()?;
+        candidates.all(|other| other == source).then_some(source)
+    }
+
     /// The region codes of the associated type just pushed (the k-th of item ii's summary), if its value names a
     /// lifetime (Summary::assoc_regions), with its impl's self type's
     fn note_assoc_regions(&mut self, items: &[SrcItem], sums: &[Summary], ii: usize, k: usize) {
