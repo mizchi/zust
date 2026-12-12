@@ -1,1 +1,1 @@
-[]
+[{"pr": 1926, "title": "Separate async block captures from output in outlives checks", "head": "codex/async-capture-outlives", "base": "main", "draft": true, "commit": "7d864be9", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
