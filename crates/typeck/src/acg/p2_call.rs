@@ -1,7 +1,7 @@
 use super::*;
 use super::clif::{TrapCode, Type, Value, types};
 use super::lit::Lit;
-use crate::parse::{Block as PBlock, Expr, GArg, Pat, Stmt};
+use crate::parse::{Block as PBlock, Expr, GArg, Pat, Stmt, Ty as PTy};
 use crate::program::PPath;
 use crate::types::{Ty, intern};
 
@@ -8093,6 +8093,60 @@ impl Cx<'_> {
         let mut candidates = Vec::new();
         self.caller_pred_targs(trait_name, subject, arguments.len(), &names, &types, &mut candidates);
         candidates.iter().any(|args| args == arguments)
+    }
+
+    /// A const value chosen for a monomorphization does not prove the trait in the generic body.
+    #[cold]
+    pub(crate) fn check_qualified_const_bound(&self, subject: &PTy, path: &crate::parse::Seg, actual: &[Ty], pos: Sp) -> R<()> {
+        let caller = &self.prog.sigs[self.root as usize];
+        let is_const = |bounds: &[String]| bounds.iter().any(|bound| bound == crate::types::CONST_GENERIC);
+        if !self.user_code || !caller.generics.iter().any(|(_, bounds)| is_const(bounds)) || !self.prog.tdb.user.contains(&path.name) {
+            return Ok(());
+        }
+        let names: Vec<&str> = caller.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let inputs = path.args.iter().filter(|arg| matches!(arg, GArg::Ty(_) | GArg::Const(_)));
+        let const_param = |arg: &GArg| {
+            let name = match arg {
+                GArg::Ty(PTy::Path(None, path)) => ident_of(path)?.to_string(),
+                GArg::Const(expr) => match crate::ast_types::const_arg_syn(expr).ok()? {
+                    crate::types::TySyn::ConstExpr(name) => name,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            caller.generics.iter().position(|(param, bounds)| *param == name && is_const(bounds))
+        };
+        let mut symbolic = false;
+        let const_at = |index| Ty::Array(intern(Ty::Unit), crate::types::CONST_LEN_BASE + index as u32);
+        let args: Vec<_> = inputs.zip(actual).map(|(arg, &ty)| match const_param(arg) {
+            Some(index) => {
+                symbolic = true;
+                const_at(index)
+            }
+            None => ty,
+        }).collect();
+        if !symbolic {
+            return Ok(());
+        }
+        let Ok(syntax) = crate::ast_types::tysyn(subject, None) else { return Ok(()) };
+        let Ok(ty) = self.prog.resolve_g(&syntax, &names) else { return Ok(()) };
+        let Some(types) = caller.generics.iter().enumerate().map(|(index, (name, bounds))| {
+            if is_const(bounds) {
+                Some(const_at(index))
+            } else {
+                self.env.params.iter().find(|(parameter, _)| parameter == name).map(|(_, ty)| *ty)
+            }
+        }).collect::<Option<Vec<_>>>() else { return Ok(()) };
+        let ty = self.prog.subst(ty, &types);
+        let mut assumptions = Vec::new();
+        self.caller_pred_targs(&path.name, ty, args.len(), &names, &types, &mut assumptions);
+        if !assumptions.contains(&args) && self.prog.tdb.holds_with(self.prog, ty, &path.name, args) == crate::traits::Ans::No {
+            let trait_path = crate::parse::Path { call_origin: None, global: false, segs: vec![path.clone()], pos };
+            let subject = crate::parse::ty_text(subject);
+            let bound = crate::parse::path_text(&trait_path);
+            return err(pos, format!("the trait bound `{subject}: {bound}` is not satisfied (E0277)"));
+        }
+        Ok(())
     }
 
     /// A type parameter that only another one's bound names (`fn check<'r, I, T: Itble<'r, usize, I>>(cont: &T)` called

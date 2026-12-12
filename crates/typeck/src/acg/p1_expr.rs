@@ -9316,6 +9316,9 @@ impl Cx<'_> {
                     if let Some(wa) = written.into_iter().collect::<Option<Vec<_>>>()
                         && wa.iter().all(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))
                     {
+                        if let Some(subject) = qs {
+                            self.check_qualified_const_bound(subject, &p.segs[0], &wa, p.pos)?;
+                        }
                         fixed_trait_args = true;
                         let tr = &p.segs[0].name;
                         // The caller's bound supplies the trait method while its type parameters are still rigid.

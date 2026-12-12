@@ -24,6 +24,23 @@ trait Fill<const N: usize, T: Copy> {
 struct Marker;
 impl<const N: usize, T: Copy> Fill<N, T> for Marker {}
 
+fn fill_for_length<const N: usize>() -> [u8; N] {
+    <Marker as Fill<N, u8>>::fill(7)
+}
+
+trait Check<const N: u8> {
+    fn run() -> u8 { 9 }
+}
+
+impl Check<0> for Marker {}
+
+fn check_with_bound<const N: u8>() -> u8
+where
+    Marker: Check<N>,
+{
+    <Marker as Check<N>>::run()
+}
+
 fn main() {
     let narrow = <[u8; 2] as Split<u8, u8, 1, 2>>::map([1, 2], |row| row[0]);
     let wide = <[u8; 2] as Split<u8, u8, 2, 1>>::map([1, 2], |row| row[0] + row[1]);
@@ -32,4 +49,6 @@ fn main() {
 
     let values = <Marker as Fill<3, u8>>::fill(7);
     assert_eq!(values, [7, 7, 7]);
+    assert_eq!(fill_for_length::<2>(), [7, 7]);
+    assert_eq!(check_with_bound::<0>(), 9);
 }
