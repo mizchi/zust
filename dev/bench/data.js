@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797048964396,
+  "lastUpdate": 1797048973050,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -371339,6 +371339,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/36396dfcdadd2becf3db1c912051f79cdc862c90"
         },
         "date": 1797047944296,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.788,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90.476,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.551,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fa114bb4e3f91f480548ec77f4768811255fb9dc",
+          "message": "Substitute inherited const parameters in trait method signatures (#1807)\n\n* Substitute inherited const parameters in trait method signatures\n\n* Resolve trait signature arguments without copying parameter names",
+          "timestamp": "2026-12-12T13:00:34+09:00",
+          "tree_id": "95401b32b64a956ca95f3122507742d49d6a16c5",
+          "url": "https://github.com/mizchi/zust/commit/fa114bb4e3f91f480548ec77f4768811255fb9dc"
+        },
+        "date": 1797048971732,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
