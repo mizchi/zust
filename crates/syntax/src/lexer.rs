@@ -1155,6 +1155,24 @@ mod tests {
         assert!(out.contains("info: *mut mylibc__unix__gnu__sysinfo"), "{out}");
     }
 
+    #[test]
+    fn an_absolute_type_annotation_preserves_shadowing_bindings() {
+        let src = "
+            mod dep {
+                pub struct value { pub bits: u32 }
+                impl value {
+                    pub fn read(value: ::std::os::raw::c_uint) -> u32 {
+                        let value: ::core::primitive::u32 = { value };
+                        value
+                    }
+                }
+            }";
+        let out = flatten_modules_in(src, &["dep".into()]).unwrap();
+        assert!(out.contains("impl dep__value"), "{out}");
+        assert!(out.contains("fn read(value: ::std::os::raw::c_uint)"), "{out}");
+        assert!(out.contains("let value: ::core::primitive::u32 = { value };"), "{out}");
+    }
+
     /// From outside the crate, a tuple struct's field and a struct literal's name are types' places too: nix's
     /// `struct SysInfo(libc::sysinfo);` takes the struct that globs bring from deeper down than unix's `fn sysinfo`
     /// (#254), while a call, and a name in an `if` head before its block, are values
@@ -1307,6 +1325,23 @@ mod tests {
             );
             let out = flatten_modules_in(&src, &["other".into(), "dep".into(), "d".into(), "user".into()]).unwrap();
             assert!(out.contains("fn user__run() -> u8 { other__value() }"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_child_imports_an_external_module_alias_from_its_parent() {
+        let src = "
+            mod dep { pub mod api { pub struct Value; } }
+            mod consumer { mod provider {
+                mod child {
+                    use super::engine;
+                    pub fn accept(_: engine::api::Value) {}
+                }
+                pub(crate) use dep as engine;
+            }}";
+        for crates in [vec!["dep".into()], vec!["dep".into(), "consumer".into()]] {
+            let out = flatten_modules_in(src, &crates).unwrap();
+            assert!(out.contains("(_: dep__api__Value)"), "{out}");
         }
     }
 
@@ -1776,6 +1811,30 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
         let files = rename_module_collisions(&source.replace("std::fmt::write", "std::fs::write")).unwrap();
         assert!(formatting.contains("fn main() { std::fmt::write(); }"), "{formatting}");
         assert!(files.contains("fn main() { std::fs::write(); }"), "{files}");
+    }
+
+    #[test]
+    fn qualified_const_assertions_respect_local_modules() {
+        let source = r#"
+mod external {
+    pub fn check() { unsafe { core :: hint :: assert_unchecked(true) }; }
+}
+mod local {
+    pub mod core {
+        pub mod hint { pub fn assert_unchecked(_: bool) {} }
+    }
+    pub fn check() { core::hint::assert_unchecked(false); }
+}
+mod aliased {
+    pub fn check() {
+        use crate::local::core as std;
+        std::hint::assert_unchecked(false);
+    }
+}
+"#;
+        let rewritten = rename_module_collisions(source).unwrap();
+        assert!(rewritten.contains("__core_assert_unchecked(true)"), "{rewritten}");
+        assert_eq!(rewritten.matches("__core_assert_unchecked").count(), 1, "{rewritten}");
     }
 
     /// `use core::slice::from_ref;` (in a module, in a fn body) brings slice's `from_ref`, which ptr's shares the name
@@ -3780,6 +3839,9 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
     let tok = |k: usize| &s[toks[k].1..toks[k].2];
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
+    let path_separator = |k: usize| is_sym(k, b':') && is_sym(k + 1, b':') && toks[k].2 == toks[k + 1].1;
+    // In `name: ::dep::Type`, the annotation colon is separate from the path separator.
+    let annotation_colon = |k: usize| is_sym(k, b':') && !path_separator(k) && (k == 0 || !path_separator(k - 1));
     // (a name a fn binds itself, a parameter `guard: Self` or a `let guard = ..`, is that local in the fn's body, not
     // the item of that name: `fn into_inner(guard: Self) { ManuallyDrop::new(guard) }` next to `pub fn guard`)
     let mut local_tok = vec![0; toks.len()];
@@ -3958,11 +4020,11 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 else if ty && is_sym(j, b'<') { angle += 1; }
                 else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') { angle -= 1; }
                 else if depth == 0 && angle <= 0 && is_sym(j, b',') { ty = false; angle = 0; }
-                else if depth == 0 && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') { ty = true; }
+                else if depth == 0 && annotation_colon(j) { ty = true; }
                 else if !ty && toks[j].0 == 0 && is_renamed(tok(j)) && binding(j)
                     && !matches!(tok(j), b"mut" | b"ref" | b"box" | b"_")
-                    && !(j >= 2 && is_sym(j - 1, b':') && is_sym(j - 2, b':'))
-                    && !(is_sym(j + 1, b':') && (depth > 0 || is_sym(j + 2, b':')))
+                    && !(j >= 2 && path_separator(j - 2))
+                    && !(is_sym(j + 1, b':') && (depth > 0 || path_separator(j + 1)))
                     && !matches!(tok(j + 1), b"(" | b"{" | b"!" | b"<")
                 {
                     names.push(j);
@@ -4034,7 +4096,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 if is_id(q, b"let") {
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
                     // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
-                    let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || (is_sym(n + 1, b':') && !is_sym(n + 2, b':')));
+                    let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || annotation_colon(n + 1));
                     if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) && !item_pattern(n) {
                         // (the end of the innermost block around the `let`)
                         let mut d = 0usize;
@@ -4172,7 +4234,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             angle -= 1;
                         } else if angle == 0 && is_sym(q, b',') {
                             if let Some(first) = from.take() { mark_type(&mut type_ctx, k, first, q); }
-                        } else if from.is_none() && is_sym(q, b':') && !is_sym(q - 1, b':') && !is_sym(q + 1, b':') {
+                        } else if from.is_none() && annotation_colon(q) {
                             from = Some(q + 1);
                         }
                         q += 1;
@@ -4257,7 +4319,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                                 j = close[j] + 1;
                                 continue;
                             }
-                            if is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                            if annotation_colon(j) {
                                 colon = Some(j);
                                 break;
                             }
@@ -4361,7 +4423,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                                     mark_type(&mut type_ctx, k, f, j);
                                 }
                                 angle = 0;
-                            } else if from.is_none() && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                            } else if from.is_none() && annotation_colon(j) {
                                 from = Some(j + 1);
                             }
                             j += 1;
@@ -4410,7 +4472,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     if !is_bound(q) { continue; }
                     if let Some(&(decl, ns)) = generic_names.iter().find(|&&(decl, _)| tok(decl) == tok(q)) {
                         local_tok[q] = generic_mask(q, decl, ns, typed || q < b);
-                    } else if !typed && !(is_sym(q + 1, b':') && is_sym(q + 2, b':'))
+                    } else if !typed && !path_separator(q + 1)
                         && !(is_sym(q + 1, b'{') && !in_cond_head_from(toks, s, q, 0))
                     {
                         local_tok[q] = NS_ANY;
@@ -6570,8 +6632,8 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("Drain") && words().any(|w| w == "vec") && words().any(|w| w == "Drain") {
                 return true;
             }
-            if stmt.contains("Iter") && (stmt.contains("linked_list") || stmt.contains("result"))
-                && words().any(|w| matches!(w, "linked_list" | "result")) && words().any(|w| w == "Iter")
+            if stmt.contains("Iter") && (stmt.contains("linked_list") || stmt.contains("result") || stmt.contains("path"))
+                && words().any(|w| matches!(w, "linked_list" | "result" | "path")) && words().any(|w| w == "Iter")
             {
                 return true;
             }
@@ -6606,6 +6668,9 @@ fn renames_std(src: &str) -> bool {
                 return true;
             }
             if words().any(|w| w == "process" || w == "Weak") {
+                return true;
+            }
+            if stmt.contains("path") && src.contains("Iter") && words().any(|w| w == "path") {
                 return true;
             }
             if !standard_root {
@@ -6747,7 +6812,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
-        (b"linked_list" | b"result", b"Iter") => NS_TYPE,
+        (b"linked_list" | b"result" | b"path", b"Iter") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"hint", b"assert_unchecked" | b"unreachable_unchecked") => NS_VALUE,
@@ -7098,7 +7163,8 @@ fn rename_module_collisions_pass(
     let module_consts: LSet<_> = defs.iter().filter(|d| d.1 != usize::MAX && is_id(d.2 - 1, b"const"))
         .map(|d| (d.1, d.0.as_slice())).collect();
     if renamed.is_empty() && !variant_aliases && !src.contains(" as ")
-        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::"))
+        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::")
+            || src.contains("assert_unchecked") && may_have_module_function(src, "hint", "assert_unchecked"))
     {
         return None;
     }
@@ -7317,7 +7383,8 @@ fn rename_module_collisions_pass(
                         }
                     }
                 } else if path.len() > 1 && (path.first() == path.last()
-                    || matches!(path.as_slice(), [root, _] if !lead && root == b"crate")
+                    // An explicitly scoped import can name another module's alias, declared later.
+                    || !lead && matches!(path[0].as_slice(), b"crate" | b"self" | b"super")
                     // An intermediate module can be a re-export, as in
                     // `pub use common::typenum::consts`.
                     || path.last().is_some_and(|name| module_names.contains(name.as_slice())))
@@ -7440,6 +7507,21 @@ fn rename_module_collisions_pass(
             NS_ANY
         }
     };
+    // A const generic starts after '<' or ',', possibly after attributes.
+    let const_generic = |mut start: usize| {
+        while start > 0 && is_sym(start - 1, b']') {
+            let mut open = start - 1;
+            let mut depth = 1usize;
+            while open > 0 && depth != 0 {
+                open -= 1;
+                if is_sym(open, b']') { depth += 1; }
+                if is_sym(open, b'[') { depth -= 1; }
+            }
+            if depth != 0 || open == 0 || !is_sym(open - 1, b'#') { break; }
+            start = open - 1;
+        }
+        start > 0 && (is_sym(start - 1, b'<') || is_sym(start - 1, b','))
+    };
     // A block's own item takes precedence over a standard glob in its namespace.
     let mut local_atomic_types = Vec::new();
     if uses_atomic {
@@ -7452,22 +7534,7 @@ fn rename_module_collisions_pass(
             };
             let kw = if at >= 2 && tok(at - 1) == b"mut" { at - 2 } else { at - 1 };
             if !matches!(tok(kw), b"fn" | b"const" | b"static" | b"mod" | b"struct" | b"type" | b"enum" | b"trait" | b"union") { continue; }
-            if tok(kw) == b"const" {
-                // A const generic starts after '<' or ',', possibly after attributes.
-                let mut start = kw;
-                while start > 0 && is_sym(start - 1, b']') {
-                    let mut open = start - 1;
-                    let mut depth = 1usize;
-                    while open > 0 && depth != 0 {
-                        open -= 1;
-                        if is_sym(open, b']') { depth += 1; }
-                        if is_sym(open, b'[') { depth -= 1; }
-                    }
-                    if depth != 0 || open == 0 || !is_sym(open - 1, b'#') { break; }
-                    start = open - 1;
-                }
-                if start > 0 && (is_sym(start - 1, b'<') || is_sym(start - 1, b',')) { continue; }
-            }
+            if tok(kw) == b"const" && const_generic(kw) { continue; }
             let ns = if is_id(kw, b"mod") { NS_TYPE } else { item_ns(kw, at) };
             let mut block = block_of[at];
             if block != usize::MAX && is_assoc_body(&toks, s, block) { continue; }
@@ -7617,7 +7684,21 @@ fn rename_module_collisions_pass(
             // can refer to a module imported under an alias at the crate root.
             deferred_module_imports.retain(|(at, path, local)| {
                 let sc = scope_of(*at);
-                let Some(target) = resolve_path(sc, path, *at, &names, use_lead(*at)).filter(|&m| importable_module(sc, m)) else {
+                let lead = use_lead(*at);
+                let roots = if lead { 0 } else {
+                    match path[0].as_slice() {
+                        b"self" | b"crate" => 1,
+                        b"super" => path.iter().take_while(|name| name.as_slice() == b"super").count(),
+                        _ => 0,
+                    }
+                };
+                // Once the explicit scope is known, resolve its path in one walk.
+                let target = if roots != 0 {
+                    resolve_mod(sc, &path[..roots]).and_then(|module| names.walk(sc, module, &path[roots..]))
+                } else {
+                    resolve_path(sc, path, *at, &names, lead)
+                };
+                let Some(target) = target.filter(|&m| importable_module(sc, m)) else {
                     return true;
                 };
                 aliases.push((*at, sc, local.clone(), target));
@@ -7721,7 +7802,7 @@ fn rename_module_collisions_pass(
     // A variant's owner can itself be a type import, including a subsequent use or a re-export.
     let mut pending_variants = vec![];
     let mut unchanged_block_imports = Vec::new();
-    let mut direct_ptr_imports = Vec::new();
+    let mut direct_std_module_imports = Vec::new();
     let mut block_globs: LMap<(usize, usize, usize), Vec<usize>> = LMap::default();
     let final_globs = globs.clone();
     let sync_names = names_with!(&final_globs, &no_imports);
@@ -8069,13 +8150,14 @@ fn rename_module_collisions_pass(
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future" || p == b"hint") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
-            // An unaliased standard ptr module only disambiguates ptr::replace. Adding it to
-            // the ordinary name map also rewrites value bindings and struct fields named ptr.
-            if std_item && local == b"ptr"
-                && matches!(path.as_slice(), [root, name] if matches!(root.as_slice(), b"std" | b"core") && name == b"ptr")
+            // Qualify these standard modules only at the members that need disambiguation.
+            // The ordinary name map would also rewrite value bindings and fields such as path.
+            if std_item && local == name[0]
+                && matches!(path.as_slice(), [root, name] if root == b"std" && name == b"path"
+                    || matches!(root.as_slice(), b"std" | b"core") && name == b"ptr")
                 && (use_lead(k) || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none())
             {
-                direct_ptr_imports.push((sc, in_block, path[0].clone()));
+                direct_std_module_imports.push((sc, in_block, path[0].clone(), local));
                 continue;
             }
             // Keep imports of shared function names tied to the module they name.
@@ -8096,14 +8178,21 @@ fn rename_module_collisions_pass(
                 let mut full = vec![];
                 let future_type = matches!(mpath, [root, module] if matches!(root.as_slice(), b"std" | b"core")
                     && module == b"future" && matches!(name[0].as_slice(), b"Ready" | b"Pending"));
-                if future_type {
-                    full.extend_from_slice(b"::");
-                }
-                for (i, seg) in path.iter().enumerate() {
-                    if i > 0 {
+                if matches!(mpath, [root, module] if matches!(root.as_slice(), b"std" | b"core")
+                    && module == b"hint" && name[0] == b"assert_unchecked")
+                {
+                    // Keep the import's identity after scope flattening, including in const bodies.
+                    full.extend_from_slice(b"__core_assert_unchecked");
+                } else {
+                    if future_type {
                         full.extend_from_slice(b"::");
                     }
-                    full.extend_from_slice(seg);
+                    for (i, seg) in path.iter().enumerate() {
+                        if i > 0 {
+                            full.extend_from_slice(b"::");
+                        }
+                        full.extend_from_slice(seg);
+                    }
                 }
                 // (a `self` entry, `use std::io::{self as sio};`, the module only: no macro)
                 let std_sync_module = match path.as_slice() {
@@ -8437,7 +8526,7 @@ fn rename_module_collisions_pass(
     }
     // A declaration in a block can shadow a module's import in the type namespace. Keep the spelling of these
     // declarations, which have no value constructor of their own, until the item hoister runs.
-    // Value items are visible throughout their block, including before their declaration.
+    // Value items can also shadow a renamed module item throughout their block.
     let mut block_values: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     let mut block_types: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     let has_value_aliases = !value_variant_aliases.is_empty();
@@ -8446,7 +8535,7 @@ fn rename_module_collisions_pass(
         .chain(block_imports.iter().map(|(_, _, name, path, _, _)| (name, path)))
         .filter(|(_, path)| is_standard_future_type(path))
         .map(|(name, _)| bare_name(name)).collect();
-    let track_block_values = has_value_aliases || !future_type_imports.is_empty();
+    let track_block_values = !interest.is_empty();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
         let mut out = vec![false; toks.len()];
@@ -8464,14 +8553,19 @@ fn rename_module_collisions_pass(
                 let atomic_type = uses_atomic && kw == b"struct" && k + 1 < toks.len() && tok(k + 1) == b"atomic";
                 let future_type = kw == b"struct" && k + 1 < toks.len() && future_type_imports.contains(tok(k + 1));
                 let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type || future_type);
-                let value_item = track_block_values && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
+                let value_item = track_block_values && match kw {
+                    b"const" => k == 0 || !is_sym(k - 1, b'*'),
+                    b"static" => toks[k].1 == 0 || s[toks[k].1 - 1] != b'\'',
+                    b"fn" | b"struct" => true,
+                    _ => false,
+                };
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
                 let ty = base_type || atomic_type || future_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
-                let value = value_item && (value_variant_aliases.contains(tok(name)) || future_type_imports.contains(tok(name)))
+                let value = value_item && interest.contains(&name_hash(tok(name)))
                     // A const generic is scoped to its own item.
-                    && !(kw == b"const" && k > 0 && (is_sym(k - 1, b'<') || is_sym(k - 1, b',')))
+                    && !(kw == b"const" && const_generic(k))
                     && item_ns(k, name) & NS_VALUE != 0;
                 if ty || value {
                     let sc = scope_of(k);
@@ -8484,6 +8578,10 @@ fn rename_module_collisions_pass(
             }
         }
         out
+    };
+    let local_value_block = |name: &[u8], at, scope| {
+        block_values.get(name)?.iter().filter(|&&(start, end, module)| start < at && at < end && module == scope)
+            .map(|&(start, _, _)| start).max()
     };
     let mut repl: Vec<(usize, usize, Vec<u8>)> = vec![]; // (開始トークン, 終了トークン (含む), 新しいテキスト)
     // (what a path names of an alias: an integer's bounds, or a function of the aliased type, `libc::c_int::try_from(x)`
@@ -8526,8 +8624,13 @@ fn rename_module_collisions_pass(
                     if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e])) {
                         // (a block's import of the name first, the nearest, as for a name written as a path)
                         let (sc, name) = (scope_of(k), &lit[st..e]);
-                        let blk = block_imports.iter().filter(|b| b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
-                        let nn = blk.or_else(|| names.lookup(sc, name, NS_VALUE)).filter(|nn| !nn.contains(&b':'));
+                        let local = local_value_block(name, k, sc);
+                        let blk = block_imports.iter().filter(|b| {
+                            b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0
+                                && local.is_none_or(|start| start < b.0)
+                        }).max_by_key(|b| b.0).map(|b| b.3.clone());
+                        let nn = blk.or_else(|| if local.is_none() { names.lookup(sc, name, NS_VALUE) } else { None })
+                            .filter(|nn| !nn.contains(&b':'));
                         if let Some(nn) = nn {
                             out.push(b'{');
                             out.extend_from_slice(&nn);
@@ -8667,7 +8770,9 @@ fn rename_module_collisions_pass(
         };
         // An imported standard module has no source module ID. Honor its lexical
         // binding before falling back to a same-named module at the crate root.
-        if !leading && segs.len() == 2 && matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace") {
+        if !leading && segs.len() == 2 && (matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace")
+            || segs[0] == b"path" && segs[1] == b"Iter")
+        {
             let first = segs[0].as_slice();
             let binding = block_imports.iter().filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc && b.5 & NS_TYPE != 0
@@ -8675,19 +8780,20 @@ fn rename_module_collisions_pass(
             let source_block = block_alias.iter().chain(&block_mods).filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc
             }).map(|b| b.0).max();
-            let direct_ptr = (first == b"ptr" && segs[1] == b"replace").then(|| {
-                direct_ptr_imports.iter().filter(|(module, range, _)| {
-                    *module == sc && range.is_none_or(|(start, end)| start < k && k < end)
-                }).max_by_key(|(_, range, _)| range.map(|(start, _)| start))
+            let direct = matches!((first, segs[1].as_slice()), (b"ptr", b"replace") | (b"path", b"Iter")).then(|| {
+                direct_std_module_imports.iter().filter(|(module, range, _, name)| {
+                    *module == sc && name == first && range.is_none_or(|(start, end)| start < k && k < end)
+                }).max_by_key(|(_, range, _, _)| range.map(|(start, _)| start))
             }).flatten();
-            let selected = if let Some((_, range, root)) = direct_ptr.filter(|(_, range, _)| {
+            let selected = if let Some((_, range, root, module)) = direct.filter(|(_, range, _, _)| {
                 let start = range.map(|(start, _)| start);
                 let other = binding.map(|b| b.0).max(source_block);
                 other.is_none() || other < start
             }) {
                 if range.is_some() || names.child(sc, sc, first).is_none() {
                     let mut path = root.clone();
-                    path.extend_from_slice(b"::ptr");
+                    path.extend_from_slice(b"::");
+                    path.extend_from_slice(module);
                     Some(path)
                 } else {
                     None
@@ -8703,6 +8809,7 @@ fn rename_module_collisions_pass(
                 match segs[1].as_slice() {
                     b"write" => matches!(path.as_slice(), b"std::fmt" | b"core::fmt"),
                     b"replace" => matches!(path.as_slice(), b"std::ptr" | b"core::ptr"),
+                    b"Iter" => path == b"std::path",
                     _ => matches!(path.as_slice(), b"std::sync::atomic" | b"core::sync::atomic")
                         || path.starts_with(b"atomic__h") && local_atomic_type(sc, k, path).is_some(),
                 }
@@ -8774,6 +8881,20 @@ fn rename_module_collisions_pass(
                 }
             }
             if done {
+                k = j + 1;
+                continue;
+            }
+            // A macro expansion can leave the qualified assertion after the import was resolved.
+            if let [root, module, function] = segs.as_slice()
+                && function == b"assert_unchecked" && module == b"hint" && matches!(root.as_slice(), b"std" | b"core")
+                && !leading && call && is_sym(after, b'(')
+                && resolve_path(sc, &segs[..1], k, &names, false).is_none()
+                && names.lookup_type(sc, root).is_none_or(|name| name == *root)
+                && !block_imports.iter().any(|(open, close, name, path, owner, ns)| {
+                    *open < k && k < *close && *owner == sc && *ns & NS_TYPE != 0 && name == root && path != root
+                })
+            {
+                repl.push((k, j, b"__core_assert_unchecked".to_vec()));
                 k = j + 1;
                 continue;
             }
@@ -8882,8 +9003,7 @@ fn rename_module_collisions_pass(
                 w
             };
             if !leading && j == k && w != NS_TYPE && !block_values.is_empty()
-                && let Some(defs) = block_values.get(n)
-                && let Some(at) = defs.iter().filter(|&&(start, end, module)| start < k && k < end && module == sc).map(|d| d.0).max()
+                && let Some(at) = local_value_block(n, k, sc)
                 && !block_imports.iter().any(|b| at < b.0 && b.0 < k && k < b.1 && b.4 == sc && b.5 & NS_VALUE != 0 && b.2 == n)
             {
                 k += 1;
@@ -9904,6 +10024,7 @@ impl<'a> Names<'a> {
     /// The module seg that m's globs bring in (libc: `pub use new::*;` at the root, `pub(crate) use linux_uapi::*;` in
     /// new, so `crate::linux`)
     fn module_via_globs(&self, viewer: usize, m: usize, seg: &[u8]) -> ModHit {
+        let Some(globs) = self.adj.get(&m) else { return ModHit::None };
         let key = (viewer, m, seg.to_vec());
         if let Some(&r) = self.modules.borrow().get(&key) {
             if r == ModHit::None && self.active_mods.borrow().contains(&key) {
@@ -9915,8 +10036,9 @@ impl<'a> Names<'a> {
         self.active_mods.borrow_mut().insert(key.clone());
         self.modules.borrow_mut().insert(key.clone(), ModHit::None);
         let mut found = ModHit::None;
-        let targets: Vec<usize> = self.globs_of(viewer, m).collect();
-        for t in targets {
+        let inner = self.within(viewer, m);
+        for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
+            let t = entry.1;
             let r = match self.child(viewer, t, seg) {
                 Some(c) => ModHit::One(c),
                 None => self.module_via_globs(viewer, t, seg),
@@ -9990,6 +10112,7 @@ impl<'a> Names<'a> {
 
     /// The name n through m's globs, each followed to its end: one item, or ambiguous
     fn via_globs(&self, viewer: usize, m: usize, n: &[u8], want: u8) -> GlobHit {
+        let Some(globs) = self.adj.get(&m) else { return GlobHit::None };
         let key = (viewer, m, n.to_vec(), want);
         if let Some(r) = self.items.borrow().get(&key) {
             if *r == GlobHit::None && self.active_items.borrow().contains(&key) {
@@ -10001,9 +10124,9 @@ impl<'a> Names<'a> {
         self.active_items.borrow_mut().insert(key.clone());
         self.items.borrow_mut().insert(key.clone(), GlobHit::None);
         let mut found = GlobHit::None;
-        let targets: Vec<usize> = self.globs_of(viewer, m).collect();
-        for t in targets {
-            let r = self.item_at(viewer, t, n, want);
+        let inner = self.within(viewer, m);
+        for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
+            let r = self.item_at(viewer, entry.1, n, want);
             if !add_hit(&mut found, r) {
                 found = GlobHit::Ambiguous;
                 break;

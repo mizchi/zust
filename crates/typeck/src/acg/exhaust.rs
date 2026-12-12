@@ -458,7 +458,7 @@ impl Cx<'_> {
                     _ if !sd.is_enum => (0, &sd.fields),
                     [variant] => (0, &variant.fields),
                     variants => {
-                        let discr = bits(sd.tag)? as i64;
+                        let discr = if sd.nullable_fn_pointer { (bits(Ty::Usize)? != 0) as i64 } else { bits(sd.tag)? as i64 };
                         let (index, variant) = variants.iter().enumerate().find(|(_, v)| v.discr == discr).ok_or(Unknown)?;
                         (index, &variant.fields)
                     }

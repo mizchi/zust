@@ -1470,9 +1470,15 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                         visit(&e, out, mm);
                         return;
                     }
-                    if let Some((_, operands)) = p5_loops_macros::parse_asm(g, span.at) {
+                    if let Some((effect, operands)) = p5_loops_macros::parse_asm(g, span.at) {
                         for operand in operands {
                             visit(&operand.value, out, mm);
+                        }
+                        if let p5_loops_macros::AsmEffect::LinuxSyscall { output: Some(place), .. } = effect {
+                            if let Some(name) = root(&place) {
+                                out.insert(name);
+                            }
+                            visit(&place, out, mm);
                         }
                     }
                     return;
@@ -5761,7 +5767,12 @@ impl Cx<'_> {
                 let n = p.segs.len();
                 if p.segs[n - 1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[n - 2].name) }
             }
-            Expr::Path(None, p) if p.segs.len() == 2 && self.const_of(e).is_some() => Some(self.prog.consts[self.const_of(e)? as usize].ty),
+            Expr::Path(None, p) if p.segs.len() == 2 && let Some(ci) = self.const_of(e) => {
+                // The written owner can supply the type and const parameters of the value.
+                self.generic_const_inst(e, ci, None)
+                    .and_then(|(_, value_ty, _)| value_ty)
+                    .or(Some(self.prog.consts[ci as usize].ty))
+            }
             Expr::Path(None, _) if self.const_generic(e).is_some() => Some(self.const_generic_ty(e).unwrap_or(Ty::Usize)),
             Expr::Try(x) => {
                 let Ty::Struct(sid) = self.peek(x)? else { return None };
@@ -5903,6 +5914,9 @@ impl Cx<'_> {
                 }
                 while let Ty::Ref(_, i) = t {
                     t = *i;
+                }
+                if matches!(t, Ty::Ptr(..)) && crate::ast_infer::raw_ptr_byte_offset(name).is_some() {
+                    return Some(t);
                 }
                 if name == "to_string" && args.is_empty() {
                     if let Some(&s) = self.prog.struct_index.get("String") {
@@ -6541,6 +6555,9 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// `W: Static<Option<usize>>` when the caller supplies one concrete type for both.
 fn needs_bound_receiver(prog: &Program, root: u32) -> bool {
     let Some(sig) = prog.sigs.get(root as usize).filter(|sig| sig.generics.len() > 1) else { return false };
+    if sig.trait_of.as_ref().is_some_and(|tr| prog.trait_ngen.get(tr).is_some_and(|&n| n > 1)) {
+        return true;
+    }
     if prog.impl_targs.is_empty() {
         return false;
     }

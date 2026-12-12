@@ -121,8 +121,12 @@ impl Program {
             let Some(self_ty) = method.self_ty else { continue };
             let mut trait_args = Vec::new();
             if !implementation_header.impl_trait_args.is_empty() {
-                let names: Vec<_> = impl_params.iter().map(|(name, _)| name.as_str()).collect();
-                let Ok(args) = implementation_header.impl_trait_args.iter().map(|ty| self.resolve_g(ty, &names)).collect::<R<Vec<_>>>() else { continue };
+                let impl_param = |name: &str| {
+                    impl_params.iter().position(|(param, _)| param == name).map(|i| Ty::Param(i as u8))
+                };
+                let Ok(args) = implementation_header.impl_trait_args.iter().map(|ty| {
+                    self.resolve_with(ty, &impl_param).map(|arg| signature_const_arg(arg, impl_params))
+                }).collect::<R<Vec<_>>>() else { continue };
                 trait_args = args;
             }
 
@@ -196,13 +200,9 @@ impl Program {
                 if self.base_of(a) != self.base_of(b) { return true; }
                 // In ADT arguments, const parameters may be stored as parameter indices
                 // or as symbolic lengths. Ordinary type parameters remain distinct.
-                let as_length = |t| match t {
-                    Ty::Param(k) if generics.get(k as usize).is_some_and(|(_, bounds)| declared_const_param(bounds).is_some()) => {
-                        Ty::Array(&Ty::Unit, CONST_LEN_BASE + k as u32)
-                    }
-                    t => t,
-                };
-                da.args.iter().zip(&db.args).any(|(&a, &b)| differs(as_length(a), as_length(b)))
+                da.args.iter().zip(&db.args).any(|(&a, &b)| {
+                    a != b && differs(signature_const_arg(a, generics), signature_const_arg(b, generics))
+                })
             }
             (Ty::Ref(am, a), Ty::Ref(bm, b)) | (Ty::Ptr(am, a), Ty::Ptr(bm, b)) => am != bm || differs(*a, *b),
             (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => differs(*a, *b),
@@ -211,6 +211,16 @@ impl Program {
                 || a.params.iter().zip(&b.params).any(|(&a, &b)| differs(a, b)) || differs(a.ret, b.ret),
             _ => true,
         }
+    }
+}
+
+/// Preserve the impl's const parameter index when it substitutes for an array length.
+fn signature_const_arg(ty: Ty, generics: &[(String, Vec<String>)]) -> Ty {
+    match ty {
+        Ty::Param(k) if generics.get(k as usize).is_some_and(|(_, bounds)| declared_const_param(bounds).is_some()) => {
+            Ty::Array(&Ty::Unit, CONST_LEN_BASE + k as u32)
+        }
+        ty => ty,
     }
 }
 

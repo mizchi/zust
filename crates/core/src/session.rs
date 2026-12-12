@@ -7054,7 +7054,7 @@ fn first_unused_import(src: &str, items: &[SrcItem], own_lines: usize, lint_deni
         "Mul", "Div", "Rem", "Neg", "Not", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "Index", "IndexMut", "Drop", "Clone", "Copy",
         "Default", "Fn", "FnMut", "FnOnce", "Future", "IntoFuture", "Sum", "Product", "Step", "Termination", "Pointer", "LowerHex", "UpperHex",
         "Octal", "Binary", "LowerExp", "UpperExp", "Send", "Sync", "Sized", "Unpin", "SliceIndex", "Pattern", "ToSocketAddrs", "OsStrExt",
-        "OsStringExt", "PermissionsExt", "MetadataExt", "FileExt", "CommandExt", "ExitStatusExt", "AsRawFd", "FromRawFd", "IntoRawFd",
+        "OsStringExt", "PermissionsExt", "MetadataExt", "FileExt", "DirBuilderExt", "CommandExt", "ExitStatusExt", "AsRawFd", "FromRawFd", "IntoRawFd",
     ];
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let marks = if own_lines == 0 { Vec::new() } else { crate::prep::hoist_marks(src) };
@@ -13579,6 +13579,11 @@ impl Session {
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        // (the macro spans of the fn's own item, at offsets from its start (MacroSpans::range_key): the origins of its tokens,
+        // which its parse reads (parse_fn_with_spans). Not the whole source's, whose offsets every edit that changes a
+        // length before them moves: one edit of the crate's own code made every fn of a dependency with spans miss)
+        let spans_of = |ri: usize| a.macro_spans.as_ref().map(|m| m.range_key(a.items[ri].start, a.items[ri].end)).unwrap_or_default();
+        let item_spans = || spans_of(ii);
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
             if let Some(key) = a.numeric_from_scope_key && ii < pf
@@ -13656,7 +13661,7 @@ impl Session {
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
             // (and the traits whose projections keep their arguments, Program::targ_traits)
             if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
-            if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
+            if ii < pf && a.macro_spans_key != 0 { h.add(&item_spans()); }
             h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             hash_variant_imports(id, &mut h);
@@ -13756,7 +13761,7 @@ impl Session {
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
         // (and the traits whose projections keep their arguments, Program::targ_traits)
         if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
-        if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
+        if a.macro_spans_key != 0 { h.add(&item_spans()); }
         h.add(&a.backend_id);
         h.add(&a.items[ii].hash);
         hash_variant_imports(id, &mut h);
@@ -13788,6 +13793,16 @@ impl Session {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
                     hash_variant_imports(r as usize, h);
+                    // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
+                    // reads them, an edition among them, as the caller's own (item_spans))
+                    if a.macro_spans_key != 0 {
+                        h.add(&spans_of(ri as usize));
+                        for r2 in a.ref_fns(r as usize) {
+                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
+                                h.add(&spans_of(ri2 as usize));
+                            }
+                        }
+                    }
                     if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri as usize) {
                         h.add(&mask);
                     }

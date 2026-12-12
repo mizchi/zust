@@ -179,7 +179,7 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "copy_from_slice", "clone_from_slice", "clone_from", "into_boxed_bytes", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "split_last_chunk", "first_chunk", "last_chunk", "first_chunk_mut", "last_chunk_mut", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "split_mut", "splitn", "split_inclusive", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked",
             "as_ptr_range", "as_mut_ptr_range",
-            "as_chunks", "as_chunks_mut", "as_rchunks", "as_rchunks_mut", "split_first_mut", "split_last_mut",
+            "align_to", "align_to_mut", "as_chunks", "as_chunks_mut", "as_rchunks", "as_rchunks_mut", "split_first_mut", "split_last_mut",
             "rchunks", "rchunks_exact", "rchunks_mut", "rchunks_exact_mut",
             "cast_mut", "cast_const", "map_addr",
             "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
@@ -251,7 +251,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn" | "Poll"
             | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
             | "SplitNStr" | "SliceSplitN" | "__SliceSplit" | "__SliceRSplit" | "__SliceSplitInclusive" | "__SliceSplitMut" | "PoisonError"
-            | "File" | "OpenOptions" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
+            | "File" | "OpenOptions" | "DirBuilder" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
             | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" => Some(w),
@@ -271,7 +271,7 @@ fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
     idents.iter().map(|&(a, b)| &src[a as usize..b as usize]).find(|w| {
         matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__PathComponents" | "__PathStripPrefix" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher" | "GlobalAlloc" | "__ZeroablePrimitive"
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
-            | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
+            | "DirBuilderExt" | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
             // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
             | "AsFd" | "ToSocketAddrs" | "SocketAddrExt"
             // (std::os::unix::process's: `exec()` / `uid()` of a Command without the trait's name is no method)
@@ -338,12 +338,15 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
         [.., "FromStr", "for", "NonZero", "T"] => Some("__nonzero_from_str"),
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
+        ["impl", "__CowPath"] | ["impl", "Deref" | "__AsPathStr", "for", "__CowPath"] => Some("__CowPath"),
+        ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
         ["impl", "__FromIter", "for", "PathBuf"] => Some("__pathbuf_from_iter"),
         ["impl", "C", "E", "__FromIter", "for", "Result", "C", "E"] => Some("__result_from_iter"),
         ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),
         ["impl", "T", "__FromIter", "for", "Arc", ..] => Some("__arc_from_iter"),
         ["impl", "T", "Default", "Default", "for", "Mutex" | "RwLock", "T"] => Some("__lock_default"),
         ["impl", "T", "Default", "Default", "for", "RefCell", "T"] => Some("__refcell_default"),
+        ["impl", "T", "Default", "Default", "for", "Range", "T"] => Some("__range_default"),
         ["impl", "T", "Default", "for", "__RcWeak" | "__ArcWeak", ..] => Some("__weak_default"),
         // (`{:?}` of a range: only for a program that formats with Debug)
         ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),
@@ -354,6 +357,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "OptIter", "T"] => Some("__optiter_ext"),
         // (`r.start()` / `r.end()` of a RangeInclusive: only for a program that calls them)
         ["impl", "B", "RangeInclusive", "B"] => Some("__rangeincl_bounds"),
+        ["impl", "Idx", "RangeInclusive", "Idx"] => Some("RangeInclusive"),
         // (Enumerate's next_back: only for a program that calls it, not for every `rev()`)
         ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Enumerate", "J"] => Some("__enumerate_back"),
         ["impl", "__FromIter", "for", "Box", ..] | ["impl", "T", "__FromIter", "for", "Box", ..] => Some("__boxed_from_iter"),
