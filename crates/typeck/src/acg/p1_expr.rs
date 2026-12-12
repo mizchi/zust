@@ -6009,10 +6009,16 @@ impl Cx<'_> {
         if supers.is_empty() {
             return Ok(original);
         }
+        if supers.len() > VT_SUPERS_MAX {
+            return err(span, "trait object vtable is too large");
+        }
         let root_methods: Vec<_> = self.prog.dyn_vtable_methods(dyn_base(root)).collect();
         let mut tables = vec![(None, root_methods.clone(), supers.iter().map(|s| s.key.clone()).collect::<Vec<_>>())];
+        // (each supertrait's own parents with keys of the root's kind: by types where the root's are, `Leaf` of a `trait
+        // Mid: Leaf` under a `trait Root: Generic<u8> + Mid`)
+        let aware = reaches_super_args(self.prog, dyn_base(crate::types::dyn_autos(root).0));
         for s in &supers {
-            let parents = self.vtable_supers(&s.text).into_iter().map(|p| p.key).collect();
+            let parents = self.vtable_supers_as(&s.text, aware).into_iter().map(|p| p.key).collect();
             tables.push((Some(s), self.prog.dyn_vtable_methods(dyn_base(&s.text)).collect(), parents));
         }
         let mut slots = std::collections::HashMap::new();
@@ -6063,9 +6069,15 @@ impl Cx<'_> {
     /// `Bar < bool >`). Two that name the same types are one (through `dyn Foo<i32>`), unless their texts name
     /// different lifetimes (`Super<fn(&'static ())>` and `Super<for<'a> fn(&'a ())>`)
     fn vtable_supers(&mut self, root: &str) -> Vec<VtSuper> {
+        let aware = reaches_super_args(self.prog, dyn_base(crate::types::dyn_autos(root).0));
+        self.vtable_supers_as(root, aware)
+    }
+
+    /// vtable_supers, by the types of their arguments (`aware`) or by name
+    fn vtable_supers_as(&mut self, root: &str, aware: bool) -> Vec<VtSuper> {
         let root = crate::types::dyn_autos(root).0;
         let base = dyn_base(root);
-        if !reaches_super_args(self.prog, base) {
+        if !aware {
             return plain_vtable_supers(self.prog, base).into_iter().map(|name| VtSuper { text: name.to_string(), key: name.to_string(), types: name.to_string() }).collect();
         }
         let root_key = self.vtable_super_key(root);
@@ -6073,7 +6085,8 @@ impl Cx<'_> {
         let mut out: Vec<VtSuper> = vec![];
         let mut pending = super_edges(self.prog, base, &root_args);
         while let Some(text) = pending.pop() {
-            if out.len() >= 64 {
+            // (past VT_SUPERS_MAX the closure is not complete: append_super_vtables reports the table too large)
+            if out.len() > VT_SUPERS_MAX {
                 break;
             }
             let child = dyn_base(&text);
@@ -8563,13 +8576,20 @@ impl Cx<'_> {
                 && sig.trait_of.as_deref().is_some_and(|t| t.rsplit("::").next() != Some(principal.as_str()))
         }) else { return Ok(None) };
         let Some(&Ty::Ref(mutable, _)) = self.prog.sigs[id as usize].params.first() else { return Ok(None) };
+        // (an unsafe method's call outside an unsafe block or fn: E0133, as the trait's own path call is)
+        self.check_unsafe_path_call(id, path)?;
         let want = Ty::Ref(mutable, intern(object));
         let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |frame| frame.len()));
         let (value, ty) = self.expr(receiver, Some(want))?;
         let Some(mut value) = value else { return Ok(Some((None, Ty::Never))) };
         let span = crate::parse::Span { start: path.pos, at: path.pos };
         match ty {
-            Ty::Ref(_, Ty::Dyn(_)) => {}
+            // (the object itself, or one the receiver's coercion made of a subtrait's: not an object of another
+            // trait, whose table has other methods in d's slot (`<dyn Sub>::m(x)` of an `x: &dyn Other`, E0308))
+            Ty::Ref(m, Ty::Dyn(d)) if *d == name && (m == mutable || !mutable) => {}
+            Ty::Ref(_, Ty::Dyn(_)) => {
+                return err(expr_start(receiver), format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(want), self.prog.tn(ty)));
+            }
             Ty::Ref(m, inner) if m == mutable || !mutable => value = self.to_dyn(value, *inner, name, span.at)?,
             _ => return Ok(None),
         }
@@ -10295,6 +10315,8 @@ fn dyn_norm(s: &str) -> (Option<&str>, bool, bool) {
 
 // Vtable literals are unsigned. Bias relative byte offsets so that an embedded table can refer to an earlier one.
 const SUPER_VTABLE_BIAS: i64 = 1 << 29;
+/// The most supertraits a trait object's vtable embeds the tables of (Cx::vtable_supers)
+const VT_SUPERS_MAX: usize = 4096;
 const CALLABLE_CAPTURE_OWNER_OFFSET: i32 = 4 * 8;
 
 /// A supertrait an object's vtable embeds the table of (Cx::vtable_supers): the text of its object, what tells it
@@ -10325,7 +10347,7 @@ fn reaches_super_args(prog: &Program, trait_name: &str) -> bool {
     }
     let (mut pending, mut seen) = (vec![trait_name], vec![]);
     while let Some(name) = pending.pop() {
-        if seen.contains(&name) || seen.len() > 64 {
+        if seen.contains(&name) {
             continue;
         }
         if prog.trait_super_args.contains_key(name) {

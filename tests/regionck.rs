@@ -12602,8 +12602,9 @@ fn part141_values_coerced_to_trait_objects() {
 fn part142_upcasts_to_generic_supertraits_that_do_not_fit() {
     // (an object given for a supertrait's object with other arguments than its trait's supertraits have, in a body and
     // in a generic fn's (`&dyn Foo<T>` for a `&dyn Bar<u64>`: T is not u64 there), by a cast, a box, a let with a
-    // binding and one with `_`, and a supertrait named twice with neither argument. Each E0308 at rustc 1.97's line, or
-    // its E0605 for the cast)
+    // binding and one with `_`, a supertrait named twice with neither argument, and an object of another trait given to
+    // `<dyn One>::baz`. Each E0308 at rustc 1.97's line, or its E0605 for the cast; and an unsafe supertrait method by
+    // that path outside an unsafe block, E0133)
     const H: &str = "trait Bar<T> { fn bar(&self) -> u8 { 1 } }\ntrait Foo<T>: Bar<i32> + Bar<T> {}\ntrait Pair: Bar<u8> + Bar<u16> {}\ntrait Baz { fn baz(&self) -> u8 { 2 } }\n";
     let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
         (H.to_string() + "fn f(x: &dyn Foo<bool>) -> &dyn Bar<u8> { x }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
@@ -12614,6 +12615,8 @@ fn part142_upcasts_to_generic_supertraits_that_do_not_fit() {
         (H.to_string() + "fn f(x: &dyn Pair) { let _: &dyn Baz = x; }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
         (H.to_string() + "fn f(x: &dyn Pair) { let _: &dyn Bar<u32> = x; }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
         (H.to_string() + "fn f<T>(x: &dyn Foo<T>) { let y: &dyn Bar<u64> = x; let _ = y; }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        (H.to_string() + "trait Other { fn o(&self) -> u8 { 3 } }\ntrait One: Baz {}\nfn f(x: &dyn Other) -> u8 { <dyn One>::baz(x) }\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
+        (H.to_string() + "trait Un { unsafe fn u(&self) -> u8; }\ntrait UnSub: Un {}\nfn f(x: &dyn UnSub) -> u8 { <dyn UnSub>::u(x) }\n", Some((7, "call to unsafe function")), Some((7, "call to unsafe function"))),
     ];
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
     part118_cases(&cases);
@@ -12623,8 +12626,9 @@ fn part142_upcasts_to_generic_supertraits_that_do_not_fit() {
 fn part142_upcasts_to_generic_supertraits() {
     // (the same forms where they fit: each supertrait of a generic trait object, in a generic fn too and through a
     // supertrait's supertrait, a supertrait named twice with each argument, a box, a call of a method of a supertrait
-    // named twice told apart by its argument, `<dyn One>::baz(c)` and an upcast that drops the principal trait. Each
-    // accepted, as rustc 1.97)
+    // named twice told apart by its argument, `<dyn One>::baz(c)`, an unsafe one by that path in an unsafe block, an
+    // upcast that drops the principal trait, and the object of a trait with a generic supertrait and a plain one whose
+    // own supertrait is plain, made of a value and upcast twice. Each accepted, as rustc 1.97)
     const H: &str = "trait Bar<T> { fn bar(&self) -> u8 { 1 } }\ntrait Foo<T>: Bar<i32> + Bar<T> {}\ntrait Pair: Bar<u8> + Bar<u16> {}\ntrait Baz { fn baz(&self) -> u8 { 2 } }\n";
     let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
         (H.to_string() + "fn f<T>(x: &dyn Foo<T>) -> (&dyn Bar<T>, &dyn Bar<i32>) { (x, x) }\n", None, None),
@@ -12634,6 +12638,8 @@ fn part142_upcasts_to_generic_supertraits() {
         (H.to_string() + "trait One: Baz {}\nfn g<C: One>(c: &C) -> u8 { <dyn One>::baz(c) }\n", None, None),
         (H.to_string() + "fn f(x: Box<dyn Baz + Send>) -> Box<dyn Send> { x }\n", None, None),
         (H.to_string() + "trait C3<T>: Bar<T> {}\ntrait B3<T>: C3<T> {}\nfn f<T>(x: &dyn B3<T>) -> &dyn Bar<T> { x }\n", None, None),
+        (H.to_string() + "trait Un { unsafe fn u(&self) -> u8; }\ntrait UnSub: Un {}\nfn f(x: &dyn UnSub) -> u8 { unsafe { <dyn UnSub>::u(x) } }\n", None, None),
+        (H.to_string() + "trait Leaf { fn l(&self) -> u8 { 2 } }\ntrait Mid: Leaf {}\ntrait Root: Bar<u8> + Mid {}\nstruct S;\nimpl Bar<u8> for S {}\nimpl Leaf for S {}\nimpl Mid for S {}\nimpl Root for S {}\nfn f(r: &dyn Root) -> u8 { let m: &dyn Mid = r; let l: &dyn Leaf = m; r.bar() + l.l() }\nfn g() -> u8 { f(&S) }\n", None, None),
     ];
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
     part118_cases(&cases);
