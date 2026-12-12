@@ -150,6 +150,7 @@ run-pass	associated-consts/associated-const-access.rs
 compile-fail	associated-consts/associated-const-array-len.rs
 run-pass	associated-consts/associated-const-const-eval.rs
 compile-fail	associated-consts/associated-const-dead-code.rs
+compile-fail	associated-consts/associated-const-impl-wrong-lifetime.rs
 compile-fail	associated-consts/associated-const-impl-wrong-type.rs
 compile-fail	associated-consts/associated-const-in-enum-discriminant.rs
 run-pass	associated-consts/associated-const-in-global-const.rs
@@ -9482,6 +9483,7 @@ run-pass	traits/item-inside-macro.rs
 compile-fail	traits/lifetime-mismatch-trait-impl-16048.rs
 check-pass	traits/make-sure-to-filter-projections-by-def-id.rs
 compile-fail	traits/map-types.rs
+compile-fail	traits/matching-lifetimes.rs
 compile-fail	traits/method-argument-mismatch-variance-ice-119867.rs
 run-pass	traits/method-on-deeply-nested-struct-perf.rs
 compile-fail	traits/method-on-unbounded-type-param.rs

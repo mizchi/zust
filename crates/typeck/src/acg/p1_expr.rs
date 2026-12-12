@@ -8918,11 +8918,16 @@ impl Cx<'_> {
                 return self.expr(e, expected);
             }
         }
-        // (`str::to_string(s)` / `str::len(s)`: a method of `str` by the primitive's path, `<str>::m(s)`, when the
-        // program has no `str` of its own (autocfg's `.map(str::to_string)`))
+        // Route `str::method(s)` and `core::primitive::str::method(s)` through the same primitive receiver lookup.
         if let (Expr::Path(None, p), Some(first)) = (&**func, cargs.first()) {
-            if let [ty, m] = &p.segs[..] {
-                if ty.name == "str" && ty.args.is_empty() && !p.global && !m.name.starts_with("from_") {
+            let segments = match p.segs.as_slice() {
+                [root, module, ty, _] if ty.name == "str" && matches!(root.name.as_str(), "core" | "std")
+                    && module.name == "primitive" && root.args.is_empty() && module.args.is_empty() => &p.segs[2..],
+                segments if !p.global => segments,
+                _ => &[],
+            };
+            if let [ty, m] = segments {
+                if ty.name == "str" && ty.args.is_empty() && !m.name.starts_with("from_") {
                     let receiver = self.peek(first);
                     // (or a trait's method of the name beside std's own one of str's, as in builtin_ufcs)
                     let trait_callee = |s: &FnSig| (s.trait_of.is_some() || s.impl_trait.is_some()) && crate::program::Program::std_inherent(Ty::Str, &m.name);

@@ -6089,6 +6089,21 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     Ok(())
 }
 
+/// Summary::const_slots of an associated constant of type t
+fn const_slots(owner: Option<&Owner>, t: &PTy) -> Option<Box<Vec<u8>>> {
+    let r = owner.and_then(|o| o.regions.as_deref());
+    let tps: Vec<&str> = owner.map(|o| o.generics.iter().map(|g| g.0.as_str()).collect()).unwrap_or_default();
+    let mut s = crate::regions::Slots {
+        lts: r.map(|r| r.lts.clone()).unwrap_or_default(), tparams: tps, self_slots: r.map_or(&[], |r| r.self_slots.as_slice()),
+        self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![],
+    };
+    let mut v = vec![];
+    s.slots(t, false, &mut v);
+    // (none: a type with no regions, unless it has `Self`'s)
+    let follows = !v.iter().any(|&c| c == crate::types::R_UNKNOWN || crate::types::is_bound_code(c) || c == crate::types::R_FN);
+    (follows && (!v.is_empty() || crate::regions::mentions_ty(t, "Self"))).then(|| Box::new(v))
+}
+
 /// [`summarize`] of a const with a type and a value
 fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &String, t: &PTy) -> R<()> {
     if let Some(u) = unsized_value(t) {
@@ -6107,6 +6122,9 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         if s.any && !v.contains(&crate::types::R_UNKNOWN) && v.iter().any(|&c| (c as usize) < r.lts.len()) {
             sm.const_regions.push((name.clone(), v));
         }
+    }
+    if owner.is_some_and(|o| o.impl_trait.is_some()) {
+        sm.const_slots = const_slots(owner, t);
     }
     let initializer = if owner.is_none() {
         // (an unnamed one's by its initializer, as the item is summarized from its own text (and kept by it): a
@@ -6645,8 +6663,12 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 if matches!(t, Some(crate::parse::Ty::Path(None, tp)) if tp.segs.len() == 1 && tp.segs[0].name == "Self" && tp.segs[0].args.is_empty()) {
                     sm.self_consts.push(format!("{}::{}", ow.base, n));
                 }
-                if let Some(t) = t.as_ref().and_then(|t| tysyn(t, None).ok()) {
+                // (`Self` as itself: each impl's self type, Program::check_associated_constant_types)
+                if let Some(t) = t.as_ref().and_then(|t| tysyn(t, Some(&ow.self_ty)).ok()) {
                     sm.assoc_const_decl = Some(Box::new((n.clone(), t)));
+                }
+                if let Some(t) = t {
+                    sm.const_slots = const_slots(Some(ow), t);
                 }
                 if let (Some(t), Some(_)) = (t, e) {
                     sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));

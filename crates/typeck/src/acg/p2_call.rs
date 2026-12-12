@@ -1730,6 +1730,12 @@ impl Cx<'_> {
         {
             return err(msp.at, format!("multiple applicable items in scope {}", super::RIGID_METHOD_AMBIGUITY));
         }
+        if method == "push" && self.explicit_trait.is_none() && !self.texts.os_string_push.is_empty()
+            && self.texts.os_string_push.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let call = self.keep_expr(Expr::MethodCall(recv.clone(), "__push_os".into(), gargs.clone(), margs.clone(), msp));
+            return self.method_call_inner(call, expected);
+        }
         if method == "to_owned" && self.explicit_trait.is_none()
             && self.texts.path_to_owned.contains(&crate::ast_infer::expr_hash(e))
         {
@@ -8967,6 +8973,15 @@ impl Cx<'_> {
         // not an overload of this one. The caller chose it by the self type, and its first argument says nothing of
         // that. Methods with `self` are told apart by the receiver below)
         let own = &self.prog.sigs[id as usize];
+        // Preserve an inherent receiver method selected by the type-qualified path.
+        if recv.is_none() && own.has_self && own.impl_trait.is_none() && own.trait_of.is_none()
+            && cands.first().is_some_and(|&first| {
+                let indexed = &self.prog.sigs[first as usize];
+                indexed.impl_trait.is_some() && indexed.self_ty == own.self_ty
+            })
+        {
+            return id;
+        }
         let same_self: Vec<u32>;
         let has_self = |c: &u32| self.prog.sigs[*c as usize].has_self;
         let cands: &Vec<u32> = if own.has_self && recv.is_some() && !cands.iter().all(has_self) {
