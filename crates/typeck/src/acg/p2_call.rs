@@ -3945,7 +3945,11 @@ impl Cx<'_> {
             if let Some(id) = self.placeholder_method(ts, &name).filter(|&id| pinned(id)) {
                 Some((ts, Ok(id)))
             } else if let Some(id) = prog.method(ts, &name) {
-                match prog.arbitrary_receiver_method(id, |c| pinned(c) && prog.impl_bounds_hold(c, Ty::Struct(ts))) {
+                // (not an inherent method private at the call: a trait's in scope is the call's then, as self_method_at
+                // passes over it)
+                let hidden_inherent = prog.inherent_method_hidden(ts, &name);
+                let accessible = |c: u32| !hidden_inherent || prog.sigs[c as usize].impl_trait.is_some();
+                match prog.arbitrary_receiver_method(id, |c| accessible(c) && pinned(c) && prog.impl_bounds_hold(c, Ty::Struct(ts))) {
                     Ok(candidate) => candidate.map(|id| (ts, Ok(id))),
                     Err(()) => Some((ts, Err(()))),
                 }
@@ -4622,8 +4626,22 @@ impl Cx<'_> {
                     if recv_temp.is_none() && (!self.bk_ty(p0t).0 || super::p6_match_drop::holds_mut_ref(self.prog, p0t, 0)) {
                         self.bk_acc(recv, borrowck::Acc::Move);
                     }
+                    // (an `unsafe fn` is so here too, E0133 outside `unsafe`; in a group that mixes safe and unsafe
+                    // methods the one chosen is checked in call_fn_inner)
+                    if !(self.unsafe_ok == 0 && self.prog.sigs[id as usize].is_unsafe && self.mixed_safety(id)) {
+                        self.check_unsafe_call(id, msp.start)?;
+                    }
                     let apart = self.recv_apart_begin(id, p0t, recv_mark, false, false);
+                    // (the method the Pin receiver step chose, by the traits in scope: not another trait's of the same
+                    // receiver that the overload choice would take first)
+                    let keep = pin_target_method == Some((sid, Ok(id)));
+                    if keep {
+                        self.keep_overload.set(Some(id));
+                    }
                     let r = self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    if keep {
+                        self.keep_overload.set(None);
+                    }
                     if let Some(t0) = apart {
                         self.bk_call_temps_end(t0);
                     }

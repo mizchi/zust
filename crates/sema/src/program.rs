@@ -1206,6 +1206,9 @@ pub struct Program {
     /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
     /// (method_named_traits), for self_method_at
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the traits whose impl gives a type a method taking `self: Pin<..>` (pin_named_traits), for
+    /// arbitrary_receiver_method
+    pub pin_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -2732,6 +2735,25 @@ impl Program {
         out
     }
 
+    /// The traits of the program, by their own names, whose impl gives a type a method taking `self: Pin<..>`, with
+    /// or without an inherent method of the name beside it (two traits' `poll(self: Pin<&mut Self>)` for one type, of
+    /// which the call's module imports one)
+    fn pin_named_traits(&self) -> Vec<String> {
+        let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+        let mut out: Vec<String> = vec![];
+        for &c in self.overloads.values().flatten() {
+            let sig = &self.sigs[c as usize];
+            let Some(tr) = sig.impl_trait.as_deref().filter(|_| sig.has_self) else { continue };
+            let Some(&Ty::Struct(s)) = sig.params.first() else { continue };
+            let short = trait_short_name(tr);
+            if self.structs[self.base_of(s) as usize].name == "Pin" && declared.contains(short) && !out.iter().any(|o| o == short) {
+                out.push(short.to_string());
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own
     /// names
     pub fn prim_named_traits(&self) -> Vec<String> {
@@ -3154,6 +3176,7 @@ impl Program {
             numeric_from_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
+            pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
             unit_traits: vec![],
@@ -18628,17 +18651,21 @@ impl Program {
         let Some(group) = self.overloads.get(&self.names[method as usize]) else {
             return Ok(fits(method).then_some(method));
         };
-        let hidden = self.hidden_traits(&self.method_trait_scopes, || self.method_named_traits(),
-            group.iter().map(|&id| self.sigs[id as usize].impl_trait.as_deref().unwrap_or("")));
+        // (a trait the call's module surely does not have in scope is passed over, as rustc's probe does, whatever its
+        // position in the group)
+        let hidden = |tr: &str| self.hidden_traits(&self.pin_trait_scopes, || self.pin_named_traits(), std::iter::once(tr)) != 0;
         let mut chosen = None;
         let mut ambiguous = false;
-        for (i, &id) in group.iter().enumerate() {
-            if (i < 64 && hidden & (1 << i) != 0) || !fits(id) {
+        for &id in group {
+            if !fits(id) {
                 continue;
             }
             let Some(trait_name) = self.sigs[id as usize].impl_trait.as_deref() else {
                 return Ok(Some(id));
             };
+            if hidden(trait_name) {
+                continue;
+            }
             let (_, first_trait) = chosen.get_or_insert((id, trait_name));
             ambiguous |= *first_trait != trait_name;
         }
