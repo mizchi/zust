@@ -618,7 +618,7 @@ fn main() {}
     let diagnostics = session.check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
-    let wrong = source.replace("bytes.compare(other)", "bytes.compare(0u16)");
+    let wrong = source.replace("bytes.compare(other)", "let result: u16 = bytes.compare(other); result != 0");
     let diagnostics = session.check(&wrong);
     assert!(diagnostics.iter().any(|diagnostic| diagnostic.msg.contains("mismatched types")), "{diagnostics:?}");
 }
