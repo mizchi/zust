@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797080826620,
+  "lastUpdate": 1797080834513,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -460913,6 +460913,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5b9667add7d81b95ca83f7820254577536b9b5f6"
         },
         "date": 1797080186869,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6439,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a7c05774904824a4a355ff5cabc74f6d582a7ef7",
+          "message": "Evaluate const record methods with arguments (#1790)\n\n* Evaluate const record methods with arguments\n\n* Use the written alias for inferred const constructor arguments\n\n* Carry const constructor result types into receiver probing\n\n* Preserve const builder evaluation before record methods\n\n* Bind record method results and bool/char arguments in const record methods\n\n- A local initialized by a record method call is kept as a record, so it\n  can be the receiver of a later record method.\n- bool and char parameters of a const record method are bound as their\n  scalar kinds instead of being rejected.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T21:54:51+09:00",
+          "tree_id": "38819d425e75bcb48e419541d3e59e35d5d5e3d5",
+          "url": "https://github.com/mizchi/zust/commit/a7c05774904824a4a355ff5cabc74f6d582a7ef7"
+        },
+        "date": 1797080833429,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
