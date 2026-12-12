@@ -5398,7 +5398,7 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];
         s.slots(t, false, &mut codes);
-        if !codes.iter().any(|&c| c == crate::types::R_DYN_DEFAULT || c == crate::types::R_UNKNOWN || c == crate::types::R_DYN_ARGS || c == crate::types::R_ELIDED) {
+        if !codes.iter().any(|&c| c == crate::types::R_DYN_DEFAULT || c == crate::types::R_UNKNOWN || c == crate::types::R_ELIDED) {
             sm.alias_rcodes.push((n.clone(), codes));
         }
     }
