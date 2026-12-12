@@ -20436,6 +20436,19 @@ impl NonZero<u128> {
 }
 
 pub type NonZeroUsize = NonZero<usize>;
+
+impl From<NonZero<u8>> for NonZero<usize> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as usize)
+    }
+}
+
+impl From<NonZero<u16>> for NonZero<usize> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as usize)
+    }
+}
+
 impl NonZero<usize> {
     pub const MIN: NonZeroUsize = NonZero(1);
     pub const MAX: NonZeroUsize = NonZero(usize::MAX);
