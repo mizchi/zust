@@ -4568,6 +4568,7 @@ impl Program {
                 // (a generic associated type, `type Output<O> = O`: its own parameters after the mark, which the
                 // signature's `Self::Output<X>` gives)
                 let mut borrowed_assoc_regions = vec![];
+                let mut result_assoc_regions = None;
                 let mut own: Vec<(String, Vec<String>, TySyn)> = match (it.kind, &ss.self_ty) {
                     (crate::lexer::ItemKind::ImplMember(h), Some(self_ty)) => own_assocs
                         .get(&(h as usize))
@@ -4579,6 +4580,9 @@ impl Program {
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
                                 if k == g.len() && let Some(codes) = regions {
+                                    if matches!(&ss.ret, TySyn::Assoc(base, name) if &**base == self_ty && name == n) {
+                                        result_assoc_regions = Some(*codes);
+                                    }
                                     for (i, ty) in ss.params.iter().chain([&ss.ret]).enumerate() {
                                         if matches!(ty, TySyn::Ref(_, inner)
                                             if matches!(&**inner, TySyn::Assoc(base, name) if &**base == self_ty && name == n))
@@ -4853,6 +4857,14 @@ impl Program {
                                 slots.truncate(1);
                                 slots.extend_from_slice(codes);
                             }
+                        }
+                        // The impl's associated value supplies the regions of a bare `Self::Assoc` result.
+                        if let Some(codes) = result_assoc_regions
+                            && let Some(slots) = r.slots.last_mut()
+                            && slots.as_slice() == [crate::types::R_UNKNOWN]
+                        {
+                            slots.clear();
+                            slots.extend_from_slice(codes);
                         }
                         // (a result that is a projection: the slots of its part that is the result's type, the value
                         // its impl gives (`<&'b &'a () as ToArg<&'b str>>::Arg` with `type Arg = T;`: `&'b str`'s))

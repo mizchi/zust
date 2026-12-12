@@ -12800,6 +12800,16 @@ impl Cx<'_> {
             self.method_hr_where(f, recv, msp.at);
         }
         let rt = self.peek(recv);
+        let referent = if autoref.is_some() && derefs == 1 && self.bk_on()
+            && matches!(strip_paren(recv), Expr::Path(None, _))
+            && self.bk_ret_skips_self_region(f)
+            && let Some((place, Some(Ty::Ref(_, inner)))) = self.bk_place(recv)
+            && place.proj.is_empty()
+        {
+            self.bk.frames.last().map(|frame| (place.local, *inner, self.bk.frames.len(), frame.len()))
+        } else {
+            None
+        };
         let mut t = rt;
         let mut d = recv.clone();
         let mut tys = vec![];
@@ -12857,7 +12867,25 @@ impl Cx<'_> {
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
         self.keep_overload.set(Some(f));
         let call_pos = if self.prog.track_caller.contains(&f) { msp.at } else { SP };
-        self.call_fn(f, Some((v, vt)), &args, tf, expected, call_pos)
+        // The result can retain the referent's references. The synthetic autoref must live only through the call.
+        let temps = if let Some((local, inner, depth, mark)) = referent
+            && self.bk.frames.len() == depth
+            && let Some(frame) = self.bk.frames.last_mut().filter(|frame| frame.len() > mark)
+        {
+            let sources = frame.split_off(mark);
+            let start = self.bk.call_temps.len();
+            self.bk_call_temp_all(&sources);
+            let copied = self.bk_copy_out_of(local, inner);
+            self.bk.src(borrowck::Src::Local(copied));
+            Some(start)
+        } else {
+            None
+        };
+        let result = self.call_fn(f, Some((v, vt)), &args, tf, expected, call_pos);
+        if let Some(start) = temps {
+            self.bk_call_temps_end(start);
+        }
+        result
     }
 
     /// #144: `Tr::m(x, ..)` (`crate::a::Tr::m` too) of a method a call on a reference dispatches to
