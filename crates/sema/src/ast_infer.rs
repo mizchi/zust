@@ -410,8 +410,7 @@ struct Inf<'p> {
     // binding over one is a path value, `obj.strip_prefix(dir)` std's Path::strip_prefix (cc))
     path_slice_vars: crate::fxhash::FxSet<u32>,
     path_to_owned_calls: Vec<u64>,
-    os_texts: crate::fxhash::FxMap<u32, crate::program::OsText>,
-    os_string_push_calls: Vec<(crate::parse::Pos, u64)>,
+    os_texts: Option<Box<OsTextHints>>,
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
@@ -488,10 +487,16 @@ pub fn infer(prog: &Program, recv: bool, params: &[(Pat, PTy)], body: &Block, si
 /// マクロの引数を読んだ構文木 (マクロのトークン列のテキストのアドレス → 引数)。型推論はこの構文木の上で記録する
 pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 
+#[derive(Default)]
+struct OsTextHints {
+    values: crate::fxhash::FxMap<u32, crate::program::OsText>,
+    push_calls: Vec<(crate::parse::Pos, u64)>,
+}
+
 /// 式の構文木のハッシュ → 型 (同じ形の式で型が違うものは None)。コード生成が複製した式の型を引くため
 #[derive(Clone, Default)]
 pub struct TextTypes {
-    pub os_string_push: Vec<(crate::parse::Pos, u64)>,
+    pub os_string_push: Box<[(crate::parse::Pos, u64)]>,
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
@@ -674,8 +679,7 @@ fn infer_block(
         path_vars: Default::default(),
         path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
-        os_texts: Default::default(),
-        os_string_push_calls: Vec::new(),
+        os_texts: None,
         box_try_into: vec![],
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
@@ -921,7 +925,7 @@ fn infer_block(
     let texts = TextTypes {
         types: texts,
         path_to_owned: s.path_to_owned_calls,
-        os_string_push: s.os_string_push_calls,
+        os_string_push: s.os_texts.map_or_else(Box::default, |hints| hints.push_calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
@@ -3776,7 +3780,7 @@ impl Inf<'_> {
             Expr::Call(f, args) => {
                 let result = self.call(f, args, self.aggregate_var(e));
                 if self.prog.os_string_push.is_some() && self.os_string_constructor(f) {
-                    self.os_texts.insert(result, crate::program::OsText::Owned);
+                    self.set_os_text(result, crate::program::OsText::Owned);
                 }
                 result
             },
@@ -3799,9 +3803,12 @@ impl Inf<'_> {
                     use crate::program::OsText;
                     if name == "push" && let [argument] = args.as_slice() {
                         let receiver = self.expr(recv);
-                        if self.os_texts.get(&receiver) == Some(&OsText::Owned) {
-                            if self.no_record == 0 || self.pos_record > 0 {
-                                self.os_string_push_calls.push((sp.at, expr_hash(e)));
+                        let record = self.no_record == 0 || self.pos_record > 0;
+                        if let Some(hints) = self.os_texts.as_deref_mut()
+                            && hints.values.get(&receiver) == Some(&OsText::Owned)
+                        {
+                            if record {
+                                hints.push_calls.push((sp.at, expr_hash(e)));
                             }
                             let value = self.expr(argument);
                             return self.apply_helper(push, tf, vec![value]);
@@ -3811,9 +3818,11 @@ impl Inf<'_> {
                     if matches!(name.as_str(), "to_owned" | "clone") && tf.is_empty() && args.is_empty() {
                         let receiver = self.expr(recv);
                         self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
-                        if self.os_texts.get(&receiver).is_some_and(|kind| name == "to_owned" || *kind == OsText::Owned) {
+                        if self.os_texts.as_deref().and_then(|hints| hints.values.get(&receiver))
+                            .is_some_and(|kind| name == "to_owned" || *kind == OsText::Owned)
+                        {
                             let result = self.method_call(recv, name, tf, args);
-                            self.os_texts.insert(result, OsText::Owned);
+                            self.set_os_text(result, OsText::Owned);
                             return result;
                         }
                     }
@@ -5640,9 +5649,13 @@ impl Inf<'_> {
         }
     }
 
+    fn set_os_text(&mut self, value: u32, kind: crate::program::OsText) {
+        self.os_texts.get_or_insert_with(Box::default).values.insert(value, kind);
+    }
+
     fn record_os_text_result(&mut self, id: u32, result: u32) {
-        if let Some(&kind) = self.prog.os_text_returns.get(&id) {
-            self.os_texts.insert(result, kind);
+        if self.prog.os_string_push.is_some() && let Some(&kind) = self.prog.os_text_returns.get(&id) {
+            self.set_os_text(result, kind);
         }
     }
 
@@ -5650,13 +5663,15 @@ impl Inf<'_> {
         if let Ok(ty) = crate::ast_types::tysyn(ty, None)
             && let Some(kind) = self.prog.os_text_type(&ty)
         {
-            self.os_texts.insert(variable, kind);
+            self.set_os_text(variable, kind);
         }
     }
 
     fn propagate_os_text(&mut self, from: u32, to: u32) {
-        if let Some(&kind) = self.os_texts.get(&from) {
-            self.os_texts.insert(to, kind);
+        if let Some(hints) = self.os_texts.as_deref_mut()
+            && let Some(&kind) = hints.values.get(&from)
+        {
+            hints.values.insert(to, kind);
         }
     }
 
