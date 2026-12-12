@@ -12956,9 +12956,13 @@ impl Cx<'_> {
                 ) {
                     continue;
                 }
-                let applies = |ty| {
-                    prog.tdb.select_by_self(prog, ty, tr).is_some_and(|(clause, _)| matches!(clause.self_ty, Some(Ty::Param(_))))
-                        && prog.impl_bounds_hold(id, ty)
+                // (the impl's parameter is implicitly Sized unless declared `?Sized`: `impl<T> Ext for T` is not
+                //  `dyn Base`'s, only the pointer's, by autoref)
+                let applies = |ty: Ty| {
+                    prog.tdb.select_by_self(prog, ty, tr).is_some_and(|(clause, _)| match clause.self_ty {
+                        Some(Ty::Param(k)) => !ty.is_unsized() || (k < 64 && clause.maybe_unsized & 1 << k != 0),
+                        _ => false,
+                    }) && prog.impl_bounds_hold(id, ty)
                 };
                 let (step, autoref) = match receiver {
                     Ty::Ref(by_mut, inner) if by_mut == *mutable && applies(*inner) => (0, None),
