@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797061821540,
+  "lastUpdate": 1797061830559,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -452751,6 +452751,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c1e63caf7f908dbf1e1f2f8f5f51df9b00cffb21"
         },
         "date": 1797060551177,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9ec1fc4adbcfab4ba95dd6d9f5d48f842b4d19eb",
+          "message": "Resolve methods from where bounds on reference receivers (#1829)\n\n* Investigate where-bound methods on reference receivers\n\n* Carry impl reference predicates into method checking\n\n* Exercise the return type of the selected caller bound\n\n* Preserve higher-ranked checks on parameter references",
+          "timestamp": "2026-12-12T16:33:41+09:00",
+          "tree_id": "8ea2be2f4a2c97046302f8ac564ba3949f8d3018",
+          "url": "https://github.com/mizchi/zust/commit/9ec1fc4adbcfab4ba95dd6d9f5d48f842b4d19eb"
+        },
+        "date": 1797061829341,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
