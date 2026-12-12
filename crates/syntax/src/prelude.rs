@@ -4357,6 +4357,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             changed = true;
             need.insert("__rangeincl_bounds");
         }
+        if need.contains("Range") && need.contains("Default") {
+            changed |= need.insert("__range_default");
+            changed |= need.insert("default");
+        }
         // (an option's iterator reversed or asked its length: OptIter's own methods, gated_impl's `__optiter_ext`)
         if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "len", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
             changed = true;
