@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797065764110,
+  "lastUpdate": 1797065772065,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -454606,6 +454606,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b5182949f9204fcafb64256755f3f7e6b348b4ac"
         },
         "date": 1797065047463,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d495b59e9c333829d966201332db5e868ffaaf9b",
+          "message": "Retain trait arguments required by associated type impl bounds (#1843)\n\n* Retain trait arguments required by associated type impl bounds\n\n* Keep only arguments needed by a projection or impl bound",
+          "timestamp": "2026-12-12T17:40:57+09:00",
+          "tree_id": "af19019d1ebdceb4b35bcbbd7d492db9fe279c53",
+          "url": "https://github.com/mizchi/zust/commit/d495b59e9c333829d966201332db5e868ffaaf9b"
+        },
+        "date": 1797065771159,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
