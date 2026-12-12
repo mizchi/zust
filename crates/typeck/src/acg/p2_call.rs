@@ -896,6 +896,23 @@ impl Cx<'_> {
         // (only arguments the call knows: not one left to inference, `let [] = Gen::gen(x)`'s `[_; 0]`)
         self.prog.impl_fn_targs.get(&i).is_some_and(|ia| {
             args.len() > ia.len() && ia.iter().zip(&args[1..]).any(|(&a, &b)| a != b && !self.prog.has_param(b) && !has_hole(self.prog, b))
+        }) || args.len() > 1 && self.prog.generic_impl_fn_targs.get(&i).is_some_and(|patterns| {
+            args.get(1..1 + patterns.len()).is_some_and(|actual| {
+                !self.generic_impl_targs_match(i, args[0], patterns, actual)
+            })
+        })
+    }
+
+    pub(crate) fn generic_impl_targs_match(&self, id: u32, receiver: Ty, patterns: &[Ty], actual: &[Ty]) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        let mut solution = vec![None; sig.generics.len()];
+        sig.self_ty.is_some_and(|template| self.prog.match_ty_exact(template, receiver, &mut solution))
+            && self.bind_impl_targs(patterns, actual, &mut solution)
+    }
+
+    fn bind_impl_targs(&self, patterns: &[Ty], actual: &[Ty], solution: &mut [Option<Ty>]) -> bool {
+        patterns.len() == actual.len() && patterns.iter().zip(actual).all(|(&pattern, &ty)| {
+            self.prog.has_param(ty) || has_hole(self.prog, ty) || self.prog.match_ty_exact(pattern, ty, solution)
         })
     }
 
@@ -8576,7 +8593,11 @@ impl Cx<'_> {
                     None => {
                         let own_from = tr0.and_then(|tr| self.prog.trait_ngen.get(tr).copied()).unwrap_or(1).min(args.len());
                         let method_start = s2.len().saturating_sub(args.len() - own_from);
-                        if !self.prog.impl_fn_targs.contains_key(&imp) {
+                        if let Some(patterns) = self.prog.generic_impl_fn_targs.get(&imp) {
+                            if !self.bind_impl_targs(patterns, &args[1..own_from], &mut s2) {
+                                return err(span, "selected trait implementation does not match its trait arguments (E0277)");
+                            }
+                        } else if !self.prog.impl_fn_targs.contains_key(&imp) {
                             // Preserve inference from trait arguments for slots belonging to the impl header.
                             let impl_start = s2.len().saturating_sub(args.len() - 1);
                             for (slot, &arg) in s2[impl_start..method_start].iter_mut().zip(&args[1..own_from]) {
@@ -9785,6 +9806,12 @@ impl Cx<'_> {
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
         let mut initial_types = self.turbofish_sol(&sig0, turbofish)?;
+        if let Some(actual) = &self.seg_targs
+            && let Some(patterns) = self.prog.generic_impl_fn_targs.get(&id)
+            && !self.bind_impl_targs(patterns, actual, &mut initial_types)
+        {
+            return err(span, "selected trait implementation does not match its trait arguments (E0277)");
+        }
         if let Some(types) = inferred.filter(|types| types.callee == id) {
             for (slot, ty) in initial_types.iter_mut().zip(types.arguments) {
                 *slot = slot.or(ty);
