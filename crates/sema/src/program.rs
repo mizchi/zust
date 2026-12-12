@@ -18221,7 +18221,8 @@ impl Program {
                         Ty::Param(j) if j == i => return None,
                         // (a const parameter's value, `dyn Foo<N>` with N = 3: written `dyn Foo<3>`, as the program
                         // writes the object, not as the type that stands for the value)
-                        a @ (Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) if let Some(value) = a.const_argument_bits() => value.to_string(),
+                        a @ (Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) if whole_trait_argument(toks, k)
+                            && let Some(value) = a.const_argument_bits() => value.to_string(),
                         a => self.dyn_src(a, n).unwrap_or_else(|| n.to_string()),
                     })
                 });
@@ -20975,6 +20976,28 @@ const SMARK: &str = "__zs";
 fn dyn_param_mark(n: &str) -> Option<(u8, &str)> {
     let (i, name) = n.strip_prefix(PMARK)?.split_once('_')?;
     Some((i.parse().ok()?, name))
+}
+
+/// Whether token k of an object's text is a whole argument of the object's trait (`N` of `Foo < N >`, `Foo < u8 , N >`).
+/// There a const parameter's value is written as the number it is. Elsewhere (`Fn(T)`, `Foo<Vec<T>>`) the argument is
+/// a type, and a unit array (`[(); 3]`, which also stands for a const value) keeps its type's text
+fn whole_trait_argument(toks: &[crate::parse::Tok], k: usize) -> bool {
+    let (Some(before), Some(after)) = (k.checked_sub(1).and_then(|j| toks.get(j)), toks.get(k + 1)) else { return false };
+    if !matches!(before.text.as_str(), "<" | ",") || !matches!(after.text.as_str(), ">" | ",") {
+        return false;
+    }
+    let mut open = vec![];
+    for (j, t) in toks[..k].iter().enumerate() {
+        match t.text.as_str() {
+            "<" | "(" | "[" => open.push(t.text.as_str()),
+            ">" if j > 0 && toks[j - 1].text == "-" => {}
+            ">" | ")" | "]" => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open == ["<"]
 }
 
 /// A struct's mark in a `dyn` type's text (Program::dyn_src): `__zs{id}`, struct id

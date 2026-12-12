@@ -102,10 +102,36 @@ mod consts {
     }
 }
 
+mod review {
+    // A whole `[(); 3]` type argument is not a const argument.
+    fn call<T: std::fmt::Debug>(f: &dyn Fn(T), x: T) { f(x) }
+    // Supertrait arguments from the defaults of a bare `dyn Tr`.
+    pub trait Sup<X, Y> { fn get(&self, x: X) -> Y; }
+    pub trait Tr<A = u8, B = u64>: Sup<B, A> {}
+    pub struct S;
+    impl Sup<u64, u8> for S { fn get(&self, x: u64) -> u8 { x as u8 + 1 } }
+    impl Sup<u8, u64> for S { fn get(&self, x: u8) -> u64 { x as u64 + 1000 } }
+    impl Tr for S {}
+    // Const arguments written as hex or in braces.
+    pub trait C<const N: usize = 7> { fn n(&self) -> usize { N } }
+    impl C<12> for S {}
+    impl C for S {}
+
+    pub fn run() {
+        call::<[(); 3]>(&|a| println!("review: {:?}", a), [(); 3]);
+        let d: &dyn Tr = &S;
+        let h: &dyn C<0xC> = &S;
+        let b: &dyn C<{ 12 }> = &S;
+        let e: &dyn C = &S;
+        println!("review: {} {} {} {}", d.get(300), h.n(), b.n(), e.n());
+    }
+}
+
 fn main() {
     literals::run();
     pairs::run();
     coerced::run();
     defaults::run();
     consts::run();
+    review::run();
 }
