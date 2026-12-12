@@ -2945,6 +2945,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("create_dir_all") || need.contains("DirBuilder") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
+    if need.contains("Cow") && need.contains("OsStr") {
+        need.insert("__CowOsStr");
+    }
     if sc.has("is_separator") {
         need.insert("__exr_path_is_separator");
     }
@@ -4060,6 +4063,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("reduce") {
         need.insert("fold");
+    }
+    if need.contains("__CowOsStr") {
+        op_impls.push("AsRef");
+        need.extend(["AsRef", "as_ref"]);
     }
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {
