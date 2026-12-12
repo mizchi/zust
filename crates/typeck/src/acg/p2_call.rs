@@ -11042,7 +11042,19 @@ impl Cx<'_> {
             } else {
                 None
             };
-            if top_ref || hold || ref_result || apart || fallback || callback_output || poll_context.is_some() {
+            let referent = if self.bk_on() && !top_ref && !ref_self && !apart
+                && matches!(pt, Ty::Ref(false, _))
+                && matches!(strip_paren(a), Expr::Path(None, _))
+                && !store_args.contains(&(i + skip))
+                && let Some((place, Some(Ty::Ref(false, inner)))) = self.bk_place(a)
+                && place.proj.is_empty()
+                && self.bk_ret_skips_argument_region(id, i + skip)
+            {
+                Some((place.local, *inner))
+            } else {
+                None
+            };
+            if top_ref || hold || ref_result || apart || fallback || callback_output || poll_context.is_some() || referent.is_some() {
                 self.bk_frame();
             }
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
@@ -11108,6 +11120,18 @@ impl Cx<'_> {
                     }
                 }
                 self.bk_call_temp_all(&srcs);
+            } else if let Some((local, inner)) = referent {
+                let srcs = self.bk_frame_end_quiet();
+                self.bk_call_temp_all(&srcs);
+                let from = borrowck::Src::Local(local);
+                for source in srcs {
+                    if source == from {
+                        let copied = self.bk_copy_out_of(local, inner);
+                        self.bk.src(borrowck::Src::Local(copied));
+                    } else {
+                        self.bk.src(source);
+                    }
+                }
             } else if hold && !top_ref {
                 let srcs = self.bk_frame_end();
                 if r.as_ref().is_ok_and(|x| self.bk_ty(x.1).1) {
@@ -11140,7 +11164,7 @@ impl Cx<'_> {
                     // (also where the parameter is a type parameter the result has: `let r: &mut u8 = one(v);` holds the
                     // reborrow of `*v`, as `one::<&mut u8>(v)` does)
                     let in_ret = matches!(pt, Ty::Param(g) if param_in(self.prog, sig0.ret, g));
-                    if !apart && !self.rg.on && (in_ret || self.bk_ret_from(id, i + skip)) {
+                    if !apart && referent.is_none() && !self.rg.on && (in_ret || self.bk_ret_from(id, i + skip)) {
                         self.bk.src(borrowck::Src::Loan(ln));
                     }
                 }
