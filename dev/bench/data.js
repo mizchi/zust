@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797107618694,
+  "lastUpdate": 1797107627282,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -390066,6 +390066,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/683455981feabf3dcb0feea55ed73b4a60c62a4a"
         },
         "date": 1797106874525,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 92.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90.909,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.954,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2b2ee9268c3cb975fbc97c6aad2f22fbcc15d324",
+          "message": "Select portable-atomic’s no-assembly fallback on x86-64 (#1925)",
+          "timestamp": "2026-12-13T05:20:30+09:00",
+          "tree_id": "797e2b1c31f83633842b7c793134afaf31dc444f",
+          "url": "https://github.com/mizchi/zust/commit/2b2ee9268c3cb975fbc97c6aad2f22fbcc15d324"
+        },
+        "date": 1797107625895,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
