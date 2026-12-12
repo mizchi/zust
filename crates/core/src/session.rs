@@ -1857,7 +1857,7 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, false) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full) {
                 return Err(e);
             }
         }
@@ -3392,13 +3392,45 @@ impl Session {
                 })
         }) {
             let tokens = crate::lexer::tokenize(own.as_bytes());
-            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, true);
+            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods);
+        }
+        // Deref to a sequence cannot expose a replacement field. Skip the combined
+        // source scan when all tuple wrappers dereference only to these targets.
+        if !self.ctx.map.inputs.is_empty() && has_mod_word
+            && items[..user_src].last().is_some_and(|item| src[..item.end].contains("Deref"))
+            && prog.sigs.iter().any(|sig| {
+                sig.impl_trait.as_deref().is_some_and(|name| name.rsplit("::").next() == Some("Deref"))
+                    && !matches!(sig.ret, Ty::Ref(_, Ty::Slice(_) | Ty::Array(..) | Ty::Str))
+                    && sig.self_ty.is_some_and(|ty| {
+                        let Ty::Struct(sid) = ty else { return false };
+                        let base = prog.base_of(sid) as usize;
+                        prog.struct_item.get(base).is_some_and(|&item| (item as usize) < user_src)
+                            && !prog.structs[base].is_enum
+                            && prog.structs[base].fields.first().is_some_and(|(name, ..)| name == "0")
+                    })
+            })
+        {
+            let tokens;
+            let tokens = if let Some(tokens) = &src0_toks { tokens } else {
+                tokens = crate::lexer::tokenize(src0.as_bytes());
+                &tokens
+            };
+            let _ = private_path(src0, tokens, &externs, self.edition() < 2018, false,
+                &mut prog.tuple_field_priv, &mut None, None, None, PrivacyScan::TupleFields);
+            if prog.tuple_field_priv.is_some() {
+                prog.tuple_field_item_lines = items[..user_src].iter().map(|it| {
+                    crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
+                }).collect();
+            }
         }
         let scoped_methods = fpriv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty());
         if scoped_methods {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
-        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || scoped_methods || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() {
+        let fpriv = fpriv.take().filter(|privacy| !privacy.fields.is_empty() || !privacy.methods.is_empty());
+        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || fpriv.is_some()
+            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods()
+        {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
@@ -3430,7 +3462,7 @@ impl Session {
         prog.variant_binding_key = binding_key;
         // (the program has modules: read from its source as written, before flattening blanks their headers)
         prog.has_mods = has_mod_word;
-        prog.field_priv = fpriv.take();
+        prog.field_priv = fpriv;
         prog.lower_consts = prog.consts.iter().any(|c| !c.name.contains("::") && c.name.trim_start_matches('_').starts_with(|ch: char| ch.is_lowercase()));
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
@@ -9001,8 +9033,15 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
         }
     };
     let mut ambiguous = false;
-    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, false);
+    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, PrivacyScan::Full);
     ambiguous
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivacyScan {
+    Full,
+    Methods,
+    TupleFields,
 }
 
 /// E0603: a path through the program's own inline modules (`a::b::f()`, `use crate::a::f;`, `super::m::C`) to a
@@ -9026,8 +9065,10 @@ fn private_path(
     late: &mut Option<String>,
     entry: Option<&mut bool>,
     unused: Option<&mut Option<String>>,
-    methods_only: bool,
+    scan: PrivacyScan,
 ) -> Option<String> {
+    let methods_only = scan == PrivacyScan::Methods;
+    let tuples_only = scan == PrivacyScan::TupleFields;
     let b = src.as_bytes();
     let n = toks.len();
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
@@ -9069,12 +9110,14 @@ fn private_path(
     let mut imp_at: FxMap<usize, usize> = FxMap::default();
     let mut restrictions = Vec::new();
     // (a module of another file, `mod m;`, or a macro exported to the crate root: E0432 is not reported)
-    let unknown_mods = (0..n.saturating_sub(2)).any(|k| t(k) == b"mod" && is_id(k + 1) && t(k + 2) == b";" && !matches!(t(k.wrapping_sub(1)), b"." | b"$"))
-        || src.contains("macro_export");
+    let unknown_mods = !tuples_only && ((0..n.saturating_sub(2)).any(|k| t(k) == b"mod" && is_id(k + 1) && t(k + 2) == b";"
+        && !matches!(t(k.wrapping_sub(1)), b"." | b"$")) || src.contains("macro_export"));
     let mut mod_names: FxMap<&[u8], u32> = FxMap::default();
-    for k in 0..n.saturating_sub(1) {
-        if t(k) == b"mod" && is_id(k + 1) {
-            *mod_names.entry(t(raw(k + 1))).or_insert(0) += 1;
+    if !tuples_only {
+        for k in 0..n.saturating_sub(1) {
+            if t(k) == b"mod" && is_id(k + 1) {
+                *mod_names.entry(t(raw(k + 1))).or_insert(0) += 1;
+            }
         }
     }
     while items.len() < mods.len() {
@@ -9086,10 +9129,12 @@ fn private_path(
         let (mut so, mut bn_other): (FxSet<&[u8]>, FxSet<&[u8]>) = (FxSet::default(), FxSet::default());
         // (the crate root of 2015 has the injected `std` / `core`; the `extern crate` items the configuring blanked
         // bind their names, here taken as bound in every module)
-        if m == 0 && injected {
-            bn.extend([&b"std"[..], b"core"]);
+        if !tuples_only {
+            if m == 0 && injected {
+                bn.extend([&b"std"[..], b"core"]);
+            }
+            bn.extend(extern_names(externs).map(str::as_bytes));
         }
-        bn.extend(extern_names(externs).map(str::as_bytes));
         let mut k = lo;
         let mut vis = PVis::Priv;
         while k < hi {
@@ -9161,7 +9206,7 @@ fn private_path(
                 b"fn" if is_id(k + 1) => item = Some((k + 1, "function")),
                 b"const" if is_id(k + 1) && t(k + 1) != b"_" => item = Some((k + 1, "constant")),
                 b"static" if is_id(k + 1) => item = Some((if t(k + 1) == b"mut" { k + 2 } else { k + 1 }, "static")),
-                b"use" => {
+                b"use" if !tuples_only => {
                     let (mut prefix, mut leaves) = (vec![], vec![]);
                     let mut j = k + 1;
                     if t(j) == b":" && t(j + 1) == b":" {
@@ -9255,6 +9300,9 @@ fn private_path(
             k = j.saturating_add(1);
         }
         items.push(its);
+        if tuples_only {
+            continue;
+        }
         skips.push(sk);
         // (a name an `as` or an `extern crate` binds too is not the `self` import's only)
         so.retain(|n| !bn_other.contains(n));
@@ -9263,6 +9311,13 @@ fn private_path(
         open_ended.push(ended);
         imps.push(im);
         opaque.push(opq);
+    }
+    if tuples_only {
+        let fields = field_priv(b, toks, &close, &mods, &items, injected, true, true);
+        if !fields.fields.is_empty() {
+            *fpriv = Some(Box::new(fields));
+        }
+        return None;
     }
     let parent = |m: usize| mods[m].2;
     let within = |mut a: usize, b: usize| loop {
@@ -9599,7 +9654,7 @@ fn private_path(
         }
     }
     if (!methods_only && priv_on) || !methods.is_empty() {
-        let mut fp = field_priv(b, toks, &close, &mods, &items, injected, !methods_only);
+        let mut fp = field_priv(b, toks, &close, &mods, &items, injected, !methods_only, false);
         fp.methods = methods;
         *fpriv = Some(Box::new(fp));
     }
@@ -10232,7 +10287,7 @@ fn impl_members<'a>(b: &'a [u8], toks: &[(u8, usize, usize)], close: &[usize], m
 /// For E0616: the modules by their lines, and the fields of the structs and unions of modules other than the crate
 /// root that are not `pub`, with the module each is visible within. Only a name no other item of the program has: the
 /// type check knows a struct by its name, which the flattening of modules keeps where it is the only one
-fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(usize, usize, usize)], items: &[Vec<PItem>], injected: bool, include_fields: bool) -> crate::program::FieldPriv {
+fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(usize, usize, usize)], items: &[Vec<PItem>], injected: bool, include_fields: bool, tuples_only: bool) -> crate::program::FieldPriv {
     // (the lines of the modules' braces, counted in one pass over the text up to the last)
     let mut offs: Vec<usize> = mods.iter().skip(1).flat_map(|&(lo, hi, _)| [lo.saturating_sub(1), hi]).map(|k| toks.get(k).map_or(b.len(), |x| x.1)).collect();
     offs.sort_unstable();
@@ -10256,14 +10311,30 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
     for it in items.iter().flatten() {
         *count.entry(it.name).or_insert(0) += 1;
     }
+    let mut prefixes = vec![String::new(); mods.len()];
+    if items.iter().flatten().any(|it| it.kind == "tuple struct") {
+        for (m, its) in items.iter().enumerate() {
+            for it in its.iter().filter(|it| it.child != usize::MAX) {
+                prefixes[it.child] = format!("{}{}__", prefixes[m], String::from_utf8_lossy(it.name));
+            }
+        }
+    }
     let parent = |m: usize| mods[m].2;
     for (m, its) in items.iter().enumerate().skip(1) {
         for it in its {
-            if !matches!(it.kind, "struct" | "union") || count.get(it.name) != Some(&1) {
+            let unique_name = count.get(it.name) == Some(&1);
+            let tuple = it.kind == "tuple struct";
+            let (named, indexed) = if tuple {
+                (Vec::new(), tuple_fields(b, toks, close, it.at).unwrap_or_default())
+            } else if !tuples_only && unique_name && matches!(it.kind, "struct" | "union") {
+                (struct_fields(b, toks, close, it.at, mods[m].1), Vec::new())
+            } else {
                 continue;
-            }
+            };
             let mut hidden = vec![];
-            for (f, vis) in struct_fields(b, toks, close, it.at, mods[m].1) {
+            let fields = named.into_iter().map(|(name, vis)| (Some(name), vis))
+                .chain(indexed.into_iter().map(|vis| (None, vis)));
+            for (index, (name, vis)) in fields.enumerate() {
                 let scope = match vis {
                     PVis::Pub | PVis::Crate => continue,
                     PVis::Priv => m,
@@ -10287,10 +10358,18 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
                         }
                     }
                 };
-                hidden.push((String::from_utf8_lossy(f).into_owned(), scope as u32));
+                let name = name.map_or_else(|| index.to_string(), |name| String::from_utf8_lossy(name).into_owned());
+                hidden.push((name, scope as u32));
             }
             if !hidden.is_empty() {
-                fp.fields.insert(String::from_utf8_lossy(it.name).into_owned(), (if it.kind == "union" { "union" } else { "struct" }, hidden));
+                let name = String::from_utf8_lossy(it.name);
+                let kind = if it.kind == "union" { "union" } else { "struct" };
+                if tuple {
+                    fp.fields.insert(format!("{}{name}", prefixes[m]), (kind, hidden.clone()));
+                }
+                if unique_name {
+                    fp.fields.insert(name.into_owned(), (kind, hidden));
+                }
             }
         }
     }

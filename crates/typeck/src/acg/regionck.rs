@@ -3744,7 +3744,7 @@ impl Cx<'_> {
                     _ => None,
                 }
             }
-            Expr::Field(x, f, _) => {
+            Expr::Field(x, f, span) => {
                 let (mut t, mut tr, mut ds) = self.rt_place(x)?;
                 // (auto-deref)
                 loop {
@@ -3760,7 +3760,7 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(sid) = t else { return None };
                 let sd = &self.prog.structs[sid as usize];
-                if sd.is_enum {
+                if sd.is_enum || span.start != span.at && self.private_tuple_field_at(sid, f, span.at).is_some() {
                     return None;
                 }
                 let i = sd.fields.iter().position(|x| x.0 == *f)?;

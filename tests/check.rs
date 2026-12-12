@@ -4127,6 +4127,8 @@ fn field_privacy() {
         assert_eq!(check(edition, src), at(3, 13, "cannot construct `S` with struct literal syntax due to private fields"), "left_out");
         let src = "mod a {\n    pub struct Foo { x: u32 }\n    impl Foo { pub fn new() -> Foo { Foo { x: 0 } } }\n}\nfn main() {\n    let f = a::Foo::new();\n    let _ = f.x;\n}\n";
         assert_eq!(check(edition, src), at(7, 15, "field `x` of struct `Foo` is private (E0616)"), "access");
+        let src = "mod a {\n    pub struct Wrapper(u32);\n    pub fn make() -> Wrapper { Wrapper(2) }\n    impl std::ops::Deref for Wrapper { type Target = u32; fn deref(&self) -> &u32 { &self.0 } }\n}\nfn main() {\n    let f = a::make();\n    let _ = f.0;\n}\n";
+        assert_eq!(check(edition, src), at(8, 15, "field `0` of struct `Wrapper` is private (E0616)"), "tuple access");
         let src = "mod m { pub union U { pub a: u8, c: u8 } }\nfn main() {\n    let _ = m::U { c: 0 };\n}\n";
         assert_eq!(check(edition, src), at(3, 20, "field `c` of union `U` is private (E0451)"), "union");
         // (the type check's error first: rustc's privacy pass does not run after it)

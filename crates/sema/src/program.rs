@@ -181,6 +181,13 @@ impl FieldPriv {
             m = self.mods[m as usize].2;
         }
     }
+
+    fn inaccessible_field(&self, owner: &str, field: &str, line: impl FnOnce() -> Option<u32>) -> Option<&'static str> {
+        let (kind, fields) = self.fields.get(owner)?;
+        let (_, scope) = fields.iter().find(|(name, _)| name == field)?;
+        let site = self.module_of(line()?)?;
+        (!self.within(site, *scope)).then_some(*kind)
+    }
 }
 
 /// Definitions of structs and enums (named aggregate types). Keeping enums in the same table lets them share
@@ -1042,6 +1049,10 @@ pub struct Program {
     /// The program's inline modules and the fields of its structs and unions it may not see everywhere, for E0616
     /// (set by the driver where it reads the modules)
     pub field_priv: Option<Box<FieldPriv>>,
+    /// Tuple field visibility from the combined source of a workspace crate.
+    pub tuple_field_priv: Option<Box<FieldPriv>>,
+    /// Lines of prepared items in that source, before hoisting.
+    pub tuple_field_item_lines: Vec<u32>,
     /// some trait other than Clone has a fn `clone` (`trait Duplicate { fn clone(&self) -> S { .. } }`), or a blanket
     /// impl one: only then can default_method find a `clone` for a type
     pub trait_clone_fns: bool,
@@ -2759,7 +2770,8 @@ impl Program {
         if self.hoisted_traits.is_empty()
             && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()))
             && self.own_src.is_empty()
-            && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty())
+            && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty() && privacy.fields.is_empty())
+            && self.tuple_field_priv.is_none()
         {
             return None;
         }
@@ -3511,6 +3523,8 @@ impl Program {
             nongeneric_struct_ids: Vec::new(),
             has_mods: false,
             field_priv: None,
+            tuple_field_priv: None,
+            tuple_field_item_lines: Vec::new(),
             trait_clone_fns: false,
             multi_trait_methods: FxSet::default(),
             scalar_extension_methods: FxMap::default(),
@@ -19796,6 +19810,28 @@ impl Program {
         let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self && accessible(c)
             && (!hidden_inherent || !out_of_scope(c) && !std_op(c)));
         with_self().filter(|&c| fits(c)).min_by_key(|&c| rank(c)).or_else(|| with_self().min_by_key(|&c| rank(c)))
+    }
+
+    /// The kind and name of the type when its field is private at the access site.
+    #[inline]
+    pub fn inaccessible_field(&self, sid: u32, field: &str, line: Option<u32>) -> Option<(&'static str, &str)> {
+        if self.field_priv.is_none() && self.tuple_field_priv.is_none() {
+            return None;
+        }
+        self.scoped_field_access(sid, field, line)
+    }
+
+    #[cold]
+    fn scoped_field_access(&self, sid: u32, field: &str, line: Option<u32>) -> Option<(&'static str, &str)> {
+        let owner = self.structs[self.base_of(sid) as usize].name.as_str();
+        let item = || SCOPE_ITEM.with(|item| item.get()).map(|item| item as usize);
+        let kind = self.field_priv.as_deref().and_then(|privacy| {
+            privacy.inaccessible_field(owner, field, || line.or_else(|| self.item_lines.get(item()?).copied()))
+        }).or_else(|| {
+            let privacy = self.tuple_field_priv.as_deref()?;
+            privacy.inaccessible_field(owner, field, || self.tuple_field_item_lines.get(item()?).copied())
+        })?;
+        Some((kind, owner))
     }
 
     /// Whether the inherent method is private at the item being compiled.

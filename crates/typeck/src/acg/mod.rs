@@ -6063,13 +6063,29 @@ impl Cx<'_> {
                 }
             }
             Expr::Ref(m, x) => Some(Ty::Ref(*m, intern(self.peek(x)?))),
-            Expr::Field(b, name, _) => {
+            Expr::Field(b, name, span) => {
                 let mut t = self.peek(b)?;
                 while let Ty::Ref(_, i) = t {
                     t = *i;
                 }
-                let Ty::Struct(sid) = t else { return None };
-                self.prog.field(sid, name).map(|(t, _)| t)
+                let Ty::Struct(mut sid) = t else { return None };
+                let field = self.prog.field(sid, name);
+                if span.start == span.at || self.private_tuple_field_at(sid, name, span.at).is_none() {
+                    return field.map(|(t, _)| t);
+                }
+                for _ in 0..128 {
+                    let Ty::Struct(target) = self.strip_refs(self.deref_target(sid)?) else { return None };
+                    if target == sid {
+                        return None;
+                    }
+                    sid = target;
+                    if let Some((t, _)) = self.prog.field(sid, name)
+                        && self.private_tuple_field_at(sid, name, span.at).is_none()
+                    {
+                        return Some(t);
+                    }
+                }
+                None
             }
             Expr::Struct(p, _, _) => {
                 let pp = PPath::of(p);
