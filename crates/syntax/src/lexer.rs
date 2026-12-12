@@ -6279,6 +6279,22 @@ pub fn future_import_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) ->
     })
 }
 
+pub fn os_string_ext_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        let [std, os, platform, rest @ ..] = path else { return 0 };
+        if std != b"std" || os != b"os" {
+            return 0;
+        }
+        let tail = match platform.as_slice() {
+            b"unix" | b"wasi" => rest,
+            b"hermit" | b"vxworks" if rest.first().is_some_and(|segment| segment == b"ext") => &rest[1..],
+            _ => return 0,
+        };
+        u8::from(matches!(tail, [ffi] if ffi == b"ffi" && binding == b"*")
+            || matches!(tail, [ffi, name] if ffi == b"ffi" && name == b"OsStringExt"))
+    })
+}
+
 fn trait_import_scopes(
     src: &str, tokens: Option<&[(u8, usize, usize)]>, mask: impl Fn(&[Vec<u8>], &[u8]) -> u8,
 ) -> Vec<UseScope> {

@@ -1730,9 +1730,14 @@ impl Cx<'_> {
         {
             return err(msp.at, format!("multiple applicable items in scope {}", super::RIGID_METHOD_AMBIGUITY));
         }
-        if method == "push" && self.explicit_trait.is_none() && !self.texts.os_string_push.is_empty()
-            && self.texts.os_string_push.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        if matches!(method.as_str(), "push" | "into_vec") && self.explicit_trait.is_none()
+            && !self.texts.os_string_calls.is_empty()
+            && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
         {
+            if method == "into_vec" {
+                let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_os_string_into_vec")), vec![(**recv).clone()]));
+                return self.expr(call, expected);
+            }
             let call = self.keep_expr(Expr::MethodCall(recv.clone(), "__push_os".into(), gargs.clone(), margs.clone(), msp));
             return self.method_call_inner(call, expected);
         }

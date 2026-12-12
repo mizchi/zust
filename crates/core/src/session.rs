@@ -84,6 +84,7 @@ pub struct Analysis {
     item_cols: Vec<u32>,
     pub prog: Program,
     numeric_from_scope_key: Option<Key>,
+    os_string_ext_scope_key: Option<Key>,
     must_use_key: Option<Key>,
     /// Bare variants whose resolution depends on an import, keyed by their resolved enum and layout.
     imported_variant_keys: FxMap<String, Key>,
@@ -3325,6 +3326,14 @@ impl Session {
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
         prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
+        if prog.os_string_into_vec.is_some() {
+            let scopes = lexer::os_string_ext_scopes(src0, src0_toks.as_deref());
+            if scopes.iter().any(|&(_, _, mask)| mask != 0) {
+                prog.os_string_ext_scopes = scopes;
+                prog.os_string_ext_hoists.clone_from(&marks);
+                prog.os_string_ext_item_cols.clone_from(&item_cols);
+            }
+        }
         if let Some(&(first, _)) = marks.first() {
             let user = user.min(items.len()).min(sums.len());
             let first = items[..user].partition_point(|item| item.line < first);
@@ -3355,7 +3364,7 @@ impl Session {
         if scoped_methods {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
-        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || scoped_methods {
+        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || scoped_methods || !prog.os_string_ext_scopes.is_empty() {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
@@ -4536,6 +4545,12 @@ impl Session {
             hash.add(&prog.numeric_from_hoists);
             hash.finish()
         });
+        let os_string_ext_scope_key = (!prog.os_string_ext_scopes.is_empty()).then(|| {
+            let mut hash = KeyHasher::new();
+            hash.add(&prog.os_string_ext_scopes);
+            hash.add(&prog.os_string_ext_hoists);
+            hash.finish()
+        });
         // A lint attribute may change while the interfaces of callers stay the same.
         let must_use_key = deny_must_use.then(|| {
             let mut hash = KeyHasher::new();
@@ -4545,7 +4560,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -13610,6 +13625,13 @@ impl Session {
                 h.add(&a.items[ii].line);
                 h.add(&a.item_cols.get(ii));
             }
+            if let Some(key) = a.os_string_ext_scope_key && ii < pf
+                && a.src[a.items[ii].start..a.items[ii].end].contains("into_vec")
+            {
+                h.add(&key);
+                h.add(&a.items[ii].line);
+                h.add(&a.item_cols.get(ii));
+            }
             if ii < pf && !a.prog.const_transmute_lints.is_empty() {
                 h.add(&a.prog.const_transmute_lints);
             }
@@ -18051,13 +18073,16 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.numeric_from_scope_key.is_none() && a.must_use_key.is_none() {
+        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.numeric_from_scope_key.is_none()
+            && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
+        {
             a.iface_fp
         } else {
             let mut h = KeyHasher::new();
             h.add(&a.iface_fp);
             h.add(&a.prog.const_transmute_lints);
             h.add(&a.numeric_from_scope_key);
+            h.add(&a.os_string_ext_scope_key);
             h.add(&a.must_use_key);
             h.finish() as u64
         };
