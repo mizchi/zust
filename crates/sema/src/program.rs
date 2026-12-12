@@ -11403,7 +11403,7 @@ impl Program {
     }
 
     /// Parse an associated constant in the context of its declaring implementation.
-    pub(crate) fn const_initializer(&self, name: &str, text: &str) -> R<crate::parse::Expr> {
+    pub fn const_initializer(&self, name: &str, text: &str) -> R<crate::parse::Expr> {
         if !text.contains("Self") {
             return crate::parse::parse_expr(text);
         }

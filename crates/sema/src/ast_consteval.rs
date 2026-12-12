@@ -195,6 +195,15 @@ fn ident(p: &Path) -> Option<&str> {
     }
 }
 
+fn const_path<'a>(prog: &'a Program, qualifier: Option<&crate::parse::Ty>, path: &'a Path) -> Option<(u32, &'a str)> {
+    match qualifier {
+        Some(ty) => qualified_assoc_const(prog, ty, path),
+        None => ident(path).and_then(|name| Some((*prog.const_index.get(name)?, name)))
+            .or_else(|| prog.std_const(path).map(|id| (id, prog.consts[id as usize].name.as_str())))
+            .or_else(|| assoc_const(prog, path)),
+    }
+}
+
 /// Finds a named static's field without materializing a separate copy of it.
 pub fn static_place(prog: &Program, e: &Expr) -> Option<(u32, Ty, u32)> {
     match e {
@@ -1086,13 +1095,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             put_int(v, off, ty.bits() / 8, x);
             return Ok(());
         }
-        let declared = match q {
-            Some(q) => qualified_assoc_const(prog, q, p),
-            None => ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id)))
-                .or_else(|| prog.std_const(p).map(|ci| (ci, prog.consts[ci as usize].name.as_str())))
-                .or_else(|| assoc_const(prog, p)),
-        };
-        if let Some((ci, id)) = declared {
+        if let Some((ci, id)) = const_path(prog, q.as_deref(), p) {
             // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
             if ty.is_int() && prog.consts[ci as usize].ty.is_int() {
                 put_int(v, off, ty.bits() / 8, prog.const_int(id, 0)?);
@@ -1282,12 +1285,17 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         return Ok(());
                     }
                     match t {
-                        Ty::Slice(et) => {
-                            let Expr::Array(xs) = x else {
-                                return Err("slice constants must be `&[..]`".to_string());
+                        Ty::Slice(element) => {
+                            let length = match x {
+                                Expr::Array(elements) => elements.len() as u32,
+                                Expr::Path(q, path) if !mutable
+                                    && let Some((id, _)) = const_path(prog, q.as_deref(), path)
+                                    && let array @ Ty::Array(actual, len) = prog.consts[id as usize].ty
+                                    && actual == element && !prog.has_param(array) => len,
+                                _ => return Err("unsupported slice constant".into()),
                             };
-                            let at = Ty::Array(et, xs.len() as u32);
-                            (DRef::Anon(eval(prog, x, at)?), Some(xs.len()))
+                            let array = Ty::Array(element, length);
+                            (DRef::Anon(eval_at(prog, x, array, depth + 1)?), Some(length as usize))
                         }
                         t => (DRef::Anon(eval(prog, x, t)?), None),
                     }
