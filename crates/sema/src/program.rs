@@ -841,6 +841,9 @@ struct ConstCallableObligation {
     static_return: Option<Ty>,
 }
 
+/// The error of a constant record read before its type is laid out, which the layout tries again later
+const CONST_RECORD_NOT_LAID_OUT: &str = "constant record of a type not laid out yet";
+
 #[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
@@ -3829,7 +3832,9 @@ impl Program {
         // with `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress), or a type that
         // holds such an enum, generic or not: tried again after the others, while that helps. The type, and each it was
         // laying out on the way, is tried from scratch; what was settled stays)
-        let late = |e: &String| e.contains("unsupported path in constant");
+        // (and a type whose array length reads a constant record of a type laid out later, `struct A([u8; get(S::C)])`
+        // before `struct S`)
+        let late = |e: &String| e.contains("unsupported path in constant") || e.contains(CONST_RECORD_NOT_LAID_OUT);
         let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
@@ -10167,6 +10172,11 @@ impl Program {
         let mut record = self.const_record_initializer(expr, depth)?;
         let Some(Ty::Struct(sid)) = self.const_ty_of(&record) else { return Err("unsupported constant record".into()) };
         let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
+        // (a record whose type is not laid out yet has no fields to read: `struct A([u8; get(S::C)])` before `struct
+        // S`. The layout tries A again once S is laid out)
+        if !self.structs[sid as usize].laid && self.structs[sid as usize].fields.is_empty() {
+            return Err(CONST_RECORD_NOT_LAID_OUT.into());
+        }
         for (name, field) in fields {
             let (ty, _) = self.field(sid, name).ok_or("unsupported constant record field")?;
             *field = if matches!(ty, Ty::Array(..)) {
@@ -12953,6 +12963,27 @@ impl Program {
                 Ty::Struct(sid) => self.field(sid, f).map(|(ty, _)| ty),
                 _ => None,
             },
+            // (an associated record constant, `S::C` of `const C: Self = Self { x: !0 }`: its type, also before the
+            // constants' types are resolved (a layout's `[u8; N]`), for its fields' types)
+            Expr::Path(None, p) if let Some((ci, name)) = crate::ast_consteval::assoc_const(self, p) => {
+                let mut t = match self.consts[ci as usize].ty {
+                    Ty::Unit => {
+                        let TySyn::Named(written) = self.early_syn.get(&ci)? else { return None };
+                        let owner = if written == "Self" { self.const_self_name(name)? } else { written.clone() };
+                        let id = self.struct_index.get(&owner).copied().or_else(|| self.alias_adt(&owner))?;
+                        let definition = &self.structs[id as usize];
+                        if definition.is_enum || !definition.generics.is_empty() {
+                            return None;
+                        }
+                        Ty::Struct(id)
+                    }
+                    t => t,
+                };
+                while let Ty::Ref(_, x) = t {
+                    t = *x;
+                }
+                Some(t)
+            }
             // (through references: `const R: &[u8; 1]` indexes as a `[u8; 1]`)
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let mut t = self.const_index.get(p.segs[0].name.as_str()).map(|&ci| self.consts[ci as usize].ty)?;
