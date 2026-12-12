@@ -9924,6 +9924,11 @@ impl From<&str> for String {
         r
     }
 }
+impl From<&String> for String {
+    fn from(s: &String) -> String {
+        s.clone()
+    }
+}
 impl From<char> for String {
     fn from(c: char) -> String {
         let mut r = String::new();
