@@ -8,6 +8,7 @@ use crate::parse::{Block, Expr, GArg, Pat, Path, Stmt, Ty as PTy};
 use crate::program::{FnSig, PPath, Program, TyEnv};
 use crate::solver::{DeferredOpaque, Shape, Solver};
 use crate::types::{Ty, TySyn, VariantKind, intern, intern_fn, FnTy};
+use crate::program::{PathNesting, PathWrapper};
 
 /// 注釈なし let と、値を作る式の型 (ノードのアドレス → 型)
 pub type LetTypes = crate::fxhash::FxMap<usize, Ty>;
@@ -404,8 +405,8 @@ struct Inf<'p> {
     /// The fn's parameters `x: U` whose U has an `Into<X>` bound: (x's variable, X), the type of `x.into()` (quote's
     /// `iter::once(token.into())` with `U: Into<TokenTree>`)
     into_of: Vec<(u32, Ty)>,
-    /// Bindings whose declared type or initializer identifies a standard Path.
-    path_vars: crate::fxhash::FxSet<u32>,
+    /// Values whose declared type or initializer identifies a standard Path, possibly inside wrappers.
+    path_values: crate::fxhash::FxMap<u32, PathNesting>,
     // (the parameters whose written type is a slice, an array or a Vec of paths, `objs: &[&Path]`: a `for` loop's
     // binding over one is a path value, `obj.strip_prefix(dir)` std's Path::strip_prefix (cc))
     path_slice_vars: crate::fxhash::FxSet<u32>,
@@ -676,7 +677,7 @@ fn infer_block(
             })
             .collect(),
         into_of: vec![],
-        path_vars: Default::default(),
+        path_values: Default::default(),
         path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
         os_texts: None,
@@ -722,7 +723,7 @@ fn infer_block(
         // Use the lexical binding tracked by the closure summary to recover Path.
         for (name, &param) in closure.captures.iter().zip(&closure.param_caps) {
             if param != 0 && params.contains(&(param as usize - 1)) && let Some(v) = s.lookup(name) {
-                s.path_vars.insert(v);
+                s.path_values.insert(v, PathNesting::PATH);
             }
         }
     }
@@ -749,10 +750,12 @@ fn infer_block(
     }
     if prog.track_path_values {
         for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
-            if matches!(pat, Pat::Ident(_, _, _, None)) && s.written_path_type(ty) {
-                s.path_vars.insert(variable);
-            } else if matches!(pat, Pat::Ident(_, _, _, None)) && s.written_path_slice_type(ty) {
-                s.path_slice_vars.insert(variable);
+            if matches!(pat, Pat::Ident(_, _, _, None)) {
+                if let Some(path) = s.written_path_type(ty) {
+                    s.path_values.insert(variable, path);
+                } else if s.written_path_slice_type(ty) {
+                    s.path_slice_vars.insert(variable);
+                }
             }
         }
     }
@@ -2101,7 +2104,10 @@ impl Inf<'_> {
                     self.pat(sub, v, mode);
                 }
                 let mode = if *r { Some(*m) } else { mode };
-                self.bind_name(n.clone(), v, mode);
+                let binding = self.bind_name(n.clone(), v, mode);
+                if binding != v {
+                    self.copy_path_type(v, binding);
+                }
             }
             Pat::Ref(m, p) => {
                 // (a scrutinee of no type yet is a reference: `match get() { &S => .. }`)
@@ -2114,6 +2120,7 @@ impl Inf<'_> {
                 } else {
                     self.deref_var(v)
                 };
+                self.copy_path_type(v, i);
                 self.pat(p, i, None);
             }
             Pat::Or(cs, _) => {
@@ -2179,12 +2186,22 @@ impl Inf<'_> {
                 }
             }
             Pat::TupleStruct(p, elems) => {
+                let option_path = self.path_values.get(&v).and_then(|path| path.unwrap(PathWrapper::Option));
                 let (v, mode) = self.auto_deref(v, mode);
                 let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p).or_else(|| self.variant_of_value(p, v)) {
                     let value = self.resolve(v);
                     let sid = self.prog.specialized_cow_variant(sid, value).unwrap_or(sid);
                     self.pat_turbofish(v, p, sid);
-                    self.pat_fields(v, sid, Some(vi)).into_iter().map(|f| f.1).collect()
+                    let fields = self.pat_fields(v, sid, Some(vi));
+                    if let Some(path) = option_path
+                        && let [(_, payload)] = fields.as_slice()
+                        && self.prog.structs[sid as usize].variants[vi].name == "Some"
+                        && self.prog.struct_index.get("Option") == Some(&self.prog.base_of(sid))
+                        && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+                    {
+                        self.path_values.insert(*payload, path);
+                    }
+                    fields.into_iter().map(|f| f.1).collect()
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, None).into_iter().map(|f| f.1).collect()
@@ -2373,17 +2390,22 @@ impl Inf<'_> {
                     if let Some(otherwise) = otherwise {
                         self.block(otherwise);
                     }
+                    // (a written type's Path, also for a pattern that takes the value apart: `let Some(p):
+                    // Option<Arc<Path>> = ..` binds a path behind the Arc)
+                    if self.prog.track_path_values {
+                        let path = match ann_ty {
+                            Some(ty) => self.written_path_type(ty),
+                            None if matches!(pat, Pat::Ident(false, _, _, None))
+                                && init.as_ref().is_some_and(|e| self.path_value(e)) => Some(PathNesting::PATH),
+                            None => None,
+                        };
+                        if let Some(path) = path {
+                            self.path_values.insert(v, path);
+                        }
+                    }
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
                         Pat::Ident(false, _, n, None) => {
-                            if self.prog.track_path_values
-                                && ann_ty.as_ref().map_or_else(
-                                    || self.path_vars.contains(&v) || init.as_ref().is_some_and(|e| self.path_value(e)),
-                                    |ty| self.written_path_type(ty),
-                                )
-                            {
-                                self.path_vars.insert(v);
-                            }
                             if self.prog.track_os_text() && let Some(ty) = ann_ty {
                                 self.record_written_os_text(v, ty);
                             }
@@ -3625,10 +3647,20 @@ impl Inf<'_> {
                 let v = self.expr(x);
                 if op == "*" {
                     let target = self.deref_var(v);
-                    if self.prog.track_path_values
-                        && (self.path_vars.contains(&v) || self.is_std_path_buf(v))
-                    {
-                        self.path_vars.insert(target);
+                    if self.prog.track_path_values {
+                        if let Some(path) = self.path_values.get(&v).copied() {
+                            let root = self.find(v);
+                            let nested = if path == PathNesting::PATH || matches!(self.shape[root as usize], Some(Shape::Ref(..))) {
+                                Some(path)
+                            } else {
+                                path.unwrap(PathWrapper::Pointer)
+                            };
+                            if let Some(path) = nested {
+                                self.path_values.insert(target, path);
+                            }
+                        } else if self.is_std_path_buf(v) {
+                            self.path_values.insert(target, PathNesting::PATH);
+                        }
                     }
                     self.propagate_os_text(v, target);
                     target
@@ -3653,8 +3685,8 @@ impl Inf<'_> {
             Expr::Ref(m, x) => {
                 let v = self.expr(x);
                 let reference = self.with(Shape::Ref(*m, v));
-                if self.path_vars.contains(&v) {
-                    self.path_vars.insert(reference);
+                if let Some(&path) = self.path_values.get(&v) {
+                    self.path_values.insert(reference, path);
                 }
                 self.propagate_os_text(v, reference);
                 reference
@@ -3665,7 +3697,11 @@ impl Inf<'_> {
             }
             Expr::Field(b, name, _) => {
                 let b = self.expr(b);
-                self.field(b, name)
+                let (value, path) = self.field(b, name);
+                if let Some(path) = path {
+                    self.path_values.insert(value, path);
+                }
+                value
             }
             Expr::Struct(p, fs, base) => {
                 let mut args = vec![];
@@ -3860,9 +3896,9 @@ impl Inf<'_> {
                         source = crate::program::strip_parens(inner);
                     }
                     let dereferenced = matches!(source, Expr::Unary(op, _, _) if op == "*");
-                    if path || dereferenced || !self.prog.path_returns.is_empty() {
+                    if path || dereferenced || matches!(source, Expr::Field(..)) || !self.prog.path_returns.is_empty() {
                         let receiver = self.expr(recv);
-                        if path || self.path_vars.contains(&receiver) {
+                        if path || self.is_path(receiver) {
                             let result = self.apply_helper(id, tf, Vec::new());
                             if self.no_record == 0 || self.pos_record > 0 {
                                 self.path_to_owned_calls.push(expr_hash(e));
@@ -4465,7 +4501,7 @@ impl Inf<'_> {
             && self.path_slice_value(it)
             && let Some(v) = self.lookup(n)
         {
-            self.path_vars.insert(v);
+            self.path_values.insert(v, PathNesting::PATH);
         }
         self.block(body);
         self.scopes.pop();
@@ -5626,8 +5662,21 @@ impl Inf<'_> {
         None
     }
 
-    fn written_path_type(&self, ty: &PTy) -> bool {
-        crate::ast_types::tysyn(ty, None).is_ok_and(|ty| self.prog.std_path_type(&ty))
+    fn written_path_type(&self, ty: &PTy) -> Option<PathNesting> {
+        self.prog.path_nesting(&crate::ast_types::tysyn(ty, None).ok()?, |name| {
+            self.env.params.iter().any(|(param, _)| param == name)
+                || self.gen_root.is_some_and(|id| self.prog.sigs[id as usize].generics.iter().any(|(param, _)| param == name))
+        })
+    }
+
+    fn is_path(&self, value: u32) -> bool {
+        self.path_values.get(&value) == Some(&PathNesting::PATH)
+    }
+
+    fn copy_path_type(&mut self, from: u32, to: u32) {
+        if let Some(&path) = self.path_values.get(&from) {
+            self.path_values.insert(to, path);
+        }
     }
 
     /// The standard PathBuf dereferences to Path, whose internal type is str.
@@ -5669,7 +5718,7 @@ impl Inf<'_> {
     /// Keep the written result type of the signature actually selected for the call.
     fn record_path_result(&mut self, id: u32, result: u32) {
         if self.prog.track_path_values && self.prog.path_returns.contains(&id) {
-            self.path_vars.insert(result);
+            self.path_values.insert(result, PathNesting::PATH);
         }
     }
 
@@ -5716,7 +5765,7 @@ impl Inf<'_> {
         match expr {
             Expr::Paren(inner) | Expr::Ref(_, inner) => self.path_value(inner),
             Expr::Path(None, path) if path.segs.len() == 1 => {
-                self.lookup(&path.segs[0].name).is_some_and(|v| self.path_vars.contains(&v))
+                self.lookup(&path.segs[0].name).is_some_and(|v| self.is_path(v))
             }
             Expr::Call(callee, _) => {
                 let Expr::Path(None, path) = callee.as_ref() else { return false };

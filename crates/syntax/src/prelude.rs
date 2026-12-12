@@ -2118,9 +2118,7 @@ fn range_field(src: &str) -> bool {
     })
 }
 
-/// Whether the program names an Rc / Arc of a str or a slice: `Rc<str>`, `Arc<[u8]>`, as the byte index finds them
-/// written plainly, or spelled with a turbofish or spaces (`Arc::<str>::from`, `Arc <str>`), looked for only where the
-/// source has such a spelling at all
+/// Whether the program names an Rc / Arc of text or a slice, including the Path and OsStr aliases of str.
 fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
         return true;
@@ -2136,7 +2134,9 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     {
         return true;
     }
-    if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
+    let spaced = ["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p));
+    let path = !spaced && (sc.has("Path") || sc.has("OsStr")) && (sc.has("Rc<") || sc.has("Arc<"));
+    if !spaced && !path {
         return false;
     }
     ["Rc", "Arc"].iter().any(|name| src.match_indices(name).any(|(i, _)| {
@@ -2144,7 +2144,11 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
         let r = r.strip_prefix("::").map_or(r, str::trim_start);
         r.strip_prefix('<').is_some_and(|r| {
             let r = r.trim_start();
-            r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            r.starts_with('[')
+                || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+                || r.split_once(['>', ',']).is_some_and(|(ty, _)| {
+                    matches!(ty.trim_end(), "Path" | "OsStr" | "std::path::Path" | "std::ffi::OsStr")
+                })
         })
     }))
 }
