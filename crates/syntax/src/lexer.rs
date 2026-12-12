@@ -7465,6 +7465,21 @@ fn rename_module_collisions_pass(
             NS_ANY
         }
     };
+    // A const generic starts after '<' or ',', possibly after attributes.
+    let const_generic = |mut start: usize| {
+        while start > 0 && is_sym(start - 1, b']') {
+            let mut open = start - 1;
+            let mut depth = 1usize;
+            while open > 0 && depth != 0 {
+                open -= 1;
+                if is_sym(open, b']') { depth += 1; }
+                if is_sym(open, b'[') { depth -= 1; }
+            }
+            if depth != 0 || open == 0 || !is_sym(open - 1, b'#') { break; }
+            start = open - 1;
+        }
+        start > 0 && (is_sym(start - 1, b'<') || is_sym(start - 1, b','))
+    };
     // A block's own item takes precedence over a standard glob in its namespace.
     let mut local_atomic_types = Vec::new();
     if uses_atomic {
@@ -7477,22 +7492,7 @@ fn rename_module_collisions_pass(
             };
             let kw = if at >= 2 && tok(at - 1) == b"mut" { at - 2 } else { at - 1 };
             if !matches!(tok(kw), b"fn" | b"const" | b"static" | b"mod" | b"struct" | b"type" | b"enum" | b"trait" | b"union") { continue; }
-            if tok(kw) == b"const" {
-                // A const generic starts after '<' or ',', possibly after attributes.
-                let mut start = kw;
-                while start > 0 && is_sym(start - 1, b']') {
-                    let mut open = start - 1;
-                    let mut depth = 1usize;
-                    while open > 0 && depth != 0 {
-                        open -= 1;
-                        if is_sym(open, b']') { depth += 1; }
-                        if is_sym(open, b'[') { depth -= 1; }
-                    }
-                    if depth != 0 || open == 0 || !is_sym(open - 1, b'#') { break; }
-                    start = open - 1;
-                }
-                if start > 0 && (is_sym(start - 1, b'<') || is_sym(start - 1, b',')) { continue; }
-            }
+            if tok(kw) == b"const" && const_generic(kw) { continue; }
             let ns = if is_id(kw, b"mod") { NS_TYPE } else { item_ns(kw, at) };
             let mut block = block_of[at];
             if block != usize::MAX && is_assoc_body(&toks, s, block) { continue; }
@@ -8469,7 +8469,7 @@ fn rename_module_collisions_pass(
     }
     // A declaration in a block can shadow a module's import in the type namespace. Keep the spelling of these
     // declarations, which have no value constructor of their own, until the item hoister runs.
-    // Value items are visible throughout their block, including before their declaration.
+    // Value items can also shadow a renamed module item throughout their block.
     let mut block_values: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     let mut block_types: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     let has_value_aliases = !value_variant_aliases.is_empty();
@@ -8478,7 +8478,7 @@ fn rename_module_collisions_pass(
         .chain(block_imports.iter().map(|(_, _, name, path, _, _)| (name, path)))
         .filter(|(_, path)| is_standard_future_type(path))
         .map(|(name, _)| bare_name(name)).collect();
-    let track_block_values = has_value_aliases || !future_type_imports.is_empty();
+    let track_block_values = !interest.is_empty();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
         let mut out = vec![false; toks.len()];
@@ -8496,14 +8496,19 @@ fn rename_module_collisions_pass(
                 let atomic_type = uses_atomic && kw == b"struct" && k + 1 < toks.len() && tok(k + 1) == b"atomic";
                 let future_type = kw == b"struct" && k + 1 < toks.len() && future_type_imports.contains(tok(k + 1));
                 let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type || future_type);
-                let value_item = track_block_values && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
+                let value_item = track_block_values && match kw {
+                    b"const" => k == 0 || !is_sym(k - 1, b'*'),
+                    b"static" => toks[k].1 == 0 || s[toks[k].1 - 1] != b'\'',
+                    b"fn" | b"struct" => true,
+                    _ => false,
+                };
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
                 let ty = base_type || atomic_type || future_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
-                let value = value_item && (value_variant_aliases.contains(tok(name)) || future_type_imports.contains(tok(name)))
+                let value = value_item && interest.contains(&name_hash(tok(name)))
                     // A const generic is scoped to its own item.
-                    && !(kw == b"const" && k > 0 && (is_sym(k - 1, b'<') || is_sym(k - 1, b',')))
+                    && !(kw == b"const" && const_generic(k))
                     && item_ns(k, name) & NS_VALUE != 0;
                 if ty || value {
                     let sc = scope_of(k);
@@ -8516,6 +8521,10 @@ fn rename_module_collisions_pass(
             }
         }
         out
+    };
+    let local_value_block = |name: &[u8], at, scope| {
+        block_values.get(name)?.iter().filter(|&&(start, end, module)| start < at && at < end && module == scope)
+            .map(|&(start, _, _)| start).max()
     };
     let mut repl: Vec<(usize, usize, Vec<u8>)> = vec![]; // (開始トークン, 終了トークン (含む), 新しいテキスト)
     // (what a path names of an alias: an integer's bounds, or a function of the aliased type, `libc::c_int::try_from(x)`
@@ -8558,8 +8567,13 @@ fn rename_module_collisions_pass(
                     if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e])) {
                         // (a block's import of the name first, the nearest, as for a name written as a path)
                         let (sc, name) = (scope_of(k), &lit[st..e]);
-                        let blk = block_imports.iter().filter(|b| b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
-                        let nn = blk.or_else(|| names.lookup(sc, name, NS_VALUE)).filter(|nn| !nn.contains(&b':'));
+                        let local = local_value_block(name, k, sc);
+                        let blk = block_imports.iter().filter(|b| {
+                            b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0
+                                && local.is_none_or(|start| start < b.0)
+                        }).max_by_key(|b| b.0).map(|b| b.3.clone());
+                        let nn = blk.or_else(|| if local.is_none() { names.lookup(sc, name, NS_VALUE) } else { None })
+                            .filter(|nn| !nn.contains(&b':'));
                         if let Some(nn) = nn {
                             out.push(b'{');
                             out.extend_from_slice(&nn);
@@ -8928,8 +8942,7 @@ fn rename_module_collisions_pass(
                 w
             };
             if !leading && j == k && w != NS_TYPE && !block_values.is_empty()
-                && let Some(defs) = block_values.get(n)
-                && let Some(at) = defs.iter().filter(|&&(start, end, module)| start < k && k < end && module == sc).map(|d| d.0).max()
+                && let Some(at) = local_value_block(n, k, sc)
                 && !block_imports.iter().any(|b| at < b.0 && b.0 < k && k < b.1 && b.4 == sc && b.5 & NS_VALUE != 0 && b.2 == n)
             {
                 k += 1;
