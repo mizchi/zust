@@ -23496,6 +23496,12 @@ impl<T> PeekMut<T> {
         self.__m = true;
         unsafe { &mut *(*self.__h).data.ptr }
     }
+    pub fn pop(mut this: PeekMut<T>) -> T {
+        // The root still holds the selected element. The heap pop repairs the
+        // ordering after removing it, so the guard need not sift on drop.
+        this.__m = false;
+        unsafe { (*this.__h).pop().unwrap() }
+    }
 }
 
 impl<T> Drop for PeekMut<T> {
