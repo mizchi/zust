@@ -189,6 +189,7 @@ crate::enc_struct!(Summary {
     alias_fixed_lts,
     alias_rcodes,
     const_regions,
+    const_slots,
     where_types,
     impl_trait_args,
     impl_trait_lts,

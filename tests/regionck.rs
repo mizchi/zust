@@ -12224,3 +12224,77 @@ fn part136_coherence_goals_only_this_crate_can_implement() {
         ("trait Foo {}\nstruct L;\nimpl Iterator for L {\n    type Item = u16;\n    fn next(&mut self) -> Option<u16> { None }\n}\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for L {}\n", None, None),
     ]);
 }
+
+#[test]
+fn part137_impl_items_with_other_lifetimes_than_the_trait() {
+    // (an impl's method whose parameter or result has the impl's self type where the trait's declaration has `Self`
+    // (`x: Self`, `&Self`, `Option<Self>`, `[Self; 2]`, `Box<Self>`, `&mut Self`), with lifetimes that do not fit:
+    // the impl's signature must be a subtype of the declaration's, a parameter's self type outliving the impl's there
+    // and the impl's result outliving the self type, by variance (`Cell` invariant); an impl's associated constant
+    // whose type is the trait's but for its regions, which must be a subtype of the declaration's with the impl's self
+    // type for `Self` and the lifetimes the trait path writes for the trait's, under the header's declared outlives
+    // only (`&'a &'b ()` does not give `&'b str` for `&'a str`); and a constant whose declared type has `Self`, of
+    // another type (E0326). As rustc 1.97)
+    const METHOD: &str = "method not compatible with trait";
+    const CONST: &str = "const not compatible with trait";
+    const E0326: &str = "has an incompatible type for trait (E0326)";
+    part118_cases(&[
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> {\n    fn foo(x: Foo<'b, 'a>) {}\n}\n", Some((4, METHOD)), Some((4, METHOD))),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(x: Foo<'a, 'a>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(x: Foo<'static, 'b>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(self) -> Self; }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(self) -> Foo<'a, 'a> { loop {} } }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("use std::cell::Cell;\nstruct Foo<'a, 'b> { x: Cell<&'a isize>, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b: 'a> Tr for Foo<'a, 'b> { fn foo(x: Foo<'b, 'b>) {} }\n", Some((4, METHOD)), Some((4, METHOD))),
+        ("struct Foo<'a> { x: &'a isize }\ntrait Tr: Sized { fn foo(x: &Self) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: &Foo<'static>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a> { x: &'a isize }\ntrait Tr: Sized { fn foo(x: Option<Self>) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: Option<Foo<'static>>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for (&'a u8, &'b u8) { fn foo(x: (&'b u8, &'a u8)) {} }\n", Some((2, METHOD)), Some((2, METHOD))),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a> Tr for &'a u8 { fn foo(x: &'static u8) {} }\n", Some((2, METHOD)), Some((2, METHOD))),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: [Self; 2]) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: [Foo<'static>; 2]) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: Box<Self>) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: Box<Foo<'static>>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: &mut Self) {} }\nimpl<'a> Tr for Foo<'a> { fn foo(x: &mut Foo<'static>) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("trait Tr<'x>: Sized { fn foo(self) -> Option<Self>; }\nstruct Foo<'a>(&'a u8);\nimpl<'a, 'b> Tr<'b> for Foo<'a> { fn foo(self) -> Option<Foo<'b>> { None } }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\ntype A<'a> = &'a u8;\nimpl<'a> Tr for A<'a> { fn foo(x: &'static u8) {} }\n", Some((3, METHOD)), Some((3, METHOD))),
+        ("trait Tr: Sized { fn foo(x: &[Self]) {} }\nimpl<'a> Tr for &'a u8 { fn foo(x: &[&'static u8]) {} }\n", Some((2, METHOD)), Some((2, METHOD))),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a> Tr for Box<&'a u8> { fn foo(x: Box<&'static u8>) {} }\n", Some((2, METHOD)), Some((2, METHOD))),
+        ("trait Foo { const NAME: &'static str; }\nimpl<'a> Foo for &'a () {\n    const NAME: &'a str = \"unit\";\n}\n", Some((3, CONST)), Some((3, CONST))),
+        ("trait Foo<'x> { const NAME: &'x str; }\nimpl<'a, 'b> Foo<'a> for &'b () { const NAME: &'b str = \"unit\"; }\n", Some((2, CONST)), Some((2, CONST))),
+        ("use std::cell::Cell;\ntrait Foo<'x> { const NAME: Option<Cell<&'x str>>; }\nimpl<'a> Foo<'a> for () { const NAME: Option<Cell<&'static str>> = None; }\n", Some((3, CONST)), Some((3, CONST))),
+        ("trait Foo { const N: &'static [&'static str]; }\nimpl<'a> Foo for &'a () { const N: &'static [&'a str] = &[]; }\n", Some((2, CONST)), Some((2, CONST))),
+        ("use std::cell::Cell;\nstruct S<'a>(Cell<&'a str>);\ntrait Foo: Sized { const N: Option<Self>; }\nimpl<'a> Foo for S<'a> { const N: Option<S<'static>> = None; }\n", Some((4, CONST)), Some((4, CONST))),
+        ("trait Foo<'x> { const N: &'x str = \"\"; }\nimpl<'a, 'b> Foo<'a> for &'a &'b () { const N: &'b str = \"\"; }\n", Some((2, CONST)), Some((2, CONST))),
+        ("trait Foo { const N: Option<&'static str>; }\nstruct X<'a>(&'a ());\nimpl<'a> Foo for X<'a> { const N: Option<&'a str> = None; }\n", Some((3, CONST)), Some((3, CONST))),
+        ("trait Foo: Sized { const N: Option<Self>; }\nstruct S(u8);\nimpl Foo for S { const N: Option<u8> = None; }\n", Some((3, E0326)), Some((3, E0326))),
+        ("trait Foo: Sized { const N: Self; }\nimpl Foo for u8 { const N: u16 = 0; }\n", Some((2, E0326)), Some((2, E0326))),
+    ]);
+}
+
+#[test]
+fn part137_impl_items_whose_lifetimes_fit_the_trait() {
+    // (the same comparisons where the impl's lifetimes fit: bounds the header declares (`'b: 'a`, `'a: 'static`), what
+    // the self type implies (`&'a &'b u8`, a struct's `&'a &'b` field), what the declaration's parameters imply with
+    // the self type for `Self` (`&'x Self`, `&'static Self`) or its where clauses (`Self: 'x`), the impl's own or
+    // elided lifetimes, a contravariant self type (`fn(&'a u8)`), a result outliving the self type (`Foo<'static>`),
+    // the self type written as `Self`; constants of a `'static` type for the trait's lifetime, or of a declared
+    // `'b: 'a`, or `S<'static>` for `Self` = `S<'a>`. As rustc 1.97)
+    part118_cases(&[
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b: 'a> Tr for Foo<'a, 'b> { fn foo(x: Foo<'a, 'a>) {} }\n", None, None),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(x: Foo<'_, '_>) {} }\nimpl<'a> Tr for &'a Foo<'a, 'a> { fn foo<'c>(x: &'c Foo<'c, 'c>) {} }\n", None, None),
+        ("struct Foo<'a, 'b> { x: &'a isize, y: &'b isize }\ntrait Tr: Sized { fn foo(&self) -> Self; fn bar(x: Self) -> Self { x } }\nimpl<'a, 'b> Tr for Foo<'a, 'b> {\n    fn foo(&self) -> Foo<'a, 'b> { loop {} }\n    fn bar(x: Self) -> Self { x }\n}\n", None, None),
+        ("struct Foo<'a, 'b> { x: &'a &'b isize }\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> { fn foo(x: Foo<'a, 'a>) {} }\nimpl<'a, 'b> Tr for &'a &'b u8 { fn foo(x: &'a &'a u8) {} }\n", None, None),
+        ("trait Tr: Sized { fn foo() -> Self; }\nimpl<'a> Tr for &'a u8 { fn foo() -> &'static u8 { &0 } }\n", None, None),
+        ("trait Tr: Sized { fn foo(&self) -> Option<Self>; fn bar(&self, x: Vec<Self>); fn baz(&self) -> (Self, u8); }\nstruct Foo<'a>(&'a u8);\nimpl<'a> Tr for Foo<'a> {\n    fn foo(&self) -> Option<Foo<'static>> { None }\n    fn bar(&self, x: Vec<Foo<'a>>) {}\n    fn baz(&self) -> (Foo<'static>, u8) { loop {} }\n}\n", None, None),
+        ("trait Tr: Sized { fn foo(x: Self) {} }\nstruct Foo<'a>(fn(&'a u8));\nimpl<'a> Tr for Foo<'a> { fn foo(x: Foo<'static>) {} }\nimpl<'a> Tr for &'a mut u8 { fn foo(x: &'a mut u8) {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr<'x>: Sized { fn foo(x: Self, y: &'x Self); }\nimpl<'a, 'b> Tr<'b> for Foo<'a> { fn foo(x: Foo<'b>, y: &'b Foo<'a>) {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: Self, y: &'static Self); }\nimpl<'a> Tr for Foo<'a> { fn foo(x: Foo<'static>, y: &'static Foo<'a>) {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr<'x>: Sized { fn foo(x: Self) where Self: 'x; }\nimpl<'a, 'b> Tr<'b> for Foo<'a> { fn foo(x: Foo<'b>) where Self: 'b {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a> Tr for Foo<'a> where 'a: 'static { fn foo(x: Foo<'static>) {} }\n", None, None),
+        ("struct Foo<'a, 'b>(&'a u8, &'b u8);\ntrait Tr: Sized { fn foo(x: Self) {} }\nimpl<'a, 'b> Tr for Foo<'a, 'b> where 'a: 'b, 'b: 'a { fn foo(x: Foo<'b, 'a>) {} }\n", None, None),
+        ("struct Foo<'a>(&'a u8);\ntrait Tr: Sized { fn foo(x: Self, f: fn(Self)) {} fn bar(&self) -> &Self; }\nimpl<'a> Tr for Foo<'a> {\n    fn foo(x: Foo<'a>, f: fn(Foo<'static>)) {}\n    fn bar(&self) -> &Foo<'a> { self }\n}\n", None, None),
+        ("trait Tr: Sized { fn foo(self, other: Self) -> bool; }\n#[derive(Clone, Copy)]\nstruct Foo<'a>(&'a u8);\nimpl<'a> Tr for Foo<'a> { fn foo(self, other: Foo<'_>) -> bool { true } }\n", None, None),
+        ("trait Tr<T>: Sized { fn foo(x: Self, t: T); }\nstruct Foo<'a>(&'a u8);\nimpl<'a, 'b> Tr<&'b &'a u8> for Foo<'a> { fn foo(x: Foo<'b>, t: &'b &'a u8) {} }\n", None, None),
+        ("trait Foo<'x> { const NAME: &'x str; }\nimpl<'a> Foo<'a> for () { const NAME: &'static str = \"unit\"; }\nimpl<'a, 'b: 'a> Foo<'a> for &'b () { const NAME: &'b str = \"unit\"; }\n", None, None),
+        ("trait Foo { const NAME: Self; }\nstruct S<'a>(&'a str);\nimpl<'a> Foo for S<'a> { const NAME: S<'static> = S(\"\"); }\n", None, None),
+        ("trait Foo<T> { const N: Option<T>; }\nimpl<'a> Foo<&'a u8> for () { const N: Option<&'static u8> = None; }\n", None, None),
+        ("trait Foo<'x> { const N: &'x str; }\nimpl Foo<'static> for () { const N: &'static str = \"\"; }\n", None, None),
+        ("struct S<'a>(&'a str);\ntrait Foo: Sized { const N: Option<Self>; }\nimpl<'a> Foo for S<'a> { const N: Option<Self> = None; }\n", None, None),
+    ]);
+}
