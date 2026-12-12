@@ -200,7 +200,18 @@ fn const_path<'a>(prog: &'a Program, qualifier: Option<&crate::parse::Ty>, path:
         Some(ty) => qualified_assoc_const(prog, ty, path),
         None => ident(path).and_then(|name| Some((*prog.const_index.get(name)?, name)))
             .or_else(|| prog.std_const(path).map(|id| (id, prog.consts[id as usize].name.as_str())))
-            .or_else(|| assoc_const(prog, path)),
+            .or_else(|| assoc_const(prog, path))
+            .or_else(|| {
+                if path.segs.len() < 2
+                    || !path.segs.iter().all(|segment| segment.args.is_empty() && segment.fn_args.is_none())
+                    || prog.strip_mods_p(&crate::program::PPath::of(path))?.segs.len() != 1
+                {
+                    return None;
+                }
+                let name = prog.module_const(path)?;
+                let (name, &id) = prog.const_index.get_key_value(&name)?;
+                Some((id, name.as_str()))
+            }),
     }
 }
 

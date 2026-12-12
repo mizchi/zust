@@ -4,7 +4,22 @@ struct Entry {
     weight: u16,
 }
 
-const ENTRIES: [Entry; 2] = [Entry { value: 9, weight: 6 }, Entry { value: 4, weight: 7 }];
+impl Entry {
+    const fn new(value: u16, weight: u16) -> Self {
+        Self { value, weight }
+    }
+}
+
+mod tables {
+    use super::Entry;
+
+    const fn entry(value: u16, weight: u16) -> Entry {
+        Entry::new(value, weight)
+    }
+
+    pub const ENTRIES: [Entry; 2] = [entry(9, 6), entry(4, 7)];
+}
+
 static STATIC_ENTRIES: [Entry; 1] = [Entry { value: 13, weight: 11 }];
 
 struct Descriptor {
@@ -15,7 +30,7 @@ struct Descriptor {
 
 impl Descriptor {
     const ORDER: [u8; 4] = [3, 1, 4, 2];
-    const READY: Self = Self { entries: &ENTRIES, order: &Self::ORDER, count: 286 };
+    const READY: Self = Self { entries: &self::tables::ENTRIES, order: &Self::ORDER, count: 286 };
     const STATIC: Self = Self { entries: &STATIC_ENTRIES, order: &Self::ORDER, count: 1 };
 }
 
