@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797064220816,
+  "lastUpdate": 1797064228353,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -453864,6 +453864,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2d4e16998f0084fc7a477dad66f81136074ab660"
         },
         "date": 1797063448884,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb2fd7ac584692bc332e69297c47a939a735a0ef",
+          "message": "zago check: leave out dependency bodies; fn keys hold their own item's macro spans (#1838)\n\n* zago check: leave out dependency bodies; fn keys hold their own item's macro spans\n\n- zago check of a workspace crate reads the bodies record its last build wrote\n  (session/bodies.rs) and leaves those dependency bodies out, as build_one does. A\n  diagnostic outside the crate's own lines checks it again with every body. Service:\n  prep 1.8 s -> 1.3 s.\n- A fn's cache key held the hash of the whole source's macro spans, whose offsets every\n  edit that changes a length before them moves: one edit of a crate's own code made\n  every fn miss in a crate with a dependency with spans (tokio, chrono). It now holds\n  the spans of the fn's own item, at offsets from its start, their expansions numbered\n  in order (MacroSpans::range_key). Service's check of an edit: 1408 of 2023 fns\n  checked -> 10 of 2002.\n\nrealworld service, an edit of the app: zago check 5.8 s -> 4.3 s, build 4.9 s -> 4.2 s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* fn keys: inlined bodies' macro spans too\n\nAn -O caller takes in the bodies of the user fns it inlines (two deep). The\nwhole-source span key covered their spans before; with the key cut to the\ncaller's own item, an inlined body's spans (an edition among them) left the\ncaller's key. Each inlined body's range key now goes in.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T17:12:17+09:00",
+          "tree_id": "6fad331e6bedc6c32dc32d287563507f610822b2",
+          "url": "https://github.com/mizchi/zust/commit/bb2fd7ac584692bc332e69297c47a939a735a0ef"
+        },
+        "date": 1797064227560,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
