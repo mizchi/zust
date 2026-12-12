@@ -3321,7 +3321,8 @@ impl Session {
                 hash.add(&crates);
                 hash.add(&imported_traits);
                 deferred_trait_import_key = Some(hash.finish());
-                prog.defer_trait_imports(src0, self.ctx.lib.as_deref(), &crates, &imported_traits);
+                let traits = imported_traits.into_iter().map(str::to_owned).collect();
+                prog.defer_trait_imports(src0, self.ctx.lib.as_deref(), &crates, traits);
             }
             if deferred_trait_import_key.is_some() || !prog.trait_import_scopes.is_empty() {
                 prog.trait_import_hoists.clone_from(&marks);
