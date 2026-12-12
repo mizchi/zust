@@ -4058,6 +4058,12 @@ impl Program {
         for summary in sums.iter() {
             let Some(trait_name) = &summary.trait_decl else { continue };
             p.trait_decls.insert(trait_name.clone());
+            // (before the layouts: a field's `dyn Foo<N>` of `Holder<3>` is written `Foo<3>` when its fields are laid out)
+            let consts: Vec<usize> = summary.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).enumerate()
+                .filter_map(|(i, (_, bounds))| declared_const_param(bounds).map(|_| i)).collect();
+            if !consts.is_empty() {
+                p.trait_const_params.insert(trait_name.clone(), consts);
+            }
             if let Some((_, supers)) = summary.trait_generics.iter().find(|(name, _)| name == "#supers") {
                 p.trait_supers.insert(trait_name.clone(), supers.clone());
             }
@@ -5313,11 +5319,6 @@ impl Program {
                 }
                 if !params.is_empty() {
                     p.trait_params.insert(tr.clone(), params);
-                }
-                let consts: Vec<usize> = sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).enumerate()
-                    .filter_map(|(i, (_, bounds))| declared_const_param(bounds).map(|_| i)).collect();
-                if !consts.is_empty() {
-                    p.trait_const_params.insert(tr.clone(), consts);
                 }
             }
         }
@@ -21038,9 +21039,9 @@ fn trait_argument_at(toks: &[crate::parse::Tok], k: usize) -> Option<(String, us
     let mut open: Vec<(usize, &str)> = vec![];
     for (j, t) in toks[..k].iter().enumerate() {
         match t.text.as_str() {
-            "<" | "(" | "[" => open.push((j, t.text.as_str())),
+            "<" | "(" | "[" | "{" => open.push((j, t.text.as_str())),
             ">" if j > 0 && toks[j - 1].text == "-" => {}
-            ">" | ")" | "]" => {
+            ">" | ")" | "]" | "}" => {
                 open.pop();
             }
             _ => {}
@@ -21067,9 +21068,9 @@ fn trait_argument_at(toks: &[crate::parse::Tok], k: usize) -> Option<(String, us
             }
         }
         match t {
-            "<" | "(" | "[" => depth += 1,
+            "<" | "(" | "[" | "{" => depth += 1,
             ">" if toks[j - 1].text == "-" => {}
-            ">" | ")" | "]" => depth = depth.saturating_sub(1),
+            ">" | ")" | "]" | "}" => depth = depth.saturating_sub(1),
             "," if depth == 0 => first = true,
             _ => {}
         }
