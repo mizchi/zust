@@ -1562,7 +1562,12 @@ impl Session {
                 !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             })
         });
-        let src0_toks = (self.ctx.map.inputs.is_empty() && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
+        // A single-file build keeps the module tree, so projected record literals can use the same privacy
+        // information as check. Workspace inputs can include dependency text and have separate source scopes.
+        let standalone_privacy = self.ctx.standalone_path && self.ctx.map.inputs.len() == 1
+            && modules && src0.contains("Self");
+        let src0_toks = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
+            && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
             .then(|| crate::lexer::tokenize(src0.as_bytes()));
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)

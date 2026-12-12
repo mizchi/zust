@@ -20,4 +20,7 @@ impl Make for Factory {
     }
 }
 
-fn main() {}
+fn main() {
+    let record = Factory::make();
+    assert_eq!(record.tag, 1);
+}
