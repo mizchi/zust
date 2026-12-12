@@ -1,0 +1,1 @@
+20:41: type mismatch in closure arguments: the closure takes `char` where the bound gives `u8` (E0631)
