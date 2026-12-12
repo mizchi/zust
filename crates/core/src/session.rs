@@ -1562,7 +1562,16 @@ impl Session {
                 !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             })
         });
-        let src0_toks = (self.ctx.map.inputs.is_empty() && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
+        // Projected record literals in a single-file build need the original module privacy.
+        // Search the expanded user source so that ordinary uses of Self as a type keep the fast path.
+        let standalone_privacy = self.ctx.standalone_path && self.ctx.map.inputs.len() == 1 && modules && {
+            let end = items[..user_src].last().map_or(0, |item| item.end);
+            src[..end].match_indices("Self").any(|(at, name)| {
+                crate::cfg::trim_trivia(&src[at + name.len()..end]).starts_with("::")
+            })
+        };
+        let src0_toks = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
+            && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
             .then(|| crate::lexer::tokenize(src0.as_bytes()));
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)
