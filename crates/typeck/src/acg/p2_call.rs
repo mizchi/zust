@@ -2201,7 +2201,8 @@ impl Cx<'_> {
         }
         let owns_box_method = |ty| self.prog.prim_method(ty, method).is_some_and(|id| {
             let sig = &self.prog.sigs[id as usize];
-            sig.has_self && matches!(sig.self_ty, Some(Ty::Box(_))) && self.self_fits(id, ty)
+            let Some(boxed @ Ty::Box(_)) = sig.self_ty else { return false };
+            sig.has_self && self.prog.refs_agree(boxed, ty, 0) && self.prog.impl_bounds_hold(id, ty)
         });
         let borrows_slice_mutably = |element| {
             Program::slice_mut_self(method) || self.prog.prim_method(Ty::Slice(element), method).is_some_and(|id| {

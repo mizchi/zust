@@ -35,6 +35,25 @@ impl Drop for Owned {
     }
 }
 
+trait Mark {}
+
+trait ReplaceFirst {
+    fn replace_first(&mut self);
+}
+
+impl<T: Mark> ReplaceFirst for Box<[T]> {
+    fn replace_first(&mut self) {}
+}
+
+impl ReplaceFirst for [u8] {
+    fn replace_first(&mut self) {
+        self[0] = 3;
+    }
+}
+
 fn main() {
     let _owned = Owned(vec![0u8, 1].into_boxed_slice());
+    let mut slice = vec![0u8].into_boxed_slice();
+    slice.replace_first();
+    println!("{}", slice[0]);
 }
