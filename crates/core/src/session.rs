@@ -83,7 +83,8 @@ pub struct Analysis {
     /// First-line character offsets of the user items in the original source.
     item_cols: Vec<u32>,
     pub prog: Program,
-    numeric_from_scope_key: Option<Key>,
+    trait_import_scope_key: Option<Key>,
+    cache_numeric_from_scopes: bool,
     must_use_key: Option<Key>,
     /// Bare variants whose resolution depends on an import, keyed by their resolved enum and layout.
     imported_variant_keys: FxMap<String, Key>,
@@ -4527,7 +4528,7 @@ impl Session {
                 }
             }
         }
-        let numeric_from_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()).then(|| {
+        let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
@@ -4543,7 +4544,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, numeric_from_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, cache_numeric_from_scopes: has_competing_numeric_from, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -13586,15 +13587,22 @@ impl Session {
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        let scalar_scopes = a.prog.has_scoped_scalar_methods();
+        let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
+            if let Some(key) = a.trait_import_scope_key && item < pf {
+                let source = &a.src[a.items[item].start..a.items[item].end];
+                if a.cache_numeric_from_scopes && source.contains("from")
+                    || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
+                {
+                    h.add(&key);
+                    h.add(&a.items[item].line);
+                    h.add(&a.item_cols.get(item));
+                }
+            }
+        };
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
-            if let Some(key) = a.numeric_from_scope_key && ii < pf
-                && a.src[a.items[ii].start..a.items[ii].end].contains("from")
-            {
-                h.add(&key);
-                h.add(&a.items[ii].line);
-                h.add(&a.item_cols.get(ii));
-            }
+            hash_lexical_imports(ii, h);
             if ii < pf && !a.prog.const_transmute_lints.is_empty() {
                 h.add(&a.prog.const_transmute_lints);
             }
@@ -13795,18 +13803,24 @@ impl Session {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
                     hash_variant_imports(r as usize, h);
+                    if scalar_scopes {
+                        hash_lexical_imports(ri as usize, h);
+                    }
                     if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri as usize) {
                         h.add(&mask);
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
+                                if scalar_scopes {
+                                    hash_lexical_imports(ri2 as usize, h);
+                                }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
                                     h.add(&mask);
                                 }
@@ -18026,13 +18040,13 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.numeric_from_scope_key.is_none() && a.must_use_key.is_none() {
+        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none() && a.must_use_key.is_none() {
             a.iface_fp
         } else {
             let mut h = KeyHasher::new();
             h.add(&a.iface_fp);
             h.add(&a.prog.const_transmute_lints);
-            h.add(&a.numeric_from_scope_key);
+            h.add(&a.trait_import_scope_key);
             h.add(&a.must_use_key);
             h.finish() as u64
         };
