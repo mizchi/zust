@@ -4607,6 +4607,19 @@ impl Cx<'_> {
                 }
             }
         }
+        // Built-in defaults also work as function values when the Default trait declaration is present.
+        if q.is_none() && let [owner, method] = p.segs.as_slice()
+            && owner.name == "Default" && method.name == "default" && owner.args.is_empty() && method.args.is_empty()
+            && self.lookup("Default").is_none()
+            && !self.prog.user_traits.contains("Default") && !self.prog.struct_index.contains_key("Default")
+            && !self.prog.aliases.contains_key("Default")
+            && let (Some(Ty::Fn(f)), Some(&id)) = (_expected, self.prog.index.get("__exr_default"))
+            && f.params.is_empty() && !self.prog.has_param(f.ret) && self.prog.implements(f.ret, "Default")
+            && let Ok(Expr::Path(None, path)) = crate::parse::parse_expr(&format!("__exr_default::<{}>", self.prog.tn(f.ret)))
+        {
+            let default = self.keep_expr(Expr::Path(None, path));
+            return self.fn_value(default, id, _expected);
+        }
         // (`Tr::f` of a trait's fn where a fn of known types is expected, `.map_err(ser::Error::custom)` (serde): Self
         // is what the expected fn's result and parameters make it, `<Fail as Error>::custom`)
         if q.is_none() {
@@ -4878,18 +4891,6 @@ impl Cx<'_> {
                 np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.fn_value(ne, id, _expected);
-            }
-        }
-        // (`Default::default` as a value of an expected `fn() -> R` (`get_or_insert_with(Default::default)`, taffy's
-        // layout.rs): R's, as `R::default` above)
-        if q.is_none() && matches!(segs.as_slice(), [d, m] if d == "Default" && m == "default") && p.segs.iter().all(|s| s.args.is_empty()) && self.lookup("Default").is_none() {
-            if let (Some(Ty::Fn(f)), Some(&id)) = (_expected, self.prog.index.get("__exr_default")) {
-                if f.params.is_empty() && !self.prog.has_param(f.ret) && self.prog.implements(f.ret, "Default") {
-                    if let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("__exr_default::<{}>", self.prog.tn(f.ret))) {
-                        let ne: &Expr = self.keep_expr(Expr::Path(None, np));
-                        return self.fn_value(ne, id, _expected);
-                    }
-                }
             }
         }
         // (`<S as Tr>::m` as a value: the impl's method, as for a call; asked only here, past every other reading)

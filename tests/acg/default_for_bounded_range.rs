@@ -33,5 +33,7 @@ struct Bounds {
 fn main() {
     let numeric = default_slot::<[Range<u64>; 2]>();
     let custom = Bounds::default().range;
+    let empty: Option<Vec<u32>> = None;
+    assert!(empty.unwrap_or_else(Default::default).is_empty());
     println!("{} {} {} {}", numeric.start, numeric.end, custom.start.0, custom.end.0);
 }
