@@ -3480,6 +3480,12 @@ impl Inf<'_> {
                 let xv = self.expr(x);
                 match self.parse_ty(t) {
                     Some(t) => {
+                        // An inferred slice cast and its operand have the same element type.
+                        if let Ty::Ref(mutable, Ty::Slice(Ty::Param(crate::program::HOLE))) = t {
+                            let element = self.elem_of(xv).unwrap_or_else(|| self.var());
+                            let slice = self.with(Shape::Slc(element));
+                            return self.with(Shape::Ref(mutable, slice));
+                        }
                         // (`r as *const _` (parking_lot_core's `ts.as_ref().map(|ts_ref| ts_ref as *const _)`, passed
                         // only to a variadic `syscall`): a pointer to what the uses say, or to the operand's pointee)
                         if let Ty::Ptr(m, Ty::Param(crate::program::HOLE)) = t {

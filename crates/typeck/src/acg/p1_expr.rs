@@ -2755,6 +2755,15 @@ impl Cx<'_> {
                 // (nll/closure-requirements/propagate-multiple-requirements.rs))
                 let to = match (to, expected) {
                     (Ty::Param(h), Some(e @ Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)))) if h == crate::program::HOLE => e,
+                    (Ty::Ref(mutable, Ty::Slice(Ty::Param(crate::program::HOLE))), _) => {
+                        // Later match arms or uses can determine an earlier `&[] as &[_]`.
+                        let inferred = self.lets.get(&(e as *const Expr as usize)).copied();
+                        if let Some(Ty::Ref(_, elem @ Ty::Slice(_))) = inferred.or(expected) {
+                            Ty::Ref(mutable, elem)
+                        } else {
+                            to
+                        }
+                    }
                     _ => to,
                 };
                 if matches!(to, Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_))) || matches!(to, Ty::Ref(_, inner) if inner.is_dst_struct()) {
