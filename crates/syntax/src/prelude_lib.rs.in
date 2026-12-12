@@ -4750,6 +4750,7 @@ pub fn __core_repeat<T: Clone>(v: T) -> __IterRepeat<T> {
     __IterRepeat { v: v }
 }
 pub type Repeat<T> = __IterRepeat<T>;
+#[derive(Clone)]
 pub struct __IterOnce<T> {
     v: Option<T>,
 }
@@ -4757,6 +4758,15 @@ impl<T> Iterator for __IterOnce<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
         self.v.take()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.v.is_some() as usize;
+        (len, Some(len))
+    }
+}
+impl<T> ExactSizeIterator for __IterOnce<T> {
+    fn len(&self) -> usize {
+        self.v.is_some() as usize
     }
 }
 pub fn __core_once<T>(v: T) -> __IterOnce<T> {
