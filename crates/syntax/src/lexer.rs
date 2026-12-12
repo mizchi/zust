@@ -6387,6 +6387,30 @@ pub fn trait_name_block_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>,
     trait_name_scopes_with(src, tokens, names, true)
 }
 
+pub const IO_TRAIT_NAMES: [&str; 4] = ["Read", "BufRead", "Write", "Seek"];
+
+/// Imports that may make a standard I/O trait visible. A glob from another
+/// module can re-export one, and a named import can use a re-export's alias.
+pub fn io_trait_import_scopes(src: &str) -> Vec<UseScope> {
+    let tokens = tokenize(src.as_bytes());
+    let text = |(_, lo, hi): (u8, usize, usize)| &src.as_bytes()[lo..hi];
+    let bit = |name: &[u8]| IO_TRAIT_NAMES.iter().position(|n| n.as_bytes() == name).map_or(0, |index| 1 << index);
+    let aliases: Vec<_> = tokens.windows(3).filter_map(|steps| {
+        let mask = bit(text(steps[0]));
+        let alias = text(steps[2]);
+        (mask != 0 && text(steps[1]) == b"as" && steps[2].0 == 0 && alias != b"_").then_some((alias, mask))
+    }).collect();
+    trait_import_scopes(src, Some(&tokens), |path, binding| {
+        let Some(name) = path.last() else { return 0 };
+        if binding == b"*" {
+            // A glob over an enum introduces variants instead of traits.
+            return if name.first().is_some_and(u8::is_ascii_uppercase) { 0 } else { 0b1111 };
+        }
+        aliases.iter().filter(|(alias, _)| *alias == name.as_slice())
+            .fold(bit(name), |mask, (_, alias_mask)| mask | alias_mask)
+    })
+}
+
 fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], blocks: bool) -> Vec<(u32, u32, u64)> {
     let s = src.as_bytes();
     let own;
@@ -6411,6 +6435,12 @@ fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, name
         }
         lens |= 1u64.checked_shl(n.len() as u32).unwrap_or(0);
     }
+    let name_bit = |t: &[u8]| {
+        if !first[t[0] as usize] || lens & 1u64.checked_shl(t.len() as u32).unwrap_or(0) == 0 {
+            return 0;
+        }
+        names.iter().take(63).position(|n| n.as_bytes() == t).map_or(0, |index| 1 << index)
+    };
     // (the open modules: scope, brace depth inside it)
     let mut stack: Vec<(usize, i32)> = vec![];
     // (blocks: the open item's braces at a module's top level, its scope and brace depth inside it; the module scope
@@ -6444,22 +6474,25 @@ fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, name
             if t == b"use" && !is_sym(k + 1, b'<') {
                 let end = (k + 1..toks.len()).find(|&e| is_sym(e, b';')).unwrap_or(toks.len());
                 for g in k + 1..end {
-                    if !is_sym(g, b'*') {
-                        continue;
-                    }
-                    // (the path segment before the glob's `::`)
-                    let seg = (k + 1..g).rev().find(|&p| toks[p].0 == 0).map(text);
-                    if !seg.is_some_and(|w| w.first().is_some_and(u8::is_ascii_uppercase)) {
-                        out[scope].2 |= 1 << 63;
+                    if toks[g].0 == 0 {
+                        out[scope].2 |= name_bit(text(g));
+                    } else if is_sym(g, b'*') {
+                        // (the path segment before the glob's `::`)
+                        let seg = (k + 1..g).rev().find(|&p| toks[p].0 == 0).map(text);
+                        if !seg.is_some_and(|w| w.first().is_some_and(u8::is_ascii_uppercase)) {
+                            out[scope].2 |= 1 << 63;
+                        }
                     }
                 }
+                // Braces in a grouped import belong to this scope.
+                if top && nest == 0 && end < toks.len() {
+                    boundary = line_of(end);
+                    item_line = None;
+                }
+                k = end + 1;
+                continue;
             }
-            if first[t[0] as usize]
-                && lens & 1u64.checked_shl(t.len() as u32).unwrap_or(0) != 0
-                && let Some(i) = names.iter().take(63).position(|n| n.as_bytes() == t)
-            {
-                out[scope].2 |= 1 << i;
-            }
+            out[scope].2 |= name_bit(t);
         } else if is_sym(k, b'{') {
             depth += 1;
             // (a macro's braces, what it expands to may be at the module's top level; an item that starts on the

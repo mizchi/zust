@@ -1287,6 +1287,7 @@ pub struct Program {
     /// The blanket extension traits a trait object receiver may use, by their own names, and their item scopes
     /// (lexer::trait_name_block_scopes) per 63 of them
     dyn_blanket_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<Vec<(u32, u32, u64)>>)>,
+    io_trait_scopes: Option<OnceLock<Vec<crate::lexer::UseScope>>>,
     /// The same of the traits a `()` receiver's method call may use (unit_traits), for unit_trait_hidden
     pub unit_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// When the program implements a trait for `()`: the traits declared at the top level of its root
@@ -2978,6 +2979,10 @@ impl Program {
         if line == 0 || line > self.own_last_line {
             return false;
         }
+        self.blanket_trait_hidden_at(tr, line)
+    }
+
+    fn blanket_trait_hidden_at(&self, tr: &str, line: u32) -> bool {
         let (names, chunks) = self.dyn_blanket_trait_scopes.get_or_init(|| {
             let mut out: Vec<_> = self.blanket.values().chain(self.blanket_all.values().flatten())
                 .filter_map(|&id| {
@@ -3498,6 +3503,7 @@ impl Program {
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             dyn_blanket_trait_scopes: Default::default(),
+            io_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
             unit_traits: vec![],
             item_lines: vec![],
@@ -9409,7 +9415,7 @@ impl Program {
 
     /// The source origin (line base, first column) of fn id's item, for inference outside its compilation.
     pub fn trait_import_origin(&self, id: u32) -> Option<(u32, u32)> {
-        if !self.has_scoped_scalar_methods() {
+        if !self.has_scoped_scalar_methods() && self.io_trait_scopes.is_none() {
             return None;
         }
         let item = self.item_of.get(id as usize).copied().flatten()? as usize;
@@ -19697,6 +19703,16 @@ impl Program {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
     }
 
+    /// The standard Rc or Arc base and pointee of a receiver.
+    pub fn rc_receiver(&self, ty: Ty) -> Option<(u32, Ty)> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        if !self.is_prelude_rc(base) {
+            return None;
+        }
+        self.structs[id as usize].args.first().copied().map(|inner| (base, inner))
+    }
+
     /// Whether sid's type has a `deref` method, as `method(sid, "deref").is_some()` without building the key
     pub fn has_deref(&self, sid: u32) -> bool {
         let set = self.deref_types.get_or_init(|| self.index.keys().filter_map(|k| k.strip_suffix("::deref")).map(str::to_string).collect());
@@ -19925,6 +19941,65 @@ impl Program {
         let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self && accessible(c)
             && (!hidden_inherent || !out_of_scope(c) && !std_op(c)));
         with_self().filter(|&c| fits(c)).min_by_key(|&c| rank(c)).or_else(|| with_self().min_by_key(|&c| rank(c)))
+    }
+
+    /// Keep source origins only when a blanket method can compete with an I/O method.
+    pub fn enable_scoped_io_methods(&mut self) -> bool {
+        let enabled = !self.blanket.is_empty() && crate::lexer::IO_TRAIT_NAMES.iter()
+            .filter_map(|name| self.traits.get(*name)).flatten()
+            .any(|&id| self.blanket.contains_key(Self::method_name(&self.names[id as usize])));
+        self.io_trait_scopes = enabled.then(OnceLock::new);
+        enabled
+    }
+
+    #[inline]
+    pub fn has_scoped_io_methods(&self) -> bool {
+        self.io_trait_scopes.is_some()
+    }
+
+    #[inline]
+    pub fn has_scoped_io_method(&self, name: &str) -> bool {
+        self.has_scoped_io_methods() && self.blanket.contains_key(name)
+    }
+
+    pub fn may_call_scoped_io_method(&self, source: &str) -> bool {
+        crate::lexer::IO_TRAIT_NAMES.iter().filter_map(|name| self.traits.get(*name)).flatten().any(|&id| {
+            let name = Self::method_name(&self.names[id as usize]);
+            self.blanket.contains_key(name) && source.contains(name)
+        })
+    }
+
+    /// A visible blanket method can take the receiver when a concrete I/O impl
+    /// was loaded for a different scope.
+    #[cold]
+    pub fn scoped_io_blanket_method(&self, sid: u32, name: &str, own: u32, position: (u32, u32)) -> Option<u32> {
+        let scopes = self.io_trait_scopes.as_ref()?;
+        let own_sig = &self.sigs[own as usize];
+        let trait_name = own_sig.impl_trait.as_deref()?;
+        let index = crate::lexer::IO_TRAIT_NAMES.iter().position(|&io| io == trait_name)?;
+        let item = self.item_of[own as usize]?;
+        if item < self.prelude_from || position.0 == 0 || position.0 > self.own_last_line {
+            return None;
+        }
+        let blanket = self.blanket_method(name)?;
+        let sig = &self.sigs[blanket as usize];
+        // Both candidates take the same receiver adjustment. Preserve the usual
+        // ranking for other receiver shapes and for concrete overload groups.
+        if !matches!((sig.params.first(), own_sig.params.first()),
+            (Some(Ty::Ref(a, Ty::Param(_))), Some(Ty::Ref(b, _))) if a == b)
+            || self.overloads.get(&self.names[own as usize]).is_some_and(|group| group.iter().any(|&id| {
+                id != own && self.sigs[id as usize].has_self
+            }))
+        {
+            return None;
+        }
+        let scopes = scopes.get_or_init(|| crate::lexer::io_trait_import_scopes(&self.own_src));
+        let &(_, _, bits) = scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)?;
+        if bits & 1 << index != 0 {
+            return None;
+        }
+        let extension = sig.trait_of.as_deref().or(sig.impl_trait.as_deref())?;
+        (!self.blanket_trait_hidden_at(extension, position.0) && self.blanket_applies(blanket, Ty::Struct(sid))).then_some(blanket)
     }
 
     /// The kind and name of the type when its field is private at the access site.
