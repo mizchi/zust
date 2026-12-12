@@ -5999,10 +5999,12 @@ impl Program {
             // (and those one of whose traits has an impl for a type parameter or for a reference: a value of a type
             // parameter may meet the bound by one, where the lookup by the instance's type finds another's)
             p.multi_blanket_methods = declaring.iter().filter(|(_, trs)| trs.iter().any(|tr| p.blanket_traits.contains(*tr) || p.ref_impls_trait(tr))).map(|(n, _)| n.to_string()).collect();
+            let scalar_traits: FxSet<&str> = p.prim_impls.iter()
+                .filter(|(t, tr)| scalar_extension_receiver(*t) && p.user_traits.contains(tr))
+                .map(|(_, tr)| tr.as_str())
+                .collect();
             let mut amb: FxMap<String, Vec<Ty>> = FxMap::default();
             for (n, trs) in &declaring {
-                let check_scalar = p.blanket.contains_key(*n) && trs.iter().any(|tr| p.user_traits.contains(*tr) && p.blanket_traits.contains(*tr));
-                let mut scalar = false;
                 let mut seen: FxMap<Ty, u32> = FxMap::default();
                 for (b, tr) in &p.impls {
                     if trs.contains(&tr.as_str()) {
@@ -6012,10 +6014,14 @@ impl Program {
                 for (t, tr) in &p.prim_impls {
                     if trs.contains(&tr.as_str()) {
                         *seen.entry(*t).or_default() += 1;
-                        scalar |= check_scalar && scalar_extension_receiver(*t) && p.user_traits.contains(tr);
                     }
                 }
-                if scalar && !p.builtin_named(n) {
+                if !scalar_traits.is_empty()
+                    && trs.iter().any(|tr| scalar_traits.contains(tr))
+                    && p.blanket.contains_key(*n)
+                    && trs.iter().any(|tr| p.blanket_traits.contains(*tr) && p.user_traits.contains(*tr))
+                    && !p.builtin_named(n)
+                {
                     let mut methods = Vec::new();
                     for &tr in trs {
                         if !p.user_traits.contains(tr) || methods.iter().any(|(name, _)| name == tr) {
@@ -8612,6 +8618,14 @@ impl Program {
 
     pub fn scalar_extension_traits(&self) -> impl Iterator<Item = &str> {
         self.scalar_extension_methods.values().flatten().map(|(name, _)| name.as_str())
+    }
+
+    pub fn has_scoped_scalar_methods(&self) -> bool {
+        !self.trait_import_scopes.is_empty() && !self.scalar_extension_methods.is_empty()
+    }
+
+    pub fn may_call_scoped_scalar_method(&self, source: &str) -> bool {
+        self.scalar_extension_methods.keys().any(|method| source.contains(method.as_str()))
     }
 
     pub fn has_scoped_scalar_method(&self, method: &str) -> bool {
