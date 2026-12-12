@@ -9680,6 +9680,27 @@ fn rest_patterns_are_checked_in_their_enclosing_pattern() {
 }
 
 #[test]
+fn a_slice_as_ref_uses_the_expected_user_type() {
+    let source = r#"
+#[repr(transparent)]
+struct Bytes([u8]);
+
+impl AsRef<Bytes> for [u8] {
+    fn as_ref(&self) -> &Bytes { unsafe { std::mem::transmute(self) } }
+}
+
+fn convert(slice: &[u8]) -> &Bytes { slice.as_ref() }
+
+fn identity(slice: &[u8]) -> &[u8] { slice.as_ref() }
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn opaque_deref_targets_constrain_inference_and_report_mismatches() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let prefix = "use std::ops::Deref;\n";
