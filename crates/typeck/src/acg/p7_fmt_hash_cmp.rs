@@ -856,7 +856,7 @@ impl Cx<'_> {
             };
             let call = self.keep_expr(mcall(dest.clone(), "write_fmt", vec![path_expr("__exr_write_args")]));
             self.explicit_traits.insert(call as *const Expr as usize, trait_name.into());
-            let result = self.dyn_method_call_on(value, object, call, Some(ty), None, None);
+            let result = self.dyn_method_call_on(value, object, call, Some(ty), None, None, None);
             self.scopes.pop();
             return result;
         }

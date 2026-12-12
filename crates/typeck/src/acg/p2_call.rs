@@ -3933,11 +3933,12 @@ impl Cx<'_> {
                     if matches!(t, Ty::Ptr(..)) && self.unsafe_ok == 0 && sp.start.line != 0 {
                         return err(sp.start, "dereference of raw pointer is unsafe and requires unsafe block (E0133)");
                     }
+                    let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |frame| frame.len()));
                     if let (Some(v), vt) = self.expr(inner, None)? {
                         // (a copy of the pair: an argument that reassigns the pointer must not change the receiver)
                         let tmp = self.temp(vt);
                         self.copy(tmp, v, vt);
-                        return self.dyn_method_call_on(tmp, tr, e, Some(vt), None, expected);
+                        return self.dyn_method_call_on(tmp, tr, e, Some(vt), None, expected, Some(recv_mark));
                     }
                 }
             }
@@ -4175,7 +4176,7 @@ impl Cx<'_> {
                 let source = self.addr_plus(address, offset);
                 let fat = self.temp(receiver);
                 self.copy(fat, source, receiver);
-                return self.dyn_method_call_on(fat, object, e, Some(receiver), recv_temp, expected);
+                return self.dyn_method_call_on(fat, object, e, Some(receiver), recv_temp, expected, Some(recv_mark));
             }
         }
         let name = method.to_string();
@@ -4320,12 +4321,12 @@ impl Cx<'_> {
                     Place::Mem(a, o, Ty::Struct(sid)) => break (a, o, sid),
                     Place::Mem(a, o, rt @ (Ty::Ref(_, Ty::Dyn(tr)) | Ty::Box(Ty::Dyn(tr)))) => {
                         let fat = self.addr_plus(a, o);
-                        return self.dyn_method_call_on(fat, tr, e, Some(rt), recv_temp, expected);
+                        return self.dyn_method_call_on(fat, tr, e, Some(rt), recv_temp, expected, Some(recv_mark));
                     }
                     // (a `dyn Tr` place (the tail of a struct, `x.inner.get()`): its place is its pair)
                     Place::Mem(a, o, t @ Ty::Dyn(tr)) => {
                         let fat = self.addr_plus(a, o);
-                        return self.dyn_method_call_on(fat, tr, e, Some(Ty::Ref(true, intern(t))), None, expected);
+                        return self.dyn_method_call_on(fat, tr, e, Some(Ty::Ref(true, intern(t))), None, expected, Some(recv_mark));
                     }
                     // (a reference to a struct with an unsized tail: the place of its pair, as struct_base takes it)
                     Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) if i.is_dst_struct() => {
@@ -7589,7 +7590,7 @@ impl Cx<'_> {
 
     /// A receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until the
     /// call (bk_call_temps_end of the result), not in the result
-    fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, referent: bool) -> Option<usize> {
+    pub(crate) fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, referent: bool) -> Option<usize> {
         let apart_t0 = self.bk.call_temps.len();
         // (a `&self` / `&mut self` method whose result names no lifetime, tokio oneshot's `inner.poll_recv(cx)` of
         // `fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>>`: the receiver's loans are held
@@ -15048,11 +15049,13 @@ impl Cx<'_> {
     }
 
     /// A concrete result whose written references are all independent of local loans.
-    fn static_result(&self, sig: &crate::program::FnSig) -> bool {
+    pub(crate) fn static_result(&self, sig: &crate::program::FnSig) -> bool {
         let Some(regions) = &sig.regions else { return false };
         let Some(slots) = regions.slots.get(sig.params.len()) else { return false };
-        if !slots.contains(&crate::types::R_STATIC) || sig.ret_from & crate::types::OPAQUE_FROM != 0
-            || self.prog.has_param(sig.ret)
+        let default_object = slots.contains(&crate::types::R_DYN_DEFAULT);
+        if !slots.contains(&crate::types::R_STATIC) && !default_object
+            || sig.ret_from & crate::types::OPAQUE_FROM != 0 || self.prog.has_param(sig.ret)
+            || default_object && (slots.contains(&crate::types::R_DYN_ARGS) || !self.has_plain_object_defaults(sig.ret, 0))
         {
             return false;
         }
@@ -15060,6 +15063,27 @@ impl Cx<'_> {
         let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
         state.instantiate(self.prog, sig.ret, Some(slots), &named, &[], &mut regionck::RgSt::var)
             .is_some_and(|result| !result.is_empty() && result.iter().all(|&region| region == regionck::STATIC))
+    }
+
+    fn has_plain_object_defaults(&self, ty: Ty, depth: usize) -> bool {
+        if depth == 16 {
+            return false;
+        }
+        match ty {
+            Ty::Dyn(object) => {
+                let (name, _, _) = crate::types::dyn_autos(object);
+                // A trait's lifetime arguments or bounds can provide the
+                // default. Instantiating the owner alone cannot prove these.
+                !name.contains(['<', '('])
+                    && !self.prog.trait_lt_supers.get(name).is_some_and(|(lifetimes, _)| !lifetimes.is_empty())
+                    && !self.prog.trait_self_outlives.get(name).is_some_and(|bounds| bounds.iter().any(|bound| bound != "static"))
+            }
+            Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner) | Ty::Array(inner, _) | Ty::Slice(inner) => {
+                self.has_plain_object_defaults(*inner, depth + 1)
+            }
+            Ty::Struct(id) => self.prog.structs[id as usize].args.iter().all(|&arg| self.has_plain_object_defaults(arg, depth + 1)),
+            _ => true,
+        }
     }
 }
 
