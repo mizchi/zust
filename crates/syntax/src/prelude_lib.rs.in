@@ -19934,8 +19934,8 @@ pub trait IntoIterator {
 // (宣言の引数の型は使わない。メソッドがないと trait ごと選ばれないので 1 つ置く)
 // (declared only for a program's own impls of them, as the operator traits: the compiler gives `x.into()`,
 // `s.as_ref()`, `b.borrow()` and `collect()` their meaning for the std types itself)
-pub trait AsRef {
-    fn as_ref(&self) -> &Self;
+pub trait AsRef<T: ?Sized> {
+    fn as_ref(&self) -> &T;
 }
 impl AsRef<str> for String {
     fn as_ref(&self) -> &str {
