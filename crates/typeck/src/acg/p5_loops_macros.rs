@@ -29,11 +29,122 @@ pub(super) enum AsmEffect {
     LockedNot(clif::Type),
     ScalarSqrt(Ty),
     ScalarFma(Ty),
+    LinuxSyscall { registers: Vec<usize>, output: Option<Box<Expr>> },
     ConditionalMove {
         nonzero: bool,
         comparison_bits: Option<u32>,
         move_bits: u32,
     },
+}
+
+fn parse_linux_syscall(
+    parts: &[String], source: &str, mut offset: usize, base: crate::parse::Pos,
+) -> Option<(AsmEffect, Vec<AsmOperand>)> {
+    const REGISTERS: &[&str] = &["\"rax\"", "\"rdi\"", "\"rsi\"", "\"rdx\"", "\"r10\"", "\"r8\"", "\"r9\""];
+    const NOSTACK: u8 = 1;
+    const PRESERVES_FLAGS: u8 = 2;
+    const READONLY: u8 = 4;
+    const NORETURN: u8 = 8;
+    let [instruction, parts @ ..] = parts else { return None };
+    offset += instruction.len() + 1;
+    let (ud2, parts) = match parts.split_first() {
+        Some((trap, rest)) if trap.trim() == "\"ud2\"" => {
+            offset += trap.len() + 1;
+            (true, rest)
+        }
+        _ => (false, parts),
+    };
+    let mut registers = Vec::new();
+    let mut operands = Vec::new();
+    let mut output = None;
+    let mut clobbers = 0u8;
+    let mut options = 0u8;
+    for (index, part) in parts.iter().enumerate() {
+        let start = offset;
+        offset += part.len() + 1;
+        if part.trim().is_empty() && index + 1 == parts.len() {
+            break;
+        }
+        let tokens = tokenize(part).ok()?;
+        let [direction, open, inner @ .., last] = tokens.as_slice() else { return None };
+        if open.text != "(" {
+            return None;
+        }
+        if direction.text == "options" {
+            if last.text != ")" {
+                return None;
+            }
+            for entry in inner.chunks(2) {
+                let bit = match entry[0].text.as_str() {
+                    "nostack" => NOSTACK,
+                    "preserves_flags" => PRESERVES_FLAGS,
+                    "readonly" => READONLY,
+                    "noreturn" => NORETURN,
+                    _ => return None,
+                };
+                if options & bit != 0 || entry.get(1).is_some_and(|t| t.text != ",") {
+                    return None;
+                }
+                options |= bit;
+            }
+            continue;
+        }
+        let [register, close, tail @ ..] = inner else { return None };
+        if close.text != ")" {
+            return None;
+        }
+        let register = register.text.as_str();
+        if matches!(direction.text.as_str(), "out" | "lateout") {
+            let bit = match register {
+                "\"rcx\"" => 1,
+                "\"r11\"" => 2,
+                _ => return None,
+            };
+            if !tail.is_empty() || last.text != "_" || clobbers & bit != 0 {
+                return None;
+            }
+            clobbers |= bit;
+            continue;
+        }
+        let slot = REGISTERS.iter().position(|&name| name == register)?;
+        if registers.contains(&slot) {
+            return None;
+        }
+        let read = |from: usize, to: usize| {
+            let pos = crate::parse::pos_at(source, start + from, base);
+            crate::parse::parse_expr_at(&part[from..to], pos).ok()
+        };
+        let expr_start = tail.first().unwrap_or(last).lo as usize;
+        let value = match direction.text.as_str() {
+            "in" if slot != 0 || ud2 => read(expr_start, part.len())?,
+            "inout" | "inlateout" if slot == 0 && !ud2 => {
+                let mut depth = 0i32;
+                let arrow = tail.windows(2).position(|t| {
+                    match t[0].kind {
+                        TokKind::Open => depth += 1,
+                        TokKind::Close => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0 && t[0].text == "=" && t[1].text == ">"
+                })?;
+                let out_start = tail.get(arrow + 2).unwrap_or(last).lo as usize;
+                output = Some(Box::new(read(out_start, part.len())?));
+                read(expr_start, tail[arrow].lo as usize)?
+            }
+            _ => return None,
+        };
+        registers.push(slot);
+        operands.push(AsmOperand {
+            name: None, inout: false, discard: false, byte_register: false, xmm_register: false, value,
+        });
+    }
+    if !registers.contains(&0) || options & NOSTACK == 0 || (options & NORETURN != 0) != ud2
+        || ud2 && (clobbers != 0 || options & (PRESERVES_FLAGS | READONLY) != 0)
+        || !ud2 && (clobbers != 3 || output.is_none())
+    {
+        return None;
+    }
+    Some((AsmEffect::LinuxSyscall { registers, output }, operands))
 }
 
 /// The type of an x86 `lock not` memory operand addressed by the macro's only register.
@@ -202,6 +313,9 @@ fn asm_comment(template: &str) -> bool {
 pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, Vec<AsmOperand>)> {
     let inner = strip_delims(g)?;
     let parts = split_top(inner, ",")?;
+    if parts.first().is_some_and(|template| template.trim() == "\"syscall\"") {
+        return parse_linux_syscall(&parts, g, g.find(inner)?, base);
+    }
     let mut templates = vec![];
     let mut operands: Vec<AsmOperand> = vec![];
     let mut options = vec![];
@@ -2356,6 +2470,9 @@ impl Cx<'_> {
                     let place = if self.const_fn { "constant functions" } else { "constant initializers" };
                     return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
                 }
+                if let AsmEffect::LinuxSyscall { registers, output } = effect {
+                    return self.linux_syscall_asm(registers, operands, output);
+                }
                 if let AsmEffect::LockedNot(width) = effect {
                     if self.prog.target != crate::target::Target::X86_64Linux {
                         return err(self.mstart, "`lock not` inline assembly requires x86-64");
@@ -2481,6 +2598,59 @@ impl Cx<'_> {
             }
             _ => err(SP, format!("macro `{name}!` is not supported")),
         }
+    }
+
+    fn linux_syscall_asm(&mut self, registers: Vec<usize>, operands: Vec<AsmOperand>, output: Option<Box<Expr>>) -> R<V> {
+        if self.prog.target != crate::target::Target::X86_64Linux {
+            return err(self.mstart, "syscall inline assembly requires x86-64 Linux");
+        }
+        let register_type = |ty: Ty| match ty {
+            Ty::Ptr(_, inner) if !inner.is_fat() => Some(PTR),
+            ty if ty.is_int() && (16..=64).contains(&ty.bits()) => clif_ty(ty),
+            _ => None,
+        };
+        let zero = self.b.ins().iconst(PTR, 0);
+        let mut args = [zero; 7];
+        for (slot, operand) in registers.into_iter().zip(operands) {
+            let e: &Expr = self.keep_expr(operand.value);
+            let (value, ty) = self.expr(e, None)?;
+            if ty == Ty::Never {
+                return Ok((None, Ty::Never));
+            }
+            let (Some(value), Some(reg_type)) = (value, register_type(ty)) else {
+                return err(expr_start(e), format!("cannot use type {} as a syscall register", self.prog.tn(ty)));
+            };
+            args[slot] = if reg_type == PTR { value } else { self.b.ins().uextend(PTR, value) };
+        }
+        let function = self.b.import_function("__exr_x86_linux_syscall", vec![PTR]);
+        let call = self.b.ins().call(function, &args);
+        let Some(output) = output else {
+            // A noreturn asm block traps if the kernel returns to its ud2.
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+            return Ok((None, Ty::Never));
+        };
+        let result = self.b.inst_results(call)[0];
+        let e: &Expr = self.keep_expr(*output);
+        if !is_place_expr(e) || self.const_of(e).is_some_and(|id| self.prog.consts[id as usize].stat.is_none()) {
+            return err(expr_start(e), "invalid asm output");
+        }
+        if let Some(message) = self.immutable_static(e) {
+            return err(expr_start(e), message);
+        }
+        self.bk.place_depth += 1;
+        let mutable = std::mem::replace(&mut self.bk.place_mut, true);
+        let place = self.place(e);
+        self.bk.place_mut = mutable;
+        self.bk.place_depth -= 1;
+        let place = place?;
+        let ty = place.ty();
+        let Some(reg_type) = register_type(ty) else {
+            return err(expr_start(e), format!("cannot use type {} as a syscall output", self.prog.tn(ty)));
+        };
+        let result = if reg_type == PTR { result } else { self.b.ins().ireduce(reg_type, result) };
+        self.bk_assign(e, &[]);
+        self.write(place, Some(result));
+        Ok((None, Ty::Unit))
     }
 
     /// Index check: out of range, panics with `index out of bounds: the len is L but the index is I`.
