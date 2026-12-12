@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797080809854,
+  "lastUpdate": 1797080818236,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -283564,6 +283564,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 277.949,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a7c05774904824a4a355ff5cabc74f6d582a7ef7",
+          "message": "Evaluate const record methods with arguments (#1790)\n\n* Evaluate const record methods with arguments\n\n* Use the written alias for inferred const constructor arguments\n\n* Carry const constructor result types into receiver probing\n\n* Preserve const builder evaluation before record methods\n\n* Bind record method results and bool/char arguments in const record methods\n\n- A local initialized by a record method call is kept as a record, so it\n  can be the receiver of a later record method.\n- bool and char parameters of a const record method are bound as their\n  scalar kinds instead of being rejected.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T21:54:51+09:00",
+          "tree_id": "38819d425e75bcb48e419541d3e59e35d5d5e3d5",
+          "url": "https://github.com/mizchi/zust/commit/a7c05774904824a4a355ff5cabc74f6d582a7ef7"
+        },
+        "date": 1797080817056,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.666,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.319,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.335,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 34.398,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.01,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.823,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.584,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 416.459,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 278.418,
             "unit": "MiB"
           }
         ]
