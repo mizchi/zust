@@ -898,12 +898,19 @@ pub struct Program {
     pub path_params: FxMap<u32, Vec<usize>>,
     pub path_returns: FxSet<u32>,
     pub os_string_push: Option<u32>,
+    pub os_string_into_vec: Option<u32>,
+    pub os_string_receivers: FxSet<u32>,
+    pub os_string_ext_scopes: Vec<crate::lexer::UseScope>,
+    pub os_string_ext_hoists: Vec<(usize, usize)>,
+    pub os_string_ext_item_cols: Vec<u32>,
     pub os_text_returns: FxMap<u32, OsText>,
     std_os_string_alias: bool,
     std_os_str_alias: bool,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
+    /// Impl headers for trait methods whose borrowed string-like Self may share the str representation.
+    pub str_ref_impl_headers: FxMap<u32, u32>,
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
@@ -1216,6 +1223,9 @@ pub struct Program {
     /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
     /// (method_named_traits), for self_method_at
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the traits whose impl gives a type a method taking `self: Pin<..>` (pin_named_traits), for
+    /// arbitrary_receiver_method
+    pub pin_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -2130,22 +2140,35 @@ impl Insts {
                 // impls it does not know (the solver answers those))
                 // (`Self` in the bound of an inherent impl's method, `fn contains<T: Into<Self>>(self, other: T)` (tokio's
                 // Ready): the impl's type, which no parameter's name says)
-                let self_tr: Option<String> = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
-                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0)).map(|st| {
-                        let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
-                        let mut out = String::new();
-                        let mut rest = tr.as_str();
-                        while let Some(k) = rest.find("Self") {
-                            let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
-                            out.push_str(&rest[..k]);
-                            out.push_str(if whole { &name } else { "Self" });
-                            rest = &rest[k + 4..];
-                        }
-                        out + rest
-                    })
+                let bound_self = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
+                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0))
                 } else {
                     None
                 };
+                // Keep Self typed while solving Fn(Self::Token). Inserting a slice's spelling
+                // into the bound would produce a path like `&[u8]::Token`.
+                let callable = bound_self.and_then(|st| {
+                    let (kind, inputs, output) = parse_fn_bound(tr)?;
+                    let resolve = |syn: &TySyn| {
+                        let ty = prog.resolve_bound_g(syn, &gn, Some(st)).ok()?;
+                        let ty = prog.subst(ty, &args);
+                        (!prog.has_param(ty) && !prog.mentions_assoc(ty)).then(|| prog.tn(ty))
+                    };
+                    let inputs = inputs.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+                    Some(format!("{kind}({}) -> {}", inputs.join(", "), resolve(&output)?))
+                });
+                let self_tr = callable.or_else(|| bound_self.map(|st| {
+                    let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
+                    let mut out = String::new();
+                    let mut rest = tr.as_str();
+                    while let Some(k) = rest.find("Self") {
+                        let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
+                        out.push_str(&rest[..k]);
+                        out.push_str(if whole { &name } else { "Self" });
+                        rest = &rest[k + 4..];
+                    }
+                    out + rest
+                }));
                 let tr: &String = self_tr.as_ref().unwrap_or(tr);
                 let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
@@ -2642,6 +2665,26 @@ impl Program {
         }).unwrap_or(self.fmt_imports)
     }
 
+    pub(crate) fn os_string_ext_at(&self, root: u32, position: crate::parse::Pos) -> bool {
+        let Some(item) = self.item_of[root as usize] else { return false };
+        let Some(&first) = self.item_lines.get(item as usize) else { return false };
+        let line = first + position.line.saturating_sub(1);
+        let line = crate::prep::hoisted_at(&self.os_string_ext_hoists, line as usize)
+            .map_or(line, |original| original as u32);
+        let first_col = if position.line == 1 {
+            self.os_string_ext_item_cols.get(item as usize).copied().unwrap_or_default()
+        } else {
+            0
+        };
+        let position = (line, first_col + position.col);
+        self.os_string_ext_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position < hi)
+            .is_some_and(|&(_, _, visible)| visible != 0)
+    }
+
+    pub(crate) fn track_os_text(&self) -> bool {
+        self.os_string_push.is_some() || self.os_string_into_vec.is_some()
+    }
+
     pub fn denies_future_collision_at(&self, position: (u32, u32)) -> bool {
         let mut deny = false;
         for &(start, end, level) in &self.future_collision_lints {
@@ -2757,6 +2800,25 @@ impl Program {
                 if declared.contains(short) && !out.iter().any(|o| o == short) {
                     out.push(short.to_string());
                 }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The traits of the program, by their own names, whose impl gives a type a method taking `self: Pin<..>`, with
+    /// or without an inherent method of the name beside it (two traits' `poll(self: Pin<&mut Self>)` for one type, of
+    /// which the call's module imports one)
+    fn pin_named_traits(&self) -> Vec<String> {
+        let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+        let mut out: Vec<String> = vec![];
+        for &c in self.overloads.values().flatten() {
+            let sig = &self.sigs[c as usize];
+            let Some(tr) = sig.impl_trait.as_deref().filter(|_| sig.has_self) else { continue };
+            let Some(&Ty::Struct(s)) = sig.params.first() else { continue };
+            let short = trait_short_name(tr);
+            if self.structs[self.base_of(s) as usize].name == "Pin" && declared.contains(short) && !out.iter().any(|o| o == short) {
+                out.push(short.to_string());
             }
         }
         out.sort();
@@ -3040,11 +3102,17 @@ impl Program {
             path_params: FxMap::default(),
             path_returns: FxSet::default(),
             os_string_push: None,
+            os_string_into_vec: None,
+            os_string_receivers: FxSet::default(),
+            os_string_ext_scopes: vec![],
+            os_string_ext_hoists: vec![],
+            os_string_ext_item_cols: vec![],
             os_text_returns: FxMap::default(),
             std_os_string_alias: false,
             std_os_str_alias: false,
             sigs: vec![],
             item_of: vec![],
+            str_ref_impl_headers: FxMap::default(),
             structs: AdtTable::new(),
             struct_index: FxMap::default(),
             cow_os_str_base: None,
@@ -3194,6 +3262,7 @@ impl Program {
             trait_import_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
+            pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
             unit_traits: vec![],
@@ -4400,6 +4469,7 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let erased_text_impls = p.aliases.contains_key("Path") || p.aliases.contains_key("OsStr");
         let mut user_impl_methods = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
@@ -4761,6 +4831,12 @@ impl Program {
                     if returns_path {
                         p.path_returns.insert(id);
                     }
+                }
+                if erased_text_impls && ii < user && ss.has_self && ss.impl_trait.is_some()
+                    && matches!(self_ty, Some(Ty::Ref(_, Ty::Str)))
+                    && let ItemKind::ImplMember(header) = it.kind
+                {
+                    p.str_ref_impl_headers.insert(p.sigs.len() as u32, header);
                 }
                 p.sigs.push(FnSig {
                     params,
@@ -5504,6 +5580,8 @@ impl Program {
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.impl_head.as_deref())
         };
         p.check_trait_signature_types(items, sums, &user_impl_methods, dependency_items)?;
+        // (self_regions_mismatch's variances and ADT outlives, computed once for all the program's methods)
+        let mut self_walks = SelfRegionWalks::default();
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
         let captures_all = |s: &FnSig| {
@@ -5539,7 +5617,7 @@ impl Program {
                 if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii as u32), user as u32) {
                     return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii].line));
                 }
-                if self_regions_mismatch(&p, ds, ms, impl_regions(ii as u32).zip(impl_head(ii as u32)), user as u32) {
+                if self_regions_mismatch(&p, ds, ms, impl_regions(ii as u32).zip(impl_head(ii as u32)), user as u32, &mut self_walks) {
                     return Err(format!("{}:1: method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", items[ii].line));
                 }
             }
@@ -5628,7 +5706,7 @@ impl Program {
                             }
                         }
                         let item = p.item_of[mi as usize];
-                        if self_regions_mismatch(&p, ds, ms, item.and_then(impl_regions).zip(item.and_then(impl_head)), user as u32) {
+                        if self_regions_mismatch(&p, ds, ms, item.and_then(impl_regions).zip(item.and_then(impl_head)), user as u32, &mut self_walks) {
                             return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                         }
                     }
@@ -6121,7 +6199,8 @@ impl Program {
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.os_string_push = p.index.get("String::__push_os").copied();
-        if p.os_string_push.is_some() {
+        p.os_string_into_vec = p.index.get("__exr_os_string_into_vec").copied();
+        if p.track_os_text() {
             p.std_os_string_alias = true;
             p.std_os_str_alias = true;
             for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
@@ -6132,13 +6211,20 @@ impl Program {
                 }
             }
             // Initial function IDs follow each item's functions and closures in summary order.
-            let returns = sums.iter().take(items.len()).flat_map(|summary| {
-                summary.fns.iter().map(|(_, sig)| &sig.ret)
-                    .chain(summary.closures.iter().map(|closure| &closure.sig.ret))
+            let signatures = sums.iter().enumerate().take(items.len()).flat_map(|(item, summary)| {
+                summary.fns.iter().map(move |(_, sig)| (item, sig))
+                    .chain(summary.closures.iter().map(move |closure| (item, &closure.sig)))
             });
-            for (id, ret) in returns.enumerate() {
-                if let Some(kind) = p.os_text_type(ret) {
+            for (id, (item, sig)) in signatures.enumerate() {
+                if let Some(kind) = p.os_text_type(&sig.ret) {
                     p.os_text_returns.insert(id as u32, kind);
+                }
+                if p.os_string_into_vec.is_some() && sig.has_self
+                    && let ItemKind::ImplMember(header) = items[item].kind
+                    && let Some(owner) = &sums[header as usize].impl_self_ty
+                    && p.os_text_type(owner) == Some(OsText::Owned)
+                {
+                    p.os_string_receivers.insert(id as u32);
                 }
             }
         }
@@ -18911,6 +18997,32 @@ impl Program {
         self.self_method(sid, name).map(|id| self.inherent_overload_for(id, Ty::Struct(sid)))
     }
 
+    /// Select an overload at a single receiver step, checking trait visibility and ambiguity.
+    pub fn arbitrary_receiver_method(&self, method: u32, fits: impl Fn(u32) -> bool) -> Result<Option<u32>, ()> {
+        let Some(group) = self.overloads.get(&self.names[method as usize]) else {
+            return Ok(fits(method).then_some(method));
+        };
+        // (a trait the call's module surely does not have in scope is passed over, as rustc's probe does, whatever its
+        // position in the group)
+        let hidden = |tr: &str| self.hidden_traits(&self.pin_trait_scopes, || self.pin_named_traits(), std::iter::once(tr)) != 0;
+        let mut chosen = None;
+        let mut ambiguous = false;
+        for &id in group {
+            if !fits(id) {
+                continue;
+            }
+            let Some(trait_name) = self.sigs[id as usize].impl_trait.as_deref() else {
+                return Ok(Some(id));
+            };
+            if hidden(trait_name) {
+                continue;
+            }
+            let (_, first_trait) = chosen.get_or_insert((id, trait_name));
+            ambiguous |= *first_trait != trait_name;
+        }
+        if ambiguous { Err(()) } else { Ok(chosen.map(|(id, _)| id)) }
+    }
+
     /// The size and alignment of t when its layout is final, for a constant's `size_of::<T>()`, which may be
     /// evaluated while the definitions are still being laid out (an array length in a field): a primitive or a
     /// pointer; a struct or enum the build has laid out; an instance of a laid-out definition whose arguments are known,
@@ -20651,7 +20763,9 @@ fn const_regions_mismatch(p: &Program, declared: (Ty, &[u8]), own: (Ty, &[u8]), 
 /// or 'static are compared (the method's own are the impl's to choose), under the outlives the header declares or its
 /// self type implies, and those the declaration's parameters imply with the self type for `Self` (not what the impl's
 /// own signature implies: rustc reads the trait's). A declaration with where clauses of its own is left alone
-fn self_regions_mismatch(p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&RImplSyn, &RHeadSyn)>, prelude_from: u32) -> bool {
+fn self_regions_mismatch(
+    p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&RImplSyn, &RHeadSyn)>, prelude_from: u32, cache: &mut SelfRegionWalks,
+) -> bool {
     let (Some(mr), Some(self_ty), Some((header, head))) = (ms.regions.as_deref(), ms.self_ty, header) else { return false };
     // (what the trait path's type arguments imply (`impl<'a, 'b> Tr<&'a &'b ()> for ..`) is not read: left alone)
     if head.trait_args.iter().flatten().any(|&code| code <= R_STATIC) {
@@ -20683,6 +20797,22 @@ fn self_regions_mismatch(p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&R
         return false;
     }
     let Some(k) = ds.generics.iter().position(|(name, _)| name == "Self") else { return false };
+    // (only a parameter or the result the declaration writes with `Self` (not in a projection, which the walk does
+    // not follow) can differ: none, or only a receiver whose slots end with the self type's (`&self`, `self:
+    // Box<Self>`), which is the self type itself, leaves nothing to compare)
+    fn names_self(p: &Program, t: Ty, k: u8) -> bool {
+        match t {
+            Ty::Assoc(_) => false,
+            Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Box(x) | Ty::Array(x, _) => names_self(p, *x, k),
+            Ty::Struct(sid) => p.structs[sid as usize].args.iter().any(|&a| names_self(p, a, k)),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&t| names_self(p, t, k)),
+            _ => p.names_param(t, k),
+        }
+    }
+    let receiver = |i: usize| i == 0 && ds.has_self && mr.slots[0].ends_with(&mr.self_slots);
+    if !ds.params.iter().chain([&ds.ret]).enumerate().any(|(i, &t)| !receiver(i) && names_self(p, t, k as u8)) {
+        return false;
+    }
     /// The regions compared are Static and Header ones (codes of the impl's signature); the declaration's own
     /// lifetimes (Own, by code) and elided ones (Elided, by parameter and slot) only relate them
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20709,69 +20839,84 @@ fn self_regions_mismatch(p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&R
         _ => None,
     };
     let mut walk = MethodRegionWalk {
-        program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+        program: p,
+        variances: cache.variances.take().unwrap_or_else(|| VarianceCache::before_driver_setup(prelude_from)),
+        adt_outlives: std::mem::take(&mut cache.adt_outlives),
         self_sub: Some((k as u8, self_ty, mr.self_slots.clone())),
     };
-    let mut assumptions: Vec<(Region, Region)> = mr.outlives.iter().filter_map(|&(long, short)| Some((region(long)?, region(short)?))).collect();
-    // (what the self type's well-formedness implies: `&'a &'b u8`, a struct's `&'a &'b` field: 'b: 'a)
-    {
-        let mut slots = MethodRegionSlots::default();
-        let own = mr.self_slots.as_slice();
-        if visit_method_regions(&mut walk, (self_ty, self_ty), &mut (own, own), Var::Co, 0, (None, false), &mut slots).is_some() {
-            let code = |slot: Option<usize>| match slot {
-                None => Some(Region::Static),
-                Some(slot) => region(slots.paired.get(slot)?.0),
-            };
-            assumptions.extend(slots.implied.iter().filter_map(|&(long, short)| Some((code(long)?, code(short)?))));
+    // (the rest with the walk's caches, which go back to `cache` after)
+    let mismatch = 'walk: {
+        let mut assumptions: Vec<(Region, Region)> = mr.outlives.iter().filter_map(|&(long, short)| Some((region(long)?, region(short)?))).collect();
+        // (what the self type's well-formedness implies: `&'a &'b u8`, a struct's `&'a &'b` field: 'b: 'a)
+        {
+            let mut slots = MethodRegionSlots::default();
+            let own = mr.self_slots.as_slice();
+            if visit_method_regions(&mut walk, (self_ty, self_ty), &mut (own, own), Var::Co, 0, (None, false), &mut slots).is_some() {
+                let code = |slot: Option<usize>| match slot {
+                    None => Some(Region::Static),
+                    Some(slot) => region(slots.paired.get(slot)?.0),
+                };
+                assumptions.extend(slots.implied.iter().filter_map(|&(long, short)| Some((code(long)?, code(short)?))));
+            }
         }
-    }
-    let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
-    let mut requirements = Vec::new();
-    for (i, ((dt, mt), (dslots, mslots))) in types.zip(dslots.iter().zip(&mr.slots)).enumerate() {
-        let input = i < ds.params.len();
-        let mut slots = MethodRegionSlots::default();
-        if visit_method_regions(&mut walk, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots).is_none() {
-            // (a parameter the walk does not follow may imply what the comparison would need)
-            if input && p.has_param(dt) { return false; }
-            continue;
-        }
-        if input {
-            // (the declaration's parameter types are well formed: `&'x Self` implies Self's regions outlive 'x)
-            let at = |slot: Option<usize>| match slot {
-                None => Some(Region::Static),
-                Some(slot) => {
-                    let &(code, _, _) = slots.paired.get(slot)?;
-                    if slots.from_self.contains(&slot) { region(code) } else if is_bound_code(code) { None } else { declared(code, i, slot) }
+        let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
+        let mut requirements = Vec::new();
+        for (i, ((dt, mt), (dslots, mslots))) in types.zip(dslots.iter().zip(&mr.slots)).enumerate() {
+            let input = i < ds.params.len();
+            let mut slots = MethodRegionSlots::default();
+            if visit_method_regions(&mut walk, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots).is_none() {
+                // (a parameter the walk does not follow may imply what the comparison would need)
+                if input && p.has_param(dt) { break 'walk false; }
+                continue;
+            }
+            if input {
+                // (the declaration's parameter types are well formed: `&'x Self` implies Self's regions outlive 'x)
+                let at = |slot: Option<usize>| match slot {
+                    None => Some(Region::Static),
+                    Some(slot) => {
+                        let &(code, _, _) = slots.paired.get(slot)?;
+                        if slots.from_self.contains(&slot) { region(code) } else if is_bound_code(code) { None } else { declared(code, i, slot) }
+                    }
+                };
+                for &(long, short) in &slots.implied {
+                    let (Some(long), Some(short)) = (at(long), at(short)) else { break 'walk false };
+                    assumptions.push((long, short));
                 }
-            };
-            for &(long, short) in &slots.implied {
-                let (Some(long), Some(short)) = (at(long), at(short)) else { return false };
-                assumptions.push((long, short));
+            }
+            for &at in &slots.from_self {
+                let (own, written, variance) = slots.paired[at];
+                let (Some(own), Some(written)) = (region(own), region(written)) else { continue };
+                let variance = if input { variance } else { variance.then(Var::Contra) };
+                if matches!(variance, Var::Co | Var::Inv) { requirements.push((own, written)); }
+                if matches!(variance, Var::Contra | Var::Inv) { requirements.push((written, own)); }
             }
         }
-        for &at in &slots.from_self {
-            let (own, written, variance) = slots.paired[at];
-            let (Some(own), Some(written)) = (region(own), region(written)) else { continue };
-            let variance = if input { variance } else { variance.then(Var::Contra) };
-            if matches!(variance, Var::Co | Var::Inv) { requirements.push((own, written)); }
-            if matches!(variance, Var::Contra | Var::Inv) { requirements.push((written, own)); }
-        }
-    }
-    let outlives = |long: Region, short: Region| {
-        if long == Region::Static || long == short { return true; }
-        let mut reachable = vec![long];
-        let mut i = 0;
-        while let Some(&current) = reachable.get(i) {
-            for &(a, b) in &assumptions {
-                if a != current { continue; }
-                if b == short || b == Region::Static { return true; }
-                if !reachable.contains(&b) { reachable.push(b); }
+        let outlives = |long: Region, short: Region| {
+            if long == Region::Static || long == short { return true; }
+            let mut reachable = vec![long];
+            let mut i = 0;
+            while let Some(&current) = reachable.get(i) {
+                for &(a, b) in &assumptions {
+                    if a != current { continue; }
+                    if b == short || b == Region::Static { return true; }
+                    if !reachable.contains(&b) { reachable.push(b); }
+                }
+                i += 1;
             }
-            i += 1;
-        }
-        false
+            false
+        };
+        requirements.iter().any(|&(long, short)| !outlives(long, short))
     };
-    requirements.iter().any(|&(long, short)| !outlives(long, short))
+    cache.variances = Some(walk.variances);
+    cache.adt_outlives = walk.adt_outlives;
+    mismatch
+}
+
+/// The variances and ADT outlives of self_regions_mismatch's walks, kept from one method to the next
+#[derive(Default)]
+struct SelfRegionWalks {
+    variances: Option<VarianceCache>,
+    adt_outlives: FxMap<u32, Vec<(u8, u8)>>,
 }
 
 /// E0053 beyond the receiver: `unsafe` on one side only, or a parameter's or the result's type other than the

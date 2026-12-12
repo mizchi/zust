@@ -1730,9 +1730,14 @@ impl Cx<'_> {
         {
             return err(msp.at, format!("multiple applicable items in scope {}", super::RIGID_METHOD_AMBIGUITY));
         }
-        if method == "push" && self.explicit_trait.is_none() && !self.texts.os_string_push.is_empty()
-            && self.texts.os_string_push.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        if matches!(method.as_str(), "push" | "into_vec") && self.explicit_trait.is_none()
+            && !self.texts.os_string_calls.is_empty()
+            && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
         {
+            if method == "into_vec" {
+                let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_os_string_into_vec")), vec![(**recv).clone()]));
+                return self.expr(call, expected);
+            }
             let call = self.keep_expr(Expr::MethodCall(recv.clone(), "__push_os".into(), gargs.clone(), margs.clone(), msp));
             return self.method_call_inner(call, expected);
         }
@@ -4033,26 +4038,39 @@ impl Cx<'_> {
         // (of this instance's impl, not another's of the same name: `S<u8>`'s pinned method is none of `S<u16>`'s. And
         // not where the call names a trait, `Ext::consume(&mut p, 2)`: that trait's method is the one called)
         let explicit = self.explicit_trait.as_ref().is_some_and(|(m, _)| *m == name);
-        let pin_target_by_value = !explicit && pin_base.is_some_and(|pin| {
-            let Ty::Struct(ps) = p0_ty else { return false };
-            let Some(&Ty::Ref(true, inner)) = prog.structs[ps as usize].args.first() else { return false };
-            let Ty::Struct(ts) = *inner else { return false };
-            let fits = |c: u32| {
-                let sg = &prog.sigs[c as usize];
-                sg.self_ty.is_none_or(|st| prog.match_ty(st, Ty::Struct(ts), &mut vec![None; sg.generics.len().max(1)]))
-            };
-            let own = || {
-                let id = prog.self_method_at(ts, &name, None)?;
-                if fits(id) {
-                    return Some(id);
-                }
-                prog.overloads.get(&prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits(c))
-            };
-            self.placeholder_method(ts, &name).or_else(own).is_some_and(|id| {
-                matches!(prog.sigs[id as usize].params.first(), Some(&Ty::Struct(s)) if prog.base_of(s) == pin
-                    && matches!(prog.structs[s as usize].args.first(), Some(Ty::Ref(true, _) | Ty::Param(_))))
-            })
+        let pin_target = pin_base.filter(|_| !explicit).and_then(|pin| {
+            let Ty::Struct(ps) = p0_ty else { return None };
+            let Some(&Ty::Ref(true, inner)) = prog.structs[ps as usize].args.first() else { return None };
+            match *inner {
+                Ty::Struct(ts) => Some((pin, ts)),
+                _ => None,
+            }
         });
+        let pin_target_method = if let Some((pin, ts)) = pin_target {
+            let pinned = |c: u32| {
+                let sg = &prog.sigs[c as usize];
+                let Some(&receiver @ Ty::Struct(s)) = sg.params.first() else { return false };
+                sg.has_self && prog.base_of(s) == pin
+                    && prog.match_ty_exact(receiver, p0_ty, &mut vec![None; sg.generics.len()])
+                    && self.self_fits(c, Ty::Struct(ts))
+            };
+            if let Some(id) = self.placeholder_method(ts, &name).filter(|&id| pinned(id)) {
+                Some((ts, Ok(id)))
+            } else if let Some(id) = prog.method(ts, &name) {
+                // (not an inherent method private at the call: a trait's in scope is the call's then, as self_method_at
+                // passes over it)
+                let hidden_inherent = prog.inherent_method_hidden(ts, &name);
+                let accessible = |c: u32| !hidden_inherent || prog.sigs[c as usize].impl_trait.is_some();
+                match prog.arbitrary_receiver_method(id, |c| accessible(c) && pinned(c) && prog.impl_bounds_hold(c, Ty::Struct(ts))) {
+                    Ok(candidate) => candidate.map(|id| (ts, Ok(id))),
+                    Err(()) => Some((ts, Err(()))),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // A method with `self: Pin<&mut Self>` needs the original pin of its Self. Merely finding a method
         // on the Pin wrapper does not make `Pin<&mut Pin<P>>` a candidate for `Pin<&mut Vec<u8>>`.
         // (and a receiver that is no Pin takes no `self: Pin<&mut Self>` method: rustc's probe makes no pin of it, so
@@ -4067,6 +4085,12 @@ impl Cx<'_> {
             };
             match sig.params.first().copied() {
                 Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => {
+                    // The original Pin receiver step already checked concrete methods on this pointee.
+                    if sig.trait_of.is_none() && pin_target.is_some_and(|(_, target)| target == owner)
+                        && pin_target_method != Some((owner, Ok(id)))
+                    {
+                        return false;
+                    }
                     let mut types = vec![None; sig.generics.len()];
                     // A selected default on a concrete owner has that owner as Self.
                     // A declaration reached through a bound can dispatch to a reference impl.
@@ -4077,7 +4101,7 @@ impl Cx<'_> {
                     }
                     t == p0_ty || prog.match_ty_exact(t, p0_ty, &mut types)
                 }
-                Some(Ty::Ref(..)) => !pin_target_by_value,
+                Some(Ty::Ref(..)) => pin_target_method.is_none(),
                 _ => true,
             }
         };
@@ -4296,6 +4320,12 @@ impl Cx<'_> {
             // (its instance is not compiled: zustc check's last round follows closures only))
             if let Some(id) = self.placeholder_method(sid, &name) {
                 break (a, o, sid, id);
+            }
+            if let Some((target, method)) = pin_target_method && sid == target {
+                match method {
+                    Ok(id) => break (a, o, sid, id),
+                    Err(()) => return err(SP, format!("multiple applicable items in scope for `{name}` (E0034)")),
+                }
             }
             // (`C::baz(&w)` of a trait of the program's: its default when the impl of C does not override it, not an
             // inherent `baz` or another trait's)
@@ -4708,8 +4738,22 @@ impl Cx<'_> {
                     if recv_temp.is_none() && (!self.bk_ty(p0t).0 || super::p6_match_drop::holds_mut_ref(self.prog, p0t, 0)) {
                         self.bk_acc(recv, borrowck::Acc::Move);
                     }
+                    // (an `unsafe fn` is so here too, E0133 outside `unsafe`; in a group that mixes safe and unsafe
+                    // methods the one chosen is checked in call_fn_inner)
+                    if !(self.unsafe_ok == 0 && self.prog.sigs[id as usize].is_unsafe && self.mixed_safety(id)) {
+                        self.check_unsafe_call(id, msp.start)?;
+                    }
                     let apart = self.recv_apart_begin(id, p0t, recv_mark, false, false);
+                    // (the method the Pin receiver step chose, by the traits in scope: not another trait's of the same
+                    // receiver that the overload choice would take first)
+                    let keep = pin_target_method == Some((sid, Ok(id)));
+                    if keep {
+                        self.keep_overload.set(Some(id));
+                    }
                     let r = self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    if keep {
+                        self.keep_overload.set(None);
+                    }
                     if let Some(t0) = apart {
                         self.bk_call_temps_end(t0);
                     }
@@ -6453,7 +6497,7 @@ impl Cx<'_> {
     /// `&&X` beside it, a call that names its trait, a `self` method where X has a method of the name of its own)
     #[cold]
     #[inline(never)]
-    fn deep_ref_impl_call(&mut self, recv: &Expr, t: Ty, method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, at: Sp) -> R<Option<V>> {
+    fn deep_ref_impl_call(&mut self, recv: &Expr, t: Ty, method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, msp: crate::parse::Span) -> R<Option<V>> {
         let (mut n, mut x) = (0usize, t);
         while let Ty::Ref(_, i) = x {
             x = *i;
@@ -6473,10 +6517,30 @@ impl Cx<'_> {
         if lookup("__ref___ref_").is_some() {
             return Ok(None);
         }
-        // (one impl of the name for references to X: of two, which one the receiver's mutability picks is the lookup's)
         let f = self.prog.names[id as usize].clone();
-        if self.prog.overloads.get(&f).is_some_and(|cs| cs.len() > 1) {
-            return Ok(None);
+        if let Some(group) = self.prog.overloads.get(&f).filter(|group| group.len() > 1) {
+            // Self still identifies its impl when &str, &OsStr, and &Path share a lowered type.
+            let Ty::Ref(_, inner @ Ty::Ref(_, Ty::Str)) = t else { return Ok(None) };
+            let Some(header) = self.prog.str_ref_impl_headers.get(&self.root) else { return Ok(None) };
+            let root = &self.prog.sigs[self.root as usize];
+            if !matches!(strip_paren(recv), Expr::Path(None, p) if ident_of(p) == Some("self"))
+                || self.prog.user_trait_methods(method).iter().any(|(name, _)| root.impl_trait.as_ref() != Some(name))
+                || group.iter().any(|&candidate| {
+                    let sig = &self.prog.sigs[candidate as usize];
+                    sig.impl_trait != root.impl_trait || sig.self_ty != root.self_ty
+                        || self.prog.impl_fn_targs.contains_key(&candidate)
+                        || self.prog.generic_impl_fn_targs.contains_key(&candidate)
+                })
+            {
+                return Ok(None);
+            }
+            let Some(own) = group.iter().copied().find(|id| self.prog.str_ref_impl_headers.get(id) == Some(header)) else {
+                return Ok(None);
+            };
+            if self.prog.sigs[own as usize].params.first() != Some(inner) || self.own_method_at(x, *inner, method) {
+                return Ok(None);
+            }
+            return self.ref_impl_call(recv, own, 1, None, gargs, margs, expected, msp).map(Some);
         }
         let Some(&p0) = self.prog.sigs[id as usize].params.first() else { return Ok(None) };
         // (and whether a step derefs a shared reference)
@@ -6506,7 +6570,7 @@ impl Cx<'_> {
         }
         let mut args = vec![a0];
         args.extend(margs.iter().cloned());
-        let c = Expr::Call(Box::new(with_targs(&f, gargs, at)), args);
+        let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
         self.keep_overload.set(Some(id));
         let r = self.expr(&c, expected).map(Some);
         self.keep_overload.set(None);
@@ -6751,9 +6815,28 @@ impl Cx<'_> {
                         continue;
                     }
                     let mut candidates = group.iter().copied().filter(|&id| self_is(id, receiver) && visible(id));
-                    let Some(id) = candidates.next() else { continue };
-                    if candidates.next().is_some() {
-                        return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                    let Some(mut id) = candidates.next() else { continue };
+                    if let Some(second) = candidates.next() {
+                        // Arguments can determine the parameters of one trait, such as Offset<Start>.
+                        // Two distinct traits with the same receiver remain ambiguous.
+                        let overloads: Vec<_> = std::iter::once(id).chain([second]).chain(candidates).collect();
+                        let trait_name = |id: u32| self.prog.sigs[id as usize].impl_trait.as_deref()
+                            .map(|name| name.split('<').next().unwrap_or(name).trim());
+                        let ambiguous = || self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                        if overloads.iter().any(|&candidate| trait_name(candidate) != trait_name(id)) {
+                            return Err(ambiguous());
+                        }
+                        let args: Vec<_> = margs.iter().map(|arg| self.peek(arg).filter(|&ty| !self.prog.has_param(ty))).collect();
+                        let mut applicable = overloads.into_iter().filter(|&id| {
+                            let sig = &self.prog.sigs[id as usize];
+                            let mut solution = vec![None; sig.generics.len()];
+                            sig.params.len() == args.len() + 1 && sig.params[1..].iter().zip(&args)
+                                .all(|(&param, arg)| arg.is_none_or(|ty| self.prog.match_ty(param, ty, &mut solution)))
+                        });
+                        id = applicable.next().ok_or_else(ambiguous)?;
+                        if applicable.next().is_some() {
+                            return Err(ambiguous());
+                        }
                     }
                     return self.ref_impl_call(recv, id, 1, autoref, gargs, margs, expected, *msp).map(Some);
                 }
@@ -6763,7 +6846,7 @@ impl Cx<'_> {
         // &X` takes it as it is, `rr.f()` of `rr: &&&str` (its `&self` one at `&&str`), `(&x).g()` of `x: &S` (a `self`
         // one at `&S`, where a method of X's own of the name would come first, which is left to the lookup))
         if matches!(t, Ty::Ref(_, Ty::Ref(..))) {
-            if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected, msp.at)? {
+            if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected, *msp)? {
                 return Ok(Some(r));
             }
         }

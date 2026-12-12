@@ -2945,6 +2945,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("OsStrExt") && type_function_path(&sc, "OsStrExt", "as_bytes") {
         need.insert("__exr_os_str_as_bytes");
     }
+    if need.contains("into_vec") && need.contains("OsString") {
+        need.extend(["__exr_os_string_into_vec", "into_bytes"]);
+    }
     if sc.has("create_dir_all") || need.contains("DirBuilder") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
@@ -3033,6 +3036,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("trim_start_matches", "__exr_str_trim_start_matches_chars"),
         ("trim_end_matches", "__exr_str_trim_end_matches_chars"),
         ("trim_matches", "__exr_str_trim_matches_chars"),
+        ("strip_prefix", "__exr_str_strip_prefix_chars"),
+        ("strip_suffix", "__exr_str_strip_suffix_chars"),
     ] {
         // (and the deprecated alias, which lowers to the method's helper: `trim_left_matches(['x', 'y'])`)
         let alias = match method {
@@ -3042,7 +3047,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         };
         for method in std::iter::once(method).chain(alias) {
             // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
-            let by_ref = method == "starts_with" || method == "ends_with";
+            let by_ref = matches!(method, "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix");
             // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
             // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
             // the index too)
@@ -3056,7 +3061,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref))
             } {
                 need.insert(helper);
-                if method != "starts_with" && method != "ends_with" {
+                if matches!(method, "strip_prefix" | "strip_suffix") {
+                    need.insert("__SplitCharsPattern");
+                } else if method != "starts_with" && method != "ends_with" {
                     need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
                 }
             }
