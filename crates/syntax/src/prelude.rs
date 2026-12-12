@@ -932,7 +932,7 @@ const SHADOWABLE: &[&str] = &[
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
-    "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
+    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError",
@@ -2941,7 +2941,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("OsStrExt") && type_function_path(&sc, "OsStrExt", "as_bytes") {
         need.insert("__exr_os_str_as_bytes");
     }
-    if sc.has("create_dir_all") {
+    if sc.has("create_dir_all") || need.contains("DirBuilder") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
     if sc.has("is_separator") {
@@ -2950,7 +2950,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || need.contains("__vros") && need.contains("to_str")
-        || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename"]
+        || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename", "DirBuilder"]
         .iter()
         .any(|n| sc.has(n))
     {
@@ -4927,6 +4927,18 @@ fn manually_drop_clone_selects_its_trait() {
     let selected = select(src, &crate::lexer::split(src).unwrap());
     assert!(!selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
     assert!(!selected.contains("pub trait Clone {"));
+}
+
+#[test]
+fn create_method_selects_dir_builder_only_with_its_type() {
+    let src = "trait Factory { fn create(&self); } fn make(f: impl Factory) { f.create(); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(!selected.contains("impl DirBuilder"));
+
+    let src = "use std::fs::DirBuilder; fn main() { let _ = DirBuilder::new().create(\"dir\"); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(selected.contains("impl DirBuilder"));
+    assert!(selected.contains("__exr_create_dir_all_mode"));
 }
 
 #[cfg(test)]

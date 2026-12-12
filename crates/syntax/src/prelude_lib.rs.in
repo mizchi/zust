@@ -11588,6 +11588,12 @@ impl From<&str> for PathBuf {
     }
 }
 
+impl From<&PathBuf> for PathBuf {
+    fn from(path: &PathBuf) -> PathBuf {
+        PathBuf { s: path.s.clone() }
+    }
+}
+
 impl From<String> for PathBuf {
     fn from(s: String) -> PathBuf {
         PathBuf { s: s }
@@ -29374,21 +29380,18 @@ unsafe extern "C" {
     fn __exr_rmdir(path: *const u8) -> i32;
 }
 
-// `fs::create_dir(p)`: mkdir(2)
-pub fn __core_create_dir<P>(path: P) -> Result<(), IoError> {
-    if __exr_has_nul::<()>(path.__as_bytes()) {
+fn __exr_create_dir_mode(path: &[u8], mode: u32) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(path) {
         return Err(IoError { code: -8, os: false, cx: 0 });
     }
-    let c = __exr_c_path::<()>(path.__as_bytes());
-    if unsafe { __exr_mkdir(c.as_ptr(), 0o777) } != 0 {
+    let c = __exr_c_path::<()>(path);
+    if unsafe { __exr_mkdir(c.as_ptr(), mode) } != 0 {
         return Err(IoError::last_os_error());
     }
     Ok(())
 }
 
-// `fs::create_dir_all(p)`: its parents first; a directory there already is no error
-pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
-    let bytes = path.__as_bytes();
+fn __exr_create_dir_all_mode(bytes: &[u8], mode: u32) -> Result<(), IoError> {
     if __exr_has_nul::<()>(bytes) {
         return Err(IoError { code: -8, os: false, cx: 0 });
     }
@@ -29403,14 +29406,59 @@ pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
         }
     }
     if let Some(i) = p.rfind('/') {
-        __core_create_dir_all(&p[..i])?;
+        __exr_create_dir_all_mode(p[..i].as_bytes(), mode)?;
     }
-    match __core_create_dir(p) {
+    match __exr_create_dir_mode(p.as_bytes(), mode) {
         Ok(()) => Ok(()),
         Err(e) => match __core_metadata(p) {
             Ok(m) if m.is_dir() => Ok(()),
             _ => Err(e),
         },
+    }
+}
+
+pub fn __core_create_dir<P>(path: P) -> Result<(), IoError> {
+    __exr_create_dir_mode(path.__as_bytes(), 0o777)
+}
+
+pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
+    __exr_create_dir_all_mode(path.__as_bytes(), 0o777)
+}
+
+#[derive(Debug)]
+pub struct DirBuilder {
+    mode: u32,
+    recursive: bool,
+}
+
+impl DirBuilder {
+    pub fn new() -> DirBuilder {
+        DirBuilder { mode: 0o777, recursive: false }
+    }
+
+    pub fn recursive(&mut self, recursive: bool) -> &mut DirBuilder {
+        self.recursive = recursive;
+        self
+    }
+
+    pub fn create<P: __AsPathStr>(&self, path: P) -> Result<(), IoError> {
+        let bytes = path.__as_path_str().as_bytes();
+        if self.recursive {
+            __exr_create_dir_all_mode(bytes, self.mode)
+        } else {
+            __exr_create_dir_mode(bytes, self.mode)
+        }
+    }
+}
+
+pub trait DirBuilderExt {
+    fn mode(&mut self, mode: u32) -> &mut Self;
+}
+
+impl DirBuilderExt for DirBuilder {
+    fn mode(&mut self, mode: u32) -> &mut DirBuilder {
+        self.mode = mode;
+        self
     }
 }
 
