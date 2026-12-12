@@ -1024,12 +1024,19 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         Err(error) if PROMOTING_REFERENCE.get() => return Err(error),
                         Err(error) => error,
                     };
-                    if let Ty::Struct(sid) = ty
-                        && !prog.structs[sid as usize].is_enum
-                        && prog.structs[sid as usize].fields.iter().all(|(_, field, _)| It::of_ty(*field).is_some())
-                    {
-                        let value = prog.const_record_value(e, depth + 1)?;
-                        return write(prog, &value, ty, v, off, depth + 1);
+                    if let Ty::Struct(sid) = ty && !prog.structs[sid as usize].is_enum {
+                        let fields = &prog.structs[sid as usize].fields;
+                        if fields.iter().all(|(_, field, _)| It::of_ty(*field).is_some()) {
+                            let value = prog.const_record_value(e, depth + 1)?;
+                            return write(prog, &value, ty, v, off, depth + 1);
+                        }
+                        // The record interpreter can execute statements before materializing nested fields.
+                        if fields.iter().any(|(_, field, _)| matches!(field, Ty::Struct(id) if !prog.structs[*id as usize].is_enum))
+                            && let Ok(value) = prog.const_record_value(e, depth + 1)
+                            && prog.const_ty_of(&value) == Some(ty)
+                        {
+                            return write(prog, &value, ty, v, off, depth + 1);
+                        }
                     }
                     // (an array of tuples of integers a const fn's statements build: num-bigint's radix table)
                     if int_tuple_array(prog, ty).is_some() && args.len() == ps.len() {
