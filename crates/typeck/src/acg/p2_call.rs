@@ -9811,13 +9811,17 @@ impl Cx<'_> {
             if !matches!(pt, Ty::Fn(_)) || !self.prog.has_param(pt) {
                 continue;
             }
-            let ft = match self.fn_item(a) {
-                Some(fid) if self.prog.sigs[fid as usize].generics.is_empty() => {
-                    let fs = &self.prog.sigs[fid as usize];
-                    Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: fs.params.clone(), ret: fs.ret })))
-                }
-                Some(_) => None,
-                None => {
+            let known_pointer = || self.peek(a).filter(|t| matches!(t, Ty::Fn(_)) && !self.prog.has_param(*t));
+            let ft = match a {
+                Expr::Path(..) => match self.fn_item(a) {
+                    Some(fid) if self.prog.sigs[fid as usize].generics.is_empty() => {
+                        let fs = &self.prog.sigs[fid as usize];
+                        Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: fs.params.clone(), ret: fs.ret })))
+                    }
+                    Some(_) => None,
+                    None => known_pointer(),
+                },
+                Expr::Closure(..) | Expr::Paren(..) | Expr::Block(None, ..) => {
                     // A block tail is a coercion site too, including an unsafe block
                     // that lets the closure call an unsafe function.
                     let tail = borrowck::value_tail(a);
@@ -9830,9 +9834,10 @@ impl Cx<'_> {
                             _ => None,
                         }
                     } else {
-                        self.peek(a).filter(|t| matches!(t, Ty::Fn(_)) && !self.prog.has_param(*t))
+                        known_pointer()
                     }
                 }
+                _ => known_pointer(),
             };
             if let Some(ft) = ft {
                 self.prog.match_ty(pt, ft, &mut sol);
