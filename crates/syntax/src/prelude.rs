@@ -2442,6 +2442,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // IoError's and Formatter's members below): the names so far are the program's alone)
     let calls_bounds = |name| user_src.match_indices(name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
     let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
+    let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
     // Other prelude helpers can introduce Result even when user collects are infallible.
@@ -4357,9 +4358,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             changed = true;
             need.insert("__rangeincl_bounds");
         }
-        if need.contains("Range") && need.contains("Default") {
-            changed |= need.insert("__range_default");
-            changed |= need.insert("default");
+        if range_default && need.contains("Range") && need.insert("__range_default") {
+            changed = true;
+            need.extend(["Default", "default"]);
         }
         // (an option's iterator reversed or asked its length: OptIter's own methods, gated_impl's `__optiter_ext`)
         if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "len", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
@@ -4490,7 +4491,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // A prelude impl can request its specific trait declaration.
                 if !cmp_impl && is_cmp_trait(h as usize)
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
-                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default))
+                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default || need.contains("__range_default")))
                 {
                     continue;
                 }
@@ -4831,6 +4832,21 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
     let src = "fn accept(_: impl std::fmt::Debug) {} fn f() { accept(..); }";
     let items = crate::lexer::split(src).unwrap();
     assert!(select(src, &items).contains("impl Debug for RangeFull"));
+}
+
+#[cfg(test)]
+#[test]
+fn range_default_selects_its_trait_with_the_impl() {
+    let impl_header = "impl<T: Default> Default for Range<T>";
+    let ordinary = "fn f() { let values: Vec<_> = (1..3).collect(); }";
+    let items = crate::lexer::split(ordinary).unwrap();
+    assert!(!select(ordinary, &items).contains(impl_header));
+
+    let using_default = "use std::ops::Range; fn f() -> Range<u32> { Default::default() }";
+    let items = crate::lexer::split(using_default).unwrap();
+    let prelude = select(using_default, &items);
+    assert!(prelude.contains(impl_header));
+    assert!(prelude.contains("pub trait Default"));
 }
 
 /// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /
