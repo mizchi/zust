@@ -2965,25 +2965,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("is_separator") {
         need.insert("__exr_path_is_separator");
     }
-    if need.contains("into_boxed_path") || (need.contains("Box") && need.contains("Path")) {
-        need.extend(["__BoxPath", "AsRef"]);
-        for (name, helper) in [
-            ("into_raw", "__exr_boxed_path_into_raw"),
-            ("from_raw", "__exr_boxed_path_from_raw"),
-            ("leak", "__exr_boxed_path_leak"),
-        ] {
-            if need.contains(name) {
-                need.insert(helper);
-            }
-        }
-    }
     if need.contains("push") && ["OsString", "as_os_str", "to_os_string", "into_os_string"]
         .iter().any(|name| need.contains(name))
     {
         need.extend(["__push_os", "__AsPathStr", "push_str"]);
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
-    if need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
+    let into_boxed_path = need.contains("into_boxed_path");
+    let names_boxed_path = need.contains("Box") && need.contains("Path");
+    if into_boxed_path || need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || need.contains("__vros") && need.contains("to_str")
         || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename", "DirBuilder"]
         .iter()
@@ -2996,6 +2986,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
             "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
+        if into_boxed_path || names_boxed_path {
+            need.extend(["__BoxPath", "AsRef"]);
+            for (name, helper) in [
+                ("into_raw", "__exr_boxed_path_into_raw"),
+                ("from_raw", "__exr_boxed_path_from_raw"),
+                ("leak", "__exr_boxed_path_leak"),
+            ] {
+                if need.contains(name) {
+                    need.insert(helper);
+                }
+            }
+        }
         if need.contains("Cow") && sc.has("Path") {
             need.insert("__CowPath");
         }
@@ -5112,6 +5114,20 @@ fn weak_pointers_come_by_their_module() {
         let out = picked(src);
         assert!(out.contains("pub struct __RcWeak<") && !out.contains("pub struct __ArcWeak<"), "{src}");
     }
+}
+
+#[test]
+fn selects_boxed_paths_for_standard_paths() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let unrelated = picked("struct Path; fn parent(p: Box<Path>) -> Box<Path> { p }");
+    assert!(!unrelated.contains("pub struct __BoxPath"));
+    assert!(!unrelated.contains("pub trait __PathExt"));
+
+    let aliased = picked("use std::path::Path; type Local = Path; fn f(p: Box<Local>) -> Box<Local> { p }");
+    assert!(aliased.contains("pub struct __BoxPath"));
+
+    let inferred = picked("fn f() { let _ = std::env::temp_dir().into_boxed_path(); }");
+    assert!(inferred.contains("pub struct __BoxPath"));
 }
 
 /// std::process's child types come with what names them, not with every Command
