@@ -24213,6 +24213,35 @@ fn __exr_str_strip_suffix<G>(s: &str, p: &str) -> Option<&str> {
     }
 }
 
+fn __exr_str_strip_prefix_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> Option<&str> {
+    if s.is_empty() {
+        return None;
+    }
+    let (first, width) = __exr_decode_at::<()>(s.as_ptr(), 0);
+    if __exr_slice_contains::<char>(pattern.__split_chars(), &first) {
+        Some(__exr_sub::<()>(unsafe { s.as_ptr().add(width) }, s.len() - width))
+    } else {
+        None
+    }
+}
+
+fn __exr_str_strip_suffix_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut start = bytes.len() - 1;
+    while start > 0 && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    let (last, _) = __exr_decode_at::<()>(s.as_ptr(), start);
+    if __exr_slice_contains::<char>(pattern.__split_chars(), &last) {
+        Some(__exr_sub::<()>(s.as_ptr(), start))
+    } else {
+        None
+    }
+}
+
 fn __exr_str_split_once<G>(s: &str, p: &str) -> Option<(&str, &str)> {
     match __exr_str_find::<()>(s, p) {
         Some(i) => Some((
