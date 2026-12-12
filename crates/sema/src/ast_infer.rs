@@ -3820,8 +3820,8 @@ impl Inf<'_> {
             Expr::Continue(..) => self.known(Ty::Never),
             Expr::Call(f, args) => {
                 let result = self.call(f, args, self.aggregate_var(e));
-                if self.prog.track_os_text() && self.os_string_constructor(f) {
-                    self.set_os_text(result, crate::program::OsText::Owned);
+                if self.prog.track_os_text() {
+                    self.record_text_constructor(f, result);
                 }
                 result
             },
@@ -5748,16 +5748,36 @@ impl Inf<'_> {
         }
     }
 
-    fn os_string_constructor(&self, callee: &Expr) -> bool {
-        let Expr::Path(None, path) = callee else { return false };
-        let [owner @ .., method] = path.segs.as_slice() else { return false };
+    fn record_text_constructor(&mut self, callee: &Expr, result: u32) {
+        use crate::program::OsText;
+        let Expr::Path(None, path) = crate::program::strip_parens(callee) else { return };
+        let [owner @ .., method] = path.segs.as_slice() else { return };
         if !matches!(method.name.as_str(), "new" | "from" | "default" | "with_capacity") {
-            return false;
+            return;
         }
-        match owner {
-            [owner] => self.prog.os_text_type(&crate::types::TySyn::Named(owner.name.clone())) == Some(crate::program::OsText::Owned),
+        let prog = self.prog;
+        let os_string = match owner {
+            [owner] => prog.os_text_type(&crate::types::TySyn::Named(owner.name.clone())) == Some(OsText::Owned),
             [std, ffi, owner] => std.name == "std" && ffi.name == "ffi" && owner.name == "OsString",
             _ => false,
+        };
+        if os_string {
+            self.set_os_text(result, OsText::Owned);
+        } else if let Some(hints) = self.os_texts.as_deref_mut()
+            && hints.values.get(&result) == Some(&OsText::Owned)
+            && match owner {
+                [owner] => owner.name == "String"
+                    && prog.struct_index.get("String").is_some_and(|&sid| {
+                        prog.struct_item.get(sid as usize).is_some_and(|&item| item >= prog.std_items_from)
+                    }),
+                [root, module, owner] => matches!(root.name.as_str(), "std" | "alloc")
+                    && module.name == "string" && owner.name == "String",
+                _ => false,
+            }
+        {
+            // An OsString From impl can share the lowered String::from entry.
+            // A constructor's written owner determines the result's text kind.
+            hints.values.remove(&result);
         }
     }
 
