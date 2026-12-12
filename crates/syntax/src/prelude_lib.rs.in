@@ -20840,6 +20840,17 @@ impl NonZero<isize> {
     }
 }
 
+impl TryFrom<NonZeroUsize> for NonZeroU32 {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZeroUsize) -> Result<Self, Self::Error> {
+        match u32::try_from(value.get()) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl TryFrom<u64> for NonZeroU64 {
     type Error = TryFromIntError;
 
