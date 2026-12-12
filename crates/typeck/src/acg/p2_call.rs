@@ -6758,9 +6758,28 @@ impl Cx<'_> {
                         continue;
                     }
                     let mut candidates = group.iter().copied().filter(|&id| self_is(id, receiver) && visible(id));
-                    let Some(id) = candidates.next() else { continue };
-                    if candidates.next().is_some() {
-                        return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                    let Some(mut id) = candidates.next() else { continue };
+                    if let Some(second) = candidates.next() {
+                        // Arguments can determine the parameters of one trait, such as Offset<Start>.
+                        // Two distinct traits with the same receiver remain ambiguous.
+                        let overloads: Vec<_> = std::iter::once(id).chain([second]).chain(candidates).collect();
+                        let trait_name = |id: u32| self.prog.sigs[id as usize].impl_trait.as_deref()
+                            .map(|name| name.split('<').next().unwrap_or(name).trim());
+                        let ambiguous = || self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                        if overloads.iter().any(|&candidate| trait_name(candidate) != trait_name(id)) {
+                            return Err(ambiguous());
+                        }
+                        let args: Vec<_> = margs.iter().map(|arg| self.peek(arg).filter(|&ty| !self.prog.has_param(ty))).collect();
+                        let mut applicable = overloads.into_iter().filter(|&id| {
+                            let sig = &self.prog.sigs[id as usize];
+                            let mut solution = vec![None; sig.generics.len()];
+                            sig.params.len() == args.len() + 1 && sig.params[1..].iter().zip(&args)
+                                .all(|(&param, arg)| arg.is_none_or(|ty| self.prog.match_ty(param, ty, &mut solution)))
+                        });
+                        id = applicable.next().ok_or_else(ambiguous)?;
+                        if applicable.next().is_some() {
+                            return Err(ambiguous());
+                        }
                     }
                     return self.ref_impl_call(recv, id, 1, autoref, gargs, margs, expected, *msp).map(Some);
                 }
