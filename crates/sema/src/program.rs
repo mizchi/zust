@@ -14309,7 +14309,29 @@ impl Program {
                             return false;
                         }
                     }
-                    out.extend(ac.iter().map(|&x| if (x as usize) < k { given[x as usize] } else { x }));
+                    let code_at_use = |code: u8| given.get(code as usize).copied().unwrap_or(code);
+                    let mut alias_codes = ac.iter().copied();
+                    while let Some(code) = alias_codes.next() {
+                        if code != R_DYN_ARGS {
+                            out.push(code_at_use(code));
+                            continue;
+                        }
+                        let Some(count) = alias_codes.next() else { return false };
+                        // A trait object's side table lists distinct named lifetimes at this use site.
+                        let marker = out.len();
+                        out.extend([R_DYN_ARGS, 0]);
+                        let start = out.len();
+                        for arg in alias_codes.by_ref().take(count as usize).map(code_at_use) {
+                            if arg < R_STATIC && !out[start..].contains(&arg) {
+                                out.push(arg);
+                            }
+                        }
+                        if out.len() == start {
+                            out.truncate(marker);
+                        } else {
+                            out[marker + 1] = (out.len() - start) as u8;
+                        }
+                    }
                     return true;
                 }
                 if let (Some(ac), true) = (self.alias_rcodes.get(n), args.is_empty()) {
