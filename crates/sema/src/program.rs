@@ -1374,6 +1374,8 @@ pub struct Program {
     /// the generics a method of the trait starts with: Self and the trait's own parameters
     pub trait_ngen: FxMap<String, usize>,
     trait_params: FxMap<String, Vec<String>>,
+    /// The positions of a trait's const parameters among its type and const parameters (`trait Foo<T, const N: usize>`: 1)
+    trait_const_params: FxMap<String, Vec<usize>>,
     trait_type_defaults: FxMap<String, (u16, Vec<Option<TySyn>>)>,
     /// a generic trait's impls: trait → (self type, the trait's arguments, both with the impl's parameters as
     /// `Param(i)`, and their number) (`impl Getter<isize> for isize`: a default method's T for an isize receiver)
@@ -3390,6 +3392,7 @@ impl Program {
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
             trait_params: FxMap::default(),
+            trait_const_params: FxMap::default(),
             trait_type_defaults: FxMap::default(),
             impl_targs: FxMap::default(),
             impl_targ_bounds: FxMap::default(),
@@ -4061,6 +4064,12 @@ impl Program {
         for summary in sums.iter() {
             let Some(trait_name) = &summary.trait_decl else { continue };
             p.trait_decls.insert(trait_name.clone());
+            // (before the layouts: a field's `dyn Foo<N>` of `Holder<3>` is written `Foo<3>` when its fields are laid out)
+            let consts: Vec<usize> = summary.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).enumerate()
+                .filter_map(|(i, (_, bounds))| declared_const_param(bounds).map(|_| i)).collect();
+            if !consts.is_empty() {
+                p.trait_const_params.insert(trait_name.clone(), consts);
+            }
             if let Some((_, supers)) = summary.trait_generics.iter().find(|(name, _)| name == "#supers") {
                 p.trait_supers.insert(trait_name.clone(), supers.clone());
             }
@@ -18261,7 +18270,10 @@ impl Program {
                         Ty::Param(j) if j == i => return None,
                         // (a const parameter's value, `dyn Foo<N>` with N = 3: written `dyn Foo<3>`, as the program
                         // writes the object, not as the type that stands for the value)
-                        a @ (Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) if whole_trait_argument(toks, k)
+                        a @ (Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) if trait_argument_at(toks, k)
+                            .is_some_and(|(tr, j)| self.trait_const_params.get(&tr)
+                                .or_else(|| self.trait_const_params.get(tr.rsplit("::").next()?))
+                                .is_some_and(|c| c.contains(&j)))
                             && let Some(value) = a.const_argument_bits() => value.to_string(),
                         a => self.dyn_src(a, n).unwrap_or_else(|| n.to_string()),
                     })
@@ -21077,26 +21089,58 @@ fn dyn_param_mark(n: &str) -> Option<(u8, &str)> {
     Some((i.parse().ok()?, name))
 }
 
-/// Whether token k of an object's text is a whole argument of the object's trait (`N` of `Foo < N >`, `Foo < u8 , N >`).
-/// There a const parameter's value is written as the number it is. Elsewhere (`Fn(T)`, `Foo<Vec<T>>`) the argument is
-/// a type, and a unit array (`[(); 3]`, which also stands for a const value) keeps its type's text
-fn whole_trait_argument(toks: &[crate::parse::Tok], k: usize) -> bool {
-    let (Some(before), Some(after)) = (k.checked_sub(1).and_then(|j| toks.get(j)), toks.get(k + 1)) else { return false };
+/// The trait and position of token k of an object's text where it is a whole argument of the object's trait (`N` of
+/// `Foo < N >` is `("Foo", 0)`, of `Foo < 'a , u8 , N >` `("Foo", 1)`: lifetimes are not counted, as among the trait's
+/// parameters). There a const parameter's value is written as the number it is. Elsewhere (`Fn(T)`, `Foo<Vec<T>>`), and
+/// at a type parameter, the argument is a type, and a unit array (`[(); 3]`, which also stands for a const value)
+/// keeps its type's text
+fn trait_argument_at(toks: &[crate::parse::Tok], k: usize) -> Option<(String, usize)> {
+    let before = toks.get(k.checked_sub(1)?)?;
+    let after = toks.get(k + 1)?;
     if !matches!(before.text.as_str(), "<" | ",") || !matches!(after.text.as_str(), ">" | ",") {
-        return false;
+        return None;
     }
-    let mut open = vec![];
+    // (the open brackets before k, each with its token's index)
+    let mut open: Vec<(usize, &str)> = vec![];
     for (j, t) in toks[..k].iter().enumerate() {
         match t.text.as_str() {
-            "<" | "(" | "[" => open.push(t.text.as_str()),
+            "<" | "(" | "[" | "{" => open.push((j, t.text.as_str())),
             ">" if j > 0 && toks[j - 1].text == "-" => {}
-            ">" | ")" | "]" => {
+            ">" | ")" | "]" | "}" => {
                 open.pop();
             }
             _ => {}
         }
     }
-    open == ["<"]
+    let [(lt, "<")] = open[..] else { return None };
+    // (the trait's path before its `<`: `Foo`, `m :: Foo`)
+    let ident = |t: &crate::parse::Tok| t.text.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    let mut start = lt.checked_sub(1).filter(|&j| ident(&toks[j]))?;
+    while start >= 2 && toks[start - 1].text == "::" && ident(&toks[start - 2]) {
+        start -= 2;
+    }
+    let name: String = toks[start..lt].iter().map(|t| t.text.as_str()).collect();
+    // (the position: the arguments before k at the trait's depth, lifetimes left out)
+    let mut index = 0;
+    let mut depth = 0usize;
+    let mut first = true;
+    for j in lt + 1..k {
+        let t = toks[j].text.as_str();
+        if depth == 0 && first {
+            first = false;
+            if !t.starts_with('\'') {
+                index += 1;
+            }
+        }
+        match t {
+            "<" | "(" | "[" | "{" => depth += 1,
+            ">" if toks[j - 1].text == "-" => {}
+            ">" | ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => first = true,
+            _ => {}
+        }
+    }
+    Some((name, index))
 }
 
 /// A struct's mark in a `dyn` type's text (Program::dyn_src): `__zs{id}`, struct id

@@ -117,13 +117,29 @@ mod review {
     impl C<12> for S {}
     impl C for S {}
 
+    // A type parameter bound to `[(); 3]` stays the type in `dyn Foo<T>`.
+    pub trait Foo<T> { fn f(&self, t: T) -> usize; }
+    impl Foo<[(); 3]> for S { fn f(&self, t: [(); 3]) -> usize { t.len() } }
+    impl Foo<u8> for S { fn f(&self, t: u8) -> usize { t as usize + 10 } }
+    fn foo<T>(x: &dyn Foo<T>, t: T) -> usize { x.f(t) }
+
+    // A field's `dyn C<N>` of `Holder<12>`, laid out before the functions are read.
+    pub struct Holder<const N: usize> { x: &'static dyn C<N> }
+    pub struct Outer { h: Holder<12>, g: Holder<7> }
+    static S0: S = S;
+
     pub fn run() {
         call::<[(); 3]>(&|a| println!("review: {:?}", a), [(); 3]);
+        let f: &dyn Foo<[(); 3]> = &S;
+        println!("review: {} {} {}", foo::<[(); 3]>(&S, [(); 3]), foo(&S, 5u8), foo(f, [(); 3]));
         let d: &dyn Tr = &S;
         let h: &dyn C<0xC> = &S;
         let b: &dyn C<{ 12 }> = &S;
         let e: &dyn C = &S;
         println!("review: {} {} {} {}", d.get(300), h.n(), b.n(), e.n());
+        let o = Outer { h: Holder { x: &S0 }, g: Holder { x: &S0 } };
+        let r: &dyn C<12> = o.h.x;
+        println!("review: {} {}", r.n(), o.g.x.n());
     }
 }
 
