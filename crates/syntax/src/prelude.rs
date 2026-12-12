@@ -2945,6 +2945,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("create_dir_all") || need.contains("DirBuilder") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
+    if need.contains("Cow") && need.contains("OsStr") {
+        need.insert("__CowOsStr");
+    }
     if sc.has("is_separator") {
         need.insert("__exr_path_is_separator");
     }
@@ -2962,6 +2965,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
             "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
+        if need.contains("Cow") && sc.has("Path") {
+            need.insert("__CowPath");
+        }
         if need.contains("collect") && sc.has("PathBuf") {
             need.insert("__pathbuf_from_iter");
         }
@@ -4057,6 +4063,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("reduce") {
         need.insert("fold");
+    }
+    if need.contains("__CowOsStr") {
+        op_impls.push("AsRef");
+        need.extend(["AsRef", "as_ref"]);
     }
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {

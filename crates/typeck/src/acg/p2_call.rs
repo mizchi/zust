@@ -1660,14 +1660,21 @@ impl Cx<'_> {
             return None;
         }
         let [Ty::Ref(false, item)] = self.prog.structs[result as usize].args.as_slice() else { return None };
-        if self.prog.has_param(**item) || has_hole(self.prog, **item) {
-            return None;
-        }
+        self.option_map_result_hint(recv, self.prog.base_of(result), **item)
+    }
+
+    /// The fallback to Option::unwrap_or also constrains the preceding map's callback result.
+    fn option_unwrap_or_map_hint(&self, recv: &Expr, fallback: &Expr) -> Option<Ty> {
+        let &option = self.prog.struct_index.get("Option")?;
+        self.option_map_result_hint(recv, option, self.peek(fallback)?)
+    }
+
+    fn option_map_result_hint(&self, recv: &Expr, option: u32, item: Ty) -> Option<Ty> {
         let Expr::MethodCall(_, name, _, _, _) = strip_paren(recv) else { return None };
-        if name != "map" {
+        if name != "map" || self.std_struct_name(option) != "Option" || self.prog.has_param(item) || has_hole(self.prog, item) {
             return None;
         }
-        self.prog.instantiate(self.prog.base_of(result), vec![**item]).ok().map(Ty::Struct)
+        self.prog.instantiate(option, vec![item]).ok().map(Ty::Struct)
     }
 
     /// Result::map_err keeps the receiver's success type. It can determine the
@@ -3765,16 +3772,23 @@ impl Cx<'_> {
                 if method == "map_err" && self.explicit_trait.is_none() && gargs.is_empty() && margs.len() == 1 {
                     return self.result_map_err_receiver_hint(recv, expected);
                 }
-                if !matches!(method, "unwrap" | "unwrap_unchecked" | "unwrap_or_else") {
+                if !matches!(method, "unwrap" | "unwrap_unchecked" | "unwrap_or" | "unwrap_or_else") {
                     return None;
                 }
                 let ty @ Ty::Struct(id) = self.peek(recv)? else { return None };
                 (matches!(self.std_struct_name(id), "Option" | "Result") && !self.prog.has_param(ty)
                     && !has_hole(self.prog, ty)).then_some(ty)
             });
-            let r = if method == "as_ref" && self.explicit_trait.is_none() && gargs.is_empty() && margs.is_empty()
-                && let Some(target) = self.option_as_ref_receiver_hint(recv, expected)
-            {
+            let map_hint = if self.explicit_trait.is_none() && gargs.is_empty() {
+                match (method, margs.as_slice()) {
+                    ("as_ref", []) => self.option_as_ref_receiver_hint(recv, expected),
+                    ("unwrap_or", [fallback]) => self.option_unwrap_or_map_hint(recv, fallback),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let r = if let Some(target) = map_hint {
                 let previous = self.option_map_hint.replace((strip_paren(recv) as *const Expr as usize, target));
                 let result = self.expr(recv, hint);
                 self.option_map_hint = previous;
@@ -7614,6 +7628,19 @@ impl Cx<'_> {
             return;
         }
         if sig.self_ty.is_some() {
+            return;
+        }
+        if let Ty::Struct(closure) = st
+            && self.prog.closure_of_struct.contains_key(&self.prog.base_of(closure))
+            && let Some(&count) = self.prog.trait_ngen.get(tr)
+            && let Some(known) = sol.get(1..count)
+            && let Some(arguments) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, known)
+        {
+            for (slot, argument) in sol.iter_mut().skip(1).zip(arguments) {
+                if slot.is_none() {
+                    *slot = Some(argument);
+                }
+            }
             return;
         }
         let Some(imps) = self.prog.impl_targs.get(tr) else { return };
