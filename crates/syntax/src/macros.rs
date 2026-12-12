@@ -44,13 +44,25 @@ enum FragmentOrigin {
 struct Rule {
     pat: Vec<Pt>,
     body: Vec<Pt>,
-    /// body_lets: the names its `let`s bind, those its match arms bind (renamed only where an argument names them), and
-    /// the let names their own initializers call (an outer item's there: those calls keep their names)
-    lets: std::cell::OnceCell<(Vec<String>, Vec<String>, Vec<String>)>,
+    lets: std::cell::OnceCell<TemplateLocals>,
     edition: u16,
     external: bool,
     /// Where the definition's tokens are in the source, when the expansion records it (MacroSpans::with_locations)
     site: Option<std::rc::Rc<DefinitionSite>>,
+}
+
+#[derive(Default)]
+struct LocalNames {
+    lets: Vec<String>,
+    arms: Vec<String>,
+    kept: Vec<String>,
+}
+
+#[derive(Default)]
+struct TemplateLocals {
+    root: LocalNames,
+    /// The brace offset within the template identifies a function's separate local scope.
+    functions: HashMap<usize, LocalNames>,
 }
 
 /// Where a `macro_rules!` definition's tokens are in the source: from the offset (in the text the expansion started
@@ -1823,11 +1835,24 @@ fn attributed_block_statement(mut body: String) -> String {
 
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
-fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>) {
+fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>, functions: &mut HashMap<usize, LocalNames>) {
     let arrow_at = |i| matches!((body.get(i), body.get(i + 1)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>');
     let mut i = 0;
     while i < body.len() {
         match &body[i] {
+            Pt::Tok(TokenTree::Ident(k)) if k == "fn" => {
+                if let Some((_, end)) = named_function_parts(body, i)
+                    && let Pt::Group(Delimiter::Brace, inner, span) = &body[end]
+                    && let Some(start) = span_start(*span)
+                {
+                    let mut local = LocalNames::default();
+                    body_lets(inner, &mut local.lets, &mut local.arms, &mut local.kept, functions);
+                    local.arms.retain(|name| !local.lets.contains(name));
+                    functions.insert(start, local);
+                    i = end + 1;
+                    continue;
+                }
+            }
             Pt::Tok(TokenTree::Ident(k)) if k == "let" => {
                 let mut j = i + 1;
                 if matches!(body.get(j), Some(Pt::Tok(TokenTree::Ident(m))) if m == "mut") {
@@ -1876,14 +1901,20 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                     out.push(n);
                 }
             }
-            // (a label defined in the body, `'x: loop`: kept as "'x". `&'static ::std::...` is a type.)
+            // Only expressions can introduce labels. A lifetime bound in an
+            // item such as `impl<'a: 'b>` remains visible inside its methods.
             Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '\'' => {
                 if let (Some(Pt::Tok(TokenTree::Ident(n))), Some(Pt::Tok(TokenTree::Punct(c)))) = (body.get(i + 1), body.get(i + 2)) {
-                    let n = format!("'{n}");
-                    let path = c.spacing() == Spacing::Joint
-                        && matches!(body.get(i + 3), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == ':');
-                    if c.as_char() == ':' && !path && !out.contains(&n) {
-                        out.push(n);
+                    let label_target = match body.get(i + 3) {
+                        Some(Pt::Tok(TokenTree::Ident(keyword))) => keyword == "loop" || keyword == "for" || keyword == "while",
+                        Some(Pt::Group(Delimiter::Brace, ..) | Pt::Var(..)) => true,
+                        _ => false,
+                    };
+                    if c.as_char() == ':' && label_target {
+                        let name = format!("'{n}");
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
                     }
                 }
             }
@@ -1904,10 +1935,10 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                         arms.push(n);
                     }
                 } else {
-                    body_lets(inner, out, arms, kept);
+                    body_lets(inner, out, arms, kept, functions);
                 }
             }
-            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _) => body_lets(inner, out, arms, kept),
+            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _) => body_lets(inner, out, arms, kept, functions),
             _ => {}
         }
         i += 1;
@@ -1944,7 +1975,7 @@ fn path_segment(tokens: &[Pt], k: usize) -> bool {
 /// outer item, the let's binding not being in scope there, and keep their names where the binding is renamed. None
 /// where a fn of the name is in the let's scope (its block's or an enclosing block's, not an inner block's): the fn is
 /// renamed with the binding, and so is the call
-fn kept_calls(body: &[Pt], kept: &[String], out: &mut Vec<usize>) {
+fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
     // (a fn of the name among the block's own items: a repetition's are the block's, an inner group's are not)
     fn defines_fn(body: &[Pt], name: &str) -> bool {
         body.iter().enumerate().any(|(k, t)| match t {
@@ -1976,31 +2007,38 @@ fn kept_calls(body: &[Pt], kept: &[String], out: &mut Vec<usize>) {
             }
         }
     }
-    // (scopes: the blocks around body, outermost first, body last)
-    fn walk<'a>(body: &'a [Pt], scopes: &mut Vec<&'a [Pt]>, kept: &[String], out: &mut Vec<usize>) {
+    // An initializer can reference an item from an enclosing block. Only an
+    // item whose own scope renames it needs the suffix at that call.
+    fn walk<'a>(
+        body: &'a [Pt], scopes: &mut Vec<(&'a [Pt], &'a LocalNames)>, locals: &'a LocalNames,
+        functions: &'a HashMap<usize, LocalNames>, out: &mut Vec<usize>,
+    ) {
         for (i, t) in body.iter().enumerate() {
             match t {
                 Pt::Tok(TokenTree::Ident(k)) if k == "let" => {
                     let stmt = &body[i + 1..];
                     let end = stmt.iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ';')).unwrap_or(stmt.len());
                     let Some(eq) = stmt[..end].iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '=')) else { continue };
-                    for n in kept {
-                        if binds(&stmt[..eq], n) && !scopes.iter().any(|s| defines_fn(s, n)) {
+                    for n in &locals.kept {
+                        let renamed = scopes.iter().rev().find(|(tokens, _)| defines_fn(tokens, n))
+                            .is_some_and(|(_, names)| names.lets.contains(n));
+                        if binds(&stmt[..eq], n) && !renamed {
                             calls(&stmt[eq + 1..end], n, out);
                         }
                     }
                 }
-                Pt::Group(_, inner, _) => {
-                    scopes.push(inner);
-                    walk(inner, scopes, kept, out);
+                Pt::Group(_, inner, span) if !is_mod_body(body, i) => {
+                    let names = span_start(*span).and_then(|start| functions.get(&start)).unwrap_or(locals);
+                    scopes.push((inner, names));
+                    walk(inner, scopes, names, functions, out);
                     scopes.pop();
                 }
-                Pt::Rep(inner, _, _) => walk(inner, scopes, kept, out),
+                Pt::Rep(inner, _, _) => walk(inner, scopes, locals, functions, out),
                 _ => {}
             }
         }
     }
-    walk(body, &mut vec![body], kept, out);
+    walk(body, &mut vec![(body, &template.root)], &template.root, &template.functions, out);
 }
 
 /// The names a tuple pattern binds, where each of its elements is a plain name (`ref`/`mut` allowed), `_` or such a
@@ -2172,35 +2210,50 @@ fn binding_hygiene_depth(binding: &Bind, names: &[String]) -> usize {
     }
 }
 
+impl LocalNames {
+    fn active(&self, binds: &Binds<'_>) -> std::borrow::Cow<'_, [String]> {
+        let mut active = std::borrow::Cow::Borrowed(self.lets.as_slice());
+        for name in self.arms.iter().filter(|name| binds.mentions(name)) {
+            active.to_mut().push(name.clone());
+        }
+        active
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hygiene<'a> {
+    locals: &'a [String],
+    items: &'a [String],
+    suffix: &'a str,
+    keep: &'a [usize],
+    functions: &'a HashMap<usize, LocalNames>,
+}
+
 fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>, input_has_hygiene: bool) -> Result<(), String> {
-    let (lets, arms, kept) = rule.lets.get_or_init(|| {
-        let (mut names, mut arms, mut kept) = (vec![], vec![], vec![]);
-        body_lets(&rule.body, &mut names, &mut arms, &mut kept);
-        arms.retain(|n| !names.contains(n));
-        (names, arms, kept)
+    let template = rule.lets.get_or_init(|| {
+        let mut template = TemplateLocals::default();
+        let LocalNames { lets, arms, kept } = &mut template.root;
+        body_lets(&rule.body, lets, arms, kept, &mut template.functions);
+        template.root.arms.retain(|name| !template.root.lets.contains(name));
+        template
     });
     // (the calls that keep their names: found again at each expansion, by the tokens' addresses in this rule's body)
     let mut keep = vec![];
-    if !kept.is_empty() {
-        kept_calls(&rule.body, kept, &mut keep);
+    if !template.root.kept.is_empty() || template.functions.values().any(|scope| !scope.kept.is_empty()) {
+        kept_calls(&rule.body, template, &mut keep);
     }
     // (a match arm's binding is renamed only where an argument names it (`read!(buf)` with `Markup(buf) => $buf = buf`):
     // elsewhere renaming it changes nothing, and most macros' arms (`Ok(val) => val`) are expanded often)
-    let with_arms;
-    let lets: &Vec<String> = if arms.is_empty() {
-        lets
-    } else {
-        let named: Vec<&String> = arms.iter().filter(|n| binds.values().any(|b| bind_names(b, n))).collect();
-        if named.is_empty() {
-            lets
-        } else {
-            with_arms = lets.iter().chain(named).cloned().collect::<Vec<String>>();
-            &with_arms
-        }
-    };
+    let bindings = Binds::Root(binds);
+    let lets = template.root.active(&bindings);
     // Recursive macros can forward a local bound by an earlier expansion of the same rule.
-    let captured = if input_has_hygiene && !lets.is_empty() {
-        binds.values().map(|b| binding_hygiene_depth(b, lets)).max().unwrap_or(0)
+    let captured = if input_has_hygiene {
+        let depth = |names: &[String]| {
+            if names.is_empty() { return 0; }
+            binds.values().map(|b| binding_hygiene_depth(b, names)).max().unwrap_or(0)
+        };
+        template.functions.values().map(|scope| depth(&scope.lets).max(depth(&scope.arms)))
+            .chain(std::iter::once(depth(&lets))).max().unwrap_or(0)
     } else {
         0
     };
@@ -2209,7 +2262,8 @@ fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, ed
         longer = "__mh".repeat(captured + 1);
         &longer
     };
-    transcribe(&rule.body, &Binds::Root(binds), out, (lets, suffix, &keep), editions, true, false)
+    let hygiene = Hygiene { locals: &lets, items: &[], suffix, keep: &keep, functions: &template.functions };
+    transcribe(&rule.body, &bindings, out, hygiene, editions, true, false)
 }
 
 /// The bindings a transcription reads: the match's, and over them, for each repetition being transcribed, its
@@ -2226,12 +2280,46 @@ impl<'a> Binds<'a> {
             Binds::Layer(m, up) => m.get(name).copied().or_else(|| up.get(name)),
         }
     }
+
+    fn mentions(&self, name: &str) -> bool {
+        match self {
+            Binds::Root(m) => m.values().any(|b| bind_names(b, name)),
+            Binds::Layer(m, up) => m.values().any(|b| bind_names(b, name)) || up.mentions(name),
+        }
+    }
 }
 
 struct HygienicParams {
+    name: usize,
     params: usize,
     body: usize,
+    has_self: bool,
     names: Vec<String>,
+}
+
+/// The parameter list and body of a named item, including a metavariable name.
+fn named_function_parts(body: &[Pt], keyword: usize) -> Option<(usize, usize)> {
+    if !matches!(body.get(keyword + 1), Some(Pt::Tok(TokenTree::Ident(_)) | Pt::Var(..))) {
+        return None;
+    }
+    let mut angles = 0usize;
+    let mut params = None;
+    for (slot, token) in body.iter().enumerate().skip(keyword + 2) {
+        match token {
+            Pt::Tok(TokenTree::Punct(p)) if p.as_char() == '<' => angles += 1,
+            Pt::Tok(TokenTree::Punct(p)) if p.as_char() == '>' && angles > 0
+                && !matches!(&body[slot - 1], Pt::Tok(TokenTree::Punct(q))
+                    if q.as_char() == '-' && q.spacing() == Spacing::Joint) =>
+            {
+                angles -= 1;
+            }
+            Pt::Group(Delimiter::Parenthesis, _, _) if angles == 0 && params.is_none() => params = Some(slot),
+            Pt::Group(Delimiter::Brace, _, _) if angles == 0 => return params.map(|params| (params, slot)),
+            Pt::Tok(TokenTree::Punct(p)) if angles == 0 && p.as_char() == ';' => break,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Keep template parameters distinct from same-spelled locals supplied as macro arguments.
@@ -2256,62 +2344,67 @@ fn hygienic_fn_params(body: &[Pt], binds: &Binds<'_>) -> Vec<HygienicParams> {
 
     let mut result = Vec::new();
     for (index, token) in body.iter().enumerate() {
-        if !matches!(token, Pt::Tok(TokenTree::Ident(word)) if word == "fn")
-            || !matches!(body.get(index + 1), Some(Pt::Tok(TokenTree::Ident(_)) | Pt::Var(..)))
-        {
+        if !matches!(token, Pt::Tok(TokenTree::Ident(word)) if word == "fn") {
             continue;
         }
-        let mut angles = 0usize;
-        let mut params = None;
-        for (slot, token) in body.iter().enumerate().skip(index + 2) {
-            match token {
-                Pt::Tok(TokenTree::Punct(p)) if p.as_char() == '<' => angles += 1,
-                Pt::Tok(TokenTree::Punct(p)) if p.as_char() == '>' && angles > 0
-                    && !matches!(&body[slot - 1], Pt::Tok(TokenTree::Punct(q))
-                        if q.as_char() == '-' && q.spacing() == Spacing::Joint) =>
-                {
-                    angles -= 1;
-                }
-                Pt::Group(Delimiter::Parenthesis, tokens, _) if angles == 0 && params.is_none() => {
-                    params = Some((slot, tokens));
-                }
-                Pt::Group(Delimiter::Brace, block, _) if angles == 0 => {
-                    if let Some((params, tokens)) = params {
-                        let names: Vec<_> = tokens.split(|token| matches!(token, Pt::Tok(TokenTree::Punct(p)) if p.as_char() == ','))
-                            .filter_map(|param| {
-                                let param = match param {
-                                    [Pt::Tok(TokenTree::Ident(word)), rest @ ..] if word == "mut" => rest,
-                                    _ => param,
-                                };
-                                match param {
-                                    [Pt::Tok(TokenTree::Ident(name)), Pt::Tok(TokenTree::Punct(colon)), ty @ ..]
-                                        if colon.as_char() == ':'
-                                            && !(colon.spacing() == Spacing::Joint
-                                                && matches!(ty.first(), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == ':'))
-                                            && binds_name(block, binds, name) =>
-                                    {
-                                        Some(name.to_string())
-                                    }
-                                    _ => None,
-                                }
-                            }).collect();
-                        if !names.is_empty() {
-                            result.push(HygienicParams { params, body: slot, names });
-                        }
+        let Some((params, slot)) = named_function_parts(body, index) else { continue };
+        let (Pt::Group(Delimiter::Parenthesis, tokens, _), Pt::Group(Delimiter::Brace, block, _)) =
+            (&body[params], &body[slot]) else { continue };
+        let has_self = tokens.iter().find(|token| {
+            !matches!(token, Pt::Tok(TokenTree::Punct(p)) if p.as_char() == '&')
+                && !matches!(token, Pt::Tok(TokenTree::Ident(word)) if word == "mut")
+        }).is_some_and(|token| matches!(token, Pt::Tok(TokenTree::Ident(word)) if word == "self"));
+        let names = tokens.split(|token| matches!(token, Pt::Tok(TokenTree::Punct(p)) if p.as_char() == ','))
+            .filter_map(|param| {
+                let param = match param {
+                    [Pt::Tok(TokenTree::Ident(word)), rest @ ..] if word == "mut" => rest,
+                    _ => param,
+                };
+                match param {
+                    [Pt::Tok(TokenTree::Ident(name)), Pt::Tok(TokenTree::Punct(colon)), ty @ ..]
+                        if colon.as_char() == ':'
+                            && !(colon.spacing() == Spacing::Joint
+                                && matches!(ty.first(), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == ':'))
+                            && binds_name(block, binds, name) =>
+                    {
+                        Some(name.to_string())
                     }
-                    break;
+                    _ => None,
                 }
-                Pt::Tok(TokenTree::Punct(p)) if angles == 0 && p.as_char() == ';' => break,
-                _ => {}
-            }
-        }
+            }).collect();
+        result.push(HygienicParams { name: index + 1, params, body: slot, has_self, names });
     }
     result
 }
 
-fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String], &str, &[usize]), mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
-    let (lets, suffix, keep) = hygiene;
+fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>, mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
+    let Hygiene { locals, suffix, keep, .. } = hygiene;
     let functions = hygienic_fn_params(body, binds);
+    // Free items can be used inside another item's body. Locals and labels
+    // cannot cross that boundary. An unrenamed item shadows an outer renamed one.
+    let mut items = std::borrow::Cow::Borrowed(hygiene.items);
+    if !locals.is_empty() || !items.is_empty() {
+        for function in &functions {
+            if function.has_self { continue; }
+            let Pt::Tok(TokenTree::Ident(ident)) = &body[function.name] else { continue };
+            let renamed = locals.iter().any(|name| *ident == name.as_str());
+            match (items.iter().position(|name| *ident == name.as_str()), renamed) {
+                (None, true) => items.to_mut().push(ident.to_string()),
+                (Some(index), false) => { items.to_mut().remove(index); }
+                _ => {}
+            }
+        }
+    }
+    let hygiene = Hygiene { items: &items, ..hygiene };
+    let combined;
+    let lets: &[String] = if items.is_empty() {
+        locals
+    } else if locals.is_empty() {
+        &items
+    } else {
+        combined = locals.iter().chain(items.iter()).cloned().collect::<Vec<_>>();
+        &combined
+    };
     let punct = |k: usize, c: char| matches!(body.get(k), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == c);
     for (k, p) in body.iter().enumerate() {
         if let Some(editions) = editions.as_deref_mut() {
@@ -2394,14 +2487,32 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String],
                 };
                 out.push_str(o);
                 // (a module's body in the expansion is no block: its names are items, not the body's `let`s)
-                let function_lets;
-                let inner_lets: &[String] = if is_mod_body(body, k) {
-                    &[]
+                let function_locals;
+                let inner = inner.as_slice();
+                let scope = if is_mod_body(body, k) {
+                    Hygiene { locals: &[], items: &[], ..hygiene }
                 } else if let Some(function) = functions.iter().find(|f| f.params == k || f.body == k) {
-                    function_lets = lets.iter().chain(&function.names).cloned().collect::<Vec<_>>();
-                    &function_lets
+                    let local = match &body[function.body] {
+                        Pt::Group(_, _, span) => span_start(*span).and_then(|at| hygiene.functions.get(&at)),
+                        _ => None,
+                    };
+                    let mut local = local.map_or(std::borrow::Cow::Borrowed(&[][..]), |locals| locals.active(binds));
+                    if !function.names.is_empty() {
+                        local.to_mut().extend(function.names.iter().cloned());
+                    }
+                    function_locals = local;
+                    Hygiene { locals: &function_locals, ..hygiene }
                 } else {
-                    lets
+                    hygiene
+                };
+                let scoped_names;
+                let inner_lets = if scope.locals.is_empty() {
+                    scope.items
+                } else if scope.items.is_empty() {
+                    scope.locals
+                } else {
+                    scoped_names = scope.locals.iter().chain(scope.items).cloned().collect::<Vec<_>>();
+                    &scoped_names
                 };
                 // (a format string's captures of the body's own names, `n => return write!(f, "{n}")`: renamed as the
                 // names are)
@@ -2440,22 +2551,22 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String],
                         }
                     }
                     if parts.is_empty() {
-                        transcribe(inner, binds, out, (inner_lets, suffix, keep), editions.as_deref_mut(), true, preserve_crate)?;
+                        transcribe(inner, binds, out, scope, editions.as_deref_mut(), true, preserve_crate)?;
                     } else {
                         let mut last = 0;
                         for (j, n) in &parts {
                             fixed.clear();
                             fixed.extend_from_slice(&inner[last..*j]);
-                            transcribe(&fixed, binds, out, (inner_lets, suffix, keep), editions.as_deref_mut(), true, preserve_crate)?;
+                            transcribe(&fixed, binds, out, scope, editions.as_deref_mut(), true, preserve_crate)?;
                             out.push_str(&format!("{n}: {n}{suffix} "));
                             last = j + 1;
                         }
                         fixed.clear();
                         fixed.extend_from_slice(&inner[last..]);
-                        transcribe(&fixed, binds, out, (inner_lets, suffix, keep), editions.as_deref_mut(), true, preserve_crate)?;
+                        transcribe(&fixed, binds, out, scope, editions.as_deref_mut(), true, preserve_crate)?;
                     }
                 } else {
-                    transcribe(inner, binds, out, (inner_lets, suffix, keep), editions.as_deref_mut(), true, preserve_crate)?;
+                    transcribe(inner, binds, out, scope, editions.as_deref_mut(), true, preserve_crate)?;
                 }
                 if let Some(editions) = editions.as_deref_mut() {
                     editions.struct_fields = outer_fields.unwrap_or(false);
@@ -3269,10 +3380,11 @@ fn collect_defs(
     crate_module: Option<&str>, may_have_std_aliases: bool, origin_at: &dyn Fn(usize) -> (u16, bool, Option<usize>),
     mut generated_exports: Option<&mut String>, site_at: Option<&dyn Fn(usize, usize) -> DefinitionSite>,
     mut usage: Option<(&mut unused::Usage, &dyn Fn(usize) -> Option<(u32, u32)>)>,
+    local: &mut LocalMacros, edit_count: usize,
 ) -> Result<Vec<String>, String> {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
-        let (close, _) = brackets(b, &toks);
+        let (close, depth) = brackets(b, &toks);
         let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
         let std_aliases = if may_have_std_aliases {
             standard_aliases_for_definitions(text, &toks, &close, crate_module)
@@ -3285,6 +3397,7 @@ fn collect_defs(
         // (the `#[macro_export]` ones defined here: two of one name are E0428, as both are at the crate's root)
         let mut exported_here: Vec<String> = vec![];
         let lint_scopes = usage.is_some().then(|| unused::Scope::all(b, &toks, &close));
+        let mut scope = (0, toks.len());
         let mut i = 0;
         while i + 3 < toks.len() {
             let is_def = toks[i].0 == 0 && tk(i) == b"macro_rules" && sym(i + 1, b'!') && toks[i + 2].0 == 0 && close[i + 3] != usize::MAX;
@@ -3353,6 +3466,15 @@ fn collect_defs(
                 usage.add(&rules, &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
                     lint_sites.into_iter().map(|site| site.and_then(|site| location(body_start + site))).collect());
             }
+            if dependency.is_none() {
+                // Cache the surrounding group for consecutive definitions in the same scope.
+                if (depth[i] != scope.0 || i >= scope.1) && depth[i] != 0 {
+                    let end = (0..i).rev().map(|open| close[open]).find(|&end| end != usize::MAX && end > i).unwrap_or(toks.len());
+                    scope = (depth[i], end);
+                }
+                let end = if depth[i] == 0 { text.len() } else { toks.get(scope.1).map_or(text.len(), |token| token.1) };
+                local.add(&name, toks[i].1..end, edit_count, rules.clone());
+            }
             macros.insert(name.clone(), rules);
             if let Some(f) = first.as_deref_mut() {
                 let at = if exported { usize::MAX } else { toks[i].1 };
@@ -3375,6 +3497,79 @@ fn collect_defs(
         }
         *text = String::from_utf8(bb).map_err(|e| e.to_string())?;
         Ok(exported_here)
+}
+
+/// Textual bindings survive blanking the definitions and can be imported by
+/// an unqualified use item. They keep their identity even when names repeat.
+#[derive(Default)]
+struct LocalMacros {
+    names: HashMap<String, Vec<usize>>,
+    definitions: Vec<LocalMacro>,
+}
+
+struct LocalMacro {
+    range: std::ops::Range<usize>,
+    edit_count: usize,
+    key: String,
+    rules: std::rc::Rc<[Rule]>,
+}
+
+impl LocalMacros {
+    fn add(&mut self, name: &str, range: std::ops::Range<usize>, edit_count: usize, rules: std::rc::Rc<[Rule]>) {
+        let id = self.definitions.len();
+        if let Some(indices) = self.names.get_mut(name) {
+            indices.push(id);
+        } else {
+            self.names.insert(name.to_string(), vec![id]);
+        }
+        self.definitions.push(LocalMacro { range, edit_count, key: format!("\0{id}"), rules });
+    }
+
+    // Only unqualified leaves can see a textual binding. A use tree whose
+    // first segment is already qualified can keep the usual fast path.
+    fn may_import(&self, text: &str, tokens: &[(u8, usize, usize)]) -> bool {
+        if self.names.is_empty() {
+            return false;
+        }
+        text.match_indices("use").any(|(at, _)| {
+            let Ok(i) = tokens.binary_search_by_key(&at, |token| token.1) else { return false };
+            if tokens[i].2 != at + 3 {
+                return false;
+            }
+            let Some(&(_, start, end)) = tokens.get(i + 1) else { return false };
+            let name = &text[start..end];
+            name == "{" || self.names.contains_key(name)
+                && tokens.get(i + 2).is_none_or(|token| text.as_bytes()[token.1] != b':')
+        })
+    }
+
+    fn target(&self, name: &str, mut at: usize, edits: &[(usize, usize, usize)]) -> Option<&str> {
+        let mut through = edits.len();
+        let mut chosen = None::<(usize, &str)>;
+        for &id in self.names.get(name)?.iter().rev() {
+            let def = &self.definitions[id];
+            let prior = &edits[def.edit_count..through];
+            at = ExpansionOrigins::before_edits(at, prior);
+            if let Some((start, _)) = &mut chosen {
+                *start = ExpansionOrigins::before_edits(*start, prior);
+            }
+            through = def.edit_count;
+            if def.range.contains(&at) && chosen.is_none_or(|(start, _)| start < def.range.start) {
+                chosen = Some((def.range.start, &def.key));
+            }
+        }
+        chosen.map(|(_, key)| key)
+    }
+
+    fn get(&self, key: &str) -> Option<&std::rc::Rc<[Rule]>> {
+        let id = key.strip_prefix('\0')?.parse::<usize>().ok()?;
+        Some(&self.definitions.get(id)?.rules)
+    }
+
+    fn rules<'a>(&'a self, key: &str, macros: &'a MacroRules) -> Option<&'a std::rc::Rc<[Rule]>> {
+        if key.starts_with('\0') { self.get(key) } else { macros.get(key) }
+    }
+
 }
 
 fn scoped_assertion(name: &[u8]) -> Option<&'static str> {
@@ -3748,6 +3943,7 @@ fn std_path(b: &[u8], toks: &[(u8, usize, usize)], i: usize) -> bool {
 #[derive(Default)]
 struct MacroAliases<'a> {
     names: HashMap<String, Vec<MacroImport<'a>>>,
+    has_local: bool,
     root: usize,
     modules: Vec<(usize, usize)>,
     standard_named_modules: Vec<(&'a str, usize, usize, usize)>,
@@ -3796,7 +3992,7 @@ struct MacroImport<'a> {
     module: usize,
 }
 
-struct ExportedMacroImport {
+struct ExportedMacroImport<'a> {
     start: usize,
     end: usize,
     module: usize,
@@ -3805,6 +4001,27 @@ struct ExportedMacroImport {
     module_only: bool,
     path: Vec<String>,
     alias: String,
+    local_target: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct LocalMacroSources<'a> {
+    macros: &'a LocalMacros,
+    edits: &'a [(usize, usize, usize)],
+}
+
+impl<'a> LocalMacroSources<'a> {
+    fn prefer_rules(self, alias: &str, offset: usize, imported: &str, qualified: bool) -> Option<&'a std::rc::Rc<[Rule]>> {
+        let rules = self.macros.get(imported)?;
+        // A textual definition visible at an unqualified call shadows its import.
+        if !qualified
+            && let Some(key) = self.macros.target(alias, offset, self.edits)
+            && let Some(local) = self.macros.get(key)
+        {
+            return Some(local);
+        }
+        Some(rules)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3813,6 +4030,7 @@ enum MacroSources<'a> {
         names: &'a [String],
         dependencies: Option<&'a DependencyMacroRoutes<'a>>,
         public_only: bool,
+        local: Option<LocalMacroSources<'a>>,
     },
     Standard(&'a [&'a str]),
 }
@@ -3866,23 +4084,36 @@ impl<'a> MacroAliases<'a> {
                     tk(before) == "pub" || (tk(before) == ")" && (0..before).rev().find(|&open| close[open] == before)
                         .and_then(|open| open.checked_sub(1)).is_some_and(|i| tk(i) == "pub"))
                 });
-                if let MacroSources::Exported { public_only, dependencies, .. } = sources {
+                if let MacroSources::Exported { public_only, dependencies, local, .. } = sources {
                     let mut semi = k + 1;
                     while semi < end && tk(semi) != ";" {
                         semi = if close[semi] != usize::MAX { close[semi] + 1 } else { semi + 1 };
                     }
                     if semi < end && (!public_only || k > 0 && tk(k - 1) == "pub") {
                         let mut paths = Vec::new();
-                        let mut self_items = Vec::new();
-                        crate::lexer::use_walk_in(toks, text.as_bytes(), k + 1, semi, vec![], &mut paths, &mut self_items);
-                        for (i, (path, alias)) in paths.into_iter().enumerate() {
-                            if let (Ok(path), Ok(alias)) = (path.into_iter().map(String::from_utf8).collect(), String::from_utf8(alias))
+                        let mut flags = Vec::new();
+                        crate::lexer::use_walk_leaves(toks, text.as_bytes(), k + 1, semi, vec![], false, &mut paths,
+                            &mut |index, module_only, absolute| {
+                                if module_only || absolute {
+                                    flags.push((index, module_only, absolute));
+                                }
+                            });
+                        let mut flags = flags.into_iter().peekable();
+                        for (index, (path, alias)) in paths.into_iter().enumerate() {
+                            let (module_only, absolute) = flags.next_if(|&(i, _, _)| i == index)
+                                .map_or((false, false), |(_, module_only, absolute)| (module_only, absolute));
+                            let path = path.into_iter().map(String::from_utf8).collect::<Result<Vec<_>, _>>();
+                            if let (Ok(path), Ok(alias)) = (path, String::from_utf8(alias))
                                 && alias != "_"
                             {
-                                let absolute = tk(k + 1) == ":";
                                 if !absolute || dependencies.is_some() {
-                                    let module_only = self_items.contains(&i);
-                                    exported_imports.push(ExportedMacroImport { start, end, module, public, absolute, module_only, path, alias });
+                                    let local_target = match (&path[..], local) {
+                                        ([name], Some(local)) if !absolute && !module_only && alias != "*" => {
+                                            local.macros.target(name, toks[k].1, local.edits)
+                                        }
+                                        _ => None,
+                                    };
+                                    exported_imports.push(ExportedMacroImport { start, end, module, public, absolute, module_only, path, alias, local_target });
                                 }
                             }
                         }
@@ -3965,7 +4196,7 @@ impl<'a> MacroAliases<'a> {
     }
 
     fn resolve_exported(
-        &mut self, exported: &'a [String], imports: &[ExportedMacroImport],
+        &mut self, exported: &'a [String], imports: &[ExportedMacroImport<'a>],
         modules: HashMap<(usize, &'a str), usize>, parents: &HashMap<usize, usize>,
         dependencies: Option<&'a DependencyMacroRoutes<'a>>,
     ) {
@@ -4039,7 +4270,9 @@ impl<'a> MacroAliases<'a> {
                         }
                     }
                 };
-                if let Some(from) = from {
+                if let Some(target) = import.local_target {
+                    add(&import.alias, target);
+                } else if let Some(from) = from {
                     if glob {
                         for (alias, &target) in prior.get(&from).into_iter().flatten() {
                             add(alias, target);
@@ -4075,6 +4308,7 @@ impl<'a> MacroAliases<'a> {
                     {
                         continue;
                     }
+                    self.has_local |= target.starts_with('\0');
                     self.names.entry(alias.clone()).or_default().push(MacroImport {
                         start: import.start, end: import.end, target, standard_root: None,
                         absolute: false, public: import.public, module: import.module,
@@ -4165,6 +4399,10 @@ impl<'a> MacroAliases<'a> {
         imports.iter().filter(in_scope).max_by_key(|imp| imp.start)
     }
 
+    fn has_local_alias(&self, name: &str) -> bool {
+        self.has_local && self.names.get(name).is_some_and(|imports| imports.iter().any(|import| import.target.starts_with('\0')))
+    }
+
     fn standard_call(&self, at: usize, token: impl Fn(usize) -> &'a str) -> Option<(usize, &'a str, &'a str)> {
         if self.names.is_empty() {
             return None;
@@ -4219,7 +4457,7 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
     let tokens = crate::lexer::tokenize(source.as_bytes());
     let (close, _) = brackets(source.as_bytes(), &tokens);
     let scope = MacroAliases::new(source, &tokens, &close, Some(crate_module), MacroSources::Exported {
-        names: &names, dependencies: None, public_only: true,
+        names: &names, dependencies: None, public_only: true, local: None,
     });
     let Some(modules) = scope.module_macros.as_deref() else {
         return Vec::new();
@@ -4644,6 +4882,7 @@ fn expand_joined(
     let lines = track_locations.then(|| LineIndex::new(src));
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
     let mut macros = MacroRules::default();
+    let mut local_macros = LocalMacros::default();
     let mut first: HashMap<String, usize> = HashMap::default();
     let env: &[(String, String)] = cfg.map_or(&[], |c| &c.env[..]);
     let mut initial_item_expansion = false;
@@ -4671,7 +4910,7 @@ fn expand_joined(
     let lint_location = |at| lint_at(&origins, at);
     collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| definition_at(&origins, at), None,
         track_locations.then_some(&|start, end| site_at(&origins, start, end)),
-        usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)))?;
+        usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?;
     let mut exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
@@ -4716,6 +4955,8 @@ fn expand_joined(
     let limit = text.len().saturating_mul(64).max(16 << 20);
     let depth_limit = recursion_limit(&text);
     let mut deep: Option<(String, usize)> = None;
+    let mut recheck_local_imports = true;
+    let mut may_have_local_imports = false;
     // (one more round than the limit: the last one only finds that nothing is left to expand)
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
@@ -4731,11 +4972,13 @@ fn expand_joined(
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
                 &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
                 track_locations.then_some(&|start, end| site_at(&origins, start, end)),
-                usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)))?);
+                usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
+            recheck_local_imports = true;
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
         let mut pm_done = !pms.is_empty() && pm_items(&mut text, src, pms, env, cfg, &mut first, &mut origins)?;
+        recheck_local_imports |= pm_done;
         if pm_done && !may_have_std_aliases {
             may_have_std_aliases = may_use_std_macro_alias(&text);
         }
@@ -4745,14 +4988,18 @@ fn expand_joined(
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
                 &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
                 track_locations.then_some(&|start, end| site_at(&origins, start, end)),
-                usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)))?);
+                usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
         let (close, depth) = brackets(b, &toks);
-        let aliases = if dependency_routes.is_some() || !exported.is_empty() && text.contains("use") {
+        let local = LocalMacroSources { macros: &local_macros, edits: &origins.edits };
+        if recheck_local_imports && !may_have_local_imports {
+            may_have_local_imports = local_macros.may_import(&text, &toks);
+        }
+        let aliases = if dependency_routes.is_some() || !exported.is_empty() && text.contains("use") || may_have_local_imports {
             MacroAliases::new(&text, &toks, &close, crate_module, MacroSources::Exported {
-                names: &exported, dependencies: dependency_routes, public_only: false,
+                names: &exported, dependencies: dependency_routes, public_only: false, local: may_have_local_imports.then_some(local),
             })
         } else {
             MacroAliases::default()
@@ -4807,7 +5054,7 @@ fn expand_joined(
             let module_target = aliases.module_macros.as_deref().and_then(|paths| {
                 aliases.exported_module_call(paths, i, tk_str, |segment| toks[segment].0 == 0 && !label(segment))
             });
-            let mut rules = macros.get(module_target.unwrap_or(key)).or_else(|| {
+            let imported = || {
                 if aliases.names.is_empty() {
                     return None;
                 }
@@ -4818,8 +5065,21 @@ fn expand_joined(
                 } else {
                     return None;
                 };
-                macros.get(aliases.binding(key, i, qualifier)?.target)
-            });
+                Some((aliases.binding(key, i, qualifier)?.target, qualifier.is_some()))
+            };
+            let mut rules = if let Some(target) = module_target {
+                local_macros.rules(target, &macros)
+            } else {
+                let preferred = || {
+                    let (target, qualified) = imported()?;
+                    local.prefer_rules(name, ident_start, target, qualified)
+                };
+                aliases.has_local.then(preferred).flatten().or_else(|| {
+                    // A qualified call to a local alias can wait for its
+                    // module to be emitted in another round.
+                    if colons(i) && aliases.has_local_alias(key) { None } else { macros.get(key) }
+                })
+            }.or_else(|| local_macros.rules(imported()?.0, &macros));
             if is_stringify
                 && ((bare_stringify && rules.is_none())
                     || (i >= 3
@@ -5223,6 +5483,7 @@ fn expand_joined(
                 || matches!(r.2.as_str(), "::core::concat" | "::core::stringify")
                 || has_pin_module && r.2.as_bytes().contains(&b'!')
         });
+        recheck_local_imports = !may_have_local_imports && reps.iter().any(|r| r.2.contains("use"));
         if (again || track_aliases) && !may_have_std_aliases {
             may_have_std_aliases = reps.iter().any(|r| may_import_std_macro_alias(&r.2));
         }
@@ -5814,6 +6075,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     let mut origins = ExpansionOrigins::default();
     let mut text = rename_shadowed_macros(src, &mut origins, None, None).unwrap_or_else(|| src.to_string());
     let mut macros = MacroRules::default();
+    let mut local_macros = LocalMacros::default();
     // 1. 定義を集めて消す (関数の本体や `mod m { .. }` の中の定義も)
     {
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
@@ -5822,6 +6084,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         fn collect(
             ts: TokenStream, text: &str, macros: &mut MacroRules,
             cut: &mut Vec<(usize, usize)>, std_calls: &[usize],
+            local: &mut LocalMacros, scope_end: usize, edit_count: usize,
         ) {
             let toks: Vec<TokenTree> = ts.into_iter().collect();
             let mut i = 0;
@@ -5839,7 +6102,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                         let r = g.span().byte_range();
                         let inner = if r.start <= r.end && r.end <= text.len() { &text[r.start..r.end] } else { "" };
                         if inner.is_empty() || inner.contains("macro_rules") {
-                            collect(g.stream(), text, macros, cut, std_calls);
+                            collect(g.stream(), text, macros, cut, std_calls, local, r.end.saturating_sub(1), edit_count);
                         }
                     }
                     i += 1;
@@ -5864,9 +6127,12 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                         }
                     }
                 }
-                macros.insert(name.to_string(), rules.into());
+                let name = name.to_string();
+                let rules: std::rc::Rc<[Rule]> = rules.into();
                 // `#[macro_export]` などの属性も消す
                 let mut st = toks[i].span().byte_range().start;
+                local.add(&name, st..scope_end, edit_count, rules.clone());
+                macros.insert(name, rules);
                 if i >= 2 {
                     if let (TokenTree::Punct(h), TokenTree::Group(a)) = (&toks[i - 2], &toks[i - 1]) {
                         if h.as_char() == '#' && a.delimiter() == Delimiter::Bracket {
@@ -5884,7 +6150,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                 i += 4;
             }
         }
-        collect(ts, &text, &mut macros, &mut cut, &std_calls);
+        collect(ts, &text, &mut macros, &mut cut, &std_calls, &mut local_macros, text.len(), origins.edits.len());
         let mut b = text.into_bytes();
         for (a, e) in cut {
             for x in &mut b[a..e] {
@@ -5907,12 +6173,13 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
-            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None, None, None)?);
+            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None, None, None,
+                &mut local_macros, origins.edits.len())?);
         }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
         let std_calls = if may_import_as_stringify(&text) { standard_code_alias_offsets(&text) } else { Vec::new() };
-        let tokens = if !exported.is_empty() && text.contains("use") {
+        let tokens = if text.contains("use") && (!exported.is_empty() || !local_macros.names.is_empty()) {
             crate::lexer::tokenize(text.as_bytes())
         } else {
             Vec::new()
@@ -5921,13 +6188,14 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             let (close, _) = brackets(text.as_bytes(), &tokens);
             MacroAliases::new(&text, &tokens, &close, None, MacroSources::Exported {
                 names: &exported, dependencies: None, public_only: false,
+                local: Some(LocalMacroSources { macros: &local_macros, edits: &origins.edits }),
             })
         });
         let scope = ReferenceScope {
             depth: 0, brace: false, item: true, concat_args: false, eager_depth: 0, remaining: depth_limit - round,
             aliases: aliases.as_ref().map(|aliases| (aliases, tokens.as_slice())),
         };
-        find_calls(ts, &macros, &origins, &text, &std_calls, scope, &mut reps)?;
+        find_calls(ts, &macros, &local_macros, &origins, &text, &std_calls, scope, &mut reps)?;
         if reps.is_empty() {
             return Ok(Some(text));
         }
@@ -5940,7 +6208,8 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         }
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい)
         let again = reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros)
-            || aliases.as_ref().is_some_and(|aliases| aliases.names.keys().any(|name| r.2.contains(name))));
+            || aliases.as_ref().is_some_and(|aliases| aliases.names.keys().any(|name| r.2.contains(name))
+                || aliases.module_macros.as_deref().is_some_and(|modules| modules.may_emit_call(&r.2))));
         let one_pass = !overlap_from_back(reps.iter().map(|r| (r.0, r.1)));
         let mut edits = Vec::new();
         for (a, e, rep) in reps {
@@ -5994,6 +6263,7 @@ struct ReferenceScope<'a> {
 fn find_calls(
     ts: TokenStream,
     macros: &MacroRules,
+    local_macros: &LocalMacros,
     origins: &ExpansionOrigins,
     text: &str,
     std_calls: &[usize],
@@ -6029,9 +6299,34 @@ fn find_calls(
                             None
                         };
                         let binding = aliases.binding(key, call, module.as_deref())?;
-                        macros.get(binding.target)
+                        Some((binding.target, qualified))
                     };
-                    if let Some(rules) = macros.get(key).or_else(imported).filter(|_| !std_path_tt(&toks, i)) {
+                    let module = || {
+                        let (aliases, tokens) = aliases?;
+                        let paths = aliases.module_macros.as_deref()?;
+                        let offset = name.span().byte_range().start;
+                        let call = tokens.binary_search_by_key(&offset, |token| token.1).ok()?;
+                        let target = aliases.exported_module_call(paths, call, |i| {
+                            tokens.get(i).map_or("", |&(_, start, end)| &text[start..end])
+                        }, |i| tokens[i].0 == 0)?;
+                        local_macros.rules(target, macros)
+                    };
+                    let preferred = || {
+                        if !aliases.is_some_and(|(aliases, _)| aliases.has_local) { return None; }
+                        let (target, qualified) = imported()?;
+                        let local = LocalMacroSources { macros: local_macros, edits: &origins.edits };
+                        local.prefer_rules(&name_text, name.span().byte_range().start, target, qualified)
+                    };
+                    let direct = || {
+                        if !unqualified && aliases.is_some_and(|(aliases, _)| aliases.has_local_alias(key)) {
+                            None
+                        } else {
+                            macros.get(key)
+                        }
+                    };
+                    if let Some(rules) = module().or_else(preferred).or_else(direct)
+                        .or_else(|| local_macros.rules(imported()?.0, macros)).filter(|_| !std_path_tt(&toks, i))
+                    {
                         if eager_depth != 0 && eager_depth >= remaining {
                             let lc = name.span().start();
                             return Err(format!("{}:{}: recursion limit reached while expanding `{name}!`", lc.line, lc.column + 1));
@@ -6225,7 +6520,7 @@ fn find_calls(
                 let concat_args = i >= 2 && punct(i - 1, '!') && matches!(&toks[i - 2], TokenTree::Ident(name) if name == "concat")
                     && ((!colons(i - 2) && !macros.contains_key("concat")) || std_path_tt(&toks, i - 2));
                 let inner_scope = ReferenceScope { depth: depth + 1, brace, item: module, concat_args, eager_depth: eager_depth + usize::from(concat_args), ..scope };
-                find_calls(g.stream(), macros, origins, text, std_calls, inner_scope, out)?;
+                find_calls(g.stream(), macros, local_macros, origins, text, std_calls, inner_scope, out)?;
             }
         }
         i += 1;
@@ -7386,7 +7681,7 @@ const VALUE: V = include!("value.rs");
     }
 
     /// A body's own `let core` is renamed for hygiene, but not a field or method of that name after `.`:
-    /// `self.core.core` (chacha20 0.10's `impl_chacha_rng!`). A parameter of the name is renamed with it
+    /// `self.core.core` (chacha20 0.10's `impl_chacha_rng!`). A sibling function's parameter keeps its name
     #[test]
     fn hygiene_keeps_fields_of_a_let_name() {
         let src = "macro_rules! imp { () => { fn h(core: u8) -> u8 { core } fn f(r: &mut R) -> u8 { let core = 1; r.core.core = core; let x = core..core; r.core() } } }\nimp!();\nfn main() {}\n";
@@ -7395,7 +7690,7 @@ const VALUE: V = include!("value.rs");
         assert!(norm.contains("r.core.core=core__mh"), "{norm}");
         assert!(norm.contains("core__mh..core__mh"), "{norm}");
         assert!(norm.contains("r.core()"), "{norm}");
-        assert!(norm.contains("fnh(core__mh:u8)->u8{core__mh}"), "{norm}");
+        assert!(norm.contains("fnh(core:u8)->u8{core}"), "{norm}");
     }
 
     /// A format string in a body captures the body's own names as they are renamed (socket2's `n => return write!(f,

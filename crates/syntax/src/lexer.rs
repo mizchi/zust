@@ -6566,14 +6566,33 @@ pub(crate) fn use_walk(
 pub(crate) fn use_walk_in(
     toks: &[(u8, usize, usize)],
     s: &[u8],
-    mut j: usize,
+    j: usize,
     end: usize,
     prefix: Vec<Vec<u8>>,
     out: &mut Vec<(Vec<Vec<u8>>, Vec<u8>)>,
     selfs: &mut Vec<usize>,
 ) -> usize {
+    use_walk_leaves(toks, s, j, end, prefix, false, out, &mut |index, self_item, _| {
+        if self_item {
+            selfs.push(index);
+        }
+    })
+}
+
+/// Report each leaf's `self` and absolute-path flags along with the ordinary use path.
+pub(crate) fn use_walk_leaves(
+    toks: &[(u8, usize, usize)],
+    s: &[u8],
+    mut j: usize,
+    end: usize,
+    prefix: Vec<Vec<u8>>,
+    absolute_prefix: bool,
+    out: &mut Vec<(Vec<Vec<u8>>, Vec<u8>)>,
+    leaf: &mut impl FnMut(usize, bool, bool),
+) -> usize {
     let tk = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut path = prefix.clone();
+    let mut absolute = absolute_prefix;
     while j < end {
         let t = tk(j);
         if toks[j].0 == 0 {
@@ -6585,9 +6604,10 @@ pub(crate) fn use_walk_in(
                 let kw_prefix = prefix.last().is_some_and(|p| matches!(p.as_slice(), b"self" | b"super" | b"crate"));
                 if as_x || !kw_prefix {
                     let local = if as_x { tk(j + 2).to_vec() } else { prefix.last().cloned().unwrap_or_default() };
-                    selfs.push(out.len());
+                    leaf(out.len(), true, absolute);
                     out.push((prefix.clone(), local));
                     path = prefix.clone();
+                    absolute = absolute_prefix;
                     j += if as_x { 3 } else { 1 };
                     continue;
                 }
@@ -6596,8 +6616,10 @@ pub(crate) fn use_walk_in(
                 // 別名
                 if j + 1 < end {
                     let alias = tk(j + 1).to_vec();
+                    leaf(out.len(), false, absolute);
                     out.push((path.clone(), alias));
                     path = prefix.clone();
+                    absolute = absolute_prefix;
                     j += 2;
                     continue;
                 }
@@ -6608,19 +6630,24 @@ pub(crate) fn use_walk_in(
             let next_is_as = j < end && toks[j].0 == 0 && tk(j) == b"as";
             if !next_is_sep && !next_is_as {
                 let last = path.last().cloned().unwrap_or_default();
+                leaf(out.len(), false, absolute);
                 out.push((path.clone(), last));
                 path = prefix.clone();
+                absolute = absolute_prefix;
             }
         } else if t == b":" {
+            absolute |= path.is_empty();
             j += 1;
         } else if t == b"{" {
-            j = use_walk_in(toks, s, j + 1, end, path.clone(), out, selfs);
+            j = use_walk_leaves(toks, s, j + 1, end, path.clone(), absolute, out, leaf);
             path = prefix.clone();
+            absolute = absolute_prefix;
         } else if t == b"}" {
             return j + 1;
         } else {
             // `,` / `*` (`use m::*`: 名前の代わりに `*` を記録する)
             if t == b"*" {
+                leaf(out.len(), false, absolute);
                 out.push((path.clone(), b"*".to_vec()));
             }
             if t != b"," {
@@ -6629,6 +6656,7 @@ pub(crate) fn use_walk_in(
             j += 1;
             if t == b"," {
                 path = prefix.clone();
+                absolute = absolute_prefix;
             }
         }
     }
@@ -6889,6 +6917,31 @@ fn is_standard_future_type(path: &[u8]) -> bool {
 /// scope's bare name is then written as the item's path, as for a `use` that renames an item of std, in those
 /// namespaces only: the aliases and io's `Error` are types, fmt's `Error` a unit struct, its constructor a value too
 /// (a glob's `fn Result` beside `use core::fmt::Result;` is still the call `Result()`)
+/// std names that zustc's prelude has under another name, because it resolves names by their last segment:
+/// `Ordering` from `std::sync::atomic` (not `cmp::Ordering`) and the mpsc channel types (a program may define its
+/// own `Receiver`). (module, name, prelude name); the prelude name is as long as the name, so no column moves
+pub(crate) const STD_RENAMES: &[(&str, &str, &str)] = &[
+    ("atomic", "Ordering", "__AtOrd_"),
+    ("mpsc", "Sender", "__Sndr"),
+    ("mpsc", "SyncSender", "__SyncSndr"),
+    ("mpsc", "Receiver", "__Rcvr__"),
+    // (`std::fmt::Write`, not `std::io::Write`)
+    ("fmt", "Write", "__FWr"),
+    ("env", "vars_os", "__vrsos"),
+    ("env", "var_os", "__vros"),
+    // (a BTreeMap's entry types, not a HashMap's: those have std's names in the prelude)
+    ("btree_map", "Entry", "__BtE"),
+    ("btree_map", "OccupiedEntry", "__BtOccupiedE"),
+    ("btree_map", "VacantEntry", "__BtVacantE"),
+];
+
+/// The original name of a standard type whose path was lowered to a prelude name.
+fn standard_type_export(module: &[u8], lowered: &[u8]) -> Option<&'static [u8]> {
+    STD_RENAMES.iter().find_map(|&(owner, name, internal)| {
+        (owner != "env" && owner.as_bytes() == module && internal.as_bytes() == lowered).then_some(name.as_bytes())
+    })
+}
+
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
     match (module, name) {
         (b"fmt", b"Error") => NS_ANY,
@@ -8239,6 +8292,16 @@ fn rename_module_collisions_pass(
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future" || p == b"hint") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
+            if std_item && reexport && in_block.is_none() && name[0].starts_with(b"__")
+                && let Some(original) = standard_type_export(&mpath[mpath.len() - 1], &name[0])
+            {
+                // Lowering keeps references in the exporter tied to the
+                // prelude type. Downstream imports still use the public name.
+                let public = if local == name[0] { original.to_vec() } else { local };
+                import_pub.push((sc, public.clone()));
+                add(public, name[0].clone(), NS_TYPE);
+                continue;
+            }
             // Qualify these standard modules only at the members that need disambiguation.
             // The ordinary name map would also rewrite value bindings and fields such as path.
             if std_item && local == name[0]

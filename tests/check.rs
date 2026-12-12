@@ -9244,6 +9244,24 @@ fn map_entries_keep_the_map_borrowed() {
 }
 
 #[test]
+fn dyn_callable_reference_requires_the_right_kind_and_signature() {
+    let source = r#"
+fn require_fn<F: Fn(u8) -> u8>(_: F) {}
+fn require_mut<F: FnMut(u8) -> u8>(_: F) {}
+fn wrong_mutability(f: &mut dyn Fn(u8) -> u8) { require_fn(f); }
+fn wrong_mutability_shared(f: &dyn FnMut(u8) -> u8) { require_mut(f); }
+fn wrong_input(f: &dyn Fn(u32) -> u8) { require_fn(f); }
+fn wrong_result(f: &dyn Fn(u8) -> u32) { require_fn(f); }
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+    for line in 4..=7 {
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains("trait bound")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn callable_blanket_impl_fills_unwritten_closure_inputs() {
     let source = r#"
 struct Uri;
@@ -10654,4 +10672,12 @@ fn main() {}
     let wrong_item = source.replace("c.callback(Marker(PhantomData))", "c.callback(Marker::<u16>(PhantomData))");
     let diagnostics = session.check(&wrong_item);
     assert!(diagnostics.iter().any(|d| d.msg.contains("(E0271)")), "{diagnostics:?}");
+}
+
+#[test]
+fn dynamic_method_result_can_still_borrow_its_owner() {
+    let source = include_str!("acg/dyn_method_owned_result.rs")
+        .replace("-> Option<Box<dyn Item>>", "-> Option<Box<dyn Item + '_>>");
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`owner`") && d.msg.contains("E0515")), "{diagnostics:?}");
 }

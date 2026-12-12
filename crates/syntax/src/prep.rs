@@ -13,7 +13,7 @@
 //! - `ZUSTC_PREP_VERIFY=1` compares with a full preprocessing every time. `ZUSTC_NO_PREP_INC=1` does not use the incremental path.
 
 use crate::fxhash::FxMap;
-use crate::lexer;
+use crate::lexer::{self, STD_RENAMES};
 use crate::macro_spans::MacroSpans;
 
 pub type R<T> = Result<T, String>;
@@ -1451,24 +1451,6 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
     }
     Some(outs)
 }
-
-/// std names that zustc's prelude has under another name, because it resolves names by their last segment:
-/// `Ordering` from `std::sync::atomic` (not `cmp::Ordering`) and the mpsc channel types (a program may define its
-/// own `Receiver`). (module, name, prelude name); the prelude name is as long as the name, so no column moves
-const STD_RENAMES: &[(&str, &str, &str)] = &[
-    ("atomic", "Ordering", "__AtOrd_"),
-    ("mpsc", "Sender", "__Sndr"),
-    ("mpsc", "SyncSender", "__SyncSndr"),
-    ("mpsc", "Receiver", "__Rcvr__"),
-    // (`std::fmt::Write`, not `std::io::Write`)
-    ("fmt", "Write", "__FWr"),
-    ("env", "vars_os", "__vrsos"),
-    ("env", "var_os", "__vros"),
-    // (a BTreeMap's entry types, not a HashMap's: those have std's names in the prelude)
-    ("btree_map", "Entry", "__BtE"),
-    ("btree_map", "OccupiedEntry", "__BtOccupiedE"),
-    ("btree_map", "VacantEntry", "__BtVacantE"),
-];
 
 /// The prelude's name for std's `module::name` that std_renames renames (`fmt`, `Write`: `__FWr`): the trait a bound's
 /// path names, for a path written either way (session's stricter_impl_bound)

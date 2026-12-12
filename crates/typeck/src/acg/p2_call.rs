@@ -2271,17 +2271,22 @@ impl Cx<'_> {
         // Probe it before looking for methods of the receiver's `Deref` target.
         if method == "into" && margs.is_empty() && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
-            && let Some(target @ (Ty::Array(..) | Ty::Bool)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(target @ (Ty::Array(..) | Ty::Bool | Ty::Box(_))) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
             && let Some(source) = self.peek(recv)
         {
-            if !self.inherent_into_on(source) {
-                let name = if target == Ty::Bool { "bool::from" } else { "__array::from" };
-                let selected = self.trait_candidate_where(name, "From", |id| {
-                    let sig = &self.prog.sigs[id as usize];
-                    let mut solved = vec![None; sig.generics.len()];
-                    sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
-                        && sig.params.first().is_some_and(|&ty| self.prog.match_ty_exact(ty, source, &mut solved))
-                });
+            if !self.inherent_into_on(source) || matches!(target, Ty::Box(_)) && self.explicit_trait.is_some() {
+                let selected = match target {
+                    Ty::Box(_) => self.user_from_for_box(target, source),
+                    _ => {
+                        let name = if target == Ty::Bool { "bool::from" } else { "__array::from" };
+                        self.trait_candidate_where(name, "From", |id| {
+                            let sig = &self.prog.sigs[id as usize];
+                            let mut solved = vec![None; sig.generics.len()];
+                            sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
+                                && sig.params.first().is_some_and(|&ty| self.prog.match_ty_exact(ty, source, &mut solved))
+                        })
+                    }
+                };
                 if let Some(id) = selected {
                     return self.call_fn(id, None, &[recv], None, Some(target), SP);
                 }
@@ -2657,13 +2662,6 @@ impl Cx<'_> {
             let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string());
             let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
             let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
-            // (a program's own `impl From<X> for Box<dyn Error + ..>` for the receiver's type: that impl, before std's
-            // `From<E: Error>`, which X need not meet (anyhow's `impl From<Error> for Box<dyn StdError + Send + Sync>`))
-            if std_into && matches!(target, Ty::Box(Ty::Dyn(_))) && let Some(t) = rt.filter(|&t| !self.prog.has_param(t))
-                && let Some(id) = self.user_from_for_box(target, t)
-            {
-                return self.call_fn(id, None, &[&**recv], None, Some(target), SP);
-            }
             // (into a `Box<dyn Error>`: std's `From<&str>` / `From<String>` / `From<E: Error>` of it)
             if std_into && matches!(target, Ty::Box(Ty::Dyn(tr)) if crate::types::dyn_autos(tr).0 == "Error") && !rt.is_some_and(|t| matches!(t, Ty::Struct(sid) if own(sid))) {
                 let (v, t) = self.expr(recv, None)?;
@@ -3935,11 +3933,12 @@ impl Cx<'_> {
                     if matches!(t, Ty::Ptr(..)) && self.unsafe_ok == 0 && sp.start.line != 0 {
                         return err(sp.start, "dereference of raw pointer is unsafe and requires unsafe block (E0133)");
                     }
+                    let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |frame| frame.len()));
                     if let (Some(v), vt) = self.expr(inner, None)? {
                         // (a copy of the pair: an argument that reassigns the pointer must not change the receiver)
                         let tmp = self.temp(vt);
                         self.copy(tmp, v, vt);
-                        return self.dyn_method_call_on(tmp, tr, e, Some(vt), None, expected);
+                        return self.dyn_method_call_on(tmp, tr, e, Some(vt), None, expected, Some(recv_mark));
                     }
                 }
             }
@@ -4177,7 +4176,7 @@ impl Cx<'_> {
                 let source = self.addr_plus(address, offset);
                 let fat = self.temp(receiver);
                 self.copy(fat, source, receiver);
-                return self.dyn_method_call_on(fat, object, e, Some(receiver), recv_temp, expected);
+                return self.dyn_method_call_on(fat, object, e, Some(receiver), recv_temp, expected, Some(recv_mark));
             }
         }
         let name = method.to_string();
@@ -4322,12 +4321,12 @@ impl Cx<'_> {
                     Place::Mem(a, o, Ty::Struct(sid)) => break (a, o, sid),
                     Place::Mem(a, o, rt @ (Ty::Ref(_, Ty::Dyn(tr)) | Ty::Box(Ty::Dyn(tr)))) => {
                         let fat = self.addr_plus(a, o);
-                        return self.dyn_method_call_on(fat, tr, e, Some(rt), recv_temp, expected);
+                        return self.dyn_method_call_on(fat, tr, e, Some(rt), recv_temp, expected, Some(recv_mark));
                     }
                     // (a `dyn Tr` place (the tail of a struct, `x.inner.get()`): its place is its pair)
                     Place::Mem(a, o, t @ Ty::Dyn(tr)) => {
                         let fat = self.addr_plus(a, o);
-                        return self.dyn_method_call_on(fat, tr, e, Some(Ty::Ref(true, intern(t))), None, expected);
+                        return self.dyn_method_call_on(fat, tr, e, Some(Ty::Ref(true, intern(t))), None, expected, Some(recv_mark));
                     }
                     // (a reference to a struct with an unsized tail: the place of its pair, as struct_base takes it)
                     Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) if i.is_dst_struct() => {
@@ -7591,7 +7590,7 @@ impl Cx<'_> {
 
     /// A receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until the
     /// call (bk_call_temps_end of the result), not in the result
-    fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, referent: bool) -> Option<usize> {
+    pub(crate) fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, referent: bool) -> Option<usize> {
         let apart_t0 = self.bk.call_temps.len();
         // (a `&self` / `&mut self` method whose result names no lifetime, tokio oneshot's `inner.poll_recv(cx)` of
         // `fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>>`: the receiver's loans are held
@@ -9310,20 +9309,23 @@ impl Cx<'_> {
         }
     }
 
-    /// 同じ名前の trait impl の関数 (`P::from` が `From<&str>` と `From<String>`) から、最初の引数の型で選ぶ
-    /// The program's own `impl From<t> for target`, target a `Box<dyn Tr + ..>` (anyhow's `impl From<Error> for
-    /// Box<dyn StdError + Send + Sync + 'static>`): of the `Box::from` fns, the one whose self type is target and whose
-    /// parameter t is
-    pub(crate) fn user_from_for_box(&self, target: Ty, t: Ty) -> Option<u32> {
+    /// A From implementation whose self type and argument match this conversion.
+    pub(crate) fn user_from_for_box(&self, target: Ty, source: Ty) -> Option<u32> {
         let key = "Box::from";
-        let group: Vec<u32> = self.prog.index.get(key).copied().into_iter().chain(self.prog.overloads.get(key).into_iter().flatten().copied()).collect();
-        group.into_iter().find(|&c| {
-            let sig = &self.prog.sigs[c as usize];
-            sig.generics.is_empty()
-                && sig.self_ty == Some(target)
-                && sig.params.len() == 1
-                && sig.params[0] == t
-                && sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == Some("From"))
+        self.prog.index.get(key).copied().into_iter().chain(self.prog.overloads.get(key).into_iter().flatten().copied()).find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            let (Some(self_ty), [input]) = (sig.self_ty, sig.params.as_slice()) else { return false };
+            if !sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("From")) {
+                return false;
+            }
+            if sig.generics.is_empty() {
+                return self_ty == target && *input == source;
+            }
+            let mut args = vec![None; sig.generics.len()];
+            self.prog.match_ty_exact(self_ty, target, &mut args)
+                && self.prog.match_ty_exact(*input, source, &mut args)
+                && args.iter().all(Option::is_some)
+                && self.prog.impl_sized_args_fit(id, &args)
         })
     }
 
@@ -15086,11 +15088,13 @@ impl Cx<'_> {
     }
 
     /// A concrete result whose written references are all independent of local loans.
-    fn static_result(&self, sig: &crate::program::FnSig) -> bool {
+    pub(crate) fn static_result(&self, sig: &crate::program::FnSig) -> bool {
         let Some(regions) = &sig.regions else { return false };
         let Some(slots) = regions.slots.get(sig.params.len()) else { return false };
-        if !slots.contains(&crate::types::R_STATIC) || sig.ret_from & crate::types::OPAQUE_FROM != 0
-            || self.prog.has_param(sig.ret)
+        let default_object = slots.contains(&crate::types::R_DYN_DEFAULT);
+        if !slots.contains(&crate::types::R_STATIC) && !default_object
+            || sig.ret_from & crate::types::OPAQUE_FROM != 0 || self.prog.has_param(sig.ret)
+            || default_object && (slots.contains(&crate::types::R_DYN_ARGS) || !self.has_plain_object_defaults(sig.ret, 0))
         {
             return false;
         }
@@ -15098,6 +15102,27 @@ impl Cx<'_> {
         let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
         state.instantiate(self.prog, sig.ret, Some(slots), &named, &[], &mut regionck::RgSt::var)
             .is_some_and(|result| !result.is_empty() && result.iter().all(|&region| region == regionck::STATIC))
+    }
+
+    fn has_plain_object_defaults(&self, ty: Ty, depth: usize) -> bool {
+        if depth == 16 {
+            return false;
+        }
+        match ty {
+            Ty::Dyn(object) => {
+                let (name, _, _) = crate::types::dyn_autos(object);
+                // A trait's lifetime arguments or bounds can provide the
+                // default. Instantiating the owner alone cannot prove these.
+                !name.contains(['<', '('])
+                    && !self.prog.trait_lt_supers.get(name).is_some_and(|(lifetimes, _)| !lifetimes.is_empty())
+                    && !self.prog.trait_self_outlives.get(name).is_some_and(|bounds| bounds.iter().any(|bound| bound != "static"))
+            }
+            Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner) | Ty::Array(inner, _) | Ty::Slice(inner) => {
+                self.has_plain_object_defaults(*inner, depth + 1)
+            }
+            Ty::Struct(id) => self.prog.structs[id as usize].args.iter().all(|&arg| self.has_plain_object_defaults(arg, depth + 1)),
+            _ => true,
+        }
     }
 }
 
