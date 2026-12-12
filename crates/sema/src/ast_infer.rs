@@ -6663,6 +6663,20 @@ impl Inf<'_> {
             return rv;
         }
         let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        if self.prog.path_option_map.is_some_and(|map| callee == Some(map))
+            && let ([argument], [callback]) = (args, avs.as_slice())
+            && matches!(crate::program::strip_parens(argument), Expr::Closure(..))
+            && let Some(path) = self.path_values.get(&r).or_else(|| self.path_values.get(&rv))
+                .and_then(|path| path.unwrap(PathWrapper::Option))
+        {
+            // The borrowed type is erased to str, but the callback body still
+            // needs it to select constructors such as Cow::Borrowed.
+            let root = self.find(*callback);
+            if let Some(Shape::Clo(start, 1)) = self.shape[root as usize] {
+                let parameter = self.adt_args[start as usize];
+                self.path_values.insert(parameter, path);
+            }
+        }
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型
         if matches!(n, "zip" | "chain") && avs.len() == 1 {
             let mut base = self.resolve(avs[0]);
