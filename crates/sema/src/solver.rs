@@ -11,6 +11,34 @@ thread_local! {
     static OPAQUE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+fn forwarded_opaque_parameter(
+    params: &[(crate::parse::Pat, crate::parse::Ty)],
+    mut body: &crate::parse::Block,
+) -> Option<usize> {
+    use crate::parse::{Expr, Pat, Stmt};
+
+    loop {
+        let [Stmt::Expr(expr, false)] = body.stmts.as_slice() else {
+            return None;
+        };
+        match crate::program::strip_parens(expr) {
+            Expr::Block(None, false, inner) => body = inner,
+            Expr::Path(None, path) if !path.global => {
+                let [segment] = path.segs.as_slice() else {
+                    return None;
+                };
+                if !segment.args.is_empty() || segment.fn_args.is_some() {
+                    return None;
+                }
+                return params.iter().position(|(pat, _)| {
+                    matches!(pat, Pat::Ident(false, _, name, None) if *name == segment.name)
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Shape {
     Known(Ty),
@@ -75,6 +103,8 @@ pub struct Solver<'p> {
     rver: u64,
     /// 呼び出しの引数を推論している深さと、本体の推論を後回しにしたクロージャ (式, 引数, 戻り値)
     pub defer: u32,
+    /// Opaque calls whose results may become known after checking deferred closure arguments.
+    pub(crate) pending_opaque: Vec<(u32, Vec<Option<u32>>, u32)>,
     /// Unifying with a type the program writes (a turbofish): it is the type, whatever the value's arguments say
     pub written: u32,
     /// 囲んでいるループ / ラベル付きブロック: (ラベル, 値の型, ブロックか, break があったか)
@@ -138,6 +168,7 @@ impl<'p> Solver<'p> {
             rcache_ver: 0,
             rver: 0,
             defer: 0,
+            pending_opaque: vec![],
             written: 0,
             brk: vec![],
             assoc_later: vec![],
@@ -2055,11 +2086,20 @@ impl Solver<'_> {
     pub(crate) fn opaque_call_return(&mut self, id: u32, args: &[Option<u32>]) -> Option<Ty> {
         let prog = self.prog;
         let body = prog.opaque_generic.get(&id).filter(|_| OPAQUE_DEPTH.with(|d| d.get() < 4))?;
+        let original = &prog.sigs[id as usize];
+        // Returning a parameter directly does not require resolving the other arguments.
+        if prog.opaque_return_bounds.contains_key(&id)
+            && let Some(param) = forwarded_opaque_parameter(&body.0, &body.1)
+            && let Some(Ty::Param(index)) = original.params.get(param + usize::from(body.2))
+            && let Some(var) = args.get(*index as usize).copied().flatten()
+            && let Some(ty) = self.resolve(var).filter(|&ty| !prog.has_param(ty))
+        {
+            return Some(ty);
+        }
         let types: Vec<Ty> = args.iter().map(|arg| arg.and_then(|var| self.resolve(var))).collect::<Option<_>>()?;
         if types.iter().any(|&ty| prog.has_param(ty)) {
             return None;
         }
-        let original = &prog.sigs[id as usize];
         let self_ty = original.self_ty.map(|ty| prog.subst(ty, &types));
         let self_sid = match self_ty {
             Some(Ty::Struct(sid)) => Some(sid),
@@ -2127,6 +2167,9 @@ impl Solver<'_> {
                     return self.known(ty);
                 }
                 let r = self.known_g(ret, &mut pv);
+                if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 && prog.opaque_generic.contains_key(&id) {
+                    self.pending_opaque.push((id, pv.clone(), r));
+                }
                 if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
                     self.bound_hints.push((id, pv.clone()));
                 }
@@ -2347,7 +2390,7 @@ impl Solver<'_> {
         let root = self.find(v);
         let literal = self.int_lit[root as usize] && self.shape[root as usize].is_none();
         if literal && !args.iter().all(|&arg| self.known_in_full(arg, 0))
-            || !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..))) || self.known_in_full(root, 0))
+            || !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..))) || self.known_in_full(root, 0))
         {
             return false;
         }
@@ -2360,13 +2403,15 @@ impl Solver<'_> {
                 return false;
             }
             let concrete = fit.concrete.unwrap();
-            for bindings in fit.params {
-                let resolved: Vec<_> = bindings.into_iter().map(|b| match b {
-                    FitBind::Var(var) => concrete.get(&var).copied().map_or(b, FitBind::Ty),
-                    FitBind::Ty(_) => b,
-                }).collect();
-                for (i, &binding) in resolved.iter().enumerate() {
-                    if !resolved[..i].iter().all(|&previous| self.fit_compat(previous, binding, 0)) {
+            for mut bindings in fit.params {
+                if bindings.len() < 2 { continue; }
+                for binding in &mut bindings {
+                    if let FitBind::Var(var) = *binding && let Some(&ty) = concrete.get(&var) {
+                        *binding = FitBind::Ty(ty);
+                    }
+                }
+                for (i, &binding) in bindings.iter().enumerate() {
+                    if !bindings[..i].iter().all(|&previous| self.fit_compat(previous, binding, 0)) {
                         return false;
                     }
                 }
@@ -2401,7 +2446,7 @@ impl Solver<'_> {
                 return false;
             }
         }
-        if !literal && !matches!(st, Ty::Struct(_)) {
+        if !literal && !matches!(st, Ty::Struct(_) | Ty::Ptr(..)) {
             return false;
         }
         let mut vars = vec![None; *n];
@@ -2576,7 +2621,7 @@ impl Solver<'_> {
         }
         // (each earlier binding against the new one, part by part where both are known: `Vec<(u8, _)>` is no
         // `Vec<(u16, _)>`, `Vec<_>` no `u8`)
-        for p in sol[g].clone() {
+        for &p in &sol[g] {
             if !self.fit_compat(p, b, 0) {
                 return false;
             }

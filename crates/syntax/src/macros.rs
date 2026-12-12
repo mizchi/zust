@@ -3,7 +3,7 @@
 //! 1 ファイルの中の `macro_rules! name { (pattern) => { body }; .. }` を集め、`name!(..)` の呼び出しを
 //! 展開したテキストで置き換えてから字句解析に渡す。定義は空白で消す。
 //! - 展開は 1 行に収める (後ろの行番号を変えないため。エラーの列は展開の中ではずれる)
-//! - 式の位置では `({ .. })` で包み、トップレベル (アイテムの位置) ではそのまま
+//! - 式の展開をグループ化し、場所式と既存のブロックは括弧だけで包む。トップレベルではそのまま。
 //! - `$x:expr` などの断片は `( .. )` で包んで埋め込む (Rust の断片は不透明なので `$x * $x` の優先順位が変わらない)
 //! - 断片の種類: expr / ident / ty / pat / path / literal / tt / block / stmt / lifetime / item。
 //!   expr などはパターンの次の区切り (`,` / `;` / `=>` など) が出るまでのトークン列を取る
@@ -1824,6 +1824,7 @@ fn attributed_block_statement(mut body: String) -> String {
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
 fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>) {
+    let arrow_at = |i| matches!((body.get(i), body.get(i + 1)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>');
     let mut i = 0;
     while i < body.len() {
         match &body[i] {
@@ -1865,7 +1866,7 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             }
             // (a match arm binding just a name, `_x => ..`)
             Pt::Tok(TokenTree::Ident(n))
-                if matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>')
+                if arrow_at(i + 1)
                     && !(i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ':' || c.as_char() == '\'')) =>
             {
                 let n = n.to_string();
@@ -1893,7 +1894,8 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             Pt::Group(Delimiter::Parenthesis, inner, _)
                 if i > 0
                     && matches!(&body[i - 1], Pt::Tok(TokenTree::Ident(_)))
-                    && matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>') =>
+                    && (arrow_at(i + 1) || matches!(body.get(i + 1), Some(Pt::Tok(TokenTree::Ident(k))) if k == "if")
+                        && (i + 2..body.len()).take_while(|&j| !matches!(&body[j], Pt::Tok(TokenTree::Punct(p)) if matches!(p.as_char(), ',' | ';'))).any(arrow_at)) =>
             {
                 let names: Vec<&Pt> = inner.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
                 if let [Pt::Tok(TokenTree::Ident(n))] = names[..] {
@@ -3161,15 +3163,33 @@ fn split_items(body: &str, editions: &[(usize, OriginMark)]) -> Option<(String, 
 }
 
 /// Group an expansion for the parser without adding a scope to a block it
-/// already contains. In particular, forwarded blocks keep their own tail scope.
+/// already contains or turning a place expression into a value expression.
 fn wrap_expanded_expression(body: &str, editions: &mut OriginMarks) -> String {
     let trimmed = body.trim();
+    let paren = |editions: &mut OriginMarks| {
+        editions.iter_mut().for_each(|(at, _)| *at += 1);
+        format!("({body})")
+    };
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         let bytes = trimmed.as_bytes();
         let tokens = crate::lexer::tokenize(bytes);
         if brackets(bytes, &tokens).0.first().is_some_and(|&close| close == tokens.len() - 1) {
-            editions.iter_mut().for_each(|(at, _)| *at += 1);
-            return format!("({body})");
+            return paren(editions);
+        }
+    }
+    if trimmed.as_bytes().last().is_some_and(|&end| {
+        end.is_ascii_alphanumeric() || !end.is_ascii() || matches!(end, b'_' | b'>' | b')' | b']' | b'}')
+    }) && let Ok(expr) = crate::parse::parse_expr(trimmed) {
+        use crate::parse::Expr;
+        let mut place = &expr;
+        while let Expr::Paren(inner) = place {
+            place = inner;
+        }
+        // A nested invocation is expanded in a later round and may itself yield a place.
+        if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Macro(..))
+            || matches!(place, Expr::Unary(op, ..) if op == "*")
+        {
+            return paren(editions);
         }
     }
     editions.iter_mut().for_each(|(at, _)| *at += 3);
@@ -3737,15 +3757,33 @@ struct MacroAliases<'a> {
 struct ModuleMacros<'a> {
     paths: HashMap<(usize, &'a str), usize>,
     exports: HashMap<usize, HashMap<String, &'a str>>,
-    imports: HashMap<String, Vec<ModuleImport>>,
+    imports: HashMap<String, Vec<ModuleImport<'a>>>,
     dependencies: Option<&'a DependencyMacroRoutes<'a>>,
 }
 
-struct ModuleImport {
+impl ModuleMacros<'_> {
+    fn may_emit_call(&self, text: &str) -> bool {
+        if !text.as_bytes().contains(&b'!') || !text.contains("::") {
+            return false;
+        }
+        self.exports.values().any(|aliases| aliases.keys().any(|name| text.contains(name.as_str())))
+            || self.dependencies.is_some_and(|dependencies| {
+                dependencies.values().flat_map(|modules| modules.values())
+                    .any(|aliases| aliases.keys().any(|name| text.contains(name)))
+            })
+    }
+}
+
+struct ModuleImport<'a> {
     start: usize,
     end: usize,
     owner: usize,
-    target: usize,
+    target: ImportedMacroModule<'a>,
+}
+
+enum ImportedMacroModule<'a> {
+    Local(usize),
+    Dependency { modules: &'a DependencyMacroModules<'a>, path: String },
 }
 
 struct MacroImport<'a> {
@@ -3764,6 +3802,7 @@ struct ExportedMacroImport {
     module: usize,
     public: bool,
     absolute: bool,
+    module_only: bool,
     path: Vec<String>,
     alias: String,
 }
@@ -3779,7 +3818,8 @@ enum MacroSources<'a> {
 }
 
 type MacroModuleExports<'a> = HashMap<&'a str, String>;
-type DependencyMacroRoutes<'a> = HashMap<&'a str, HashMap<String, MacroModuleExports<'a>>>;
+type DependencyMacroModules<'a> = HashMap<String, MacroModuleExports<'a>>;
+type DependencyMacroRoutes<'a> = HashMap<&'a str, DependencyMacroModules<'a>>;
 
 impl<'a> MacroAliases<'a> {
     fn new(text: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sources: MacroSources<'a>) -> Self {
@@ -3836,13 +3876,13 @@ impl<'a> MacroAliases<'a> {
                         let mut self_items = Vec::new();
                         crate::lexer::use_walk_in(toks, text.as_bytes(), k + 1, semi, vec![], &mut paths, &mut self_items);
                         for (i, (path, alias)) in paths.into_iter().enumerate() {
-                            if !self_items.contains(&i)
-                                && let (Ok(path), Ok(alias)) = (path.into_iter().map(String::from_utf8).collect(), String::from_utf8(alias))
+                            if let (Ok(path), Ok(alias)) = (path.into_iter().map(String::from_utf8).collect(), String::from_utf8(alias))
                                 && alias != "_"
                             {
                                 let absolute = tk(k + 1) == ":";
                                 if !absolute || dependencies.is_some() {
-                                    exported_imports.push(ExportedMacroImport { start, end, module, public, absolute, path, alias });
+                                    let module_only = self_items.contains(&i);
+                                    exported_imports.push(ExportedMacroImport { start, end, module, public, absolute, module_only, path, alias });
                                 }
                             }
                         }
@@ -3933,7 +3973,7 @@ impl<'a> MacroAliases<'a> {
         // Each pass resolves imports against the previous pass's module exports.
         // Named imports shadow a glob, and different glob targets are ambiguous.
         let mut prior: HashMap<usize, HashMap<String, &'a str>> = HashMap::default();
-        let mut module_imports: HashMap<String, Vec<ModuleImport>> = HashMap::default();
+        let mut module_imports: HashMap<String, Vec<ModuleImport<'_>>> = HashMap::default();
         for pass in 0..=imports.len() {
             let mut next: HashMap<usize, HashMap<String, (Option<&'a str>, bool)>> = HashMap::default();
             let mut bindings = Vec::new();
@@ -3963,10 +4003,29 @@ impl<'a> MacroAliases<'a> {
                     }
                 }
                 let from = (!import.absolute).then(|| path.iter().try_fold(start, |at, p| modules.get(&(at, p.as_str())).copied())).flatten();
-                if pass == 0 && !glob && let Some(target) = from.and_then(|from| modules.get(&(from, name))).copied() {
-                    module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
-                        start: import.start, end: import.end, owner: import.module, target,
+                if pass == 0 && !glob {
+                    let local = from.and_then(|from| modules.get(&(from, name))).copied().map(ImportedMacroModule::Local);
+                    let target = local.or_else(|| {
+                        if from.is_some() && import.path.len() > 1 {
+                            return None;
+                        }
+                        let (root, segments) = import.path.split_first()?;
+                        let modules = dependencies?.get(root.as_str())?;
+                        let path = segments.join("::");
+                        let has_exports = path.is_empty() || modules.contains_key(&path) || modules.keys().any(|export| {
+                            export.strip_prefix(&path).is_some_and(|suffix| suffix.starts_with("::"))
+                        });
+                        has_exports.then_some(ImportedMacroModule::Dependency { modules, path })
                     });
+                    if let Some(target) = target {
+                        module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
+                            start: import.start, end: import.end, owner: import.module, target,
+                        });
+                    }
+                }
+                // `use module::{self}` imports only the type namespace of the module.
+                if import.module_only {
+                    continue;
                 }
                 let mut add = |alias: &str, target| {
                     bindings.push((alias.to_string(), target, import, glob));
@@ -4029,11 +4088,13 @@ impl<'a> MacroAliases<'a> {
 
     #[cold]
     #[inline(never)]
-    fn exported_module_call(&self, macros: &ModuleMacros<'a>, call: usize, token: impl Fn(usize) -> &'a str) -> Option<&'a str> {
+    fn exported_module_call(
+        &self, macros: &ModuleMacros<'a>, call: usize, token: impl Fn(usize) -> &'a str, ident: impl Fn(usize) -> bool,
+    ) -> Option<&'a str> {
         let colons = |index| index >= 2 && token(index - 2) == ":" && token(index - 1) == ":";
         if !colons(call) { return None; }
         let mut start = call;
-        while start >= 3 && colons(start) && path_seg(token(start - 3).as_bytes()) {
+        while start >= 3 && colons(start) && ident(start - 3) && path_seg(token(start - 3).as_bytes()) {
             start -= 3;
         }
         let mut parts = (start..call).step_by(3).map(&token).peekable();
@@ -4055,11 +4116,25 @@ impl<'a> MacroAliases<'a> {
             }
             name => {
                 if let Some(import) = macros.imports.get(name).into_iter().flatten()
-                    .filter(|entry| entry.owner == current && entry.start <= call && call < entry.end)
+                    .filter(|entry| (!colons(start) || matches!(entry.target, ImportedMacroModule::Local(_)))
+                        && entry.owner == current && entry.start <= call && call < entry.end)
                     .max_by_key(|entry| entry.start)
                 {
-                    owner = import.target;
                     parts.next();
+                    match &import.target {
+                        ImportedMacroModule::Local(module) => owner = *module,
+                        ImportedMacroModule::Dependency { modules, path } => {
+                            if parts.peek().is_none() {
+                                return modules.get(path)?.get(token(call)).map(String::as_str);
+                            }
+                            let mut nested = path.clone();
+                            for part in parts {
+                                if !nested.is_empty() { nested.push_str("::"); }
+                                nested.push_str(part);
+                            }
+                            return modules.get(&nested)?.get(token(call)).map(String::as_str);
+                        }
+                    }
                 } else if (colons(start) || !macros.paths.contains_key(&(current, name)))
                     && let Some(target) = macros.dependencies.and_then(|dependencies| dependencies.get(name))
                         .and_then(|routes| routes.get(&parts.clone().skip(1).collect::<Vec<_>>().join("::")))
@@ -4684,7 +4759,9 @@ fn expand_joined(
             let is_stringify = name == "stringify";
             let bare_stringify = is_stringify && !colons(i);
             let key = if colons(i) { name } else { origins.scoped_name(name, ident_start) };
-            let module_target = aliases.module_macros.as_deref().and_then(|paths| aliases.exported_module_call(paths, i, tk_str));
+            let module_target = aliases.module_macros.as_deref().and_then(|paths| {
+                aliases.exported_module_call(paths, i, tk_str, |segment| toks[segment].0 == 0 && !label(segment))
+            });
             let mut rules = macros.get(module_target.unwrap_or(key)).or_else(|| {
                 if aliases.names.is_empty() {
                     return None;
@@ -5093,6 +5170,7 @@ fn expand_joined(
         let again = pm_done || emits_pin_path || reps.iter().any(|r| {
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
                 || aliases.names.keys().any(|name| r.2.contains(name.as_str()))
+                || aliases.module_macros.as_deref().is_some_and(|modules| modules.may_emit_call(&r.2))
                 || resolve_columns && r.2.contains("column")
                 || !source_files.is_empty() && may_use_file_macro(&r.2)
                 || track_module_path && r.2.contains("module_path")
@@ -7323,6 +7401,27 @@ const VALUE: V = include!("value.rs");
         assert!(norm.contains("letcurrent__mh=module::current();current__mh"), "{norm}");
     }
 
+    #[test]
+    fn hygiene_keeps_a_macro_argument_outside_a_guarded_arm_binding() {
+        let src = r#"
+macro_rules! combine {
+    ($previous:expr, $next:expr) => {{
+        match $next {
+            Err(e) if !e.is_empty() => Err::<(), _>($previous + e.as_str()),
+            res => res,
+        }
+    }};
+}
+fn main() {
+    let e = String::from("a");
+    let _ = combine!(e, Err(String::from("b")));
+}
+"#;
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("Err(e__mh)if!e__mh.is_empty()=>Err::<(),_>(e+e__mh.as_str())"), "{norm}");
+    }
+
     /// A call among the items of `impl .. for [T; N]` is an item there (the `;` in the head's brackets ends nothing):
     /// its `;` goes (yoke, defmt). A statement call's items and the braced calls after them stay statements, and one
     /// that gives nothing leaves nothing (bitflags): no `({ .. }) ({ })`
@@ -7440,7 +7539,8 @@ fn nested() {
             let flat = flat.replace("({", "").replace("})", "");
             for expected in ["forwarded=37", "emitted=37", "before=stringify!(ident)", "local=41", "shadow=42",
                 "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46", "written=47", "named=48"] {
-                assert!(flat.contains(expected), "{expected}: {flat}");
+                let (binding, value) = expected.split_once('=').unwrap();
+                assert!(flat.contains(expected) || flat.contains(&format!("{binding}=({value})")), "{expected}: {flat}");
             }
         }
     }

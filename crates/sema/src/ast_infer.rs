@@ -98,10 +98,14 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "unsigned_abs"
             | "cast_unsigned"
             | "cast_signed"
+            | "clamp"
             | "checked_add"
             | "checked_sub"
             | "checked_mul"
             | "checked_div"
+            | "unchecked_add"
+            | "unchecked_sub"
+            | "unchecked_mul"
             | "ilog2"
             | "ilog10"
             | "checked_ilog10"
@@ -136,6 +140,8 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "saturating_add_signed"
             | "wrapping_add_unsigned"
             | "wrapping_sub_unsigned"
+            | "checked_add_unsigned"
+            | "checked_sub_unsigned"
             | "next_power_of_two"
             | "checked_next_power_of_two"
             | "isqrt"
@@ -200,10 +206,19 @@ fn op_trait_method(n: &str, args: usize) -> bool {
     args == 1 && matches!(n, "add" | "sub" | "mul" | "div" | "rem" | "bitand" | "bitor" | "bitxor" | "shl" | "shr")
 }
 
+/// The argument type of a raw pointer's byte-offset method.
+pub fn raw_ptr_byte_offset(name: &str) -> Option<Ty> {
+    match name {
+        "byte_add" | "byte_sub" | "wrapping_byte_add" | "wrapping_byte_sub" => Some(Ty::Usize),
+        "byte_offset" | "wrapping_byte_offset" => Some(Ty::Isize),
+        _ => None,
+    }
+}
+
 /// A raw pointer's inherent methods that the code generator lowers itself (p4_methods): they come before a trait's
 /// method of the name, as rustc's inherent methods do
 fn raw_ptr_method(n: &str) -> bool {
-    matches!(
+    raw_ptr_byte_offset(n).is_some() || matches!(
         n,
         "add" | "sub" | "offset" | "offset_from" | "offset_from_unsigned" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile"
             | "write_unaligned" | "write_bytes"
@@ -361,8 +376,9 @@ struct Inf<'p> {
     edition: u16,
     s: Solver<'p>,
     pending: Vec<(*const Expr, Vec<u32>, u32)>,
-    /// Method calls whose opaque returns may resolve after argument closure inference.
-    pending_opaque: Vec<(u32, Vec<Option<u32>>, u32)>,
+    /// The tail expression required to satisfy this function's opaque bounds.
+    opaque_tail: Option<(*const Expr, u32)>,
+    opaque_call_types: Option<Box<OpaqueCallTypes>>,
     /// parse し直したマクロの引数など。後回しにしたクロージャ (pending) が指すので推論の終わりまで持っておく
     keep: Vec<Vec<Expr>>,
     /// 次の apply_recv に渡すメソッド呼び出しの turbofish
@@ -474,6 +490,15 @@ pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 pub struct TextTypes {
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
+    pub opaque_call_types: Option<Box<OpaqueCallTypes>>,
+}
+
+/// Substitutions inferred from an opaque return bound at one call site.
+#[derive(Clone)]
+pub struct OpaqueCallTypes {
+    pub site: usize,
+    pub callee: u32,
+    pub arguments: Vec<Option<Ty>>,
 }
 
 pub use crate::ast_closure::{expr_hash, expr_hash_memo};
@@ -600,7 +625,20 @@ fn infer_block(
         edition,
         s: Solver::new(prog, env),
         pending: vec![],
-        pending_opaque: vec![],
+        opaque_tail: root.filter(|(id, base)| *base == 0 && prog.tdb.has_callable_signatures() && prog.opaque_return_bounds.contains_key(id))
+            .and_then(|(id, _)| {
+                let mut block = body;
+                loop {
+                    let Stmt::Expr(expr, false) = block.stmts.last()? else { return None };
+                    match crate::program::strip_parens(expr) {
+                        Expr::Block(None, false, inner) => block = inner,
+                        Expr::Call(callee, _) => break Some((&**callee as *const Expr, id)),
+                        closure @ Expr::Closure(..) => break Some((closure as *const Expr, id)),
+                        _ => break None,
+                    }
+                }
+            }),
+        opaque_call_types: None,
         keep: vec![],
         turbofish: None,
         clo_root,
@@ -854,7 +892,7 @@ fn infer_block(
             margs.insert(i, v);
         }
     }
-    let texts = TextTypes { types: texts, path_to_owned: s.path_to_owned_calls };
+    let texts = TextTypes { types: texts, path_to_owned: s.path_to_owned_calls, opaque_call_types: s.opaque_call_types };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
 
@@ -876,6 +914,34 @@ fn item_like_name(n: &str) -> bool {
 }
 
 impl Inf<'_> {
+    /// Merge an array reference and a slice reference at a control-flow join.
+    fn branch_slice_meet(&mut self, a: u32, b: u32, array_lengths_agree: &mut bool) -> Option<u32> {
+        if !*array_lengths_agree {
+            return None;
+        }
+        let a_root = self.find(a);
+        let b_root = self.find(b);
+        let (Some(Shape::Ref(a_mut, a_inner)), Some(Shape::Ref(b_mut, b_inner))) =
+            (self.shape[a_root as usize], self.shape[b_root as usize])
+        else {
+            return None;
+        };
+        let a_inner = self.find(a_inner);
+        let b_inner = self.find(b_inner);
+        let (array_element, slice_element, slice) = match (self.shape[a_inner as usize], self.shape[b_inner as usize]) {
+            (Some(Shape::Arr(arr, _)), Some(Shape::Slc(slc))) if a_mut || !b_mut => (arr, slc, b),
+            (Some(Shape::Slc(slc)), Some(Shape::Arr(arr, _))) if b_mut || !a_mut => (arr, slc, a),
+            (Some(Shape::Arr(_, n)), Some(Shape::Arr(_, m))) => {
+                // A later slice cannot retroactively make two incompatible array arms agree.
+                *array_lengths_agree = n == m;
+                return None;
+            }
+            _ => return None,
+        };
+        self.unify(array_element, slice_element);
+        Some(slice)
+    }
+
     /// Where an if's two branches meet when one is a reference to a std owner of an unsized value and the other one
     /// to that value (`&String` / `&Arc<str>` / `&Box<str>` beside `&str`, `&Vec<T>` beside `&[T]`), in either
     /// order: the unsized one, by deref coercion (rustc's CoerceMany)
@@ -2406,6 +2472,78 @@ impl Inf<'_> {
         self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::Expr(e)).map(|(_, v, _)| v)
     }
 
+    fn opaque_closure_bound(&self, expr: &Expr) -> Option<(String, Vec<Ty>, Ty)> {
+        let (site, owner) = self.opaque_tail?;
+        if !std::ptr::eq(site, expr) {
+            return None;
+        }
+        let prog = self.prog;
+        let mut bounds = prog.opaque_return_bounds.get(&owner)?.iter().filter_map(|bound| {
+            let (tr, args) = crate::ast_summary::bound_args(bound)?;
+            let args: Vec<_> = args.iter().map(|arg| prog.resolve_env(arg, &self.env).ok()).collect::<Option<_>>()?;
+            let signature = prog.tdb.closure_signature(prog, &tr, &args)?;
+            Some((tr, args, signature))
+        });
+        let bound = bounds.next()?;
+        bounds.next().is_none().then_some(bound)
+    }
+
+    /// A call in an opaque return position can infer its type arguments from
+    /// the trait it promises to its caller before checking a closure argument.
+    #[cold]
+    fn opaque_tail_call(&mut self, callee: &Expr, id: u32, args: &[Expr], written: &[GArg]) -> Option<u32> {
+        if !args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..))) {
+            return None;
+        }
+        let (tr, expected, _) = self.opaque_closure_bound(callee)?;
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if sig.params.len() != args.len() || prog.overloads.contains_key(&prog.names[id as usize]) {
+            return None;
+        }
+        let mut declared = prog.opaque_return_bounds.get(&id)?.iter()
+            .filter(|bound| !matches!(bound.as_str(), "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe"));
+        let (name, formal) = crate::ast_summary::bound_args(declared.next()?)?;
+        if name != tr || declared.next().is_some() || formal.len() != expected.len() {
+            return None;
+        }
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut types = vec![None; names.len()];
+        for (i, var) in self.written_call_args(id, written, false).into_iter().flatten() {
+            types[i] = self.resolve(var).filter(|&ty| !prog.has_param(ty));
+        }
+        for (formal, actual) in formal.iter().zip(expected) {
+            if !prog.match_ty_exact(prog.resolve_g(formal, &names).ok()?, actual, &mut types) {
+                return None;
+            }
+        }
+        let arguments = args.iter().zip(&sig.params).map(|(arg, &param)| {
+            if matches!(crate::program::strip_parens(arg), Expr::Closure(..))
+                && let Ty::Param(index) = param
+                && let Some((_, bounds)) = sig.generics.get(index as usize)
+            {
+                let mut hints = bounds.iter().filter_map(|bound| {
+                    let (tr, args) = crate::ast_summary::bound_args(bound)?;
+                    let args = args.iter().map(|arg| {
+                        let ty = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &types);
+                        (!prog.has_param(ty)).then_some(ty)
+                    }).collect::<Option<Vec<_>>>()?;
+                    prog.tdb.closure_signature(prog, &tr, &args)
+                });
+                if let (Some(hint), None) = (hints.next(), hints.next()) {
+                    let var = self.known(hint);
+                    return self.expr_expected_var(arg, Some(var));
+                }
+            }
+            self.expr(arg)
+        }).collect();
+        let pre = types.iter().map(|ty| ty.map(|ty| self.known(ty))).collect();
+        self.opaque_call_types = Some(Box::new(OpaqueCallTypes {
+            site: callee as *const Expr as usize, callee: id, arguments: types,
+        }));
+        Some(self.apply_with(Some(id), arguments, 0, None, pre))
+    }
+
     /// The written type arguments occupy the callee's named slots. Const arguments
     /// also occupy a slot, while lifetimes and hidden impl Trait parameters do not.
     fn written_call_args(&mut self, id: u32, args: &[GArg], has_receiver: bool) -> Option<Vec<(usize, u32)>> {
@@ -3209,6 +3347,7 @@ impl Inf<'_> {
                 let mut r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
+                let mut array_lengths_agree = true;
                 for arm in arms {
                     self.scopes.push(vec![]);
                     self.pat(&arm.pat, sv, None);
@@ -3243,7 +3382,7 @@ impl Inf<'_> {
                             _ => None,
                         });
                     }
-                    if let Some(result) = self.boxed_trait_arm(r, next) {
+                    if let Some(result) = self.branch_slice_meet(r, next, &mut array_lengths_agree).or_else(|| self.boxed_trait_arm(r, next)) {
                         r = result;
                     } else {
                         self.unify(r, next);
@@ -3382,7 +3521,7 @@ impl Inf<'_> {
                         let x = self.expr_expected_var(x, expected);
                         // (a branch of a reference to a std owner beside one of its `&str` / `&[T]`, in either order:
                         // the unsized target, as for a match's arms)
-                        if let Some(meet) = self.deref_unsized_meet(t, x) {
+                        if let Some(meet) = self.branch_slice_meet(t, x, &mut true).or_else(|| self.deref_unsized_meet(t, x)) {
                             return meet;
                         }
                         self.unify(t, x);
@@ -3465,6 +3604,12 @@ impl Inf<'_> {
                 let xv = self.expr(x);
                 match self.parse_ty(t) {
                     Some(t) => {
+                        // An inferred slice cast and its operand have the same element type.
+                        if let Ty::Ref(mutable, Ty::Slice(Ty::Param(crate::program::HOLE))) = t {
+                            let element = self.elem_of(xv).unwrap_or_else(|| self.var());
+                            let slice = self.with(Shape::Slc(element));
+                            return self.with(Shape::Ref(mutable, slice));
+                        }
                         // (`r as *const _` (parking_lot_core's `ts.as_ref().map(|ts_ref| ts_ref as *const _)`, passed
                         // only to a variadic `syscall`): a pointer to what the uses say, or to the operand's pointee)
                         if let Ty::Ptr(m, Ty::Param(crate::program::HOLE)) = t {
@@ -4376,6 +4521,16 @@ impl Inf<'_> {
             self.unify(value, ty);
             return self.known(output);
         }
+        if let Expr::Path(None, path) = f
+            && let Some((input, _, _)) = self.prog.unchecked_integer_path(path)
+        {
+            let ty = self.known(input);
+            for arg in args {
+                let value = self.expr(arg);
+                self.unify(value, ty);
+            }
+            return ty;
+        }
         // (`Self::from(block_size)` in an impl for a number, and `T::from(byte)` in a generic fn whose T is a number
         // here, are that number's `from`: cipher's `impl SeekNum for i32 { .. let bs = Self::from(block_size); .. }` and
         // cmov's `fn word_to_slice<T: From<u8> + ..>` (`*o |= T::from(byte) << (i * 8)`), beside the prelude's
@@ -4712,6 +4867,12 @@ impl Inf<'_> {
             Expr::Path(None, p) => p.segs.last().map_or(&[][..], |s| s.args.as_slice()),
             _ => &[],
         };
+        if self.opaque_tail.is_some_and(|(site, _)| std::ptr::eq(site, f))
+            && let Some(id) = callee
+            && let Some(result) = self.opaque_tail_call(f, id, args, generics)
+        {
+            return result;
+        }
         let callable = if self.ordered_arguments && callee.is_none() {
             match f {
                 Expr::Path(None, p) => ident(p).and_then(|n| self.lookup(n)),
@@ -4816,7 +4977,7 @@ impl Inf<'_> {
     fn closure(&mut self, c: &Expr) -> u32 {
         let Expr::Closure(_, ps, ret, _, _) = c else { return self.var() };
         let n = ps.len() as u32;
-        let expected = match self.aggregate_type(c) {
+        let expected = match self.aggregate_type(c).or_else(|| self.opaque_closure_bound(c).map(|(_, _, hint)| hint)) {
             Some(Ty::Fn(ft)) if ft.params.len() == ps.len() => Some(ft),
             _ => None,
         };
@@ -5991,7 +6152,7 @@ impl Inf<'_> {
         }
         // A struct that dereferences to a sequence can use its iteration, chunking and splitting methods.
         if callee.is_none() && hops > 0
-            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut") && args.is_empty()
+            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut") && args.is_empty()
                 || matches!(n, "split" | "rsplit" | "split_mut" | "split_at" | "split_at_mut") && args.len() == 1)
         {
             let root = self.find(rv);
@@ -6561,6 +6722,13 @@ impl Inf<'_> {
     }
 
     fn join_result(&mut self, method: &str, elem: Option<Ty>) -> Option<u32> {
+        if method == "concat"
+            && let Some(Ty::Ref(false, Ty::Slice(inner))) = elem
+            && let Some(&vec) = self.prog.struct_index.get("Vec")
+        {
+            let inner = self.known(**inner);
+            return Some(self.adt(vec, vec![inner]));
+        }
         if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
             let base = self.prog.base_of(sid);
             if method == "concat" && base == vec {
@@ -6620,6 +6788,19 @@ impl Inf<'_> {
                 let tuple = self.prog.tuple_base(2);
                 let fields = if n.starts_with("as_rchunks") { vec![remainder, chunks] } else { vec![chunks, remainder] };
                 self.adt(tuple, fields)
+            }
+            "align_to" | "align_to_mut" if avs.is_empty() => {
+                let target = match tf.as_slice() {
+                    [GArg::Ty(ty)] => self.ty_var(ty),
+                    _ => self.var(),
+                };
+                let mutable = n == "align_to_mut";
+                let original_slice = self.with(Shape::Slc(el));
+                let target_slice = self.with(Shape::Slc(target));
+                let original = self.with(Shape::Ref(mutable, original_slice));
+                let middle = self.with(Shape::Ref(mutable, target_slice));
+                let tuple = self.prog.tuple_base(3);
+                self.adt(tuple, vec![original, middle, original])
             }
             "partition_point" => match self.prog.index.get("__exr_slice_partition_point").copied() {
                 Some(id) => self.apply_seq_helper(id, el, avs),
@@ -6731,13 +6912,8 @@ impl Inf<'_> {
                     None => self.var(),
                 }
             }
-            "as_ptr" | "as_mut_ptr" => {
-                let k = self.resolve(el).map(|t| Ty::Ptr(n == "as_mut_ptr", intern(t)));
-                match k {
-                    Some(t) => self.known(t),
-                    None => self.var(),
-                }
-            }
+            // The pointer's expected pointee can constrain the receiver's element, even for `[]`.
+            "as_ptr" | "as_mut_ptr" => self.with(Shape::Ptr(n == "as_mut_ptr", el)),
             "join" | "concat" if avs.len() <= 1 && self.prog.index.contains_key("__exr_join_str") => {
                 let root = self.find(el);
                 if n == "concat" && matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.is_vec(base)) {
@@ -7023,6 +7199,19 @@ impl Inf<'_> {
                 _ => {}
             }
         }
+        if let Some(ty @ Ty::Ptr(..)) = self.resolve(rv)
+            && let (Some(count_ty), [count]) = (raw_ptr_byte_offset(name), avs.as_slice())
+        {
+            let expected = self.known(count_ty);
+            self.unify(*count, expected);
+            return self.known(ty);
+        }
+        if matches!(name, "min" | "max") && let [other] = avs.as_slice()
+            && matches!(self.resolve(rv), Some(Ty::Ptr(..)))
+        {
+            self.unify(*other, rv);
+            return rv;
+        }
         if let Some(Ty::Ptr(m, e)) = self.resolve(r) {
             return match name {
                 // (the count is a usize (an isize for the offsets): `p.add(2 * V::BYTES)`'s literal is one)
@@ -7085,13 +7274,14 @@ impl Inf<'_> {
             };
         }
         match name {
-            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "saturating_add" | "saturating_sub" | "saturating_mul" => {
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "clamp" | "saturating_add" | "saturating_sub" | "saturating_mul" => {
                 for a in avs {
                     self.unify(a, rv);
                 }
                 rv
             }
-            "rem_euclid" | "div_euclid" | "next_multiple_of" | "div_ceil" | "wrapping_div_euclid" | "wrapping_rem_euclid" => {
+            "rem_euclid" | "div_euclid" | "next_multiple_of" | "div_ceil" | "wrapping_div_euclid" | "wrapping_rem_euclid"
+            | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
                 for a in avs {
                     self.unify(a, rv);
                 }
@@ -7125,14 +7315,14 @@ impl Inf<'_> {
                 }
             }
             // (the argument is the unsigned type of the receiver's width: `pos.wrapping_sub_unsigned(n)`, zlib-rs's)
-            "wrapping_add_unsigned" | "wrapping_sub_unsigned" => {
+            "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned" => {
                 if let Some(ut) = self.resolve(rv).filter(|t| t.is_int() && t.signed()).map(unsigned_of) {
                     for a in avs {
                         let k = self.known(ut);
                         self.unify(a, k);
                     }
                 }
-                rv
+                if name.starts_with("checked_") { self.option_of(rv) } else { rv }
             }
             "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
                 for a in avs {

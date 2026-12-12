@@ -1394,7 +1394,7 @@ impl Cx<'_> {
             vec![(None, if tuple { String::new() } else { bname }, sd.fields.clone(), named)]
         };
         let tag = if sd.is_enum {
-            Some(self.b.ins().load(clif_ty(sd.tag).unwrap(), mf(), x, 0))
+            Some(self.load_tag(x, 0, sid))
         } else {
             None
         };
@@ -1594,7 +1594,7 @@ impl Cx<'_> {
                 let variants: Vec<(i64, Vec<(String, Ty, u32)>)> =
                     sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
                 if is_enum {
-                    let tag = self.b.ins().load(clif_ty(tag_ty).unwrap(), mf(), x, 0);
+                    let tag = self.load_tag(x, 0, sid);
                     let t64 = if clif_ty(tag_ty) == Some(types::I64) {
                         tag
                     } else {
@@ -1872,9 +1872,8 @@ impl Cx<'_> {
                 let res = self.b.append_block_param(done, types::I32);
                 if is_enum {
                     // By the order of the variants' discriminants; for the same variant, lexicographically by fields
-                    let ct = clif_ty(tag_ty).unwrap();
-                    let ta = self.b.ins().load(ct, mf(), a, 0);
-                    let tb = self.b.ins().load(ct, mf(), b, 0);
+                    let ta = self.load_tag(a, 0, sid);
+                    let tb = self.load_tag(b, 0, sid);
                     let c = self.cmp_scalar(ta, tb, tag_ty.signed());
                     self.cmp_chain(c, done);
                     for (d, fs) in variants {

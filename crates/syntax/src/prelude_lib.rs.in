@@ -2480,6 +2480,79 @@ fn __exr_slice_last_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
     unsafe { Some(&*(s.as_ptr().add(len - N) as *const [T; N])) }
 }
 
+// Find a prefix ending at an aligned address and a middle ending at a boundary of both element types.
+fn __exr_slice_align_parts<U, T>(ptr: *const T, len: usize) -> Option<(usize, usize, usize)> {
+    let source = core::mem::size_of::<T>();
+    let target = core::mem::size_of::<U>();
+    if source == 0 || target == 0 {
+        return None;
+    }
+
+    let align = core::mem::align_of::<U>();
+    let delta = 0usize.wrapping_sub(ptr as usize) & (align - 1);
+    let prefix = if delta % source == 0 {
+        delta / source
+    } else {
+        // Solve prefix * source = delta (mod align). After removing the common power of
+        // two, the stride is odd and has an inverse modulo the remaining power of two.
+        let step = (source & 0usize.wrapping_sub(source)).min(align);
+        if delta % step != 0 {
+            return None;
+        }
+        let mask = align / step - 1;
+        let stride = source / step;
+        let mut inverse = 1usize;
+        let mut bits = 1u32;
+        while bits < usize::BITS {
+            inverse = inverse.wrapping_mul(2usize.wrapping_sub(stride.wrapping_mul(inverse)));
+            bits *= 2;
+        }
+        (delta / step).wrapping_mul(inverse) & mask
+    };
+    if prefix > len {
+        return None;
+    }
+
+    let (mut divisor, mut rest) = (source, target);
+    while rest != 0 {
+        let rem = divisor % rest;
+        divisor = rest;
+        rest = rem;
+    }
+    let source_group = target / divisor;
+    let groups = (len - prefix) / source_group;
+    Some((prefix, groups * (source / divisor), prefix + groups * source_group))
+}
+
+unsafe fn __exr_slice_align_to<U, T>(s: &[T]) -> (&[T], &[U], &[T]) {
+    let ptr = s.as_ptr();
+    let len = s.len();
+    let Some((prefix, middle, tail)) = __exr_slice_align_parts::<U, T>(ptr, len) else {
+        return (s, &[], &[]);
+    };
+    // The split points are in bounds and the computed prefix aligns the middle. The caller
+    // guarantees that the middle bytes can be viewed as U.
+    unsafe {
+        (core::slice::from_raw_parts(ptr, prefix),
+         core::slice::from_raw_parts(ptr.add(prefix) as *const U, middle),
+         core::slice::from_raw_parts(ptr.add(tail), len - tail))
+    }
+}
+
+unsafe fn __exr_slice_align_to_mut<U, T>(s: &mut [T]) -> (&mut [T], &mut [U], &mut [T]) {
+    let ptr = s.as_mut_ptr();
+    let len = s.len();
+    let Some((prefix, middle, tail)) = __exr_slice_align_parts::<U, T>(ptr as *const T, len) else {
+        return (s, &mut [], &mut []);
+    };
+    // The split points make the three regions disjoint, and the middle starts at U's alignment.
+    unsafe {
+        (core::slice::from_raw_parts_mut(ptr, prefix),
+         core::slice::from_raw_parts_mut(ptr.add(prefix) as *mut U, middle),
+         core::slice::from_raw_parts_mut(ptr.add(tail), len - tail))
+    }
+}
+
 fn __exr_slice_as_chunks<const N: usize, T>(s: &[T]) -> (&[[T; N]], &[T]) {
     if N == 0 {
         panic!("chunk size must be non-zero");
@@ -2755,6 +2828,22 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
         i += 1;
     }
     r
+}
+
+fn __exr_concat_slices<T: Clone>(parts: &[&[T]]) -> Vec<T> {
+    let mut len = 0usize;
+    let mut i = 0;
+    while i < parts.len() {
+        len = len.checked_add(parts[i].len()).expect("capacity overflow");
+        i += 1;
+    }
+    let mut joined = Vec::with_capacity(len);
+    i = 0;
+    while i < parts.len() {
+        joined.extend_from_slice(parts[i]);
+        i += 1;
+    }
+    joined
 }
 
 // (`Vec<Cow<str>>::join`, of a receiver that is no place: `xs.iter().map(..).collect::<Vec<_>>().join(" ")` (clap_builder))
@@ -5426,6 +5515,12 @@ pub struct Range<T> {
     pub end: T,
 }
 
+impl<T: Default> Default for Range<T> {
+    fn default() -> Range<T> {
+        Range { start: T::default(), end: T::default() }
+    }
+}
+
 impl<T: Copy + Ord> Iterator for Range<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
@@ -5540,6 +5635,12 @@ pub struct RangeInclusive<T> {
     pub start: T,
     pub end: T,
     pub done: bool,
+}
+
+impl<Idx> RangeInclusive<Idx> {
+    pub const fn new(start: Idx, end: Idx) -> RangeInclusive<Idx> {
+        RangeInclusive { start, end, done: false }
+    }
 }
 
 impl<T: PartialOrd> RangeInclusive<T> {
@@ -10917,6 +11018,20 @@ impl CStr {
     }
 }
 
+impl ToOwned for CStr {
+    type Owned = CString;
+
+    fn to_owned(&self) -> CString {
+        CStr::to_owned(self)
+    }
+}
+
+impl Borrow<CStr> for CString {
+    fn borrow(&self) -> &CStr {
+        self.as_c_str()
+    }
+}
+
 // --- std::path / std::ffi (パスは UTF-8 の文字列として持つ: Path = str、OsString = String) ---
 
 // The native and Wasm targets both use slash-separated paths.
@@ -11042,12 +11157,32 @@ impl<'a> Components<'a> {
     fn new(path: &'a str) -> Self {
         let bytes = path.as_bytes();
         if !bytes.is_empty() && bytes[0] == b'/' {
-            Components { leading: Some(Component::RootDir), remaining: &path[1..] }
+            Components { leading: Some(Component::RootDir), remaining: path }
         } else if !bytes.is_empty() && bytes[0] == b'.' && (bytes.len() == 1 || bytes[1] == b'/') {
-            Components { leading: Some(Component::CurDir), remaining: &path[1..] }
+            Components { leading: Some(Component::CurDir), remaining: path }
         } else {
             Components { leading: None, remaining: path }
         }
+    }
+
+    pub fn as_path(&self) -> &'a str {
+        let bytes = self.remaining.as_bytes();
+        let leading = if self.leading.is_some() { 1 } else { 0 };
+        let mut first = 0;
+        let mut end = bytes.len();
+        if leading == 0 {
+            while first < end {
+                let ignored_dot = bytes[first] == b'.' && (first + 1 == end || bytes[first + 1] == b'/');
+                if bytes[first] != b'/' && !ignored_dot { break; }
+                first += 1;
+            }
+        }
+        while end > first + leading {
+            let ignored_dot = bytes[end - 1] == b'.' && (end - 1 == first || bytes[end - 2] == b'/');
+            if bytes[end - 1] != b'/' && !ignored_dot { break; }
+            end -= 1;
+        }
+        &self.remaining[first..end]
     }
 
     fn body_component(text: &'a str) -> Option<Component<'a>> {
@@ -11064,6 +11199,7 @@ impl<'a> Iterator for Components<'a> {
 
     fn next(&mut self) -> Option<Component<'a>> {
         if let Some(leading) = self.leading.take() {
+            self.remaining = &self.remaining[1..];
             return Some(leading);
         }
         while !self.remaining.is_empty() {
@@ -11085,19 +11221,22 @@ impl<'a> Iterator for Components<'a> {
 
 impl<'a> DoubleEndedIterator for Components<'a> {
     fn next_back(&mut self) -> Option<Component<'a>> {
-        while !self.remaining.is_empty() {
+        let leading = if self.leading.is_some() { 1 } else { 0 };
+        while self.remaining.len() > leading {
             let text = self.remaining;
             let bytes = text.as_bytes();
             let mut split = bytes.len();
             while split != 0 && bytes[split - 1] != b'/' {
                 split -= 1;
             }
-            self.remaining = if split != 0 { &text[..split - 1] } else { "" };
+            let end = if split > leading { split - 1 } else { leading };
+            self.remaining = &text[..end];
             let next = &text[split..];
             if let Some(component) = Components::body_component(next) {
                 return Some(component);
             }
         }
+        self.remaining = "";
         self.leading.take()
     }
 }
@@ -11106,6 +11245,12 @@ impl<'a> FusedIterator for Components<'a> {}
 
 #[derive(Clone, Debug)]
 pub struct __PathIter<'a>(Components<'a>);
+
+impl<'a> __PathIter<'a> {
+    pub fn as_path(&self) -> &'a str {
+        self.0.as_path()
+    }
+}
 
 impl<'a> Iterator for __PathIter<'a> {
     type Item = &'a str;
@@ -11452,6 +11597,12 @@ impl __FromIter for PathBuf {
 impl From<&str> for PathBuf {
     fn from(s: &str) -> PathBuf {
         PathBuf { s: String::from(s) }
+    }
+}
+
+impl From<&PathBuf> for PathBuf {
+    fn from(path: &PathBuf) -> PathBuf {
+        PathBuf { s: path.s.clone() }
     }
 }
 
@@ -20303,6 +20454,19 @@ impl NonZero<u128> {
 }
 
 pub type NonZeroUsize = NonZero<usize>;
+
+impl From<NonZero<u8>> for NonZero<usize> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as usize)
+    }
+}
+
+impl From<NonZero<u16>> for NonZero<usize> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as usize)
+    }
+}
+
 impl NonZero<usize> {
     pub const MIN: NonZeroUsize = NonZero(1);
     pub const MAX: NonZeroUsize = NonZero(usize::MAX);
@@ -29228,21 +29392,18 @@ unsafe extern "C" {
     fn __exr_rmdir(path: *const u8) -> i32;
 }
 
-// `fs::create_dir(p)`: mkdir(2)
-pub fn __core_create_dir<P>(path: P) -> Result<(), IoError> {
-    if __exr_has_nul::<()>(path.__as_bytes()) {
+fn __exr_create_dir_mode(path: &[u8], mode: u32) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(path) {
         return Err(IoError { code: -8, os: false, cx: 0 });
     }
-    let c = __exr_c_path::<()>(path.__as_bytes());
-    if unsafe { __exr_mkdir(c.as_ptr(), 0o777) } != 0 {
+    let c = __exr_c_path::<()>(path);
+    if unsafe { __exr_mkdir(c.as_ptr(), mode) } != 0 {
         return Err(IoError::last_os_error());
     }
     Ok(())
 }
 
-// `fs::create_dir_all(p)`: its parents first; a directory there already is no error
-pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
-    let bytes = path.__as_bytes();
+fn __exr_create_dir_all_mode(bytes: &[u8], mode: u32) -> Result<(), IoError> {
     if __exr_has_nul::<()>(bytes) {
         return Err(IoError { code: -8, os: false, cx: 0 });
     }
@@ -29257,14 +29418,59 @@ pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
         }
     }
     if let Some(i) = p.rfind('/') {
-        __core_create_dir_all(&p[..i])?;
+        __exr_create_dir_all_mode(p[..i].as_bytes(), mode)?;
     }
-    match __core_create_dir(p) {
+    match __exr_create_dir_mode(p.as_bytes(), mode) {
         Ok(()) => Ok(()),
         Err(e) => match __core_metadata(p) {
             Ok(m) if m.is_dir() => Ok(()),
             _ => Err(e),
         },
+    }
+}
+
+pub fn __core_create_dir<P>(path: P) -> Result<(), IoError> {
+    __exr_create_dir_mode(path.__as_bytes(), 0o777)
+}
+
+pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
+    __exr_create_dir_all_mode(path.__as_bytes(), 0o777)
+}
+
+#[derive(Debug)]
+pub struct DirBuilder {
+    mode: u32,
+    recursive: bool,
+}
+
+impl DirBuilder {
+    pub fn new() -> DirBuilder {
+        DirBuilder { mode: 0o777, recursive: false }
+    }
+
+    pub fn recursive(&mut self, recursive: bool) -> &mut DirBuilder {
+        self.recursive = recursive;
+        self
+    }
+
+    pub fn create<P: __AsPathStr>(&self, path: P) -> Result<(), IoError> {
+        let bytes = path.__as_path_str().as_bytes();
+        if self.recursive {
+            __exr_create_dir_all_mode(bytes, self.mode)
+        } else {
+            __exr_create_dir_mode(bytes, self.mode)
+        }
+    }
+}
+
+pub trait DirBuilderExt {
+    fn mode(&mut self, mode: u32) -> &mut Self;
+}
+
+impl DirBuilderExt for DirBuilder {
+    fn mode(&mut self, mode: u32) -> &mut DirBuilder {
+        self.mode = mode;
+        self
     }
 }
 

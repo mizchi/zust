@@ -59,6 +59,29 @@ fn by_owner<P: Pick<u8>, W: Pick<u16>>(p: &P) -> W {
 fn by_qualified_owner<P: Pick<u8>, W: Pick<u16>>(p: &P) -> W {
     <W as Pick<u16>>::make(p)
 }
+
+trait Parser<I> {
+    fn accepts(&mut self, input: I) -> bool;
+
+    fn input_width(&mut self) -> usize {
+        core::mem::size_of::<I>()
+    }
+
+    fn parse(&mut self, input: I) -> usize {
+        let width = self.input_width();
+        if self.accepts(input) { width } else { 0 }
+    }
+}
+
+impl<F, I> Parser<I> for F
+where
+    F: FnMut(I) -> bool,
+{
+    fn accepts(&mut self, input: I) -> bool {
+        self(input)
+    }
+}
+
 fn main() {
     let p = Picked(0);
     assert_eq!(by_owner::<Picked, Picked>(&p).0, 2);
@@ -68,4 +91,6 @@ fn main() {
     println!("{} {}", wrap_len(N3, On, Os((2usize, e)), 10), wrap_len(N3, Os(1u8), On, 10));
     println!("{} {} {}", by_path(On, On), by_path(Os(4u8), On), by_path(On, Os((5usize, 6u8))));
     println!("{:?} {:?}", both(On, On), both(Os(1u8), Os((2usize, 3u8))));
+    let mut parser = |input: u16| input == 15;
+    println!("{}", <_ as Parser<u16>>::parse(&mut parser, 15u16));
 }
