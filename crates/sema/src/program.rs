@@ -3863,16 +3863,21 @@ impl Program {
                 p.impld_traits.insert(tr.split('<').next().unwrap_or(tr).trim().to_string());
             }
         }
-        // (and those with an associated type that the trait's arguments alone give, also known before: a projection
-        // of a parameter keeps the arguments for them)
+        // A projection keeps the trait arguments when an impl parameter absent
+        // from Self determines the associated type or has a trait bound to prove.
         for (ii, sm) in sums.iter().enumerate().take(user.min(sums.len())) {
+            if sm.assocs.is_empty() {
+                continue;
+            }
             let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { continue };
             let hd = &sums[h as usize];
             let Some(tr) = hd.impl_trait.as_deref().filter(|_| !hd.impl_trait_args.is_empty()) else { continue };
-            let by_args = |g: &String| {
-                hd.impl_generics.iter().any(|x| x.0 == *g) && hd.impl_trait_args.iter().any(|a| syn_names(a, g)) && !hd.impl_self_ty.as_ref().is_some_and(|t| syn_names(t, g))
-            };
-            if sm.assocs.iter().any(|a| a.generics.iter().any(|g| by_args(g) && syn_names(&a.value, g))) {
+            if hd.impl_generics.iter().any(|(name, bounds)| {
+                hd.impl_trait_args.iter().any(|arg| syn_names(arg, name))
+                    && !hd.impl_self_ty.as_ref().is_some_and(|ty| syn_names(ty, name))
+                    && (bounds.iter().any(|bound| !bound.starts_with(['\'', '?']) && !bound.starts_with(crate::types::CONST_GENERIC))
+                        || sm.assocs.iter().any(|assoc| assoc.generics.contains(name) && syn_names(&assoc.value, name)))
+            }) {
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
                 p.targ_traits.insert(tr.rsplit("::").next().unwrap_or(tr).to_string());
             }
@@ -9726,6 +9731,14 @@ impl Program {
                 let Some(&id) = self.struct_index.get(n) else {
                     return Err(format!("cannot find type `{n}`"));
                 };
+                if n == "Cow"
+                    && let [borrowed @ TySyn::Named(_)] = args.as_slice()
+                    && self.cow_slice_base == Some(id)
+                    && self.std_path_type(borrowed)
+                    && let Some(&path_cow) = self.struct_index.get("__CowPath")
+                {
+                    return Ok(Ty::Struct(path_cow));
+                }
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 if let Some(declarations) = self.const_param_tys.get(&id) {
@@ -15082,7 +15095,7 @@ impl Program {
             return None;
         }
         let target_base = self.base_of(target);
-        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned").then_some(target)
+        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath").then_some(target)
     }
 
     /// Select the standard Cow's representation from its constructor argument.

@@ -1901,6 +1901,53 @@ impl TraitDb {
         !self.callable_signatures.is_empty()
     }
 
+    /// The signature of a unique callable blanket impl whose trait arguments
+    /// are distinct impl parameters. These positions can share inference variables
+    /// with the caller before the trait arguments are fully resolved.
+    pub(crate) fn callable_signature_template(&self, tr: &str, arity: usize) -> Option<(&'static crate::types::FnTy, &[Ty])> {
+        let clause = self.callable_blanket(tr, arity)?;
+        let args = clause.args.as_deref()?;
+        if !args.iter().enumerate().all(|(index, arg)| {
+            matches!(arg, Ty::Param(_)) && !args[..index].contains(arg)
+        }) {
+            return None;
+        }
+        Some((*self.callable_signatures.get(&clause.item)?, args))
+    }
+
+    fn callable_blanket(&self, tr: &str, arity: usize) -> Option<&Clause> {
+        let mut candidates = self.clauses.get(tr)?.iter().filter(|clause| {
+            clause.self_ty.is_none_or(|ty| matches!(ty, Ty::Param(_)))
+                && clause.args.as_ref().is_none_or(|args| args.len() == arity)
+        });
+        let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
+        (clause.exact && clause.where_ok).then_some(clause)
+    }
+
+    /// Recover arguments of a callable blanket impl from the concrete closure's signature.
+    #[cold]
+    pub fn callable_receiver_trait_args(&self, p: &Program, receiver: Ty, tr: &str, known: &[Option<Ty>]) -> Option<Vec<Ty>> {
+        let (signature, head) = self.callable_signature_template(tr, known.len())?;
+        let (params, ret) = p.callable_sig(receiver)?;
+        if params.len() != signature.params.len() {
+            return None;
+        }
+        let slots = head.iter().map(|&arg| match arg {
+            Ty::Param(index) => Some(index as usize),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()?;
+        let mut solution = vec![None; slots.iter().copied().max()? + 1];
+        for (&slot, &value) in slots.iter().zip(known) {
+            solution[slot] = value;
+        }
+        if !signature.params.iter().copied().zip(params).chain([(signature.ret, ret)])
+            .all(|(formal, actual)| p.match_ty_exact(formal, actual, &mut solution))
+        {
+            return None;
+        }
+        slots.into_iter().map(|slot| solution[slot]).collect()
+    }
+
     /// A closure has the signature required by an applicable blanket impl, if
     /// no other blanket head can match the same trait arguments.
     pub(crate) fn closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Ty> {
@@ -1967,8 +2014,14 @@ impl TraitDb {
     /// Fill holes in a trait bound by a unique impl whose predicates can be proved.
     /// A forwarding impl can determine its argument from a more specific predicate.
     pub fn infer_bound_args(&self, p: &Program, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        self.infer_bound_args_in(p, subject, name, args, None)
+    }
+
+    pub(crate) fn infer_bound_args_in(
+        &self, p: &Program, subject: Ty, name: &str, args: &[Ty], assumed_trait: Option<(Ty, &str, &[Ty])>,
+    ) -> Option<Vec<Ty>> {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
-        cx.infer_bound_args(subject, name, args, 8).ok().flatten()
+        cx.infer_bound_args(subject, name, args, 8, assumed_trait).ok().flatten()
     }
 
     pub fn holds_in(&self, p: &Program, t: Ty, b: &str, gn: &[&str], inst: &[Ty]) -> Ans {
@@ -2830,7 +2883,62 @@ impl BindingOwner<'_> {
 }
 
 impl Cx<'_> {
-    fn infer_bound_args(&mut self, subject: Ty, name: &str, args: &[Ty], depth: u32) -> Result<Option<Vec<Ty>>, ()> {
+    /// A concrete closure's signature determines arguments of a forwarded
+    /// callable impl. Prove the impl's other predicates with those arguments.
+    /// Capture checks stay conservative because inference does not lower the body.
+    #[cold]
+    fn forwarded_callable_args(&mut self, subject: Ty, tr: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let Ty::Struct(sid) = subject else { return None };
+        let closure = self.p.closure_of_struct.get(&self.p.base_of(sid))?;
+        let clause = self.db.callable_blanket(tr, args.len())?;
+        if !self.db.callable_signatures.contains_key(&clause.item) {
+            return None;
+        }
+        let index = clause.body.iter().position(|pred| {
+            Some(pred.ty) == clause.self_ty && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce")
+        })?;
+        let predicate = &clause.body[index];
+        if Some(predicate.ty) != clause.self_ty || predicate.hr.is_some()
+            || !predicate.eqs.is_empty() || predicate.raw.contains('\'')
+        {
+            return None;
+        }
+        let def = &self.p.closures[closure];
+        match predicate.tr.as_str() {
+            "FnOnce" => {},
+            "FnMut" if def.captures.is_empty() || def.by_move && def.moved.iter().all(|&moved| moved)
+                && self.p.structs[sid as usize].fields.iter().all(|field| {
+                    self.p.evaluate(field.1, "Copy") == crate::program::Certainty::Yes
+                }) => {},
+            "Fn" if def.captures.is_empty() => {},
+            _ => return None,
+        }
+        let known: Vec<_> = args.iter().map(|&arg| ground(self.p, arg, 0).then_some(arg)).collect();
+        let inferred = self.db.callable_receiver_trait_args(self.p, subject, tr, &known)?;
+        if !args.iter().zip(&inferred).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
+            return None;
+        }
+        if clause.body.len() > 1 {
+            let mut solution = vec![None; clause.n];
+            if !self.p.match_ty_exact(clause.self_ty?, subject, &mut solution)
+                || !clause.args.as_ref()?.iter().zip(&inferred).all(|(&formal, &actual)| {
+                    self.p.match_ty_exact(formal, actual, &mut solution)
+                })
+            {
+                return None;
+            }
+            let mut remaining = clause.clone();
+            remaining.body.remove(index);
+            if self.body(FUEL, &remaining, &solution) != Ans::Yes {
+                return None;
+            }
+        }
+        Some(inferred)
+    }
+
+    fn infer_bound_args(
+        &mut self, subject: Ty, name: &str, args: &[Ty], depth: u32, assumed_trait: Option<(Ty, &str, &[Ty])>,
+    ) -> Result<Option<Vec<Ty>>, ()> {
         if depth == 0 || !ground(self.p, subject, 0) || self.steps >= 128 {
             return Err(());
         }
@@ -2846,6 +2954,9 @@ impl Cx<'_> {
         let Some(clauses) = self.db.clauses.get(name) else { return Ok(None) };
         let mut found = None;
         for clause in clauses {
+            if self.db.callable_signatures.contains_key(&clause.item) && self.never_callable(subject) {
+                continue;
+            }
             let mut sol = vec![None; clause.n];
             if !mtch(self.p, clause.self_ty.ok_or(())?, subject, &mut sol, false, 0) {
                 continue;
@@ -2870,7 +2981,8 @@ impl Cx<'_> {
             }
 
             let mut excluded = false;
-            for pred in &clause.body {
+            let mut discharged = Vec::new();
+            for (index, pred) in clause.body.iter().enumerate() {
                 // Ground predicates can rule out an otherwise matching candidate.
                 let Some(subject) = self.isubst(pred.ty, &sol, 0) else { continue };
                 let Some(formals) = pred.args.as_ref() else { continue };
@@ -2878,6 +2990,22 @@ impl Cx<'_> {
                     .map(|(value, shape)| value.or(*shape).unwrap_or(Ty::Param(crate::program::HOLE)))
                     .collect();
                 let actual: Vec<_> = formals.iter().map(|&t| self.p.subst(t, &partial)).collect();
+                if pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none() {
+                    if assumed_trait == Some((subject, pred.tr.as_str(), actual.as_slice())) {
+                        discharged.push(index);
+                        continue;
+                    }
+                    if self.db.has_callable_signatures()
+                        && let Some(inferred) = self.forwarded_callable_args(subject, &pred.tr, &actual)
+                    {
+                        if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
+                            excluded = true;
+                            break;
+                        }
+                        discharged.push(index);
+                        continue;
+                    }
+                }
                 if actual.iter().all(|&t| ground(self.p, t, 0)) {
                     let mut bound = pred.clone();
                     bound.ty = subject;
@@ -2888,7 +3016,7 @@ impl Cx<'_> {
                         excluded = true;
                         break;
                     }
-                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1)? {
+                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait)? {
                     if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
                         excluded = true;
                         break;
@@ -2905,7 +3033,15 @@ impl Cx<'_> {
             if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
                 continue;
             }
-            let result = self.body(FUEL, clause, &sol);
+            let result = if discharged.is_empty() {
+                self.body(FUEL, clause, &sol)
+            } else {
+                let mut remaining = clause.clone();
+                for index in discharged.into_iter().rev() {
+                    remaining.body.remove(index);
+                }
+                self.body(FUEL, &remaining, &sol)
+            };
             match result {
                 Ans::No => continue,
                 Ans::Overflow => return Err(()),
@@ -3814,21 +3950,20 @@ impl Cx<'_> {
         }
     }
 
+    fn never_callable(&self, t: Ty) -> bool {
+        t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::Array(..) | Ty::Slice(_))
+            || matches!(t, Ty::Struct(x) if {
+                let b = self.p.base_of(x);
+                self.p.structs[x as usize].placeholder.is_none() && !self.p.closure_of_struct.contains_key(&b)
+                    && self.p.struct_item.get(b as usize).is_some_and(|&i| i < self.p.prelude_from)
+            })
+    }
+
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
-        // (a Fn trait of a value that is never callable on stable Rust: a scalar, `()`, str, an array or slice, a struct
-        // of the program's that is not a closure)
-        if matches!(tr, "Fn" | "FnMut" | "FnOnce") {
-            let never = t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::Array(..) | Ty::Slice(_))
-                || matches!(t, Ty::Struct(x) if {
-                    let b = self.p.base_of(x);
-                    self.p.structs[x as usize].placeholder.is_none() && !self.p.closure_of_struct.contains_key(&b)
-                        && self.p.struct_item.get(b as usize).is_some_and(|&i| i < self.p.prelude_from)
-                });
-            if never {
-                return Ans::No;
-            }
+        if matches!(tr, "Fn" | "FnMut" | "FnOnce") && self.never_callable(t) {
+            return Ans::No;
         }
         // (an unsized type (str, a slice, a trait object) is never Copy, Clone, Sized or Default: those need a value of
         // the type itself)

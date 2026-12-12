@@ -9807,6 +9807,41 @@ pub enum __CowStr {
     Owned(String),
 }
 
+pub enum __CowPath {
+    Borrowed(&str),
+    Owned(PathBuf),
+}
+
+impl Deref for __CowPath {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_ref()
+    }
+}
+
+impl __AsPathStr for __CowPath {
+    fn __as_path_str(&self) -> &str {
+        self.as_ref()
+    }
+}
+
+impl __CowPath {
+    pub fn as_ref(&self) -> &str {
+        match self {
+            Self::Borrowed(path) => *path,
+            Self::Owned(path) => path.as_path(),
+        }
+    }
+
+    pub fn into_owned(self) -> PathBuf {
+        match self {
+            Self::Borrowed(path) => PathBuf::from(path),
+            Self::Owned(path) => path,
+        }
+    }
+}
+
 // (std's `From<..> for String` beside the inherent `String::from(&str)`: a `char` / `Cow<str>` / `Box<str>` argument
 // (a String's own is the reflexive `From<T> for T`), and the bound `R: From<Cow<'a, str>>` (serde's borrow_cow_str) of a String)
 impl From<&str> for String {

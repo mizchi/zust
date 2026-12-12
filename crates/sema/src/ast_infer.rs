@@ -802,7 +802,7 @@ fn infer_block(
     s.finish_vec_box_conversions();
     s.finish_unsize();
     s.finish_late_bounds();
-    s.finish_bound_hints();
+    s.s.finish_bound_hints(s.gen_root);
     s.finish_cow_collects();
     s.finish_collects();
     s.finish_assocs();
@@ -3425,7 +3425,13 @@ impl Inf<'_> {
             Expr::Unary(op, x, _) => {
                 let v = self.expr(x);
                 if op == "*" {
-                    self.deref_var(v)
+                    let target = self.deref_var(v);
+                    if self.prog.track_path_values
+                        && (self.path_vars.contains(&v) || self.is_std_path_buf(v))
+                    {
+                        self.path_vars.insert(target);
+                    }
+                    target
                 } else if op == "await" {
                     self.await_output(v, 0)
                 } else {
@@ -3446,7 +3452,11 @@ impl Inf<'_> {
             }
             Expr::Ref(m, x) => {
                 let v = self.expr(x);
-                self.with(Shape::Ref(*m, v))
+                let reference = self.with(Shape::Ref(*m, v));
+                if self.path_vars.contains(&v) {
+                    self.path_vars.insert(reference);
+                }
+                reference
             }
             Expr::RawRef(m, x) => {
                 let v = self.expr(x);
@@ -3586,7 +3596,12 @@ impl Inf<'_> {
                     && name == "to_owned" && tf.is_empty() && args.is_empty()
                 {
                     let path = self.path_value(recv);
-                    if path || !self.prog.path_returns.is_empty() {
+                    let mut source = crate::program::strip_parens(recv);
+                    while let Expr::Ref(_, inner) = source {
+                        source = crate::program::strip_parens(inner);
+                    }
+                    let dereferenced = matches!(source, Expr::Unary(op, _, _) if op == "*");
+                    if path || dereferenced || !self.prog.path_returns.is_empty() {
                         let receiver = self.expr(recv);
                         if path || self.path_vars.contains(&receiver) {
                             let result = self.apply_helper(id, tf, Vec::new());
@@ -5337,6 +5352,17 @@ impl Inf<'_> {
         crate::ast_types::tysyn(ty, None).is_ok_and(|ty| self.prog.std_path_type(&ty))
     }
 
+    /// The standard PathBuf dereferences to Path, whose internal type is str.
+    fn is_std_path_buf(&mut self, value: u32) -> bool {
+        let root = self.find(value);
+        let sid = match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Struct(sid)) | Shape::Adt(sid, ..)) => self.prog.base_of(sid),
+            _ => return false,
+        };
+        crate::prelude::unrenamed(&self.prog.structs[sid as usize].name) == "PathBuf"
+            && self.prog.struct_item.get(sid as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+    }
+
     /// `&[&Path]`, `[&Path; N]`, `Vec<&Path>` (through references): the elements are paths
     fn written_path_slice_type(&self, ty: &PTy) -> bool {
         let Ok(mut ty) = crate::ast_types::tysyn(ty, None) else { return false };
@@ -5384,6 +5410,36 @@ impl Inf<'_> {
         }
     }
 
+    /// In a trait's default body, the declared Self inherits the active trait arguments.
+    #[cold]
+    fn enclosing_trait_call(
+        &mut self, recv: &Expr, name: &str, written: &[GArg], args: &[Expr], named: Option<&str>, expected: Option<u32>,
+    ) -> Option<u32> {
+        let caller = &self.prog.sigs[self.gen_root? as usize];
+        let tr = caller.trait_of.as_deref()?;
+        let count = *self.prog.trait_ngen.get(tr)?;
+        if count <= 1 || self.clo_depth != 0 || named.is_some_and(|named| named != tr)
+            || self.gen_ty(recv, 0).map(Self::strip_refs_ty) != Some(Ty::Param(0))
+        {
+            return None;
+        }
+        let id = self.prog.traits.get(tr)?.iter().copied().find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.has_self && sig.params.len() == args.len() + 1
+                && self.prog.names[id as usize].rsplit("::").next() == Some(name)
+        })?;
+        let (_, types) = self.default_trait_arguments(self.gen_root?)?;
+        let written_args = self.written_call_args(id, written, true).unwrap_or_default();
+        let mut variables: Vec<_> = types.iter().map(|&ty| Some(self.known(ty))).collect();
+        variables.resize(self.prog.sigs[id as usize].generics.len(), None);
+        for (index, var) in written_args {
+            variables[index] = Some(var);
+        }
+        let receiver = self.expr(recv);
+        let args = self.argument_vars(args, Some(id), Some(receiver), written, None, expected);
+        Some(self.apply_with(Some(id), args, 1, types.first().copied(), variables))
+    }
+
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
         // `__exr_cell_slice_of(s)`)
@@ -5410,6 +5466,9 @@ impl Inf<'_> {
             return self.apply_helper(id, tf, vec![prefix]);
         }
         let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, v, _)| v);
+        if self.gen_root.is_some() && let Some(result) = self.enclosing_trait_call(recv, n, tf, args, named.as_deref(), expected) {
+            return result;
+        }
         if n == "into" && args.is_empty() && tf.is_empty()
             && named.as_deref().is_none_or(|name| name == "Into")
             && self.prog.user_trait_methods(n).is_empty()

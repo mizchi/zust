@@ -188,7 +188,7 @@ impl<'p> Solver<'p> {
     }
 }
 
-impl Solver<'_> {
+impl<'p> Solver<'p> {
     pub fn var(&mut self) -> u32 {
         self.parent.push(self.parent.len() as u32);
         self.shape.push(None);
@@ -2345,7 +2345,7 @@ impl Solver<'_> {
     /// The trait bounds of the calls' generics on a type not known yet: where one impl of the trait alone fits it, its
     /// self type, as rustc selects it (`L: Read` of an `Either<Cursor<[_; 0]>, ..>`: the `Cursor<[u8; N]>` impl, so
     /// the empty array is a `[u8; 0]`), and that impl's own bounds after it
-    pub fn finish_bound_hints(&mut self) {
+    pub fn finish_bound_hints(&mut self, root: Option<u32>) {
         // (each bound on a type not known yet, retried while a pass picks some impl: one bound's pick can make
         // another's type fit one impl alone, whichever comes first)
         let prog = self.prog;
@@ -2381,6 +2381,90 @@ impl Solver<'_> {
             });
             if pending.len() == before {
                 break;
+            }
+        }
+        if !self.gen_fns.is_empty() && prog.tdb.has_callable_signatures() {
+            self.hint_trait_bounded_fn_items(&pending, root);
+        }
+    }
+
+    pub(crate) fn default_trait_arguments(&self, root: u32) -> Option<(&'p str, Vec<Ty>)> {
+        let sig = &self.prog.sigs[root as usize];
+        let tr = sig.trait_of.as_deref()?;
+        let count = *self.prog.trait_ngen.get(tr)?;
+        let types = sig.generics.get(..count)?.iter().map(|(name, _)| {
+            self.env.params.iter().find(|(parameter, _)| parameter == name).map(|&(_, ty)| ty)
+        }).collect::<Option<Vec<_>>>()?;
+        Some((tr, types))
+    }
+
+    /// A bound on a function item can constrain its signature through a callable blanket impl.
+    #[cold]
+    fn hint_trait_bounded_fn_items(&mut self, bounds: &[(u32, &str, Option<Vec<u32>>)], caller: Option<u32>) {
+        let prog = self.prog;
+        let enclosing = std::cell::OnceCell::new();
+        let mut hints = crate::fxhash::FxMap::<u32, Option<(&crate::types::FnTy, Vec<(u8, u32)>)>>::default();
+        for (var, tr, args) in bounds {
+            let Some(args) = args else { continue };
+            let root = self.find(*var);
+            if self.shape[root as usize].is_some() || !(0..self.gen_fns.len()).any(|index| {
+                let item = self.gen_fns[index].0;
+                self.find(item) == root
+            }) {
+                continue;
+            }
+            let candidate = if let Some((signature, template)) = prog.tdb.callable_signature_template(tr, args.len()) {
+                let bindings = template.iter().zip(args).filter_map(|(&ty, &var)| {
+                    let Ty::Param(index) = ty else { return None };
+                    Some((index, self.find(var)))
+                }).collect();
+                (signature, bindings)
+            } else {
+                let actual = args.iter().map(|&arg| {
+                    self.known_in_full(arg, 0).then(|| self.resolve(arg)).flatten()
+                }).collect::<Option<Vec<_>>>();
+                let Some(Ty::Fn(signature)) = actual.and_then(|args| prog.tdb.closure_signature(prog, tr, &args)) else { continue };
+                (signature, vec![])
+            };
+            hints.entry(root).and_modify(|hint| {
+                if hint.as_ref() != Some(&candidate) {
+                    *hint = None;
+                }
+            }).or_insert(Some(candidate));
+        }
+        for (root, hint) in hints {
+            let Some((signature, bindings)) = hint else { continue };
+            for (subject, tr, args) in bounds.iter().filter(|_| !bindings.is_empty()) {
+                let Some(args) = args else { continue };
+                if !args.iter().any(|&arg| {
+                    let arg = self.find(arg);
+                    bindings.iter().any(|&(_, v)| v == arg) && !self.known_in_full(arg, 0)
+                }) || !self.known_in_full(*subject, 0) {
+                    continue;
+                }
+                let Some(subject) = self.resolve(*subject) else { continue };
+                let partial: Vec<_> = args.iter().map(|&arg| self.known_in_full(arg, 0)
+                    .then(|| self.resolve(arg)).flatten().unwrap_or(Ty::Param(crate::program::HOLE))).collect();
+                let enclosing = enclosing.get_or_init(|| caller.and_then(|caller| self.default_trait_arguments(caller)));
+                let assumed = enclosing.as_ref()
+                    .and_then(|(tr, types)| types.split_first().map(|(&subject, args)| (subject, *tr, args)));
+                let inferred = prog.tdb.infer_bound_args_in(prog, subject, tr, &partial, assumed);
+                let Some(inferred) = inferred else { continue };
+                for (&arg, ty) in args.iter().zip(inferred) {
+                    let known = self.known(ty);
+                    self.unify(arg, known);
+                }
+            }
+            let Some((params, result)) = self.gen_fn_sig(root, signature.params.len()) else { continue };
+            let mut variables = vec![];
+            for (index, var) in bindings {
+                let len = variables.len().max(index as usize + 1);
+                variables.resize(len, None);
+                variables[index as usize] = Some(var);
+            }
+            for (var, ty) in params.into_iter().zip(signature.params.iter().copied()).chain([(result, signature.ret)]) {
+                let ty = self.known_g(ty, &mut variables);
+                self.unify(var, ty);
             }
         }
     }

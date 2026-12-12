@@ -2219,13 +2219,28 @@ impl Session {
             self.disk = crate::build_cache::BuildCache::open(out_dir.join(format!("{}.cache", crates[i].name).as_str()).as_path());
             self.disk_check = marks.as_ref().map(|p| crate::build_cache::BuildCache::open(p.as_path())).unwrap_or_else(crate::build_cache::BuildCache::empty);
         }
-        let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
+        // (the dependency bodies the crate's last build reached none of are left out, as build_one leaves them out
+        // (session/bodies.rs): the check reads less. Only the record of a build, read, not written: the check compiles
+        // nothing. A diagnostic not in the crate's own lines may come of a body left out (one that only an own fn the
+        // build did not compile calls, a dead one): the crate is checked again with every body, whose diagnostics are
+        // the check's. Not for an editor's check (marks: zago check alone))
+        let record = (marks.is_some() && bodies::enabled())
+            .then(|| bodies::BodyRecord::read(out_dir.join(format!("{}.bodies", crates[i].name).as_str()).as_path()));
+        let mut src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, record.as_ref());
         // (record_types: this crate's records, not another's of the same fns' names)
         let name = &crates[i].name;
         if self.record_types {
             self.rec = self.ws_types.remove(name).unwrap_or_default();
         }
-        let diags = self.check(&src);
+        let mut diags = self.check(&src);
+        let own_lines = self.ctx.own_lines as usize;
+        if self.ctx.bodies_dropped > 0 && diags.iter().any(|d| bodies::may_need_a_body(Some(d.line).filter(|&l| l > 0), own_lines)) {
+            if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
+                eprintln!("crate `{name}`: checked again with every dependency body");
+            }
+            src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
+            diags = self.check(&src);
+        }
         if let Some(p) = &marks {
             let _ = self.save_check_cache(p.as_path(), !diags.is_empty());
         }

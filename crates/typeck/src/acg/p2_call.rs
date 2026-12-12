@@ -2144,6 +2144,13 @@ impl Cx<'_> {
                 }
             };
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none_or(|id| !default_applies(id)) {
+                // Resolve a generic receiver from its bound before falling back to the Deref target.
+                if !self.env.params.is_empty() && matches!(receiver_ty, Ty::Ref(..)) && self.explicit_trait.is_none()
+                    && let Some(call) = self.bound_method_call(recv, method, gargs, margs, true)
+                {
+                    let call = self.keep_expr(call);
+                    return self.expr(call, expected);
+                }
                 // A trait method on a reference to the wrapper may match before Deref's target is reached.
                 if matches!(receiver_ty, Ty::Ref(..)) && let Some(result) = self.prim_trait_method(e, expected)? {
                     self.rg_took_call(e);
@@ -2227,7 +2234,7 @@ impl Cx<'_> {
                 return result;
             }
         }
-        if let Some(ne) = self.bound_method_call(recv, method, gargs, margs) {
+        if let Some(ne) = self.bound_method_call(recv, method, gargs, margs, false) {
             let ne: &Expr = self.keep_expr(ne);
             return self.expr(ne, expected);
         }
@@ -7609,6 +7616,19 @@ impl Cx<'_> {
         if sig.self_ty.is_some() {
             return;
         }
+        if let Ty::Struct(closure) = st
+            && self.prog.closure_of_struct.contains_key(&self.prog.base_of(closure))
+            && let Some(&count) = self.prog.trait_ngen.get(tr)
+            && let Some(known) = sol.get(1..count)
+            && let Some(arguments) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, known)
+        {
+            for (slot, argument) in sol.iter_mut().skip(1).zip(arguments) {
+                if slot.is_none() {
+                    *slot = Some(argument);
+                }
+            }
+            return;
+        }
         let Some(imps) = self.prog.impl_targs.get(tr) else { return };
         let fits: Vec<Vec<Ty>> = imps
             .iter()
@@ -12818,7 +12838,7 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(Expr::Path(q, p)), args))
     }
 
-    pub(crate) fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
+    fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr], sequence_wrapper: bool) -> Option<Expr> {
         if self.env.params.is_empty() { return None; }
         let declared_param = || -> Option<String> {
             if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) { return None; }
@@ -12857,8 +12877,9 @@ impl Cx<'_> {
         // (and a struct behind it that has no method of the name of its own (`Q = String`): the blanket impl's, Self
         // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
-        // A bound can be implemented for the reference itself, such as `Buf for &[u8]`.
-        let bound_on_reference = matches!(t, Ty::Ref(..)) && matches!(self.strip_refs(t), Ty::Slice(_) | Ty::Array(..) | Ty::Unit);
+        // A bound can be implemented for a reference to a sequence or its wrapper.
+        let bound_on_reference = matches!(t, Ty::Ref(..))
+            && (sequence_wrapper || matches!(self.strip_refs(t), Ty::Slice(_) | Ty::Array(..) | Ty::Unit));
         // (a reference the parameter is, `x: T` with `T = &u32`, and a name two traits declare: the bound's trait, by
         // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent
         // (quote's `ToTokens for &T` beside syn's `impl<T: ToTokens> Spanned for T`))
