@@ -3825,7 +3825,7 @@ impl Inf<'_> {
                         if self.os_texts.as_deref().and_then(|hints| hints.values.get(&receiver))
                             .is_some_and(|kind| name == "to_owned" || *kind == OsText::Owned)
                         {
-                            let result = self.method_call(recv, name, tf, args);
+                            let result = self.method_call(recv, name, tf, args, sp.at);
                             self.set_os_text(result, OsText::Owned);
                             return result;
                         }
