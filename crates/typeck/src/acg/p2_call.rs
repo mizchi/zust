@@ -3537,13 +3537,14 @@ impl Cx<'_> {
             }
         }
         // (`f.m()` with f a fn pointer and `impl Tr for fn(..)`: the `__fnptr` method whose self type is f's)
+        // (or a raw pointer, including through references)
         // (or with f a `&[T; N]` / `&[T]` and `impl<T> Tr for &[T; N]`: the method of that impl)
         let ref_seq = |t: Ty| matches!(t, Ty::Ref(_, Ty::Array(..) | Ty::Slice(_)) | Ty::Array(..));
         if let Some(recv_ty) = local_ty.filter(|&t| ref_seq(t)).or_else(|| self.peek(recv)).filter(|&t| {
-            matches!(self.strip_refs(t), Ty::Fn(_)) || matches!(t, Ty::Ptr(..)) || ref_seq(t)
+            matches!(self.strip_refs(t), Ty::Fn(_) | Ty::Ptr(..)) || ref_seq(t)
         }) {
             let ft = match self.strip_refs(recv_ty) {
-                t @ Ty::Fn(_) => t,
+                t @ (Ty::Fn(_) | Ty::Ptr(..)) => t,
                 _ => recv_ty,
             };
             let id = self.prog.prim_method(ft, method).filter(|&id| match ft {
@@ -3558,7 +3559,7 @@ impl Cx<'_> {
                 if matches!(ft, Ty::Fn(_)) && self.fn_item(strip_paren(recv)).is_some() {
                     self.fn_item_method_error(id, ft, method)?;
                 }
-                if matches!(ft, Ty::Fn(_)) {
+                if matches!(ft, Ty::Fn(_)) || matches!(ft, Ty::Ptr(..)) && recv_ty != ft {
                     let mut value = recv.clone();
                     let mut ty = recv_ty;
                     while let Ty::Ref(_, i) = ty {
