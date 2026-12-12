@@ -3,7 +3,7 @@
 //! 1 ファイルの中の `macro_rules! name { (pattern) => { body }; .. }` を集め、`name!(..)` の呼び出しを
 //! 展開したテキストで置き換えてから字句解析に渡す。定義は空白で消す。
 //! - 展開は 1 行に収める (後ろの行番号を変えないため。エラーの列は展開の中ではずれる)
-//! - 式の位置では `({ .. })` で包み、トップレベル (アイテムの位置) ではそのまま
+//! - 式の展開をグループ化し、場所式と既存のブロックは括弧だけで包む。トップレベルではそのまま。
 //! - `$x:expr` などの断片は `( .. )` で包んで埋め込む (Rust の断片は不透明なので `$x * $x` の優先順位が変わらない)
 //! - 断片の種類: expr / ident / ty / pat / path / literal / tt / block / stmt / lifetime / item。
 //!   expr などはパターンの次の区切り (`,` / `;` / `=>` など) が出るまでのトークン列を取る
@@ -1824,6 +1824,7 @@ fn attributed_block_statement(mut body: String) -> String {
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
 fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>) {
+    let arrow_at = |i| matches!((body.get(i), body.get(i + 1)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>');
     let mut i = 0;
     while i < body.len() {
         match &body[i] {
@@ -1865,7 +1866,7 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             }
             // (a match arm binding just a name, `_x => ..`)
             Pt::Tok(TokenTree::Ident(n))
-                if matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>')
+                if arrow_at(i + 1)
                     && !(i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ':' || c.as_char() == '\'')) =>
             {
                 let n = n.to_string();
@@ -1893,7 +1894,8 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             Pt::Group(Delimiter::Parenthesis, inner, _)
                 if i > 0
                     && matches!(&body[i - 1], Pt::Tok(TokenTree::Ident(_)))
-                    && matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>') =>
+                    && (arrow_at(i + 1) || matches!(body.get(i + 1), Some(Pt::Tok(TokenTree::Ident(k))) if k == "if")
+                        && (i + 2..body.len()).take_while(|&j| !matches!(&body[j], Pt::Tok(TokenTree::Punct(p)) if matches!(p.as_char(), ',' | ';'))).any(arrow_at)) =>
             {
                 let names: Vec<&Pt> = inner.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
                 if let [Pt::Tok(TokenTree::Ident(n))] = names[..] {
@@ -3161,15 +3163,33 @@ fn split_items(body: &str, editions: &[(usize, OriginMark)]) -> Option<(String, 
 }
 
 /// Group an expansion for the parser without adding a scope to a block it
-/// already contains. In particular, forwarded blocks keep their own tail scope.
+/// already contains or turning a place expression into a value expression.
 fn wrap_expanded_expression(body: &str, editions: &mut OriginMarks) -> String {
     let trimmed = body.trim();
+    let paren = |editions: &mut OriginMarks| {
+        editions.iter_mut().for_each(|(at, _)| *at += 1);
+        format!("({body})")
+    };
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         let bytes = trimmed.as_bytes();
         let tokens = crate::lexer::tokenize(bytes);
         if brackets(bytes, &tokens).0.first().is_some_and(|&close| close == tokens.len() - 1) {
-            editions.iter_mut().for_each(|(at, _)| *at += 1);
-            return format!("({body})");
+            return paren(editions);
+        }
+    }
+    if trimmed.as_bytes().last().is_some_and(|&end| {
+        end.is_ascii_alphanumeric() || !end.is_ascii() || matches!(end, b'_' | b'>' | b')' | b']' | b'}')
+    }) && let Ok(expr) = crate::parse::parse_expr(trimmed) {
+        use crate::parse::Expr;
+        let mut place = &expr;
+        while let Expr::Paren(inner) = place {
+            place = inner;
+        }
+        // A nested invocation is expanded in a later round and may itself yield a place.
+        if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Macro(..))
+            || matches!(place, Expr::Unary(op, ..) if op == "*")
+        {
+            return paren(editions);
         }
     }
     editions.iter_mut().for_each(|(at, _)| *at += 3);
@@ -7381,6 +7401,27 @@ const VALUE: V = include!("value.rs");
         assert!(norm.contains("letcurrent__mh=module::current();current__mh"), "{norm}");
     }
 
+    #[test]
+    fn hygiene_keeps_a_macro_argument_outside_a_guarded_arm_binding() {
+        let src = r#"
+macro_rules! combine {
+    ($previous:expr, $next:expr) => {{
+        match $next {
+            Err(e) if !e.is_empty() => Err::<(), _>($previous + e.as_str()),
+            res => res,
+        }
+    }};
+}
+fn main() {
+    let e = String::from("a");
+    let _ = combine!(e, Err(String::from("b")));
+}
+"#;
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("Err(e__mh)if!e__mh.is_empty()=>Err::<(),_>(e+e__mh.as_str())"), "{norm}");
+    }
+
     /// A call among the items of `impl .. for [T; N]` is an item there (the `;` in the head's brackets ends nothing):
     /// its `;` goes (yoke, defmt). A statement call's items and the braced calls after them stay statements, and one
     /// that gives nothing leaves nothing (bitflags): no `({ .. }) ({ })`
@@ -7498,7 +7539,8 @@ fn nested() {
             let flat = flat.replace("({", "").replace("})", "");
             for expected in ["forwarded=37", "emitted=37", "before=stringify!(ident)", "local=41", "shadow=42",
                 "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46", "written=47", "named=48"] {
-                assert!(flat.contains(expected), "{expected}: {flat}");
+                let (binding, value) = expected.split_once('=').unwrap();
+                assert!(flat.contains(expected) || flat.contains(&format!("{binding}=({value})")), "{expected}: {flat}");
             }
         }
     }

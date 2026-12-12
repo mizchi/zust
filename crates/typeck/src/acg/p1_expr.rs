@@ -1750,9 +1750,10 @@ impl Cx<'_> {
                 // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
                 // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
                 || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
-                // (and a PathBuf's to a `&Path` (the prelude's `str`) where that is the one type wanted: `let p: &Path =
-                // &buf;`, `f(&buf)` with `fn f(p: &Path)`; a call choosing among impls (`ToolA::from(&buf)`) wants none)
-                || (!m2 && !self.trait_pick && *wi == Ty::Str && self.prog.structs[base as usize].name == "PathBuf" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
+                // PathBuf and Cow<Path> can dereference to a shared Path when that type is already expected.
+                || (!m2 && !self.trait_pick && *wi == Ty::Str
+                    && matches!(self.prog.structs[base as usize].name.as_str(), "PathBuf" | "__CowPath")
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
                     return Ok((Some(r), want));
@@ -2755,6 +2756,15 @@ impl Cx<'_> {
                 // (nll/closure-requirements/propagate-multiple-requirements.rs))
                 let to = match (to, expected) {
                     (Ty::Param(h), Some(e @ Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)))) if h == crate::program::HOLE => e,
+                    (Ty::Ref(mutable, Ty::Slice(Ty::Param(crate::program::HOLE))), _) => {
+                        // Later match arms or uses can determine an earlier `&[] as &[_]`.
+                        let inferred = self.lets.get(&(e as *const Expr as usize)).copied();
+                        if let Some(Ty::Ref(_, elem @ Ty::Slice(_))) = inferred.or(expected) {
+                            Ty::Ref(mutable, elem)
+                        } else {
+                            to
+                        }
+                    }
                     _ => to,
                 };
                 if matches!(to, Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_))) || matches!(to, Ty::Ref(_, inner) if inner.is_dst_struct()) {
@@ -3352,6 +3362,13 @@ impl Cx<'_> {
                         Some(c) if !matches!(c, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && !has_hole(self.prog, c) => self.promote_blocked_at(x, c, depth + 1, in_const),
                         _ => true,
                     },
+                    Ty::Slice(element) if matches!(x, Expr::Path(..)) => {
+                        if of_static(Some(*i)) { return false; }
+                        let target = self.const_of(x).map(|ci| self.prog.consts[ci as usize].ty)
+                            .filter(|ty| matches!(*ty, Ty::Array(actual, _) if actual == element))
+                            .unwrap_or(*i);
+                        self.promote_blocked_at(x, target, depth + 1, in_const)
+                    }
                     i => !of_static(Some(i)) && self.promote_blocked_at(x, i, depth + 1, in_const),
                 }
             }
@@ -3397,7 +3414,7 @@ impl Cx<'_> {
                     // literal is above: probe promote_tuple_const_for_struct's `r.partial_cmp(&T)`)
                     let as_struct = |t: Ty| matches!(t, Ty::Struct(s) if !self.prog.structs[s as usize].is_enum);
                     (c.ty != t && !has_hole(self.prog, c.ty) && !(as_struct(t) && as_struct(c.ty)))
-                        || match crate::parse::parse_expr(&c.expr) {
+                        || match self.prog.const_initializer(&c.name, &c.expr) {
                             Ok(ce) => self.promote_blocked_at(&ce, t, depth + 1, true),
                             Err(_) => self.promote_blocked(t),
                         }
@@ -3994,7 +4011,7 @@ impl Cx<'_> {
                 let recv = self.keep_expr(Expr::Ref(m, recv));
                 self.lets.insert(&**ix as *const Expr as usize, key);
                 let previous = self.keep_overload.replace(Some(method));
-                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None);
+                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None, None);
                 self.keep_overload.set(previous);
                 return result;
             }
@@ -7498,7 +7515,7 @@ impl Cx<'_> {
                 // maybe inside `AssertUnwindSafe`, whose one field is at its start. Through two Boxes it does not)
                 let boxed_env = callee_boxes == 1 && !callee_refs;
                 let owns_env = owner.is_some() && !callee_refs && callee_boxes <= 1;
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None);
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None, None);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env {
                         self.clear_flag(o.flag);
@@ -8571,6 +8588,33 @@ impl Cx<'_> {
             self.lets.insert(e as *const Expr as usize, ut);
             return self.expr(e, Some(ut));
         }
+        // An explicit TryInto trait argument supplies the destination of the standard integer conversion.
+        if let (Expr::Path(owner, path), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [prefix @ .., trait_seg, method] = path.segs.as_slice()
+            && trait_seg.name == "TryInto" && method.name == "try_into" && method.args.is_empty()
+            && (prefix.is_empty() && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
+                || matches!(prefix, [root, module]
+                    if matches!(root.name.as_str(), "core" | "std") && module.name == "convert"
+                        && root.args.is_empty() && module.args.is_empty()))
+            && !self.prog.tdb.user.contains("TryInto")
+            && let [GArg::Ty(written_target)] = trait_seg.args.as_slice()
+            && let Ok(target) = self.parse_ty(written_target) && target.is_int()
+            && let Some(source) = self.peek(arg).filter(|ty| ty.is_int())
+            && owner.as_deref().is_none_or(|ty| self.parse_ty(ty).is_ok_and(|ty| ty == source))
+        {
+            if crate::program::prim_from(source, target) {
+                if let Some(result) = self.result_of(target, "Infallible") {
+                    let cast = Expr::Cast(Box::new(arg.clone()), Box::new(written_target.clone()));
+                    let call = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
+                    return self.expr(call, Some(result));
+                }
+            } else if let Some(result) = self.result_of(target, "TryFromIntError") {
+                let call = self.keep_expr(mcall(arg.clone(), "try_into", vec![]));
+                self.explicit_traits.insert(call as *const Expr as usize, "TryInto".to_string());
+                self.lets.insert(call as *const Expr as usize, result);
+                return self.expr(call, Some(result));
+            }
+        }
         // `From::from(x)` to an expected type T: `T::from(x)`; `Into::into(x)`: `x.into()`
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
             let n = p.segs.len();
@@ -8597,7 +8641,7 @@ impl Cx<'_> {
                                     && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
                             });
                             if let Some(id) = selected {
-                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None);
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None, None);
                             }
                             if Self::slice_to_array_ref(source, *target)
                                 && self.result_of(*target, "TryFromSliceError") == Some(result)
@@ -8702,7 +8746,7 @@ impl Cx<'_> {
                             let b = self.prog.base_of(sid);
                             let n = self.prog.structs[b as usize].name.as_str();
                             self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from)
-                                && (n == ty.name || (n == "__CowStr" && ty.name == "Cow"))
+                                && (n == ty.name || (matches!(n, "__CowStr" | "__CowOsStr") && ty.name == "Cow"))
                                 && self.lookup(&ty.name).is_none()
                         }
                         _ => false,
@@ -8717,14 +8761,18 @@ impl Cx<'_> {
                             Ty::Struct(sid) | Ty::Ref(false, &Ty::Struct(sid)) => self.std_struct_name(sid) == "String",
                             _ => false,
                         })
-                        && self.prog.index.contains_key("__CowStr::from")
                     {
-                        // The prelude represents the text Cow separately from the slice Cow.
-                        let mut path = p.clone();
-                        path.segs[0].name = "__CowStr".into();
-                        path.segs[0].text = "__CowStr".into();
-                        let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
-                        return self.expr(call, expected);
+                        let target = match expected {
+                            Some(Ty::Struct(id)) if self.std_struct_name(id) == "__CowOsStr" => "__CowOsStr",
+                            _ => "__CowStr",
+                        };
+                        if self.prog.struct_index.get(target).is_some_and(|&id| self.prog.method(id, "from").is_some()) {
+                            let mut path = p.clone();
+                            path.segs[0].name = target.into();
+                            path.segs[0].text = target.into();
+                            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+                            return self.expr(call, expected);
+                        }
                     }
                 }
             }
@@ -9026,6 +9074,10 @@ impl Cx<'_> {
                         self.adt_targs = Some(ts);
                     }
                 }
+                let expected = expected.or_else(|| {
+                    let path_cow = Ty::Struct(self.prog.path_cow_constructor(sid)?);
+                    self.peek(c).filter(|&ty| ty == path_cow)
+                });
                 let r = self.variant_value(sid, vi, &args, expected);
                 self.rg_took_call(c);
                 self.rg_written_ctor(c, p);
@@ -9161,12 +9213,23 @@ impl Cx<'_> {
                     let wa: Vec<Ty> = tys.iter().filter_map(|t| self.parse_ty(t).ok()).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)).collect();
                     if wa.len() == tys.len() {
                         fixed_trait_args = true;
-                        if let Some(st) = self.seg_self
+                        let tr = &p.segs[0].name;
+                        // The caller's bound supplies the trait method while its type parameters are still rigid.
+                        if !self.env.params.is_empty() && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa))
+                            && self.prog.tdb.user.contains(tr)
+                            && let Some(declaration) = self.prog.traits.get(tr).and_then(|methods| methods.iter().copied().find(|&d| {
+                                self.prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str())
+                            }))
+                        {
+                            id = declaration;
+                        } else if let Some(st) = self.seg_self
                             && !(self.is_prelude_sub_declaration(id) && matches!(wa.as_slice(), [rhs] if self.has_structured_sub_bound(st, *rhs)))
                         {
                             let name = format!("{}::{}", self.ty_key(st), p.segs[1].name);
                             explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
-                                self.prog.impl_fn_targs.get(&c) == Some(&wa) && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
+                                (self.prog.impl_fn_targs.get(&c) == Some(&wa)
+                                    || self.prog.generic_impl_fn_targs.get(&c).is_some_and(|patterns| self.generic_impl_targs_match(c, st, patterns, &wa)))
+                                    && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
                             });
                             if receiver_trait.is_some() && explicit_impl.is_none()
                                 && self.prog.tdb.user.contains(&p.segs[0].name)
@@ -9381,7 +9444,10 @@ impl Cx<'_> {
         let id = chosen;
         // (arguments the trait's declaration takes at a type the path does not fix before them: moved if `&mut`)
         self.bk.open_args = if self.bk_on() { self.trait_open_args(func, id) } else { 0 };
-        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None);
+        let inferred = self.texts.opaque_call_types.as_deref()
+            .and_then(|calls| calls.iter().rev().find(|types| types.site == &**func as *const Expr as usize && types.callee == id))
+            .cloned().map(Box::new);
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None, inferred);
         if kept {
             self.keep_overload.set(None);
         }

@@ -1470,9 +1470,15 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                         visit(&e, out, mm);
                         return;
                     }
-                    if let Some((_, operands)) = p5_loops_macros::parse_asm(g, span.at) {
+                    if let Some((effect, operands)) = p5_loops_macros::parse_asm(g, span.at) {
                         for operand in operands {
                             visit(&operand.value, out, mm);
+                        }
+                        if let p5_loops_macros::AsmEffect::LinuxSyscall { output: Some(place), .. } = effect {
+                            if let Some(name) = root(&place) {
+                                out.insert(name);
+                            }
+                            visit(&place, out, mm);
                         }
                     }
                     return;
@@ -6549,6 +6555,9 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// `W: Static<Option<usize>>` when the caller supplies one concrete type for both.
 fn needs_bound_receiver(prog: &Program, root: u32) -> bool {
     let Some(sig) = prog.sigs.get(root as usize).filter(|sig| sig.generics.len() > 1) else { return false };
+    if sig.trait_of.as_ref().is_some_and(|tr| prog.trait_ngen.get(tr).is_some_and(|&n| n > 1)) {
+        return true;
+    }
     if prog.impl_targs.is_empty() {
         return false;
     }

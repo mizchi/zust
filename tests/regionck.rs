@@ -12175,3 +12175,52 @@ fn part135_closure_bounds_for_one_lifetime_against_higher_ranked_bounds() {
         ("#[derive(Copy, Clone)]\nstruct Path<'a: 'b, 'b> {\n    x: &'a i32,\n    tail: Option<&'b Path<'a, 'b>>,\n}\n#[allow(unconditional_recursion)]\nfn foo<'a, 'b, F>(p: Path<'a, 'b>, mut f: F)\nwhere\n    F: for<'c> FnMut(Path<'a, 'c>),\n{\n    foo(p, |x| f(x))\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part136_coherence_goals_another_crate_may_implement() {
+    // (an overlap check's goal that no impl here gives may still hold when another crate can add the impl: the
+    // impls conflict (E0119, at the later impl). Upstream: neither the trait nor an input, under the fundamental `&`,
+    // `&mut`, `Box` and `Pin`, is the program's, so std may add it (`Vec<u8>: Display`, `String: Copy`, `Rc<u8>:
+    // Send`, `(): Iterator`, `Option<L>: Display`, `(L, u8): Iterator`, `String: Clone` holding for a parameter).
+    // Downstream: an input under those wrappers is left open by the unifier (`A: Bar<X>`, `A: Trait2<Box<X>>`,
+    // `Pin<U>: Display`), which a downstream crate may make its own type. As rustc 1.97)
+    const E0119: &str = "conflicting implementations of trait `Foo`";
+    part118_cases(&[
+        ("use std::fmt::Display;\ntrait Foo {}\nimpl<T: Display> Foo for T {}\nimpl Foo for Vec<u8> {}\n", Some((4, E0119)), Some((4, E0119))),
+        ("trait Foo {}\nimpl<T: Copy> Foo for T {}\nimpl Foo for String {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo {}\nimpl<T: Send> Foo for T {}\nimpl Foo for std::rc::Rc<u8> {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo {}\nimpl<T: Iterator> Foo for T {}\nimpl Foo for () {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("use std::fmt::Display;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for Option<L> {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator> Foo for T {}\nimpl Foo for (L, u8) {}\n", Some((4, E0119)), Some((4, E0119))),
+        ("trait Foo<X> {}\nimpl<T, X: Clone> Foo<X> for T {}\nimpl Foo<String> for u8 {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<X> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<Box<X>> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<&'static X> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("use std::fmt::Display;\nuse std::pin::Pin;\ntrait Foo {}\nimpl<T: Display> Foo for T {}\nimpl<U> Foo for Pin<U> {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo {}\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for Vec<u8> {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo<X> {}\nimpl<T: Iterator<Item = X>, X> Foo<X> for T {}\nimpl Foo<u8> for () {}\n", Some((3, E0119)), Some((3, E0119))),
+    ]);
+}
+
+#[test]
+fn part136_coherence_goals_only_this_crate_can_implement() {
+    // (a goal of the overlap check that is knowable, no other crate being able to add an impl for it, tells the
+    // impls apart when it fails: the program's trait, a fundamental one (Sized, the Fn traits), an input of the
+    // program's under `&`, `Box` or `Pin` (`&L: Display`, `Box<L>: Iterator`, `Pin<Box<L>>: Display`), a binding the
+    // type's own impl does not meet (`L: Iterator<Item = u8>` with u16 items); and an argument
+    // the unifier leaves open under a type that is not fundamental (`A: Foo<Vec<X>>`), the implicit `T: Sized`
+    // (`str`), a supertrait the goal's self type lacks (`A: Super`). As rustc 1.97)
+    part118_cases(&[
+        ("use std::fmt::Display;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for L {}\nimpl Foo for &L {}\nimpl Foo for Box<L> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator> Foo for T {}\nimpl Foo for Box<L> {}\nimpl Foo for str {}\n", None, None),
+        ("use std::fmt::Display;\nuse std::pin::Pin;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for Pin<Box<L>> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Fn()> Foo for T {}\nimpl Foo for L {}\nimpl Foo for u8 {}\nimpl<U> Foo for Vec<U> {}\n", None, None),
+        ("trait Foo {}\ntrait Foo2 {}\nimpl<T: Foo2> Foo for T {}\nimpl<U: Foo2> Foo2 for Vec<U> {}\nimpl Foo for u8 {}\nimpl Foo for Vec<String> {}\n", None, None),
+        ("trait Foo {}\n#[derive(Clone)]\nstruct L;\nimpl<T: Copy> Foo for T {}\nimpl Foo for L {}\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<Vec<X>> for A {}\n", None, None),
+        ("trait Super {}\ntrait Sub<X>: Super {}\npub struct A;\ntrait Foo<X> {}\nimpl<X, T: Sub<X>> Foo<X> for T {}\nimpl<X> Foo<Box<X>> for A {}\n", None, None),
+        ("trait Foo<X> {}\nstruct L;\nimpl<T: Into<X>, X> Foo<X> for T {}\nimpl Foo<L> for u8 {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for Box<L> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl Iterator for L {\n    type Item = u16;\n    fn next(&mut self) -> Option<u16> { None }\n}\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for L {}\n", None, None),
+    ]);
+}
