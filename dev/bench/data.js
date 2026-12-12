@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797061830559,
+  "lastUpdate": 1797062558336,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -194297,6 +194297,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 74.147,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a90df975d749d4901dd3c04d5574c7ffbbf78d97",
+          "message": "site/compare: realworld apps measured again on 1c8e808 (#1837)\n\nAll four apps now build, check and run under zago (the regressions fixed in\n#1731), so derive's check and async's every build are measured instead of\n\"fails\". bench/realworld.py --reps 3 --no-valgrind --tools cargo,forge --json\nsite/compare/data/realworld.json; cargo 1.100.1, forge v0.1.6.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T16:44:57+09:00",
+          "tree_id": "0028f85c1a4cfb98682d0da977e2cd0fcb304e2b",
+          "url": "https://github.com/mizchi/zust/commit/a90df975d749d4901dd3c04d5574c7ffbbf78d97"
+        },
+        "date": 1797062555175,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 140.583,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.034,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 22.632,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 61.827,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 31.301,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.394,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 145.931,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 811.875,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 610.831,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.974,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 78.431,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 277.615,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.422,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.019,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 632.138,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4009.342,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 64.117,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 114.459,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.257,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.574,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 76.479,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 181.71,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 54.546,
             "unit": "ms"
           }
         ]
