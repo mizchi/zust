@@ -5977,6 +5977,25 @@ impl Cx<'_> {
         }
         // (the callee's declared bounds hold of its arguments; not those of a trait's impl called from a generic
         // function's instance: the generic body called the trait's method, under its own bounds)
+        // The lowered future's type argument describes its output. A direct async block
+        // holding values uses its captured regions instead. Keep the existing loan checks
+        // for by-reference captures, whose regions may depend on a reborrow through the local.
+        let async_captures = |rg: &RgSt, g: usize| {
+            let Ty::Struct(sid) = sol.get(g).copied().flatten()? else { return None };
+            if !prog.is_async_fut(sid) {
+                return None;
+            }
+            let mut inputs = sig0.params.iter().enumerate().filter(|(_, ty)| **ty == Ty::Param(g as u8));
+            let (index, _) = inputs.next()?;
+            if inputs.next().is_some() {
+                return None;
+            }
+            let arg = args.get(index.checked_sub(has_recv as usize)?)?;
+            let closure = super::borrowck::async_block_closure(arg)?;
+            let (Ty::Struct(closure_ty), regions) = rg.calls.get(&(closure as *const Expr as usize))? else { return None };
+            let (_, moved) = captures(prog, *closure_ty)?;
+            moved.iter().all(|&by_value| by_value).then(|| regions.clone())
+        };
         let through_trait = !rg.inst_args.is_empty() && (sig0.impl_trait.is_some() || sig0.trait_of.is_some()) && !ph_self;
         if let Some(r) = rs.as_deref().filter(|_| !through_trait) {
             let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
@@ -6000,7 +6019,8 @@ impl Cx<'_> {
             }
             for (tp, b) in &r.ty_outlives {
                 let (Some(g), Some(y)) = (sig0.generics.iter().position(|x| x.0 == *tp), m(*b)) else { continue };
-                if let Some(Some(at)) = targs.get(g) {
+                let captures = async_captures(rg, g);
+                if let Some(at) = captures.as_ref().or_else(|| targs.get(g).and_then(Option::as_ref)) {
                     for &x in at {
                         rg.edge(x, y, sp);
                     }
@@ -6023,7 +6043,9 @@ impl Cx<'_> {
                     // where zustc's tree has the reference's around it (`take(x)` of `x: &'a dyn Animal`))
                     let object = matches!(sol.get(stat.len()), Some(Some(Ty::Dyn(_))));
                     if st && !object {
-                        if let Some(Some(at)) = targs.get(stat.len()) {
+                        let g = stat.len();
+                        let captures = async_captures(rg, g);
+                        if let Some(at) = captures.as_ref().or_else(|| targs.get(g).and_then(Option::as_ref)) {
                             for &x in at {
                                 rg.edge(x, STATIC, sp);
                             }
