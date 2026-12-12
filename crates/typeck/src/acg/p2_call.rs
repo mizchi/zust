@@ -2583,6 +2583,16 @@ impl Cx<'_> {
         // `x.as_ref()` (AsRef: 文字列・Vec・配列・スライス): 先を期待型か、関数の境界 `T: AsRef<X>` で決める
         if method == "as_ref" && margs.is_empty() {
             if gargs.is_empty()
+                && let Some(target @ Ty::Ref(false, Ty::Struct(_))) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+                && let Some((id, arg)) = self.sequence_as_ref_impl(recv, target)
+            {
+                let arg = self.keep_expr(arg);
+                self.keep_overload.set(Some(id));
+                let result = self.call_fn(id, None, &[arg], None, Some(target), msp.at);
+                self.rg_took_call(e);
+                return result;
+            }
+            if gargs.is_empty()
                 && matches!(strip_paren(recv), Expr::Array(elements) if elements.is_empty())
                 && let Some(target @ Ty::Ref(false, Ty::Slice(_))) = expected.or_else(|| self.peek(e))
             {
@@ -5463,6 +5473,30 @@ impl Cx<'_> {
         } else {
             ""
         }
+    }
+
+    /// An explicit expected result can name a user-defined AsRef target for a slice, array, or str.
+    fn sequence_as_ref_impl(&self, recv: &Expr, expected: Ty) -> Option<(u32, Expr)> {
+        if self.explicit_trait.as_ref().is_some_and(|(method, tr)| method == "as_ref" && tr != "AsRef") {
+            return None;
+        }
+        let receiver = self.peek(recv)?;
+        let source = self.strip_refs(receiver);
+        let method = match source {
+            Ty::Slice(_) => "__slice::as_ref",
+            Ty::Array(..) => "__array::as_ref",
+            Ty::Str => "str::as_ref",
+            _ => return None,
+        };
+        let id = self.trait_candidate_where(method, "AsRef", |id| {
+            let sig = &self.prog.sigs[id as usize];
+            let mut args = vec![None; sig.generics.len()];
+            sig.has_self && sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, source, &mut args))
+                && self.prog.partial_subst(sig.ret, &args) == expected
+                && self.prog.impl_bounds_hold(id, source)
+        })?;
+        let (arg, _) = self.borrow_as(recv, receiver, source, source)?;
+        Some((id, arg))
     }
 
     /// 組み込みの AsRef (`s.as_ref()` → `s.as_bytes()` / `&s[..]`)。受け手が as_ref を持つ構造体 (Option など) なら None
