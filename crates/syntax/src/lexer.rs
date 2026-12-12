@@ -10070,6 +10070,7 @@ impl<'a> Names<'a> {
 
     /// The name n through m's globs, each followed to its end: one item, or ambiguous
     fn via_globs(&self, viewer: usize, m: usize, n: &[u8], want: u8) -> GlobHit {
+        let Some(globs) = self.adj.get(&m) else { return GlobHit::None };
         let key = (viewer, m, n.to_vec(), want);
         if let Some(r) = self.items.borrow().get(&key) {
             if *r == GlobHit::None && self.active_items.borrow().contains(&key) {
@@ -10081,9 +10082,9 @@ impl<'a> Names<'a> {
         self.active_items.borrow_mut().insert(key.clone());
         self.items.borrow_mut().insert(key.clone(), GlobHit::None);
         let mut found = GlobHit::None;
-        let targets: Vec<usize> = self.globs_of(viewer, m).collect();
-        for t in targets {
-            let r = self.item_at(viewer, t, n, want);
+        let inner = self.within(viewer, m);
+        for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
+            let r = self.item_at(viewer, entry.1, n, want);
             if !add_hit(&mut found, r) {
                 found = GlobHit::Ambiguous;
                 break;
