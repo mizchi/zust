@@ -2149,7 +2149,9 @@ pub struct Cx<'p> {
 /// 間接呼び出しの呼び先
 #[derive(Clone, Copy)]
 pub enum Indirect {
-    Vtable { object: Value, index: usize, caller: Option<Sp>, pinned: bool },
+    Vtable {
+        object: Value, index: usize, caller: Option<Sp>, receiver_by_address: bool, receiver_drop: Option<StackSlot>,
+    },
     Ptr(Value, bool),
 }
 

@@ -4183,6 +4183,24 @@ impl Cx<'_> {
                 return self.dyn_method_call_on(fat, object, e, Some(receiver), recv_temp, expected, Some(recv_mark));
             }
         }
+        if let Place::Mem(address, offset, receiver @ Ty::Struct(sid)) = p
+            && let Some((base, Ty::Dyn(object))) = self.prog.rc_receiver(receiver)
+            && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())
+        {
+            let (principal, _) = self.dyn_trait_args(object);
+            let forced = self.explicit_trait.as_ref().filter(|(name, _)| name == method).map(|(_, tr)| tr.as_str());
+            let matching = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
+                let decl = &self.prog.sigs[id as usize];
+                decl.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method)
+                    && forced.is_none_or(|tr| decl.trait_of.as_deref() == Some(tr))
+                    && decl.params.first().and_then(|&ty| self.prog.rc_receiver(ty)) == Some((base, Ty::Param(0)))
+            });
+            if let Some(id) = matching {
+                self.check_unsafe_call(id, msp.start)?;
+                let fat = self.addr_plus(address, offset);
+                return self.dyn_method_call_on(fat, object, e, Some(receiver), recv_temp, expected, Some(recv_mark));
+            }
+        }
         let name = method.to_string();
         // (the receiver before any deref: a `self: Pin<&mut Self>` method takes the Pin itself)
         let p0 = p;
