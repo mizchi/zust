@@ -897,6 +897,10 @@ pub struct Program {
     /// Parameters written as `Path`, before resolution erases the prelude alias.
     pub path_params: FxMap<u32, Vec<usize>>,
     pub path_returns: FxSet<u32>,
+    pub os_string_push: Option<u32>,
+    pub os_text_returns: FxMap<u32, OsText>,
+    std_os_string_alias: bool,
+    std_os_str_alias: bool,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
@@ -1438,6 +1442,13 @@ pub struct Program {
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+}
+
+/// Written OS text types that share their lowered representation with String and str.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OsText {
+    Owned,
+    Borrowed,
 }
 
 #[derive(Clone)]
@@ -3013,6 +3024,10 @@ impl Program {
             track_path_values: false,
             path_params: FxMap::default(),
             path_returns: FxSet::default(),
+            os_string_push: None,
+            os_text_returns: FxMap::default(),
+            std_os_string_alias: false,
+            std_os_str_alias: false,
             sigs: vec![],
             item_of: vec![],
             structs: AdtTable::new(),
@@ -6047,6 +6062,28 @@ impl Program {
         p.unwind_safe = p.struct_index.get("AssertUnwindSafe").copied().filter(|&s| p.struct_item.get(s as usize).is_some_and(|&i| i >= p.std_items_from));
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
+        p.os_string_push = p.index.get("String::__push_os").copied();
+        if p.os_string_push.is_some() {
+            p.std_os_string_alias = true;
+            p.std_os_str_alias = true;
+            for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
+                match name.as_str() {
+                    "OsString" => p.std_os_string_alias = false,
+                    "OsStr" => p.std_os_str_alias = false,
+                    _ => {}
+                }
+            }
+            // Initial function IDs follow each item's functions and closures in summary order.
+            let returns = sums.iter().take(items.len()).flat_map(|summary| {
+                summary.fns.iter().map(|(_, sig)| &sig.ret)
+                    .chain(summary.closures.iter().map(|closure| &closure.sig.ret))
+            });
+            for (id, ret) in returns.enumerate() {
+                if let Some(kind) = p.os_text_type(ret) {
+                    p.os_text_returns.insert(id as u32, kind);
+                }
+            }
+        }
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
         if let Some(checks) = p.scalar_const_bound_checks.take() {
             for ScalarConstBoundCheck { ty, bound, line } in checks.lock().unwrap().iter() {
@@ -6750,6 +6787,37 @@ impl Program {
         matches!(ty, TySyn::Named(name) if name == "std::path::Path"
             || name == "Path" && self.std_text_alias(name)
                 && self.aliases.get(name).is_none_or(|(_, ty)| matches!(ty, TySyn::Str)))
+    }
+
+    pub fn os_text_type<'a>(&'a self, mut ty: &'a TySyn) -> Option<OsText> {
+        // Follow non-generic aliases while bounding cycles in erroneous input.
+        for _ in 0..16 {
+            match ty {
+                TySyn::Ref(_, inner) => ty = inner,
+                TySyn::Named(name) => {
+                    if name == "std::ffi::OsString" {
+                        return Some(OsText::Owned);
+                    }
+                    if name == "std::ffi::OsStr" {
+                        return Some(OsText::Borrowed);
+                    }
+                    if self.struct_index.contains_key(name) {
+                        return None;
+                    }
+                    let (params, target) = self.aliases.get(name)?;
+                    if !params.is_empty() {
+                        return None;
+                    }
+                    match (name.as_str(), target) {
+                        ("OsString", TySyn::Named(target)) if self.std_os_string_alias && target == "String" => return Some(OsText::Owned),
+                        ("OsStr", TySyn::Str) if self.std_os_str_alias => return Some(OsText::Borrowed),
+                        _ => ty = target,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     pub fn implements(&self, t: Ty, tr: &str) -> bool {

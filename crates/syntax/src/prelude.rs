@@ -2954,6 +2954,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("is_separator") {
         need.insert("__exr_path_is_separator");
     }
+    if need.contains("push") && ["OsString", "as_os_str", "to_os_string", "into_os_string"]
+        .iter().any(|name| need.contains(name))
+    {
+        need.extend(["__push_os", "__AsPathStr", "push_str"]);
+    }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || need.contains("__vros") && need.contains("to_str")
