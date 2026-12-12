@@ -11208,14 +11208,23 @@ impl Program {
     /// (`fn make<Word: Default>() -> Word { Word::default() }`), which is the instance's type
     pub fn prim_alias_path(&self, p: &crate::parse::Path, env: &TyEnv) -> Option<crate::parse::Path> {
         let [ty, _] = &p.segs[..] else { return None };
-        // (one lookup for a path that names no alias: this is asked of every two-segment call)
-        if p.global || !ty.args.is_empty() || !self.aliases.contains_key(ty.name.as_str()) {
+        if p.global || !ty.args.is_empty() {
             return None;
         }
+        let name = ty.name.as_str();
+        let prim = if self.aliases.contains_key(name) {
+            self.prim_of_name(name)
+        } else {
+            // Imported C aliases also resolve as primitives when used as types.
+            let ffi = name.starts_with("c_").then(|| crate::ast_types::ffi_alias(name)).flatten()?;
+            if self.struct_index.contains_key(name) || self.traits.contains_key(name) {
+                return None;
+            }
+            self.tn(ffi)
+        };
         if env.params.iter().any(|(n, _)| *n == ty.name) {
             return None;
         }
-        let prim = self.prim_of_name(&ty.name);
         if prim == ty.name || crate::types::Ty::prim(&prim).is_none() {
             return None;
         }
