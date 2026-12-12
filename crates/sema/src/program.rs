@@ -1220,6 +1220,9 @@ pub struct Program {
     /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
     /// (method_named_traits), for self_method_at
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the traits whose impl gives a type a method taking `self: Pin<..>` (pin_named_traits), for
+    /// arbitrary_receiver_method
+    pub pin_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -2122,22 +2125,35 @@ impl Insts {
                 // impls it does not know (the solver answers those))
                 // (`Self` in the bound of an inherent impl's method, `fn contains<T: Into<Self>>(self, other: T)` (tokio's
                 // Ready): the impl's type, which no parameter's name says)
-                let self_tr: Option<String> = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
-                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0)).map(|st| {
-                        let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
-                        let mut out = String::new();
-                        let mut rest = tr.as_str();
-                        while let Some(k) = rest.find("Self") {
-                            let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
-                            out.push_str(&rest[..k]);
-                            out.push_str(if whole { &name } else { "Self" });
-                            rest = &rest[k + 4..];
-                        }
-                        out + rest
-                    })
+                let bound_self = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
+                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0))
                 } else {
                     None
                 };
+                // Keep Self typed while solving Fn(Self::Token). Inserting a slice's spelling
+                // into the bound would produce a path like `&[u8]::Token`.
+                let callable = bound_self.and_then(|st| {
+                    let (kind, inputs, output) = parse_fn_bound(tr)?;
+                    let resolve = |syn: &TySyn| {
+                        let ty = prog.resolve_bound_g(syn, &gn, Some(st)).ok()?;
+                        let ty = prog.subst(ty, &args);
+                        (!prog.has_param(ty) && !prog.mentions_assoc(ty)).then(|| prog.tn(ty))
+                    };
+                    let inputs = inputs.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+                    Some(format!("{kind}({}) -> {}", inputs.join(", "), resolve(&output)?))
+                });
+                let self_tr = callable.or_else(|| bound_self.map(|st| {
+                    let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
+                    let mut out = String::new();
+                    let mut rest = tr.as_str();
+                    while let Some(k) = rest.find("Self") {
+                        let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
+                        out.push_str(&rest[..k]);
+                        out.push_str(if whole { &name } else { "Self" });
+                        rest = &rest[k + 4..];
+                    }
+                    out + rest
+                }));
                 let tr: &String = self_tr.as_ref().unwrap_or(tr);
                 let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
@@ -2775,6 +2791,25 @@ impl Program {
         out
     }
 
+    /// The traits of the program, by their own names, whose impl gives a type a method taking `self: Pin<..>`, with
+    /// or without an inherent method of the name beside it (two traits' `poll(self: Pin<&mut Self>)` for one type, of
+    /// which the call's module imports one)
+    fn pin_named_traits(&self) -> Vec<String> {
+        let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+        let mut out: Vec<String> = vec![];
+        for &c in self.overloads.values().flatten() {
+            let sig = &self.sigs[c as usize];
+            let Some(tr) = sig.impl_trait.as_deref().filter(|_| sig.has_self) else { continue };
+            let Some(&Ty::Struct(s)) = sig.params.first() else { continue };
+            let short = trait_short_name(tr);
+            if self.structs[self.base_of(s) as usize].name == "Pin" && declared.contains(short) && !out.iter().any(|o| o == short) {
+                out.push(short.to_string());
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own
     /// names
     pub fn prim_named_traits(&self) -> Vec<String> {
@@ -3211,6 +3246,7 @@ impl Program {
             numeric_from_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
+            pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
             unit_traits: vec![],
@@ -18828,6 +18864,32 @@ impl Program {
     /// (inherent_overload_for), for what reads how the call takes its receiver
     pub fn self_method_of(&self, sid: u32, name: &str) -> Option<u32> {
         self.self_method(sid, name).map(|id| self.inherent_overload_for(id, Ty::Struct(sid)))
+    }
+
+    /// Select an overload at a single receiver step, checking trait visibility and ambiguity.
+    pub fn arbitrary_receiver_method(&self, method: u32, fits: impl Fn(u32) -> bool) -> Result<Option<u32>, ()> {
+        let Some(group) = self.overloads.get(&self.names[method as usize]) else {
+            return Ok(fits(method).then_some(method));
+        };
+        // (a trait the call's module surely does not have in scope is passed over, as rustc's probe does, whatever its
+        // position in the group)
+        let hidden = |tr: &str| self.hidden_traits(&self.pin_trait_scopes, || self.pin_named_traits(), std::iter::once(tr)) != 0;
+        let mut chosen = None;
+        let mut ambiguous = false;
+        for &id in group {
+            if !fits(id) {
+                continue;
+            }
+            let Some(trait_name) = self.sigs[id as usize].impl_trait.as_deref() else {
+                return Ok(Some(id));
+            };
+            if hidden(trait_name) {
+                continue;
+            }
+            let (_, first_trait) = chosen.get_or_insert((id, trait_name));
+            ambiguous |= *first_trait != trait_name;
+        }
+        if ambiguous { Err(()) } else { Ok(chosen.map(|(id, _)| id)) }
     }
 
     /// The size and alignment of t when its layout is final, for a constant's `size_of::<T>()`, which may be

@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-12 11:44 UTC on `b5124bb`: 252 of 273 crates build (93.1% of their downloads); 295 errors in 25 packages.
+Survey of 2026-12-12 12:27 UTC on `a18cd27`: 252 of 273 crates build (93.1% of their downloads); 291 errors in 24 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 1.6% | 3 |
+| 1 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 1.5% | 3 |
 | 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.7% | 0 |
 | 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.4% | 0 |
 | 4 | unsupported expression in constant | none yet | 0.3% | 1 |
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T1 | [#661](https://github.com/mizchi/zust/issues/661) | 1.6% | 1 | E0277: std impls the prelude lacks, found as a bound |
+| T1 | [#661](https://github.com/mizchi/zust/issues/661) | 1.5% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.7% | 1 | mismatched types (to sort by cause) |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.4% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 1 | value paths zustc cannot resolve |
