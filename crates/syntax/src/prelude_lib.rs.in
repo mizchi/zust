@@ -20460,6 +20460,18 @@ impl<T: __WrapSat + Copy> Add for Wrapping<T> {
     type Output = Wrapping<T>;
     fn add(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_add(o.0)) }
 }
+impl<T: __WrapSat + Copy> Add<&Wrapping<T>> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn add(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_add(o.0)) }
+}
+impl<T: __WrapSat + Copy> Add<Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn add(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_add(o.0)) }
+}
+impl<T: __WrapSat + Copy> Add<&Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn add(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_add(o.0)) }
+}
 impl<T: __WrapSat + Copy> AddAssign for Wrapping<T> {
     fn add_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_add(o.0); }
 }
@@ -20478,6 +20490,18 @@ impl<T: __WrapSat + Copy> Shl<usize> for Wrapping<T> {
 impl<T: __WrapSat + Copy> Shr<usize> for Wrapping<T> {
     type Output = Wrapping<T>;
     fn shr(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(n as u32)) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitand(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + Not<Output = T>> Not for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn not(self) -> Wrapping<T> { Wrapping(!self.0) }
 }
 impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor for Wrapping<T> {
     type Output = Wrapping<T>;
