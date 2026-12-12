@@ -1932,12 +1932,11 @@ impl Cx<'_> {
         }
     }
 
-    /// The `&str` / `&[T]` the type inference gave a match or an `if` whose branches are of it and of a shared
-    /// reference to its std owner (`Some(s) => s` with `s: &Arc<str>` beside `None => "none"`, rustc's CoerceMany):
-    /// what each branch is coerced to, the first one too
+    /// The string or slice reference that type inference selected for a match or an `if`.
+    /// Each branch, including the first, is lowered with this common type.
     pub(crate) fn branch_common(&self, e: &Expr) -> Option<Ty> {
         // (the inference's own record of the expression, not peek's: it is asked of every if and match)
-        self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str | Ty::Slice(_))))
+        self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str) | Ty::Ref(_, Ty::Slice(_))))
     }
 
     pub(crate) fn finish_arm(
