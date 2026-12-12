@@ -5227,7 +5227,19 @@ impl Inf<'_> {
         let avs = self.argument_vars(args, callee, None, generics, callable, expected);
         // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
         // the argument's type)
-        let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 0));
+        let callee = callee.map(|id| {
+            let name = &self.prog.names[id as usize];
+            if (name == "Arc::from" || name.starts_with("Arc::from#"))
+                && let Expr::Path(None, path) = f
+                && let [.., owner, _] = path.segs.as_slice()
+                && owner.args.is_empty()
+                && let [source] = &avs[..]
+                && let Some(candidate) = self.pick_arc_from(id, *source, expected)
+            {
+                return candidate;
+            }
+            self.pick_by_trait_args(id, &avs, 0)
+        });
         if let Expr::Path(None, p) = f {
             let n = p.segs.len();
             if callee.is_none() && n >= 2 && p.segs[n - 2].name == "Box" && avs.len() == 1 {
@@ -5432,6 +5444,38 @@ impl Inf<'_> {
                     && prog.refs_agree(*ps, st, 0) && prog.refs_agree(*pr, *rhs, 0)
             })
             .unwrap_or(id)
+    }
+
+    /// Resolve this overload before any candidate's parameter is unified with the argument.
+    fn pick_arc_from(&mut self, id: u32, argument: u32, expected: Option<u32>) -> Option<u32> {
+        let prog = self.prog;
+        let Some(Ty::Struct(owner)) = prog.sigs[id as usize].self_ty else { return None };
+        let base = prog.base_of(owner);
+        if !prog.is_prelude_rc(base) {
+            return None;
+        }
+        let candidates = prog.overloads.get("Arc::from")?;
+        let source = self.resolve(argument).filter(|ty| !prog.has_param(*ty))?;
+        let target = expected.and_then(|var| self.resolve(var)).filter(|ty| !prog.has_param(*ty));
+        let fits = |candidate: u32| {
+            let sig = &prog.sigs[candidate as usize];
+            let (Ty::Struct(result), [input]) = (sig.ret, sig.params.as_slice()) else { return false };
+            if prog.base_of(result) != base || sig.impl_trait.as_deref() != Some("From") {
+                return false;
+            }
+            let mut solved = vec![None; sig.generics.len()];
+            if !prog.match_ty_exact(*input, source, &mut solved) {
+                return false;
+            }
+            if let Some(target) = target {
+                return prog.match_ty_exact(sig.ret, target, &mut solved);
+            }
+            // Preserve the slice conversion while its destination is still inferred by later uses.
+            matches!(prog.structs[result as usize].args.as_slice(), [Ty::Slice(_)])
+        };
+        let mut matching = candidates.iter().copied().filter(|&candidate| fits(candidate));
+        let candidate = matching.next()?;
+        matching.next().is_none().then_some(candidate)
     }
 
     fn pick_by_trait_args(&mut self, id: u32, avs: &[u32], skip: usize) -> u32 {
