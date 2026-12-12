@@ -19703,6 +19703,16 @@ impl Program {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
     }
 
+    /// The standard Rc or Arc base and pointee of a receiver.
+    pub fn rc_receiver(&self, ty: Ty) -> Option<(u32, Ty)> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        if !self.is_prelude_rc(base) {
+            return None;
+        }
+        self.structs[id as usize].args.first().copied().map(|inner| (base, inner))
+    }
+
     /// Whether sid's type has a `deref` method, as `method(sid, "deref").is_some()` without building the key
     pub fn has_deref(&self, sid: u32) -> bool {
         let set = self.deref_types.get_or_init(|| self.index.keys().filter_map(|k| k.strip_suffix("::deref")).map(str::to_string).collect());
