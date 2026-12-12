@@ -2763,7 +2763,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_panic_catch_unwind");
     }
     if sc.has("format_args") {
-        need.insert("__exr_fmt_arguments");
+        need.extend(["__exr_fmt_arguments", "__exr_fmt_literal_arguments"]);
     }
     if need.contains("write") || need.contains("writeln") || need.contains("write_fmt") {
         if need.contains("Write") {

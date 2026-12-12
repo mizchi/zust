@@ -742,7 +742,7 @@ pub fn direct_ref_recv(prog: &Program, a: &Expr, out: &mut Vec<usize>) {
 
 /// A path that names a tuple struct's or a variant's constructor, not a fn (`Some`, `W`, `Self`, `Option::Some::<T>`;
 /// not `some` of `let some = Some;`)
-fn is_ctor_path(prog: &Program, f: &Expr) -> bool {
+pub(crate) fn is_ctor_path(prog: &Program, f: &Expr) -> bool {
     let Expr::Path(_, p) = f else { return false };
     // (a path that names a variant or a tuple struct, not a local fn pointer written in upper case
     // (`let F: fn(&String) -> &String = id; F(&temp())`), whose arguments are a call's)
@@ -4336,11 +4336,6 @@ impl Cx<'_> {
         if !self.bk_on() || self.bk.level < 2 || !(ext || self.bk.direct.contains(&key)) {
             return;
         }
-        let quiet = std::mem::take(&mut self.bk.no_loan_src);
-        let id = self.bk.locals.len() as u32;
-        let (copy, refs) = self.bk_ty(t);
-        self.bk.locals.push(Local { name: TEMP.to_string(), ty: t, copy, refs, mutable: Some(true), decl: super::SP, via_ref: false });
-        self.bk_ev(Ev::Bind(id, true));
         // (a block, which has no position: its first statement's, usually on the line of its `{`)
         let sp = match err_pos(e) {
             s if s.line != 0 => s,
@@ -4353,20 +4348,39 @@ impl Cx<'_> {
                 _ => s,
             },
         };
+        let depth = ext.then(|| self.scopes.len() - 1);
+        let loan = self.bk_register_temp_loan(m, t, depth, sp);
+        self.bk_use_temp_loan(key, loan);
+    }
+
+    /// Record the buffer of format_args!, before a branch if the let extends it.
+    pub(crate) fn bk_format_args_loan(&mut self, e: &Expr, t: Ty, depth: Option<usize>) -> u32 {
+        self.bk_register_temp_loan(false, t, depth, err_pos(e))
+    }
+
+    pub(crate) fn bk_use_temp_loan(&mut self, key: usize, loan: u32) {
+        self.bk.loan_of.insert(key, loan);
+        if !std::mem::take(&mut self.bk.no_loan_src) {
+            self.bk.src(Src::Loan(loan));
+        }
+    }
+
+    fn bk_register_temp_loan(&mut self, m: bool, t: Ty, depth: Option<usize>, sp: Sp) -> u32 {
+        let id = self.bk.locals.len() as u32;
+        let (copy, refs) = self.bk_ty(t);
+        self.bk.locals.push(Local { name: TEMP.to_string(), ty: t, copy, refs, mutable: Some(true), decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
         let p = BPlace { local: id, proj: vec![] };
         let ln = self.bk.loans.len() as u32;
-        self.bk.loan_of.insert(e as *const Expr as usize, ln);
         self.bk.loans.push(Loan { place: p.clone(), mutable: m, sp, at: sp, quiet: true, capture: false });
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
-        if !quiet {
-            self.bk.src(Src::Loan(ln));
-        }
         // (extended by the `let`: it goes away with the block's locals)
-        if ext {
-            self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
+        if let Some(depth) = depth {
+            self.bk.scope_temps.push((depth, id));
         } else {
             self.bk.stmt_temps.push(id);
         }
+        ln
     }
 
     /// `let _ = x;`: not a read of x (it may be moved out or borrowed), but rustc's fake read keeps x live there, so
@@ -6938,6 +6952,11 @@ impl Cx<'_> {
             // followed otherwise))
             Expr::Call(f, args) if args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[1].name == "new") => {
                 self.bk_direct(&args[0], out)
+            }
+            Expr::Macro(..) => {
+                if let Some(&loan) = self.bk.loan_of.get(&(e as *const Expr as usize)) {
+                    out.push(Src::Loan(loan));
+                }
             }
             // (a call of the program's fn: what its result borrows from, by its signature (`fn gimme(x: &T) -> &U`);
             // the prelude writes no lifetimes, so its fns are not followed)

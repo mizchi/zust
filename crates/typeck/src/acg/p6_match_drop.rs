@@ -3159,6 +3159,19 @@ impl Cx<'_> {
         self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: self.scopes.len(), off: 0, extendable: true });
     }
 
+    /// Move a rendered string into the let's scope. Its address must also be available at joins.
+    pub(crate) fn own_format_args_backing(&mut self, addr: Value, ty: Ty, depth: usize) -> Value {
+        let slot = self.slot(ty);
+        let dst = self.b.ins().stack_addr(PTR, slot, 0);
+        self.copy(dst, addr, ty);
+        if self.needs_drop(ty) {
+            let flag = self.new_flag(true);
+            let index = self.owned.partition_point(|owner| owner.depth <= depth);
+            self.owned.insert(index, Owned { loc: Loc::Slot(slot), ty, flag, depth, off: 0, extendable: true });
+        }
+        dst
+    }
+
     /// ローカル変数 (の場所) の drop フラグ
     pub(crate) fn flag_of_loc(&self, loc: Loc) -> Option<StackSlot> {
         // (not a part's (split_moved), which has its local's place)

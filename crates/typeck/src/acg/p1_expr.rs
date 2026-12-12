@@ -3199,7 +3199,7 @@ impl Cx<'_> {
                     None if p.segs.last().is_some_and(|s| s.name == "vec") => self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| !self.prog.has_param(*t)),
                     x => x,
                 };
-                let r = self.macro_(p, g, expected);
+                let r = self.macro_(p, g, expected, Some(e));
                 self.mbase = saved;
                 self.mstart = saved_s;
                 r
@@ -4225,8 +4225,14 @@ impl Cx<'_> {
                 a
             }
         };
-        // `&temporary`: the temporary is owned until the end of the statement (for a let, of the block)
-        self.own_temp_at(a, t);
+        // An extending format_args! in a block tail may outlive that block.
+        let a = match self.format_args_backing {
+            Some((key, depth)) if key == &**rexpr as *const Expr as usize => self.own_format_args_backing(a, t, depth),
+            _ => {
+                self.own_temp_at(a, t);
+                a
+            }
+        };
         // (coerced to a raw pointer: not a loan, as for a place)
         if !matches!(expected, Some(Ty::Ptr(..))) {
             self.bk_temp_borrow(rexpr, m, t);

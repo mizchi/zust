@@ -2035,9 +2035,74 @@ impl Cx<'_> {
         }
     }
 
+    /// Record which format_args! buffers a let owns, including those in extending block tails.
+    pub(crate) fn mark_format_args_scopes(&mut self, initializer: &Expr) -> usize {
+        fn collect(prog: &Program, e: &Expr, found: &mut impl FnMut(&Expr)) {
+            fn tail(block: &crate::parse::Block) -> Option<&Expr> {
+                match block.stmts.last() {
+                    Some(Stmt::Expr(tail, false)) => Some(tail),
+                    _ => None,
+                }
+            }
+
+            match e {
+                Expr::Macro(p, ..) if p.segs.last().is_some_and(|s| s.name == "format_args") => {
+                    found(e);
+                }
+                Expr::Paren(x) | Expr::Ref(_, x) | Expr::Cast(x, _) => collect(prog, x, found),
+                Expr::Tuple(xs) | Expr::Array(xs) => {
+                    for x in xs {
+                        collect(prog, x, found);
+                    }
+                }
+                Expr::Call(f, xs) if borrowck::is_ctor_path(prog, f) => {
+                    for x in xs {
+                        collect(prog, x, found);
+                    }
+                }
+                Expr::Struct(_, fields, _) => {
+                    for (_, value) in fields {
+                        collect(prog, value, found);
+                    }
+                }
+                Expr::Block(_, _, block) => {
+                    if let Some(e) = tail(block) {
+                        collect(prog, e, found);
+                    }
+                }
+                Expr::If(_, first, second) => {
+                    if let Some(e) = tail(first) {
+                        collect(prog, e, found);
+                    }
+                    if let Some(e) = second {
+                        collect(prog, e, found);
+                    }
+                }
+                Expr::Match(_, arms) => {
+                    for arm in arms {
+                        collect(prog, &arm.body, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let start = self.format_args_scopes.len();
+        let depth = self.scopes.len() - 1;
+        collect(self.prog, initializer, &mut |expr| {
+            let loan = if self.bk_on() && self.bk.level >= 2 {
+                self.string_ty().ok().map(|ty| self.bk_format_args_loan(expr, ty, Some(depth)))
+            } else {
+                None
+            };
+            self.format_args_scopes.push((expr as *const Expr as usize, depth, loan));
+        });
+        start
+    }
+
     /// Supported macros: panic! / unreachable! / todo! / unimplemented! / assert! / assert_eq! /
     /// assert_ne! (and the debug_ forms) / matches!. Messages are not formatted
-    pub(crate) fn macro_(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn macro_(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>, original: Option<&Expr>) -> R<V> {
         let name = p.segs.last().map(|s| s.name.clone()).unwrap_or_default();
         match name.as_str() {
             crate::ast_summary::STATIC_CALLBACK_MACRO => {
@@ -2379,15 +2444,55 @@ impl Cx<'_> {
             // (an `Arguments` that holds the text, where the prelude has it: its Debug is the text as Display gives it,
             // as std's (proc-macro2's `debug.field("lit", &format_args!("{}", self.repr))` prints no quotes))
             "format_args" => {
+                if self.prog.index.contains_key("__exr_fmt_literal_arguments")
+                    && let Ok(arguments) = self.macro_args(p, g)
+                    && let [literal] = arguments.as_slice()
+                    && let Some(text) = str_lit(literal)
+                    && let Ok(parts) = super::p7_fmt_hash_cmp::parse_fmt(&text, 0, &mut Vec::new(), self.mbase)
+                {
+                    let text = parts.into_iter().map(|part| match part {
+                        super::p7_fmt_hash_cmp::FmtPiece::Lit(text) => Some(text),
+                        super::p7_fmt_hash_cmp::FmtPiece::Arg { .. } => None,
+                    }).collect::<Option<String>>();
+                    if let Some(text) = text {
+                        let literal = Expr::Lit(format!("{text:?}"), crate::parse::Pos::default());
+                        let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_fmt_literal_arguments")), vec![literal]));
+                        return self.expr(call, None);
+                    }
+                }
                 // (at the call's own place: the arguments read again are where inference read them, so a closure in
                 // them, `format_args!("{:?}", o.map(|x| x + 1))`, is the one it typed)
                 let fmt = Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase });
-                let e: &Expr = if self.prog.index.contains_key("__exr_fmt_arguments") {
-                    self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path_of("__exr_fmt_arguments"))), vec![fmt]))
-                } else {
-                    self.keep_expr(fmt)
-                };
-                self.expr(e, None)
+                if !self.prog.index.contains_key("__exr_fmt_arguments") {
+                    let e = self.keep_expr(fmt);
+                    return self.expr(e, None);
+                }
+
+                self.rg_late_on();
+                let took = self.rg.last_took;
+                let kept = self.keep.len();
+                let scope = original.and_then(|original| {
+                    let key = original as *const Expr as usize;
+                    self.format_args_scopes.iter().rev().find(|&&(k, ..)| k == key).copied()
+                });
+                let fmt = Box::new(fmt);
+                let key = &*fmt as *const Expr as usize;
+                let e = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_fmt_arguments")), vec![Expr::Ref(false, fmt)]));
+                let saved = std::mem::replace(&mut self.format_args_backing, scope.map(|(_, depth, _)| (key, depth)));
+                let result = self.expr(e, None);
+                self.format_args_backing = saved;
+                let value = result?;
+                if let Some(original) = original {
+                    self.rg_alias_lowered(original, took, kept, Some(value.1));
+                    if self.bk_on() && self.bk.level >= 2 {
+                        let loan = match scope.and_then(|(_, _, loan)| loan) {
+                            Some(loan) => loan,
+                            None => self.bk_format_args_loan(original, self.string_ty()?, None),
+                        };
+                        self.bk_use_temp_loan(original as *const Expr as usize, loan);
+                    }
+                }
+                Ok(value)
             }
             // `compile_error!("msg")`: the error it names, here
             "compile_error" => {
