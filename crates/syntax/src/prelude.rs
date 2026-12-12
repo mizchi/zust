@@ -4323,6 +4323,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut vec_deref = false;
     let mut wrap_ops = false;
     let mut wrap_xor = false;
+    let mut wrap_bits = false;
     let mut fmt_write = false;
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
@@ -4470,6 +4471,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             changed = true;
             op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
             need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
+        }
+        if !wrap_bits && need.contains("Wrapping") {
+            wrap_bits = true;
+            changed = true;
+            op_impls.extend(["BitAnd", "BitOr", "Not"]);
+            need.extend(["bitand", "bitor", "not"]);
         }
         if !wrap_xor && need.contains("Wrapping") && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign")) {
             wrap_xor = true;
