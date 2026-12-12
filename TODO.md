@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-12 02:19 UTC on `1d22de0`: 251 of 273 crates build (92.8% of their downloads); 306 errors in 22 packages.
+Survey of 2026-12-12 02:53 UTC on `9898690`: 251 of 273 crates build (92.8% of their downloads); 298 errors in 22 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -31,7 +31,7 @@ Survey of 2026-12-12 02:19 UTC on `1d22de0`: 251 of 273 crates build (92.8% of t
 | 8 | not an integer constant | none yet | 0.3% | 0 |
 | 9 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.3% | 0 |
 | 10 | method `…` has an incompatible type for trait `…` (E0053) | none yet | 0.3% | 0 |
-| 11 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 0 |
+| 11 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.2% | 0 |
 | 12 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
@@ -42,7 +42,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.5% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 1 | value paths zustc cannot resolve |
+| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.2% | 1 | value paths zustc cannot resolve |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
