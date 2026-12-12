@@ -1542,10 +1542,13 @@ fn bound_projection_owner(
     if !p.trait_supers.contains_key(&tr) && !p.trait_super_args.contains_key(&tr) {
         return None;
     }
-    let mut pending = vec![(tr, args)];
+    // (each entry carries the traits on its path, so a cycle that changes
+    // its arguments on every edge, `trait Loop<T>: Loop<(T, T)>`, stops
+    // before its arguments grow)
+    let mut pending = vec![(tr, args, Vec::new())];
     let mut visited = FxSet::default();
     let mut owner = None;
-    while let Some((tr, args)) = pending.pop() {
+    while let Some((tr, args, path)) = pending.pop() {
         if visited.len() + pending.len() >= 64 {
             return None;
         }
@@ -1558,6 +1561,8 @@ fn bound_projection_owner(
             }
             continue;
         }
+        let mut path = path;
+        path.push(tr.clone());
         let mut explicit = Vec::new();
         if let Some((parameters, supers)) = p.trait_super_args.get(&tr) {
             if parameters.len() != args.len() {
@@ -1566,14 +1571,23 @@ fn bound_projection_owner(
             let names: Vec<_> = parameters.iter().cloned().chain(["Self".to_string()]).collect();
             let values: Vec<_> = args.into_iter().chain([subject.clone()]).collect();
             for (parent, args) in supers.iter().filter_map(|bound| crate::ast_summary::bound_args(bound)) {
+                if path.contains(&parent) {
+                    return None;
+                }
                 let args = args.iter().map(|arg| subst_names_syn(arg, &names, &values, 0)).collect();
                 explicit.push(parent.clone());
-                pending.push((parent, args));
+                pending.push((parent, args, path.clone()));
             }
         }
-        pending.extend(p.trait_supers.get(&tr).into_iter().flatten()
+        for (parent, args) in p.trait_supers.get(&tr).into_iter().flatten()
             .filter_map(|bound| crate::ast_summary::bound_args(bound))
-            .filter(|(parent, _)| !explicit.contains(parent)));
+            .filter(|(parent, _)| !explicit.contains(parent))
+        {
+            if path.contains(&parent) {
+                return None;
+            }
+            pending.push((parent, args, path.clone()));
+        }
     }
     owner
 }
@@ -1589,8 +1603,15 @@ fn qualify_bound_projections(
                 && param != "Self" && names.contains(name)
                 && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
             {
-                let mut owners = bounds.iter().filter_map(|b| bound_projection_owner(p, base, b, name));
-                if let Some((tr, args)) = owners.next() && owners.next().is_none() {
+                // (two bounds that reach the same declaration, `Consumer<T> + Unindexed<T>` with
+                // `Unindexed<T>: Consumer<T>`, are one owner; different arguments stay ambiguous)
+                let mut owners = Vec::new();
+                for owner in bounds.iter().filter_map(|b| bound_projection_owner(p, base, b, name)) {
+                    if !owners.contains(&owner) {
+                        owners.push(owner);
+                    }
+                }
+                if owners.len() == 1 && let Some((tr, args)) = owners.pop() {
                     if !args.is_empty() && p.targ_traits.contains(&tr) {
                         let args = if let Some(self_ty) = self_ty {
                             let name = ["Self".to_string()];
@@ -3994,7 +4015,12 @@ impl Program {
                     }
                 }
             }
+            // (the summary before the first rewrite is saved, so the build restores it)
+            let mut last = None;
             for (ii, index, value) in qualified {
+                if last.replace(ii) != Some(ii) {
+                    saved.push((ii, sums_mut[ii].clone()));
+                }
                 sums_mut[ii].assocs[index].value = value;
             }
         }

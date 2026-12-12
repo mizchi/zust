@@ -79,9 +79,35 @@ fn bridge<P: Indexed, C: Consumer<P::Item>>(stream: P, consumer: C) -> C::Result
     stream.with(Link(consumer))
 }
 
+// Two bounds that reach one declaration name one owner.
+fn drive_both<T, C: Consumer<T> + Unindexed<T>>(item: T, consumer: C) -> C::Result {
+    consumer.consume(item)
+}
+
+trait Pick<A> {
+    type Out;
+    fn pick(self) -> Self::Out;
+}
+
+impl<T: Copy, A> Pick<A> for [T; 1] {
+    type Out = T;
+
+    fn pick(self) -> T {
+        self[0]
+    }
+}
+
+fn pick_first<C: Pick<u8>>(c: C) -> C::Out {
+    c.pick()
+}
+
 fn main() {
     let got: u32 = collect(One(3u8));
     assert_eq!(got, 0);
     let forwarded: u16 = bridge(One(5u8), Collector::<u16>::new());
     assert_eq!(forwarded, 0);
+    let both: u32 = drive_both(3u8, Collector::new());
+    assert_eq!(both, 0);
+    let wide: u64 = pick_first([4_000_000_000_000]);
+    assert_eq!(wide, 4_000_000_000_000);
 }
