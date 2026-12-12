@@ -55,6 +55,32 @@ fn allowed(value: i64) -> bool {
     Limits::contains(value)
 }
 
+struct Step { x: i32 }
+
+impl Step {
+    const fn plus(self, n: i32) -> Self {
+        Self { x: self.x + n }
+    }
+
+    // A local bound to a record method's result is a receiver again.
+    const fn twice(self, n: i32) -> Self {
+        let next = self.plus(n);
+        next.plus(n)
+    }
+
+    const fn choose(self, keep: bool) -> Step {
+        Step { x: if keep { self.x } else { -self.x } }
+    }
+
+    const fn letter(self, c: char) -> Step {
+        Step { x: self.x + c as i32 }
+    }
+}
+
+static TWICE: Step = (Step { x: 1 }).twice(2);
+static CHOSEN: Step = Step { x: 7 }.choose(false);
+static LETTER: Step = Step { x: 1 }.letter('a');
+
 fn main() {
     assert_eq!(EARLIEST.date.day, -3);
     assert_eq!(EARLIEST.time.hour, 0);
@@ -63,4 +89,7 @@ fn main() {
     assert!(allowed(-72));
     assert!(allowed(143));
     assert!(!allowed(144));
+    assert_eq!(TWICE.x, 5);
+    assert_eq!(CHOSEN.x, -7);
+    assert_eq!(LETTER.x, 98);
 }

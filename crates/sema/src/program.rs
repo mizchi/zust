@@ -10234,7 +10234,12 @@ impl Program {
             let env = TyEnv { self_ty: Some(Ty::Struct(call.owner)), ..Default::default() };
             for ((name, syntax), argument) in call.argument_names.iter().zip(call.arguments).zip(arguments) {
                 let ty = self.resolve_env(syntax, &env)?;
-                if let Some(kind) = It::of_ty(ty) {
+                let kind = match ty {
+                    Ty::Bool => Some(It::BOOL),
+                    Ty::Char => Some(It::CHAR),
+                    ty => It::of_ty(ty),
+                };
+                if let Some(kind) = kind {
                     let value = self.typed_const_argument(argument, kind, depth + 1, "mismatched constant method argument", None)?;
                     bindings.push((name.clone(), value, Some(kind), None));
                 } else if matches!(ty, Ty::Struct(id) if !self.structs[id as usize].is_enum) {
@@ -11048,6 +11053,11 @@ impl Program {
                     {
                         let value = self.const_record_value(&x, depth + 1)?;
                         env.push((name.clone(), 0, None, Some(value)));
+                        continue;
+                    }
+                    // A record method's record result stays a record for a later receiver (`let next = self.plus(n);`).
+                    if let Some(record) = self.const_record_method_value(strip_parens(&x), None, depth + 1) {
+                        env.push((name.clone(), 0, None, Some(record?)));
                         continue;
                     }
                     let lt = ty.as_ref().and_then(|t| {
