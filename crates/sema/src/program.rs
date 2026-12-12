@@ -922,8 +922,11 @@ pub struct Program {
     pub hr_outlives: FxMap<u32, Vec<String>>,
     pub structs: AdtTable,
     pub struct_index: FxMap<String, u32>,
+    cow_os_str_base: Option<u32>,
+    os_str_alias_shadowed: bool,
     cow_slice_base: Option<u32>,
     pub(crate) cow_sized_base: Option<u32>,
+    cow_path_base: Option<u32>,
     /// Variant name → (enum, index): finds variants from `use E::*;` by short name (not when several share it)
     pub variant_names: FxMap<String, Option<(u32, usize)>>,
     /// The prelude enums' variants a variant of the program's own enum took the short name from, (name, (enum,
@@ -3014,8 +3017,11 @@ impl Program {
             item_of: vec![],
             structs: AdtTable::new(),
             struct_index: FxMap::default(),
+            cow_os_str_base: None,
+            os_str_alias_shadowed: false,
             cow_slice_base: None,
             cow_sized_base: None,
+            cow_path_base: None,
             variant_names: FxMap::default(),
             variant_shadowed: vec![],
             opaque: vec![],
@@ -3753,8 +3759,15 @@ impl Program {
                 p.struct_index.insert(name.clone(), id);
                 if ii >= user {
                     match name.as_str() {
+                        "__CowOsStr" => {
+                            p.cow_os_str_base = Some(id);
+                            p.os_str_alias_shadowed = sums.iter().take(user).any(|summary| {
+                                summary.aliases.iter().any(|(name, _, _)| name == "OsStr")
+                            });
+                        }
                         "Cow" => p.cow_slice_base = Some(id),
                         "__CowSized" => p.cow_sized_base = Some(id),
+                        "__CowPath" => p.cow_path_base = Some(id),
                         _ => {}
                     }
                 }
@@ -6052,6 +6065,7 @@ impl Program {
                 }
             }
         }
+        p.track_path_values |= p.cow_path_base.is_some();
         Ok(p)
     }
 
@@ -6715,6 +6729,27 @@ impl Program {
     pub fn std_text_alias(&self, x: &str) -> bool {
         let last = x.rsplit("::").next().unwrap_or(x);
         matches!(last, "Path" | "OsStr") && !self.struct_index.contains_key(last)
+    }
+
+    fn std_os_str_type<'a>(&'a self, mut name: &'a str) -> bool {
+        for _ in 0..16 {
+            if name == "std::ffi::OsStr" {
+                return true;
+            }
+            if self.struct_index.contains_key(name) {
+                return false;
+            }
+            let Some((params, ty)) = self.aliases.get(name) else { return false };
+            if !params.is_empty() {
+                return false;
+            }
+            if name == "OsStr" && !self.os_str_alias_shadowed && matches!(ty, TySyn::Str) {
+                return true;
+            }
+            let TySyn::Named(alias) = ty else { return false };
+            name = alias;
+        }
+        false
     }
 
     pub fn std_path_type(&self, ty: &TySyn) -> bool {
@@ -9738,6 +9773,14 @@ impl Program {
                     && let Some(&path_cow) = self.struct_index.get("__CowPath")
                 {
                     return Ok(Ty::Struct(path_cow));
+                }
+                if self.cow_slice_base == Some(id)
+                    && let Some(os_str_cow) = self.cow_os_str_base
+                    && let [TySyn::Named(borrowed)] = args.as_slice()
+                    && names(borrowed).is_none()
+                    && self.std_os_str_type(borrowed)
+                {
+                    return Ok(Ty::Struct(os_str_cow));
                 }
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
@@ -15095,7 +15138,11 @@ impl Program {
             return None;
         }
         let target_base = self.base_of(target);
-        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath").then_some(target)
+        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr").then_some(target)
+    }
+
+    pub fn path_cow_constructor(&self, constructor: u32) -> Option<u32> {
+        self.cow_path_base.filter(|_| self.is_prelude_cow_slice(self.base_of(constructor)))
     }
 
     /// Select the standard Cow's representation from its constructor argument.

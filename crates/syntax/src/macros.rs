@@ -4252,6 +4252,44 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
     aliases
 }
 
+/// Whether ranges given from the back of a text (each starting at or before the one before it) overlap
+fn overlap_from_back(ranges: impl Iterator<Item = (usize, usize)>) -> bool {
+    let mut before = usize::MAX;
+    for (a, e) in ranges {
+        if e > before || a > before {
+            return true;
+        }
+        before = a;
+    }
+    false
+}
+
+/// Edits of the text (the range each replaces and its new text) given from its back, made in one pass. Made one by
+/// one, each moved the whole text after it: an expansion round of a big crate made tens of thousands of them, which
+/// was most of the time of a build that expands its dependencies' macros. The loops above make the edits in place
+/// themselves when theirs overlap (overlap_from_back), as before. Edits that move less than the whole text in place
+/// (each moves the text after it; building the text anew copies all of it) are still made in place: the few edits
+/// near its end of most rounds of a small crate
+fn splice_from_back(text: &mut String, edits: Vec<(usize, usize, String)>) {
+    let moved = edits.iter().map(|(_, e, _)| text.len() - e).fold(0usize, usize::saturating_add);
+    if moved <= text.len() {
+        for (a, e, r) in edits {
+            text.replace_range(a..e, &r);
+        }
+        return;
+    }
+    let len = edits.iter().fold(text.len(), |n, (a, e, r)| n - (e - a) + r.len());
+    let mut out = String::with_capacity(len);
+    let mut at = 0;
+    for (a, e, r) in edits.iter().rev() {
+        out.push_str(&text[at..*a]);
+        out.push_str(r);
+        at = *e;
+    }
+    out.push_str(&text[at..]);
+    *text = out;
+}
+
 /// The outermost attribute and derive uses of the text, expanded (crate::pm::expand_items) and put in its place with
 /// as many lines as they had; the definitions' places (textual scope) move with the text. Whether one ran
 fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins) -> Result<bool, String> {
@@ -4261,6 +4299,8 @@ fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(Str
     if preps.is_empty() {
         return Ok(false);
     }
+    let one_pass = !overlap_from_back(preps.iter().rev().map(|p| (p.start, p.end)));
+    let mut edits = Vec::new();
     for item in preps.into_iter().rev() {
         let (a, e, mut r) = (item.start, item.end, item.text);
         let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
@@ -4275,8 +4315,9 @@ fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(Str
                 *v = *v + new_len - old_len;
             }
         }
-        text.replace_range(a..e, &r);
+        if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
     }
+    splice_from_back(text, edits);
     // (their cfgs now: a macro call in an item they give under a cfg that is off does not run. The strip keeps the
     // text's length and lines)
     if let Some(t) = cfg.and_then(|c| origins.strip_cfg(text, c)) {
@@ -5190,6 +5231,8 @@ fn expand_joined(
         // (the locations are put in their places once for the round's replacements, not moved at each)
         let located = if track_locations { origins.spans.as_mut().map(MacroSpans::take_locations) } else { None };
         let mut located_edits: Vec<crate::macro_spans::LocatedEdit> = Vec::new();
+        let one_pass = !overlap_from_back(reps.iter().map(|r| (r.0, r.1)));
+        let mut edits = Vec::new();
         for (a, e, rep, mut editions, context) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
@@ -5242,8 +5285,9 @@ fn expand_joined(
                 }
                 origins.edits.push((a, e - a, r.len()));
             }
-            text.replace_range(a..e, &r);
+            if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
         }
+        splice_from_back(&mut text, edits);
         if let Some(located) = located {
             located_edits.reverse();
             if let Some(spans) = origins.spans.as_mut() {
@@ -5893,6 +5937,8 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい)
         let again = reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros)
             || aliases.as_ref().is_some_and(|aliases| aliases.names.keys().any(|name| r.2.contains(name))));
+        let one_pass = !overlap_from_back(reps.iter().map(|r| (r.0, r.1)));
+        let mut edits = Vec::new();
         for (a, e, rep) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
@@ -5902,8 +5948,9 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             if again && round < depth_limit {
                 origins.record(a, e - a, r.len());
             }
-            text.replace_range(a..e, &r);
+            if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
         }
+        splice_from_back(&mut text, edits);
         // (a macro whose expansion grows each round (`m!($({ x } $t)*)` calling itself) would fill the memory long
         // before the round limit: stop at 64 times the source, as an error)
         if text.len() > limit {

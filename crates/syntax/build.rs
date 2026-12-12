@@ -339,6 +339,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         [.., "FromStr", "for", "NonZero", "T"] => Some("__nonzero_from_str"),
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__CowPath"] | ["impl", "Deref" | "__AsPathStr", "for", "__CowPath"] => Some("__CowPath"),
+        ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
         ["impl", "__FromIter", "for", "PathBuf"] => Some("__pathbuf_from_iter"),
         ["impl", "C", "E", "__FromIter", "for", "Result", "C", "E"] => Some("__result_from_iter"),
         ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),

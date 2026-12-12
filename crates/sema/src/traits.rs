@@ -1901,6 +1901,14 @@ impl TraitDb {
         !self.callable_signatures.is_empty()
     }
 
+    pub(crate) fn impl_head_predicates(&self, tr: &str, subject: Ty, args: &[Ty], generics: usize) -> Option<&[Pred]> {
+        let mut candidates = self.clauses.get(tr)?.iter().filter(|clause| {
+            clause.self_ty == Some(subject) && clause.args.as_deref() == Some(args) && clause.n == generics
+        });
+        let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
+        (clause.exact && clause.where_ok).then_some(clause.body.as_slice())
+    }
+
     /// The signature of a unique callable blanket impl whose trait arguments
     /// are distinct impl parameters. These positions can share inference variables
     /// with the caller before the trait arguments are fully resolved.
