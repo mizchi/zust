@@ -1671,11 +1671,20 @@ impl TraitDb {
     /// unless exactly one impl's head matches and its where clauses hold, and zustc read all of that impl (a goal
     /// may hold by another impl, or by one whose parts were left out)
     pub fn select(&self, p: &Program, t: Ty, tr: &str, args: Option<&[Ty]>) -> Option<(&Clause, Vec<Option<Ty>>)> {
+        self.select_in(p, t, tr, args, false)
+    }
+
+    /// Select an impl under a type parameter's written bounds.
+    pub fn select_rigid(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> Option<(&Clause, Vec<Option<Ty>>)> {
+        self.select_in(p, t, tr, Some(args), true)
+    }
+
+    fn select_in(&self, p: &Program, t: Ty, tr: &str, args: Option<&[Ty]>, rigid: bool) -> Option<(&Clause, Vec<Option<Ty>>)> {
         if !ground(p, t, 0) || args.is_some_and(|a| a.iter().any(|&x| !ground(p, x, 0))) {
             return None;
         }
         let cs = self.clauses.get(tr)?;
-        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: rigid, rigid_env: rigid, norm_depth: 0 };
         let mut found = None;
         for c in cs {
             let mut sol: Vec<Option<Ty>> = vec![None; c.n];
