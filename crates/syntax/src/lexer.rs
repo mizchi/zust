@@ -1778,6 +1778,30 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
         assert!(files.contains("fn main() { std::fs::write(); }"), "{files}");
     }
 
+    #[test]
+    fn qualified_const_assertions_respect_local_modules() {
+        let source = r#"
+mod external {
+    pub fn check() { unsafe { core :: hint :: assert_unchecked(true) }; }
+}
+mod local {
+    pub mod core {
+        pub mod hint { pub fn assert_unchecked(_: bool) {} }
+    }
+    pub fn check() { core::hint::assert_unchecked(false); }
+}
+mod aliased {
+    pub fn check() {
+        use crate::local::core as std;
+        std::hint::assert_unchecked(false);
+    }
+}
+"#;
+        let rewritten = rename_module_collisions(source).unwrap();
+        assert!(rewritten.contains("__core_assert_unchecked(true)"), "{rewritten}");
+        assert_eq!(rewritten.matches("__core_assert_unchecked").count(), 1, "{rewritten}");
+    }
+
     /// `use core::slice::from_ref;` (in a module, in a fn body) brings slice's `from_ref`, which ptr's shares the name
     /// of: the name is its path (#259)
     #[test]
@@ -7098,7 +7122,8 @@ fn rename_module_collisions_pass(
     let module_consts: LSet<_> = defs.iter().filter(|d| d.1 != usize::MAX && is_id(d.2 - 1, b"const"))
         .map(|d| (d.1, d.0.as_slice())).collect();
     if renamed.is_empty() && !variant_aliases && !src.contains(" as ")
-        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::"))
+        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::")
+            || src.contains("assert_unchecked") && may_have_module_function(src, "hint", "assert_unchecked"))
     {
         return None;
     }
@@ -8781,6 +8806,20 @@ fn rename_module_collisions_pass(
                 }
             }
             if done {
+                k = j + 1;
+                continue;
+            }
+            // A macro expansion can leave the qualified assertion after the import was resolved.
+            if !leading && call && is_sym(after, b'(')
+                && let [root, module, function] = segs.as_slice()
+                && matches!(root.as_slice(), b"std" | b"core") && module == b"hint" && function == b"assert_unchecked"
+                && resolve_path(sc, &segs[..1], k, &names, false).is_none()
+                && names.lookup_type(sc, root).is_none_or(|name| name == *root)
+                && !block_imports.iter().any(|(open, close, name, path, owner, ns)| {
+                    *open < k && k < *close && *owner == sc && *ns & NS_TYPE != 0 && name == root && path != root
+                })
+            {
+                repl.push((k, j, b"__core_assert_unchecked".to_vec()));
                 k = j + 1;
                 continue;
             }
