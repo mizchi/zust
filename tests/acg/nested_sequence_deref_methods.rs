@@ -10,6 +10,22 @@ impl<T> Deref for Wrapper<T> {
     }
 }
 
+trait Bytes {
+    fn as_bytes(&self) -> &[u8];
+}
+
+impl Bytes for &[u8] {
+    fn as_bytes(&self) -> &[u8] {
+        &[99]
+    }
+}
+
+impl<T: Bytes> Bytes for Wrapper<T> {
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 fn main() {
     let text = Wrapper("λ!");
     assert_eq!(text.len(), 3);
@@ -20,4 +36,5 @@ fn main() {
     let slice = Wrapper(bytes);
     assert_eq!(slice.len(), 2);
     assert!(!slice.is_empty());
+    assert_eq!(slice.as_bytes(), &[99]);
 }
