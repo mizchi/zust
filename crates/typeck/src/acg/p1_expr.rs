@@ -8491,6 +8491,27 @@ impl Cx<'_> {
                 }
             }
         }
+        // (`<dyn Tr as Tr>::f(x)` / `<dyn Tr>::f(x)`: the object's method, the vtable's, as `Tr::f(x)` calls it, not the
+        // trait's default that the path names for the object type)
+        if let Expr::Path(Some(q), p) = strip_paren(func)
+            && !cargs.is_empty()
+            && matches!(p.segs.len(), 1 | 2)
+            && matches!(**q, crate::parse::Ty::Dyn(..))
+            && let Ok(t @ Ty::Dyn(_)) = self.parse_ty(q)
+            && let Some(principal) = crate::program::Program::dyn_ref_principal(t)
+            && (p.segs.len() == 1 || p.segs[0].name == principal && p.segs[0].args.is_empty())
+            && self.prog.user_traits.contains(principal)
+            && let Some(m) = p.segs.last()
+            && self.prog.traits.get(principal).is_some_and(|ds| ds.iter().any(|&d| {
+                let sg = &self.prog.sigs[d as usize];
+                sg.has_self && matches!(sg.params.first(), Some(Ty::Ref(..))) && self.prog.names[d as usize].rsplit("::").next() == Some(m.name.as_str())
+            }))
+        {
+            let head = crate::parse::Seg { name: principal.to_string(), args: vec![], fn_args: None, text: principal.to_string() };
+            let np = crate::parse::Path { call_origin: None, global: false, segs: vec![head, m.clone()], pos: p.pos };
+            let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
+            return self.expr(ne, expected);
+        }
         // (and the qualified form of it, `<libc::c_int>::try_from(x)`: as `<c_int>::try_from(x)`)
         if let Expr::Path(Some(q), p) = strip_paren(func) {
             if let (crate::parse::Ty::Path(None, tp), [m]) = (&**q, p.segs.as_slice()) {

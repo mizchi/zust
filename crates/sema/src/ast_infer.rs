@@ -1529,6 +1529,14 @@ impl Inf<'_> {
             let k = self.known_g(p, &mut pv);
             self.unify(a, k);
         }
+        // (a trait's default method: the impl for the receiver's type decides integer literals among its arguments)
+        let prog = self.prog;
+        if prog.sigs[id as usize].has_body
+            && let Some(tr) = prog.sigs[id as usize].trait_of.as_deref()
+        {
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            self.int_lit_by_impl(recv, tr.rsplit("::").next().unwrap_or(tr), 0);
+        }
         if let Some(tf) = self.turbofish.take() {
             // SAFETY: tf は推論の間生きている関数の構文木の中を指す
             let tf = unsafe { &*tf };
@@ -1827,6 +1835,29 @@ impl Inf<'_> {
     }
 
     /// A destination with one integer conversion supplies the type of an unsuffixed receiver.
+    /// An integer literal's `.into()` that a written type makes a Box with its element open (`let x: Box<_> =
+    /// 6.into()`): std's `impl<T> From<T> for Box<T>` is the one impl of From for the Box with an integer source, so
+    /// the element is the literal, whose type the uses decide (`x.get()` with `impl Get for &isize` only:
+    /// regions/rcvr-borrowed-to-region), not the i32 default
+    #[cold]
+    #[inline(never)]
+    fn box_int_into(&mut self) {
+        for i in 0..self.int_into_conversions.len() {
+            let (receiver, result) = self.int_into_conversions[i];
+            let root = self.find(receiver) as usize;
+            if self.shape[root].is_some() || !self.int_lit[root] {
+                continue;
+            }
+            let rr = self.find(result);
+            if let Some(Shape::Bx(inner)) = self.shape[rr as usize] {
+                let ir = self.find(inner) as usize;
+                if self.shape[ir].is_none() && !self.int_lit[ir] && !self.float_lit[ir] {
+                    self.unify(inner, receiver);
+                }
+            }
+        }
+    }
+
     fn finish_int_into_conversions(&mut self) {
         for (receiver, result) in std::mem::take(&mut self.int_into_conversions) {
             let root = self.find(receiver) as usize;
@@ -2352,6 +2383,9 @@ impl Inf<'_> {
                         }
                         None => v,
                     };
+                    if ann.is_some() && !self.int_into_conversions.is_empty() {
+                        self.box_int_into();
+                    }
                     // A written collection shape determines its item before later uses
                     // can coerce it, including when `?` unwraps a fallible collect.
                     if !self.s.collects.is_empty() {
@@ -2461,6 +2495,25 @@ impl Inf<'_> {
             let k = self.known_g(p0, vars);
             self.unify(k, recv);
         }
+    }
+
+    /// The one integer type a trait impl for a shared reference to which has the method n (`isize::__ref_n` of `impl
+    /// Get for &isize`), or Never for two
+    #[cold]
+    #[inline(never)]
+    fn int_ref_impl_hit(&self, n: &str) -> Option<Ty> {
+        let rn = format!("__ref_{n}");
+        let mut hit = None;
+        for t in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize] {
+            let of_ref = self.prog.prim_method(t, &rn).is_some_and(|id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.impl_trait.is_some() && matches!(sig.self_ty, Some(Ty::Ref(false, i)) if *i == t)
+            });
+            if of_ref {
+                hit = if hit.is_none() { Some(t) } else { Some(Ty::Never) };
+            }
+        }
+        hit
     }
 
     /// The method `n` of a trait impl for a reference to the struct sid (`De::__ref_n`), and whether the reference
@@ -7018,6 +7071,20 @@ impl Inf<'_> {
                 for t in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize] {
                     if self.prog.prim_method(t, n).is_some() || dtraits.iter().any(|tr| self.prog.implements(t, tr)) {
                         hit = if hit.is_none() { Some(t) } else { Some(Ty::Never) };
+                    }
+                }
+                // (or a method of an impl for a reference to one, `impl Get for &isize`'s `(&6).get()` / `x.get()`: the
+                // probe's step at `&{integer}`, before the value's when the receiver is that reference)
+                if !self.prog.ref_impls.is_empty() {
+                    let by_ref = self.int_ref_impl_hit(n);
+                    let fr = self.find(r);
+                    let ref_inner = match self.shape[fr as usize] {
+                        Some(Shape::Ref(false, i)) => Some(i),
+                        _ => None,
+                    };
+                    let ref_recv = ref_inner.is_some_and(|i| self.find(i) == root);
+                    if by_ref.is_some() && (hit.is_none() || ref_recv) {
+                        hit = by_ref;
                     }
                 }
                 if let Some(t) = hit.filter(|t| *t != Ty::Never) {

@@ -1680,6 +1680,71 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// An integer literal's variable among the type arguments of the receiver of a trait's default method (`Some(3).hi()`
+    /// with `impl<T: Speak> Speak for Option<T>` and `impl Speak for isize` only): the one impl of the trait for the
+    /// receiver's type asks its parameters' bounds of them, which take the one integer type that meets them, as rustc
+    /// selects `Option<{integer}>: Speak` (traits/bug-7183-generics), not the i32 default. An instance among the
+    /// arguments goes on through its own impl (`Some(Some(3))`)
+    #[inline]
+    pub fn int_lit_by_impl(&mut self, recv: u32, tr: &str, depth: u32) {
+        let mut root = self.find(recv);
+        while let Some(Shape::Ref(_, inner)) = self.shape[root as usize] {
+            root = self.find(inner);
+        }
+        if let Some(Shape::Adt(base, st, len)) = self.shape[root as usize]
+            && depth < 4
+            && self.prog.tdb.user.contains(tr)
+        {
+            self.int_lit_by_impl_cold(base, st, len, tr, depth);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn int_lit_by_impl_cold(&mut self, base: u32, st: u32, len: u32, tr: &str, depth: u32) {
+        let prog = self.prog;
+        let vars = self.adt_vars_of(st, len);
+        let open = |s: &mut Self, v: u32| {
+            let r = s.find(v);
+            match s.shape[r as usize] {
+                None => s.int_lit.get(r as usize).copied().unwrap_or(false),
+                Some(Shape::Adt(..)) => true,
+                _ => false,
+            }
+        };
+        if !vars.iter().any(|&v| open(self, v)) {
+            return;
+        }
+        let Some(clauses) = prog.tdb.clauses.get(tr) else { return };
+        let mut of_base = clauses.iter().filter(|c| matches!(c.self_ty, Some(Ty::Struct(s)) if prog.base_of(s) == base));
+        let (Some(c), None) = (of_base.next(), of_base.next()) else { return };
+        let Some(Ty::Struct(s)) = c.self_ty else { return };
+        let args = &prog.structs[s as usize].args;
+        if args.len() != vars.len() {
+            return;
+        }
+        for (&a, v) in args.iter().zip(vars) {
+            let Ty::Param(_) = a else { continue };
+            let bounds: Vec<&crate::traits::Pred> = c.body.iter().filter(|p| p.ty == a).collect();
+            if bounds.is_empty() {
+                continue;
+            }
+            let r = self.find(v);
+            match self.shape[r as usize] {
+                None if self.int_lit.get(r as usize).copied().unwrap_or(false) => {
+                    let raw: Vec<String> = bounds.iter().map(|p| p.raw.clone()).collect();
+                    self.int_by_traits(v, &raw, None);
+                }
+                Some(Shape::Adt(..)) => {
+                    for p in bounds {
+                        self.int_lit_by_impl(v, &p.tr, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// v's type is known in full, before any default: no variable is left in it, not even an integer literal's that
     /// resolve would make an i32 (depth stops a cycle of shapes)
     pub fn known_in_full(&mut self, v: u32, depth: u32) -> bool {
