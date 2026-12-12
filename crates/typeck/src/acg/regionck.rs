@@ -3759,7 +3759,7 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(sid) = t else { return None };
                 let sd = &self.prog.structs[sid as usize];
-                if sd.is_enum || span.start != span.at && self.private_field_at(sid, f, span.at).is_some() {
+                if sd.is_enum || span.start != span.at && self.private_tuple_field_at(sid, f, span.at).is_some() {
                     return None;
                 }
                 let i = sd.fields.iter().position(|x| x.0 == *f)?;

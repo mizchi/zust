@@ -124,15 +124,29 @@ impl Cx<'_> {
     /// module it is visible within (`s.x` with `mod a { pub struct S { x: u8 } }`). Known for the program's own
     /// structs by Program::field_priv; a position of no line (a rewrite's) is not read
     pub(crate) fn field_privacy(&self, sid: u32, fname: &str, at: Sp) -> R<()> {
-        if let Some((kind, name)) = self.private_field_at(sid, fname, at) {
+        if fname.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            if let Some((kind, name)) = self.private_tuple_field_at(sid, fname, at) {
+                return Err(self.at(at, format!("field `{fname}` of {kind} `{name}` is private (E0616)")));
+            }
+            return Ok(());
+        }
+
+        let Some(privacy) = self.prog.field_priv.as_deref() else { return Ok(()) };
+        if !self.user_code || at.line == 0 || self.origin.line_base >= 1 << 20 {
+            return Ok(());
+        }
+        let name = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+        let Some((kind, fields)) = privacy.fields.get(name.as_str()) else { return Ok(()) };
+        let Some(&(_, scope)) = fields.iter().find(|(field, _)| field == fname) else { return Ok(()) };
+        if privacy.module_of(self.origin.line_base + at.line).is_some_and(|site| !privacy.within(site, scope)) {
             return Err(self.at(at, format!("field `{fname}` of {kind} `{name}` is private (E0616)")));
         }
         Ok(())
     }
 
     #[inline]
-    pub(crate) fn private_field_at(&self, sid: u32, field: &str, at: Sp) -> Option<(&'static str, &str)> {
-        if !self.user_code || at.line == 0 {
+    pub(crate) fn private_tuple_field_at(&self, sid: u32, field: &str, at: Sp) -> Option<(&'static str, &str)> {
+        if !field.as_bytes().first().is_some_and(u8::is_ascii_digit) || !self.user_code || at.line == 0 {
             return None;
         }
         // A dependency's diagnostic line is encoded separately. Use the current item's
@@ -171,7 +185,7 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(sid) = t else { return Ok(None) };
                 match self.prog.field(sid, f) {
-                    Some(_) if self.private_field_at(sid, f, sp.at).is_some() && self.prog.method(sid, "deref").is_some() => Ok(None),
+                    Some(_) if self.private_tuple_field_at(sid, f, sp.at).is_some() && self.prog.method(sid, "deref").is_some() => Ok(None),
                     Some((ft, _)) => {
                         self.field_privacy(sid, f, sp.at)?;
                         Ok(Some(ft))
@@ -626,8 +640,9 @@ impl Cx<'_> {
                 }
                 // An inaccessible field can be shadowed by a visible field reached through Deref.
                 if let Some(Ty::Struct(sid)) = self.peek(base).map(|t| self.strip_refs(t)) {
-                    let hidden = fsp.start != fsp.at && self.private_field_at(sid, fname, fsp.at).is_some();
-                    if hidden || self.prog.field(sid, fname).is_none() {
+                    let field = self.prog.field(sid, fname);
+                    let hidden = field.is_some() && fsp.start != fsp.at && self.private_tuple_field_at(sid, fname, fsp.at).is_some();
+                    if hidden || field.is_none() {
                         // (a Deref chain that does not reach a field of that name within rustc's default recursion
                         // limit (128): a cycle (`impl Deref for Foo { type Target = Foo }`), or a chain that long,
                         // through generic targets too (`W<W<..>>` with `Target = T`). The borrow check follows a
@@ -656,7 +671,7 @@ impl Cx<'_> {
                             };
                             t = n;
                             if self.prog.field(t, fname).is_some()
-                                && (fsp.start == fsp.at || self.private_field_at(t, fname, fsp.at).is_none())
+                                && (fsp.start == fsp.at || self.private_tuple_field_at(t, fname, fsp.at).is_none())
                             {
                                 found = true;
                                 over = false;

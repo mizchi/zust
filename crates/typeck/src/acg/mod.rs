@@ -6059,7 +6059,7 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(mut sid) = t else { return None };
                 let field = self.prog.field(sid, name);
-                if span.start == span.at || self.private_field_at(sid, name, span.at).is_none() {
+                if span.start == span.at || self.private_tuple_field_at(sid, name, span.at).is_none() {
                     return field.map(|(t, _)| t);
                 }
                 for _ in 0..128 {
@@ -6069,7 +6069,7 @@ impl Cx<'_> {
                     }
                     sid = target;
                     if let Some((t, _)) = self.prog.field(sid, name)
-                        && self.private_field_at(sid, name, span.at).is_none()
+                        && self.private_tuple_field_at(sid, name, span.at).is_none()
                     {
                         return Some(t);
                     }

@@ -3394,14 +3394,18 @@ impl Session {
             let tokens = crate::lexer::tokenize(own.as_bytes());
             let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods);
         }
+        // Deref to a sequence cannot expose a replacement field. Skip the combined
+        // source scan when all tuple wrappers dereference only to these targets.
         if !self.ctx.map.inputs.is_empty() && has_mod_word
             && items[..user_src].last().is_some_and(|item| src[..item.end].contains("Deref"))
             && prog.sigs.iter().any(|sig| {
                 sig.impl_trait.as_deref().is_some_and(|name| name.rsplit("::").next() == Some("Deref"))
+                    && !matches!(sig.ret, Ty::Ref(_, Ty::Slice(_) | Ty::Array(..) | Ty::Str))
                     && sig.self_ty.is_some_and(|ty| {
                         let Ty::Struct(sid) = ty else { return false };
                         let base = prog.base_of(sid) as usize;
                         prog.struct_item.get(base).is_some_and(|&item| (item as usize) < user_src)
+                            && !prog.structs[base].is_enum
                             && prog.structs[base].fields.first().is_some_and(|(name, ..)| name == "0")
                     })
             })
