@@ -4384,18 +4384,6 @@ impl Program {
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
         let mut user_impl_methods = Vec::new();
-        let track_os_text = sums.iter().skip(user).any(|sm| sm.fns.iter().any(|(name, _)| name == "String::__push_os"));
-        if track_os_text {
-            p.std_os_string_alias = true;
-            p.std_os_str_alias = true;
-            for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
-                match name.as_str() {
-                    "OsString" => p.std_os_string_alias = false,
-                    "OsStr" => p.std_os_str_alias = false,
-                    _ => {}
-                }
-            }
-        }
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
                 p.edition = p.edition_of_item(ii, edition);
@@ -4755,9 +4743,6 @@ impl Program {
                     if returns_path {
                         p.path_returns.insert(id);
                     }
-                }
-                if track_os_text && let Some(kind) = p.os_text_type(&ss.ret) {
-                    p.os_text_returns.insert(p.sigs.len() as u32, kind);
                 }
                 p.sigs.push(FnSig {
                     params,
@@ -6077,6 +6062,27 @@ impl Program {
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.os_string_push = p.index.get("String::__push_os").copied();
+        if p.os_string_push.is_some() {
+            p.std_os_string_alias = true;
+            p.std_os_str_alias = true;
+            for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
+                match name.as_str() {
+                    "OsString" => p.std_os_string_alias = false,
+                    "OsStr" => p.std_os_str_alias = false,
+                    _ => {}
+                }
+            }
+            // Initial function IDs follow each item's functions and closures in summary order.
+            let returns = sums.iter().take(items.len()).flat_map(|summary| {
+                summary.fns.iter().map(|(_, sig)| &sig.ret)
+                    .chain(summary.closures.iter().map(|closure| &closure.sig.ret))
+            });
+            for (id, ret) in returns.enumerate() {
+                if let Some(kind) = p.os_text_type(ret) {
+                    p.os_text_returns.insert(id as u32, kind);
+                }
+            }
+        }
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
         if let Some(checks) = p.scalar_const_bound_checks.take() {
             for ScalarConstBoundCheck { ty, bound, line } in checks.lock().unwrap().iter() {
