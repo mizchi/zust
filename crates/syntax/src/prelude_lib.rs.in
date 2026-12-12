@@ -11751,6 +11751,11 @@ impl<T: __AsPathStr> __AsPathStr for &T {
         T::__as_path_str(*self)
     }
 }
+impl<T: __AsPathStr + ?Sized> __AsPathStr for &mut T {
+    fn __as_path_str(&self) -> &str {
+        T::__as_path_str(&**self)
+    }
+}
 impl __AsBytes for PathBuf {
     fn __as_bytes(&self) -> &[u8] {
         self.s.as_bytes()
