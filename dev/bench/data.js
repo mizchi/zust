@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797074721627,
+  "lastUpdate": 1797074736743,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -458316,6 +458316,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/125019b5db2a3e0026885b94a661a963afaa1581"
         },
         "date": 1797074108897,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.03,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6428,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8ce975bf754dd50198439a715c435b2f4a36ccc2",
+          "message": "Retain inherent receiver methods on type-qualified calls (#1865)",
+          "timestamp": "2026-12-12T20:11:31+09:00",
+          "tree_id": "9a690c4d5e7ce5783681758dec4e7a28e9a8a564",
+          "url": "https://github.com/mizchi/zust/commit/8ce975bf754dd50198439a715c435b2f4a36ccc2"
+        },
+        "date": 1797074728805,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
