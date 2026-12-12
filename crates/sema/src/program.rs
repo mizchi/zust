@@ -890,20 +890,21 @@ struct ConstCallableObligation {
     static_return: Option<Ty>,
 }
 
-/// A standard Path behind references, smart pointers, or Option, as written before Path becomes str.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A standard Path behind references, smart pointers, Option or Result, before Path becomes str.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PathNesting(u32);
 
 #[derive(Clone, Copy)]
 pub(crate) enum PathWrapper {
     Pointer = 1,
     Option = 2,
+    Result = 3,
 }
 
 impl PathNesting {
     pub(crate) const PATH: Self = Self(0);
 
-    fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
+    pub(crate) fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
         // Each wrapper uses two bits. The outermost wrapper is in the low bits.
         (self.0 <= u32::MAX >> 2).then_some(Self((self.0 << 2) | wrapper as u32))
     }
@@ -925,6 +926,9 @@ pub struct Program {
     /// The prelude `str::to_path_buf` implementation of `Path::to_owned`.
     pub path_to_owned: Option<u32>,
     pub track_path_values: bool,
+    pub(crate) path_wrapped_returns: FxMap<u32, PathNesting>,
+    pub(crate) path_result_ok: Option<u32>,
+    pub(crate) path_option_map: Option<u32>,
     /// Parameters written as `Path`, before resolution erases the prelude alias.
     pub path_params: FxMap<u32, Vec<usize>>,
     path_fields: FxMap<u32, Vec<(String, PathNesting)>>,
@@ -3129,6 +3133,9 @@ impl Program {
             path_strip_prefix: None,
             path_to_owned: None,
             track_path_values: false,
+            path_wrapped_returns: FxMap::default(),
+            path_result_ok: None,
+            path_option_map: None,
             path_params: FxMap::default(),
             path_fields: FxMap::default(),
             path_returns: FxSet::default(),
@@ -4503,7 +4510,8 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
-        let erased_text_impls = p.aliases.contains_key("Path") || p.aliases.contains_key("OsStr");
+        let wrapped_path_returns = p.aliases.contains_key("Path");
+        let erased_text_impls = wrapped_path_returns || p.aliases.contains_key("OsStr");
         let mut user_impl_methods = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
@@ -4517,6 +4525,20 @@ impl Program {
                 .map(|(n, s)| (n, s))
                 .chain(cnames.iter().zip(sm.closures.iter().map(|c| &c.sig)));
             for (name, ss) in fns {
+                let path_return = if ii >= user {
+                    // These prelude methods implement the standard Path API over str.
+                    match (name.as_str(), ss.impl_trait.as_deref()) {
+                        ("str::parent", Some("__PathExt")) => PathNesting::PATH.wrap(PathWrapper::Option),
+                        ("PathBuf::strip_prefix", Some("__PathStripPrefix")) | ("__exr_path_strip_prefix", None) => {
+                            PathNesting::PATH.wrap(PathWrapper::Result)
+                        }
+                        _ => None,
+                    }
+                } else if wrapped_path_returns && matches!(ss.ret, TySyn::App(..)) {
+                    p.path_nesting(&ss.ret, |name| ss.generics.iter().any(|(param, _)| param == name))
+                } else {
+                    None
+                };
                 let mut sym_suffix = String::new();
                 let name = &if let Some(&prev) = p.index.get(name) {
                     if ss.is_extern && p.sigs[prev as usize].is_extern {
@@ -4848,6 +4870,9 @@ impl Program {
                         return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
                     }
                     p.track_caller.insert(p.sigs.len() as u32);
+                }
+                if let Some(path) = path_return {
+                    p.path_wrapped_returns.insert(p.sigs.len() as u32, path);
                 }
                 if ii < user {
                     let path = |written: &TySyn, mut resolved: Ty| {
@@ -6212,6 +6237,10 @@ impl Program {
         p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
         p.edition = edition;
         p.unwind_safe = p.struct_index.get("AssertUnwindSafe").copied().filter(|&s| p.struct_item.get(s as usize).is_some_and(|&i| i >= p.std_items_from));
+        if !p.path_wrapped_returns.is_empty() {
+            p.path_result_ok = p.index.get("Result::ok").copied()
+                .filter(|&id| p.item_of[id as usize].is_some_and(|item| item as usize >= user));
+        }
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.os_string_push = p.index.get("String::__push_os").copied();
@@ -6245,6 +6274,11 @@ impl Program {
             }
         }
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
+        if p.track_path_values || p.struct_index.contains_key("__CowPath") {
+            p.path_option_map = p.index.get("Option::map").copied()
+                .filter(|&id| p.item_of[id as usize].is_some_and(|item| item as usize >= user));
+            p.track_path_values |= p.path_option_map.is_some();
+        }
         if p.track_path_values {
             for (name, fields) in sums.iter().take(user).flat_map(|sm| &sm.structs) {
                 let Some(&id) = p.struct_index.get(name) else { continue };
@@ -6946,26 +6980,34 @@ impl Program {
                 }
                 self.path_nesting_at(target, is_parameter, depth + 1)
             }
-            TySyn::App(name, args) if let [inner] = args.as_slice() => {
+            TySyn::App(name, args) if let [inner, ..] = args.as_slice() => {
                 let wrapper = match name.as_str() {
-                    "Box" if !self.struct_index.contains_key(name) => PathWrapper::Pointer,
-                    "std::boxed::Box" | "alloc::boxed::Box" => PathWrapper::Pointer,
-                    "Arc" | "Rc" => {
+                    "Box" if args.len() == 1 && !self.struct_index.contains_key(name) => PathWrapper::Pointer,
+                    "std::boxed::Box" | "alloc::boxed::Box" if args.len() == 1 => PathWrapper::Pointer,
+                    "Arc" | "Rc" if args.len() == 1 => {
                         let &id = self.struct_index.get(name)?;
                         if *self.struct_item.get(id as usize)? < self.std_items_from {
                             return None;
                         }
                         PathWrapper::Pointer
                     }
-                    "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc" => PathWrapper::Pointer,
-                    "Option" => {
+                    "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc" if args.len() == 1 => PathWrapper::Pointer,
+                    "Option" if args.len() == 1 => {
                         let &id = self.struct_index.get(name)?;
                         if *self.struct_item.get(id as usize)? < self.std_items_from {
                             return None;
                         }
                         PathWrapper::Option
                     }
-                    "std::option::Option" | "core::option::Option" => PathWrapper::Option,
+                    "std::option::Option" | "core::option::Option" if args.len() == 1 => PathWrapper::Option,
+                    "Result" if args.len() == 2 => {
+                        let &id = self.struct_index.get(name)?;
+                        if *self.struct_item.get(id as usize)? < self.std_items_from {
+                            return None;
+                        }
+                        PathWrapper::Result
+                    }
+                    "std::result::Result" | "core::result::Result" if args.len() == 2 => PathWrapper::Result,
                     _ => return None,
                 };
                 self.path_nesting_at(inner, is_parameter, depth + 1)?.wrap(wrapper)
@@ -10615,7 +10657,12 @@ impl Program {
                 let types = self.const_fn_tys.get(name).map(|(types, _)| types.as_slice()).unwrap_or_default();
                 let mut env = vec![];
                 for (i, (parameter, arg)) in parameters.iter().zip(args).enumerate() {
-                    let want = types.get(i).and_then(|ty| It::of_name(&self.prim_of_name(ty)));
+                    let declared = types.get(i);
+                    let want = declared.and_then(|ty| It::of_name(&self.prim_of_name(ty)));
+                    if want.is_none() && let Some(record) = declared.and_then(|name| self.const_record_argument(name, arg, depth + 1)) {
+                        env.push((parameter.clone(), 0, None, Some(record?)));
+                        continue;
+                    }
                     let (value, ty) = self.eval_t(arg, depth + 1, want)?;
                     let ty = want.or(ty);
                     env.push((parameter.clone(), ty.map_or(value, |t| t.wrap(value)), ty, None));
@@ -10642,6 +10689,10 @@ impl Program {
                 let (field, from_const) = self.const_field(x, f, depth + 1)?;
                 let (part, other) = self.const_part(&field, depth + 1, pick)?;
                 Ok((part, from_const || other))
+            }
+            Expr::Path(None, p) if let Some((id, name)) = crate::ast_consteval::assoc_const(self, p) => {
+                let value = self.const_initializer(name, &self.consts[id as usize].expr)?;
+                Ok((self.const_part(&value, depth + 1, pick)?.0, true))
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let ci = *self.const_index.get(p.segs[0].name.as_str()).ok_or("unsupported expression in constant")?;
@@ -10783,6 +10834,22 @@ impl Program {
             }
             _ => None,
         }).map(|(record, _)| record)
+    }
+
+    /// Bind a non-generic record argument as an evaluated value in the callee's environment.
+    fn const_record_argument(&self, declared: &str, arg: &crate::parse::Expr, depth: u32) -> Option<R<crate::parse::Expr>> {
+        let id = self.struct_index.get(declared).copied().or_else(|| self.alias_adt(declared))?;
+        let definition = &self.structs[id as usize];
+        if definition.is_enum || !definition.generics.is_empty() {
+            return None;
+        }
+        Some((|| {
+            let value = self.const_record_value(arg, depth)?;
+            if self.const_ty_of(&value) != Some(Ty::Struct(id)) {
+                return Err("mismatched record argument type in constant call".into());
+            }
+            Ok(value)
+        })())
     }
 
     pub(crate) fn const_record_value(&self, expr: &crate::parse::Expr, depth: u32) -> R<crate::parse::Expr> {
@@ -13317,6 +13384,10 @@ impl Program {
                         env.push((n.clone(), 0, None, Some(a.clone())));
                         continue;
                     }
+                    if pt.is_none() && let Some(record) = param.and_then(|name| self.const_record_argument(name, a, depth + 1)) {
+                        env.push((n.clone(), 0, None, Some(record?)));
+                        continue;
+                    }
                     let (v, t) = eval(a, depth + 1, pt)?;
                     let t = pt.or(t);
                     env.push((n.clone(), t.map_or(v, |it| it.wrap(v)), t, None));
@@ -14064,7 +14135,13 @@ impl Program {
                 {
                     return Some(ty);
                 }
-                let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
+                let name = self.const_fn_name(path)?;
+                let (_, ret) = self.const_fn_tys.get(name)?;
+                if ret == "Self" && let Some(owner) = self.const_self_name(name)
+                    && let Some(&id) = self.struct_index.get(&owner)
+                {
+                    return Some(Ty::Struct(id));
+                }
                 self.struct_index.get(ret).copied().map(Ty::Struct).or_else(|| self.alias_adt(ret).map(Ty::Struct)).or_else(|| {
                     let signature = &self.sigs[self.fn_by_p(&PPath::of(path), None)? as usize];
                     (!signature.is_generic() && matches!(signature.ret, Ty::Struct(_))).then_some(signature.ret)
@@ -14083,6 +14160,27 @@ impl Program {
                 Ty::Struct(sid) => self.field(sid, f).map(|(ty, _)| ty),
                 _ => None,
             },
+            // (an associated record constant, `S::C` of `const C: Self = Self { x: !0 }`: its type, also before the
+            // constants' types are resolved (a layout's `[u8; N]`), for its fields' types)
+            Expr::Path(None, p) if let Some((ci, name)) = crate::ast_consteval::assoc_const(self, p) => {
+                let mut t = match self.consts[ci as usize].ty {
+                    Ty::Unit => {
+                        let TySyn::Named(written) = self.early_syn.get(&ci)? else { return None };
+                        let owner = if written == "Self" { self.const_self_name(name)? } else { written.clone() };
+                        let id = self.struct_index.get(&owner).copied().or_else(|| self.alias_adt(&owner))?;
+                        let definition = &self.structs[id as usize];
+                        if definition.is_enum || !definition.generics.is_empty() {
+                            return None;
+                        }
+                        Ty::Struct(id)
+                    }
+                    t => t,
+                };
+                while let Ty::Ref(_, x) = t {
+                    t = *x;
+                }
+                Some(t)
+            }
             // (through references: `const R: &[u8; 1]` indexes as a `[u8; 1]`)
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let mut t = self.const_index.get(p.segs[0].name.as_str()).map(|&ci| self.consts[ci as usize].ty)?;
@@ -17643,8 +17741,9 @@ impl Program {
             | (Ty::Ptr(_, a), Ty::Ref(_, b))
             | (Ty::Slice(a), Ty::Slice(b))
             | (Ty::Box(a), Ty::Box(b)) => self.match_ty_in(*a, *b, sol, exact),
-            // (a const generic length: solved with an array Ty::Array(Unit, m) carrying the length)
-            (Ty::Array(a, n), Ty::Array(b, m)) if n >= CONST_LEN_BASE && m < CONST_LEN_BASE => {
+            // Bind an impl's const parameter to the argument's length, including
+            // a symbolic length from a different generic parameter list.
+            (Ty::Array(a, n), Ty::Array(b, m)) if n >= CONST_LEN_BASE => {
                 self.match_ty_in(Ty::Param((n - CONST_LEN_BASE) as u8), Ty::Array(intern(Ty::Unit), m), sol, exact) && self.match_ty_in(*a, *b, sol, exact)
             }
             (Ty::Array(a, n), Ty::Array(b, m)) => n == m && self.match_ty_in(*a, *b, sol, exact),
@@ -19449,6 +19548,9 @@ impl Program {
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !self.path_returns.is_empty() && self.path_returns.contains(&id) {
             h.add("path_return");
+        }
+        if let Some(path) = self.path_wrapped_returns.get(&id) {
+            h.add(&("wrapped_path_return", path));
         }
         if !self.path_params.is_empty() {
             if let Some(params) = self.path_params.get(&id) {

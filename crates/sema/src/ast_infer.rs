@@ -1551,6 +1551,12 @@ impl Inf<'_> {
         if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
             self.bound_hints.push((id, pv.clone()));
         }
+        if self.prog.path_result_ok == Some(id)
+            && let Some(path) = self.path_values.get(&recv).and_then(|path| path.unwrap(PathWrapper::Result))
+            && let Some(option) = path.wrap(PathWrapper::Option)
+        {
+            self.path_values.insert(r, option);
+        }
         self.late_bounds(id, pv);
         self.record_os_text_result(id, r);
         r
@@ -3345,8 +3351,8 @@ impl Inf<'_> {
             Expr::Lit(t, _) => self.lit_var(t),
             Expr::Paren(x) => self.expr(x),
             Expr::Try(x) => {
-                let v = self.expr(x);
-                let (v, _) = self.auto_deref(v, None);
+                let operand = self.expr(x);
+                let (v, _) = self.auto_deref(operand, None);
                 let r = self.find(v);
                 let base = match self.shape[r as usize] {
                     Some(Shape::Known(Ty::Struct(sid))) => Some(self.prog.base_of(sid)),
@@ -3384,9 +3390,14 @@ impl Inf<'_> {
                                 self.try_errs.push((vars[1], re));
                             }
                         }
+                        self.inherit_path_payload(operand, vars[0], PathWrapper::Result);
                         vars[0]
                     }
-                    Some(b) if self.prog.structs[b as usize].name == "Option" => self.adt_view(v, b)[0],
+                    Some(b) if self.prog.structs[b as usize].name == "Option" => {
+                        let payload = self.adt_view(v, b)[0];
+                        self.inherit_path_payload(operand, payload, PathWrapper::Option);
+                        payload
+                    },
                     Some(b) if self.prog.structs[b as usize].name == "Poll" => {
                         match self.resolve(v).and_then(|ty| self.prog.poll_try_output(ty)) {
                             Some((output, _)) => self.known(output),
@@ -3820,8 +3831,8 @@ impl Inf<'_> {
             Expr::Continue(..) => self.known(Ty::Never),
             Expr::Call(f, args) => {
                 let result = self.call(f, args, self.aggregate_var(e));
-                if self.prog.track_os_text() && self.os_string_constructor(f) {
-                    self.set_os_text(result, crate::program::OsText::Owned);
+                if self.prog.track_os_text() {
+                    self.record_text_constructor(f, result);
                 }
                 result
             },
@@ -3896,7 +3907,9 @@ impl Inf<'_> {
                         source = crate::program::strip_parens(inner);
                     }
                     let dereferenced = matches!(source, Expr::Unary(op, _, _) if op == "*");
-                    if path || dereferenced || matches!(source, Expr::Field(..)) || !self.prog.path_returns.is_empty() {
+                    if path || dereferenced || matches!(source, Expr::Field(..) | Expr::Try(..))
+                        || !self.prog.path_returns.is_empty()
+                    {
                         let receiver = self.expr(recv);
                         if path || self.is_path(receiver) {
                             let result = self.apply_helper(id, tf, Vec::new());
@@ -5730,10 +5743,20 @@ impl Inf<'_> {
         }
     }
 
+    fn inherit_path_payload(&mut self, source: u32, payload: u32, wrapper: PathWrapper) {
+        if let Some(path) = self.path_values.get(&source).and_then(|path| path.unwrap(wrapper)) {
+            self.path_values.insert(payload, path);
+        }
+    }
+
     /// Keep the written result type of the signature actually selected for the call.
     fn record_path_result(&mut self, id: u32, result: u32) {
-        if self.prog.track_path_values && self.prog.path_returns.contains(&id) {
-            self.path_values.insert(result, PathNesting::PATH);
+        if self.prog.track_path_values {
+            if self.prog.path_returns.contains(&id) {
+                self.path_values.insert(result, PathNesting::PATH);
+            } else if let Some(&path) = self.prog.path_wrapped_returns.get(&id) {
+                self.path_values.insert(result, path);
+            }
         }
     }
 
@@ -5763,16 +5786,36 @@ impl Inf<'_> {
         }
     }
 
-    fn os_string_constructor(&self, callee: &Expr) -> bool {
-        let Expr::Path(None, path) = callee else { return false };
-        let [owner @ .., method] = path.segs.as_slice() else { return false };
+    fn record_text_constructor(&mut self, callee: &Expr, result: u32) {
+        use crate::program::OsText;
+        let Expr::Path(None, path) = crate::program::strip_parens(callee) else { return };
+        let [owner @ .., method] = path.segs.as_slice() else { return };
         if !matches!(method.name.as_str(), "new" | "from" | "default" | "with_capacity") {
-            return false;
+            return;
         }
-        match owner {
-            [owner] => self.prog.os_text_type(&crate::types::TySyn::Named(owner.name.clone())) == Some(crate::program::OsText::Owned),
+        let prog = self.prog;
+        let os_string = match owner {
+            [owner] => prog.os_text_type(&crate::types::TySyn::Named(owner.name.clone())) == Some(OsText::Owned),
             [std, ffi, owner] => std.name == "std" && ffi.name == "ffi" && owner.name == "OsString",
             _ => false,
+        };
+        if os_string {
+            self.set_os_text(result, OsText::Owned);
+        } else if let Some(hints) = self.os_texts.as_deref_mut()
+            && hints.values.get(&result) == Some(&OsText::Owned)
+            && match owner {
+                [owner] => owner.name == "String"
+                    && prog.struct_index.get("String").is_some_and(|&sid| {
+                        prog.struct_item.get(sid as usize).is_some_and(|&item| item >= prog.std_items_from)
+                    }),
+                [root, module, owner] => matches!(root.name.as_str(), "std" | "alloc")
+                    && module.name == "string" && owner.name == "String",
+                _ => false,
+            }
+        {
+            // An OsString From impl can share the lowered String::from entry.
+            // A constructor's written owner determines the result's text kind.
+            hints.values.remove(&result);
         }
     }
 
@@ -5840,11 +5883,15 @@ impl Inf<'_> {
         if let Some(id) = self.prog.path_strip_prefix
             && n == "strip_prefix" && named.is_none()
             && let [prefix] = args
-            && self.path_value(recv)
         {
-            self.expr(recv);
-            let prefix = self.expr(prefix);
-            return self.apply_helper(id, tf, vec![prefix]);
+            let receiver = self.expr(recv);
+            if self.is_path(receiver) || self.path_value(recv) {
+                let prefix = self.expr(prefix);
+                let result = self.apply_helper(id, tf, vec![prefix]);
+                self.record_path_result(id, result);
+                return result;
+            }
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
         }
         let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, v, _)| v);
         if self.gen_root.is_some() && let Some(result) = self.enclosing_trait_call(recv, n, tf, args, named.as_deref(), expected) {
@@ -6651,6 +6698,20 @@ impl Inf<'_> {
             return rv;
         }
         let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        if self.prog.path_option_map.is_some_and(|map| callee == Some(map))
+            && let ([argument], [callback]) = (args, avs.as_slice())
+            && matches!(crate::program::strip_parens(argument), Expr::Closure(..))
+            && let Some(path) = self.path_values.get(&r).or_else(|| self.path_values.get(&rv))
+                .and_then(|path| path.unwrap(PathWrapper::Option))
+        {
+            // The borrowed type is erased to str, but the callback body still
+            // needs it to select constructors such as Cow::Borrowed.
+            let root = self.find(*callback);
+            if let Some(Shape::Clo(start, 1)) = self.shape[root as usize] {
+                let parameter = self.adt_args[start as usize];
+                self.path_values.insert(parameter, path);
+            }
+        }
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型
         if matches!(n, "zip" | "chain") && avs.len() == 1 {
             let mut base = self.resolve(avs[0]);
