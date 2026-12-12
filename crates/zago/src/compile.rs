@@ -735,7 +735,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     for &n in &order {
         let pk = &g.pkgs[n.0];
         let Some(lib) = &pk.m.lib else { continue };
-        let (cfgs, env) = build_script::crate_env(&pk.m, &lib.name, bs_out.get(&n));
+        let (cfgs, env) = build_script::zustc_library_env(pk, &lib.name, bs_out.get(&n), &target);
         let (mut deps, aliases) = deps_of(g, &r, &lib_names, n, false);
         if pm_api && uses_proc_macro(&lib.path) {
             deps.push("proc_macro".into());
