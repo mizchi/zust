@@ -6445,7 +6445,7 @@ impl Cx<'_> {
     /// `&&X` beside it, a call that names its trait, a `self` method where X has a method of the name of its own)
     #[cold]
     #[inline(never)]
-    fn deep_ref_impl_call(&mut self, recv: &Expr, t: Ty, method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, at: Sp) -> R<Option<V>> {
+    fn deep_ref_impl_call(&mut self, recv: &Expr, t: Ty, method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, msp: crate::parse::Span) -> R<Option<V>> {
         let (mut n, mut x) = (0usize, t);
         while let Ty::Ref(_, i) = x {
             x = *i;
@@ -6465,10 +6465,30 @@ impl Cx<'_> {
         if lookup("__ref___ref_").is_some() {
             return Ok(None);
         }
-        // (one impl of the name for references to X: of two, which one the receiver's mutability picks is the lookup's)
         let f = self.prog.names[id as usize].clone();
-        if self.prog.overloads.get(&f).is_some_and(|cs| cs.len() > 1) {
-            return Ok(None);
+        if let Some(group) = self.prog.overloads.get(&f).filter(|group| group.len() > 1) {
+            // Self still identifies its impl when &str, &OsStr, and &Path share a lowered type.
+            let Ty::Ref(_, inner @ Ty::Ref(_, Ty::Str)) = t else { return Ok(None) };
+            let Some(header) = self.prog.str_ref_impl_headers.get(&self.root) else { return Ok(None) };
+            let root = &self.prog.sigs[self.root as usize];
+            if !matches!(strip_paren(recv), Expr::Path(None, p) if ident_of(p) == Some("self"))
+                || self.prog.user_trait_methods(method).iter().any(|(name, _)| root.impl_trait.as_ref() != Some(name))
+                || group.iter().any(|&candidate| {
+                    let sig = &self.prog.sigs[candidate as usize];
+                    sig.impl_trait != root.impl_trait || sig.self_ty != root.self_ty
+                        || self.prog.impl_fn_targs.contains_key(&candidate)
+                        || self.prog.generic_impl_fn_targs.contains_key(&candidate)
+                })
+            {
+                return Ok(None);
+            }
+            let Some(own) = group.iter().copied().find(|id| self.prog.str_ref_impl_headers.get(id) == Some(header)) else {
+                return Ok(None);
+            };
+            if self.prog.sigs[own as usize].params.first() != Some(inner) || self.own_method_at(x, *inner, method) {
+                return Ok(None);
+            }
+            return self.ref_impl_call(recv, own, 1, None, gargs, margs, expected, msp).map(Some);
         }
         let Some(&p0) = self.prog.sigs[id as usize].params.first() else { return Ok(None) };
         // (and whether a step derefs a shared reference)
@@ -6498,7 +6518,7 @@ impl Cx<'_> {
         }
         let mut args = vec![a0];
         args.extend(margs.iter().cloned());
-        let c = Expr::Call(Box::new(with_targs(&f, gargs, at)), args);
+        let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
         self.keep_overload.set(Some(id));
         let r = self.expr(&c, expected).map(Some);
         self.keep_overload.set(None);
@@ -6755,7 +6775,7 @@ impl Cx<'_> {
         // &X` takes it as it is, `rr.f()` of `rr: &&&str` (its `&self` one at `&&str`), `(&x).g()` of `x: &S` (a `self`
         // one at `&S`, where a method of X's own of the name would come first, which is left to the lookup))
         if matches!(t, Ty::Ref(_, Ty::Ref(..))) {
-            if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected, msp.at)? {
+            if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected, *msp)? {
                 return Ok(Some(r));
             }
         }
