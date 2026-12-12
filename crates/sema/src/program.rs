@@ -9715,6 +9715,14 @@ impl Program {
                 let Some(&id) = self.struct_index.get(n) else {
                     return Err(format!("cannot find type `{n}`"));
                 };
+                if n == "Cow"
+                    && let [borrowed @ TySyn::Named(_)] = args.as_slice()
+                    && self.cow_slice_base == Some(id)
+                    && self.std_path_type(borrowed)
+                    && let Some(&path_cow) = self.struct_index.get("__CowPath")
+                {
+                    return Ok(Ty::Struct(path_cow));
+                }
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 if let Some(declarations) = self.const_param_tys.get(&id) {
@@ -15071,7 +15079,7 @@ impl Program {
             return None;
         }
         let target_base = self.base_of(target);
-        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned").then_some(target)
+        matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath").then_some(target)
     }
 
     /// Select the standard Cow's representation from its constructor argument.
