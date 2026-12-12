@@ -231,6 +231,12 @@ pub struct Bk {
     pub bind_srcs: Option<Vec<Src>>,
     /// What the last scrutinee holds
     pub scrut: Vec<Src>,
+    /// The tuple literal whose fields the current scrutinee needs to track.
+    pub tuple_scrutinee: usize,
+    /// Sources for each field of the last scrutinee when it is a tuple literal.
+    pub scrut_fields: Option<Vec<Vec<Src>>>,
+    /// Per-field sources while binding the outer tuple pattern.
+    pub bind_fields: Option<Vec<Vec<Src>>>,
     /// The loan of a temporary scrutinee's storage taken by explicit reference patterns.
     pub scrut_storage_loan: Option<u32>,
     /// The last scrutinee as a place, and its position
@@ -3314,7 +3320,17 @@ impl Cx<'_> {
         if quiet {
             self.bk.place_depth += 1;
         }
+        let tuple = strip_paren(e);
+        let track_fields = matches!(tuple, Expr::Tuple(fields) if !fields.is_empty())
+            && pats.iter().any(|pat| matches!(pat, Pat::Tuple(_)))
+            && !pats.iter().any(|pat| pat_binds_ref(pat));
+        let enclosing_tuple = std::mem::replace(&mut self.bk.tuple_scrutinee,
+            if track_fields { tuple as *const Expr as usize } else { 0 });
         let r = self.scrutinee_as(e, expected);
+        self.bk.tuple_scrutinee = enclosing_tuple;
+        if !track_fields || !matches!(r, Ok(Some(_))) {
+            self.bk.scrut_fields = None;
+        }
         if quiet {
             self.bk.place_depth -= 1;
             if let Some((p, _)) = self.bk_place(e) {
@@ -3407,6 +3423,7 @@ impl Cx<'_> {
         // (a scrutinee that cannot hold a closure, as a `let` of it (bk_def_named): not what the closures whose
         // results hold no reference borrow (Bk::confined): `if let Some(out) = block_on(poll_fn(|cx| ..))`)
         if self.bk_any_confined() && !super::is_place_expr(e) && scrut_t.is_some_and(|t| holds_no_closure(self.prog, t)) {
+            self.bk.scrut_fields = None;
             srcs = srcs.into_iter().filter_map(|s| match s {
                 Src::Local(l) if self.bk.iter_items.contains_key(&l) => Some(Src::Local(self.bk.iter_items[&l])),
                 s => self.bk_unconfined(s),
@@ -3616,12 +3633,14 @@ impl Cx<'_> {
         self.rg.pat_ref = None;
         if self.bk_on() {
             self.bk.bind_srcs = Some(self.bk.scrut.clone());
+            self.bk.bind_fields.clone_from(&self.bk.scrut_fields);
             self.bk.pat_path = self.bk.scrut_place.as_ref().map(|x| x.0.clone());
         }
     }
     pub(crate) fn bk_bind_end(&mut self) {
         self.rg.pat = None;
         self.bk.bind_srcs = None;
+        self.bk.bind_fields = None;
         self.bk.pat_path = None;
     }
 
@@ -4898,15 +4917,43 @@ impl Cx<'_> {
     /// loan (object's `if let Some(member) = &next_member { file.names = member.data(data)?; next_member = .. }`). Not where the result has an elided region (it is self's), one the
     /// checker does not follow, a projection, or where self's region is declared to outlive another
     pub(crate) fn bk_ret_skips_self_region(&self, id: u32) -> bool {
+        self.prog.sigs[id as usize].has_self && self.bk_ret_skips_reference_region(id, 0)
+    }
+
+    /// A shared reference argument whose outer borrow cannot flow into the result.
+    pub(crate) fn bk_ret_skips_argument_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
-        if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) {
+        if !matches!(sig.params.get(index), Some(Ty::Ref(false, _))) {
+            return false;
+        }
+        let Some(regions) = &sig.regions else {
+            // With an elided lookup key such as remove_entry<Q>(&mut self, key: &Q),
+            // the empty result mask excludes the outer loan. A generic result can
+            // still hold references from the referent.
+            return sig.ret_from == 1 << 63
+                && sig.has_self && index > 0 && matches!(sig.params.first(), Some(Ty::Ref(..)))
+                && matches!(sig.params[index], Ty::Ref(false, Ty::Param(_)))
+                && self.prog.has_param(sig.ret);
+        };
+        sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && regions.ty_outlives.is_empty() && regions.derived_ty.is_empty()
+            && regions.slots.get(index).and_then(|codes| codes.first()).is_some_and(|&outer| {
+                !regions.derived.iter().any(|&(_, from, to)| from == outer || to == outer)
+            })
+            && !self.prog.has_param(sig.ret)
+            && self.bk_ret_skips_reference_region(id, index)
+    }
+
+    fn bk_ret_skips_reference_region(&self, id: u32, index: usize) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        if !matches!(sig.params.get(index), Some(Ty::Ref(..))) {
             return false;
         }
         let Some(rs) = sig.regions.as_deref() else { return false };
         if rs.slots.len() != sig.params.len() + 1 || !rs.ret_proj.is_empty() {
             return false;
         }
-        let (Some(own), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return false };
+        let (Some(own), Some(ret)) = (rs.slots.get(index), rs.slots.last()) else { return false };
         let Some(&outer) = own.first() else { return false };
         let named = |c: u8| c < crate::types::R_STATIC;
         // (a path the result writes without lifetimes (`Result<&'data [u8], E>`) only of types that have none: one

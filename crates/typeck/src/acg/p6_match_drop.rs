@@ -417,6 +417,7 @@ impl Cx<'_> {
             }
         }
         let bk_ss = self.bk.scrut.clone();
+        let bk_fields = self.bk.scrut_fields.clone();
         let bk_storage_loan = self.bk.scrut_storage_loan;
         let bk_error = self.bk_result_error_sources(scrut);
         let bk_sp = self.bk.scrut_place.clone();
@@ -490,6 +491,7 @@ impl Cx<'_> {
             {
                 self.bk.scrut.retain(|source| *source != borrowck::Src::Loan(loan));
             }
+            self.bk.scrut_fields.clone_from(&bk_fields);
             self.bk.scrut_place = bk_sp.clone();
             self.rg.scrut = rg_ss.clone();
             self.bk_bind_begin();
@@ -2709,25 +2711,29 @@ impl Cx<'_> {
                 let fields = self.tuple_pat_fields(p, elems, SP)?;
                 let deref = matches!(mode, BindMode::Ref(_));
                 let first_receiver = self.bk.tuple_first_receiver.take();
+                let field_sources = self.bk.bind_fields.take();
                 for (fi, sub) in Self::tuple_fields(elems.iter(), fields.len(), SP)? {
                     let (fname, fty, off) = fields[fi].clone();
                     let saved = self.bk_pat_field(deref, None, &fname);
                     let rs = self.rg_pat_field(p.ty(), None, fi);
                     let fp = self.field_place(p, fty, off)?;
-                    let saved_sources = if !deref && matches!(sub, Pat::Ident(false, _, _, None))
+                    let sources_for_field = field_sources.as_ref().and_then(|sources| sources.get(fi));
+                    let saved_sources = if !deref && let Some(sources) = sources_for_field {
+                        Some(self.bk.bind_srcs.replace(sources.clone()))
+                    } else if !deref && matches!(sub, Pat::Ident(false, _, _, None))
                         && let (Some((loan, free)), Some(sources)) = (&first_receiver, &mut self.bk.bind_srcs)
                         && free.contains(&fi)
                     {
                         let loan = *loan;
                         let saved = sources.clone();
                         sources.retain(|source| *source != borrowck::Src::Loan(loan));
-                        Some(saved)
+                        Some(Some(saved))
                     } else {
                         None
                     };
                     let r = self.pat_bind(sub, fp, mode);
                     if let Some(sources) = saved_sources {
-                        self.bk.bind_srcs = Some(sources);
+                        self.bk.bind_srcs = sources;
                     }
                     self.rg.pat = rs.0;
                     self.rg.pat_ref = rs.1;

@@ -1487,7 +1487,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 }
                 // A unit struct (`static K: Key = Key;`): no contents
                 Expr::Path(None, _) if !sd.is_enum && sd.fields.is_empty() => Ok(()),
-                _ => Err("unsupported struct / enum constant".to_string()),
+                _ => Err(UNSUPPORTED_RECORD_VALUE.into()),
             }
         }
         Ty::Unit => Ok(()),
@@ -2139,6 +2139,8 @@ fn generic_array_assoc_value(prog: &Program, path: &Path, result: Ty, depth: u32
     Some(static_const_args(prog, name, &args, depth)
         .and_then(|args| run_enum_const_fn(prog, callee, result, function, &args, bindings, depth)))
 }
+
+pub(crate) const UNSUPPORTED_RECORD_VALUE: &str = "unsupported struct / enum constant";
 
 /// Substitute a receiver and its const parameters into an inherent method.
 pub(crate) fn expand_const_view(prog: &Program, receiver: &Expr, method: &str, depth: u32) -> Option<R<(Expr, Ty)>> {
