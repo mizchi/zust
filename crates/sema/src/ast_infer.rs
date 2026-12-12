@@ -7097,6 +7097,12 @@ impl Inf<'_> {
             self.unify(*count, expected);
             return self.known(ty);
         }
+        if matches!(name, "min" | "max") && let [other] = avs.as_slice()
+            && matches!(self.resolve(rv), Some(Ty::Ptr(..)))
+        {
+            self.unify(*other, rv);
+            return rv;
+        }
         if let Some(Ty::Ptr(m, e)) = self.resolve(r) {
             return match name {
                 // (the count is a usize (an isize for the offsets): `p.add(2 * V::BYTES)`'s literal is one)

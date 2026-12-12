@@ -13352,7 +13352,12 @@ impl Cx<'_> {
                 let op = if m == "eq" { "==" } else { "!=" };
                 return Some(Expr::Binary(op.into(), Box::new(paren(cargs[0].clone())), Box::new(paren(cargs[1].clone())), crate::parse::Span::default()));
             }
-            return Some(Expr::MethodCall(Box::new(paren(cargs[0].clone())), m.clone(), vec![], vec![cargs[1].clone()], crate::parse::Span::default()));
+            let (generics, span) = if ty == "Ord" && matches!(m.as_str(), "min" | "max") {
+                (p.segs[1].args.clone(), crate::parse::Span { start: p.pos, at: p.pos })
+            } else {
+                (vec![], crate::parse::Span::default())
+            };
+            return Some(Expr::MethodCall(Box::new(paren(cargs[0].clone())), m.clone(), generics, vec![cargs[1].clone()], span));
         }
         // (`U::from(x)` in a generic fn with `U: From<u8>`: U's instance, when it is a number and x a number std
         // converts to it losslessly; a program's own `impl From<Code> for u32` is called as written)

@@ -247,6 +247,23 @@ impl Cx<'_> {
         }
     }
 
+    /// Compare raw pointer values, using metadata to break ties between wide pointers.
+    pub(crate) fn raw_ptr_less(&mut self, left: Value, right: Value, ty: Ty, inclusive: bool) -> Value {
+        let order = if inclusive { IntCC::UnsignedLessThanOrEqual } else { IntCC::UnsignedLessThan };
+        if !ty.is_fat() {
+            return self.b.ins().icmp(order, left, right);
+        }
+        let left_addr = self.b.ins().load(PTR, mf(), left, 0);
+        let right_addr = self.b.ins().load(PTR, mf(), right, 0);
+        let left_metadata = self.b.ins().load(PTR, mf(), left, 8);
+        let right_metadata = self.b.ins().load(PTR, mf(), right, 8);
+        let address_less = self.b.ins().icmp(IntCC::UnsignedLessThan, left_addr, right_addr);
+        let address_equal = self.b.ins().icmp(IntCC::Equal, left_addr, right_addr);
+        let metadata_order = self.b.ins().icmp(order, left_metadata, right_metadata);
+        let tied = self.b.ins().band(address_equal, metadata_order);
+        self.b.ins().bor(address_less, tied)
+    }
+
     /// `a op b` (Expr::Binary) and the compound assignment `a op= b` (Expr::AssignOp)
     pub(crate) fn binary(&mut self, e: &Expr, expected: Option<Ty>, receiver_first: bool) -> R<V> {
         let (op, left, right, assign) = match e {
@@ -912,29 +929,17 @@ impl Cx<'_> {
                 let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
                 return err(pos, "pointers cannot be reliably compared during const eval");
             }
-            let (pa, pb) = (self.b.ins().load(PTR, mf(), l, 0), self.b.ins().load(PTR, mf(), r, 0));
-            let (ma, mb) = (self.b.ins().load(PTR, mf(), l, 8), self.b.ins().load(PTR, mf(), r, 8));
             let v = match op {
                 "==" | "!=" => {
+                    let (pa, pb) = (self.b.ins().load(PTR, mf(), l, 0), self.b.ins().load(PTR, mf(), r, 0));
+                    let (ma, mb) = (self.b.ins().load(PTR, mf(), l, 8), self.b.ins().load(PTR, mf(), r, 8));
                     let cc = if op == "==" { IntCC::Equal } else { IntCC::NotEqual };
                     let d = self.b.ins().icmp(cc, pa, pb);
                     let m = self.b.ins().icmp(cc, ma, mb);
                     if op == "==" { self.b.ins().band(d, m) } else { self.b.ins().bor(d, m) }
                 }
-                _ => {
-                    let (strict, eq_ok) = match op {
-                        "<" => (IntCC::UnsignedLessThan, IntCC::UnsignedLessThan),
-                        "<=" => (IntCC::UnsignedLessThan, IntCC::UnsignedLessThanOrEqual),
-                        ">" => (IntCC::UnsignedGreaterThan, IntCC::UnsignedGreaterThan),
-                        _ => (IntCC::UnsignedGreaterThan, IntCC::UnsignedGreaterThanOrEqual),
-                    };
-                    // (data words differ: their order; equal: the metadata's)
-                    let d_ord = self.b.ins().icmp(strict, pa, pb);
-                    let d_eq = self.b.ins().icmp(IntCC::Equal, pa, pb);
-                    let m_ord = self.b.ins().icmp(eq_ok, ma, mb);
-                    let tie = self.b.ins().band(d_eq, m_ord);
-                    self.b.ins().bor(d_ord, tie)
-                }
+                "<" | "<=" => self.raw_ptr_less(l, r, lt, op == "<="),
+                _ => self.raw_ptr_less(r, l, lt, op == ">="),
             };
             return Ok((Some(v), Ty::Bool));
         }

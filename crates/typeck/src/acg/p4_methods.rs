@@ -1394,6 +1394,32 @@ impl Cx<'_> {
         let args: Vec<&Expr> = mc_args.iter().collect();
         let name = mc_name.to_string();
         Ok(Some(match name.as_str() {
+            "min" | "max" if self.prog.prim_method(pt, &name).is_none() => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                let [right] = args.as_slice() else {
+                    return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+                };
+                if self.user_code && (self.const_fn || self.const_initializer) {
+                    return err(span.at, "pointers cannot be reliably compared during const eval");
+                }
+                // Preserve the wide receiver's value if evaluating the argument overwrites its slot.
+                let left = if pt.is_fat() {
+                    let snapshot = self.temp(pt);
+                    self.copy(snapshot, p, pt);
+                    snapshot
+                } else {
+                    p
+                };
+                let (value, ty) = self.expr(right, Some(pt))?;
+                let (value, ty) = self.deref_coerce(value, ty, pt);
+                self.same(span.at, ty, pt)?;
+                let Some(right) = value else { return Ok(Some((None, Ty::Never))) };
+                let ordered = self.raw_ptr_less(left, right, pt, true);
+                let (first, second) = if name == "min" { (left, right) } else { (right, left) };
+                (Some(self.b.ins().select(ordered, first, second)), pt)
+            }
             "replace" if matches!(pt, Ty::Ptr(true, _)) => {
                 if !mc_tf.is_empty() {
                     return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
