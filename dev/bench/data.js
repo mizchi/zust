@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797064212881,
+  "lastUpdate": 1797064220816,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -375999,6 +375999,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.819,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb2fd7ac584692bc332e69297c47a939a735a0ef",
+          "message": "zago check: leave out dependency bodies; fn keys hold their own item's macro spans (#1838)\n\n* zago check: leave out dependency bodies; fn keys hold their own item's macro spans\n\n- zago check of a workspace crate reads the bodies record its last build wrote\n  (session/bodies.rs) and leaves those dependency bodies out, as build_one does. A\n  diagnostic outside the crate's own lines checks it again with every body. Service:\n  prep 1.8 s -> 1.3 s.\n- A fn's cache key held the hash of the whole source's macro spans, whose offsets every\n  edit that changes a length before them moves: one edit of a crate's own code made\n  every fn miss in a crate with a dependency with spans (tokio, chrono). It now holds\n  the spans of the fn's own item, at offsets from its start, their expansions numbered\n  in order (MacroSpans::range_key). Service's check of an edit: 1408 of 2023 fns\n  checked -> 10 of 2002.\n\nrealworld service, an edit of the app: zago check 5.8 s -> 4.3 s, build 4.9 s -> 4.2 s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* fn keys: inlined bodies' macro spans too\n\nAn -O caller takes in the bodies of the user fns it inlines (two deep). The\nwhole-source span key covered their spans before; with the key cut to the\ncaller's own item, an inlined body's spans (an edition among them) left the\ncaller's key. Each inlined body's range key now goes in.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T17:12:17+09:00",
+          "tree_id": "6fad331e6bedc6c32dc32d287563507f610822b2",
+          "url": "https://github.com/mizchi/zust/commit/bb2fd7ac584692bc332e69297c47a939a735a0ef"
+        },
+        "date": 1797064220115,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 64.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.295,
             "unit": "%"
           }
         ]
