@@ -6314,9 +6314,6 @@ impl Cx<'_> {
         self.expr(comparison, expected).map(Some)
     }
 
-    /// A comparison on a struct or enum with derived PartialEq or PartialOrd, through the argument's reference.
-    #[cold]
-    #[inline(never)]
     /// The references of a comparison method's argument: those written (`&&2`) on top of what the borrowed
     /// expression has, or the argument's own type's
     fn arg_ref_depth(&self, arg: &Expr) -> usize {
@@ -6337,6 +6334,9 @@ impl Cx<'_> {
         self.peek(arg).map(refs).unwrap_or(0).max(written + self.peek(a).map(refs).unwrap_or(0))
     }
 
+    /// A comparison on a struct or enum with derived PartialEq or PartialOrd, through the argument's reference.
+    #[cold]
+    #[inline(never)]
     fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
         let Some(rt) = self.peek(recv) else { return Ok(None) };
         let referent = self.strip_refs(rt);

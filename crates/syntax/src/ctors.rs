@@ -246,6 +246,11 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         // Before: `(` / `,` / `=` (not `==` etc.)
         let p = k - 1;
+        // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
+        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>')) {
+            k += 1;
+            continue;
+        }
         // (a global std path, `::std::ops::Add::add`: what is before its leading `::`)
         let global = p >= 2 && is_sym(p, b':') && is_sym(p - 1, b':') && matches!(tok(k), b"std" | b"core");
         let p = if global { p - 2 } else { p };
@@ -333,14 +338,14 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         // (or cast to a fn pointer, `(ToString::to_string as fn(&u8) -> String)`: the closure cast, its parameter the
         // pointer's)
-        let fn_cast = is_sym(p, b'(')
+        let fn_cast = || is_sym(p, b'(')
             && toks.get(last + 2).is_some_and(|t| t.0 == 0)
             && toks.get(last + 1).is_some_and(|t| t.0 == 0)
             && tok(last + 1) == b"as"
             && tok(last + 2) == b"fn";
-        if (next_ok || fn_cast)
-            && last == k + 3
+        if last == k + 3
             && matches!(name, "from" | "into" | "to_string" | "to_owned" | "clone" | "as_ref" | "as_mut" | "try_from" | "try_into" | "borrow")
+            && (next_ok || fn_cast())
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
         {
             let owner = matches!(ty, "From" | "Into" | "ToString" | "ToOwned" | "Clone" | "AsRef" | "AsMut" | "TryFrom" | "TryInto" | "Borrow" | "str")
