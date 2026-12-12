@@ -4646,6 +4646,7 @@ fn expand_joined(
     let mut macros = MacroRules::default();
     let mut first: HashMap<String, usize> = HashMap::default();
     let env: &[(String, String)] = cfg.map_or(&[], |c| &c.env[..]);
+    let mut initial_item_expansion = false;
     // (the outermost attribute uses before the definitions are read: an attribute macro gets its item whole, a
     // `macro_rules!` in it too. Those in its output are read with the others)
     // (each pass runs the outermost of an item's attributes: again while one runs, `#[a] #[pm::rules] fn ..`)
@@ -4654,6 +4655,7 @@ fn expand_joined(
             if !pm_items(&mut text, src, pms, env, cfg, &mut first, &mut origins)? {
                 break;
             }
+            initial_item_expansion = true;
         }
     }
     let mut may_have_std_aliases = may_use_std_macro_alias(&text);
@@ -4708,6 +4710,8 @@ fn expand_joined(
     if macros.is_empty() && pms.is_empty() && !has_pin_module && source_files.is_empty() && !track_module_path {
         return Ok((Some(text), may_have_std_aliases));
     }
+    // Item macros expanded above may have emitted env! before the first round.
+    let mut pending_env = initial_item_expansion && may_use_env(&text);
     // 2. 呼び出しを展開する (いちばん外側の呼び出しだけ。展開したものの中の呼び出しは次の周)
     let limit = text.len().saturating_mul(64).max(16 << 20);
     let depth_limit = recursion_limit(&text);
@@ -5189,7 +5193,7 @@ fn expand_joined(
             reps.push((a, e, rep, definition_editions, template_context));
             i = ge + 1;
         }
-        if reps.is_empty() && !pm_done {
+        if reps.is_empty() && !pm_done && !pending_env {
             if let Some(usage) = &usage {
                 usage.check()?;
             }
@@ -5227,7 +5231,7 @@ fn expand_joined(
         });
         let has_select = !has_cfg && reps.iter().any(|r| r.2.contains("cfg_select"));
         // (`env!($k)` in a template: its name is known only now)
-        let has_env = pm_done || reps.iter().any(|r| r.2.contains("env"));
+        let has_env = std::mem::take(&mut pending_env) || pm_done || reps.iter().any(|r| r.2.contains("env"));
         // (the locations are put in their places once for the round's replacements, not moved at each)
         let located = if track_locations { origins.spans.as_mut().map(MacroSpans::take_locations) } else { None };
         let mut located_edits: Vec<crate::macro_spans::LocatedEdit> = Vec::new();
