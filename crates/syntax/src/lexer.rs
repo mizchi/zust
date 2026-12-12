@@ -9995,6 +9995,7 @@ impl<'a> Names<'a> {
     /// The module seg that m's globs bring in (libc: `pub use new::*;` at the root, `pub(crate) use linux_uapi::*;` in
     /// new, so `crate::linux`)
     fn module_via_globs(&self, viewer: usize, m: usize, seg: &[u8]) -> ModHit {
+        let Some(globs) = self.adj.get(&m) else { return ModHit::None };
         let key = (viewer, m, seg.to_vec());
         if let Some(&r) = self.modules.borrow().get(&key) {
             if r == ModHit::None && self.active_mods.borrow().contains(&key) {
@@ -10006,8 +10007,9 @@ impl<'a> Names<'a> {
         self.active_mods.borrow_mut().insert(key.clone());
         self.modules.borrow_mut().insert(key.clone(), ModHit::None);
         let mut found = ModHit::None;
-        let targets: Vec<usize> = self.globs_of(viewer, m).collect();
-        for t in targets {
+        let inner = self.within(viewer, m);
+        for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
+            let t = entry.1;
             let r = match self.child(viewer, t, seg) {
                 Some(c) => ModHit::One(c),
                 None => self.module_via_globs(viewer, t, seg),
