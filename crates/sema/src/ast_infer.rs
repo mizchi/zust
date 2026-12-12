@@ -2390,19 +2390,22 @@ impl Inf<'_> {
                     if let Some(otherwise) = otherwise {
                         self.block(otherwise);
                     }
+                    // (a written type's Path, also for a pattern that takes the value apart: `let Some(p):
+                    // Option<Arc<Path>> = ..` binds a path behind the Arc)
+                    if self.prog.track_path_values {
+                        let path = match ann_ty {
+                            Some(ty) => self.written_path_type(ty),
+                            None if matches!(pat, Pat::Ident(false, _, _, None))
+                                && init.as_ref().is_some_and(|e| self.path_value(e)) => Some(PathNesting::PATH),
+                            None => None,
+                        };
+                        if let Some(path) = path {
+                            self.path_values.insert(v, path);
+                        }
+                    }
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
                         Pat::Ident(false, _, n, None) => {
-                            if self.prog.track_path_values {
-                                let path = match ann_ty {
-                                    Some(ty) => self.written_path_type(ty),
-                                    None if init.as_ref().is_some_and(|e| self.path_value(e)) => Some(PathNesting::PATH),
-                                    None => None,
-                                };
-                                if let Some(path) = path {
-                                    self.path_values.insert(v, path);
-                                }
-                            }
                             if self.prog.track_os_text() && let Some(ty) = ann_ty {
                                 self.record_written_os_text(v, ty);
                             }
