@@ -12298,3 +12298,102 @@ fn part137_impl_items_whose_lifetimes_fit_the_trait() {
         ("struct S<'a>(&'a str);\ntrait Foo: Sized { const N: Option<Self>; }\nimpl<'a> Foo for S<'a> { const N: Option<Self> = None; }\n", None, None),
     ]);
 }
+
+#[test]
+fn part138_impl_and_derive_obligations_that_are_not_met() {
+    // (an impl's associated type whose definition cannot meet a callable bound of the trait's on it (`type A:
+    // Fn()`): one of the impl's type parameters no bound of which can make it callable, or a scalar; a derive whose
+    // field is an instance of a generic type of the program's that has not the derived trait under the derive's impl
+    // (`impl<T: Clone> Clone for O<T>`): no impl of the trait for that instance (`I<T>`, `I<u16>` with only `impl Clone
+    // for I<u8>`), or one whose bound on an argument the derive's parameter does not meet (`impl<T: Copy> Clone for
+    // I<T>`); and a derive whose trait's supertrait the type has not under the derive's impl (`#[derive(Eq)]` without
+    // PartialEq, `impl<T: Ord> PartialEq for O<T>` under `#[derive(PartialOrd)]`); a trait derived twice, or derived
+    // and implemented for every instance of the type (E0119). As rustc 1.97)
+    const CALL0: &str = "expected an `Fn()` closure, found `T` (E0277)";
+    const CALL1: &str = "expected an `FnMut(u8)` closure, found `T` (E0277)";
+    const CALL2: &str = "expected an `Fn()` closure, found `u8` (E0277)";
+    const IMPL_IT: &str = "the trait bound `I<T>: Clone` is not satisfied (E0277)";
+    const IMPL_U16: &str = "the trait bound `I<u16>: Clone` is not satisfied (E0277)";
+    const IMPL_U16B: &str = "the trait bound `I<T, u16>: Clone` is not satisfied (E0277)";
+    const E0369: &str = "binary operation `==` cannot be applied to type `I<T>` (E0369)";
+    const DEBUG: &str = "`I<T>` doesn't implement `Debug` (E0277)";
+    const COPY: &str = "the trait bound `T: Copy` is not satisfied (E0277)";
+    const CLONE: &str = "the trait bound `T: Clone` is not satisfied (E0277)";
+    const ORD: &str = "the trait bound `T: Ord` is not satisfied (E0277)";
+    const COMPARE: &str = "can't compare";
+    const EQ: &str = "the trait bound `S: Eq` is not satisfied (E0277)";
+    const CLONE_OF: &str = ": Clone` is not satisfied (E0277)";
+    const CONFLICT: &str = "conflicting implementations of trait";
+    part118_cases(&[
+        ("trait Tr { type A: Fn() -> u32; }\nimpl<T> Tr for T { type A = T; }\n", Some((2, CALL0)), Some((2, CALL0))),
+        ("trait Tr { type A<'a>: Fn() -> u32; }\nimpl<T> Tr for T { type A<'a> = Self; }\n", Some((2, CALL0)), Some((2, CALL0))),
+        ("trait Tr { type A: FnMut(u8) -> u32; }\nimpl<T: Clone + Send> Tr for T { type A = T; }\n", Some((2, CALL1)), Some((2, CALL1))),
+        ("trait Tr { type A: Fn(); }\nimpl Tr for u8 { type A = u8; }\n", Some((2, CALL2)), Some((2, CALL2))),
+        ("struct I<T>(T);\nimpl Clone for I<()> { fn clone(&self) -> Self { I(()) } }\n#[derive(Clone)] struct O<T>(I<T>);\n", Some((3, IMPL_IT)), Some((3, IMPL_IT))),
+        ("struct I<T>(T);\nimpl Clone for I<u8> { fn clone(&self) -> Self { I(0) } }\n#[derive(Clone)] struct O(I<u16>);\n", Some((3, IMPL_U16)), Some((3, IMPL_U16))),
+        ("struct I<T, U>(T, U);\nimpl<T: Clone> Clone for I<T, u8> { fn clone(&self) -> Self { I(self.0.clone(), self.1) } }\n#[derive(Clone)] struct O<T>(I<T, u8>);\n#[derive(Clone)] struct P<T>(I<T, u16>);\n", Some((4, IMPL_U16B)), Some((4, IMPL_U16B))),
+        ("struct I<T>(T);\n#[derive(PartialEq)] struct O<T>(I<T>);\n", Some((2, E0369)), Some((2, E0369))),
+        ("struct I<T>(T);\n#[derive(Debug)] struct O<T>(I<T>);\n", Some((2, DEBUG)), Some((2, DEBUG))),
+        ("struct I<T>(T);\nimpl<T: Copy> Clone for I<T> { fn clone(&self) -> Self { I(self.0) } }\n#[derive(Clone)] struct O<T>(I<T>);\n", Some((3, COPY)), Some((3, COPY))),
+        ("struct I<T>(T);\nimpl<T: Copy> std::fmt::Debug for I<T> { fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\n#[derive(Debug)] struct O<T>(I<T>);\n", Some((3, COPY)), Some((3, COPY))),
+        ("struct I<T>(T);\nimpl<T> Clone for I<T> where T: Copy { fn clone(&self) -> Self { I(self.0) } }\n#[derive(Clone)] struct O<T>(I<T>);\n", Some((3, COPY)), Some((3, COPY))),
+        ("struct I<T>(T);\nimpl<T: Copy> PartialEq for I<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(PartialEq)] struct O<T>(I<T>);\n", Some((3, E0369)), Some((3, E0369))),
+        ("struct I<T>(T);\nimpl<T: Ord> PartialOrd for I<T> { fn partial_cmp(&self, _: &Self) -> Option<std::cmp::Ordering> { None } }\nimpl<T: Ord> PartialEq for I<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(PartialEq, PartialOrd)] struct O<T>(I<T>);\n", Some((4, E0369)), Some((4, E0369))),
+        ("struct I<T>(T);\nimpl<T: Eq> PartialEq for I<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(PartialEq, Eq)] struct O<T>(I<T>);\n", Some((3, E0369)), Some((3, E0369))),
+        ("#[derive(Clone, Eq)]\npub struct Struct<T>(T);\nimpl<T: Clone, U> PartialEq<U> for Struct<T> where U: Into<Struct<T>> + Clone {\n    fn eq(&self, _other: &U) -> bool { todo!() }\n}\n", Some((2, CLONE)), Some((2, CLONE))),
+        ("#[derive(Eq)] struct S<T>(T);\n", Some((1, COMPARE)), Some((1, COMPARE))),
+        ("#[derive(PartialOrd)] struct S<T>(T);\n", Some((1, COMPARE)), Some((1, COMPARE))),
+        ("#[derive(PartialEq, Eq)] struct S<T>(T);\nstruct I<T>(T);\nimpl<T: Copy> PartialEq for I<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(Eq)] struct O<T>(T);\nimpl<T: Copy> PartialEq for O<T> { fn eq(&self, _: &Self) -> bool { true } }\n", Some((4, COPY)), Some((4, COPY))),
+        ("#[derive(PartialEq, PartialOrd, Eq, Ord)] struct S<T>(T);\n#[derive(PartialOrd)] struct O<T>(T);\nimpl<T: Ord> PartialEq for O<T> { fn eq(&self, _: &Self) -> bool { true } }\n", Some((2, ORD)), Some((2, ORD))),
+        ("#[derive(Ord, Eq, PartialEq)] struct O<T>(T);\nimpl<T: Ord + Copy> PartialOrd for O<T> { fn partial_cmp(&self, _: &Self) -> Option<std::cmp::Ordering> { None } }\n", Some((1, COPY)), Some((1, COPY))),
+        ("#[derive(PartialEq, PartialOrd, Ord)]\nstruct S;\n", Some((2, EQ)), Some((2, EQ))),
+        ("#[derive(PartialEq, Eq, Ord)]\nstruct O;\n", Some((2, COMPARE)), Some((2, COMPARE))),
+        ("#[derive(Copy)]\nstruct C;\n", Some((2, CLONE_OF)), Some((2, CLONE_OF))),
+        ("#[derive(Copy)]\nstruct D<T>(T);\n", Some((2, CLONE_OF)), Some((2, CLONE_OF))),
+        ("#[derive(Eq)]\nstruct N;\n", Some((2, COMPARE)), Some((2, COMPARE))),
+        ("#[derive(Eq)]\nenum N { A }\nimpl PartialEq<u8> for N { fn eq(&self, _: &u8) -> bool { true } }\n", Some((2, COMPARE)), Some((2, COMPARE))),
+        ("#[derive(Copy, Clone)]\n#[derive(Copy, Clone)]\nenum E {}\n", Some((2, CONFLICT)), Some((2, CONFLICT))),
+        ("#[derive(Clone)]\nstruct S;\nimpl Clone for S { fn clone(&self) -> Self { S } }\n", Some((1, CONFLICT)), Some((1, CONFLICT))),
+        ("#[derive(Debug, Debug)]\nstruct S;\n", Some((1, CONFLICT)), Some((1, CONFLICT))),
+        ("#[derive(PartialEq)]\n#[derive(Eq, PartialEq)]\nstruct S<T>(T);\n", Some((2, CONFLICT)), Some((2, CONFLICT))),
+        ("#[derive(Clone)]\nstruct S<T>(T);\nimpl<T: Copy> Clone for S<T> { fn clone(&self) -> Self { loop {} } }\n", Some((1, CONFLICT)), Some((1, CONFLICT))),
+        ("#[derive(Clone)]\nstruct S<T>(T);\nimpl<T> Clone for S<T> where T: Copy { fn clone(&self) -> Self { loop {} } }\n", Some((1, CONFLICT)), Some((1, CONFLICT))),
+    ]);
+}
+
+#[test]
+fn part138_impl_and_derive_obligations_that_hold() {
+    // (a callable definition: a parameter bounded by a callable trait, a where clause on it or on Self, a trait of the
+    // program's with a callable supertrait, a fn pointer, a higher-ranked bound, FnMut for FnOnce; derives whose
+    // fields' impls are met by the derive's bounds and the declared ones (`struct O<T: Copy>`), a derive on the field's
+    // type, a comparison for any right-hand side (`impl<U> PartialEq<U>`), impls in fn bodies, macros and modules, an
+    // alias's impl, derives by paths, in cfg_attr and on unions; a derive with an impl for an instance the derive's
+    // impl is not for, or of another trait, or of a comparison with another right-hand side. As rustc 1.97)
+    part118_cases(&[
+        ("trait Tr { type A: Fn() -> u32; }\nimpl<T> Tr for T where T: Fn() -> u32 { type A = T; }\n", None, None),
+        ("trait Tr { type A: Fn() -> u32; }\nimpl<T> Tr for T where Self: Fn() -> u32 { type A = Self; }\n", None, None),
+        ("trait Call: Fn() -> u32 {}\ntrait Tr { type A: Fn() -> u32; }\nimpl<T: Call> Tr for T { type A = T; }\n", None, None),
+        ("trait Tr { type A: Fn(); }\nimpl Tr for u8 { type A = fn(); }\n", None, None),
+        ("trait Tr { type A<'a>: Fn(&'a u8); }\nimpl<T: for<'x> Fn(&'x u8)> Tr for T { type A<'a> = T; }\n", None, None),
+        ("trait Tr { type A: FnOnce() -> u8; }\nimpl<F: FnMut() -> u8> Tr for F { type A = F; }\n", None, None),
+        ("trait Tr { type A: Fn() -> u8; }\nstruct W<T>(T);\nimpl<T> Tr for W<T> where T: Fn() -> u8 { type A = T; }\n", None, None),
+        ("struct I<T>(T);\nimpl<T: Clone> Clone for I<T> { fn clone(&self) -> Self { I(self.0.clone()) } }\n#[derive(Clone)] struct O<T>(I<T>);\n", None, None),
+        ("struct I<T>(T);\nimpl<T> std::fmt::Debug for I<T> where T: std::fmt::Debug { fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\n#[derive(Debug)] struct O<T> { a: I<T>, b: Vec<T> }\n", None, None),
+        ("#[derive(Clone)] struct I<T>(T);\n#[derive(Clone)] enum O<T> { A(I<T>), B(I<u8>) }\n", None, None),
+        ("struct I<T>(T);\nimpl Clone for I<u8> { fn clone(&self) -> Self { I(0) } }\n#[derive(Clone)] struct O(I<u8>);\n", None, None),
+        ("struct I<T>(T);\nimpl<T: Copy> Clone for I<T> { fn clone(&self) -> Self { I(self.0) } }\n#[derive(Clone)] struct O<T: Copy>(I<T>);\n", None, None),
+        ("struct I<T>(T);\nimpl<T: Clone> Clone for I<T> { fn clone(&self) -> Self { I(self.0.clone()) } }\n#[derive(Clone)] enum O<T> { A, B(u8, I<T>) }\n#[derive(Clone)] struct P<T> { x: Option<I<T>>, y: (I<T>, u8) }\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord)] struct S<T>(T);\n#[derive(Eq, PartialEq)] struct O<T: Copy>(T);\n#[derive(Eq)] struct P<T>(T);\nimpl<T: PartialEq> PartialEq for P<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(Eq)] struct Q<T>(T);\nimpl<U, T: Eq> PartialEq<U> for Q<T> { fn eq(&self, _: &U) -> bool { true } }\n#[derive(Eq)] struct R<T>(T);\nimpl<T: Eq> PartialEq<u8> for R<T> { fn eq(&self, _: &u8) -> bool { true } }\nimpl<T: Eq> PartialEq for R<T> { fn eq(&self, _: &Self) -> bool { true } }\n", None, None),
+        ("#[derive(Eq)]\nstruct N;\nimpl PartialEq for N { fn eq(&self, _: &Self) -> bool { true } }\n", None, None),
+        ("#[derive(Eq)] struct N;\nfn f() { impl PartialEq for N { fn eq(&self, _: &Self) -> bool { true } } }\n", None, None),
+        ("#[derive(Eq)] struct N;\nmacro_rules! peq { ($t:ty) => { impl PartialEq for $t { fn eq(&self, _: &Self) -> bool { true } } } }\npeq!(N);\n", None, None),
+        ("#[derive(Eq)] struct N;\nmod m { impl PartialEq for super::N { fn eq(&self, _: &Self) -> bool { true } } }\n", None, None),
+        ("mod m { #[derive(Eq, Copy)] pub struct N; }\nimpl PartialEq for m::N { fn eq(&self, _: &Self) -> bool { true } }\nimpl Clone for m::N { fn clone(&self) -> Self { *self } }\n", None, None),
+        ("#[derive(std::cmp::Eq, core::cmp::PartialEq, std::marker::Copy, Clone, std::cmp::PartialOrd, Ord)] struct N;\n#[derive(Eq)]\n#[derive(PartialEq)]\nstruct M<T>(T);\n", None, None),
+        ("#[cfg_attr(all(), derive(PartialEq))]\n#[derive(Eq)]\nstruct N;\n", None, None),
+        ("#[derive(Eq)] enum N { A }\ntype A = N;\nimpl PartialEq for A { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(Clone, Copy)] union U { a: u8, b: u16 }\n#[derive(Copy)] union V { a: u8 }\nimpl Clone for V { fn clone(&self) -> Self { *self } }\n", None, None),
+        ("#[derive(Clone)] struct I<T>(T);\n#[derive(Clone)] struct O<T>(Box<I<T>>, Vec<I<T>>, Option<I<T>>, [I<T>; 2], (I<T>,));\n#[derive(Debug)] struct Q<T>(std::marker::PhantomData<T>);\n#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)] struct R<T>(I2<T>);\n#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)] struct I2<T>(T);\n", None, None),
+        ("#[derive(Copy)] struct D<T>(T);\nimpl<T: Clone> Clone for D<T> { fn clone(&self) -> Self { D(self.0.clone()) } }\n#[derive(Copy)] struct E<T>(T);\nimpl<T> Clone for E<T> where T: Copy { fn clone(&self) -> Self { *self } }\n#[derive(Eq)] struct G<T: Clone>(T);\nimpl<T: Clone + PartialEq> PartialEq for G<T> { fn eq(&self, _: &Self) -> bool { true } }\n#[derive(Eq)] struct H<T>(T) where T: Copy;\nimpl<T: Copy> PartialEq for H<T> { fn eq(&self, _: &Self) -> bool { true } }\n", None, None),
+        ("#[derive(Clone)]\nstruct S<T>(T);\nstruct N;\nimpl Clone for S<N> { fn clone(&self) -> Self { loop {} } }\n#[derive(Debug)]\nstruct D;\nimpl Clone for D { fn clone(&self) -> Self { D } }\n#[derive(Clone, PartialEq)]\nstruct P;\nimpl PartialEq<u8> for P { fn eq(&self, _: &u8) -> bool { true } }\n", None, None),
+    ]);
+}

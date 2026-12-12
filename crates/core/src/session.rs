@@ -4383,6 +4383,7 @@ impl Session {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 let Ok(st) = prog.resolve_g(st, &gn) else { continue };
                 let rigid: Vec<Ty> = sm.impl_generics.iter().enumerate().map(|(k, (g, bs))| Ty::Struct(prog.placeholder(u32::MAX - ii as u32, k as u32, g, bs))).collect();
+                let written = v;
                 let (st, v) = (prog.subst(st, &rigid), prog.subst(v, &rigid));
                 let parameters = prog.trait_parameters(&tr);
                 let declaration = if parameters.is_empty() {
@@ -4413,6 +4414,10 @@ impl Session {
                     vec![]
                 };
                 for b in &bounds {
+                    if let Some(callable) = uncallable_definition(&prog, sm, written, b) {
+                        let tn = crate::traits::display_ty(&prog, v);
+                        return Err(format!("{}:1: expected an `{callable}` closure, found `{tn}` (E0277)", line()));
+                    }
                     if matches!(b.as_str(), "Send" | "Sync") && !auto_predicates.is_empty()
                         && prog.tdb.holds_auto_with(&prog, v, b, &auto_predicates) == crate::traits::Ans::Yes
                     {
@@ -4472,7 +4477,7 @@ impl Session {
         }
         // (a derive whose field has not the trait: `#[derive(Hash)] struct S { x: Error }`)
         if !prog.derived.is_empty() {
-            if let Some(e) = derive_field_error(&prog, &src, &items[..user]) {
+            if let Some(e) = derive_field_error(&prog, &src, &items[..user], &sums[..user]) {
                 return Err(e);
             }
         }
@@ -4609,6 +4614,32 @@ fn impl_auto_predicates(prog: &Program, summary: &Summary, names: &[&str], rigid
         }
         Some((subject, bounds))
     }).collect()
+}
+
+/// A callable bound (`type F<'a>: Fn() -> u32`) that an impl's definition of the associated type cannot meet, as
+/// rustc names it (`Fn()`): a definition that is one of the impl's type parameters (`impl<T> Fun for T { type F<'a> =
+/// Self; }`) none of whose bounds can make it callable (only std's non-callable traits, none of the program's, which
+/// may have a callable supertrait), or a scalar. The trait solver leaves callable goals of placeholders open
+fn uncallable_definition(prog: &Program, summary: &Summary, written: Ty, bound: &str) -> Option<String> {
+    crate::ast_summary::parse_fn_bound(bound)?;
+    let callable = |b: &str| {
+        let b = b.trim_start_matches("for<").trim_start();
+        ["Fn", "FnMut", "FnOnce", "AsyncFn", "AsyncFnMut", "AsyncFnOnce"].iter().any(|k| b.starts_with(k))
+    };
+    let unmet = match written {
+        Ty::Param(k) => summary.impl_generics.get(k as usize).is_some_and(|(_, bounds)| {
+            bounds.iter().all(|b| {
+                let name = b.split('<').next().unwrap_or(b).trim();
+                !callable(b) && !prog.user_traits.contains(name.rsplit("::").next().unwrap_or(name))
+            })
+        }) && !summary.assoc_bounds.iter().any(|(_, _, bs)| bs.first().is_some_and(|b| b == "#hdr")),
+        t => t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str),
+    };
+    if !unmet {
+        return None;
+    }
+    let shown = bound.split("->").next().unwrap_or(bound).split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(shown.replace(" (", "(").replace("( ", "(").replace(" )", ")").replace(" ,", ","))
 }
 
 fn has_hole_ty(t: Ty) -> bool {
@@ -24984,7 +25015,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
 /// A derive of the program's whose field does not have the derived trait: `line:col: ..` of the first such field
 /// (`#[derive(Hash)] struct S { x: Error }`, `#[derive(Eq)]` of an f64).
 /// Follow built-in containers whose implementation requires the trait of their contents.
-fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
+fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
     fn float_in(p: &Program, t: Ty, depth: u32) -> Option<&'static str> {
         match t {
             Ty::F32 => Some("f32"),
@@ -24998,7 +25029,7 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
             _ => None,
         }
     }
-    fn missing_in_field(p: &Program, t: Ty, tr: &str, user: usize, depth: u32) -> Option<Ty> {
+    fn missing_in_field(p: &Program, t: Ty, tr: &str, user: usize, cmp: &[CmpImpl], depth: u32) -> Option<Ty> {
         if depth > 8 {
             return None;
         }
@@ -25009,10 +25040,15 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                     let builtin = p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from);
                     let name = crate::prelude::unrenamed(&p.structs[base as usize].name);
                     if p.is_tuple(base) || tr != "Default" && builtin && matches!(name, "Option" | "Vec" | "Result") {
-                        return def.args.iter().find_map(|&arg| missing_in_field(p, arg, tr, user, depth + 1));
+                        return def.args.iter().find_map(|&arg| missing_in_field(p, arg, tr, user, cmp, depth + 1));
                     }
                     if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") && p.is_prelude_rc(base) {
-                        return missing_in_field(p, *def.args.first()?, tr, user, depth + 1);
+                        return missing_in_field(p, *def.args.first()?, tr, user, cmp, depth + 1);
+                    }
+                    // (an instance of a generic type of the program's, `I<u16>` with only `impl Clone for I<u8>`)
+                    // (not one an impl's bound on an argument rules out, which rustc words by the bound)
+                    if !p.has_param(t) {
+                        return unmet_in_instance(p, t, tr, user, cmp, &|_, _| None).filter(|(_, bound)| bound.is_none()).map(|(ty, _)| ty);
                     }
                 } else if def.placeholder.is_none() && !p.is_tuple(s)
                     && p.struct_item.get(s as usize).is_some_and(|&item| (item as usize) < user)
@@ -25022,13 +25058,15 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                 }
                 None
             }
-            Ty::Array(element, _) if tr != "Default" => missing_in_field(p, *element, tr, user, depth + 1),
+            Ty::Array(element, _) if tr != "Default" => missing_in_field(p, *element, tr, user, cmp, depth + 1),
             Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
                 && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
                 && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some(t),
             _ => None,
         }
     }
+    let cmp = cmp_impls(prog, sums);
+    let manual = manual_impls(prog, sums);
     let mut ds: Vec<(u32, &Vec<String>)> = prog.derived.iter().map(|(&sid, d)| (sid, d)).collect();
     ds.sort_by_key(|&(sid, _)| prog.struct_item.get(sid as usize).copied().unwrap_or(u32::MAX));
     for (sid, derives) in ds {
@@ -25040,8 +25078,16 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
         let packed_read = prog.packed.contains_key(&sd.name) && derives.iter().any(|name| {
             matches!(name.as_str(), "Clone" | "Debug" | "Hash" | "PartialEq" | "PartialOrd" | "Ord")
         });
-        let clone_without_where = derives.iter().any(|name| name == "Clone")
-            && !it.idents.iter().any(|&(start, end)| &src[start as usize..end as usize] == "where");
+        let has_where = it.idents.iter().any(|&(start, end)| &src[start as usize..end as usize] == "where");
+        let clone_without_where = !has_where && derives.iter().any(|name| name == "Clone");
+        let text = || blank_comments(src.get(it.start..it.end).unwrap_or(""));
+        // (E0119: a derive twice, or a derive and an impl of the program's for every instance; the text is read only
+        // when the derive list has one)
+        if derives.iter().enumerate().any(|(k, d)| derives[..k].contains(d) || manual.contains(&(sid, d.as_str())))
+            && let Some((l, c, msg)) = derive_conflict(prog, sid, &text(), &manual)
+        {
+            return Some(format!("{}:{}: {msg}", it.line + l, c + 1));
+        }
         let mut bad: Option<(usize, usize, String)> = None;
         'fields: for (vi, fs) in fields.iter().enumerate() {
             for (fi, (_, ft, _)) in fs.iter().enumerate() {
@@ -25066,13 +25112,21 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                     break 'fields;
                 }
                 if symbolic {
+                    // (a field of an instance of a generic type of the program's with the derive's parameters, `I<T>`:
+                    // the derive's impl has `T: Clone` and the declared bounds of T, which an impl of I must meet)
+                    if !has_where
+                        && let Some(m) = derived_param_field(prog, sid, sums.get(ii as usize), *ft, derives, items.len(), &cmp)
+                    {
+                        bad = Some((vi, fi, m));
+                        break 'fields;
+                    }
                     continue;
                 }
                 for d in derives {
                     let d = d.as_str();
                     let float = if matches!(d, "Eq" | "Ord" | "Hash") { float_in(prog, *ft, 0) } else { None };
                     let field = (matches!(d, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Debug") || d == "Default" && !sd.is_enum)
-                        .then(|| missing_in_field(prog, *ft, d, items.len(), 0)).flatten();
+                        .then(|| missing_in_field(prog, *ft, d, items.len(), &cmp, 0)).flatten();
                     if let Some(n) = float.map(str::to_string).or_else(|| {
                         field.map(|field| {
                             let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { field };
@@ -25092,12 +25146,301 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
                 }
             }
         }
-        let Some((vi, fi, msg)) = bad else { continue };
-        let text = blank_comments(src.get(it.start..it.end).unwrap_or(""));
-        let (l, c) = field_pos(&text, sd.is_enum, vi, fi).unwrap_or((0, 0));
+        let Some((vi, fi, msg)) = bad else {
+            // (a derive's supertrait: `#[derive(Eq)]` needs PartialEq)
+            if !has_where && let Some(msg) = derive_supertrait_error(prog, sid, sums.get(ii as usize), derives, &cmp) {
+                let (l, c) = name_pos(&text(), sd.is_enum).unwrap_or((0, 0));
+                return Some(format!("{}:{}: {msg}", it.line + l, c + 1));
+            }
+            continue;
+        };
+        let (l, c) = field_pos(&text(), sd.is_enum, vi, fi).unwrap_or((0, 0));
         return Some(format!("{}:{}: {msg}", it.line + l, c + 1));
     }
     None
+}
+
+/// The std traits a derive's parameters are known to have or not by their bounds: those derives add and their
+/// supertraits, and the markers. A bound of another trait (one of the program's, which may have any supertrait) leaves
+/// the parameter's traits unknown
+const DERIVE_KNOWN: [&str; 14] =
+    ["Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Debug", "Default", "Display", "Send", "Sync", "Sized", "Unpin"];
+
+/// An instance t of a generic type of the program's (`I<T>`, `I<u16>`) that has not trait tr (a derivable std trait):
+/// the type that lacks one, t itself where no impl of tr for its type (nor a derive of tr on it) is for t, or an
+/// argument of t where every impl that is for t bounds it by a trait it has not (`impl<T: Copy> Clone for I<T>` at
+/// `I<T>`), with that trait. `param(a, tr)` says whether a placeholder a of the derive's parameters has tr (None: not
+/// known, or no such placeholder). None where t has tr or that is not known (unmet_impl)
+fn unmet_in_instance(p: &Program, t: Ty, tr: &str, user: usize, cmp: &[CmpImpl], param: &dyn Fn(Ty, &str) -> Option<bool>) -> Option<(Ty, Option<String>)> {
+    let Ty::Struct(s) = t else { return None };
+    let def = &p.structs[s as usize];
+    let b = def.base?;
+    if p.is_tuple(b) || def.placeholder.is_some() || !p.struct_item.get(b as usize).is_some_and(|&item| (item as usize) < user) {
+        return None;
+    }
+    unmet_impl(p, b, &def.args, tr, cmp, param).map(|(a, bound)| (a.unwrap_or(t), bound))
+}
+
+/// An impl of a comparison with another right-hand side than Self (`impl<U> PartialEq<U> for I<T>`), which Program
+/// keeps apart: (its self type's type, the trait, for a right-hand side that is one of its parameters its self type,
+/// number of parameters and their bounds as impl_selfs has them; None for one the walk does not tell from Self)
+type CmpImpl = (u32, String, Option<(Ty, usize, Vec<(usize, String)>)>);
+
+/// The comparison impls of the program's with another right-hand side (CmpImpl): those for a primitive are for no
+/// Self of the program's
+fn cmp_impls(prog: &Program, sums: &[Summary]) -> Vec<CmpImpl> {
+    let mut out = vec![];
+    for sm in sums {
+        let Some((tr, rhs)) = sm.impl_trait.as_deref().and_then(|t| t.split_once('<')) else { continue };
+        if !matches!(tr, "PartialEq" | "PartialOrd") {
+            continue;
+        }
+        let Some(&sid) = sm.impl_self.as_ref().and_then(|n| prog.struct_index.get(n)) else { continue };
+        let rhs = rhs.strip_suffix('>').unwrap_or(rhs).trim();
+        if matches!(rhs, "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "bool" | "char" | "str" | "()") {
+            continue;
+        }
+        let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+        let imp = gn.contains(&rhs).then(|| {
+            let st = sm.impl_self_ty.as_ref().and_then(|t| prog.resolve_g(t, &gn).ok())?;
+            let bounds = sm.impl_generics.iter().enumerate()
+                .flat_map(|(i, (_, bs))| bs.iter().map(move |b| (i, b.split('<').next().unwrap_or(b).trim().to_string()))).collect();
+            Some((st, gn.len().max(1), bounds))
+        }).flatten();
+        out.push((sid, tr.to_string(), imp));
+    }
+    out
+}
+
+/// Whether the type of the program's b with type arguments args (none for a type without parameters) has not trait tr
+/// (a derivable std trait): Some((None, None)) where no impl of tr for b (nor a derive of tr on it) is for those
+/// arguments, Some((Some(a), Some(bound))) where every impl that is bounds argument a by a trait it has not (`impl<T:
+/// Copy> Clone for I<T>`), as `param(a, bound)` says of a placeholder (None: not known). None where it has tr or that
+/// is not known: an impl its header does not tell (`impl<U> PartialEq<Other> for I<T>`, an impl whose self type is not
+/// read), a bound of a trait the walk does not judge, an argument that is neither a placeholder nor a primitive
+fn unmet_impl(p: &Program, b: u32, args: &[Ty], tr: &str, cmp: &[CmpImpl], param: &dyn Fn(Ty, &str) -> Option<bool>) -> Option<(Option<Ty>, Option<String>)> {
+    let has = |a: Ty, bound: &str| -> Option<bool> {
+        if !DERIVE_KNOWN.contains(&bound) || matches!(bound, "Send" | "Sync" | "Sized" | "Unpin") {
+            return None;
+        }
+        match a {
+            Ty::Struct(s) if p.structs[s as usize].placeholder.is_some() => param(a, bound),
+            a if a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit) => Some(p.implements(a, bound)),
+            _ => None,
+        }
+    };
+    let derived = p.derived.get(&b).is_some_and(|ds| ds.iter().any(|d| d == tr));
+    // (the first bound that an impl for the arguments does not meet: an impl all of whose bounds are met, or may be,
+    // is theirs)
+    let mut unmet: Option<(Option<Ty>, Option<String>)> = None;
+    if derived {
+        match args.iter().find(|&&a| has(a, tr) == Some(false)) {
+            None => return None,
+            Some(&a) => unmet = Some((Some(a), Some(tr.to_string()))),
+        }
+    }
+    let selfs = p.impl_selfs.get(&(b, tr.to_string()));
+    if selfs.is_none() && p.impls.contains(&(b, tr.to_string())) {
+        // (an impl for every instance whose bounds are not kept)
+        return None;
+    }
+    // (and the comparisons for any right-hand side, `impl<U> PartialEq<U> for I<T>`; one for a right-hand side the
+    // walk does not tell from Self leaves it unknown)
+    let mut any_rhs = vec![];
+    for (sid, name, imp) in cmp {
+        if *sid == b && name == tr {
+            any_rhs.push(imp.as_ref()?);
+        }
+    }
+    {
+        for (st, n, bounds) in selfs.into_iter().flatten().chain(any_rhs) {
+            let mut sol = vec![None; *n];
+            let fits = match *st {
+                Ty::Struct(s) if p.structs[s as usize].base == Some(b) => {
+                    let pattern = &p.structs[s as usize].args;
+                    pattern.len() == args.len() && pattern.iter().zip(args).all(|(&x, &y)| p.match_ty(x, y, &mut sol) && p.refs_agree(x, y, 0))
+                }
+                _ => true,
+            };
+            if !fits {
+                continue;
+            }
+            let failing = bounds.iter().find_map(|(i, bound)| {
+                let name = bound.rsplit("::").next().unwrap_or(bound);
+                let a = sol.get(*i).copied().flatten()?;
+                (has(a, name) == Some(false)).then(|| (Some(a), Some(name.to_string())))
+            });
+            match failing {
+                None => return None,
+                Some(f) => unmet = unmet.or(Some(f)),
+            }
+        }
+    }
+    Some(unmet.unwrap_or((None, None)))
+}
+
+/// The traits a derive's parameter j has by its declared bounds (`struct O<T: Copy>`) and the derive's (`d`), and
+/// whether one of them is tr or has it as a supertrait. None where a bound is of a trait DERIVE_KNOWN does not name
+fn derive_param_has(sd: &crate::program::StructDef, summary: Option<&Summary>, j: usize, d: &str, tr: &str) -> Option<bool> {
+    let name = sd.generics.get(j)?;
+    let bounds = summary.and_then(|sm| sm.adt_bounds.iter().find(|(n, _)| n == name)).map_or(&[][..], |(_, bs)| bs.as_slice());
+    let mut held: Vec<&str> = bounds.iter().filter(|b| !b.starts_with('?') && !b.starts_with('\'')).map(|b| {
+        let b = b.split('<').next().unwrap_or(b).trim();
+        Some(b.rsplit("::").next().unwrap_or(b)).filter(|b| DERIVE_KNOWN.contains(b))
+    }).collect::<Option<_>>()?;
+    held.push(d);
+    Some(held.iter().any(|&h| h == tr || match h {
+        "Copy" => tr == "Clone",
+        "Eq" | "PartialOrd" => tr == "PartialEq",
+        "Ord" => matches!(tr, "PartialEq" | "Eq" | "PartialOrd"),
+        _ => false,
+    }))
+}
+
+/// The derive's parameters of the program's type sid as placeholders: an impl's own parameters are `Param`s too
+fn derive_placeholders(prog: &Program, sid: u32) -> Vec<Ty> {
+    let id = u32::MAX - 0x0100_0000 - sid;
+    prog.structs[sid as usize].generics.iter().enumerate().map(|(k, name)| Ty::Struct(prog.placeholder(id, k as u32, name, &[]))).collect()
+}
+
+/// A derive whose trait's supertrait the type has not under the derive's impl (`#[derive(Eq)]` without PartialEq,
+/// `impl<T: Ord> PartialEq for O<T>` under `#[derive(PartialOrd)]`'s `T: PartialOrd`): the error as rustc words it, at
+/// the type's name
+fn derive_supertrait_error(prog: &Program, sid: u32, summary: Option<&Summary>, derives: &[String], cmp: &[CmpImpl]) -> Option<String> {
+    let sd = &prog.structs[sid as usize];
+    let mut placeholders: Option<Vec<Ty>> = None;
+    for d in derives {
+        let sups: &[&str] = match d.as_str() {
+            "Eq" | "PartialOrd" => &["PartialEq"],
+            "Ord" => &["Eq", "PartialOrd"],
+            "Copy" => &["Clone"],
+            _ => continue,
+        };
+        for &sup in sups {
+            if derives.iter().any(|x| x == sup) {
+                continue;
+            }
+            let rigid = placeholders.get_or_insert_with(|| derive_placeholders(prog, sid));
+            let param = |a: Ty, tr: &str| derive_param_has(sd, summary, rigid.iter().position(|&r| r == a)?, d, tr);
+            let Some((arg, bound)) = unmet_impl(prog, sid, rigid, sup, cmp, &param) else { continue };
+            let name = crate::traits::display_name(&sd.name);
+            let ty = if sd.generics.is_empty() { name } else { format!("{name}<{}>", sd.generics.join(", ")) };
+            return Some(match (arg, bound) {
+                (Some(a), Some(b)) => format!("the trait bound `{}: {b}` is not satisfied (E0277)", crate::traits::display_ty(prog, a)),
+                _ if matches!(sup, "PartialEq" | "PartialOrd") => format!("can't compare `{ty}` with `{ty}` (E0277)"),
+                _ => format!("the trait bound `{ty}: {sup}` is not satisfied (E0277)"),
+            });
+        }
+    }
+    None
+}
+
+/// The error of a derive at a field of the derive's parameters (`#[derive(Clone)] struct O<T>(I<T>)`) whose type is an
+/// instance of a generic type of the program's that has not a derived trait under the derive's impl (`impl<T: Clone>
+/// Clone for O<T>`, with the declared bounds of T): as rustc words it, the comparisons by the field's type
+/// (`binary operation `==` cannot be applied to type `I<T>``), the others by what lacks a trait (`I<T>: Clone`, or
+/// `T: Copy` of an impl's bound)
+fn derived_param_field(prog: &Program, sid: u32, summary: Option<&Summary>, ft: Ty, derives: &[String], user: usize, cmp: &[CmpImpl]) -> Option<String> {
+    let sd = &prog.structs[sid as usize];
+    let rigid = derive_placeholders(prog, sid);
+    let ft = prog.subst(ft, &rigid);
+    for d in derives {
+        let d = d.as_str();
+        // (an enum's Default bounds no parameter: only its default variant is built)
+        if !matches!(d, "Clone" | "Debug" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") && !(d == "Default" && !sd.is_enum) {
+            continue;
+        }
+        let param = |a: Ty, tr: &str| derive_param_has(sd, summary, rigid.iter().position(|&r| r == a)?, d, tr);
+        let Some((ty, bound)) = unmet_in_instance(prog, ft, d, user, cmp, &param) else { continue };
+        let shown = |t: Ty| crate::traits::display_ty(prog, t);
+        let field = shown(ft);
+        return Some(match (d, bound) {
+            ("PartialEq", _) => format!("binary operation `==` cannot be applied to type `{field}` (E0369)"),
+            ("PartialOrd", None) => format!("can't compare `{field}` with `{field}` (E0277)"),
+            ("Debug", None) => format!("`{field}` doesn't implement `Debug` (E0277)"),
+            (_, None) => format!("the trait bound `{field}: {d}` is not satisfied (E0277)"),
+            (_, Some(b)) => format!("the trait bound `{}: {b}` is not satisfied (E0277)", shown(ty)),
+        });
+    }
+    None
+}
+
+/// The (type, trait) of the program's impls of a derivable trait for every instance of a type of the program's: a self
+/// type without arguments (`impl Clone for S`), or with distinct parameters of the impl's (`impl<T> Clone for S<T>`)
+fn manual_impls<'a>(prog: &Program, sums: &'a [Summary]) -> FxSet<(u32, &'a str)> {
+    let mut out = FxSet::default();
+    for sm in sums {
+        let Some(tr) = sm.impl_trait.as_deref() else { continue };
+        if !matches!(tr, "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+            continue;
+        }
+        let Some(&sid) = sm.impl_self.as_ref().and_then(|n| prog.struct_index.get(n)) else { continue };
+        let n = prog.structs[sid as usize].generics.len();
+        let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+        let covers_all = match &sm.impl_self_ty {
+            Some(crate::types::TySyn::Named(_)) => n == 0,
+            Some(crate::types::TySyn::App(_, args)) => args.len() == n && args.iter().enumerate().all(|(i, a)| {
+                matches!(a, crate::types::TySyn::Named(g) if gn.contains(&g.as_str()) && !args[..i].iter().any(|b| matches!(b, crate::types::TySyn::Named(h) if h == g)))
+            }),
+            _ => false,
+        };
+        if covers_all {
+            out.insert((sid, tr));
+        }
+    }
+    out
+}
+
+/// E0119 of derives: a trait derived twice for the type (`#[derive(Clone)] #[derive(Clone)]`), or derived and
+/// implemented by an impl of the program's for every instance of it (`impl Clone for S`, `impl<T> Clone for S<T>`,
+/// manual_impls): the line (from the item's first), column and error at the derive's trait (the second of two), as
+/// rustc words it. None where an attribute is a cfg_attr, whose derives the text does not tell
+fn derive_conflict(prog: &Program, sid: u32, text: &str, manual: &FxSet<(u32, &str)>) -> Option<(usize, usize, String)> {
+    let sd = &prog.structs[sid as usize];
+    let ty = crate::traits::display_name(&sd.name);
+    let ty = if sd.generics.is_empty() { ty } else { format!("{ty}<{}>", vec!["_"; sd.generics.len()].join(", ")) };
+    let mut seen: Vec<&str> = vec![];
+    let mut from = text.len() - text.trim_start().len();
+    while text[from..].starts_with("#[") {
+        let end = (from + 2 + attr_end(&text[from + 2..])).min(text.len());
+        let body = text[from + 2..end].strip_suffix(']').unwrap_or(&text[from + 2..end]).trim();
+        if body.starts_with("cfg_attr") {
+            return None;
+        }
+        if let Some(list) = body.strip_prefix("derive").map(str::trim_start).and_then(|r| r.strip_prefix('(')).and_then(|r| r.strip_suffix(')')) {
+            for entry in attr_entries(list) {
+                let name = entry.rsplit("::").next().unwrap_or(entry).trim();
+                if !matches!(name, "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+                    continue;
+                }
+                if seen.contains(&name) || manual.contains(&(sid, name)) {
+                    let at = entry.as_ptr().addr() - text.as_ptr().addr();
+                    let l = text[..at].matches('\n').count();
+                    let c = at - text[..at].rfind('\n').map_or(0, |k| k + 1);
+                    return Some((l, c, format!("conflicting implementations of trait `{name}` for type `{ty}` (E0119)")));
+                }
+                seen.push(name);
+            }
+        }
+        from = end;
+        from += text[from..].len() - text[from..].trim_start().len();
+    }
+    None
+}
+
+/// The line (from the item's first) and column of the name of a struct's or enum's text, comments blanked
+fn name_pos(text: &str, is_enum: bool) -> Option<(usize, usize)> {
+    let kws: &[&str] = if is_enum { &["enum "] } else { &["struct ", "union "] };
+    let mut from = text.len() - text.trim_start().len();
+    while text[from..].starts_with("#[") {
+        from += 2 + attr_end(&text[from + 2..]);
+        from += text[from.min(text.len())..].len() - text[from.min(text.len())..].trim_start().len();
+        from = from.min(text.len());
+    }
+    let mut i = kws.iter().filter_map(|kw| text[from..].find(kw).map(|k| from + k + kw.len())).min()?;
+    i += text[i..].len() - text[i..].trim_start().len();
+    let l = text[..i].matches('\n').count();
+    Some((l, i - text[..i].rfind('\n').map_or(0, |k| k + 1)))
 }
 
 /// The line (from the item's first) and column of field fi of variant vi (of the struct's fields when not an enum)
