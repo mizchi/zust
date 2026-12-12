@@ -11,7 +11,7 @@ impl PanicInfo {
 
 unsafe extern "C" {
     #[link_name = "pthread_once"]
-    fn __exr_panic_pthread_once(once: *mut i32, init: fn()) -> i32;
+    fn __exr_panic_pthread_once(once: *mut i32, init: extern "C" fn()) -> i32;
 }
 
 static mut __EXR_PANIC_CALLER_ONCE: i32 = 0;
