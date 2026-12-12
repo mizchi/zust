@@ -5515,6 +5515,12 @@ pub struct Range<T> {
     pub end: T,
 }
 
+impl<T: Default> Default for Range<T> {
+    fn default() -> Range<T> {
+        Range { start: T::default(), end: T::default() }
+    }
+}
+
 impl<T: Copy + Ord> Iterator for Range<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
