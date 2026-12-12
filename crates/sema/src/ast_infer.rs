@@ -103,6 +103,9 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "checked_sub"
             | "checked_mul"
             | "checked_div"
+            | "unchecked_add"
+            | "unchecked_sub"
+            | "unchecked_mul"
             | "ilog2"
             | "ilog10"
             | "checked_ilog10"
@@ -4388,6 +4391,16 @@ impl Inf<'_> {
             self.unify(value, ty);
             return self.known(output);
         }
+        if let Expr::Path(None, path) = f
+            && let Some((input, _, _)) = self.prog.unchecked_integer_path(path)
+        {
+            let ty = self.known(input);
+            for arg in args {
+                let value = self.expr(arg);
+                self.unify(value, ty);
+            }
+            return ty;
+        }
         // (`Self::from(block_size)` in an impl for a number, and `T::from(byte)` in a generic fn whose T is a number
         // here, are that number's `from`: cipher's `impl SeekNum for i32 { .. let bs = Self::from(block_size); .. }` and
         // cmov's `fn word_to_slice<T: From<u8> + ..>` (`*o |= T::from(byte) << (i * 8)`), beside the prelude's
@@ -7110,7 +7123,8 @@ impl Inf<'_> {
                 }
                 rv
             }
-            "rem_euclid" | "div_euclid" | "next_multiple_of" | "div_ceil" | "wrapping_div_euclid" | "wrapping_rem_euclid" => {
+            "rem_euclid" | "div_euclid" | "next_multiple_of" | "div_ceil" | "wrapping_div_euclid" | "wrapping_rem_euclid"
+            | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
                 for a in avs {
                     self.unify(a, rv);
                 }

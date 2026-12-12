@@ -8588,6 +8588,26 @@ fn comment_only_asm_checks_unsafety_and_inout_places() {
 }
 
 #[test]
+fn unchecked_integer_arithmetic_checks_calls_and_const_overflow() {
+    for (source, code) in [
+        ("fn main() { let _ = 1u8.unchecked_add(1); }", "E0133"),
+        ("fn main() { let _ = u8::unchecked_add(1, 1); }", "E0133"),
+        ("fn main() { let _ = core::primitive::u8::unchecked_add(1, 1); }", "E0133"),
+        ("const VALUE: u8 = 1u8.unchecked_add(1); fn main() {}", "E0133"),
+        ("const VALUE: u8 = u8::unchecked_add(1, 1); fn main() {}", "E0133"),
+        ("const VALUE: i8 = unsafe { i8::MAX.unchecked_add(1) }; fn main() {}", "E0080"),
+        ("const VALUE: u128 = unsafe { u128::unchecked_mul(u128::MAX, 2) }; fn main() {}", "E0080"),
+        ("fn main() { unsafe { 1u8.unchecked_mul(); } }", "E0061"),
+        ("fn main() { unsafe { u8::unchecked_sub(1); } }", "E0061"),
+        ("fn main() { unsafe { 1u8.unchecked_mul::<u8>(2); } }", "E0107"),
+        ("fn main() { unsafe { u8::unchecked_sub::<u8>(1, 1); } }", "E0107"),
+    ] {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.msg.contains(code)), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn unchecked_slice_split_checks_unsafety_on_each_receiver_path() {
     for source in [
         "fn main() { let x = [1, 2]; let _ = x.split_at_unchecked(1); }",

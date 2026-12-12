@@ -1666,8 +1666,21 @@ impl Cx<'_> {
         Ok(self.b.ins().select(neg, adj, q))
     }
 
+    pub(crate) fn unchecked_integer_rhs(&mut self, left: Value, rhs: &Expr, ty: Ty, op: &str, pos: Sp) -> R<V> {
+        let (right, right_ty) = self.expr(rhs, Some(ty))?;
+        let Some(right) = right else { return Ok((None, Ty::Never)) };
+        self.same(pos, right_ty, ty)?;
+        let result = match op {
+            "+" => self.b.ins().iadd(left, right),
+            "-" => self.b.ins().isub(left, right),
+            "*" => self.b.ins().imul(left, right),
+            _ => unreachable!(),
+        };
+        Ok((Some(result), ty))
+    }
+
     pub(crate) fn int_method(&mut self, mc: &Expr, t: Ty) -> R<Option<V>> {
-        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
+        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let name = mc_name.as_str();
         if matches!(name, "make_ascii_uppercase" | "make_ascii_lowercase") {
@@ -1744,13 +1757,17 @@ impl Cx<'_> {
         if matches!(name, "is_multiple_of" | "saturating_add_signed") && args.len() != 1 {
             return err(SP, format!("expected 1 argument, found {}", args.len()));
         }
-        if matches!(name, "checked_add_unsigned" | "checked_sub_unsigned") {
+        let unchecked = crate::program::unchecked_integer_operator(name);
+        if unchecked.is_some() || matches!(name, "checked_add_unsigned" | "checked_sub_unsigned") {
             if !mc_tf.is_empty() {
                 return err(expr_start(mc), format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
             }
             if args.len() != 1 {
                 return err(expr_start(mc), format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
             }
+        }
+        if unchecked.is_some() {
+            self.check_unsafe_op(name, span.at)?;
         }
         // (a `try_into`'s target left by the use around it, `usize::try_from(x)` / `x.try_into().unwrap()`, is this
         // call's: taken before the receiver is lowered, which may hold a `try_into` of its own (a call inlined there,
@@ -1769,6 +1786,9 @@ impl Cx<'_> {
         while let Ty::Ref(_, i) = at {
             a = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), a, 0);
             at = *i;
+        }
+        if let Some(op) = unchecked {
+            return self.unchecked_integer_rhs(a, args[0], t, op, span.at).map(Some);
         }
         let ct = clif_ty(t).unwrap();
         let s = t.signed();
@@ -2599,6 +2619,7 @@ impl Cx<'_> {
 /// The integer methods int_method builds in (std's inherent ones: before a trait's method of the name, by path too)
 pub(crate) const INT_BUILTINS: &[&str] = &[
     "cast_signed", "cast_unsigned", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_neg", "checked_add", "checked_sub", "checked_mul",
+    "unchecked_add", "unchecked_sub", "unchecked_mul",
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "is_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed", "saturating_add_signed",
