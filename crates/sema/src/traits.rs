@@ -2052,7 +2052,11 @@ impl TraitDb {
             if let Some(head) = clause.self_ty.and_then(|ty| head(p, ty)) && head != Head::Struct(base) {
                 continue;
             }
-            let arguments = clause.args.as_ref()?;
+            let written = clause.args.as_deref()?;
+            // (an impl that leaves defaulted trait arguments out, `impl Tr<u32> for S` of
+            // `trait Tr<A, B = u8>`, is compared with them filled in)
+            let defaulted = clause.self_ty.and_then(|subject| cx.defaulted_impl_args(name, subject, written, args.len()));
+            let arguments = defaulted.as_deref().unwrap_or(written);
             if args.len() != arguments.len() {
                 return None;
             }

@@ -658,6 +658,25 @@ fn const_unit_arguments_require_a_matching_trait_instance() {
     let ambiguous = format!("{source}\nimpl MultipleOf<Tick, i64> for Window<5> {{ const VALUE: i64 = 5; }}");
     let errors = check(&ambiguous);
     assert!(!errors.is_empty(), "ambiguous const arguments should require a type annotation");
+
+    // An impl that leaves a defaulted trait argument out does not stop the search.
+    let defaulted = r#"
+#[derive(Clone, Copy)]
+struct Tick;
+#[derive(Clone, Copy)]
+struct Window<const N: u128 = 1>;
+trait MultipleOf<Unit, Output = u32> { const VALUE: Output; }
+impl MultipleOf<Tick> for Window<3> { const VALUE: u32 = 3; }
+impl MultipleOf<Tick, u16> for Window<2> { const VALUE: u16 = 2; }
+fn scale<Output, Larger: MultipleOf<Tick, Output> + Copy>(_: Larger) -> Output { Larger::VALUE }
+fn main() {
+    let narrow: u16 = scale(Window);
+    let wide: u32 = scale(Window);
+    assert_eq!((narrow, wide), (2, 3));
+}
+"#;
+    let errors = check(defaulted);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
