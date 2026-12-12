@@ -2011,6 +2011,11 @@ impl Cx<'_> {
                 Err(e) => return Err(self.at(msp.at, e)),
             }
         }
+        if self.user_code && let Some(&first) = self.prog.blanket.get(method)
+            && let Some((id, derefs, autoref)) = self.dyn_blanket_receiver(recv, method, first, msp.at)?
+        {
+            return self.ref_impl_call(recv, id, derefs, autoref, gargs, margs, expected, msp);
+        }
         if method == "fmt" && margs.len() == 1 && gargs.is_empty() {
             if let Some(r) = self.fmt_method(recv, &margs[0], expected, msp.at)? {
                 return Ok(r);
@@ -12769,6 +12774,82 @@ impl Cx<'_> {
         self.prog.ref_impl_fn(cs, method, st)
     }
 
+    /// Probe a blanket extension on a trait object or one of the sized pointers to it.
+    /// Calls with a vtable slot or a method declared for the object use the dynamic dispatch path.
+    #[cold]
+    fn dyn_blanket_receiver(&self, recv: &Expr, method: &str, first: u32, pos: Sp) -> R<Option<(u32, usize, Option<bool>)>> {
+        let Some(mut receiver) = self.peek(recv) else { return Ok(None) };
+        let pointee = |ty| match ty {
+            Ty::Ref(_, inner) | Ty::Box(inner) => Some(*inner),
+            _ => None,
+        };
+        let mut object = receiver;
+        while let Some(inner) = pointee(object) {
+            object = inner;
+        }
+        let Ty::Dyn(text) = object else { return Ok(None) };
+        let prog = self.prog;
+        let first_trait = crate::types::dyn_autos(text).0.split(['<', '(']).next().unwrap_or("").trim();
+        let named = self.explicit_trait.as_ref().filter(|(name, _)| name == method).map(|(_, tr)| tr.as_str());
+        let matching = |id: u32| {
+            let sig = &prog.sigs[id as usize];
+            sig.has_self && prog.names[id as usize].rsplit("::").next() == Some(method)
+                && named.is_none_or(|tr| sig.trait_of.as_deref() == Some(tr))
+        };
+        let short = first_trait.rsplit("::").next().unwrap_or(first_trait);
+        if prog.dyn_methods(first_trait).into_iter().any(matching)
+            || prog.index.contains_key(&format!("__dyn_{short}::{method}"))
+            || prog.boxed_dyn_iterator_method(receiver, method).is_some()
+            || prog.dyn_impl_traits(text).into_iter().any(|tr| {
+                prog.traits.get(tr).is_some_and(|ids| ids.iter().copied().any(matching))
+            })
+        {
+            return Ok(None);
+        }
+        let candidates = prog.blanket_all.get(method).map_or(std::slice::from_ref(&first), Vec::as_slice);
+        let visible = self.traits_in_scope();
+        let mut derefs = 0;
+        loop {
+            let mut best = None;
+            let mut rank = 3;
+            let mut ambiguous = false;
+            for &id in candidates {
+                let sig = &prog.sigs[id as usize];
+                let Some(Ty::Ref(mutable, Ty::Param(_))) = sig.params.first() else { continue };
+                let Some(owner) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { continue };
+                let tr = owner.split('<').next().unwrap_or(owner).trim();
+                if !named.map_or_else(
+                    || prog.associated_trait_in_scope(tr) && visible.is_none_or(|scope| scope.iter().any(|name| name == tr)),
+                    |name| tr == name,
+                ) {
+                    continue;
+                }
+                let applies = |ty| {
+                    prog.tdb.select_by_self(prog, ty, tr).is_some_and(|(clause, _)| matches!(clause.self_ty, Some(Ty::Param(_))))
+                        && prog.impl_bounds_hold(id, ty)
+                };
+                let (step, autoref) = match receiver {
+                    Ty::Ref(by_mut, inner) if by_mut == *mutable && applies(*inner) => (0, None),
+                    _ if applies(receiver) => (1 + u8::from(*mutable), Some(*mutable)),
+                    _ => continue,
+                };
+                if step < rank {
+                    best = Some((id, derefs, autoref));
+                    rank = step;
+                    ambiguous = false;
+                } else if step == rank {
+                    ambiguous = true;
+                }
+            }
+            if ambiguous {
+                return err(pos, "multiple applicable items in scope (E0034)");
+            }
+            let Some(inner) = pointee(receiver).filter(|_| best.is_none()) else { return Ok(best) };
+            receiver = inner;
+            derefs += 1;
+        }
+    }
+
     /// #144: the method of an impl for references to a type parameter (`impl<T: B> Tr for &T`, Program::ref_dispatch)
     /// that rustc's probe takes for `recv.m(..)`: (the fn: the impl's, or the trait's default it leaves out; the derefs
     /// of the receiver; the autoref then taken, `&mut` or `&`). None where the probe takes another method, which the
@@ -12895,7 +12976,7 @@ impl Cx<'_> {
         let mut tys = vec![];
         for _ in 0..derefs {
             t = match t {
-                Some(Ty::Ref(_, i)) => Some(*i),
+                Some(Ty::Ref(_, i) | Ty::Box(i)) => Some(*i),
                 _ => None,
             };
             d = Expr::Unary("*".into(), Box::new(paren(d)), Default::default());
