@@ -10129,7 +10129,7 @@ impl Ipv4Addr {
     pub fn is_loopback(&self) -> bool {
         self.o[0] == 127
     }
-    pub fn is_unspecified(&self) -> bool {
+    pub const fn is_unspecified(&self) -> bool {
         self.o[0] == 0 && self.o[1] == 0 && self.o[2] == 0 && self.o[3] == 0
     }
     pub fn to_bits(&self) -> u32 {
@@ -10239,8 +10239,15 @@ impl Ipv6Addr {
     pub fn is_loopback(&self) -> bool {
         *self == Ipv6Addr::LOCALHOST
     }
-    pub fn is_unspecified(&self) -> bool {
-        *self == Ipv6Addr::UNSPECIFIED
+    pub const fn is_unspecified(&self) -> bool {
+        let mut index = 0;
+        while index < 16 {
+            if self.o[index] != 0 {
+                return false;
+            }
+            index += 1;
+        }
+        true
     }
     /// The address of the big-endian u128
     pub const fn from_bits(bits: u128) -> Ipv6Addr {
@@ -10464,6 +10471,12 @@ impl FromStr for Ipv6Addr {
 }
 
 impl IpAddr {
+    pub const fn is_unspecified(&self) -> bool {
+        match self {
+            IpAddr::V4(addr) => addr.is_unspecified(),
+            IpAddr::V6(addr) => addr.is_unspecified(),
+        }
+    }
     pub fn is_ipv4(&self) -> bool {
         match self {
             IpAddr::V4(_) => true,
