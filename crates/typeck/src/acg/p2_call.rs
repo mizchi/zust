@@ -896,11 +896,12 @@ impl Cx<'_> {
         // (only arguments the call knows: not one left to inference, `let [] = Gen::gen(x)`'s `[_; 0]`)
         self.prog.impl_fn_targs.get(&i).is_some_and(|ia| {
             args.len() > ia.len() && ia.iter().zip(&args[1..]).any(|(&a, &b)| a != b && !self.prog.has_param(b) && !has_hole(self.prog, b))
-        }) || args.len() > 1 && self.prog.generic_impl_fn_targs.get(&i).is_some_and(|patterns| {
-            args.get(1..1 + patterns.len()).is_some_and(|actual| {
-                !self.generic_impl_targs_match(i, args[0], patterns, actual)
+        }) || args.len() > 1 && !self.prog.generic_impl_fn_targs.is_empty()
+            && self.prog.generic_impl_fn_targs.get(&i).is_some_and(|patterns| {
+                args.get(1..1 + patterns.len()).is_some_and(|actual| {
+                    !self.generic_impl_targs_match(i, args[0], patterns, actual)
+                })
             })
-        })
     }
 
     pub(crate) fn generic_impl_targs_match(&self, id: u32, receiver: Ty, patterns: &[Ty], actual: &[Ty]) -> bool {
@@ -8593,16 +8594,18 @@ impl Cx<'_> {
                     None => {
                         let own_from = tr0.and_then(|tr| self.prog.trait_ngen.get(tr).copied()).unwrap_or(1).min(args.len());
                         let method_start = s2.len().saturating_sub(args.len() - own_from);
-                        if let Some(patterns) = self.prog.generic_impl_fn_targs.get(&imp) {
-                            if !self.bind_impl_targs(patterns, &args[1..own_from], &mut s2) {
-                                return err(span, "selected trait implementation does not match its trait arguments (E0277)");
-                            }
-                        } else if !self.prog.impl_fn_targs.contains_key(&imp) {
-                            // Preserve inference from trait arguments for slots belonging to the impl header.
-                            let impl_start = s2.len().saturating_sub(args.len() - 1);
-                            for (slot, &arg) in s2[impl_start..method_start].iter_mut().zip(&args[1..own_from]) {
-                                if slot.is_none() {
-                                    *slot = Some(arg);
+                        if s2[..method_start].contains(&None) {
+                            if let Some(patterns) = self.prog.generic_impl_fn_targs.get(&imp) {
+                                if !self.bind_impl_targs(patterns, &args[1..own_from], &mut s2) {
+                                    return err(span, "selected trait implementation does not match its trait arguments (E0277)");
+                                }
+                            } else if !self.prog.impl_fn_targs.contains_key(&imp) {
+                                // Preserve inference from trait arguments for slots belonging to the impl header.
+                                let impl_start = s2.len().saturating_sub(args.len() - 1);
+                                for (slot, &arg) in s2[impl_start..method_start].iter_mut().zip(&args[1..own_from]) {
+                                    if slot.is_none() {
+                                        *slot = Some(arg);
+                                    }
                                 }
                             }
                         }
