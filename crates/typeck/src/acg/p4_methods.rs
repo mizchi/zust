@@ -1249,6 +1249,17 @@ impl Cx<'_> {
                 if let Some(r) = result? {
                     return Ok(Some(r));
                 }
+                // Path and OS string views share the representation of str, and the prelude provides their methods.
+                if self.explicit_trait.is_none()
+                    && let Some(id) = self.trait_candidate_where(&format!("str::{mc_name}"), "__PathExt", |id| {
+                        self.prog.is_inherent_standin(id) && self.prog.sigs[id as usize].params.len() == mc_args.len() + 1
+                    })
+                {
+                    let args: Vec<_> = mc_args.iter().collect();
+                    let tf = (!mc_tf.is_empty()).then_some(mc_tf.as_slice());
+                    let receiver = (fat, Ty::Ref(false, intern(Ty::Str)));
+                    return self.call_fn(id, Some(receiver), &args, tf, None, SP).map(Some);
+                }
                 return err(SP, format!("no method `{mc_name}` on `&str`"));
             }
         }))
