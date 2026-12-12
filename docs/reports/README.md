@@ -246,3 +246,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-12 | [Trait checking, part 138: callable bounds on impls' associated types, the obligations of derives (E0277, E0369), and derives that conflict (E0119)](2026-12-12-03-trait-check-138.md) |
 | 2026-12-12 | [Trait checking, part 139: trait items through a type's path, trait methods as values, and comparison methods of scalars](2026-12-12-04-trait-check-139.md) |
 | 2026-12-12 | [Trait checking, part 140: impls for references beside the type's, default methods of impls for references, and integer literals through impls](2026-12-12-05-trait-check-140.md) |
+| 2026-12-12 | [Trait checking, part 141: values coerced to trait objects, trait objects of the callee's type parameters, and defaults and const arguments of traits](2026-12-12-06-trait-check-141.md) |

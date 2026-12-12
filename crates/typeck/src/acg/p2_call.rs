@@ -8786,6 +8786,15 @@ impl Cx<'_> {
         }
         for (&pt, &at) in sig.params.iter().zip(arg_tys) {
             if !self.prog.match_ty(pt, at, &mut sol) {
+                // (a value coerced to a trait object whose trait's arguments are the callee's parameters, `a(&S(1u8))`
+                // with `fn a<T>(x: &dyn Foo<T>)`: the parameters from the value's impl of the trait)
+                if let (Ty::Ref(_, Ty::Dyn(object)), Ty::Ref(_, x)) | (Ty::Box(Ty::Dyn(object)), Ty::Box(x)) = (pt, at)
+                    && !matches!(x, Ty::Dyn(_))
+                    && self.prog.has_param(pt)
+                    && self.prog.dyn_coerced_args(object, *x, &mut sol)
+                {
+                    continue;
+                }
                 // (a `*mut T` given where the parameter is already known as `*const T`: a closure's parameter that
                 // its type's instance says, `f(cell.get())` with `f: impl FnOnce(*const T) -> R`)
                 if let (Ty::Ptr(true, b), Ty::Ptr(false, a)) = (at, self.prog.partial_subst(pt, &sol)) && a == b {
@@ -10799,14 +10808,19 @@ impl Cx<'_> {
             }
         }
         let regular_dyn = |t| matches!(t, Ty::Ref(_, Ty::Dyn(tr)) if crate::ast_summary::parse_fn_bound(tr).is_none());
+        // (a box of a trait object whose trait's own arguments are the callee's parameters, `Box<dyn Clam<A>>`, with
+        // them marked: its vtable needs them as `&dyn`'s does. One with them only in its bindings (`Box<dyn
+        // Iterator<Item = T>>`) is lowered by the names)
+        let boxed_dyn = |t| matches!(t, Ty::Box(Ty::Dyn(tr)) if crate::ast_summary::parse_fn_bound(tr).is_none()
+            && self.prog.has_param(t) && self.prog.dyn_positional_params(tr));
         // Use independent type information before lowering a trait-object
         // argument, so branches can use the concrete trait object as their
         // common expected type.
         if sol.iter().any(Option::is_none)
-            && sig0.params[skip..].iter().any(|&t| regular_dyn(t) && self.prog.has_param(t))
+            && sig0.params[skip..].iter().any(|&t| regular_dyn(t) && self.prog.has_param(t) || boxed_dyn(t))
         {
             for (a, &pt) in args.iter().zip(&sig0.params[skip..]) {
-                if regular_dyn(pt) || empty_arr(a) || is_unsuffixed_int_lit(a) || is_float_lit(a) || matches!(strip_paren(a), Expr::Closure(..)) {
+                if regular_dyn(pt) || boxed_dyn(pt) || empty_arr(a) || is_unsuffixed_int_lit(a) || is_float_lit(a) || matches!(strip_paren(a), Expr::Closure(..)) {
                     continue;
                 }
                 if let Some(t) = self.peek(a).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) {
@@ -10951,7 +10965,7 @@ impl Cx<'_> {
             let um = self.prog.dyn_unmarked(given);
             // A regular trait object's vtable needs the concrete trait
             // arguments. Later arguments can still determine them.
-            let defer_dyn = um != given && regular_dyn(um);
+            let defer_dyn = um != given && (regular_dyn(um) || boxed_dyn(given));
             if defer_dyn {
                 deferred_dyn.push(i + skip);
             } else if um != given {
@@ -11892,7 +11906,14 @@ impl Cx<'_> {
                     }
                 }
             }
-            self.prog.match_ty(pt, t, &mut sol);
+            // (a value for a deferred trait object, `Box::new(mk(3u8))` for `Box<dyn Clam<A>>`: the parameters its
+            // impl of the trait gives (dyn_coerced_args), before the later arguments are lowered with them)
+            if !self.prog.match_ty(pt, t, &mut sol) && deferred_dyn.last() == Some(&(i + skip))
+                && let (Ty::Ref(_, Ty::Dyn(object)), Ty::Ref(_, x)) | (Ty::Box(Ty::Dyn(object)), Ty::Box(x)) = (self.prog.partial_subst(pt, &sol), t)
+                && !matches!(x, Ty::Dyn(_)) && self.prog.has_param(pt)
+            {
+                self.prog.dyn_coerced_args(object, *x, &mut sol);
+            }
             if let Some(hs) = &mut arg_sol {
                 self.prog.match_ty(pt, t, hs);
             }
@@ -11920,6 +11941,11 @@ impl Cx<'_> {
             let want = self.prog.partial_subst(sig0.params[i], &sol0);
             if let (Ty::Ref(from_mut, inner), Ty::Ref(to_mut, Ty::Dyn(tr))) = (*t, want)
                 && !inner.is_unsized() && !self.prog.has_param(want) && (from_mut || !to_mut)
+            {
+                *v = self.to_dyn(*v, *inner, tr, *sp)?;
+                *t = want;
+            } else if let (Ty::Box(inner), Ty::Box(Ty::Dyn(tr))) = (*t, want)
+                && !inner.is_unsized() && !matches!(inner, Ty::Dyn(_)) && !self.prog.has_param(want)
             {
                 *v = self.to_dyn(*v, *inner, tr, *sp)?;
                 *t = want;
@@ -12196,6 +12222,19 @@ impl Cx<'_> {
             // (a trait object's lifetime arguments the parameter leaves out or writes `'_` (`fn v0(p: &mut dyn P)`
             // with `trait P<'a>`, ttf-parser's colr.rs): fresh lifetimes of the call, any argument's)
             let t = if t != pt && super::elided_dyn_lifetimes_fit(self.prog, pt, t) { pt } else { t };
+            // (a value given for a trait object whose trait's arguments are the callee's parameters, which the value's
+            // impl decided (dyn_coerced_args, `a(&S(1u8))` with `fn a<T>(x: &dyn Foo<T>)`): coerced here, as the
+            // argument was lowered before they were known)
+            let (v, t) = match (t, pt) {
+                (Ty::Ref(_, x), Ty::Ref(_, Ty::Dyn(tr))) | (Ty::Box(x), Ty::Box(Ty::Dyn(tr))) if t != pt
+                    && !matches!((t, pt), (Ty::Ref(false, _), Ty::Ref(true, _)))
+                    && !matches!(x, Ty::Dyn(_)) && !x.is_unsized()
+                    && sig0.params.get(k).is_some_and(|&g| matches!(g, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_))) && self.prog.has_param(g)) =>
+                {
+                    (self.to_dyn(v, *x, tr.as_str(), sp)?, pt)
+                }
+                _ => (v, t),
+            };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }

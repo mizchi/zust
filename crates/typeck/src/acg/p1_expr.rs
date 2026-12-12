@@ -1933,6 +1933,12 @@ impl Cx<'_> {
                 self.dst_hint = None;
                 r
             }
+            // (`&5` where a `&dyn Bar` is expected: the literal's type that type inference chose by the object's bound,
+            // `u8` of the one `impl Bar for u8`, not the object)
+            Expr::Lit(l, _) if matches!(expected, Some(Ty::Dyn(_))) => {
+                let expected = self.peek(e);
+                self.lit(l, expected)
+            }
             Expr::Lit(l, _) => self.lit(l, expected),
             Expr::Paren(p) => {
                 // (what the parenthesized expression is lowered as: `let o = (Some(v));`, `let b = (a);`)
@@ -6092,7 +6098,14 @@ impl Cx<'_> {
         }
         let obj = crate::types::dyn_autos(obj).0;
         let inner = obj.split_once('<').map(|x| x.1.trim_end().strip_suffix('>').unwrap_or(x.1)).unwrap_or("");
-        let oargs = crate::program::written_type_args(inner);
+        let mut oargs = crate::program::written_type_args(inner);
+        // (an object that leaves out arguments with defaults (`dyn Tr` of `trait Tr<A = u8, B = u64>: Sup<B, A>`): the
+        // supertrait's text takes the filled ones, as `dyn Tr<u8, u64>` gives them)
+        let filled: Vec<String>;
+        if oargs.len() < targs.len() && self.prog.has_trait_type_defaults(trn) {
+            filled = targs.iter().map(|&t| self.prog.tn(t)).collect();
+            oargs = filled.iter().map(String::as_str).collect();
+        }
         let Some(sup) = self.prog.super_written(trn, &oargs, &dn) else { return targs.to_vec() };
         let (_, sargs) = self.dyn_trait_args(&sup);
         let n = sup.split_once('<').map(|x| crate::program::written_type_args(x.1.trim_end().strip_suffix('>').unwrap_or(x.1)).len()).unwrap_or(0);
@@ -6102,7 +6115,14 @@ impl Cx<'_> {
     pub(crate) fn dyn_trait_args(&mut self, tr: &str) -> (String, Vec<Ty>) {
         // (the object's trait, not the auto traits it keeps: `Tr<u8> + Send`)
         let tr = crate::types::dyn_autos(tr).0;
-        let Some((n, rest)) = tr.split_once('<') else { return (tr.trim().to_string(), vec![]) };
+        let Some((n, rest)) = tr.split_once('<') else {
+            let n = tr.trim();
+            let mut args = vec![];
+            if self.prog.has_trait_type_defaults(n) && self.prog.fill_trait_type_defaults(n, Ty::Dyn(crate::types::intern_str(tr)), &mut args).is_err() {
+                args.clear();
+            }
+            return (n.to_string(), args);
+        };
         let inner = rest.trim_end().strip_suffix('>').unwrap_or(rest);
         let mut args = vec![];
         // (the arguments split at the commas outside brackets)
@@ -6121,18 +6141,36 @@ impl Cx<'_> {
             cur.push(c);
         }
         parts.push(cur);
+        // (an argument that does not read: not one the object leaves out, whose default would take its place)
+        let mut unread = false;
         for a in &parts {
             let a = a.trim();
             if a.is_empty() || a.contains('=') {
                 continue;
             }
-            if let Ok(Expr::Cast(_, pt)) = crate::parse::parse_expr(&format!("0 as {a}")) {
-                if let Ok(t) = self.parse_ty(&pt) {
-                    args.push(t);
-                }
+            // (a const argument, `dyn Trait<12>` / `dyn Trait<0xC>` / `dyn Trait<{ 12 }>`: the type that stands for its
+            // value, as an impl header's `Trait<12>` is read)
+            let value = a.strip_prefix('{').and_then(|x| x.strip_suffix('}')).unwrap_or(a).trim();
+            if let Some(crate::lit::Lit::Int(i)) = crate::lit::lit(value)
+                && let Some(v) = i.value()
+            {
+                args.push(Ty::const_argument(v));
+                continue;
+            }
+            match crate::parse::parse_expr(&format!("0 as {a}")) {
+                Ok(Expr::Cast(_, pt)) if let Ok(t) = self.parse_ty(&pt) => args.push(t),
+                _ => unread = true,
             }
         }
-        (n.trim().to_string(), args)
+        // (the parameters the object leaves out that have defaults, `dyn Trait` of a `trait Trait<const N: u8 = 12>`)
+        let n = n.trim();
+        if !unread && self.prog.has_trait_type_defaults(n) {
+            let mut filled = args.clone();
+            if self.prog.fill_trait_type_defaults(n, Ty::Dyn(crate::types::intern_str(tr)), &mut filled).is_ok() {
+                args = filled;
+            }
+        }
+        (n.to_string(), args)
     }
 
     /// the associated type bindings of `dyn Tr<A, Out = u32>`: (name, type)
