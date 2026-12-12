@@ -2973,7 +2973,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
-        if sc.has("components") || sc.has("Component") || sc.has("Components") || need.contains("__exr_path_strip_prefix")
+        if sc.has("components") || sc.has("Component") || sc.has("Components") || sc.has("path::Iter") || need.contains("__exr_path_strip_prefix")
             || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
         {
             need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
