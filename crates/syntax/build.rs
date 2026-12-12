@@ -354,6 +354,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "OptIter", "T"] => Some("__optiter_ext"),
         // (`r.start()` / `r.end()` of a RangeInclusive: only for a program that calls them)
         ["impl", "B", "RangeInclusive", "B"] => Some("__rangeincl_bounds"),
+        ["impl", "Idx", "RangeInclusive", "Idx"] => Some("RangeInclusive"),
         // (Enumerate's next_back: only for a program that calls it, not for every `rev()`)
         ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Enumerate", "J"] => Some("__enumerate_back"),
         ["impl", "__FromIter", "for", "Box", ..] | ["impl", "T", "__FromIter", "for", "Box", ..] => Some("__boxed_from_iter"),

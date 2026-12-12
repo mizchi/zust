@@ -5631,6 +5631,12 @@ pub struct RangeInclusive<T> {
     pub done: bool,
 }
 
+impl<Idx> RangeInclusive<Idx> {
+    pub const fn new(start: Idx, end: Idx) -> RangeInclusive<Idx> {
+        RangeInclusive { start, end, done: false }
+    }
+}
+
 impl<T: PartialOrd> RangeInclusive<T> {
     pub fn contains(&self, x: &T) -> bool {
         !self.done && self.start <= *x && *x <= self.end
