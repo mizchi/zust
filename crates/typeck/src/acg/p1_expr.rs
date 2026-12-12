@@ -9069,6 +9069,10 @@ impl Cx<'_> {
                         self.adt_targs = Some(ts);
                     }
                 }
+                let expected = expected.or_else(|| {
+                    let path_cow = Ty::Struct(self.prog.path_cow_constructor(sid)?);
+                    self.peek(c).filter(|&ty| ty == path_cow)
+                });
                 let r = self.variant_value(sid, vi, &args, expected);
                 self.rg_took_call(c);
                 self.rg_written_ctor(c, p);

@@ -4829,7 +4829,18 @@ impl Inf<'_> {
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
                     let expected_type = expected.and_then(|value| self.resolve(value));
-                    let sid = self.prog.specialized_cow_variant(sid, expected_type).unwrap_or(sid);
+                    let sid = self.prog.specialized_cow_variant(sid, expected_type).or_else(|| {
+                        let path_cow = self.prog.path_cow_constructor(sid)?;
+                        if let [argument] = args
+                            && expected_type.is_none_or(|ty| self.prog.has_param(ty))
+                            && self.prog.structs[sid as usize].variants[vi].name == "Borrowed"
+                            && segs.iter().all(|seg| seg.args.is_empty())
+                            && self.path_value(argument)
+                        {
+                            return Some(path_cow);
+                        }
+                        None
+                    }).unwrap_or(sid);
                     // An unannotated collect can produce String or Vec. The Cow's uses decide which field it is.
                     if let [argument] = args
                         && let Expr::MethodCall(_, method, types, values, _) = crate::program::strip_parens(argument)
