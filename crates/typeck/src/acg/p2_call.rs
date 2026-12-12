@@ -1041,7 +1041,7 @@ impl Cx<'_> {
             return Ok(Some(r));
         }
         let base = self.strip_refs(t);
-        if matches!(base, Ty::Dyn(_) | Ty::Param(_) | Ty::Box(_)) || self.prog.has_param(base) {
+        if matches!(base, Ty::Dyn(_) | Ty::Param(_) | Ty::Box(Ty::Dyn(_))) || self.prog.has_param(base) {
             return Ok(None);
         }
         // (a value whose type in the generic body is a type parameter with a Display or Debug bound, `self.0` of
@@ -1138,6 +1138,23 @@ impl Cx<'_> {
                 None => return Ok(None),
             },
         };
+        if let Ty::Box(payload) = base {
+            // The Box impl forwards to the same trait on its contents. A
+            // qualified call also preserves the result of a custom impl.
+            let mut inner = Expr::Unary("*".into(), Box::new(paren(recv.clone())), Default::default());
+            let mut ty = t;
+            while let Ty::Ref(_, next) = ty {
+                inner = Expr::Unary("*".into(), Box::new(paren(inner)), Default::default());
+                ty = *next;
+            }
+            let receiver = Expr::Ref(false, Box::new(paren(inner)));
+            let call = self.keep_expr(mcall(receiver, "fmt", vec![f.clone()]));
+            if let Expr::MethodCall(receiver, ..) = call {
+                self.lets.insert((&**receiver) as *const Expr as usize, Ty::Ref(false, payload));
+            }
+            self.explicit_traits.insert(call as *const Expr as usize, tr);
+            return self.expr(call, expected).map(Some);
+        }
         if let Ty::Struct(sid) = base {
             let own = |s: u32| format!("{}::<{tr}>::fmt", self.prog.structs[s as usize].name);
             if self.prog.index.contains_key(&own(sid)) || self.prog.index.contains_key(&own(self.prog.base_of(sid))) {
