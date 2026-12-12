@@ -10241,8 +10241,8 @@ impl Program {
             // when no surrounding field or initializer supplies an expected type.
             Expr::Call(function, _) if !self.early_record_constructors.is_empty()
                 && let Expr::Path(None, path) = strip_parens(function)
-                && let [_, constructor] = path.segs.as_slice()
-                && !constructor.args.is_empty()
+                && let [owner, constructor] = path.segs.as_slice()
+                && (!owner.args.is_empty() || !constructor.args.is_empty() || self.aliases.contains_key(&owner.name))
                 && let Some(ty @ Ty::Struct(_)) = self.path_self(path, &TyEnv::default())
                 && let Some(result_path) = self.const_record_type_path(ty)
                 && let Some(record) = self.eval_early_record_constructor(b, ty, &result_path, &[], depth + 1) =>

@@ -14,7 +14,12 @@ struct BoundedClock<const MAX: i32> { hour: i32 }
 impl<const MAX: i32> BoundedClock<MAX> {
     const fn new_static<const HOUR: i32>() -> Self {
         const { assert!(0 <= HOUR && HOUR <= MAX); }
-        Self { hour: HOUR }
+        Self::new_hour(HOUR)
+    }
+
+    const fn new_hour(hour: i32) -> Self {
+        assert!(0 <= hour && hour <= MAX);
+        Self { hour }
     }
 }
 
@@ -41,7 +46,7 @@ static EARLIEST: Moment = Date::FIRST.with_time(Clock::new_static::<0>(), 1);
 fn allowed(value: i64) -> bool {
     type Limits = Range<
         { Date::FIRST.with_time(Clock::new_static::<0>(), 1).timestamp() },
-        { Date::LAST.with_time(Clock::new_static::<23>(), 1).timestamp() },
+        { Date::LAST.with_time(Clock::new_hour(23), 1).timestamp() },
     >;
     Limits::contains(value)
 }
