@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797073392794,
+  "lastUpdate": 1797073400506,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -281512,6 +281512,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 272.32,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b845562fe569068173965b80ba87076f19137773",
+          "message": "macros: an expansion round's edits made in one pass (#1847)\n\n* macros: an expansion round's edits made in one pass\n\nEach round spliced every macro call's expansion into the whole text with\nString::replace_range, from the back, so each edit moved all the text after\nit: tens of thousands of edits over a text of hundreds of KB. A callgrind\nprofile of building service's proc-macro workers put 55% of its instructions\nthere. The edits are now gathered and the text is built once; where a round's\nranges overlap, they are made one by one as before.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* macros: a round of a few edits still spliced in place\n\nBuilding the text anew copies all of it, where an edit in place moves only the\ntext after it: for a round of a few edits (most of a small crate's), that was\nmore work. KPI patterns check rose 0.05% on it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* macros: splice in place when that moves less than the whole text\n\nThe cutoff by count of edits did not follow the cost: in place, each edit moves\nthe text after it; anew, the whole text is copied once. Edits whose tails sum\nto no more than the text are made in place.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T10:51:33Z",
+          "tree_id": "55c9eff1dd88c572244f1693f08d3e22a4c7f24e",
+          "url": "https://github.com/mizchi/zust/commit/b845562fe569068173965b80ba87076f19137773"
+        },
+        "date": 1797073399685,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.984,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.564,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.864,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.395,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.702,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.283,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 15.687,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 480.997,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 255.715,
             "unit": "MiB"
           }
         ]
