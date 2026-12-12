@@ -25,7 +25,7 @@ impl<I: Copy, O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Choice<I, O, E> for 
     }
 }
 
-fn wrap<I, O, E, P: Choice<I, O, E>>(mut parsers: P) -> impl Parser<I, O, E> {
+fn wrap<I: Input, O, E, P: Choice<I, O, E>>(mut parsers: P) -> impl Parser<I, O, E> {
     move |input: I| parsers.choose(input)
 }
 

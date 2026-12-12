@@ -9807,6 +9807,79 @@ pub enum __CowStr {
     Owned(String),
 }
 
+// OsStr uses UTF-8 storage here. Its Cow has the OS string path conversions.
+pub enum __CowOsStr {
+    Borrowed(&str),
+    Owned(String),
+}
+
+impl __CowOsStr {
+    pub fn into_owned(self) -> String {
+        match self {
+            Self::Borrowed(text) => String::from(text),
+            Self::Owned(text) => text,
+        }
+    }
+
+    pub fn to_mut(&mut self) -> &mut String {
+        if let Self::Borrowed(text) = self {
+            *self = Self::Owned(String::from(*text));
+        }
+        match self {
+            Self::Owned(text) => text,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    pub fn clone(&self) -> __CowOsStr {
+        match self {
+            Self::Borrowed(text) => Self::Borrowed(*text),
+            Self::Owned(text) => Self::Owned(text.clone()),
+        }
+    }
+}
+
+impl Deref for __CowOsStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Borrowed(text) => *text,
+            Self::Owned(text) => text.as_str(),
+        }
+    }
+}
+
+impl AsRef<str> for __CowOsStr {
+    fn as_ref(&self) -> &str {
+        &**self
+    }
+}
+
+impl __AsPathStr for __CowOsStr {
+    fn __as_path_str(&self) -> &str {
+        &**self
+    }
+}
+
+impl From<&str> for __CowOsStr {
+    fn from(text: &str) -> __CowOsStr {
+        Self::Borrowed(text)
+    }
+}
+
+impl From<String> for __CowOsStr {
+    fn from(text: String) -> __CowOsStr {
+        Self::Owned(text)
+    }
+}
+
+impl Debug for __CowOsStr {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        write!(f, "{:?}", &**self)
+    }
+}
+
 pub enum __CowPath {
     Borrowed(&str),
     Owned(PathBuf),

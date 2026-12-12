@@ -1498,6 +1498,7 @@ pub fn std_renames(src: &str) -> Option<String> {
     let mut changed = false;
     // (src's tokens, when a name is to be renamed or a `use` is read)
     let toks: std::cell::OnceCell<Vec<(u8, usize, usize)>> = std::cell::OnceCell::new();
+    let scopes_base: std::cell::OnceCell<UseScopesBase> = std::cell::OnceCell::new();
     for &(m, name, to) in STD_RENAMES {
         if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc }) || !src.contains(name) {
             continue;
@@ -1521,7 +1522,7 @@ pub fn std_renames(src: &str) -> Option<String> {
                 || (m == "mpsc" && ["std", "core", "alloc"].into_iter().any(starts_with_name))
         }));
         let scoped = (has_imports || local_module)
-            .then(|| use_scopes(src, toks.get_or_init(|| crate::lexer::tokenize(b)), m, name));
+            .then(|| use_scopes(scopes_base.get_or_init(|| use_scopes_base(src, toks.get_or_init(|| crate::lexer::tokenize(b)))), src, m, name));
         let cur = std::mem::take(&mut out);
         let cb = cur.as_bytes();
         let mut i = 0;
@@ -1614,6 +1615,7 @@ enum ModuleTarget {
 }
 
 /// The brace blocks of a source and the module and type bindings visible in each.
+#[derive(Clone)]
 struct UseScopes<'a> {
     /// (start, end, a module's body) of each block, in the order they open
     blocks: Vec<(usize, usize, bool)>,
@@ -1891,9 +1893,20 @@ fn imports_from(src: &str, m: &str, name: &str) -> bool {
     })
 }
 
+/// What use_scopes reads of a source whatever the module and the name: its blocks, its imports and local modules, and
+/// its type definitions. std_renames takes several names of one source (the joined source of a crate and its
+/// dependencies' interfaces, at each build): each of these scans of its tokens was made once for each name
+struct UseScopesBase<'a> {
+    sc: UseScopes<'a>,
+    macro_blocks: Vec<bool>,
+    imports: Vec<(usize, usize, Vec<(Vec<&'a str>, Option<&'a str>)>)>,
+    /// (its name, its keyword's offset) of each `struct` / `enum` / `trait` / `type` / `union` definition
+    definitions: Vec<(&'a str, usize)>,
+}
+
 #[cold]
 #[inline(never)]
-fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> UseScopes<'a> {
+fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBase<'a> {
     let b = src.as_bytes();
     let tk = |k: usize| &src[toks[k].1..toks[k].2];
     let sym = |k: usize, c: &str| toks[k].0 == 1 && tk(k) == c;
@@ -1961,9 +1974,22 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
         }
         k += 1;
     }
+    let mut definitions = vec![];
+    for k in 0..toks.len().saturating_sub(1) {
+        if toks[k].0 == 0 && toks[k + 1].0 == 0 && matches!(tk(k), "struct" | "enum" | "trait" | "type" | "union") {
+            definitions.push((tk(k + 1), toks[k].1));
+        }
+    }
+    UseScopesBase { sc, macro_blocks, imports, definitions }
+}
+
+/// The scopes of the source (use_scopes_base) for the module `m` and the name `name`
+fn use_scopes<'a>(base: &UseScopesBase<'a>, src: &'a str, m: &str, name: &str) -> UseScopes<'a> {
+    let mut sc = base.sc.clone();
+    let imports = &base.imports;
     // Declare direct standard imports first so a re-export may refer to one declared in a later module.
     for direct in [true, false] {
-        for (at, slot, leaves) in &imports {
+        for (at, slot, leaves) in imports {
             for (path, alias) in leaves {
                 let Some((&last, parent)) = path.split_last() else { continue };
                 let path = if last == "self" { parent } else { path.as_slice() };
@@ -1978,9 +2004,9 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
             }
         }
     }
-    for (at, slot, leaves) in imports {
+    for &(at, slot, ref leaves) in imports {
         let mut segments = vec![];
-        let (from_m, elsewhere) = classify_use(&leaves, m, name,
+        let (from_m, elsewhere) = classify_use(leaves, m, name,
             |path| standard_rename_module(m, sc.module_path_at(at, path.iter().copied())),
             |segment| segments.push(segment.as_ptr().addr() - src.as_ptr().addr()));
         sc.from_module.extend(segments);
@@ -1989,11 +2015,9 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
     }
     // (a definition of the name is its block's binding, and not from m: the name is the definition's there and in
     // the blocks inside, and an import in another module or in a fn's body is still that scope's)
-    for k in 0..toks.len().saturating_sub(1) {
-        if toks[k].0 == 0 && toks[k + 1].0 == 0 && tk(k + 1) == name && matches!(tk(k), "struct" | "enum" | "trait" | "type" | "union") {
-            let slot = sc.enclosing_blocks(toks[k].1).map(|(slot, _)| slot).find(|&slot| !macro_blocks[slot - 1]).unwrap_or(0);
-            sc.uses[slot].1 = true;
-        }
+    for &(_, at) in base.definitions.iter().filter(|d| d.0 == name) {
+        let slot = sc.enclosing_blocks(at).map(|(slot, _)| slot).find(|&slot| !base.macro_blocks[slot - 1]).unwrap_or(0);
+        sc.uses[slot].1 = true;
     }
     sc
 }
