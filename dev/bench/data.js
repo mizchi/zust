@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797047945571,
+  "lastUpdate": 1797047954013,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -447928,6 +447928,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/92d5cd713bace153d74d502ba13a8df8d7fc4679"
         },
         "date": 1797047161204,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "36396dfcdadd2becf3db1c912051f79cdc862c90",
+          "message": "Evaluate nested arrays built by const functions (#1803)\n\n* Evaluate nested arrays built by const functions\n\n* Avoid allocating index paths for flat constant arrays",
+          "timestamp": "2026-12-12T12:33:59+09:00",
+          "tree_id": "9701b661ff9d6fd29815be8f4be5778731ee91d2",
+          "url": "https://github.com/mizchi/zust/commit/36396dfcdadd2becf3db1c912051f79cdc862c90"
+        },
+        "date": 1797047952698,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
