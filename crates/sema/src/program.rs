@@ -4429,10 +4429,11 @@ impl Program {
                             };
                             return Err(format!("{line}:1: duplicate definition of `{name}`"));
                         }
-                        // A zero-argument constructor can also collide with a trait's on the same Self.
+                        // An inherent function can share the same Self and name with a trait method.
                         if group.iter().any(|&c| {
                             let other = &p.sigs[c as usize];
-                            other.self_ty != mine || (mine.is_some() && ss.params.is_empty() && other.params.is_empty()
+                            other.self_ty != mine || (mine.is_some()
+                                && (ss.has_self && other.has_self || ss.params.is_empty() && other.params.is_empty())
                                 && ss.impl_trait.is_some() != other.impl_trait.is_some())
                         }) {
                             p.self_ty_groups.insert(name.clone());
@@ -18223,25 +18224,29 @@ impl Program {
             return id;
         }
         let sig = &self.sigs[id as usize];
-        if sig.impl_trait.is_some() && sig.params.is_empty() && let Some(overloads) = self.overloads.get(group) {
-            // A bare constructor such as Vec::new is inherent even when a trait for Vec<u8>
-            // declares a function of the same name and was indexed first.
-            let owner = self.path_self(p, env);
+        let owner = self.path_self(p, env);
+        if sig.impl_trait.is_some() && let Some(overloads) = self.overloads.get(group) {
             let concrete = owner.filter(|&ty| !self.has_param(ty)
                 && !matches!(ty, Ty::Struct(s) if !self.structs[s as usize].generics.is_empty() && self.structs[s as usize].args.is_empty()));
-            let mut inherent = overloads.iter().copied().filter(|&candidate| {
-                let sig = &self.sigs[candidate as usize];
-                sig.impl_trait.is_none() && sig.trait_of.is_none() && sig.params.is_empty()
-                    && sig.self_ty.is_some_and(|ty| concrete.is_none_or(|owner| {
-                        let mut args = vec![None; sig.generics.len()];
-                        self.match_ty_exact(ty, owner, &mut args) && self.impl_sized_args_fit(candidate, &args)
-                    }))
-            });
-            if let (Some(candidate), None) = (inherent.next(), inherent.next()) {
-                return candidate;
+            // A concrete owner selects its inherent receiver method. A bare constructor such as Vec::new
+            // can also provide the type of Self.
+            let receiver_method = concrete.is_some() && sig.has_self;
+            if receiver_method || sig.params.is_empty() {
+                let mut inherent = overloads.iter().copied().filter(|&candidate| {
+                    let sig = &self.sigs[candidate as usize];
+                    sig.impl_trait.is_none() && sig.trait_of.is_none()
+                        && (if receiver_method { sig.has_self } else { sig.params.is_empty() })
+                        && sig.self_ty.is_some_and(|ty| concrete.is_none_or(|owner| {
+                            let mut args = vec![None; sig.generics.len()];
+                            self.match_ty_exact(ty, owner, &mut args) && self.impl_sized_args_fit(candidate, &args)
+                        }))
+                });
+                if let (Some(candidate), None) = (inherent.next(), inherent.next()) {
+                    return candidate;
+                }
             }
         }
-        match self.path_self(p, env) {
+        match owner {
             Some(t) => self.fn_for_self_ty(id, t),
             None => id,
         }
