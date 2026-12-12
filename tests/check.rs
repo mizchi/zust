@@ -735,6 +735,59 @@ fn main() {
 }
 
 #[test]
+fn opaque_trait_arguments_constrain_a_forwarded_closure() {
+    let source = r#"
+trait Stream {
+    type Item;
+    fn take(&mut self) -> Self::Item;
+}
+
+impl Stream for u8 {
+    type Item = u8;
+    fn take(&mut self) -> u8 { *self }
+}
+
+trait Parser<I, O, E> {
+    fn parse(&mut self, input: &mut I) -> Result<O, E>;
+}
+
+impl<I, O, E, F> Parser<I, O, E> for F
+where F: FnMut(&mut I) -> Result<O, E>,
+{
+    fn parse(&mut self, input: &mut I) -> Result<O, E> { self(input) }
+}
+
+fn forward<I, O, E>(parser: impl Parser<I, O, E>) -> impl Parser<I, O, E> {
+    parser
+}
+
+fn token<I: Stream, E>(input: &mut I) -> Result<I::Item, E> {
+    Ok(input.take())
+}
+
+fn wrapped<I: Stream, E>() -> impl Parser<I, I::Item, E> {
+    forward(|input: &mut I| token(input))
+}
+
+fn direct<I: Stream, E>() -> impl Parser<I, I::Item, E> {
+    |input: &mut I| token(input)
+}
+
+fn main() {
+    let _: Result<u8, u16> = wrapped::<u8, u16>().parse(&mut 1);
+    let _: Result<u8, u16> = direct::<u8, u16>().parse(&mut 2);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong = source.replace("forward(|input: &mut I| token(input))", "forward(|input: &mut I| token::<I, u8>(input))");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
 fn trait_arguments_constrain_bare_integer_literals() {
     let source = r#"
 trait Sample {}

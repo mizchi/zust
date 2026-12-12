@@ -4010,7 +4010,7 @@ impl Cx<'_> {
                 let recv = self.keep_expr(Expr::Ref(m, recv));
                 self.lets.insert(&**ix as *const Expr as usize, key);
                 let previous = self.keep_overload.replace(Some(method));
-                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None);
+                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None, None);
                 self.keep_overload.set(previous);
                 return result;
             }
@@ -7514,7 +7514,7 @@ impl Cx<'_> {
                 // maybe inside `AssertUnwindSafe`, whose one field is at its start. Through two Boxes it does not)
                 let boxed_env = callee_boxes == 1 && !callee_refs;
                 let owns_env = owner.is_some() && !callee_refs && callee_boxes <= 1;
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None);
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None, None);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env {
                         self.clear_flag(o.flag);
@@ -8640,7 +8640,7 @@ impl Cx<'_> {
                                     && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
                             });
                             if let Some(id) = selected {
-                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None);
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None, None);
                             }
                             if Self::slice_to_array_ref(source, *target)
                                 && self.result_of(*target, "TryFromSliceError") == Some(result)
@@ -9433,7 +9433,10 @@ impl Cx<'_> {
         let id = chosen;
         // (arguments the trait's declaration takes at a type the path does not fix before them: moved if `&mut`)
         self.bk.open_args = if self.bk_on() { self.trait_open_args(func, id) } else { 0 };
-        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None);
+        let inferred = self.texts.opaque_call_types.as_ref()
+            .filter(|types| types.site == &**func as *const Expr as usize && types.callee == id)
+            .cloned();
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None, inferred);
         if kept {
             self.keep_overload.set(None);
         }

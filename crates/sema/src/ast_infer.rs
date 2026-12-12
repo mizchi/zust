@@ -376,8 +376,9 @@ struct Inf<'p> {
     edition: u16,
     s: Solver<'p>,
     pending: Vec<(*const Expr, Vec<u32>, u32)>,
-    /// Method calls whose opaque returns may resolve after argument closure inference.
-    pending_opaque: Vec<(u32, Vec<Option<u32>>, u32)>,
+    /// The tail expression required to satisfy this function's opaque bounds.
+    opaque_tail: Option<(*const Expr, u32)>,
+    opaque_call_types: Option<Box<OpaqueCallTypes>>,
     /// parse し直したマクロの引数など。後回しにしたクロージャ (pending) が指すので推論の終わりまで持っておく
     keep: Vec<Vec<Expr>>,
     /// 次の apply_recv に渡すメソッド呼び出しの turbofish
@@ -489,6 +490,15 @@ pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 pub struct TextTypes {
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
+    pub opaque_call_types: Option<Box<OpaqueCallTypes>>,
+}
+
+/// Substitutions inferred from an opaque return bound at one call site.
+#[derive(Clone)]
+pub struct OpaqueCallTypes {
+    pub site: usize,
+    pub callee: u32,
+    pub arguments: Vec<Option<Ty>>,
 }
 
 pub use crate::ast_closure::{expr_hash, expr_hash_memo};
@@ -615,7 +625,20 @@ fn infer_block(
         edition,
         s: Solver::new(prog, env),
         pending: vec![],
-        pending_opaque: vec![],
+        opaque_tail: root.filter(|(id, base)| *base == 0 && prog.tdb.has_callable_signatures() && prog.opaque_return_bounds.contains_key(id))
+            .and_then(|(id, _)| {
+                let mut block = body;
+                loop {
+                    let Stmt::Expr(expr, false) = block.stmts.last()? else { return None };
+                    match crate::program::strip_parens(expr) {
+                        Expr::Block(None, false, inner) => block = inner,
+                        Expr::Call(callee, _) => break Some((&**callee as *const Expr, id)),
+                        closure @ Expr::Closure(..) => break Some((closure as *const Expr, id)),
+                        _ => break None,
+                    }
+                }
+            }),
+        opaque_call_types: None,
         keep: vec![],
         turbofish: None,
         clo_root,
@@ -869,7 +892,7 @@ fn infer_block(
             margs.insert(i, v);
         }
     }
-    let texts = TextTypes { types: texts, path_to_owned: s.path_to_owned_calls };
+    let texts = TextTypes { types: texts, path_to_owned: s.path_to_owned_calls, opaque_call_types: s.opaque_call_types };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
 
@@ -2447,6 +2470,78 @@ impl Inf<'_> {
 
     fn aggregate_var(&self, e: &Expr) -> Option<u32> {
         self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::Expr(e)).map(|(_, v, _)| v)
+    }
+
+    fn opaque_closure_bound(&self, expr: &Expr) -> Option<(String, Vec<Ty>, Ty)> {
+        let (site, owner) = self.opaque_tail?;
+        if !std::ptr::eq(site, expr) {
+            return None;
+        }
+        let prog = self.prog;
+        let mut bounds = prog.opaque_return_bounds.get(&owner)?.iter().filter_map(|bound| {
+            let (tr, args) = crate::ast_summary::bound_args(bound)?;
+            let args: Vec<_> = args.iter().map(|arg| prog.resolve_env(arg, &self.env).ok()).collect::<Option<_>>()?;
+            let signature = prog.tdb.closure_signature(prog, &tr, &args)?;
+            Some((tr, args, signature))
+        });
+        let bound = bounds.next()?;
+        bounds.next().is_none().then_some(bound)
+    }
+
+    /// A call in an opaque return position can infer its type arguments from
+    /// the trait it promises to its caller before checking a closure argument.
+    #[cold]
+    fn opaque_tail_call(&mut self, callee: &Expr, id: u32, args: &[Expr], written: &[GArg]) -> Option<u32> {
+        if !args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..))) {
+            return None;
+        }
+        let (tr, expected, _) = self.opaque_closure_bound(callee)?;
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if sig.params.len() != args.len() || prog.overloads.contains_key(&prog.names[id as usize]) {
+            return None;
+        }
+        let mut declared = prog.opaque_return_bounds.get(&id)?.iter()
+            .filter(|bound| !matches!(bound.as_str(), "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe"));
+        let (name, formal) = crate::ast_summary::bound_args(declared.next()?)?;
+        if name != tr || declared.next().is_some() || formal.len() != expected.len() {
+            return None;
+        }
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut types = vec![None; names.len()];
+        for (i, var) in self.written_call_args(id, written, false).into_iter().flatten() {
+            types[i] = self.resolve(var).filter(|&ty| !prog.has_param(ty));
+        }
+        for (formal, actual) in formal.iter().zip(expected) {
+            if !prog.match_ty_exact(prog.resolve_g(formal, &names).ok()?, actual, &mut types) {
+                return None;
+            }
+        }
+        let arguments = args.iter().zip(&sig.params).map(|(arg, &param)| {
+            if matches!(crate::program::strip_parens(arg), Expr::Closure(..))
+                && let Ty::Param(index) = param
+                && let Some((_, bounds)) = sig.generics.get(index as usize)
+            {
+                let mut hints = bounds.iter().filter_map(|bound| {
+                    let (tr, args) = crate::ast_summary::bound_args(bound)?;
+                    let args = args.iter().map(|arg| {
+                        let ty = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &types);
+                        (!prog.has_param(ty)).then_some(ty)
+                    }).collect::<Option<Vec<_>>>()?;
+                    prog.tdb.closure_signature(prog, &tr, &args)
+                });
+                if let (Some(hint), None) = (hints.next(), hints.next()) {
+                    let var = self.known(hint);
+                    return self.expr_expected_var(arg, Some(var));
+                }
+            }
+            self.expr(arg)
+        }).collect();
+        let pre = types.iter().map(|ty| ty.map(|ty| self.known(ty))).collect();
+        self.opaque_call_types = Some(Box::new(OpaqueCallTypes {
+            site: callee as *const Expr as usize, callee: id, arguments: types,
+        }));
+        Some(self.apply_with(Some(id), arguments, 0, None, pre))
     }
 
     /// The written type arguments occupy the callee's named slots. Const arguments
@@ -4772,6 +4867,12 @@ impl Inf<'_> {
             Expr::Path(None, p) => p.segs.last().map_or(&[][..], |s| s.args.as_slice()),
             _ => &[],
         };
+        if self.opaque_tail.is_some_and(|(site, _)| std::ptr::eq(site, f))
+            && let Some(id) = callee
+            && let Some(result) = self.opaque_tail_call(f, id, args, generics)
+        {
+            return result;
+        }
         let callable = if self.ordered_arguments && callee.is_none() {
             match f {
                 Expr::Path(None, p) => ident(p).and_then(|n| self.lookup(n)),
@@ -4876,7 +4977,7 @@ impl Inf<'_> {
     fn closure(&mut self, c: &Expr) -> u32 {
         let Expr::Closure(_, ps, ret, _, _) = c else { return self.var() };
         let n = ps.len() as u32;
-        let expected = match self.aggregate_type(c) {
+        let expected = match self.aggregate_type(c).or_else(|| self.opaque_closure_bound(c).map(|(_, _, hint)| hint)) {
             Some(Ty::Fn(ft)) if ft.params.len() == ps.len() => Some(ft),
             _ => None,
         };

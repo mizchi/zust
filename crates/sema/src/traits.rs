@@ -133,6 +133,8 @@ pub struct TraitDb {
     /// Projected trait arguments whose bounds can be proved after matching a concrete impl.
     overlap_projections: FxMap<usize, Vec<OverlapProjection>>,
     pub clauses: FxMap<String, Vec<Clause>>,
+    /// Signatures demanded by a blanket impl's bound on its callable Self.
+    callable_signatures: FxMap<usize, &'static crate::types::FnTy>,
     /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
     /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
     /// (acg's method_hr_where)
@@ -608,6 +610,18 @@ impl TraitDb {
                         }
                         body.push(pr);
                     }
+                }
+            }
+            if let Some(Ty::Param(receiver)) = self_ty
+                && let Some((_, bounds)) = s.impl_generics.get(receiver as usize)
+            {
+                let mut signatures = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b))
+                    .filter(|(kind, _, _)| !db.user.contains(kind));
+                if let (Some((_, params, ret)), None) = (signatures.next(), signatures.next())
+                    && let Some(params) = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect()
+                    && let Ok(ret) = p.resolve_g(&ret, &gn)
+                {
+                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { params, ret }));
                 }
             }
             let mut assocs = vec![];
@@ -1871,6 +1885,43 @@ impl TraitDb {
         pr.args = Some(args);
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
+    }
+
+    pub(crate) fn has_callable_signatures(&self) -> bool {
+        !self.callable_signatures.is_empty()
+    }
+
+    /// A closure has the signature required by an applicable blanket impl, if
+    /// no other blanket head can match the same trait arguments.
+    pub(crate) fn closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Ty> {
+        if self.callable_signatures.is_empty() {
+            return None;
+        }
+        let mut signature = None;
+        for clause in self.clauses.get(tr)? {
+            // A named type's impl is not an impl for the anonymous closure.
+            if clause.self_ty.is_some_and(|ty| !matches!(ty, Ty::Param(_))) {
+                continue;
+            }
+            let head = clause.args.as_ref()?;
+            if head.len() != args.len() {
+                continue;
+            }
+            let mut types = vec![None; clause.n];
+            if !head.iter().zip(args).all(|(&formal, &actual)| p.match_ty_exact(formal, actual, &mut types)) {
+                continue;
+            }
+            if signature.is_some() || !clause.exact || !clause.where_ok {
+                return None;
+            }
+            let hint = *self.callable_signatures.get(&clause.item)?;
+            let ty = p.partial_subst(Ty::Fn(hint), &types);
+            if p.has_param(ty) {
+                return None;
+            }
+            signature = Some(ty);
+        }
+        signature
     }
 
     /// Whether neither the standard impls nor a program's Borrow impl can supply this view.
