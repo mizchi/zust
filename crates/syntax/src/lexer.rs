@@ -6917,6 +6917,31 @@ fn is_standard_future_type(path: &[u8]) -> bool {
 /// scope's bare name is then written as the item's path, as for a `use` that renames an item of std, in those
 /// namespaces only: the aliases and io's `Error` are types, fmt's `Error` a unit struct, its constructor a value too
 /// (a glob's `fn Result` beside `use core::fmt::Result;` is still the call `Result()`)
+/// std names that zustc's prelude has under another name, because it resolves names by their last segment:
+/// `Ordering` from `std::sync::atomic` (not `cmp::Ordering`) and the mpsc channel types (a program may define its
+/// own `Receiver`). (module, name, prelude name); the prelude name is as long as the name, so no column moves
+pub(crate) const STD_RENAMES: &[(&str, &str, &str)] = &[
+    ("atomic", "Ordering", "__AtOrd_"),
+    ("mpsc", "Sender", "__Sndr"),
+    ("mpsc", "SyncSender", "__SyncSndr"),
+    ("mpsc", "Receiver", "__Rcvr__"),
+    // (`std::fmt::Write`, not `std::io::Write`)
+    ("fmt", "Write", "__FWr"),
+    ("env", "vars_os", "__vrsos"),
+    ("env", "var_os", "__vros"),
+    // (a BTreeMap's entry types, not a HashMap's: those have std's names in the prelude)
+    ("btree_map", "Entry", "__BtE"),
+    ("btree_map", "OccupiedEntry", "__BtOccupiedE"),
+    ("btree_map", "VacantEntry", "__BtVacantE"),
+];
+
+/// The original name of a standard type whose path was lowered to a prelude name.
+fn standard_type_export(module: &[u8], lowered: &[u8]) -> Option<&'static [u8]> {
+    STD_RENAMES.iter().find_map(|&(owner, name, internal)| {
+        (owner != "env" && owner.as_bytes() == module && internal.as_bytes() == lowered).then_some(name.as_bytes())
+    })
+}
+
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
     match (module, name) {
         (b"fmt", b"Error") => NS_ANY,
@@ -8267,6 +8292,16 @@ fn rename_module_collisions_pass(
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future" || p == b"hint") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
+            if std_item && reexport && in_block.is_none() && name[0].starts_with(b"__")
+                && let Some(original) = standard_type_export(&mpath[mpath.len() - 1], &name[0])
+            {
+                // Lowering keeps references in the exporter tied to the
+                // prelude type. Downstream imports still use the public name.
+                let public = if local == name[0] { original.to_vec() } else { local };
+                import_pub.push((sc, public.clone()));
+                add(public, name[0].clone(), NS_TYPE);
+                continue;
+            }
             // Qualify these standard modules only at the members that need disambiguation.
             // The ordinary name map would also rewrite value bindings and fields such as path.
             if std_item && local == name[0]
