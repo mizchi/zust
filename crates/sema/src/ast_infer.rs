@@ -379,7 +379,7 @@ struct Inf<'p> {
     /// The tail expression required to satisfy this function's opaque bounds.
     opaque_tail: Option<(*const Expr, u32)>,
     opaque_receiver: Option<Box<OpaqueReceiver>>,
-    opaque_call_types: Vec<OpaqueCallTypes>,
+    opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
     /// parse し直したマクロの引数など。後回しにしたクロージャ (pending) が指すので推論の終わりまで持っておく
     keep: Vec<Vec<Expr>>,
     /// 次の apply_recv に渡すメソッド呼び出しの turbofish
@@ -491,7 +491,7 @@ pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 pub struct TextTypes {
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
-    pub opaque_call_types: Vec<OpaqueCallTypes>,
+    pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
 }
 
 struct OpaqueReceiver {
@@ -647,7 +647,7 @@ fn infer_block(
                 }
             }),
         opaque_receiver: None,
-        opaque_call_types: Vec::new(),
+        opaque_call_types: None,
         keep: vec![],
         turbofish: None,
         clo_root,
@@ -2450,11 +2450,14 @@ impl Inf<'_> {
         self.expr_expected_var(e, expected)
     }
 
+    #[inline]
     fn opaque_method_syntax(&self, expr: &Expr) -> bool {
+        if !self.prog.tdb.has_callable_signatures() {
+            return false;
+        }
         let Expr::MethodCall(recv, _, _, _, _) = crate::program::strip_parens(expr) else { return false };
         let Expr::Call(_, args) = crate::program::strip_parens(recv) else { return false };
-        self.prog.tdb.has_callable_signatures()
-            && args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..)))
+        args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..)))
     }
 
     fn expr_expected_var(&mut self, e: &Expr, mut expected: Option<u32>) -> u32 {
@@ -2568,7 +2571,7 @@ impl Inf<'_> {
             self.expr(arg)
         }).collect();
         let pre = types.iter().map(|ty| ty.map(|ty| self.known(ty))).collect();
-        self.opaque_call_types.push(OpaqueCallTypes {
+        self.opaque_call_types.get_or_insert_with(|| Box::new(Vec::new())).push(OpaqueCallTypes {
             site: callee as *const Expr as usize, callee: id, arguments: types,
         });
         Some(self.apply_with(Some(id), arguments, 0, None, pre))
@@ -6056,10 +6059,11 @@ impl Inf<'_> {
             self.unify(avs[1], k);
             return self.known(Ty::Unit);
         }
-        let receiver = if tf.is_empty() && matches!(recv, Expr::Call(..) | Expr::Paren(..))
+        let receiver = if let Some(expected) = expected
+            && tf.is_empty() && matches!(recv, Expr::Call(..) | Expr::Paren(..))
             && self.prog.tdb.has_callable_signatures()
         {
-            expected.and_then(|expected| self.opaque_method_receiver(recv, n, args, expected))
+            self.opaque_method_receiver(recv, n, args, expected)
         } else {
             None
         };
