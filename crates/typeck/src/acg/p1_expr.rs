@@ -9304,10 +9304,21 @@ impl Cx<'_> {
                 // (and the trait's arguments, when they are written and known: `<S as Get<u8>>::get`. Of `impl Get<u64>
                 // for S`, which overrides `get`, and `impl Get<u8> for S {}`, the path found the other impl's method:
                 // the trait's is called instead (its default for `u8`))
-                let tys: Vec<&crate::parse::Ty> = p.segs[0].args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
-                if !tys.is_empty() {
-                    let wa: Vec<Ty> = tys.iter().filter_map(|t| self.parse_ty(t).ok()).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)).collect();
-                    if wa.len() == tys.len() {
+                let written: Vec<_> = p.segs[0].args.iter().filter_map(|argument| match argument {
+                    GArg::Ty(ty) => Some(match crate::ast_types::bool_arg(ty) {
+                        Some(value) => self.resolve_body_ty(&value).ok(),
+                        None => self.parse_ty(ty).ok(),
+                    }),
+                    GArg::Const(value) => Some(self.resolve_const_turbofish_arg(value, None).ok()),
+                    _ => None,
+                }).collect();
+                if !written.is_empty() {
+                    if let Some(wa) = written.into_iter().collect::<Option<Vec<_>>>()
+                        && wa.iter().all(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))
+                    {
+                        if let Some(subject) = qs {
+                            self.check_qualified_const_bound(subject, &p.segs[0], &wa, p.pos)?;
+                        }
                         fixed_trait_args = true;
                         let tr = &p.segs[0].name;
                         // The caller's bound supplies the trait method while its type parameters are still rigid.
@@ -9321,7 +9332,12 @@ impl Cx<'_> {
                         } else if let Some(st) = self.seg_self
                             && !(self.is_prelude_sub_declaration(id) && matches!(wa.as_slice(), [rhs] if self.has_structured_sub_bound(st, *rhs)))
                         {
-                            let name = format!("{}::{}", self.ty_key(st), p.segs[1].name);
+                            let owner = match st {
+                                Ty::Array(..) => "__array".into(),
+                                Ty::Slice(_) => "__slice".into(),
+                                _ => self.ty_key(st),
+                            };
+                            let name = format!("{owner}::{}", p.segs[1].name);
                             explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
                                 (self.prog.impl_fn_targs.get(&c) == Some(&wa)
                                     || self.prog.generic_impl_fn_targs.get(&c).is_some_and(|patterns| self.generic_impl_targs_match(c, st, patterns, &wa)))
