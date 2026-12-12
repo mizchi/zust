@@ -89,6 +89,9 @@ pub struct Clause {
     /// zustc read all of the impl: nothing was weakened (no where clause left out, the head resolved and with no
     /// associated type). Only such a clause's `Yes` counts where a `Yes` is reported (E0119)
     pub exact: bool,
+    /// not exact only by the bindings of a std trait's bound (`T: Iterator<Item = u8>`), which are not read: still a
+    /// witness of a conflict where the bound's trait goal is one another crate may make hold, its bindings with it
+    pub loose: bool,
     /// the where clauses on what is not a parameter (`where T::A: Foo`, `where (): Tr`) were all read (the driver
     /// reads them from the header's text: TraitDb::add_where)
     pub where_ok: bool,
@@ -600,12 +603,17 @@ impl TraitDb {
             let mut body = Vec::new();
             // (a where clause on a type that is not a parameter (`where Vec<T>: Debug`) is left out)
             let mut exact = self_ty.is_some() && args.is_some();
+            // (and exact but for the bindings of std's traits: loose)
+            let mut std_eqs = false;
             for (i, (_, bs)) in s.impl_generics.iter().enumerate() {
                 for b in bs {
                     if let Some(pr) = pred_of(p, Ty::Param(i as u8), b, &gn) {
                         // (an associated type's binding of std's trait (`Iterator<Item = u8>`) is left out, and of one
                         // of the program's that was not read; arguments not read)
-                        if (b.contains('=') && !(db.user.contains(&pr.tr) && pr.eqs_read)) || (db.user.contains(&pr.tr) && pr.args.is_none()) {
+                        let user_trait = db.user.contains(&pr.tr);
+                        if b.contains('=') && !user_trait {
+                            std_eqs = true;
+                        } else if (b.contains('=') && !pr.eqs_read) || (user_trait && pr.args.is_none()) {
                             exact = false;
                         }
                         body.push(pr);
@@ -646,7 +654,7 @@ impl TraitDb {
             }
             let self_projection = self_ty.is_some_and(|t| has_assoc(p, t, 0));
             let arg_projection = args.as_ref().is_some_and(|a| a.iter().any(|&t| has_assoc(p, t, 0)));
-            if arg_projection && !self_projection && exact && s.hdr_regions.is_none()
+            if arg_projection && !self_projection && exact && !std_eqs && s.hdr_regions.is_none()
                 && let Some(resolved) = &args
                 && let Some(projections) = db.read_overlap_projections(p, &s.impl_trait_args, resolved, &gn, &body)
             {
@@ -673,7 +681,9 @@ impl TraitDb {
                 db.lt_traits.insert(tr.clone());
                 db.has_trait_arg_regions |= !regions.trait_lts.is_empty() || regions.trait_args.iter().any(|arg| !arg.is_empty());
             }
-            db.clauses.entry(tr).or_default().push(Clause { n: gn.len(), self_ty, args, body, item: ii, exact, where_ok: s.where_types.is_empty(), assocs, alias, head });
+            let loose = exact && std_eqs;
+            let exact = exact && !std_eqs;
+            db.clauses.entry(tr).or_default().push(Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose, where_ok: s.where_types.is_empty(), assocs, alias, head });
         }
         db.close_lt_traits();
         db
@@ -2120,7 +2130,7 @@ impl TraitDb {
             // hundreds of impls of one trait, `impl FromHex for [u8; N]` for each N, whose pairs this check tries.
             // An impl without a self type is no witness: both_apply needs both)
             let ok: Vec<bool> = cs.iter().map(|c| {
-                (c.exact || projected && self.overlap_projections.contains_key(&c.item))
+                (c.exact || c.loose || projected && self.overlap_projections.contains_key(&c.item))
                     && c.self_ty.is_some() && !unknowable_head(p, c)
             }).collect();
             // (and which pairs: two self types of different heads do not unify (`[u8; 4]`, `[u8; 8]`), so an impl is
@@ -2147,10 +2157,10 @@ impl TraitDb {
                         continue;
                     }
                     let shared = match (a.exact, b.exact) {
-                        (true, true) => self.both_apply(p, a, b),
+                        _ if (a.exact || a.loose) && (b.exact || b.loose) => self.both_apply(p, a, b),
                         (true, false) => self.projected_overlap(p, b, a).and_then(ProjectedOverlap::shared).map(Some),
                         (false, true) => self.projected_overlap(p, a, b).and_then(ProjectedOverlap::shared).map(Some),
-                        (false, false) => None,
+                        (true, true) | (false, false) => None,
                     };
                     if let Some(g) = shared.filter(|_| read_all(a.item) && read_all(b.item)) {
                         let (x, y) = if a.item > b.item { (a.item, b.item) } else { (b.item, a.item) };
@@ -2235,8 +2245,8 @@ impl TraitDb {
         Some(ProjectedOverlap::Shared(subject))
     }
 
-    /// Some(common self type, when ground) when both impls surely apply to one goal (both `exact`, neither of an
-    /// `unknowable_head`: the caller's checks)
+    /// Some(common self type, when ground) when both impls surely apply to one goal, or may for all this crate can
+    /// tell (both `exact` or `loose`, neither of an `unknowable_head`: the caller's checks)
     fn both_apply(&self, p: &Program, a: &Clause, b: &Clause) -> Option<Option<Ty>> {
         let (sa, sb) = (a.self_ty?, b.self_ty?);
         let (aa, ba) = (a.args.as_ref()?, b.args.as_ref()?);
@@ -2281,12 +2291,19 @@ impl TraitDb {
             return None;
         }
         let sub_b: Vec<Ty> = (0..b.n).map(|i| fin[a.n + i]).collect();
+        // (an unsized type for a parameter: the implicit `T: Sized` may be what tells the impls apart, which the
+        // clauses do not hold, so only a goal proved counts there)
+        let sized = fin.iter().all(|t| !matches!(t, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)));
         for (c, sub) in [(a, &fin[..a.n]), (b, &sub_b[..])] {
             for w in &c.body {
                 let t = p.subst(w.ty, sub);
                 let args: Option<Vec<Ty>> = w.args.as_ref().map(|v| v.iter().map(|&x| p.subst(x, sub)).collect());
                 let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
                 if cx.solve(FUEL, t, &w.tr, &w.raw, args.as_deref()) != Ans::Yes {
+                    // (a goal another crate may make hold holds for all this crate can tell, its bindings too)
+                    if sized && !self.knowable(p, t, &w.tr, args.as_deref()) {
+                        continue;
+                    }
                     return None;
                 }
                 // (the bound's bindings too (`T: Select<Item = u8>` with u8's `Item = u16`: not for u8): each must
@@ -2303,6 +2320,77 @@ impl TraitDb {
             }
         }
         Some(ground(p, g, 0).then_some(g))
+    }
+
+    /// Whether a goal of the overlap check is knowable (rustc's `trait_ref_is_knowable`): false when another crate may
+    /// implement it, so it may hold though no impl here gives it. Downstream: an input under the fundamental `&`, `&mut`,
+    /// `Box` and `Pin` is a free parameter of the unifier, which a downstream crate may make its own type. Upstream:
+    /// neither the trait (the program's, or a fundamental one: Sized and the Fn traits) nor an input under those
+    /// wrappers (a type of the program's) is local, so std may add the impl. A type zustc cannot place (an associated
+    /// type, a placeholder, a trait object) and a program of modules or crates count as knowable: no conflict from them
+    fn knowable(&self, p: &Program, t: Ty, tr: &str, args: Option<&[Ty]>) -> bool {
+        if p.has_mods || !p.item_crate.is_empty() {
+            return true;
+        }
+        let inputs = || std::iter::once(t).chain(args.into_iter().flatten().copied());
+        if inputs().any(|x| downstream_input(p, x, 0)) {
+            // (rustc still proves the supertraits of such a goal, which may be knowable (`A: Sub<?X>` with `trait
+            // Sub<X>: Super` asks `A: Super`): one of the program's traits with supertraits is kept knowable, unless
+            // the self type is the free parameter itself, whose goal is ambiguous outright)
+            let supers = p.trait_supers.get(tr).is_some_and(|v| !v.is_empty())
+                || p.trait_marker_supers.get(tr).is_some_and(|v| !v.is_empty())
+                || p.trait_super_args.contains_key(tr)
+                || self.auto_supers.get(tr).is_some_and(|v| !v.is_empty())
+                || self.assoc_supers.contains_key(tr);
+            return !matches!(t, Ty::Param(i) if i >= FREE) && self.user.contains(tr) && supers;
+        }
+        if self.user.contains(tr) || matches!(tr, "Sized" | "Fn" | "FnMut" | "FnOnce") {
+            return true;
+        }
+        inputs().any(|x| local_input(p, x, 0) != Some(false))
+    }
+}
+
+/// An input of a goal that is a free parameter of the overlap check's unifier under the fundamental wrappers
+fn downstream_input(p: &Program, t: Ty, depth: u32) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match t {
+        Ty::Param(i) => i >= FREE,
+        Ty::Ref(_, x) | Ty::Box(x) => downstream_input(p, *x, depth + 1),
+        Ty::Struct(s) if pin_arg(p, s).is_some() => pin_arg(p, s).is_some_and(|x| downstream_input(p, x, depth + 1)),
+        _ => false,
+    }
+}
+
+/// `Pin<P>`'s P
+fn pin_arg(p: &Program, s: u32) -> Option<Ty> {
+    let b = p.base_of(s);
+    let prelude = p.struct_item.get(b as usize).is_some_and(|&item| item >= p.prelude_from);
+    (prelude && p.structs[b as usize].name == "Pin").then(|| p.structs[s as usize].args.first().copied()).flatten()
+}
+
+/// Whether an input of a goal is a type of the program's under the fundamental wrappers (a closure too). None: a type
+/// zustc cannot place (a parameter, an associated type, a placeholder, a trait object, which is local by its trait)
+fn local_input(p: &Program, t: Ty, depth: u32) -> Option<bool> {
+    if depth > 32 {
+        return None;
+    }
+    match t {
+        Ty::Ref(_, x) | Ty::Box(x) => local_input(p, *x, depth + 1),
+        Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) => None,
+        Ty::Struct(s) => {
+            if p.structs[s as usize].placeholder.is_some() {
+                return None;
+            }
+            if let Some(x) = pin_arg(p, s) {
+                return local_input(p, x, depth + 1);
+            }
+            let b = p.base_of(s);
+            Some(!p.is_tuple(s) && p.struct_item.get(b as usize).is_some_and(|&item| item < p.prelude_from))
+        }
+        _ => Some(false),
     }
 }
 
