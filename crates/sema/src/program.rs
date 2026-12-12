@@ -900,6 +900,8 @@ pub struct Program {
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
+    /// Impl headers for trait methods whose borrowed string-like Self may share the str representation.
+    pub str_ref_impl_headers: FxMap<u32, u32>,
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
@@ -3015,6 +3017,7 @@ impl Program {
             path_returns: FxSet::default(),
             sigs: vec![],
             item_of: vec![],
+            str_ref_impl_headers: FxMap::default(),
             structs: AdtTable::new(),
             struct_index: FxMap::default(),
             cow_os_str_base: None,
@@ -4368,6 +4371,7 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let erased_text_impls = p.aliases.contains_key("Path") || p.aliases.contains_key("OsStr");
         let mut user_impl_methods = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
@@ -4728,6 +4732,12 @@ impl Program {
                     if returns_path {
                         p.path_returns.insert(id);
                     }
+                }
+                if erased_text_impls && ii < user && ss.has_self && ss.impl_trait.is_some()
+                    && matches!(self_ty, Some(Ty::Ref(_, Ty::Str)))
+                    && let ItemKind::ImplMember(header) = it.kind
+                {
+                    p.str_ref_impl_headers.insert(p.sigs.len() as u32, header);
                 }
                 p.sigs.push(FnSig {
                     params,
