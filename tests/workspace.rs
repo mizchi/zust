@@ -2472,6 +2472,14 @@ impl<T> std::ops::Deref for Visible<T> {
     type Target = T;
     fn deref(&self) -> &T { &self.0 }
 }
+
+pub mod nested {
+    struct Private([u8; 4]);
+    pub fn first() -> u8 {
+        fn value(bytes: Private) -> u8 { bytes.0[0] }
+        value(Private([7, 0, 0, 0]))
+    }
+}
 "#),
             ("app.rs", r#"struct Payload(pub Vec<u8>);
 
@@ -2479,13 +2487,13 @@ fn main() {
     let hidden = wrapper::Hidden::new(Payload(vec![11u8, 13]));
     let visible = wrapper::Visible(Payload(vec![23u8, 29]));
     let bytes: &[u8] = hidden.0.as_ref();
-    println!("{} {} {}", bytes[1], hidden.inner().0[0], visible.0.0[1]);
+    println!("{} {} {} {}", bytes[1], hidden.inner().0[0], visible.0.0[1], wrapper::nested::first());
 }
 "#),
             ("ws.txt", "lib wrapper wrapper.rs\nbin app app.rs wrapper\n"),
         ],
     );
-    assert_eq!(want, "13 11 29\n");
+    assert_eq!(want, "13 11 29 7\n");
     assert_eq!(got, want);
 }
 

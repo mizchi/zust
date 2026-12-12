@@ -3410,13 +3410,18 @@ impl Session {
             };
             let _ = private_path(src0, tokens, &externs, self.edition() < 2018, false,
                 &mut prog.tuple_field_priv, &mut None, None, None, PrivacyScan::TupleFields);
+            if prog.tuple_field_priv.is_some() {
+                prog.tuple_field_item_lines = items[..user_src].iter().map(|it| {
+                    crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
+                }).collect();
+            }
         }
         let scoped_methods = fpriv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty());
         if scoped_methods {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
         if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || fpriv.is_some()
-            || prog.tuple_field_priv.is_some() || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods()
+            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods()
         {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }

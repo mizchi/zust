@@ -181,6 +181,13 @@ impl FieldPriv {
             m = self.mods[m as usize].2;
         }
     }
+
+    fn inaccessible_field(&self, owner: &str, field: &str, line: u32) -> Option<&'static str> {
+        let (kind, fields) = self.fields.get(owner)?;
+        let (_, scope) = fields.iter().find(|(name, _)| name == field)?;
+        let site = self.module_of(line)?;
+        (!self.within(site, *scope)).then_some(*kind)
+    }
 }
 
 /// Definitions of structs and enums (named aggregate types). Keeping enums in the same table lets them share
@@ -1044,6 +1051,8 @@ pub struct Program {
     pub field_priv: Option<Box<FieldPriv>>,
     /// Tuple field visibility from the combined source of a workspace crate.
     pub tuple_field_priv: Option<Box<FieldPriv>>,
+    /// Lines of prepared items in that source, before hoisting.
+    pub tuple_field_item_lines: Vec<u32>,
     /// some trait other than Clone has a fn `clone` (`trait Duplicate { fn clone(&self) -> S { .. } }`), or a blanket
     /// impl one: only then can default_method find a `clone` for a type
     pub trait_clone_fns: bool,
@@ -3515,6 +3524,7 @@ impl Program {
             has_mods: false,
             field_priv: None,
             tuple_field_priv: None,
+            tuple_field_item_lines: Vec::new(),
             trait_clone_fns: false,
             multi_trait_methods: FxSet::default(),
             scalar_extension_methods: FxMap::default(),
@@ -19808,13 +19818,16 @@ impl Program {
             return None;
         }
         let owner = self.structs[self.base_of(sid) as usize].name.as_str();
-        self.field_priv.as_deref().into_iter().chain(self.tuple_field_priv.as_deref()).find_map(|privacy| {
-            let (kind, fields) = privacy.fields.get(owner)?;
-            let (_, scope) = fields.iter().find(|(name, _)| name == field)?;
-            let line = line.or_else(|| SCOPE_ITEM.with(|item| item.get()).and_then(|item| self.item_lines.get(item as usize).copied()))?;
-            let site = privacy.module_of(line)?;
-            (!privacy.within(site, *scope)).then_some((*kind, owner))
-        })
+        let item = || SCOPE_ITEM.with(|item| item.get()).map(|item| item as usize);
+        let kind = self.field_priv.as_deref().and_then(|privacy| {
+            let line = line.or_else(|| self.item_lines.get(item()?).copied())?;
+            privacy.inaccessible_field(owner, field, line)
+        }).or_else(|| {
+            let privacy = self.tuple_field_priv.as_deref()?;
+            let line = *self.tuple_field_item_lines.get(item()?)?;
+            privacy.inaccessible_field(owner, field, line)
+        })?;
+        Some((kind, owner))
     }
 
     /// Whether the inherent method is private at the item being compiled.
