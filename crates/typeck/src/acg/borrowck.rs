@@ -231,6 +231,12 @@ pub struct Bk {
     pub bind_srcs: Option<Vec<Src>>,
     /// What the last scrutinee holds
     pub scrut: Vec<Src>,
+    /// The tuple literal whose fields the current scrutinee needs to track.
+    pub tuple_scrutinee: usize,
+    /// Sources for each field of the last scrutinee when it is a tuple literal.
+    pub scrut_fields: Option<Vec<Vec<Src>>>,
+    /// Per-field sources while binding the outer tuple pattern.
+    pub bind_fields: Option<Vec<Vec<Src>>>,
     /// The loan of a temporary scrutinee's storage taken by explicit reference patterns.
     pub scrut_storage_loan: Option<u32>,
     /// The last scrutinee as a place, and its position
@@ -3314,7 +3320,17 @@ impl Cx<'_> {
         if quiet {
             self.bk.place_depth += 1;
         }
+        let tuple = strip_paren(e);
+        let track_fields = matches!(tuple, Expr::Tuple(fields) if !fields.is_empty())
+            && pats.iter().any(|pat| matches!(pat, Pat::Tuple(_)))
+            && !pats.iter().any(|pat| pat_binds_ref(pat));
+        let enclosing_tuple = std::mem::replace(&mut self.bk.tuple_scrutinee,
+            if track_fields { tuple as *const Expr as usize } else { 0 });
         let r = self.scrutinee_as(e, expected);
+        self.bk.tuple_scrutinee = enclosing_tuple;
+        if !track_fields || !matches!(r, Ok(Some(_))) {
+            self.bk.scrut_fields = None;
+        }
         if quiet {
             self.bk.place_depth -= 1;
             if let Some((p, _)) = self.bk_place(e) {
@@ -3407,6 +3423,7 @@ impl Cx<'_> {
         // (a scrutinee that cannot hold a closure, as a `let` of it (bk_def_named): not what the closures whose
         // results hold no reference borrow (Bk::confined): `if let Some(out) = block_on(poll_fn(|cx| ..))`)
         if self.bk_any_confined() && !super::is_place_expr(e) && scrut_t.is_some_and(|t| holds_no_closure(self.prog, t)) {
+            self.bk.scrut_fields = None;
             srcs = srcs.into_iter().filter_map(|s| match s {
                 Src::Local(l) if self.bk.iter_items.contains_key(&l) => Some(Src::Local(self.bk.iter_items[&l])),
                 s => self.bk_unconfined(s),
@@ -3616,12 +3633,14 @@ impl Cx<'_> {
         self.rg.pat_ref = None;
         if self.bk_on() {
             self.bk.bind_srcs = Some(self.bk.scrut.clone());
+            self.bk.bind_fields.clone_from(&self.bk.scrut_fields);
             self.bk.pat_path = self.bk.scrut_place.as_ref().map(|x| x.0.clone());
         }
     }
     pub(crate) fn bk_bind_end(&mut self) {
         self.rg.pat = None;
         self.bk.bind_srcs = None;
+        self.bk.bind_fields = None;
         self.bk.pat_path = None;
     }
 
