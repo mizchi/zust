@@ -3559,6 +3559,7 @@ impl Cx<'_> {
             }
             Expr::Path(None, _) => self.static_of(e).is_some(),
             Expr::Ref(_, x) => self.not_const(x),
+            Expr::Macro(path, ..) => path.segs.last().is_some_and(|segment| segment.name == "format"),
             Expr::MethodCall(..) => true,
             Expr::Call(f, args) => match strip(f) {
                 Expr::Path(_, p)

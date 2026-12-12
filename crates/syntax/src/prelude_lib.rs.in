@@ -6494,7 +6494,7 @@ impl Formatter {
         Ok(())
     }
     pub fn write_fmt(&mut self, args: Arguments<'_>) -> Result<(), __FmtError> {
-        self.write_str(args.__args_s.as_str())
+        self.write_str(args.__args_str())
     }
 }
 
@@ -8232,7 +8232,7 @@ pub trait __FWr {
         self.write_str(&s)
     }
     fn write_fmt(&mut self, args: Arguments<'_>) -> Result<(), __FmtError> {
-        self.write_str(args.__args_s.as_str())
+        self.write_str(args.__args_str())
     }
 }
 
@@ -8245,7 +8245,7 @@ impl __FWr for String {
 
 // `std::fmt::write(out, args)`, resolved separately from `ptr::write`.
 pub fn __fwr<W: __FWr + ?Sized>(out: &mut W, args: Arguments<'_>) -> Result<(), __FmtError> {
-    out.write_str(args.__args_s.as_str())
+    out.write_str(args.__args_str())
 }
 
 // (std's `impl Write for Formatter`: a `&mut Formatter` given for `W: fmt::Write`, regex-syntax's printer)
@@ -8339,7 +8339,7 @@ pub trait Read {
 pub trait Write {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError>;
     fn write_fmt(&mut self, args: Arguments<'_>) -> Result<(), IoError> {
-        self.write_all(args.__args_s.as_bytes())
+        self.write_all(args.__args_str().as_bytes())
     }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
         let mut i = 0;
@@ -16832,39 +16832,56 @@ pub fn __core_park_timeout(d: Duration) {
     __exr_atomic_xchg(p, 0);
 }
 
-/// `std::fmt::Arguments`: a formatted text (`format_args!` makes a String here, so this holds one)
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+enum __ArgumentsText<'a> {
+    Literal(&'static str),
+    Rendered(&'a str),
+}
+
+/// `std::fmt::Arguments` borrows text from the formatting expression.
+#[derive(Clone, Copy)]
 pub struct Arguments<'a> {
-    __args_s: String,
-    __args_p: PhantomData<&'a ()>,
+    __text: __ArgumentsText<'a>,
 }
 
 impl<'a> Arguments<'a> {
     pub fn as_str(&self) -> Option<&'static str> {
-        None
+        match self.__text {
+            __ArgumentsText::Literal(text) => Some(text),
+            __ArgumentsText::Rendered(_) => None,
+        }
+    }
+    fn __args_str(&self) -> &str {
+        match self.__text {
+            __ArgumentsText::Literal(text) => text,
+            __ArgumentsText::Rendered(text) => text,
+        }
     }
 }
 
 // (`std::fmt::format(args)`: the text, anyhow's `format_err`, #254)
 pub fn __core_format(args: Arguments) -> String {
-    args.__args_s
+    String::from(args.__args_str())
 }
 
-// (`format_args!(..)`: an Arguments of the formatted text)
-fn __exr_fmt_arguments<G>(s: String) -> Arguments<'static> {
-    Arguments { __args_s: s, __args_p: PhantomData }
+fn __exr_fmt_arguments<'a, G>(s: &'a String) -> Arguments<'a> {
+    Arguments { __text: __ArgumentsText::Rendered(s.as_str()) }
+}
+
+fn __exr_fmt_literal_arguments<G>(text: &'static str) -> Arguments<'static> {
+    Arguments { __text: __ArgumentsText::Literal(text) }
 }
 
 impl<'a> Display for Arguments<'a> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.buf.push_str(&self.__args_s);
+        f.buf.push_str(self.__args_str());
         Ok(())
     }
 }
 
 impl<'a> Debug for Arguments<'a> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.buf.push_str(&self.__args_s);
+        f.buf.push_str(self.__args_str());
         Ok(())
     }
 }

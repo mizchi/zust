@@ -2,6 +2,33 @@
 use zustc::{Options, Session};
 
 #[test]
+fn format_arguments_cannot_outlive_their_temporary() {
+    let cases = [
+        (r#"
+fn escape(n: &u32) -> std::fmt::Arguments<'_> {
+    format_args!("{n}")
+}
+fn main() {}
+"#, "E0515"),
+        (r#"
+fn main() {
+    let escaped;
+    {
+        let n = 4;
+        let args = format_args!("{n}");
+        escaped = args;
+    }
+    println!("{escaped}");
+}
+"#, "E0716"),
+    ];
+    for (source, code) in cases {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn foreign_function_pointers_keep_their_calling_convention() {
     let declarations = r#"
 #[repr(transparent)]
