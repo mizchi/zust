@@ -1258,6 +1258,8 @@ pub struct Program {
     /// The trait arguments of the impl a method of the program's is of (`impl Get<u64> for S`'s `get`: `u64`), when
     /// the trait is generic and they name none of the impl's parameters
     pub impl_fn_targs: FxMap<u32, Vec<Ty>>,
+    /// Trait argument patterns that mention an impl parameter, indexed by the implementing function.
+    pub generic_impl_fn_targs: FxMap<u32, Vec<Ty>>,
     /// trait → its type parameters and its supertraits that write type arguments, as written (`trait Bar<X>:
     /// Foo<u8, X>` gives `X` and `Foo<u8, X>`)
     pub trait_super_args: FxMap<String, (Vec<String>, Vec<String>)>,
@@ -3037,6 +3039,7 @@ impl Program {
             trait_super_args: FxMap::default(),
             trait_super_binds: FxMap::default(),
             impl_fn_targs: FxMap::default(),
+            generic_impl_fn_targs: FxMap::default(),
             trait_self_outlives: FxMap::default(),
             trait_object_defaults: FxMap::default(),
             any_immutable_static: false,
@@ -4921,15 +4924,17 @@ impl Program {
         };
         include_overloads(&mut p.peq);
         include_overloads(&mut p.pord);
-        // (the trait arguments of the program's impls of its generic traits, for each of their methods, when they name
-        // none of the impl's parameters: `impl Get<u64> for S`'s `get` is not `Get<u8>`'s (Cx::impl_targs_differ))
+        // Keep the trait argument patterns of each implementing function. Concrete trait arguments
+        // can select an overload directly, while generic patterns also bind the impl's parameters.
         for i in 0..p.names.len() {
             let Some(ii) = p.item_of.get(i).copied().flatten().map(|x| x as usize).filter(|&x| x < user) else { continue };
             let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) else { continue };
             let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.is_some() && !hs.impl_trait_args.is_empty()) else { continue };
             let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
             if let (_, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
-                if !args.iter().any(|&a| p.has_param(a)) {
+                if args.iter().any(|&a| p.has_param(a)) {
+                    p.generic_impl_fn_targs.insert(i as u32, args);
+                } else {
                     p.impl_fn_targs.insert(i as u32, args);
                 }
             }

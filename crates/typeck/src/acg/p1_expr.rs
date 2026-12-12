@@ -9218,7 +9218,9 @@ impl Cx<'_> {
                         {
                             let name = format!("{}::{}", self.ty_key(st), p.segs[1].name);
                             explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
-                                self.prog.impl_fn_targs.get(&c) == Some(&wa) && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
+                                (self.prog.impl_fn_targs.get(&c) == Some(&wa)
+                                    || self.prog.generic_impl_fn_targs.get(&c).is_some_and(|patterns| self.generic_impl_targs_match(c, st, patterns, &wa)))
+                                    && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
                             });
                             if receiver_trait.is_some() && explicit_impl.is_none()
                                 && self.prog.tdb.user.contains(&p.segs[0].name)
