@@ -2962,6 +2962,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
             "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
+        if need.contains("Cow") && sc.has("Path") {
+            need.insert("__CowPath");
+        }
         if need.contains("collect") && sc.has("PathBuf") {
             need.insert("__pathbuf_from_iter");
         }
