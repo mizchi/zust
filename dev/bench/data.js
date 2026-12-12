@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797037431471,
+  "lastUpdate": 1797037439433,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -444218,6 +444218,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/7225870d47e2135e8a590eba0c79686f1ec8dd7a"
         },
         "date": 1797035760942,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8941ac94dd7bd6fc2a027187449a2b61d51d8d6a",
+          "message": "Preserve inferred receiver types through unchecked unwrap (#1788)\n\n* Preserve inferred receiver types through unchecked unwrap\n\n* Record the unchecked unwrap fixture output",
+          "timestamp": "2026-12-12T09:50:02+09:00",
+          "tree_id": "7f25f8f8cb40de34caddceb51c3db8b96ff32765",
+          "url": "https://github.com/mizchi/zust/commit/8941ac94dd7bd6fc2a027187449a2b61d51d8d6a"
+        },
+        "date": 1797037438632,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
