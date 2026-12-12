@@ -7235,11 +7235,13 @@ fn rename_module_collisions_pass(
             rest = &rest[1..];
         } else if rest.first().is_some_and(|x| x.as_slice() == b"self") {
             rest = &rest[1..];
-        } else {
+        } else if rest.first().is_some_and(|x| x.as_slice() == b"super") {
+            // Follow explicit parent scopes before looking for imported modules there.
             while rest.first().is_some_and(|x| x.as_slice() == b"super") {
                 base.pop();
                 rest = &rest[1..];
             }
+        } else {
             // (相対パスで見つからなければ crate からとみなす)
             let mut rel = base.clone();
             rel.extend(rest.iter().cloned());
