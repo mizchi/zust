@@ -17,7 +17,7 @@
 use crate::manifest::{DepKind, Package};
 use crate::metadata::extern_name;
 use crate::platform::Target;
-use crate::resolve::{Graph, Node, Resolved};
+use crate::resolve::{Graph, Node, Pkg, Resolved};
 use crate::toml;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -311,10 +311,10 @@ impl<'a> Runner<'a> {
     }
 
     fn library_spec(&self, node: Node, output: Option<&Output>) -> R<CrateSpec> {
-        let package = &self.g.pkgs[node.0].m;
-        let lib = package.lib.as_ref().ok_or_else(|| format!("`{}` has no library", package.name))?;
+        let package = &self.g.pkgs[node.0];
+        let lib = package.m.lib.as_ref().ok_or_else(|| format!("`{}` has no library", package.m.name))?;
         let (deps, aliases) = self.zustc_deps(node, DepKind::Normal);
-        let (cfgs, env) = crate_env(package, &lib.name, output);
+        let (cfgs, env) = zustc_library_env(package, &lib.name, output, self.host);
         Ok(CrateSpec {
             name: lib.name.clone(),
             root: lib.path.clone(),
@@ -728,6 +728,21 @@ pub fn crate_env(pk: &Package, crate_name: &str, bs: Option<&Output>) -> (Vec<(S
         env.push(("OUT_DIR".into(), o.out_dir.display().to_string()));
         env.extend(o.env.iter().cloned());
         cfgs = o.cfgs.clone();
+    }
+    (cfgs, env)
+}
+
+/// Package-specific cfgs for library sources compiled by zustc.
+pub(crate) fn zustc_library_env(pk: &Pkg, crate_name: &str, bs: Option<&Output>, target: &Target) -> (Vec<(String, Option<String>)>, Vec<(String, String)>) {
+    let (mut cfgs, env) = crate_env(&pk.m, crate_name, bs);
+    // The baseline x86-64 target has no native 128-bit atomics in zustc. The published
+    // portable-atomic crate can use its own fallback without compiling the asm paths.
+    if target.triple == "x86_64-unknown-linux-gnu"
+        && pk.m.name == "portable-atomic" && pk.m.version.starts_with("1.")
+        && pk.source.as_deref().is_some_and(crate::lock::is_registry)
+        && !cfgs.iter().any(|(key, value)| key == "portable_atomic_no_asm" && value.is_none())
+    {
+        cfgs.push(("portable_atomic_no_asm".into(), None));
     }
     (cfgs, env)
 }
