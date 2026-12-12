@@ -2864,8 +2864,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`String::from_utf8_lossy(b)` is a `Cow<str>`, the prelude's __CowStr, with its deref to the text and its
     // conversions, #303)
-    if sc.has("from_utf8_lossy") {
-        need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
+    if sc.has("from_utf8_lossy")
+        || need.contains("to_string_lossy") && (need.contains("CStr") || need.contains("CString"))
+    {
+        need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "from_utf8_lossy", "__from_utf8_lossy_owned"]);
     }
     // (`std::rc::Weak` / `std::sync::Weak`: the word is no prelude item's name, and the path tells which of the two)
     // (the module's name as a path segment: `Arc` has "rc" in it, and `async` "sync")
