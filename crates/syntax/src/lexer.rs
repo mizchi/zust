@@ -1155,6 +1155,24 @@ mod tests {
         assert!(out.contains("info: *mut mylibc__unix__gnu__sysinfo"), "{out}");
     }
 
+    #[test]
+    fn an_absolute_type_annotation_preserves_shadowing_bindings() {
+        let src = "
+            mod dep {
+                pub struct value { pub bits: u32 }
+                impl value {
+                    pub fn read(value: ::std::os::raw::c_uint) -> u32 {
+                        let value: ::core::primitive::u32 = { value };
+                        value
+                    }
+                }
+            }";
+        let out = flatten_modules_in(src, &["dep".into()]).unwrap();
+        assert!(out.contains("impl dep__value"), "{out}");
+        assert!(out.contains("fn read(value: ::std::os::raw::c_uint)"), "{out}");
+        assert!(out.contains("let value: ::core::primitive::u32 = { value };"), "{out}");
+    }
+
     /// From outside the crate, a tuple struct's field and a struct literal's name are types' places too: nix's
     /// `struct SysInfo(libc::sysinfo);` takes the struct that globs bring from deeper down than unix's `fn sysinfo`
     /// (#254), while a call, and a name in an `if` head before its block, are values
@@ -3804,6 +3822,9 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
     let tok = |k: usize| &s[toks[k].1..toks[k].2];
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
+    let path_separator = |k: usize| is_sym(k, b':') && is_sym(k + 1, b':') && toks[k].2 == toks[k + 1].1;
+    // In `name: ::dep::Type`, the annotation colon is separate from the path separator.
+    let annotation_colon = |k: usize| is_sym(k, b':') && !path_separator(k) && (k == 0 || !path_separator(k - 1));
     // (a name a fn binds itself, a parameter `guard: Self` or a `let guard = ..`, is that local in the fn's body, not
     // the item of that name: `fn into_inner(guard: Self) { ManuallyDrop::new(guard) }` next to `pub fn guard`)
     let mut local_tok = vec![0; toks.len()];
@@ -3982,11 +4003,11 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 else if ty && is_sym(j, b'<') { angle += 1; }
                 else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') { angle -= 1; }
                 else if depth == 0 && angle <= 0 && is_sym(j, b',') { ty = false; angle = 0; }
-                else if depth == 0 && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') { ty = true; }
+                else if depth == 0 && annotation_colon(j) { ty = true; }
                 else if !ty && toks[j].0 == 0 && is_renamed(tok(j)) && binding(j)
                     && !matches!(tok(j), b"mut" | b"ref" | b"box" | b"_")
-                    && !(j >= 2 && is_sym(j - 1, b':') && is_sym(j - 2, b':'))
-                    && !(is_sym(j + 1, b':') && (depth > 0 || is_sym(j + 2, b':')))
+                    && !(j >= 2 && path_separator(j - 2))
+                    && !(is_sym(j + 1, b':') && (depth > 0 || path_separator(j + 1)))
                     && !matches!(tok(j + 1), b"(" | b"{" | b"!" | b"<")
                 {
                     names.push(j);
@@ -4058,7 +4079,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 if is_id(q, b"let") {
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
                     // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
-                    let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || (is_sym(n + 1, b':') && !is_sym(n + 2, b':')));
+                    let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || annotation_colon(n + 1));
                     if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) && !item_pattern(n) {
                         // (the end of the innermost block around the `let`)
                         let mut d = 0usize;
@@ -4196,7 +4217,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             angle -= 1;
                         } else if angle == 0 && is_sym(q, b',') {
                             if let Some(first) = from.take() { mark_type(&mut type_ctx, k, first, q); }
-                        } else if from.is_none() && is_sym(q, b':') && !is_sym(q - 1, b':') && !is_sym(q + 1, b':') {
+                        } else if from.is_none() && annotation_colon(q) {
                             from = Some(q + 1);
                         }
                         q += 1;
@@ -4281,7 +4302,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                                 j = close[j] + 1;
                                 continue;
                             }
-                            if is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                            if annotation_colon(j) {
                                 colon = Some(j);
                                 break;
                             }
@@ -4385,7 +4406,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                                     mark_type(&mut type_ctx, k, f, j);
                                 }
                                 angle = 0;
-                            } else if from.is_none() && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                            } else if from.is_none() && annotation_colon(j) {
                                 from = Some(j + 1);
                             }
                             j += 1;
@@ -4434,7 +4455,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     if !is_bound(q) { continue; }
                     if let Some(&(decl, ns)) = generic_names.iter().find(|&&(decl, _)| tok(decl) == tok(q)) {
                         local_tok[q] = generic_mask(q, decl, ns, typed || q < b);
-                    } else if !typed && !(is_sym(q + 1, b':') && is_sym(q + 2, b':'))
+                    } else if !typed && !path_separator(q + 1)
                         && !(is_sym(q + 1, b'{') && !in_cond_head_from(toks, s, q, 0))
                     {
                         local_tok[q] = NS_ANY;
@@ -10049,6 +10070,7 @@ impl<'a> Names<'a> {
 
     /// The name n through m's globs, each followed to its end: one item, or ambiguous
     fn via_globs(&self, viewer: usize, m: usize, n: &[u8], want: u8) -> GlobHit {
+        let Some(globs) = self.adj.get(&m) else { return GlobHit::None };
         let key = (viewer, m, n.to_vec(), want);
         if let Some(r) = self.items.borrow().get(&key) {
             if *r == GlobHit::None && self.active_items.borrow().contains(&key) {
@@ -10060,9 +10082,9 @@ impl<'a> Names<'a> {
         self.active_items.borrow_mut().insert(key.clone());
         self.items.borrow_mut().insert(key.clone(), GlobHit::None);
         let mut found = GlobHit::None;
-        let targets: Vec<usize> = self.globs_of(viewer, m).collect();
-        for t in targets {
-            let r = self.item_at(viewer, t, n, want);
+        let inner = self.within(viewer, m);
+        for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
+            let r = self.item_at(viewer, entry.1, n, want);
             if !add_hit(&mut found, r) {
                 found = GlobHit::Ambiguous;
                 break;
