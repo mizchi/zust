@@ -1,0 +1,1 @@
+19:9: field `secret` of struct `Record` is private (E0451)
