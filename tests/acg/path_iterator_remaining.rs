@@ -25,7 +25,8 @@ fn first(path: &Path) -> path::Iter<'_> {
 }
 
 fn main() {
-    let path = Path::new("///./tmp//ü/bar/.//");
+    let (path, _) = (Path::new("///./tmp//ü/bar/.//"), ());
+    assert!(path::is_separator('/'));
     let mut iter = components(path);
     println!("{}", iter.remaining().display());
     iter.next();
