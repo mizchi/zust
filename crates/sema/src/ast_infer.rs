@@ -6621,6 +6621,13 @@ impl Inf<'_> {
     }
 
     fn join_result(&mut self, method: &str, elem: Option<Ty>) -> Option<u32> {
+        if method == "concat"
+            && let Some(Ty::Ref(false, Ty::Slice(inner))) = elem
+            && let Some(&vec) = self.prog.struct_index.get("Vec")
+        {
+            let inner = self.known(**inner);
+            return Some(self.adt(vec, vec![inner]));
+        }
         if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
             let base = self.prog.base_of(sid);
             if method == "concat" && base == vec {

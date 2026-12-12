@@ -2830,6 +2830,22 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
     r
 }
 
+fn __exr_concat_slices<T: Clone>(parts: &[&[T]]) -> Vec<T> {
+    let mut len = 0usize;
+    let mut i = 0;
+    while i < parts.len() {
+        len = len.checked_add(parts[i].len()).expect("capacity overflow");
+        i += 1;
+    }
+    let mut joined = Vec::with_capacity(len);
+    i = 0;
+    while i < parts.len() {
+        joined.extend_from_slice(parts[i]);
+        i += 1;
+    }
+    joined
+}
+
 // (`Vec<Cow<str>>::join`, of a receiver that is no place: `xs.iter().map(..).collect::<Vec<_>>().join(" ")` (clap_builder))
 fn __exr_join_cowstr<G>(s: &[__CowStr], sep: &str) -> String {
     let mut r = String::new();
