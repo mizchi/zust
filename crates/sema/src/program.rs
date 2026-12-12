@@ -10239,11 +10239,8 @@ impl Program {
             }
             // A constructor called on a concrete alias carries its result type even
             // when no surrounding field or initializer supplies an expected type.
-            Expr::Call(function, _) if !self.early_record_constructors.is_empty()
-                && let Expr::Path(None, path) = strip_parens(function)
-                && let [owner, constructor] = path.segs.as_slice()
-                && (!owner.args.is_empty() || !constructor.args.is_empty() || self.aliases.contains_key(&owner.name))
-                && let Some(ty @ Ty::Struct(_)) = self.path_self(path, &TyEnv::default())
+            Expr::Call(function, _) if let Expr::Path(None, path) = strip_parens(function)
+                && let Some(ty) = self.early_record_constructor_type(path)
                 && let Some(result_path) = self.const_record_type_path(ty)
                 && let Some(record) = self.eval_early_record_constructor(b, ty, &result_path, &[], depth + 1) =>
             {
@@ -10582,6 +10579,19 @@ impl Program {
             Some(self.const_record_value(&Expr::Struct(record_path.clone(), fields, None), depth + 1))
         })?;
         value
+    }
+
+    fn early_record_constructor_type(&self, path: &crate::parse::Path) -> Option<Ty> {
+        if self.early_record_constructors.is_empty() || path.global {
+            return None;
+        }
+        let [owner, constructor] = path.segs.as_slice() else { return None };
+        if owner.args.is_empty() && constructor.args.is_empty() && !self.aliases.contains_key(&owner.name) {
+            return None;
+        }
+        let ty @ Ty::Struct(sid) = self.path_self(path, &TyEnv::default())? else { return None };
+        let base = &self.structs[self.base_of(sid) as usize].name;
+        self.early_record_constructors.contains_key(&format!("{base}::{}", constructor.name)).then_some(ty)
     }
 
     fn eval_early_record_constructor(
@@ -13644,6 +13654,9 @@ impl Program {
                 (!self.structs[sid as usize].is_enum && self.structs[sid as usize].generics.is_empty()).then_some(Ty::Struct(sid))
             }
             Expr::Call(function, _) if let Expr::Path(None, path) = strip_parens(function) => {
+                if let Some(ty) = self.early_record_constructor_type(path) {
+                    return Some(ty);
+                }
                 if !self.const_generic_fns.is_empty()
                     && let Some(id) = self.fn_by_p(&PPath::of(path), None)
                     && self.const_generic_fns.contains_key(&self.names[id as usize])
