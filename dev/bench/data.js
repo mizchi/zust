@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797063442023,
+  "lastUpdate": 1797063450178,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -453493,6 +453493,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a90df975d749d4901dd3c04d5574c7ffbbf78d97"
         },
         "date": 1797062583133,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2d4e16998f0084fc7a477dad66f81136074ab660",
+          "message": "Resolve bound methods before dereferencing to a sequence (#1834)\n\n* Resolve bound methods before dereferencing to a sequence\n\n* Probe generic sequence receivers only in the deref fallback\n\n* Reuse the known wrapper during bound lookup",
+          "timestamp": "2026-12-12T17:01:34+09:00",
+          "tree_id": "d313974e9a964618ddf589773ff38bf1150f19d1",
+          "url": "https://github.com/mizchi/zust/commit/2d4e16998f0084fc7a477dad66f81136074ab660"
+        },
+        "date": 1797063448884,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
