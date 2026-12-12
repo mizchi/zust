@@ -5,7 +5,7 @@
 // (Fx hashing throughout: deterministic iteration and instruction counts, unlike the std maps' random seeds)
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 type HashSet<K> = crate::fxhash::FxSet<K>;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::fxhash::{FxMap, FxSet};
 use crate::lexer::{ItemKind, SrcItem};
@@ -1197,6 +1197,7 @@ pub struct Program {
     /// Numeric paths need disambiguation only if a program trait competes with the prelude's From.
     pub disambiguate_numeric_from: bool,
     pub trait_import_scopes: Vec<crate::lexer::TraitScope>,
+    deferred_trait_imports: Option<Arc<DeferredTraitImports>>,
     pub trait_import_hoists: Vec<(usize, usize)>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
@@ -1837,6 +1838,14 @@ impl Clone for PrimPicks {
     fn clone(&self) -> Self {
         PrimPicks::default()
     }
+}
+
+struct DeferredTraitImports {
+    source: String,
+    root: Option<String>,
+    crates: Vec<String>,
+    traits: Vec<String>,
+    scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
 }
 
 fn scalar_extension_receiver(ty: Ty) -> bool {
@@ -3154,6 +3163,7 @@ impl Program {
             own_last_line: 0,
             disambiguate_numeric_from: true,
             trait_import_scopes: vec![],
+            deferred_trait_imports: None,
             trait_import_hoists: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
@@ -8620,8 +8630,19 @@ impl Program {
         self.scalar_extension_methods.values().flatten().map(|(name, _)| name.as_str())
     }
 
+    pub fn defer_trait_imports(&mut self, source: &str, root: Option<&str>, crates: &[String], traits: &[&str]) {
+        self.deferred_trait_imports = Some(Arc::new(DeferredTraitImports {
+            source: source.to_owned(),
+            root: root.map(str::to_owned),
+            crates: crates.to_vec(),
+            traits: traits.iter().map(|&name| name.to_owned()).collect(),
+            scopes: OnceLock::new(),
+        }));
+    }
+
     pub fn has_scoped_scalar_methods(&self) -> bool {
-        !self.trait_import_scopes.is_empty() && !self.scalar_extension_methods.is_empty()
+        !self.scalar_extension_methods.is_empty()
+            && (self.deferred_trait_imports.is_some() || !self.trait_import_scopes.is_empty())
     }
 
     pub fn may_call_scoped_scalar_method(&self, source: &str) -> bool {
@@ -8629,7 +8650,7 @@ impl Program {
     }
 
     pub fn has_scoped_scalar_method(&self, method: &str) -> bool {
-        !self.trait_import_scopes.is_empty() && self.scalar_extension_methods.contains_key(method)
+        self.has_scoped_scalar_methods() && self.scalar_extension_methods.contains_key(method)
     }
 
     /// Resolve an extension method at the first receiver step with an applicable imported trait.
@@ -8682,7 +8703,13 @@ impl Program {
     }
 
     fn traits_imported_at(&self, position: (u32, u32)) -> Option<&[String]> {
-        self.trait_import_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+        let scopes = self.deferred_trait_imports.as_ref().map_or(&self.trait_import_scopes, |input| {
+            input.scopes.get_or_init(|| {
+                let traits: Vec<_> = input.traits.iter().map(String::as_str).collect();
+                crate::lexer::selected_trait_scopes(&input.source, None, input.root.as_deref(), &input.crates, &traits)
+            })
+        });
+        scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
             .map(|(_, _, visible)| visible.as_slice())
     }
 

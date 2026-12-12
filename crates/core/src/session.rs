@@ -3306,11 +3306,24 @@ impl Session {
         if disambiguate_numeric_from {
             imported_traits.extend(competing_traits);
         }
+        let mut deferred_trait_import_key = None;
         if !imported_traits.is_empty() {
             imported_traits.sort_unstable();
             imported_traits.dedup();
-            prog.trait_import_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &imported_traits);
-            if !prog.trait_import_scopes.is_empty() {
+            if disambiguate_numeric_from {
+                prog.trait_import_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &imported_traits);
+            } else {
+                // A program may import competing extension methods without calling one
+                // on a scalar. Hash the scope input here for caching and resolve it on demand.
+                let mut hash = KeyHasher::new();
+                hash.add(src0);
+                hash.add(&self.ctx.lib);
+                hash.add(&crates);
+                hash.add(&imported_traits);
+                deferred_trait_import_key = Some(hash.finish());
+                prog.defer_trait_imports(src0, self.ctx.lib.as_deref(), &crates, &imported_traits);
+            }
+            if deferred_trait_import_key.is_some() || !prog.trait_import_scopes.is_empty() {
                 prog.trait_import_hoists.clone_from(&marks);
             }
         }
@@ -4528,10 +4541,14 @@ impl Session {
                 }
             }
         }
-        let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()).then(|| {
+        let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()
+            || deferred_trait_import_key.is_some()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
+            if let Some(deferred_key) = deferred_trait_import_key {
+                hash.add(&deferred_key);
+            }
             hash.add(&prog.trait_import_hoists);
             hash.finish()
         });
