@@ -2912,9 +2912,18 @@ impl Session {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
+        // (the lint named in the crate's own lines: a dependency's interface after them (ws_source) that names it, an
+        // `#[allow(unreachable_code)]` of its own, is no reason to look, none of its code being this crate's. That parsed
+        // every fn of every dependency at each build of a crate that has one)
+        let names_unreachable_code = || if own_lines == 0 {
+            (has_attrs && src0.contains("unreachable_code")) || (item_attrs && src[..own_end].contains("unreachable_code"))
+        } else {
+            let own0 = src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(k, _)| &src0[..k]);
+            (has_attrs && own0.contains("unreachable_code"))
+                || (item_attrs && items[..user_src].iter().any(|it| own_line(&marks, own_lines, it.line) && src[it.start..it.end].contains("unreachable_code")))
+        };
         if self.ctx.lib.is_none()
-            && (deny_unreachable_code || (has_attrs && src0.contains("unreachable_code"))
-                || (item_attrs && src[..own_end].contains("unreachable_code")))
+            && (deny_unreachable_code || names_unreachable_code())
             && let Some(error) = unreachable::first_error(&src[..own_end], own_src0, &items[..user_src], &marks, &cfg)
         {
             return Err(error);
@@ -6023,9 +6032,17 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
         return None;
     }
     let plural = |n: usize| if n == 1 { "generic argument" } else { "generic arguments" };
+    // (whether an item names one of the traits: by its identifier tokens (SrcItem::idents, a raw one's `r#` too), not a
+    // search of its text for each trait's name, which took items × traits over a crate's dependencies' interfaces)
+    let names_one = |n: &str| decl.contains_key(n) || n.strip_prefix("r#").is_some_and(|n| decl.contains_key(n));
     for it in items {
         let text = &src[it.start..it.end];
-        if !decl.keys().any(|n| text.contains(n)) {
+        let named = if it.idents.is_empty() {
+            decl.keys().any(|n| text.contains(n))
+        } else {
+            it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(names_one))
+        };
+        if !named {
             continue;
         }
         let b = text.as_bytes();
