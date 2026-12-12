@@ -3741,6 +3741,19 @@ struct ModuleMacros<'a> {
     dependencies: Option<&'a DependencyMacroRoutes<'a>>,
 }
 
+impl ModuleMacros<'_> {
+    fn may_emit_call(&self, text: &str) -> bool {
+        if !text.as_bytes().contains(&b'!') || !text.contains("::") {
+            return false;
+        }
+        self.exports.values().any(|aliases| aliases.keys().any(|name| text.contains(name.as_str())))
+            || self.dependencies.is_some_and(|dependencies| {
+                dependencies.values().flat_map(|modules| modules.values())
+                    .any(|aliases| aliases.keys().any(|name| text.contains(name)))
+            })
+    }
+}
+
 struct ModuleImport<'a> {
     start: usize,
     end: usize,
@@ -5137,6 +5150,7 @@ fn expand_joined(
         let again = pm_done || emits_pin_path || reps.iter().any(|r| {
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
                 || aliases.names.keys().any(|name| r.2.contains(name.as_str()))
+                || aliases.module_macros.as_deref().is_some_and(|modules| modules.may_emit_call(&r.2))
                 || resolve_columns && r.2.contains("column")
                 || !source_files.is_empty() && may_use_file_macro(&r.2)
                 || track_module_path && r.2.contains("module_path")

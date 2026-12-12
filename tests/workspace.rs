@@ -2563,7 +2563,7 @@ pub use hidden as provide;
             ("second.rs", r#"
 #[macro_export]
 macro_rules! hidden {
-    () => {{ $crate::visible::call!(@inner) }};
+    () => {{ $crate::visible::resume_expansion!(@inner) }};
     (@inner) => { 41u32 };
 }
 pub use hidden as provide;
@@ -2572,6 +2572,7 @@ mod internal {
 }
 pub mod visible {
     pub use super::internal::call;
+    pub use crate::hidden as resume_expansion;
 }
 pub mod deeper {
     pub mod child {
