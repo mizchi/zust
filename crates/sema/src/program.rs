@@ -10925,6 +10925,16 @@ impl Program {
             .map_err(|error| placed_at(unplaced(error), at))
     }
 
+    fn const_record_scalar_method(
+        &self, receiver: &crate::parse::Expr, method: &str, depth: u32, at: crate::parse::Pos,
+    ) -> Option<R<(i128, Option<It>)>> {
+        let call = self.early_record_method(receiver, method, 0, depth + 1)?;
+        let kind = It::of_ty(call.result).or_else(|| (call.result == Ty::Bool).then_some(It::BOOL))?;
+        Some(self.eval_early_record_method(receiver, &[], call, depth + 1, at, |tail| {
+            self.eval_t(tail, depth + 1, Some(kind))
+        }).map(|(value, _)| (kind.wrap(value), Some(kind))))
+    }
+
     pub(crate) fn const_record_method_value(
         &self, expression: &crate::parse::Expr, expected: Option<Ty>, depth: u32,
     ) -> Option<R<crate::parse::Expr>> {
@@ -14222,20 +14232,22 @@ impl Program {
                 let sum = (left as u128).saturating_add_signed(right).min(maximum);
                 Ok((sum as i128, Some(ty)))
             }
-            Expr::MethodCall(recv, method, types, args, _) if types.is_empty() && args.is_empty()
+            Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
                 && let Some(result) = crate::ast_consteval::expand_const_view(self, recv, method, depth + 1) =>
             {
-                let (value, ty) = result?;
-                self.eval_t(&value, depth + 1, It::of_ty(ty))
+                match result {
+                    Ok((value, ty)) => self.eval_t(&value, depth + 1, It::of_ty(ty)),
+                    Err(error) if error == crate::ast_consteval::UNSUPPORTED_RECORD_VALUE => {
+                        // Aggregate emission can fail for a record that the interpreter can evaluate.
+                        self.const_record_scalar_method(recv, method, depth, span.start).unwrap_or(Err(error))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
-                && let Some(call @ EarlyRecordMethod { result: ty, .. }) = self.early_record_method(receiver, method, 0, depth + 1)
-                && let Some(kind) = It::of_ty(ty).or_else(|| (ty == Ty::Bool).then_some(It::BOOL)) =>
+                && let Some(result) = self.const_record_scalar_method(receiver, method, depth, span.start) =>
             {
-                let (value, _) = self.eval_early_record_method(receiver, &[], call, depth + 1, span.start, |tail| {
-                    self.eval_t(tail, depth + 1, Some(kind))
-                })?;
-                Ok((kind.wrap(value), Some(kind)))
+                result
             }
             Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && let [rhs] = args.as_slice()
                 && let Some(op) = unchecked_integer_operator(method) =>
