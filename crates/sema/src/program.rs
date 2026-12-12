@@ -1262,6 +1262,8 @@ pub struct Program {
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The module scopes of blanket extension traits used by trait object receivers.
+    dyn_blanket_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the traits a `()` receiver's method call may use (unit_traits), for unit_trait_hidden
     pub unit_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// When the program implements a trait for `()`: the traits declared at the top level of its root
@@ -2818,6 +2820,26 @@ impl Program {
         self.hidden_traits(&self.ref_trait_scopes, names, std::iter::once(tr)) != 0
     }
 
+    /// Whether a module lacks a blanket extension trait for a dynamic receiver.
+    pub fn dyn_blanket_trait_hidden(&self, tr: &str) -> bool {
+        let names = || {
+            let mut out: Vec<_> = self.blanket.values().chain(self.blanket_all.values().flatten())
+                .filter_map(|&id| {
+                    let sig = &self.sigs[id as usize];
+                    if !matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(_)))) {
+                        return None;
+                    }
+                    sig.trait_of.as_deref().or(sig.impl_trait.as_deref()).map(trait_short_name)
+                })
+                .map(str::to_string)
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        self.hidden_traits(&self.dyn_blanket_trait_scopes, names, std::iter::once(tr)) != 0
+    }
+
     /// The traits of the program (not the prelude's, which every module has in scope: `impl IntoIterator for S` beside
     /// `S::into_iter(&self)`), by their own names, whose impl gives a type a method taking `self` beside an inherent
     /// method of the name taking `self` (`impl Pow<u8> for BigUint`'s `pow` beside `BigUint::pow(&self, u32)`)
@@ -3301,6 +3323,7 @@ impl Program {
             method_trait_scopes: Default::default(),
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
+            dyn_blanket_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
             unit_traits: vec![],
             item_lines: vec![],

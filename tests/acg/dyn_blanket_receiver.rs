@@ -1,12 +1,16 @@
 use std::fmt;
 
-trait WriteDocument: fmt::Write {
-    fn separator(&mut self) -> fmt::Result {
-        self.write_char('.')
-    }
-}
+mod extension {
+    use std::fmt;
 
-impl<W: fmt::Write> WriteDocument for W {}
+    pub trait WriteDocument: fmt::Write {
+        fn separator(&mut self) -> fmt::Result {
+            self.write_char('.')
+        }
+    }
+
+    impl<W: fmt::Write> WriteDocument for W {}
+}
 
 trait Mark: fmt::Write {
     fn mark(&mut self) -> fmt::Result {
@@ -17,6 +21,7 @@ trait Mark: fmt::Write {
 impl<W: fmt::Write + ?Sized> Mark for W {}
 
 fn write(mut writer: &mut dyn fmt::Write) -> fmt::Result {
+    use extension::WriteDocument;
     writer.separator()?;
     writer.mark()?;
     writer.write_char('?')

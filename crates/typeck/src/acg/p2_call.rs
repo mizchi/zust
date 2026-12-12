@@ -12819,7 +12819,9 @@ impl Cx<'_> {
                 let Some(owner) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { continue };
                 let tr = owner.split('<').next().unwrap_or(owner).trim();
                 if !named.map_or_else(
-                    || prog.associated_trait_in_scope(tr) && visible.is_none_or(|scope| scope.iter().any(|name| name == tr)),
+                    || prog.associated_trait_in_scope(tr)
+                        && !prog.dyn_blanket_trait_hidden(tr)
+                        && visible.is_none_or(|scope| scope.iter().any(|name| name == tr)),
                     |name| tr == name,
                 ) {
                     continue;
