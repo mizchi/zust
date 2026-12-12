@@ -1024,6 +1024,44 @@ impl<'p> Solver<'p> {
                 let qualified = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
                 return self.assoc_var(var, &qualified);
             }
+            // (an array whose element is not known yet, `result([0])` with `C: Tr<u8>`: the one array impl of
+            // the trait whose arguments match gives the associated type over the element's variable)
+            Shape::Arr(element, length) => {
+                let prog = self.prog;
+                let mut defs = prog.assocs.iter().filter(|a| {
+                    a.name == name && a.ngat == 0 && a.trait_name == tr
+                        && matches!(a.self_ty, Ty::Array(Ty::Param(_), m) if m == length || m >= crate::types::CONST_LEN_BASE)
+                });
+                let def = defs.next()?;
+                if defs.next().is_some() {
+                    return None;
+                }
+                let Ty::Array(Ty::Param(slot), written_length) = def.self_ty else { return None };
+                let written = def.trait_args.as_deref()?;
+                let mut solution = vec![None; def.ngen];
+                if written.len() != trait_args.len()
+                    || !written.iter().zip(trait_args).all(|(&pattern, &arg)| crate::traits::mtch(prog, pattern, arg, &mut solution, false, 0))
+                {
+                    return None;
+                }
+                // (the impl's length parameter is the receiver's length, `[T; N]` of a `[_; 3]`)
+                if written_length >= crate::types::CONST_LEN_BASE {
+                    let length = Ty::Array(crate::types::intern(Ty::Unit), length);
+                    match solution.get_mut((written_length - crate::types::CONST_LEN_BASE) as usize)? {
+                        Some(bound) if *bound != length => return None,
+                        bound => *bound = Some(length),
+                    }
+                }
+                let mut pv: Vec<Option<u32>> = solution.into_iter().map(|ty| ty.map(|ty| self.known(ty))).collect();
+                match pv.get_mut(*slot as usize)? {
+                    Some(bound) => {
+                        let bound = *bound;
+                        self.unify(bound, element);
+                    }
+                    empty => *empty = Some(element),
+                }
+                return Some(self.known_g(def.value, &mut pv));
+            }
             _ => return None,
         };
         let assoc = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name)?;
@@ -1047,6 +1085,28 @@ impl<'p> Solver<'p> {
             }
             Some(Shape::Adt(b, st, l)) => {
                 let prog = self.prog;
+                if let Some(qualified) = name.strip_prefix(crate::ast_types::TARGS_PREFIX)
+                    && let Some((tr, member)) = qualified.split_once('#')
+                    && prog.is_tuple(b)
+                {
+                    let vars = self.adt_vars_of(st, l);
+                    let (&receiver, args) = vars.split_first()?;
+                    let member = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
+                    let Some(args) = args.iter().map(|&arg| {
+                        if !self.known_in_full(arg, 0) { return None; }
+                        self.resolve(arg)
+                    }).collect::<Option<Vec<_>>>() else {
+                        // (an open array with trait arguments still open, `pick([4_000_000_000_000], 0)`: the one
+                        // array impl of the trait gives the element, as an unqualified projection does)
+                        let root = self.find(receiver);
+                        if matches!(self.shape[root as usize], Some(Shape::Arr(..))) && !self.known_in_full(receiver, 0) {
+                            let qualified = format!("{}{tr}:{member}", crate::ast_types::TRAIT_ASSOC);
+                            return self.assoc_var_at(receiver, &qualified, depth + 1);
+                        }
+                        return None;
+                    };
+                    return self.projection_var(receiver, tr, &args, member);
+                }
                 let qualified = name;
                 let (name, tr) = crate::ast_types::split_trait_assoc(qualified);
                 if name == "__FlatStorage" && tr.is_none_or(|tr| tr == "__Flat") {

@@ -1584,23 +1584,104 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     }
 }
 
+/// Find the declaration of a bound's associated type with its inherited arguments.
+fn bound_projection_owner(
+    p: &Program, subject: &TySyn, bound: &str, member: &str,
+) -> Option<(String, Vec<TySyn>)> {
+    let declares = |tr: &String| {
+        p.assoc_bounds.contains_key(&(tr.clone(), member.to_string()))
+            || tr == "Future" && member == "Output"
+    };
+    let (tr, args) = crate::ast_summary::bound_args(bound)?;
+    if declares(&tr) {
+        return Some((tr, args));
+    }
+    if !p.trait_supers.contains_key(&tr) && !p.trait_super_args.contains_key(&tr) {
+        return None;
+    }
+    // (each entry carries the traits on its path, so a cycle that changes
+    // its arguments on every edge, `trait Loop<T>: Loop<(T, T)>`, stops
+    // before its arguments grow)
+    let mut pending = vec![(tr, args, Vec::new())];
+    let mut visited = FxSet::default();
+    let mut owner = None;
+    while let Some((tr, args, path)) = pending.pop() {
+        if visited.len() + pending.len() >= 64 {
+            return None;
+        }
+        if !visited.insert((tr.clone(), args.clone())) {
+            continue;
+        }
+        if declares(&tr) {
+            if owner.replace((tr, args)).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let mut path = path;
+        path.push(tr.clone());
+        let mut explicit = Vec::new();
+        if let Some((parameters, supers)) = p.trait_super_args.get(&tr) {
+            if parameters.len() != args.len() {
+                return None;
+            }
+            let names: Vec<_> = parameters.iter().cloned().chain(["Self".to_string()]).collect();
+            let values: Vec<_> = args.into_iter().chain([subject.clone()]).collect();
+            for (parent, args) in supers.iter().filter_map(|bound| crate::ast_summary::bound_args(bound)) {
+                if path.contains(&parent) {
+                    return None;
+                }
+                let args = args.iter().map(|arg| subst_names_syn(arg, &names, &values, 0)).collect();
+                explicit.push(parent.clone());
+                pending.push((parent, args, path.clone()));
+            }
+        }
+        for (parent, args) in p.trait_supers.get(&tr).into_iter().flatten()
+            .filter_map(|bound| crate::ast_summary::bound_args(bound))
+            .filter(|(parent, _)| !explicit.contains(parent))
+        {
+            if path.contains(&parent) {
+                return None;
+            }
+            pending.push((parent, args, path.clone()));
+        }
+    }
+    owner
+}
+
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
 fn qualify_bound_projections(
-    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>,
+    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>, depth: u32,
 ) {
     match ty {
         TySyn::Assoc(base, name) => {
-            qualify_bound_projections(p, base, generics, names, self_ty);
+            qualify_bound_projections(p, base, generics, names, self_ty, depth);
             if let TySyn::Named(param) = &**base
                 && param != "Self" && names.contains(name)
                 && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
             {
-                let mut owners = bounds.iter().filter_map(|b| {
-                    let (tr, args) = crate::ast_summary::bound_args(b)?;
-                    (p.assoc_bounds.contains_key(&(tr.clone(), name.clone())) || tr == "Future" && name == "Output").then_some((tr, args))
-                });
-                if let Some((tr, args)) = owners.next() && owners.next().is_none() {
+                // (two bounds that reach the same declaration, `Consumer<T> + Unindexed<T>` with
+                // `Unindexed<T>: Consumer<T>`, are one owner; different arguments stay ambiguous)
+                let mut owners = Vec::new();
+                for owner in bounds.iter().filter_map(|b| bound_projection_owner(p, base, b, name)) {
+                    if !owners.contains(&owner) {
+                        owners.push(owner);
+                    }
+                }
+                if owners.len() == 1 && let Some((tr, args)) = owners.pop() {
                     if !args.is_empty() && p.targ_traits.contains(&tr) {
+                        let mut args = args;
+                        // (an inherited argument's own projections keep their traits too: `C::Item` from
+                        // `trait Child: ItemOwner + Consumer<Self::Item>`)
+                        if depth < 4 {
+                            for argument in &mut args {
+                                let mut nested = FxSet::default();
+                                param_projection_names(argument, &mut nested);
+                                if !nested.is_empty() {
+                                    qualify_bound_projections(p, argument, generics, &nested, self_ty, depth + 1);
+                                }
+                            }
+                        }
                         let args = if let Some(self_ty) = self_ty {
                             let name = ["Self".to_string()];
                             args.iter().map(|argument| subst_names_syn(argument, &name, std::slice::from_ref(self_ty), 0)).collect()
@@ -1617,16 +1698,35 @@ fn qualify_bound_projections(
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
-            qualify_bound_projections(p, inner, generics, names, self_ty);
+            qualify_bound_projections(p, inner, generics, names, self_ty, depth);
         }
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for ty in args {
-                qualify_bound_projections(p, ty, generics, names, self_ty);
+                qualify_bound_projections(p, ty, generics, names, self_ty, depth);
             }
         }
         _ => {}
     }
 }
+/// The names of the projections of parameters in ty (`C::Item`: Item).
+fn param_projection_names(ty: &TySyn, names: &mut FxSet<String>) {
+    match ty {
+        TySyn::Assoc(base, name) => {
+            if matches!(&**base, TySyn::Named(param) if param != "Self") {
+                names.insert(name.clone());
+            }
+            param_projection_names(base, names);
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => param_projection_names(inner, names),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+            for ty in args {
+                param_projection_names(ty, names);
+            }
+        }
+        _ => {}
+    }
+}
+
 
 /// Substitute the associated type's type and const parameters.
 fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
@@ -4010,9 +4110,13 @@ impl Program {
         // or a const may be `<i32 as Tr>::Ty`. The others below, once the definitions are laid out)
         // (the traits the program declares, known before the associated types are read: a qualified path's
         // `<T as Tr>::Abi` keeps Tr when it is one of them)
+        let mut traits_with_lifetimes = FxSet::default();
         for sm in &sums[..user.min(sums.len())] {
             if let Some(tr) = &sm.trait_decl {
                 p.user_traits.insert(tr.clone());
+                if sm.hdr_regions.as_ref().is_some_and(|regions| !regions.lts.is_empty()) {
+                    traits_with_lifetimes.insert(tr.as_str());
+                }
             }
             if let Some(tr) = &sm.impl_trait {
                 p.impld_traits.insert(tr.split('<').next().unwrap_or(tr).trim().to_string());
@@ -4020,6 +4124,8 @@ impl Program {
         }
         // A projection keeps the trait arguments when an impl parameter absent
         // from Self determines the associated type or has a trait bound to prove.
+        // Outside lifetime-bearing traits, a parameter bound by the trait
+        // reference alone is enough, even when the result depends only on Self.
         for (ii, sm) in sums.iter().enumerate().take(user.min(sums.len())) {
             if sm.assocs.is_empty() {
                 continue;
@@ -4027,14 +4133,19 @@ impl Program {
             let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { continue };
             let hd = &sums[h as usize];
             let Some(tr) = hd.impl_trait.as_deref().filter(|_| !hd.impl_trait_args.is_empty()) else { continue };
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            // A lifetime-bearing trait still needs its region arguments
+            // tracked before a projection can use the broader rule.
+            let lifetimes = traits_with_lifetimes.contains(tr);
             if hd.impl_generics.iter().any(|(name, bounds)| {
                 hd.impl_trait_args.iter().any(|arg| syn_names(arg, name))
                     && !hd.impl_self_ty.as_ref().is_some_and(|ty| syn_names(ty, name))
-                    && (bounds.iter().any(|bound| !bound.starts_with(['\'', '?']) && !bound.starts_with(crate::types::CONST_GENERIC))
+                    && (!lifetimes
+                        || bounds.iter().any(|bound| !bound.starts_with(['\'', '?']) && !bound.starts_with(crate::types::CONST_GENERIC))
                         || sm.assocs.iter().any(|assoc| assoc.generics.contains(name) && syn_names(&assoc.value, name)))
             }) {
-                let tr = tr.split('<').next().unwrap_or(tr).trim();
-                p.targ_traits.insert(tr.rsplit("::").next().unwrap_or(tr).to_string());
+                p.targ_traits.insert(tr.to_string());
             }
         }
         // (or with two impls for one type, `impl Mul<u8> for S` beside `impl Mul<S> for S`: the arguments choose)
@@ -4059,6 +4170,34 @@ impl Program {
             // (FNV-1a over the names in order)
             p.targ_traits_key = names.iter().flat_map(|n| n.bytes().chain([0])).fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) | 1;
         }
+        // An impl's associated value and the methods that use that value
+        // must see the same projection before layout or signature resolution.
+        let associated_projection_names = p.assoc_bounds.keys()
+            .filter_map(|(tr, name)| p.targ_traits.contains(tr).then_some(name.clone()))
+            .collect::<FxSet<_>>();
+        if !associated_projection_names.is_empty() {
+            let mut qualified = Vec::new();
+            for (ii, (it, summary)) in items.iter().zip(sums).enumerate() {
+                let crate::lexer::ItemKind::ImplMember(header) = it.kind else { continue };
+                let generics = &sums[header as usize].impl_generics;
+                for (index, assoc) in summary.assocs.iter().enumerate() {
+                    if has_bound_projection(&assoc.value, &associated_projection_names) {
+                        let mut value = assoc.value.clone();
+                        qualify_bound_projections(&p, &mut value, generics, &associated_projection_names, Some(&assoc.self_ty), 0);
+                        qualified.push((ii, index, value));
+                    }
+                }
+            }
+            // (the summary before the first rewrite is saved, so the build restores it)
+            let mut last = None;
+            for (ii, index, value) in qualified {
+                if last.replace(ii) != Some(ii) {
+                    saved.push((ii, sums_mut[ii].clone()));
+                }
+                sums_mut[ii].assocs[index].value = value;
+            }
+        }
+        let sums: &[Summary] = &*sums_mut;
         let mut early = vec![];
         // (the values that name other associated types, `type Prim1 = <WasmWord as WasmAbi>::Prim1;`: read again once
         // all are known, as one read before WasmWord's impl took a blanket impl's: (index in p.assocs, item, place))
@@ -4732,7 +4871,7 @@ impl Program {
                     }
                 }
                 let bound_projections = !bound_projection_names.is_empty() && !ss.generics.is_empty()
-                    && ss.params.iter().chain(std::iter::once(&ss.ret)).any(|ty| has_bound_projection(ty, &bound_projection_names));
+                    && ss.params.iter().chain([&ss.ret]).chain(&ss.self_ty).any(|ty| has_bound_projection(ty, &bound_projection_names));
                 let ss_own;
                 let ss = if own.is_empty() && !bound_projections {
                     ss
@@ -4743,8 +4882,8 @@ impl Program {
                         c.ret = own_assoc_syn(&c.ret, st, &own, 0);
                     }
                     if bound_projections {
-                        for ty in c.params.iter_mut().chain(std::iter::once(&mut c.ret)) {
-                            qualify_bound_projections(&p, ty, &ss.generics, &bound_projection_names, ss.self_ty.as_ref());
+                        for ty in c.params.iter_mut().chain([&mut c.ret]).chain(&mut c.self_ty) {
+                            qualify_bound_projections(&p, ty, &ss.generics, &bound_projection_names, ss.self_ty.as_ref(), 0);
                         }
                     }
                     ss_own = c;
