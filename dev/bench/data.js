@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797040609772,
+  "lastUpdate": 1797040619193,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -445702,6 +445702,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/69f1dfc255d5ad9d96729da6ce5848924b45cd60"
         },
         "date": 1797039915858,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2182,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1672,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6427,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "066be6909efd445d669b1819cfbdb78943892507",
+          "message": "Materialize nested record statics through the const interpreter (#1793)",
+          "timestamp": "2026-12-12T10:39:57+09:00",
+          "tree_id": "aaec561664d6fda8c91b9a8c4945a305a8b60890",
+          "url": "https://github.com/mizchi/zust/commit/066be6909efd445d669b1819cfbdb78943892507"
+        },
+        "date": 1797040618408,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
