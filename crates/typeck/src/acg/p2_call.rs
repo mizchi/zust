@@ -2036,15 +2036,16 @@ impl Cx<'_> {
             }
             return self.expr(ne, expected);
         }
-        // The blanket `Into` on the receiver can use `From<Receiver>` for an array.
+        // The blanket `Into` on the receiver can use `From<Receiver>` for these targets.
         // Probe it before looking for methods of the receiver's `Deref` target.
-        if method == "into" && margs.is_empty()
+        if method == "into" && margs.is_empty() && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
-            && let Some(target @ Ty::Array(..)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(target @ (Ty::Array(..) | Ty::Bool)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
             && let Some(source) = self.peek(recv)
         {
             if !self.inherent_into_on(source) {
-                let selected = self.trait_candidate_where("__array::from", "From", |id| {
+                let name = if target == Ty::Bool { "bool::from" } else { "__array::from" };
+                let selected = self.trait_candidate_where(name, "From", |id| {
                     let sig = &self.prog.sigs[id as usize];
                     let mut solved = vec![None; sig.generics.len()];
                     sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
