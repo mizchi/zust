@@ -4337,7 +4337,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut thread_text: Option<bool> = None;
     let mut env_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
-    // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
+    // Whether the program names the Rc accessors or the Rc and Arc copy-on-write method.
     let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
     // Whether a program names an entry kind or refers to its `key` method. These checks run once for a program
     // that uses a map entry. The source index handles common spellings before scanning for unusual whitespace.
@@ -4585,12 +4585,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     }
                 }
             }
-            // (Rc's associated fns of common names, called as paths (`Rc::get_mut(&mut rc)`, `Rc::as_ptr(&rc)`,
-            // `Rc::make_mut(&mut rc)`): only when the program writes the name, not when another prelude item does (a
-            // Vec's `as_ptr`), so that a program using Rc does not take them for nothing)
+            // Select these associated functions when their names occur in the user's source.
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(n @ ("get_mut" | "as_ptr" | "make_mut")) = name.as_deref() {
-                    if owner(h as usize) == Some("Rc") {
+                    if matches!((owner(h as usize), n), (Some("Rc"), _) | (Some("Arc"), "make_mut")) {
                         let k = match n {
                             "get_mut" => 0,
                             "as_ptr" => 1,
