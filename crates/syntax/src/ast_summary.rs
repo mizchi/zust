@@ -1305,7 +1305,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let preds = {
         let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
         let mut ps = other_preds(&sig.generics, self_ty, &names);
-        // (and the header's on its parameters' associated types: the member's environment too)
+        // The header's predicates are also available in the member's environment.
         if let Some(o) = owner {
             ps.extend(o.preds.iter().cloned());
         }
@@ -6024,7 +6024,6 @@ fn note_unit_const_fn(item: &Item, sm: &mut Summary, sig: &SigSyn, fs: &PSig, bo
 /// [`summarize`] of a free fn with a body: its signature, and the closures in it
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let name = fs.name.clone();
-    note_const_fn(item, sm, fs, &name, false);
     let no_mangle = has_attr(&item.attrs, "no_mangle");
     // The executable uses the root main directly as its native entry point.
     // A renamed module function has already received its flattened Rust name.
@@ -6039,6 +6038,13 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
+    if sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty()
+        && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
+    {
+        note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
+    } else {
+        note_const_fn(item, sm, fs, &name, false);
+    }
     note_unit_const_fn(item, sm, &sig, fs, body, &name);
     // Layout helpers can require a named bound even when they take no value arguments.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
@@ -6802,6 +6808,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
             // (`(): PrivateDiv<N, D, ..>` (typenum's `impl Rem for UInt<..>`): the bound on `()` that chooses among the
             // impls of one trait for `()` at a member's `().m(..)` (the type checker's unit_trait_method)
             PTy::Tuple(v) if v.is_empty() => String::new(),
+            PTy::Ref(..) => String::new(),
             _ => continue,
         };
         let Ok(names) = bound_names(bs) else { continue };

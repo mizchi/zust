@@ -247,6 +247,23 @@ impl Cx<'_> {
         }
     }
 
+    /// Compare raw pointer values, using metadata to break ties between wide pointers.
+    pub(crate) fn raw_ptr_less(&mut self, left: Value, right: Value, ty: Ty, inclusive: bool) -> Value {
+        let order = if inclusive { IntCC::UnsignedLessThanOrEqual } else { IntCC::UnsignedLessThan };
+        if !ty.is_fat() {
+            return self.b.ins().icmp(order, left, right);
+        }
+        let left_addr = self.b.ins().load(PTR, mf(), left, 0);
+        let right_addr = self.b.ins().load(PTR, mf(), right, 0);
+        let left_metadata = self.b.ins().load(PTR, mf(), left, 8);
+        let right_metadata = self.b.ins().load(PTR, mf(), right, 8);
+        let address_less = self.b.ins().icmp(IntCC::UnsignedLessThan, left_addr, right_addr);
+        let address_equal = self.b.ins().icmp(IntCC::Equal, left_addr, right_addr);
+        let metadata_order = self.b.ins().icmp(order, left_metadata, right_metadata);
+        let tied = self.b.ins().band(address_equal, metadata_order);
+        self.b.ins().bor(address_less, tied)
+    }
+
     /// `a op b` (Expr::Binary) and the compound assignment `a op= b` (Expr::AssignOp)
     pub(crate) fn binary(&mut self, e: &Expr, expected: Option<Ty>, receiver_first: bool) -> R<V> {
         let (op, left, right, assign) = match e {
@@ -912,29 +929,17 @@ impl Cx<'_> {
                 let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
                 return err(pos, "pointers cannot be reliably compared during const eval");
             }
-            let (pa, pb) = (self.b.ins().load(PTR, mf(), l, 0), self.b.ins().load(PTR, mf(), r, 0));
-            let (ma, mb) = (self.b.ins().load(PTR, mf(), l, 8), self.b.ins().load(PTR, mf(), r, 8));
             let v = match op {
                 "==" | "!=" => {
+                    let (pa, pb) = (self.b.ins().load(PTR, mf(), l, 0), self.b.ins().load(PTR, mf(), r, 0));
+                    let (ma, mb) = (self.b.ins().load(PTR, mf(), l, 8), self.b.ins().load(PTR, mf(), r, 8));
                     let cc = if op == "==" { IntCC::Equal } else { IntCC::NotEqual };
                     let d = self.b.ins().icmp(cc, pa, pb);
                     let m = self.b.ins().icmp(cc, ma, mb);
                     if op == "==" { self.b.ins().band(d, m) } else { self.b.ins().bor(d, m) }
                 }
-                _ => {
-                    let (strict, eq_ok) = match op {
-                        "<" => (IntCC::UnsignedLessThan, IntCC::UnsignedLessThan),
-                        "<=" => (IntCC::UnsignedLessThan, IntCC::UnsignedLessThanOrEqual),
-                        ">" => (IntCC::UnsignedGreaterThan, IntCC::UnsignedGreaterThan),
-                        _ => (IntCC::UnsignedGreaterThan, IntCC::UnsignedGreaterThanOrEqual),
-                    };
-                    // (data words differ: their order; equal: the metadata's)
-                    let d_ord = self.b.ins().icmp(strict, pa, pb);
-                    let d_eq = self.b.ins().icmp(IntCC::Equal, pa, pb);
-                    let m_ord = self.b.ins().icmp(eq_ok, ma, mb);
-                    let tie = self.b.ins().band(d_eq, m_ord);
-                    self.b.ins().bor(d_ord, tie)
-                }
+                "<" | "<=" => self.raw_ptr_less(l, r, lt, op == "<="),
+                _ => self.raw_ptr_less(r, l, lt, op == ">="),
             };
             return Ok((Some(v), Ty::Bool));
         }
@@ -1542,10 +1547,9 @@ impl Cx<'_> {
                     return Ok(res);
                 }
                 // enum: the tags are equal, and so are that variant's fields
-                let (tag, variants) = (sd.tag, sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect::<Vec<_>>());
-                let ct = clif_ty(tag).unwrap();
-                let ta = self.b.ins().load(ct, mf(), a, 0);
-                let tb = self.b.ins().load(ct, mf(), b, 0);
+                let variants = sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect::<Vec<_>>();
+                let ta = self.load_tag(a, 0, sid);
+                let tb = self.load_tag(b, 0, sid);
                 let tag_eq = self.b.ins().icmp(IntCC::Equal, ta, tb);
                 // If the fields are all numbers, compare all variants without branching (safe to read)
                 let plain = variants
@@ -1932,12 +1936,11 @@ impl Cx<'_> {
         }
     }
 
-    /// The `&str` / `&[T]` the type inference gave a match or an `if` whose branches are of it and of a shared
-    /// reference to its std owner (`Some(s) => s` with `s: &Arc<str>` beside `None => "none"`, rustc's CoerceMany):
-    /// what each branch is coerced to, the first one too
+    /// The string or slice reference that type inference selected for a match or an `if`.
+    /// Each branch, including the first, is lowered with this common type.
     pub(crate) fn branch_common(&self, e: &Expr) -> Option<Ty> {
         // (the inference's own record of the expression, not peek's: it is asked of every if and match)
-        self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str | Ty::Slice(_))))
+        self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str) | Ty::Ref(_, Ty::Slice(_))))
     }
 
     pub(crate) fn finish_arm(
@@ -2183,9 +2186,8 @@ impl Cx<'_> {
             Some(d) if t == self.ret => d,
             _ => self.temp_fresh(t),
         };
-        let fields = if let Some(variant) = variant {
-            let tv = self.b.ins().iconst(clif_ty(def.tag).unwrap(), variant.discr);
-            self.b.ins().store(mf(), tv, a, 0);
+        let fields = if let Some((vi, variant)) = vi.zip(variant) {
+            self.store_tag(a, inst, vi);
             &variant.fields
         } else {
             &def.fields

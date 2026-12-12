@@ -153,6 +153,29 @@ trait ReferenceDefault: Sized {
 }
 impl ReferenceDefault for &MethodReceiver {}
 
+struct Bytes([u8; 1]);
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+trait Stream {
+    fn tag() -> u8;
+    fn stream_tag(&self) -> u8 {
+        Self::tag()
+    }
+}
+impl Stream for &Bytes {
+    fn tag() -> u8 { 7 }
+}
+impl Stream for &[u8] {
+    fn tag() -> u8 { 0 }
+}
+fn stream_tag<S: Stream>(stream: &mut S) -> u8 {
+    stream.stream_tag()
+}
+
 fn main() {
     forms();
     let mut wf = WriterFormatter { out: vec![] };
@@ -166,4 +189,6 @@ fn main() {
     println!("{}", String::from_utf8(wf.out).unwrap());
     let mut receiver = MethodReceiver;
     println!("{} {}", (&receiver).selected(), (&mut receiver).selected());
+    let bytes = Bytes([0]);
+    println!("{}", stream_tag(&mut &bytes));
 }

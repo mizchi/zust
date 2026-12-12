@@ -1295,7 +1295,7 @@ impl Cx<'_> {
         let Place::Mem(a, o, _) = p else {
             unreachable!()
         };
-        let tv = self.b.ins().load(clif_ty(tag).unwrap(), mf(), a, o);
+        let tv = self.load_tag(a, o, sid);
         let d = self.b.ins().iconst(clif_ty(tag).unwrap(), discr);
         let c = self.b.ins().icmp(IntCC::Equal, tv, d);
         self.require(c, fail);
@@ -4643,13 +4643,12 @@ impl Cx<'_> {
                 }
                 let sd = &self.prog.structs[sid as usize];
                 if sd.is_enum {
-                    let tag_ty = sd.tag;
                     let vs: Vec<(i64, Vec<(Ty, u32)>)> = sd
                         .variants
                         .iter()
                         .map(|v| (v.discr, v.fields.iter().filter(|f| self.needs_drop(f.1)).map(|f| (f.1, f.2)).collect()))
                         .collect();
-                    let tag = self.b.ins().load(clif_ty(tag_ty).unwrap(), mf(), p, 0);
+                    let tag = self.load_tag(p, 0, sid);
                     for (d, fs) in vs {
                         if fs.is_empty() {
                             continue;

@@ -717,12 +717,8 @@ impl Cx<'_> {
                     return Ok(());
                 }
                 // enum: copy the discriminant and clone that variant's fields
-                let tag_ty = sd.tag;
                 let variants: Vec<(i64, Vec<(String, Ty, u32)>)> = sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
-                let (size, _) = self.prog.size_align(t);
-                let _ = size;
-                let ct = clif_ty(tag_ty).unwrap();
-                let tag = self.b.ins().load(ct, mf(), src, 0);
+                let tag = self.load_tag(src, 0, sid);
                 // (first copy bitwise, then overwrite the fields that need it with clones)
                 self.copy(dst, src, t);
                 let done = self.b.create_block();

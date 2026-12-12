@@ -2913,9 +2913,18 @@ impl Session {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
+        // (the lint named in the crate's own lines: a dependency's interface after them (ws_source) that names it, an
+        // `#[allow(unreachable_code)]` of its own, is no reason to look, none of its code being this crate's. That parsed
+        // every fn of every dependency at each build of a crate that has one)
+        let names_unreachable_code = || if own_lines == 0 {
+            (has_attrs && src0.contains("unreachable_code")) || (item_attrs && src[..own_end].contains("unreachable_code"))
+        } else {
+            let own0 = src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(k, _)| &src0[..k]);
+            (has_attrs && own0.contains("unreachable_code"))
+                || (item_attrs && items[..user_src].iter().any(|it| own_line(&marks, own_lines, it.line) && src[it.start..it.end].contains("unreachable_code")))
+        };
         if self.ctx.lib.is_none()
-            && (deny_unreachable_code || (has_attrs && src0.contains("unreachable_code"))
-                || (item_attrs && src[..own_end].contains("unreachable_code")))
+            && (deny_unreachable_code || names_unreachable_code())
             && let Some(error) = unreachable::first_error(&src[..own_end], own_src0, &items[..user_src], &marks, &cfg)
         {
             return Err(error);
@@ -6049,9 +6058,17 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
         return None;
     }
     let plural = |n: usize| if n == 1 { "generic argument" } else { "generic arguments" };
+    // (whether an item names one of the traits: by its identifier tokens (SrcItem::idents, a raw one's `r#` too), not a
+    // search of its text for each trait's name, which took items × traits over a crate's dependencies' interfaces)
+    let names_one = |n: &str| decl.contains_key(n) || n.strip_prefix("r#").is_some_and(|n| decl.contains_key(n));
     for it in items {
         let text = &src[it.start..it.end];
-        if !decl.keys().any(|n| text.contains(n)) {
+        let named = if it.idents.is_empty() {
+            decl.keys().any(|n| text.contains(n))
+        } else {
+            it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(names_one))
+        };
+        if !named {
             continue;
         }
         let b = text.as_bytes();
@@ -7080,7 +7097,7 @@ fn first_unused_import(src: &str, items: &[SrcItem], own_lines: usize, lint_deni
         "Mul", "Div", "Rem", "Neg", "Not", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "Index", "IndexMut", "Drop", "Clone", "Copy",
         "Default", "Fn", "FnMut", "FnOnce", "Future", "IntoFuture", "Sum", "Product", "Step", "Termination", "Pointer", "LowerHex", "UpperHex",
         "Octal", "Binary", "LowerExp", "UpperExp", "Send", "Sync", "Sized", "Unpin", "SliceIndex", "Pattern", "ToSocketAddrs", "OsStrExt",
-        "OsStringExt", "PermissionsExt", "MetadataExt", "FileExt", "CommandExt", "ExitStatusExt", "AsRawFd", "FromRawFd", "IntoRawFd",
+        "OsStringExt", "PermissionsExt", "MetadataExt", "FileExt", "DirBuilderExt", "CommandExt", "ExitStatusExt", "AsRawFd", "FromRawFd", "IntoRawFd",
     ];
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let marks = if own_lines == 0 { Vec::new() } else { crate::prep::hoist_marks(src) };
@@ -13618,6 +13635,11 @@ impl Session {
                 }
             }
         };
+        // (the macro spans of the fn's own item, at offsets from its start (MacroSpans::range_key): the origins of its tokens,
+        // which its parse reads (parse_fn_with_spans). Not the whole source's, whose offsets every edit that changes a
+        // length before them moves: one edit of the crate's own code made every fn of a dependency with spans miss)
+        let spans_of = |ri: usize| a.macro_spans.as_ref().map(|m| m.range_key(a.items[ri].start, a.items[ri].end)).unwrap_or_default();
+        let item_spans = || spans_of(ii);
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
             hash_lexical_imports(ii, h);
@@ -13689,7 +13711,7 @@ impl Session {
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
             // (and the traits whose projections keep their arguments, Program::targ_traits)
             if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
-            if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
+            if ii < pf && a.macro_spans_key != 0 { h.add(&item_spans()); }
             h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             hash_variant_imports(id, &mut h);
@@ -13789,7 +13811,7 @@ impl Session {
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
         // (and the traits whose projections keep their arguments, Program::targ_traits)
         if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
-        if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
+        if a.macro_spans_key != 0 { h.add(&item_spans()); }
         h.add(&a.backend_id);
         h.add(&a.items[ii].hash);
         hash_variant_imports(id, &mut h);
@@ -13823,6 +13845,16 @@ impl Session {
                     hash_variant_imports(r as usize, h);
                     if scalar_scopes {
                         hash_lexical_imports(ri as usize, h);
+                    }
+                    // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
+                    // reads them, an edition among them, as the caller's own (item_spans))
+                    if a.macro_spans_key != 0 {
+                        h.add(&spans_of(ri as usize));
+                        for r2 in a.ref_fns(r as usize) {
+                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
+                                h.add(&spans_of(ri2 as usize));
+                            }
+                        }
                     }
                     if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri as usize) {
                         h.add(&mask);

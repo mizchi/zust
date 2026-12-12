@@ -3,7 +3,7 @@
 //! 1 ファイルの中の `macro_rules! name { (pattern) => { body }; .. }` を集め、`name!(..)` の呼び出しを
 //! 展開したテキストで置き換えてから字句解析に渡す。定義は空白で消す。
 //! - 展開は 1 行に収める (後ろの行番号を変えないため。エラーの列は展開の中ではずれる)
-//! - 式の位置では `({ .. })` で包み、トップレベル (アイテムの位置) ではそのまま
+//! - 式の展開をグループ化し、場所式と既存のブロックは括弧だけで包む。トップレベルではそのまま。
 //! - `$x:expr` などの断片は `( .. )` で包んで埋め込む (Rust の断片は不透明なので `$x * $x` の優先順位が変わらない)
 //! - 断片の種類: expr / ident / ty / pat / path / literal / tt / block / stmt / lifetime / item。
 //!   expr などはパターンの次の区切り (`,` / `;` / `=>` など) が出るまでのトークン列を取る
@@ -1824,6 +1824,7 @@ fn attributed_block_statement(mut body: String) -> String {
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
 fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>) {
+    let arrow_at = |i| matches!((body.get(i), body.get(i + 1)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>');
     let mut i = 0;
     while i < body.len() {
         match &body[i] {
@@ -1865,7 +1866,7 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             }
             // (a match arm binding just a name, `_x => ..`)
             Pt::Tok(TokenTree::Ident(n))
-                if matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>')
+                if arrow_at(i + 1)
                     && !(i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ':' || c.as_char() == '\'')) =>
             {
                 let n = n.to_string();
@@ -1893,7 +1894,8 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             Pt::Group(Delimiter::Parenthesis, inner, _)
                 if i > 0
                     && matches!(&body[i - 1], Pt::Tok(TokenTree::Ident(_)))
-                    && matches!((body.get(i + 1), body.get(i + 2)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>') =>
+                    && (arrow_at(i + 1) || matches!(body.get(i + 1), Some(Pt::Tok(TokenTree::Ident(k))) if k == "if")
+                        && (i + 2..body.len()).take_while(|&j| !matches!(&body[j], Pt::Tok(TokenTree::Punct(p)) if matches!(p.as_char(), ',' | ';'))).any(arrow_at)) =>
             {
                 let names: Vec<&Pt> = inner.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
                 if let [Pt::Tok(TokenTree::Ident(n))] = names[..] {
@@ -3161,15 +3163,33 @@ fn split_items(body: &str, editions: &[(usize, OriginMark)]) -> Option<(String, 
 }
 
 /// Group an expansion for the parser without adding a scope to a block it
-/// already contains. In particular, forwarded blocks keep their own tail scope.
+/// already contains or turning a place expression into a value expression.
 fn wrap_expanded_expression(body: &str, editions: &mut OriginMarks) -> String {
     let trimmed = body.trim();
+    let paren = |editions: &mut OriginMarks| {
+        editions.iter_mut().for_each(|(at, _)| *at += 1);
+        format!("({body})")
+    };
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         let bytes = trimmed.as_bytes();
         let tokens = crate::lexer::tokenize(bytes);
         if brackets(bytes, &tokens).0.first().is_some_and(|&close| close == tokens.len() - 1) {
-            editions.iter_mut().for_each(|(at, _)| *at += 1);
-            return format!("({body})");
+            return paren(editions);
+        }
+    }
+    if trimmed.as_bytes().last().is_some_and(|&end| {
+        end.is_ascii_alphanumeric() || !end.is_ascii() || matches!(end, b'_' | b'>' | b')' | b']' | b'}')
+    }) && let Ok(expr) = crate::parse::parse_expr(trimmed) {
+        use crate::parse::Expr;
+        let mut place = &expr;
+        while let Expr::Paren(inner) = place {
+            place = inner;
+        }
+        // A nested invocation is expanded in a later round and may itself yield a place.
+        if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Macro(..))
+            || matches!(place, Expr::Unary(op, ..) if op == "*")
+        {
+            return paren(editions);
         }
     }
     editions.iter_mut().for_each(|(at, _)| *at += 3);
@@ -4232,6 +4252,44 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
     aliases
 }
 
+/// Whether ranges given from the back of a text (each starting at or before the one before it) overlap
+fn overlap_from_back(ranges: impl Iterator<Item = (usize, usize)>) -> bool {
+    let mut before = usize::MAX;
+    for (a, e) in ranges {
+        if e > before || a > before {
+            return true;
+        }
+        before = a;
+    }
+    false
+}
+
+/// Edits of the text (the range each replaces and its new text) given from its back, made in one pass. Made one by
+/// one, each moved the whole text after it: an expansion round of a big crate made tens of thousands of them, which
+/// was most of the time of a build that expands its dependencies' macros. The loops above make the edits in place
+/// themselves when theirs overlap (overlap_from_back), as before. Edits that move less than the whole text in place
+/// (each moves the text after it; building the text anew copies all of it) are still made in place: the few edits
+/// near its end of most rounds of a small crate
+fn splice_from_back(text: &mut String, edits: Vec<(usize, usize, String)>) {
+    let moved = edits.iter().map(|(_, e, _)| text.len() - e).fold(0usize, usize::saturating_add);
+    if moved <= text.len() {
+        for (a, e, r) in edits {
+            text.replace_range(a..e, &r);
+        }
+        return;
+    }
+    let len = edits.iter().fold(text.len(), |n, (a, e, r)| n - (e - a) + r.len());
+    let mut out = String::with_capacity(len);
+    let mut at = 0;
+    for (a, e, r) in edits.iter().rev() {
+        out.push_str(&text[at..*a]);
+        out.push_str(r);
+        at = *e;
+    }
+    out.push_str(&text[at..]);
+    *text = out;
+}
+
 /// The outermost attribute and derive uses of the text, expanded (crate::pm::expand_items) and put in its place with
 /// as many lines as they had; the definitions' places (textual scope) move with the text. Whether one ran
 fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins) -> Result<bool, String> {
@@ -4241,6 +4299,8 @@ fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(Str
     if preps.is_empty() {
         return Ok(false);
     }
+    let one_pass = !overlap_from_back(preps.iter().rev().map(|p| (p.start, p.end)));
+    let mut edits = Vec::new();
     for item in preps.into_iter().rev() {
         let (a, e, mut r) = (item.start, item.end, item.text);
         let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
@@ -4255,8 +4315,9 @@ fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(Str
                 *v = *v + new_len - old_len;
             }
         }
-        text.replace_range(a..e, &r);
+        if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
     }
+    splice_from_back(text, edits);
     // (their cfgs now: a macro call in an item they give under a cfg that is off does not run. The strip keeps the
     // text's length and lines)
     if let Some(t) = cfg.and_then(|c| origins.strip_cfg(text, c)) {
@@ -5170,6 +5231,8 @@ fn expand_joined(
         // (the locations are put in their places once for the round's replacements, not moved at each)
         let located = if track_locations { origins.spans.as_mut().map(MacroSpans::take_locations) } else { None };
         let mut located_edits: Vec<crate::macro_spans::LocatedEdit> = Vec::new();
+        let one_pass = !overlap_from_back(reps.iter().map(|r| (r.0, r.1)));
+        let mut edits = Vec::new();
         for (a, e, rep, mut editions, context) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
@@ -5222,8 +5285,9 @@ fn expand_joined(
                 }
                 origins.edits.push((a, e - a, r.len()));
             }
-            text.replace_range(a..e, &r);
+            if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
         }
+        splice_from_back(&mut text, edits);
         if let Some(located) = located {
             located_edits.reverse();
             if let Some(spans) = origins.spans.as_mut() {
@@ -5873,6 +5937,8 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい)
         let again = reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros)
             || aliases.as_ref().is_some_and(|aliases| aliases.names.keys().any(|name| r.2.contains(name))));
+        let one_pass = !overlap_from_back(reps.iter().map(|r| (r.0, r.1)));
+        let mut edits = Vec::new();
         for (a, e, rep) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
@@ -5882,8 +5948,9 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             if again && round < depth_limit {
                 origins.record(a, e - a, r.len());
             }
-            text.replace_range(a..e, &r);
+            if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
         }
+        splice_from_back(&mut text, edits);
         // (a macro whose expansion grows each round (`m!($({ x } $t)*)` calling itself) would fill the memory long
         // before the round limit: stop at 64 times the source, as an error)
         if text.len() > limit {
@@ -7381,6 +7448,27 @@ const VALUE: V = include!("value.rs");
         assert!(norm.contains("letcurrent__mh=module::current();current__mh"), "{norm}");
     }
 
+    #[test]
+    fn hygiene_keeps_a_macro_argument_outside_a_guarded_arm_binding() {
+        let src = r#"
+macro_rules! combine {
+    ($previous:expr, $next:expr) => {{
+        match $next {
+            Err(e) if !e.is_empty() => Err::<(), _>($previous + e.as_str()),
+            res => res,
+        }
+    }};
+}
+fn main() {
+    let e = String::from("a");
+    let _ = combine!(e, Err(String::from("b")));
+}
+"#;
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("Err(e__mh)if!e__mh.is_empty()=>Err::<(),_>(e+e__mh.as_str())"), "{norm}");
+    }
+
     /// A call among the items of `impl .. for [T; N]` is an item there (the `;` in the head's brackets ends nothing):
     /// its `;` goes (yoke, defmt). A statement call's items and the braced calls after them stay statements, and one
     /// that gives nothing leaves nothing (bitflags): no `({ .. }) ({ })`
@@ -7498,7 +7586,8 @@ fn nested() {
             let flat = flat.replace("({", "").replace("})", "");
             for expected in ["forwarded=37", "emitted=37", "before=stringify!(ident)", "local=41", "shadow=42",
                 "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46", "written=47", "named=48"] {
-                assert!(flat.contains(expected), "{expected}: {flat}");
+                let (binding, value) = expected.split_once('=').unwrap();
+                assert!(flat.contains(expected) || flat.contains(&format!("{binding}=({value})")), "{expected}: {flat}");
             }
         }
     }

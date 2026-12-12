@@ -161,6 +161,8 @@ impl Cx<'_> {
             "first_chunk_mut" => Some(("__exr_slice_first_chunk_mut", true)),
             "last_chunk_mut" => Some(("__exr_slice_last_chunk_mut", true)),
             "split_last_chunk" => Some(("__exr_slice_split_last_chunk", false)),
+            "align_to" => Some(("__exr_slice_align_to", false)),
+            "align_to_mut" => Some(("__exr_slice_align_to_mut", true)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
             "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
@@ -227,6 +229,11 @@ impl Cx<'_> {
                 let r = &*mc_recv;
                 let re: Expr = if is_place_expr(r) { r.clone() } else { Expr::Ref(false, Box::new(Expr::Paren(Box::new(r.clone())))) };
                 let (base, len, elem) = self.indexable(&re)?;
+                if name == "concat" && mc_args.is_empty() && let Ty::Ref(false, Ty::Slice(inner)) = elem {
+                    let fat = self.make_fat_v(base, len);
+                    let st = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
+                    return self.call_named("__exr_concat_slices", vec![**inner], &[(fat, st)], SP).map(Some);
+                }
                 // concat of a Vec of Vecs: clone the elements into one Vec
                 if let (Ty::Struct(es), "concat") = (elem, name.as_str()) {
                     if let Some((_, _, inner)) = self.vec_fields(es) {
@@ -518,9 +525,10 @@ impl Cx<'_> {
                     let flows = self.bk_on() && self.bk_ret_from(id, 0);
                     self.bk_builtin_recv(mc, mc_recv, m, flows);
                 }
-                // Chunk and split views borrow the backing storage from any slice receiver.
+                // Chunk, aligned and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
+                        | "__exr_slice_align_to" | "__exr_slice_align_to_mut"
                         | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
@@ -537,7 +545,24 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                let result = if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
+                let result = if matches!(f, "__exr_slice_align_to" | "__exr_slice_align_to_mut") {
+                    if mc_tf.len() > 1 {
+                        return err(expr_start(mc), format!("method takes 1 generic argument but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                    }
+                    let result = expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied());
+                    let target = match mc_tf.as_slice() {
+                        [GArg::Ty(ty)] if !matches!(ty, crate::parse::Ty::Infer) => Some(self.parse_ty(ty)?),
+                        _ => result.and_then(|ty| {
+                            let Ty::Struct(tuple) = ty else { return None };
+                            let (Ty::Ref(_, Ty::Slice(element)), _) = self.prog.field(tuple, "1")? else { return None };
+                            Some(**element)
+                        }),
+                    };
+                    if let Some(target) = target && self.prog.maybe_unsized(target) {
+                        return err(expr_start(mc), format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(target)));
+                    }
+                    result
+                } else if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
                     expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
                 } else if tf.is_none()
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
@@ -1374,6 +1399,32 @@ impl Cx<'_> {
         let args: Vec<&Expr> = mc_args.iter().collect();
         let name = mc_name.to_string();
         Ok(Some(match name.as_str() {
+            "min" | "max" if self.prog.prim_method(pt, &name).is_none() => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                let [right] = args.as_slice() else {
+                    return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+                };
+                if self.user_code && (self.const_fn || self.const_initializer) {
+                    return err(span.at, "pointers cannot be reliably compared during const eval");
+                }
+                // Preserve the wide receiver's value if evaluating the argument overwrites its slot.
+                let left = if pt.is_fat() {
+                    let snapshot = self.temp(pt);
+                    self.copy(snapshot, p, pt);
+                    snapshot
+                } else {
+                    p
+                };
+                let (value, ty) = self.expr(right, Some(pt))?;
+                let (value, ty) = self.deref_coerce(value, ty, pt);
+                self.same(span.at, ty, pt)?;
+                let Some(right) = value else { return Ok(Some((None, Ty::Never))) };
+                let ordered = self.raw_ptr_less(left, right, pt, true);
+                let (first, second) = if name == "min" { (left, right) } else { (right, left) };
+                (Some(self.b.ins().select(ordered, first, second)), pt)
+            }
             "replace" if matches!(pt, Ty::Ptr(true, _)) => {
                 if !mc_tf.is_empty() {
                     return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
