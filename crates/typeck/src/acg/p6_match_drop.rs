@@ -785,6 +785,16 @@ impl Cx<'_> {
         r?;
         if concrete_pattern {
             self.record_concrete_pattern();
+        } else if let Pat::TupleStruct(path, fields) = &**lpat
+            && path.segs.last().is_some_and(|segment| segment.name == "Some")
+            && let [Pat::Ident(false, _, name, None)] = fields.as_slice()
+            && let Some(Ty::Struct(option)) = self.gen_ty(lexpr, 0)
+            && self.std_struct_name(option) == "Option"
+            && let [payload] = self.prog.structs[option as usize].args.as_slice()
+            && self.prog.has_param(*payload)
+            && let Some((_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().find(|(bound, _, _)| bound == name))
+        {
+            self.gen_lets.push((*location, *payload));
         }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
@@ -1285,7 +1295,7 @@ impl Cx<'_> {
         let Place::Mem(a, o, _) = p else {
             unreachable!()
         };
-        let tv = self.b.ins().load(clif_ty(tag).unwrap(), mf(), a, o);
+        let tv = self.load_tag(a, o, sid);
         let d = self.b.ins().iconst(clif_ty(tag).unwrap(), discr);
         let c = self.b.ins().icmp(IntCC::Equal, tv, d);
         self.require(c, fail);
@@ -4633,13 +4643,12 @@ impl Cx<'_> {
                 }
                 let sd = &self.prog.structs[sid as usize];
                 if sd.is_enum {
-                    let tag_ty = sd.tag;
                     let vs: Vec<(i64, Vec<(Ty, u32)>)> = sd
                         .variants
                         .iter()
                         .map(|v| (v.discr, v.fields.iter().filter(|f| self.needs_drop(f.1)).map(|f| (f.1, f.2)).collect()))
                         .collect();
-                    let tag = self.b.ins().load(clif_ty(tag_ty).unwrap(), mf(), p, 0);
+                    let tag = self.load_tag(p, 0, sid);
                     for (d, fs) in vs {
                         if fs.is_empty() {
                             continue;

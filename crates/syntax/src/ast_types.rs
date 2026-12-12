@@ -485,6 +485,9 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
 /// the self type and the arguments (`<S as Trait<usize>>::Assoc` is `#targs:Trait#Assoc` of `(S, usize)`)
 pub const TARGS_PREFIX: &str = "#targs:";
 
+/// The result projection of a type bounded by a callable trait.
+pub const FN_OUTPUT: &str = "__FnOutput";
+
 /// The name a generic associated type's application has: `P::Pointer<String>` is the associated type
 /// `#gat:Pointer` of the tuple `(P, String)` (Program::assoc_of takes it apart)
 pub const GAT_PREFIX: &str = "#gat:";
@@ -625,6 +628,12 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             _ => a,
         };
         return Ok(TySyn::App("OptIter".into(), vec![item]));
+    }
+    if n == 3 && p.segs[0].name == "std" && p.segs[1].name == "path" && last.name == "Iter" {
+        if last.args.iter().any(|arg| !matches!(arg, GArg::Lifetime(_))) {
+            return Err("`std::path::Iter` takes no type or const arguments".into());
+        }
+        return Ok(TySyn::Named("__PathIter".into()));
     }
     // `hash_map::Iter<'a, K, V>` / `btree_map::Keys<'a, K, V>` / `hash_set::Iter<'a, T>` / `vec_deque::IntoIter<T>`
     // (ahash's `type IntoIter = hash_map::Iter<'a, K, V>`): what the collections' methods give, the prelude's types of

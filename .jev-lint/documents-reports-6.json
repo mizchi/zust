@@ -272,6 +272,30 @@
     "docs_reports_2026-12-11-02-region-check-133.ja": {
       "path": "docs/ja/reports/2026-12-11-02-region-check-133.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-11-03-region-check-134.en": {
+      "path": "docs/reports/2026-12-11-03-region-check-134.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-11-03-region-check-134.ja": {
+      "path": "docs/ja/reports/2026-12-11-03-region-check-134.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-11-04-region-check-135.en": {
+      "path": "docs/reports/2026-12-11-04-region-check-135.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-11-04-region-check-135.ja": {
+      "path": "docs/ja/reports/2026-12-11-04-region-check-135.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-12-01-trait-check-136.en": {
+      "path": "docs/reports/2026-12-12-01-trait-check-136.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-12-01-trait-check-136.ja": {
+      "path": "docs/ja/reports/2026-12-12-01-trait-check-136.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -647,6 +671,39 @@
       },
       "target": {
         "source": "docs_reports_2026-12-11-02-region-check-133.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-11-03-region-check-134",
+      "topic": "The Japanese file docs/ja/reports/2026-12-11-03-region-check-134.md is a faithful translation of docs/reports/2026-12-11-03-region-check-134.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-11-03-region-check-134.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-11-03-region-check-134.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-11-04-region-check-135",
+      "topic": "The Japanese file docs/ja/reports/2026-12-11-04-region-check-135.md is a faithful translation of docs/reports/2026-12-11-04-region-check-135.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-11-04-region-check-135.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-11-04-region-check-135.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-12-01-trait-check-136",
+      "topic": "The Japanese file docs/ja/reports/2026-12-12-01-trait-check-136.md is a faithful translation of docs/reports/2026-12-12-01-trait-check-136.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-12-01-trait-check-136.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-12-01-trait-check-136.ja"
       }
     }
   ]

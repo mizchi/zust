@@ -4997,6 +4997,55 @@ impl Cx<'_> {
         m != 0 && i < 63 && m >> i & 1 == 1
     }
 
+    /// Whether what an argument passed by value for parameter k holds cannot flow into the result, by the callee's
+    /// written lifetimes: each lifetime of the parameter's type is one the result does not name, nor one a lifetime the
+    /// result names is declared to be outlived by (`fn exploit<'a, 'b>(a: Cell<&'a str>) -> Cell<&'b str>`,
+    /// implied-bounds/dyn-erasure-no-tait.rs). Not where another parameter (or the impl's self type) names one of its
+    /// lifetimes and one of the result's, whose implied bounds may relate them (`y: &'b &'a ()`), nor a parameter or a
+    /// result with a type parameter, an elided result, or an `impl Trait` / `async` result
+    pub(crate) fn bk_arg_apart(&self, id: u32, k: usize) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
+        let sig = &self.prog.sigs[id as usize];
+        let Some(rs) = sig.regions.as_deref() else { return false };
+        if rs.slots.len() != sig.params.len() + 1 || sig.ret_from & crate::types::OPAQUE_FROM != 0 || sig.ret_from & (1 << 63) == 0 {
+            return false;
+        }
+        let (Some(&pt), Some(pc), Some(rc)) = (sig.params.get(k), rs.slots.get(k), rs.slots.last()) else { return false };
+        if self.prog.has_param(pt) || self.prog.has_param(sig.ret) || pc.is_empty() || !rs.ty_outlives.is_empty() || !rs.derived_ty.is_empty() || !rs.ret_proj.is_empty() {
+            return false;
+        }
+        // (a path written without its lifetimes, R_ELIDED_ADT: in the result only of a type that has none, so that each
+        // region of the result is one it names; in the parameter, fresh ones)
+        let rc_named = rc.iter().filter(|&&c| c <= R_STATIC).count();
+        if !rc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT) || super::regionck::count(self.prog, sig.ret, 0) != Some(rc_named) {
+            return false;
+        }
+        if !pc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED || c == R_ELIDED_ADT) {
+            return false;
+        }
+        // (the lifetimes the result may be: its own, and what is declared to outlive one of them)
+        let mut ret: Vec<u8> = rc.iter().copied().filter(|&c| c < R_STATIC).collect();
+        let rel = rs.outlives.iter().copied().chain(rs.derived.iter().map(|d| (d.1, d.2)));
+        let rel: Vec<(u8, u8)> = rel.collect();
+        loop {
+            let n = ret.len();
+            for &(a, b) in &rel {
+                if ret.contains(&b) && !ret.contains(&a) {
+                    ret.push(a);
+                }
+            }
+            if ret.len() == n {
+                break;
+            }
+        }
+        let own: Vec<u8> = pc.iter().copied().filter(|&c| c < R_STATIC).collect();
+        if own.iter().any(|c| ret.contains(c)) {
+            return false;
+        }
+        let both = |cs: &[u8]| cs.iter().any(|c| own.contains(c)) && cs.iter().any(|c| ret.contains(c));
+        !(rs.slots[..sig.params.len()].iter().enumerate().any(|(j, cs)| j != k && both(cs)) || both(&rs.self_slots))
+    }
+
     /// A returned NonNull can carry a lifetime from inside the receiver independently of its outer borrow.
     /// The fields of a method's tuple result that the receiver's loan does not flow into: the first one by
     /// bk_separate_tuple_receiver, and a first or last field `&'d T` (T holding no references, written without a path)

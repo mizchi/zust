@@ -12062,3 +12062,165 @@ fn main() {}
 "#;
     errors_at(revisited, &[(3, "mutably borrowed")], "the same place is still borrowed on the next iteration");
 }
+
+#[test]
+fn part134_self_in_an_invariant_place_uses_the_parameters() {
+    // (`Self` in an invariant place, `PhantomData<*mut Self>`, a cell of `Self` or a trait object's argument, makes
+    // each parameter invariant, so none is unused (no E0392); behind a covariant or contravariant wrapper,
+    // `PhantomData<Self>` or `fn(Self)`, it is only used recursively. As rustc 1.97)
+    const UNUSED: &str = "parameter `'a`";
+    part118_cases(&[
+        ("struct S<'a>(std::marker::PhantomData<*mut Self>);\n", None, None),
+        ("struct S<'a, T>(std::marker::PhantomData<std::cell::Cell<Self>>);\n", None, None),
+        ("struct S<'a>(std::marker::PhantomData<Box<dyn Fn(Self)>>);\n", None, None),
+        ("struct S<'a>(std::marker::PhantomData<Self>);\n", Some((1, UNUSED)), Some((1, UNUSED))),
+        ("struct S<'a>(std::marker::PhantomData<fn(Self)>);\n", Some((1, UNUSED)), Some((1, UNUSED))),
+    ]);
+}
+
+#[test]
+fn part134_stricter_method_bounds_of_tuple_impls() {
+    // (an impl for `()` whose method adds `'a: 'static` has stricter requirements than its trait (E0276), at the
+    // bound's lifetime; with an opaque result in the trait the result differs first (E0053 is not tried here); the
+    // same bounds as the trait's are fine. As rustc 1.97)
+    const E0276: &str = "impl has stricter requirements than trait";
+    part118_cases(&[
+        ("trait Extend {\n    fn extend<'a: 'a>(_: &'a str) -> (u8, &'static str);\n}\nimpl Extend for () {\n    fn extend<'a: 'a>(s: &'a str) -> (u8, &'static str)\n    where\n        'a: 'static,\n    {\n        (0, s)\n    }\n}\n", Some((7, E0276)), Some((7, E0276))),
+        ("trait Extend {\n    fn extend<'a: 'a>(_: &'a str) -> (u8, &'a str);\n}\nimpl Extend for () {\n    fn extend<'a: 'a>(s: &'a str) -> (u8, &'a str) {\n        (0, s)\n    }\n}\n", None, None),
+        ("trait Extend {\n    fn extend<'a: 'static>(_: &'a str) -> (u8, &'static str);\n}\nimpl Extend for (u8,) {\n    fn extend<'a: 'static>(s: &'a str) -> (u8, &'static str) {\n        (0, s)\n    }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part134_impl_method_types_well_formed_under_the_trait_signature() {
+    // (the types of an impl method's signature must be well formed under the implied bounds of the trait method's
+    // signature, not its own: `&'a M<'b>` for `&'c M<'c>` is not (E0491, at the fn), nor a hidden type
+    // `&'static &'x u8` for `impl Sized + 'x` (at the result); `&'b M<'b>`, `&'a u8` from `&self` of `S<'a>` for an
+    // elided `&u8`, and the trait's own signature are fine. As rustc 1.97)
+    const E0491: &str = "reference has a longer lifetime than the data it references (E0491)";
+    part118_cases(&[
+        ("use std::cell::RefCell;\npub struct M<'a> {\n    l: RefCell<Vec<Box<dyn FnMut(()) + 'a>>>,\n}\npub trait I {\n    fn listeners<'c>(&'c self) -> &'c M<'c>;\n}\nimpl<'a> I for M<'a> {\n    fn listeners<'b>(&'b self) -> &'a M<'b> {\n        self\n    }\n}\n", Some((9, E0491)), Some((9, E0491))),
+        ("trait Tr {\n    fn f<'x>(x: &'x u8) -> impl Sized + 'x;\n}\nimpl Tr for () {\n    fn f<'x>(x: &'x u8) -> Option<&'static &'x u8> {\n        None\n    }\n}\n", Some((5, E0491)), Some((5, E0491))),
+        ("use std::cell::RefCell;\npub struct M<'a> {\n    l: RefCell<Vec<Box<dyn FnMut(()) + 'a>>>,\n}\npub trait I {\n    fn listeners<'c>(&'c self) -> &'c M<'c>;\n}\nimpl<'a> I for M<'a> {\n    fn listeners<'b>(&'b self) -> &'b M<'b> {\n        unimplemented!()\n    }\n}\n", None, None),
+        ("struct S<'a>(&'a u8);\ntrait Tr {\n    fn get(&self) -> &u8;\n}\nimpl<'a> Tr for S<'a> {\n    fn get(&self) -> &'a u8 {\n        self.0\n    }\n}\n", None, None),
+        ("trait Tr {\n    fn f<'x, 'y>(a: &'x &'y u8) -> Option<&'x &'y u8>;\n}\nimpl Tr for () {\n    fn f<'x, 'y>(a: &'x &'y u8) -> Option<&'x &'y u8> {\n        Some(a)\n    }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part134_cycles_through_associated_type_bounds_of_supertraits() {
+    // (`trait B: A<T: B>` asks for the implied clauses of `B` while computing them (E0391), also through another
+    // trait's supertraits; a bound on another trait is fine. As rustc 1.97)
+    const E0391: &str = "cycle detected when computing the implied clauses of";
+    part118_cases(&[
+        ("trait A {\n    type T;\n}\ntrait B: A<T: B> {}\n", Some((4, E0391)), Some((4, E0391))),
+        ("trait A {\n    type T;\n}\ntrait B: A<T: C> {}\ntrait C: B {}\n", Some((4, E0391)), Some((4, E0391))),
+        ("trait A {\n    type T;\n}\ntrait B: A<T: std::fmt::Debug> {}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part134_by_value_arguments_whose_regions_do_not_reach_the_result() {
+    // (a by-value argument whose lifetimes are none of the result's (nor outlive one of them) gives the result no
+    // loans: the local may be dropped while the result lives; a result that names the argument's lifetime, or one
+    // the argument's lifetime outlives, keeps the loan (E0505). As rustc 1.97)
+    part118_cases(&[
+        ("use std::cell::Cell;\nfn exploit<'a, 'b>(a: Cell<&'a str>) -> Cell<&'b str> {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a: Cell<&str> = Cell::new(&local[..]);\n    let r = exploit(a);\n    drop(local);\n    let _ = r;\n}\n", None, None),
+        ("fn exploit<'a, 'b>(a: Option<&'a str>) -> Option<&'b str> {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a = Some(&local[..]);\n    let r = exploit(a);\n    drop(local);\n    let _ = r;\n}\n", None, None),
+        ("use std::cell::Cell;\nfn exploit<'a, 'b: 'a>(a: Cell<&'b str>) -> Cell<&'a str> {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a: Cell<&str> = Cell::new(&local[..]);\n    let r = exploit(a);\n    drop(local);\n    let _ = r;\n}\n", Some((9, "cannot move out of `local` because it is borrowed")), Some((9, "cannot move out of `local` because it is borrowed"))),
+        ("use std::cell::Cell;\nfn exploit<'a, 'b>(a: Cell<&'a str>, _y: &'b &'a ()) -> &'b str {\n    unimplemented!()\n}\nfn g() {\n    let local = String::from(\"x\");\n    let a: Cell<&str> = Cell::new(&local[..]);\n    let u = &&();\n    let r = exploit(a, u);\n    drop(local);\n    let _ = r;\n}\n", Some((10, "cannot move out of `local` because it is borrowed")), Some((10, "cannot move out of `local` because it is borrowed"))),
+    ]);
+}
+
+#[test]
+fn part135_unnormalized_projection_arguments_imply_their_bounds() {
+    // (a parameter's unnormalized projection `<&'static &'s () as Project>::Ty` is well formed only if `'s: 'static`,
+    // which the signature then implies: the fn may return `s` as `&'static str`, and its callers must pass a
+    // `'static` string (E0597); `<&'a &'b () as Project>::Ty` implies `'b: 'a` without making the lifetimes early
+    // bound (the fn still coerces to a higher-ranked fn pointer). An impl method's unnormalized types must be well
+    // formed under the trait method's bounds: `'s: 'static` for a method lifetime is E0803, for an impl lifetime
+    // E0491; `'b: 'a` between method lifetimes is fine. As rustc 1.97)
+    const PROJECT: &str = "trait Project { type Ty; }\nimpl Project for &'_ &'_ () { type Ty = (); }\n";
+    const E0597: &str = "does not live long enough";
+    const E0803: &str = "cannot infer an appropriate lifetime for lifetime parameter 's in generic type due to conflicting requirements";
+    const E0491: &str = "reference has a longer lifetime than the data it references (E0491)";
+    let cases = [
+        ("fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str { s }\nfn g() {\n    let l = String::from(\"x\");\n    let v = get(&l, ());\n    let _ = v;\n}\n", Some((6, E0597))),
+        ("fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str { s }\nfn g() {\n    let v = get(\"x\", ());\n    let _ = v;\n}\n", None),
+        ("fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str { y }\nfn g() {\n    let s = String::from(\"a\");\n    let r;\n    {\n        let t = String::from(\"b\");\n        r = get(&s, &t, ());\n    }\n    let _ = r;\n}\n", Some((9, E0597))),
+        ("fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str { y }\nfn g() {\n    let f: for<'x, 'y> fn(&'x str, &'y str, ()) -> &'x str = get;\n    let _ = f;\n}\n", None),
+        ("trait Trait {\n    fn get<'s>(s: &'s str, _: ()) -> &'static str;\n}\nimpl Trait for () {\n    fn get<'s>(s: &'s str, _: <&'static &'s () as Project>::Ty) -> &'static str {\n        s\n    }\n}\n", Some((7, E0803))),
+        ("trait Trait {\n    fn get<'s>(s: &'s str, _: ()) -> &'static str;\n}\nstruct S<'s>(&'s ());\nimpl<'s> Trait for S<'s> {\n    fn get<'t>(s: &'t str, _: <&'static &'s () as Project>::Ty) -> &'static str {\n        \"\"\n    }\n}\n", Some((8, E0491))),
+        ("trait Trait {\n    fn get<'a, 'b>(x: &'a str, y: &'b str, _: ()) -> &'a str;\n}\nimpl Trait for () {\n    fn get<'a, 'b>(x: &'a str, y: &'b str, _: <&'a &'b () as Project>::Ty) -> &'a str {\n        y\n    }\n}\n", None),
+    ];
+    let cases: Vec<(String, _)> = cases.iter().map(|(s, e)| (format!("{PROJECT}{s}"), *e)).collect();
+    let cases: Vec<(&str, _, _)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part135_closure_bounds_for_one_lifetime_against_higher_ranked_bounds() {
+    // (a type parameter bounded by `FnOnce(&mut V<'a>)` or `FnOnce(&'a u8)` for one lifetime, `'static` too, is no
+    // closure for every lifetime, as a callee's elided or `for<'x>` bound asks (E0277, at the argument); a
+    // higher-ranked bound (`for<'r>`, elided, `impl Fn(&u8)`, in a where clause) meets it, a callee whose bound
+    // names its own lifetime takes one for that lifetime, and a recursive call through a closure is fine. As
+    // rustc 1.97)
+    const E0277: &str = "closure, found `F`";
+    part118_cases(&[
+        ("struct V<'a>(&'a u8);\nfn need<F: FnOnce(&mut V)>(_f: F) {}\nfn have<'a, F: FnOnce(&mut V<'a>)>(f: F) {\n    need(f)\n}\n", Some((4, E0277)), Some((4, E0277))),
+        ("struct V<'a>(&'a u8);\nfn need<F: FnOnce(&mut V<'_>)>(_f: F) {}\nfn have<'a, F: FnOnce(&mut V<'a>)>(f: F) {\n    need(f)\n}\n", Some((4, E0277)), Some((4, E0277))),
+        ("fn need<F: for<'x> FnOnce(&'x u8)>(_f: F) {}\nfn have<'a, F: FnOnce(&'a u8)>(f: F) {\n    need(f)\n}\n", Some((3, E0277)), Some((3, E0277))),
+        ("fn need<F: for<'x> FnOnce(&'x u8)>(_f: F) {}\nfn have<F: FnOnce(&'static u8)>(f: F) {\n    need(f)\n}\n", Some((3, E0277)), Some((3, E0277))),
+        ("fn need<F: FnOnce(&u8)>(_f: F) {}\nfn need2<'b, F: FnOnce(&'b u8)>(_f: F, _x: &'b u8) {}\nfn need3<F: Fn(&u8) -> usize>(_f: F) {}\nfn w2<'a, F: Fn(&'a u8)>(f: F, x: &'a u8) { need2(f, x) }\nfn w3<F: for<'r> Fn(&'r u8)>(f: F) { need(f) }\nfn w4<F: Fn(&u8)>(f: F) { need(f) }\nfn w5<F>(f: F) where F: for<'r> FnMut(&'r u8) { need(f) }\nfn w6<F: Fn(&u8) -> usize + Clone>(f: F) { need3(f.clone()); need3(f) }\nfn w8(f: impl Fn(&u8)) { need(f) }\nfn w9<'a>(f: impl Fn(&'a u8)) { need2(f, &0) }\n", None, None),
+        ("#[derive(Copy, Clone)]\nstruct Path<'a: 'b, 'b> {\n    x: &'a i32,\n    tail: Option<&'b Path<'a, 'b>>,\n}\n#[allow(unconditional_recursion)]\nfn foo<'a, 'b, F>(p: Path<'a, 'b>, mut f: F)\nwhere\n    F: for<'c> FnMut(Path<'a, 'c>),\n{\n    foo(p, |x| f(x))\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part136_coherence_goals_another_crate_may_implement() {
+    // (an overlap check's goal that no impl here gives may still hold when another crate can add the impl: the
+    // impls conflict (E0119, at the later impl). Upstream: neither the trait nor an input, under the fundamental `&`,
+    // `&mut`, `Box` and `Pin`, is the program's, so std may add it (`Vec<u8>: Display`, `String: Copy`, `Rc<u8>:
+    // Send`, `(): Iterator`, `Option<L>: Display`, `(L, u8): Iterator`, `String: Clone` holding for a parameter).
+    // Downstream: an input under those wrappers is left open by the unifier (`A: Bar<X>`, `A: Trait2<Box<X>>`,
+    // `Pin<U>: Display`), which a downstream crate may make its own type. As rustc 1.97)
+    const E0119: &str = "conflicting implementations of trait `Foo`";
+    part118_cases(&[
+        ("use std::fmt::Display;\ntrait Foo {}\nimpl<T: Display> Foo for T {}\nimpl Foo for Vec<u8> {}\n", Some((4, E0119)), Some((4, E0119))),
+        ("trait Foo {}\nimpl<T: Copy> Foo for T {}\nimpl Foo for String {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo {}\nimpl<T: Send> Foo for T {}\nimpl Foo for std::rc::Rc<u8> {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo {}\nimpl<T: Iterator> Foo for T {}\nimpl Foo for () {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("use std::fmt::Display;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for Option<L> {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator> Foo for T {}\nimpl Foo for (L, u8) {}\n", Some((4, E0119)), Some((4, E0119))),
+        ("trait Foo<X> {}\nimpl<T, X: Clone> Foo<X> for T {}\nimpl Foo<String> for u8 {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<X> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<Box<X>> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<&'static X> for A {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("use std::fmt::Display;\nuse std::pin::Pin;\ntrait Foo {}\nimpl<T: Display> Foo for T {}\nimpl<U> Foo for Pin<U> {}\n", Some((5, E0119)), Some((5, E0119))),
+        ("trait Foo {}\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for Vec<u8> {}\n", Some((3, E0119)), Some((3, E0119))),
+        ("trait Foo<X> {}\nimpl<T: Iterator<Item = X>, X> Foo<X> for T {}\nimpl Foo<u8> for () {}\n", Some((3, E0119)), Some((3, E0119))),
+    ]);
+}
+
+#[test]
+fn part136_coherence_goals_only_this_crate_can_implement() {
+    // (a goal of the overlap check that is knowable, no other crate being able to add an impl for it, tells the
+    // impls apart when it fails: the program's trait, a fundamental one (Sized, the Fn traits), an input of the
+    // program's under `&`, `Box` or `Pin` (`&L: Display`, `Box<L>: Iterator`, `Pin<Box<L>>: Display`), a binding the
+    // type's own impl does not meet (`L: Iterator<Item = u8>` with u16 items); and an argument
+    // the unifier leaves open under a type that is not fundamental (`A: Foo<Vec<X>>`), the implicit `T: Sized`
+    // (`str`), a supertrait the goal's self type lacks (`A: Super`). As rustc 1.97)
+    part118_cases(&[
+        ("use std::fmt::Display;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for L {}\nimpl Foo for &L {}\nimpl Foo for Box<L> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator> Foo for T {}\nimpl Foo for Box<L> {}\nimpl Foo for str {}\n", None, None),
+        ("use std::fmt::Display;\nuse std::pin::Pin;\ntrait Foo {}\nstruct L;\nimpl<T: Display> Foo for T {}\nimpl Foo for Pin<Box<L>> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Fn()> Foo for T {}\nimpl Foo for L {}\nimpl Foo for u8 {}\nimpl<U> Foo for Vec<U> {}\n", None, None),
+        ("trait Foo {}\ntrait Foo2 {}\nimpl<T: Foo2> Foo for T {}\nimpl<U: Foo2> Foo2 for Vec<U> {}\nimpl Foo for u8 {}\nimpl Foo for Vec<String> {}\n", None, None),
+        ("trait Foo {}\n#[derive(Clone)]\nstruct L;\nimpl<T: Copy> Foo for T {}\nimpl Foo for L {}\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo<X> {}\ntrait Bar<X> {}\npub struct A;\nimpl<X, T: Bar<X>> Foo<X> for T {}\nimpl<X> Foo<Vec<X>> for A {}\n", None, None),
+        ("trait Super {}\ntrait Sub<X>: Super {}\npub struct A;\ntrait Foo<X> {}\nimpl<X, T: Sub<X>> Foo<X> for T {}\nimpl<X> Foo<Box<X>> for A {}\n", None, None),
+        ("trait Foo<X> {}\nstruct L;\nimpl<T: Into<X>, X> Foo<X> for T {}\nimpl Foo<L> for u8 {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for Box<L> {}\n", None, None),
+        ("trait Foo {}\nstruct L;\nimpl Iterator for L {\n    type Item = u16;\n    fn next(&mut self) -> Option<u16> { None }\n}\nimpl<T: Iterator<Item = u8>> Foo for T {}\nimpl Foo for L {}\n", None, None),
+    ]);
+}

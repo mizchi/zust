@@ -29,11 +29,122 @@ pub(super) enum AsmEffect {
     LockedNot(clif::Type),
     ScalarSqrt(Ty),
     ScalarFma(Ty),
+    LinuxSyscall { registers: Vec<usize>, output: Option<Box<Expr>> },
     ConditionalMove {
         nonzero: bool,
         comparison_bits: Option<u32>,
         move_bits: u32,
     },
+}
+
+fn parse_linux_syscall(
+    parts: &[String], source: &str, mut offset: usize, base: crate::parse::Pos,
+) -> Option<(AsmEffect, Vec<AsmOperand>)> {
+    const REGISTERS: &[&str] = &["\"rax\"", "\"rdi\"", "\"rsi\"", "\"rdx\"", "\"r10\"", "\"r8\"", "\"r9\""];
+    const NOSTACK: u8 = 1;
+    const PRESERVES_FLAGS: u8 = 2;
+    const READONLY: u8 = 4;
+    const NORETURN: u8 = 8;
+    let [instruction, parts @ ..] = parts else { return None };
+    offset += instruction.len() + 1;
+    let (ud2, parts) = match parts.split_first() {
+        Some((trap, rest)) if trap.trim() == "\"ud2\"" => {
+            offset += trap.len() + 1;
+            (true, rest)
+        }
+        _ => (false, parts),
+    };
+    let mut registers = Vec::new();
+    let mut operands = Vec::new();
+    let mut output = None;
+    let mut clobbers = 0u8;
+    let mut options = 0u8;
+    for (index, part) in parts.iter().enumerate() {
+        let start = offset;
+        offset += part.len() + 1;
+        if part.trim().is_empty() && index + 1 == parts.len() {
+            break;
+        }
+        let tokens = tokenize(part).ok()?;
+        let [direction, open, inner @ .., last] = tokens.as_slice() else { return None };
+        if open.text != "(" {
+            return None;
+        }
+        if direction.text == "options" {
+            if last.text != ")" {
+                return None;
+            }
+            for entry in inner.chunks(2) {
+                let bit = match entry[0].text.as_str() {
+                    "nostack" => NOSTACK,
+                    "preserves_flags" => PRESERVES_FLAGS,
+                    "readonly" => READONLY,
+                    "noreturn" => NORETURN,
+                    _ => return None,
+                };
+                if options & bit != 0 || entry.get(1).is_some_and(|t| t.text != ",") {
+                    return None;
+                }
+                options |= bit;
+            }
+            continue;
+        }
+        let [register, close, tail @ ..] = inner else { return None };
+        if close.text != ")" {
+            return None;
+        }
+        let register = register.text.as_str();
+        if matches!(direction.text.as_str(), "out" | "lateout") {
+            let bit = match register {
+                "\"rcx\"" => 1,
+                "\"r11\"" => 2,
+                _ => return None,
+            };
+            if !tail.is_empty() || last.text != "_" || clobbers & bit != 0 {
+                return None;
+            }
+            clobbers |= bit;
+            continue;
+        }
+        let slot = REGISTERS.iter().position(|&name| name == register)?;
+        if registers.contains(&slot) {
+            return None;
+        }
+        let read = |from: usize, to: usize| {
+            let pos = crate::parse::pos_at(source, start + from, base);
+            crate::parse::parse_expr_at(&part[from..to], pos).ok()
+        };
+        let expr_start = tail.first().unwrap_or(last).lo as usize;
+        let value = match direction.text.as_str() {
+            "in" if slot != 0 || ud2 => read(expr_start, part.len())?,
+            "inout" | "inlateout" if slot == 0 && !ud2 => {
+                let mut depth = 0i32;
+                let arrow = tail.windows(2).position(|t| {
+                    match t[0].kind {
+                        TokKind::Open => depth += 1,
+                        TokKind::Close => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0 && t[0].text == "=" && t[1].text == ">"
+                })?;
+                let out_start = tail.get(arrow + 2).unwrap_or(last).lo as usize;
+                output = Some(Box::new(read(out_start, part.len())?));
+                read(expr_start, tail[arrow].lo as usize)?
+            }
+            _ => return None,
+        };
+        registers.push(slot);
+        operands.push(AsmOperand {
+            name: None, inout: false, discard: false, byte_register: false, xmm_register: false, value,
+        });
+    }
+    if !registers.contains(&0) || options & NOSTACK == 0 || (options & NORETURN != 0) != ud2
+        || ud2 && (clobbers != 0 || options & (PRESERVES_FLAGS | READONLY) != 0)
+        || !ud2 && (clobbers != 3 || output.is_none())
+    {
+        return None;
+    }
+    Some((AsmEffect::LinuxSyscall { registers, output }, operands))
 }
 
 /// The type of an x86 `lock not` memory operand addressed by the macro's only register.
@@ -202,6 +313,9 @@ fn asm_comment(template: &str) -> bool {
 pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, Vec<AsmOperand>)> {
     let inner = strip_delims(g)?;
     let parts = split_top(inner, ",")?;
+    if parts.first().is_some_and(|template| template.trim() == "\"syscall\"") {
+        return parse_linux_syscall(&parts, g, g.find(inner)?, base);
+    }
     let mut templates = vec![];
     let mut operands: Vec<AsmOperand> = vec![];
     let mut options = vec![];
@@ -2356,6 +2470,9 @@ impl Cx<'_> {
                     let place = if self.const_fn { "constant functions" } else { "constant initializers" };
                     return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
                 }
+                if let AsmEffect::LinuxSyscall { registers, output } = effect {
+                    return self.linux_syscall_asm(registers, operands, output);
+                }
                 if let AsmEffect::LockedNot(width) = effect {
                     if self.prog.target != crate::target::Target::X86_64Linux {
                         return err(self.mstart, "`lock not` inline assembly requires x86-64");
@@ -2483,6 +2600,59 @@ impl Cx<'_> {
         }
     }
 
+    fn linux_syscall_asm(&mut self, registers: Vec<usize>, operands: Vec<AsmOperand>, output: Option<Box<Expr>>) -> R<V> {
+        if self.prog.target != crate::target::Target::X86_64Linux {
+            return err(self.mstart, "syscall inline assembly requires x86-64 Linux");
+        }
+        let register_type = |ty: Ty| match ty {
+            Ty::Ptr(_, inner) if !inner.is_fat() => Some(PTR),
+            ty if ty.is_int() && (16..=64).contains(&ty.bits()) => clif_ty(ty),
+            _ => None,
+        };
+        let zero = self.b.ins().iconst(PTR, 0);
+        let mut args = [zero; 7];
+        for (slot, operand) in registers.into_iter().zip(operands) {
+            let e: &Expr = self.keep_expr(operand.value);
+            let (value, ty) = self.expr(e, None)?;
+            if ty == Ty::Never {
+                return Ok((None, Ty::Never));
+            }
+            let (Some(value), Some(reg_type)) = (value, register_type(ty)) else {
+                return err(expr_start(e), format!("cannot use type {} as a syscall register", self.prog.tn(ty)));
+            };
+            args[slot] = if reg_type == PTR { value } else { self.b.ins().uextend(PTR, value) };
+        }
+        let function = self.b.import_function("__exr_x86_linux_syscall", vec![PTR]);
+        let call = self.b.ins().call(function, &args);
+        let Some(output) = output else {
+            // A noreturn asm block traps if the kernel returns to its ud2.
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+            return Ok((None, Ty::Never));
+        };
+        let result = self.b.inst_results(call)[0];
+        let e: &Expr = self.keep_expr(*output);
+        if !is_place_expr(e) || self.const_of(e).is_some_and(|id| self.prog.consts[id as usize].stat.is_none()) {
+            return err(expr_start(e), "invalid asm output");
+        }
+        if let Some(message) = self.immutable_static(e) {
+            return err(expr_start(e), message);
+        }
+        self.bk.place_depth += 1;
+        let mutable = std::mem::replace(&mut self.bk.place_mut, true);
+        let place = self.place(e);
+        self.bk.place_mut = mutable;
+        self.bk.place_depth -= 1;
+        let place = place?;
+        let ty = place.ty();
+        let Some(reg_type) = register_type(ty) else {
+            return err(expr_start(e), format!("cannot use type {} as a syscall output", self.prog.tn(ty)));
+        };
+        let result = if reg_type == PTR { result } else { self.b.ins().ireduce(reg_type, result) };
+        self.bk_assign(e, &[]);
+        self.write(place, Some(result));
+        Ok((None, Ty::Unit))
+    }
+
     /// Index check: out of range, panics with `index out of bounds: the len is L but the index is I`.
     /// The values go in the message, so it branches to a prelude function, no trap (one calling block per function
     /// is shared, and takes the length, index and place as block arguments)
@@ -2576,11 +2746,29 @@ impl Cx<'_> {
         self.b.switch_to_block(ok);
     }
 
-    pub(crate) fn store_tag(&mut self, a: Value, inst: u32, vi: usize) {
+    pub(crate) fn load_tag(&mut self, addr: Value, offset: i32, inst: u32) -> Value {
         let sd = &self.prog.structs[inst as usize];
-        let (tag, discr) = (sd.tag, sd.variants[vi].discr);
-        let tv = self.b.ins().iconst(clif_ty(tag).unwrap(), discr);
-        self.b.ins().store(mf(), tv, a, 0);
+        if sd.nullable_fn_pointer {
+            let pointer = self.b.ins().load(PTR, mf(), addr, offset);
+            return self.b.ins().icmp_imm(IntCC::NotEqual, pointer, 0);
+        }
+        self.b.ins().load(clif_ty(sd.tag).unwrap(), mf(), addr, offset)
+    }
+
+    pub(crate) fn store_tag(&mut self, addr: Value, inst: u32, vi: usize) {
+        let sd = &self.prog.structs[inst as usize];
+        let discr = sd.variants[vi].discr;
+        let tag = if sd.nullable_fn_pointer {
+            // The Some payload is the function pointer itself.
+            if discr != 0 {
+                return;
+            }
+            PTR
+        } else {
+            clif_ty(sd.tag).unwrap()
+        };
+        let value = self.b.ins().iconst(tag, discr);
+        self.b.ins().store(mf(), value, addr, 0);
     }
 
     /// Context for a conversion or a generic function item under `?`.
@@ -3261,7 +3449,7 @@ impl Cx<'_> {
                 (Some(a), Ty::Ref(_, Ty::Struct(sid))) if self.prog.structs[*sid as usize].is_enum => {
                     let tag = self.prog.structs[*sid as usize].tag;
                     let ct = clif_ty(tag).unwrap();
-                    let x = self.b.ins().load(ct, mf(), a, 0);
+                    let x = self.load_tag(a, 0, *sid);
                     if ct == types::I64 {
                         x
                     } else if tag.signed() {
@@ -3810,6 +3998,13 @@ impl Cx<'_> {
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
+        let expected = expected.or_else(|| {
+            if !self.prog.sigs[id as usize].is_generic() {
+                return None;
+            }
+            self.lets.get(&(e as *const Expr as usize)).copied()
+                .filter(|&ty| matches!(ty, Ty::Fn(_)) && !self.prog.has_param(ty))
+        });
         self.fn_value_with_owner(e, id, expected, None)
     }
 
@@ -3856,7 +4051,11 @@ impl Cx<'_> {
         }
         // (an impl's method through its self type, `<Box<Num> as Parse>::parse` of `impl<T: Parse> Parse for Box<T>`:
         // the impl's parameters from it)
-        if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none)) {
+        if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none))
+            && !(q.is_none() && sig0.impl_trait.is_none()
+                && matches!(p.segs.as_slice(), [.., owner, _] if owner.args.is_empty()
+                    && self.prog.bare_alias_default_base(&owner.name).is_some()))
+        {
             let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_self_ty(p));
             if let Some(qt) = qt.filter(|&t| !self.prog.has_param(t)) {
                 self.prog.match_ty(st, qt, &mut sol);
@@ -3962,7 +4161,7 @@ impl Cx<'_> {
     fn cow_form_method(&self, id: u32, p: &Path, first: Option<Ty>) -> u32 {
         let (Some(Ty::Struct(given)), Some(Ty::Struct(own))) = (first, self.prog.sigs[id as usize].self_ty) else { return id };
         let (gb, ob) = (self.prog.base_of(given), self.prog.base_of(own));
-        if gb == ob || self.prog.structs[ob as usize].name != "Cow" || !matches!(self.prog.structs[gb as usize].name.as_str(), "__CowStr" | "__CowSized") {
+        if gb == ob || self.prog.structs[ob as usize].name != "Cow" || !matches!(self.prog.structs[gb as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned") {
             return id;
         }
         p.segs.last().and_then(|m| self.prog.self_method(given, &m.name)).unwrap_or(id)
@@ -4415,6 +4614,19 @@ impl Cx<'_> {
                 }
             }
         }
+        // Built-in defaults also work as function values when the Default trait declaration is present.
+        if q.is_none() && let [owner, method] = p.segs.as_slice()
+            && owner.name == "Default" && method.name == "default" && owner.args.is_empty() && method.args.is_empty()
+            && self.lookup("Default").is_none()
+            && !self.prog.user_traits.contains("Default") && !self.prog.struct_index.contains_key("Default")
+            && !self.prog.aliases.contains_key("Default")
+            && let (Some(Ty::Fn(f)), Some(&id)) = (_expected, self.prog.index.get("__exr_default"))
+            && f.params.is_empty() && !self.prog.has_param(f.ret) && self.prog.implements(f.ret, "Default")
+            && let Ok(Expr::Path(None, path)) = crate::parse::parse_expr(&format!("__exr_default::<{}>", self.prog.tn(f.ret)))
+        {
+            let default = self.keep_expr(Expr::Path(None, path));
+            return self.fn_value(default, id, _expected);
+        }
         // (`Tr::f` of a trait's fn where a fn of known types is expected, `.map_err(ser::Error::custom)` (serde): Self
         // is what the expected fn's result and parameters make it, `<Fail as Error>::custom`)
         if q.is_none() {
@@ -4686,18 +4898,6 @@ impl Cx<'_> {
                 np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.fn_value(ne, id, _expected);
-            }
-        }
-        // (`Default::default` as a value of an expected `fn() -> R` (`get_or_insert_with(Default::default)`, taffy's
-        // layout.rs): R's, as `R::default` above)
-        if q.is_none() && matches!(segs.as_slice(), [d, m] if d == "Default" && m == "default") && p.segs.iter().all(|s| s.args.is_empty()) && self.lookup("Default").is_none() {
-            if let (Some(Ty::Fn(f)), Some(&id)) = (_expected, self.prog.index.get("__exr_default")) {
-                if f.params.is_empty() && !self.prog.has_param(f.ret) && self.prog.implements(f.ret, "Default") {
-                    if let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("__exr_default::<{}>", self.prog.tn(f.ret))) {
-                        let ne: &Expr = self.keep_expr(Expr::Path(None, np));
-                        return self.fn_value(ne, id, _expected);
-                    }
-                }
             }
         }
         // (`<S as Tr>::m` as a value: the impl's method, as for a call; asked only here, past every other reading)

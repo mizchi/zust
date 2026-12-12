@@ -717,12 +717,8 @@ impl Cx<'_> {
                     return Ok(());
                 }
                 // enum: copy the discriminant and clone that variant's fields
-                let tag_ty = sd.tag;
                 let variants: Vec<(i64, Vec<(String, Ty, u32)>)> = sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
-                let (size, _) = self.prog.size_align(t);
-                let _ = size;
-                let ct = clif_ty(tag_ty).unwrap();
-                let tag = self.b.ins().load(ct, mf(), src, 0);
+                let tag = self.load_tag(src, 0, sid);
                 // (first copy bitwise, then overwrite the fields that need it with clones)
                 self.copy(dst, src, t);
                 let done = self.b.create_block();
@@ -918,9 +914,11 @@ impl Cx<'_> {
                         })
                     };
                     // (a struct generic with defaults too, before them: `let b: Buf<5> = Buf::default();`)
-                    let by_defaults = seg.args.is_empty() && self.prog.bare_by_defaults(x);
+                    let default_base = seg.args.is_empty().then(|| self.prog.bare_default_base(x)).flatten();
                     match self.parse_ty(&ty) {
-                        Ok(t) if by_defaults => from_exp().or(Some(t)),
+                        Ok(t) if let Some(base) = default_base => {
+                            exp.filter(|&e| matches!(e, Ty::Struct(sid) if self.prog.base_of(sid) == base)).or(Some(t))
+                        }
                         Ok(t) if !seg.args.is_empty() && self.prog.has_param(t) => from_exp(),
                         Ok(t) => Some(t),
                         Err(_) => from_exp(),
@@ -1101,7 +1099,7 @@ impl Cx<'_> {
         // not the defaults)
         let bare_defaults = matches!(p, Expr::Path(None, path) if path.segs.len() >= 2
             && path.segs[path.segs.len() - 2].args.is_empty()
-            && prog.bare_by_defaults(&path.segs[path.segs.len() - 2].name));
+            && prog.bare_default_base(&path.segs[path.segs.len() - 2].name).is_some());
         let written = if bare_defaults && hint.is_some_and(|ty| !prog.has_param(ty)) { None } else { use_ty(self) };
         let mut sol = vec![None; decl.params.len()];
         let from_written = written.filter(|&ty| !prog.has_param(ty));
@@ -1640,7 +1638,7 @@ pub(crate) fn prim_builtin(t: Ty, m: &str) -> bool {
     if t.is_float() {
         FLOAT_BUILTINS.contains(&m) || FLOAT_LIB1.contains(&m) || FLOAT_LIB2.contains(&m)
     } else {
-        t.is_int() && (m != "cast_unsigned" || t.signed())
+        t.is_int() && (!matches!(m, "cast_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned") || t.signed())
             && (!matches!(m, "checked_next_power_of_two" | "cast_signed") || !t.signed()) && crate::acg::p4_methods::INT_BUILTINS.contains(&m)
     }
 }

@@ -586,6 +586,44 @@ fn foreign_signatures_check_value_layouts_and_fat_pointers() {
 }
 
 #[test]
+fn a_generic_where_bound_can_supply_methods_on_a_slice_reference() {
+    let source = r#"
+trait Compare<T> {
+    fn compare(&self, other: T) -> bool;
+}
+
+impl<'a, 'b> Compare<&'b [u8]> for &'a [u8] {
+    fn compare(&self, other: &'b [u8]) -> bool { *self == other }
+}
+
+struct Bytes(Vec<u8>);
+
+impl Bytes {
+    fn as_bytes(&self) -> &[u8] { &self.0 }
+}
+
+impl<'a, T> Compare<T> for &'a Bytes
+where
+    &'a [u8]: Compare<T>,
+{
+    fn compare(&self, other: T) -> bool {
+        let bytes = (*self).as_bytes();
+        bytes.compare(other)
+    }
+}
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong = source.replace("bytes.compare(other)", "let result: u16 = bytes.compare(other); result != 0");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.iter().any(|diagnostic| diagnostic.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};
@@ -604,6 +642,37 @@ fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
     let source = include_str!("acg/spaced_bound_method_calls.rs");
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_macro_can_borrow_a_field_through_a_generic_receiver() {
+    let source = r#"
+macro_rules! field { ($receiver:expr) => { $receiver.0 }; }
+macro_rules! forward { ($receiver:expr) => { field!($receiver) }; }
+trait Measure { fn measure(self: &Self) -> usize; }
+struct Wrapper<T>(T);
+
+impl<T: Measure> Measure for Wrapper<T> {
+    fn measure(self: &Self) -> usize { forward!(self).measure() }
+}
+
+struct Owned(Vec<u8>);
+impl Measure for Owned {
+    fn measure(self: &Self) -> usize { self.0.len() }
+}
+
+fn main() {
+    let wrapper = Wrapper(Owned(vec![1, 2]));
+    println!("{}", wrapper.measure());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let block = source.replace("forward!(self)", "({ self.0 })");
+    let diagnostics = session.check(&block);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("cannot move out")), "{diagnostics:?}");
 }
 
 #[test]
@@ -701,6 +770,59 @@ fn main() {
         .replace("Slot::<u8>(PhantomData)", "Slot::<u32>(PhantomData)");
     let diagnostics = check(&literal);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn opaque_trait_arguments_constrain_a_forwarded_closure() {
+    let source = r#"
+trait Stream {
+    type Item;
+    fn take(&mut self) -> Self::Item;
+}
+
+impl Stream for u8 {
+    type Item = u8;
+    fn take(&mut self) -> u8 { *self }
+}
+
+trait Parser<I, O, E> {
+    fn parse(&mut self, input: &mut I) -> Result<O, E>;
+}
+
+impl<I, O, E, F> Parser<I, O, E> for F
+where F: FnMut(&mut I) -> Result<O, E>,
+{
+    fn parse(&mut self, input: &mut I) -> Result<O, E> { self(input) }
+}
+
+fn forward<I, O, E>(parser: impl Parser<I, O, E>) -> impl Parser<I, O, E> {
+    parser
+}
+
+fn token<I: Stream, E>(input: &mut I) -> Result<I::Item, E> {
+    Ok(input.take())
+}
+
+fn wrapped<I: Stream, E>() -> impl Parser<I, I::Item, E> {
+    forward(|input: &mut I| token(input))
+}
+
+fn direct<I: Stream, E>() -> impl Parser<I, I::Item, E> {
+    |input: &mut I| token(input)
+}
+
+fn main() {
+    let _: Result<u8, u16> = wrapped::<u8, u16>().parse(&mut 1);
+    let _: Result<u8, u16> = direct::<u8, u16>().parse(&mut 2);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong = source.replace("forward(|input: &mut I| token(input))", "forward(|input: &mut I| token::<I, u8>(input))");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
 }
 
 #[test]
@@ -810,6 +932,25 @@ fn const_raw_pointer_operations_check_known_allocations() {
     ] {
         let diagnostics = check(&bad);
         assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message) && d.msg.contains("E0080")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn raw_pointer_byte_offsets_check_safety_and_arguments() {
+    let check = |call: &str| {
+        let source = format!("fn main() {{ let word = 1u32; let ptr = &raw const word; let _ = {call}; }}");
+        Session::new(Options { jobs: 1, ..Options::default() }).check(&source)
+    };
+    let diagnostics = check("ptr.wrapping_byte_offset(-1)");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (call, code) in [
+        ("ptr.byte_add(0)", "E0133"),
+        ("ptr.wrapping_byte_add()", "E0061"),
+        ("ptr.wrapping_byte_sub::<u16>(0)", "E0107"),
+        ("ptr.wrapping_byte_offset(0usize)", "mismatched types"),
+    ] {
+        let diagnostics = check(call);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{call}: {diagnostics:?}");
     }
 }
 
@@ -982,6 +1123,42 @@ fn main() {
 "#;
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("`text` does not live long enough")), "{diagnostics:?}");
+}
+
+#[test]
+fn reference_trait_method_precedes_deref_to_a_slice() {
+    let source = r#"
+use std::ops::Deref;
+
+struct Bytes([u8]);
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+
+trait Stream {
+    type Checkpoint;
+    fn checkpoint(&self) -> Self::Checkpoint;
+}
+
+impl<T> Stream for &[T] {
+    type Checkpoint = bool;
+    fn checkpoint(&self) -> Self::Checkpoint { self.is_empty() }
+}
+
+impl Stream for &Bytes {
+    type Checkpoint = usize;
+    fn checkpoint(&self) -> Self::Checkpoint { self.len() }
+}
+
+fn checkpoint(bytes: &&Bytes) -> usize { bytes.checkpoint() }
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -1588,6 +1765,20 @@ fn main() { unsafe { guaranteed(OK) }; }
 }
 
 #[test]
+fn imported_const_hints_keep_their_standard_path_in_modules() {
+    let source = include_str!("acg/qualified_hints_in_module_const_layout.rs");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    for call in ["struct Early([u8; assumed(", "type Late = [u8; guard::assumed("] {
+        let false_hint = source.replace(&format!("{call}true)"), &format!("{call}false)"));
+        let diagnostics = check(&false_hint);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("`assume` called with `false` (E0080)")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn const_parameter_types_follow_aliases() {
     let src = r#"
 mod widths { pub type Register = core::ffi::c_uint; }
@@ -1623,6 +1814,34 @@ fn main() {
         let diagnostics = session.check(&bad);
         assert!(diagnostics.iter().any(|d| d.msg.contains("expected `bool`, found integer (const argument)")), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn expanded_standard_assertions_are_checked_during_const_evaluation() {
+    let source = include_str!("acg/expanded_const_assertions.rs");
+    let bad = source.replace("guard::assumed(true)", "guard::assumed(false)");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&bad);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`assume` called with `false` (E0080)")), "{diagnostics:?}");
+}
+
+#[test]
+fn named_const_arguments_keep_their_declared_types() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = include_str!("acg/named_integer_const_arguments.rs");
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_type = source.replace("const MIN: i32 = -99;", "const MIN: i64 = -99;");
+    let diagnostics = check(&wrong_type);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("expected `i32`, found `i64`")), "{diagnostics:?}");
+}
+
+#[test]
+fn const_generic_record_getter_checks_an_out_of_range_value() {
+    let source = include_str!("acg/const_generic_record_methods_during_layout.rs");
+    let source = source.replace("value: -3", "value: -4");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`assume` called with `false` (E0080)")), "{diagnostics:?}");
 }
 
 #[test]
@@ -8535,6 +8754,26 @@ fn comment_only_asm_checks_unsafety_and_inout_places() {
 }
 
 #[test]
+fn unchecked_integer_arithmetic_checks_calls_and_const_overflow() {
+    for (source, code) in [
+        ("fn main() { let _ = 1u8.unchecked_add(1); }", "E0133"),
+        ("fn main() { let _ = u8::unchecked_add(1, 1); }", "E0133"),
+        ("fn main() { let _ = core::primitive::u8::unchecked_add(1, 1); }", "E0133"),
+        ("const VALUE: u8 = 1u8.unchecked_add(1); fn main() {}", "E0133"),
+        ("const VALUE: u8 = u8::unchecked_add(1, 1); fn main() {}", "E0133"),
+        ("const VALUE: i8 = unsafe { i8::MAX.unchecked_add(1) }; fn main() {}", "E0080"),
+        ("const VALUE: u128 = unsafe { u128::unchecked_mul(u128::MAX, 2) }; fn main() {}", "E0080"),
+        ("fn main() { unsafe { 1u8.unchecked_mul(); } }", "E0061"),
+        ("fn main() { unsafe { u8::unchecked_sub(1); } }", "E0061"),
+        ("fn main() { unsafe { 1u8.unchecked_mul::<u8>(2); } }", "E0107"),
+        ("fn main() { unsafe { u8::unchecked_sub::<u8>(1, 1); } }", "E0107"),
+    ] {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.msg.contains(code)), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn unchecked_slice_split_checks_unsafety_on_each_receiver_path() {
     for source in [
         "fn main() { let x = [1, 2]; let _ = x.split_at_unchecked(1); }",
@@ -9162,6 +9401,45 @@ fn main() {}
 }
 
 #[test]
+fn generic_trait_calls_use_the_structured_caller_bound() {
+    let source = r#"
+struct Slots<T, S, A = ()>(T, S, A);
+
+trait Visit<N> {
+    fn visited(&self, node: &N) -> bool;
+}
+
+impl<N: Eq, S> Visit<N> for Slots<N, S> {
+    fn visited(&self, node: &N) -> bool { &self.0 == node }
+}
+
+trait Filter<N> {
+    fn by_method(&self, node: N) -> bool;
+    fn by_qualified_call(&self, node: N) -> bool;
+}
+
+impl<N, S> Filter<N> for Slots<N, S>
+where
+    Slots<N, S>: Visit<N>,
+{
+    fn by_method(&self, node: N) -> bool { self.visited(&node) }
+    fn by_qualified_call(&self, node: N) -> bool {
+        <Slots<N, S> as Visit<N>>::visited(self, &node)
+    }
+}
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_bound = source.replace("Slots<N, S>: Visit<N>,", "Slots<N, S>: Visit<u16>,");
+    let diagnostics = session.check(&wrong_bound);
+    assert!(!diagnostics.is_empty(), "a bound with different arguments cannot justify the calls");
+}
+
+#[test]
 fn structured_operator_bounds_select_the_right_operand_type() {
     let source = r#"
 use std::ops::Mul;
@@ -9560,6 +9838,27 @@ fn rest_patterns_are_checked_in_their_enclosing_pattern() {
     let valid = "fn main() { let (..) = (0, 1); let [first, rest @ ..] = [0, 1]; let ((..), ..) = ((0, 1), 2); }";
     assert!(check(valid).is_empty(), "{valid}");
     assert!(check("#[cfg(any())] fn disabled() { let (.., ..) = (0, 1); } fn main() {}").is_empty());
+}
+
+#[test]
+fn a_slice_as_ref_uses_the_expected_user_type() {
+    let source = r#"
+#[repr(transparent)]
+struct Bytes([u8]);
+
+impl AsRef<Bytes> for [u8] {
+    fn as_ref(&self) -> &Bytes { unsafe { std::mem::transmute(self) } }
+}
+
+fn convert(slice: &[u8]) -> &Bytes { slice.as_ref() }
+
+fn identity(slice: &[u8]) -> &[u8] { slice.as_ref() }
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
