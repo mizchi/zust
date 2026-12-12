@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797085251739,
+  "lastUpdate": 1797085259775,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -462397,6 +462397,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/870a12b7f9c7319f93c37aecb846d5dc4c714d2c"
         },
         "date": 1797084176917,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6439,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eeb67b699482d3bb3213594d67fc361371b55d04",
+          "message": "Infer method results using inherited trait arguments (#1750)\n\n* Use inherited trait arguments to infer method results\n\n* Fix inherited projection owner review findings\n\n- Stop the supertrait search at a trait already on its path, so a cycle\n  whose arguments grow on every edge reports E0391 instead of exhausting\n  memory.\n- Treat bounds that reach the same declaration with the same arguments as\n  one owner, so C: Consumer<T> + Unindexed<T> keeps C::Result qualified.\n- Save a summary before qualifying its associated values, so the build\n  restores it.\n- Resolve a trait-qualified projection of an open array through the array\n  impl whose trait arguments match.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Fix second-round inherited projection review findings\n\n- Qualify the projections inside inherited trait arguments, so C::Item\n  from trait Child: ItemOwner + Consumer<Self::Item> keeps ItemOwner.\n- Fall back to the trait's one array impl when an open array's trait\n  arguments are still open, such as an unsuffixed integer literal.\n- Bind an array impl's length parameter to the open receiver's length.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T13:57:41Z",
+          "tree_id": "d3463558b19e071632cb07b394d2b45b85fc9616",
+          "url": "https://github.com/mizchi/zust/commit/eeb67b699482d3bb3213594d67fc361371b55d04"
+        },
+        "date": 1797085258637,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
