@@ -1099,7 +1099,10 @@ fn named_lts(t: &PTy, paths: &str, out: &mut Vec<(String, String)>, depth: u32) 
 /// impl_lts: the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to
 /// (`impl Debug + 'static`: (`__implN`, `'static`)), which a caller must meet (E0310)
 pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str], impl_lts: &[(String, String)]) -> Option<Box<RSigSyn>> {
-    if outer.is_none() && !sig_names_lt(sig) {
+    // Keep the default object lifetime so a caller can distinguish an owned
+    // trait object from an object whose lifetime is tied to an input.
+    let has_object_default = sig.ret.as_ref().is_some_and(|ret| dyn_default_owned(ret, 0));
+    if outer.is_none() && !sig_names_lt(sig) && !has_object_default {
         return None;
     }
     let mut s = Slots::new(&sig.generics, outer, outer_tparams);
@@ -1173,7 +1176,7 @@ pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str],
     }
     // (or a self type that writes 'static: `impl A<&'static u8>`)
     let self_static = outer.is_some_and(|o| o.self_slots.contains(&R_STATIC));
-    if !s.any && outlives.is_empty() && ty_outlives.is_empty() && !self_static && derived.is_empty() && derived_ty.is_empty() {
+    if !s.any && !has_object_default && outlives.is_empty() && ty_outlives.is_empty() && !self_static && derived.is_empty() && derived_ty.is_empty() {
         return None;
     }
     let self_slots = outer.map(|o| o.self_slots.clone()).filter(|v| v.iter().any(|&c| c <= R_STATIC)).unwrap_or_default();

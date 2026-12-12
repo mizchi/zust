@@ -10673,3 +10673,11 @@ fn main() {}
     let diagnostics = session.check(&wrong_item);
     assert!(diagnostics.iter().any(|d| d.msg.contains("(E0271)")), "{diagnostics:?}");
 }
+
+#[test]
+fn dynamic_method_result_can_still_borrow_its_owner() {
+    let source = include_str!("acg/dyn_method_owned_result.rs")
+        .replace("-> Option<Box<dyn Item>>", "-> Option<Box<dyn Item + '_>>");
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`owner`") && d.msg.contains("E0515")), "{diagnostics:?}");
+}

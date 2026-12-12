@@ -6283,10 +6283,13 @@ impl Cx<'_> {
     /// `recv.m(..)` through the vtable of `dyn tr`. `recv_ty` is the receiver's type as evaluated, when the caller has
     /// it: a `&mut self` method through a shared `&dyn` / `*const dyn` is E0596
     pub(crate) fn dyn_method_call(&mut self, fat: Value, tr: &str, mc: &Expr) -> R<V> {
-        self.dyn_method_call_on(fat, tr, mc, None, None, None)
+        self.dyn_method_call_on(fat, tr, mc, None, None, None, None)
     }
 
-    pub(crate) fn dyn_method_call_on(&mut self, fat: Value, tr: &str, mc: &Expr, recv_ty: Option<Ty>, recv_temp: Option<StackSlot>, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn dyn_method_call_on(
+        &mut self, fat: Value, tr: &str, mc: &Expr, recv_ty: Option<Ty>, recv_temp: Option<StackSlot>,
+        expected: Option<Ty>, recv_mark: Option<(usize, usize)>,
+    ) -> R<V> {
         let Expr::MethodCall(recv, name, gargs, margs, span) = mc else { return err(SP, "internal: expected a method call") };
         let tr_full = tr;
         let (trn, targs) = self.dyn_trait_args(tr);
@@ -6552,6 +6555,13 @@ impl Cx<'_> {
             return err(SP, format!("`{name}` cannot be called through `dyn {tr}` (it uses `Self` or generics)"));
         }
         let slot = decls[..idx].iter().filter(|&&d| self.prog.dyn_method_has_slot(d)).count();
+        let receiver_temps = if let Some(mark) = recv_mark.filter(|_| self.bk_on() && self.static_result(ds)) {
+            // Receiver evaluation may have borrowed an owner to reach this
+            // object. Keep those loans alive through dispatch only.
+            self.recv_apart_begin(decl, ds.params[0], mark, true, false)
+        } else {
+            None
+        };
         // (the receiver is borrowed by `&self` / `&mut self`, and a result that borrows from self holds the loan:
         // `let y = x.f1(); x.f2(); y.use_ref();` with x a `&mut dyn Foo` is E0499)
         // (a `&mut self` receiver whose arguments name it (`x.set(x.get())`): two-phase, as a method of a struct's. A
@@ -6604,6 +6614,9 @@ impl Cx<'_> {
         }
         if r.is_ok() {
             self.rg_dyn_call(mc, decl, &sol, &ps, ret);
+        }
+        if let Some(first) = receiver_temps {
+            self.bk_call_temps_end(first);
         }
         r
     }
@@ -8332,11 +8345,12 @@ impl Cx<'_> {
         }) else { return Ok(None) };
         self.check_unsafe_call(id, path.pos)?;
         let want = self.prog.subst(self.prog.sigs[id as usize].params[0], &[object]);
+        let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |frame| frame.len()));
         let (value, ty) = self.expr(receiver, Some(want))?;
         let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
         let span = crate::parse::Span { start: path.pos, at: path.pos };
         let method = self.keep_expr(Expr::MethodCall(Box::new(receiver.clone()), method.name.clone(), vec![], arguments.to_vec(), span));
-        self.dyn_method_call_on(value, name, method, Some(ty), None, expected).map(Some)
+        self.dyn_method_call_on(value, name, method, Some(ty), None, expected, Some(recv_mark)).map(Some)
     }
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
