@@ -3263,6 +3263,29 @@ impl Cx<'_> {
             }
         }
         let n = p.segs.len();
+        if let Some(boxed_path) = self.prog.boxed_path_base
+            && n >= 2 && p.segs[n - 2].name == "Box" && !self.prog.struct_index.contains_key("Box")
+            && let [argument] = cargs.as_slice()
+        {
+            let target = Ty::Struct(boxed_path);
+            let helper = match name.as_str() {
+                "into_raw" if self.peek(argument) == Some(target) => Some("__exr_boxed_path_into_raw"),
+                "leak" if self.peek(argument) == Some(target) => Some("__exr_boxed_path_leak"),
+                "from_raw" if self.path_self_ty(p).or(expected) == Some(target) => Some("__exr_boxed_path_from_raw"),
+                _ => None,
+            };
+            if let Some(helper) = helper {
+                let call = self.keep_expr(Expr::Call(Box::new(path_expr(helper)), vec![argument.clone()]));
+                return self.expr(call, expected).map(Some);
+            }
+            if name == "from" && self.path_self_ty(p).or(expected) == Some(target) {
+                let mut conversion = path_of("__BoxPath");
+                conversion.pos = p.pos;
+                conversion.segs.push(p.segs[n - 1].clone());
+                let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, conversion)), vec![argument.clone()]));
+                return self.expr(call, expected).map(Some);
+            }
+        }
         // `Box::leak(b)`: the Box's pointee as it is, as a `&'static mut T` (not freed)
         if name == "leak" && n >= 2 && p.segs[n - 2].name == "Box" && cargs.len() == 1 {
             let (v, t) = self.expr(&cargs[0], None)?;

@@ -11685,9 +11685,81 @@ impl PathBuf {
     pub fn into_os_string(self) -> OsString {
         self.s
     }
-    // (`Box<Path>` is a `Box<str>` here)
-    pub fn into_boxed_path(self) -> Box<str> {
-        self.s.into_boxed_str()
+    pub fn into_boxed_path(self) -> __BoxPath {
+        __BoxPath { storage: self.s.into_boxed_str() }
+    }
+}
+
+#[derive(Clone)]
+pub struct __BoxPath {
+    storage: Box<str>,
+}
+
+impl AsRef<str> for __BoxPath {
+    fn as_ref(&self) -> &str {
+        &*self.storage
+    }
+}
+
+impl __BoxPath {
+    pub fn into_path_buf(self) -> PathBuf {
+        PathBuf { s: __exr_boxstr_into_string(self.storage) }
+    }
+}
+
+impl From<PathBuf> for __BoxPath {
+    fn from(path: PathBuf) -> __BoxPath {
+        path.into_boxed_path()
+    }
+}
+
+impl From<&str> for __BoxPath {
+    fn from(path: &str) -> __BoxPath {
+        PathBuf { s: String::from(path) }.into_boxed_path()
+    }
+}
+
+pub fn __exr_boxed_path_into_raw(path: __BoxPath) -> *mut str {
+    Box::into_raw(path.storage)
+}
+
+pub unsafe fn __exr_boxed_path_from_raw(path: *mut str) -> __BoxPath {
+    __BoxPath { storage: unsafe { Box::from_raw(path) } }
+}
+
+pub fn __exr_boxed_path_leak(path: __BoxPath) -> &'static mut str {
+    Box::leak(path.storage)
+}
+
+impl From<__BoxPath> for PathBuf {
+    fn from(path: __BoxPath) -> PathBuf {
+        path.into_path_buf()
+    }
+}
+
+impl Deref for __BoxPath {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &*self.storage
+    }
+}
+
+impl DerefMut for __BoxPath {
+    fn deref_mut(&mut self) -> &mut str {
+        &mut *self.storage
+    }
+}
+
+impl __AsPathStr for __BoxPath {
+    fn __as_path_str(&self) -> &str {
+        &*self.storage
+    }
+}
+
+impl Debug for __BoxPath {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        write!(f, "{:?}", &*self.storage)
     }
 }
 
@@ -19934,8 +20006,8 @@ pub trait IntoIterator {
 // (宣言の引数の型は使わない。メソッドがないと trait ごと選ばれないので 1 つ置く)
 // (declared only for a program's own impls of them, as the operator traits: the compiler gives `x.into()`,
 // `s.as_ref()`, `b.borrow()` and `collect()` their meaning for the std types itself)
-pub trait AsRef {
-    fn as_ref(&self) -> &Self;
+pub trait AsRef<T: ?Sized> {
+    fn as_ref(&self) -> &T;
 }
 impl AsRef<str> for String {
     fn as_ref(&self) -> &str {
