@@ -5216,6 +5216,7 @@ check-pass	lint/runtime-symbols-no-std.rs
 check-pass	lint/special-upper-lower-cases.rs
 compile-fail	lint/suggestions.rs
 run-pass	lint/test-allow-dead-extern-static-no-warning.rs
+check-pass	lint/trivial-casts-dyn-any-issue-148219.rs
 compile-fail	lint/trivial-casts.rs
 compile-fail	lint/trivial_casts.rs
 check-pass	lint/type-overflow.rs
@@ -9375,6 +9376,8 @@ compile-fail	traits/dont-autoderef-ty-with-escaping-var.rs
 compile-fail	traits/dont-suggest-impl-as-closure-arg.rs
 compile-fail	traits/duplicate-generic-parameter-error-86756.rs
 compile-fail	traits/duplicate-methods.rs
+check-pass	traits/dyn-drop-principal-with-projections.rs
+run-pass	traits/dyn-drop-principal.rs
 compile-fail	traits/dyn-trait-size-error-23281.rs
 run-pass	traits/dyn-trait.rs
 run-pass	traits/dynamic-dispatch-trait-objects-5666.rs
@@ -9438,6 +9441,7 @@ run-pass	traits/inheritance/num5.rs
 run-pass	traits/inheritance/overloading-simple.rs
 run-pass	traits/inheritance/overloading.rs
 compile-fail	traits/inheritance/repeated-supertrait-ambig.rs
+run-pass	traits/inheritance/repeated-supertrait.rs
 run-pass	traits/inheritance/self-in-supertype.rs
 run-pass	traits/inheritance/self.rs
 run-pass	traits/inheritance/simple.rs
@@ -9652,6 +9656,7 @@ check-pass	traits/trait-objects-with-supertraits-56229.rs
 compile-fail	traits/trait-or-new-type-instead.rs
 compile-fail	traits/trait-selection-ice-84727.rs
 run-pass	traits/trait-upcasting/basic.rs
+run-pass	traits/trait-upcasting/correct-supertrait-substitution.rs
 compile-fail	traits/trait-upcasting/cyclic-trait-resolution.rs
 check-pass	traits/trait-upcasting/deref-upcast-shadowing-lint.rs
 run-pass	traits/trait-upcasting/diamond.rs
@@ -9660,10 +9665,13 @@ run-pass	traits/trait-upcasting/issue-11515-upcast-fn_mut-fn.rs
 run-pass	traits/trait-upcasting/lifetime.rs
 check-pass	traits/trait-upcasting/migrate-lint-deny-regions.rs
 check-pass	traits/trait-upcasting/migrate-lint-different-substs.rs
+build-pass	traits/trait-upcasting/mono-impossible.rs
 run-pass	traits/trait-upcasting/multiple-supertraits-modulo-binder.rs
+run-pass	traits/trait-upcasting/multiple-supertraits-modulo-normalization.rs
 run-pass	traits/trait-upcasting/replace-vptr.rs
 run-pass	traits/trait-upcasting/struct.rs
 compile-fail	traits/trait-upcasting/subtrait-method.rs
+run-pass	traits/trait-upcasting/supertraits-modulo-inner-binder.rs
 compile-fail	traits/trait-upcasting/type-checking-test-2.rs
 compile-fail	traits/trait-upcasting/type-checking-test-3.rs
 compile-fail	traits/trait-upcasting/type-checking-test-4.rs

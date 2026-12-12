@@ -213,8 +213,28 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
         let a = a.replace(" #", "#");
         b == "()" && a != "()" && a.contains("dyn ") && !a.contains("::") && !a.contains(" as ") && !a.contains("impl ") && !unknown(&a)
     };
+    // (a trait object given for another trait's object, `&dyn Foo<T#>` for a `&dyn Bar<u64>` with `trait Foo<T>:
+    // Bar<T>`: an upcast needs the supertrait's arguments to be the object's whatever T is, and an instance's arguments
+    // do not tell. Two references or two boxes of objects with one trait each, written out (no lifetime, binding, path,
+    // `Fn` sugar, auto trait or hole), whose traits differ)
+    let object = |t: &str| {
+        let (wrapper, inner) = match t.strip_prefix('&') {
+            Some(r) => (if r.starts_with("mut ") { 2 } else { 1 }, r.strip_prefix("mut ").unwrap_or(r)),
+            None => (3, t.strip_prefix("Box<")?.strip_suffix('>')?),
+        };
+        let inner = inner.strip_prefix("dyn ")?.replace(" #", "#");
+        if inner.contains(['\'', '=', ':', '(', '+', '[']) || inner.contains(" as ") || inner.contains("impl ") || unknown(&inner) {
+            return None;
+        }
+        let principal: String = inner.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        (!principal.is_empty()).then_some((wrapper, principal))
+    };
+    let objects_apart = || match (object(tys[0]), object(tys[1])) {
+        (Some((wa, a)), Some((wb, b))) => a != b && (wa == wb || wa == 1 && wb == 2),
+        _ => false,
+    };
     tys.len() == 2
-        && (tys.iter().all(|t| !t.contains("::") && !t.contains(" as ") && !t.contains("impl ") && !t.contains("dyn ") && !t.contains('\'') && !unknown(t)) || unit_for_dyn(tys[0], tys[1]))
+        && (tys.iter().all(|t| !t.contains("::") && !t.contains(" as ") && !t.contains("impl ") && !t.contains("dyn ") && !t.contains('\'') && !unknown(t)) || unit_for_dyn(tys[0], tys[1]) || objects_apart())
 }
 
 pub fn borrow_check_error(e: &str) -> bool {
@@ -4914,7 +4934,14 @@ impl Cx<'_> {
                     });
                     let full = ann.filter(|&a| !has_hole(self.prog, a) && !self.prog.has_param(a));
                     // (a place of another type than the annotation's is coerced: a value, read)
-                    let coerced = || full.is_some_and(|a| self.peek(init).is_some_and(|pt| pt != a));
+                    // (a local `&dyn Sub` for a `&dyn Bar`: an upcast, or a mismatch. Inference records the place with the
+                    // annotation's type, so the local's own is read: `let _: &dyn Baz = x;` of an `x: &dyn Bar` is E0308)
+                    let local_object = || match strip_paren(init) {
+                        Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)).map(|(_, t)| t)
+                            .filter(|&t| matches!((t, full), (Ty::Ref(false, Ty::Dyn(_)), Some(Ty::Ref(_, Ty::Dyn(_)))))),
+                        _ => None,
+                    };
+                    let coerced = || full.is_some_and(|a| local_object().or_else(|| self.peek(init)).is_some_and(|pt| pt != a));
                     if is_place_expr(init) && local && !coerced() {
                         // (`let _ = x;` does not read x)
                         self.bk.place_depth += 1;

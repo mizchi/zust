@@ -12597,3 +12597,65 @@ fn part141_values_coerced_to_trait_objects() {
         ("trait Pair<A, B> { fn go(&self, a: A, b: B); }\nstruct P;\nimpl<A, B> Pair<A, B> for P { fn go(&self, _: A, _: B) {} }\nfn k<T>(p: &dyn Pair<T, u8>, t: T) { p.go(t, 7) }\nfn t() { let r: &dyn Pair<&str, u8> = &P; k(r, \"t\"); let q: &dyn Pair<&&str, u8> = &P; k(q, &\"u\"); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part142_upcasts_to_generic_supertraits_that_do_not_fit() {
+    // (an object given for a supertrait's object with other arguments than its trait's supertraits have, in a body and
+    // in a generic fn's (`&dyn Foo<T>` for a `&dyn Bar<u64>`: T is not u64 there), by a cast, a box, a let with a
+    // binding and one with `_`, and a supertrait named twice with neither argument. Each E0308 at rustc 1.97's line, or
+    // its E0605 for the cast)
+    const H: &str = "trait Bar<T> { fn bar(&self) -> u8 { 1 } }\ntrait Foo<T>: Bar<i32> + Bar<T> {}\ntrait Pair: Bar<u8> + Bar<u16> {}\ntrait Baz { fn baz(&self) -> u8 { 2 } }\n";
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
+        (H.to_string() + "fn f(x: &dyn Foo<bool>) -> &dyn Bar<u8> { x }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        (H.to_string() + "fn f(x: &dyn Foo<bool>) { let _ = x as &dyn Bar<u8>; }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        (H.to_string() + "fn f(x: &dyn Pair) -> &dyn Bar<u32> { x }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        (H.to_string() + "fn f<T>(x: &dyn Foo<T>) -> &dyn Bar<u64> { x }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        (H.to_string() + "fn f(x: Box<dyn Foo<bool>>) -> Box<dyn Bar<char>> { x }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        (H.to_string() + "fn f(x: &dyn Pair) { let _: &dyn Baz = x; }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        (H.to_string() + "fn f(x: &dyn Pair) { let _: &dyn Bar<u32> = x; }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        (H.to_string() + "fn f<T>(x: &dyn Foo<T>) { let y: &dyn Bar<u64> = x; let _ = y; }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part142_upcasts_to_generic_supertraits() {
+    // (the same forms where they fit: each supertrait of a generic trait object, in a generic fn too and through a
+    // supertrait's supertrait, a supertrait named twice with each argument, a box, a call of a method of a supertrait
+    // named twice told apart by its argument, `<dyn One>::baz(c)` and an upcast that drops the principal trait. Each
+    // accepted, as rustc 1.97)
+    const H: &str = "trait Bar<T> { fn bar(&self) -> u8 { 1 } }\ntrait Foo<T>: Bar<i32> + Bar<T> {}\ntrait Pair: Bar<u8> + Bar<u16> {}\ntrait Baz { fn baz(&self) -> u8 { 2 } }\n";
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
+        (H.to_string() + "fn f<T>(x: &dyn Foo<T>) -> (&dyn Bar<T>, &dyn Bar<i32>) { (x, x) }\n", None, None),
+        (H.to_string() + "fn f(x: &dyn Pair) -> u8 { let a: &dyn Bar<u8> = x; let b: &dyn Bar<u16> = x; let _: &dyn Bar<u8> = x; a.bar() + b.bar() }\n", None, None),
+        (H.to_string() + "fn f(x: Box<dyn Foo<bool>>) -> Box<dyn Bar<bool>> { x }\n", None, None),
+        (H.to_string() + "trait Get<T> { fn get(&self, t: T) -> T; }\ntrait Both: Get<u8> + Get<u16> {}\nfn f(x: &dyn Both) -> (u8, u16) { (x.get(1u8), x.get(2u16)) }\n", None, None),
+        (H.to_string() + "trait One: Baz {}\nfn g<C: One>(c: &C) -> u8 { <dyn One>::baz(c) }\n", None, None),
+        (H.to_string() + "fn f(x: Box<dyn Baz + Send>) -> Box<dyn Send> { x }\n", None, None),
+        (H.to_string() + "trait C3<T>: Bar<T> {}\ntrait B3<T>: C3<T> {}\nfn f<T>(x: &dyn B3<T>) -> &dyn Bar<T> { x }\n", None, None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part142_any_as_a_supertrait() {
+    // (`trait Foo: Any`: an object of Foo upcast to `dyn Any` by reference, by `&mut`, in a box and from a generic fn's
+    // `&T`, and `type_id` through the object or a `T: Foo + ?Sized`, each accepted; an upcast to an auto trait the
+    // trait does not have, or to `dyn Any` with one, is E0308. As rustc 1.97)
+    const H: &str = "use std::any::Any;\ntrait Foo: Any {}\n";
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
+        (H.to_string() + "fn f<T: Foo>(t: T) -> Box<dyn Any> { Box::new(t) }\n", None, None),
+        (H.to_string() + "fn f<T: Foo>(t: &T) -> &dyn Any { t }\n", None, None),
+        (H.to_string() + "fn f(t: &dyn Foo) -> std::any::TypeId { t.type_id() }\n", None, None),
+        (H.to_string() + "struct S;\nimpl Foo for S {}\nfn f(t: &mut dyn Foo) -> &mut dyn Any { t }\nfn g() { let _ = f(&mut S).downcast_mut::<S>(); }\n", None, None),
+        (H.to_string() + "fn f(t: Box<dyn Foo>) -> bool { let a: Box<dyn Any> = t; a.is::<u8>() }\n", None, None),
+        (H.to_string() + "fn f<T: Foo + ?Sized>(t: &T) -> bool { t.type_id() == std::any::TypeId::of::<u8>() }\n", None, None),
+        (H.to_string() + "impl dyn Foo {\n    fn get<T: 'static>(&self) -> Option<&T> { let this = self as &dyn Any; this.downcast_ref::<T>() }\n}\n", None, None),
+        (H.to_string() + "fn f(t: &dyn Foo) -> &dyn Send { t }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        (H.to_string() + "trait Bar: Any + Sync {}\nfn f(t: &dyn Bar) -> &(dyn Any + Sync) { t }\nfn g(t: &dyn Bar) -> &(dyn Any + Send) { t }\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}

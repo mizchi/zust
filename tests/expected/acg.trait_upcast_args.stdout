@@ -1,0 +1,25 @@
+i32:3 bool:3 1
+i32:7
+drop S2 7
+a8 5 b8 5 c8 5
+a16 5 b16 5 c16 5
+W5 W5
+c8 5
+42 str 9
+c16 11
+drop S2 3
+repeated: (true, false) (true, true)
+ufcs: 4 6 9
+principal: 1
+principal: before drop
+drop D 1
+principal: end
+drop D 2
+pos Pos(1, 2) true -1
+true Some(2)
+vel Vel(0.5) false 0.5
+false None
+Some(7)
+7
+true
+Some(Pos(5, 6)) pos Some(Pos(5, 6))
