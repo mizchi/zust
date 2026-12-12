@@ -244,3 +244,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-12 | [Trait checking, part 136: coherence — impls overlap where another crate may add the impl a goal needs (E0119), and `Box<L>` against std trait bounds](2026-12-12-01-trait-check-136.md) |
 | 2026-12-12 | [Trait checking, part 137: impl items whose lifetimes do not fit the trait's (E0308 method and const not compatible), and constants declared with `Self` (E0326)](2026-12-12-02-trait-check-137.md) |
 | 2026-12-12 | [Trait checking, part 138: callable bounds on impls' associated types, the obligations of derives (E0277, E0369), and derives that conflict (E0119)](2026-12-12-03-trait-check-138.md) |
+| 2026-12-12 | [Trait checking, part 139: trait items through a type's path, trait methods as values, and comparison methods of scalars](2026-12-12-04-trait-check-139.md) |

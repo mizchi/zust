@@ -23,6 +23,32 @@ fn paren(e: Expr) -> Expr {
 }
 
 /// `let name = init;`
+/// The operator of a comparison method (`eq` .. `ge`) of a scalar type behind t's references: PartialEq's and
+/// PartialOrd's of std, where no trait of the program's declares a method of the name
+fn scalar_cmp_operator(cx: &Cx, t: Ty, method: &str) -> Option<&'static str> {
+    let op = match method {
+        "eq" => "==",
+        "ne" => "!=",
+        "lt" => "<",
+        "le" => "<=",
+        "gt" => ">",
+        "ge" => ">=",
+        _ => return None,
+    };
+    let mut b = t;
+    while let Ty::Ref(_, i) = b {
+        b = *i;
+    }
+    let scalar = b.is_int() || b.is_float() || matches!(b, Ty::Bool | Ty::Char);
+    let user = cx.prog.fns_named(method).into_iter().flatten().any(|&id| {
+        cx.prog.sigs[id as usize].trait_of.as_deref().or(cx.prog.sigs[id as usize].impl_trait.as_deref()).is_some_and(|tr| {
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            cx.prog.tdb.user.contains(tr.rsplit("::").next().unwrap_or(tr))
+        })
+    });
+    (scalar && !user).then_some(op)
+}
+
 fn let_stmt(name: &str, init: Expr) -> Stmt {
     Stmt::Let(Pat::Ident(false, false, name.to_string(), None), None, Some(init), None, Default::default())
 }
@@ -2586,7 +2612,11 @@ impl Cx<'_> {
                 _ => "",
             };
             if !op.is_empty() && self.peek(recv).is_some_and(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)) {
-                let rhs = Expr::Unary("*".into(), Box::new(paren(margs[0].clone())), crate::parse::Span::default());
+                // (each of the argument's references taken off: `x.eq(&&&2)` deref-coerces it to `&u8`)
+                let mut rhs = margs[0].clone();
+                for _ in 0..self.arg_ref_depth(&margs[0]).max(1) {
+                    rhs = Expr::Unary("*".into(), Box::new(paren(rhs)), crate::parse::Span::default());
+                }
                 let b = Expr::Binary(op.into(), Box::new(paren((**recv).clone())), Box::new(rhs), msp);
                 let b = self.keep_expr(b);
                 return self.expr(b, expected);
@@ -3243,6 +3273,33 @@ impl Cx<'_> {
         if margs.len() == 1 && matches!(&*method, "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
             if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected, msp.start)? {
                 return Ok(r);
+            }
+            // (`x.ne(&y)` / `x.gt(&&0)` of a scalar behind n references: Self is x's type less one reference, the
+            // argument a reference to Self, and std's impls for references compare what they point to: the comparison
+            // of the two, each dereferenced n times (at least once for the argument). Not where a trait of the program's
+            // declares a method of the name)
+            if gargs.is_empty() && self.explicit_trait.is_none()
+                && let Some(rt) = self.peek(recv)
+                && let Some(op) = scalar_cmp_operator(self, rt, method)
+            {
+                let mut n = 0;
+                let mut b = rt;
+                while let Ty::Ref(_, i) = b {
+                    n += 1;
+                    b = *i;
+                }
+                let deref = |mut e: Expr, k: usize| {
+                    for _ in 0..k {
+                        e = Expr::Unary("*".to_string(), Box::new(paren(e)), msp);
+                    }
+                    paren(e)
+                };
+                // (the argument's references all taken off, as its deref coercion to `&Self` takes the extra ones:
+                // `x.eq(&&2)` of an `x: &u8`)
+                let k = self.arg_ref_depth(&margs[0]).max(n).max(1);
+                let cmp = Expr::Binary(op.to_string(), Box::new(deref(recv.clone(), n)), Box::new(deref(margs[0].clone(), k)), msp);
+                let cmp = self.keep_expr(cmp);
+                return self.expr(cmp, expected);
             }
         }
         // `x.into()`: 期待型の `T::from(x)` (String は String::from、整数は広げるキャスト)
@@ -6282,6 +6339,26 @@ impl Cx<'_> {
     /// A comparison on a struct or enum with derived PartialEq or PartialOrd, through the argument's reference.
     #[cold]
     #[inline(never)]
+    /// The references of a comparison method's argument: those written (`&&2`) on top of what the borrowed
+    /// expression has, or the argument's own type's
+    fn arg_ref_depth(&self, arg: &Expr) -> usize {
+        let refs = |mut t: Ty| {
+            let mut k = 0;
+            while let Ty::Ref(_, i) = t {
+                k += 1;
+                t = *i;
+            }
+            k
+        };
+        let mut written = 0;
+        let mut a = arg;
+        while let Expr::Ref(_, i) | Expr::Paren(i) = a {
+            written += usize::from(matches!(a, Expr::Ref(..)));
+            a = i;
+        }
+        self.peek(arg).map(refs).unwrap_or(0).max(written + self.peek(a).map(refs).unwrap_or(0))
+    }
+
     fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
         let Some(rt) = self.peek(recv) else { return Ok(None) };
         let referent = self.strip_refs(rt);

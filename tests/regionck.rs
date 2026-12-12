@@ -12397,3 +12397,124 @@ fn part138_impl_and_derive_obligations_that_hold() {
         ("#[derive(Clone)]\nstruct S<T>(T);\nstruct N;\nimpl Clone for S<N> { fn clone(&self) -> Self { loop {} } }\n#[derive(Debug)]\nstruct D;\nimpl Clone for D { fn clone(&self) -> Self { D } }\n#[derive(Clone, PartialEq)]\nstruct P;\nimpl PartialEq<u8> for P { fn eq(&self, _: &u8) -> bool { true } }\n", None, None),
     ]);
 }
+
+/// Each body, in `let _ = ..;` of a fn after the items `pre`: accepted (both editions)
+fn part139_accepted(pre: &str, bodies: &[&str]) {
+    for body in bodies {
+        let src = format!("{pre}fn t() {{\n    let _ = {body};\n}}\nfn main() {{}}\n");
+        for ed in [2021, 2024] {
+            let d = check_ed(&src, ed);
+            assert!(d.is_empty(), "edition {ed}\n{src}\n{d:?}");
+        }
+    }
+}
+
+#[test]
+fn part139_trait_items_by_paths_and_scalar_comparisons() {
+    // (a blanket impl's associated fn through a qualified path with a reference, tuple, slice or generic self type
+    // (`<&u8>::callme(&1)`), through a generic type's path with no arguments (`Vec::m2(&v)`); ToString's method by a
+    // path; scalar comparison methods with references on either side (`x.ne(&2)` of an `x: &u8`, `x.eq(&&2)`); a
+    // trait's method or a generic fn cast to a fn pointer (`Tr::foo as fn(&u8) -> u8`); Deref's, DerefMut's and the
+    // operator traits' methods as values (`.map(Deref::deref)`, `.fold(0, Add::add)`). Each accepted, as rustc 1.97)
+    const FUN: &str = "trait Fun {\n    fn callme(f: Self) -> u32 where Self: Sized { let _ = f; 1 }\n    fn m2(&self) -> u32 { 1 }\n    fn m3(x: u8) -> u8 where Self: Sized { x }\n    fn m4() -> u8 where Self: Sized { 4 }\n    fn m5(&mut self) -> u32 { 5 }\n}\nimpl<T> Fun for T {}\nstruct S;\nstruct G<T>(T);\n";
+    const TR: &str = "trait Tr { fn foo(&self) -> u8 { 1 } }\nimpl<T: ?Sized> Tr for T {}\n";
+    const DEREF: &str = "use std::ops::Deref;\n";
+    part139_accepted(FUN, &[
+        "<&u8>::callme(&1)",
+        "<&mut u8>::callme(&mut 1)",
+        "<&str>::callme(\"a\")",
+        "<(u8, u8)>::callme((1, 2))",
+        "<(u8,)>::callme((1,))",
+        "<&[u8]>::callme(&[1u8][..])",
+        "<&S>::callme(&S)",
+        "<&G<u8>>::callme(&G(1))",
+        "<Vec<u8>>::callme(vec![1])",
+        "Vec::<u8>::callme(vec![1])",
+        "G::<u8>::callme(G(1))",
+        "<G<u8>>::callme(G(1))",
+        "<Option<&u8>>::callme(None)",
+        "Vec::callme(vec![1u8])",
+        "Option::callme(Some(1u8))",
+        "{ let v = vec![1u8]; Vec::m2(&v) }",
+        "{ let mut v = vec![1u8]; Vec::m5(&mut v) }",
+        "{ let v = vec![1u8]; Vec::m2(&&v) }",
+        "<&u8>::m3(1)",
+        "<&u8>::m4()",
+        "G::<u8>::m3(1)",
+        "G::<u8>::m4()",
+        "Vec::<u8>::m4()",
+    ]);
+    part139_accepted("", &[
+        "ToString::to_string(&1u8)",
+        "u8::to_string(&1)",
+        "<u8 as ToString>::to_string(&1)",
+        "{ let v = vec![1u8]; v.iter().map(ToString::to_string).count() }",
+        "{ let v = vec![1u8]; v.iter().map(|x| Clone::clone(x)).count() }",
+        "{ let v = vec![1u8]; v.iter().map(u8::to_string).count() }",
+        "{ let f: fn(&u8) -> String = ToString::to_string; f(&1) }",
+        "{ let x = 1u8; x.lt(&2) }",
+        "{ let x = 1u64; x.eq(&2) }",
+        "{ let x = 1u64; x.gt(&2) }",
+        "{ let x = 1.0f32; x.lt(&2.0) }",
+        "{ let x = &1u8; x.ne(&2) }",
+        "{ let x = &1u8; let y = 2u8; x.ne(&y) }",
+        "{ let x = &1u8; let y = &2u8; x.ne(y) }",
+        "{ let v = vec![1u8]; v.iter().any(|x| x.eq(&0)) }",
+        "{ let v = vec![1u8]; v.iter().filter(|x| x.gt(&&0)).count() }",
+        "{ let x = &&1u8; x.eq(&&2) }",
+        "{ let x = &1u8; x.eq(&&2) }",
+        "{ let x = 1u8; x.eq(&&&2) }",
+        "{ let x = 1u8; let y = &x; x.eq(&y) }",
+        "{ let x = 1u8; let y = &&x; x.eq(y) }",
+        "{ let x = 1u8; PartialOrd::lt(&x, &2) }",
+        "{ let x = 1u8; PartialEq::eq(&x, &2) }",
+        "'a'.lt(&'b')",
+        "true.ne(&false)",
+        "{ let x = 2.0f64; x.ge(&1.0) }",
+        "{ let c = (1u8, 2u8); c.0.lt(&c.1) }",
+        "2.eq(&3)",
+    ]);
+    part139_accepted(TR, &[
+        "(Tr::foo as fn(&u8) -> u8)(&1)",
+        "(<u8 as Tr>::foo as fn(&u8) -> u8)(&1)",
+        "(ToString::to_string as fn(&u8) -> String)(&1)",
+        "(Clone::clone as fn(&u8) -> u8)(&1)",
+        "(From::from as fn(u8) -> u64)(1)",
+        "{ fn id<T>(x: T) -> T { x } (id as fn(u8) -> u8)(1) }",
+    ]);
+    part139_accepted(DEREF, &[
+        "{ let r: Result<String, ()> = Ok(String::new()); r.as_ref().map(Deref::deref).ok() == Some(\"\") }",
+        "{ let r: Option<Box<u8>> = None; r.as_ref().map(Deref::deref).copied() }",
+        "{ let r: Result<String, ()> = Ok(String::new()); r.as_ref().map(std::ops::Deref::deref).ok() == Some(\"\") }",
+        "{ let v: Vec<String> = vec![]; let w: Vec<&str> = v.iter().map(Deref::deref).collect(); w.len() }",
+        "{ let mut r: Option<Box<u8>> = None; r.as_mut().map(std::ops::DerefMut::deref_mut).map(|x| *x = 1) }",
+    ]);
+    part139_accepted("", &[
+        "{ let f: fn(i32, i32) -> i32 = std::ops::Add::add; f(1, 2) }",
+        "{ let v = vec![1, 2]; v.into_iter().fold(0, std::ops::Add::add) }",
+        "{ let v = vec![1u8, 2]; v.iter().copied().map(std::ops::Not::not).count() }",
+        "{ let v = vec![1i8, 2]; v.into_iter().map(std::ops::Neg::neg).count() }",
+        "{ let x: i32 = (match \"\" { \"+\" => ::std::ops::Add::add, \"-\" => ::std::ops::Sub::sub, \"<\" => |a, b| (a < b) as i32, _ => unimplemented!() })(5, 5); x }",
+    ]);
+    part118_cases(&[
+        ("trait Trait { fn foo(&self) -> &'static str; }\nimpl<T: ?Sized> Trait for T { fn foo(&self) -> &'static str { std::any::type_name::<T>() } }\nfn bar<T: ?Sized>() -> fn(&T) -> &'static str { const { Trait::foo as fn(&T) -> &'static str } }\nfn t() { let _ = bar::<dyn Trait>()(&1i32); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part139_trait_items_by_paths_and_scalar_comparisons_that_do_not_fit() {
+    // (the same forms where an argument does not fit: a comparison with another integer type, an operator trait's
+    // method as a fn pointer its impls do not give, Deref of a primitive, a `&mut self` method given a shared
+    // reference, a cast to a fn pointer of another result. Each an error at rustc 1.97's line)
+    part118_cases(&[
+        ("fn t() {\n    let _ = { let x = 1u8; x.eq(&&&2u16) };\n}\n", Some((2, "mismatched types: expected `u8`, found `u16`")), Some((2, "mismatched types: expected `u8`, found `u16`"))),
+        ("fn t() {\n    let _ = { let f: fn(i32, u8) -> i32 = std::ops::Add::add; f(1, 2) };\n}\n", Some((2, "mismatched types: expected `i32`, found `u8`")), Some((2, "mismatched types: expected `i32`, found `u8`"))),
+        ("fn t() {\n    let _ = { let v = vec![\"a\"]; v.into_iter().fold(0, std::ops::Add::add) };\n}\n", Some((2, "mismatched types: expected `i32`, found `&str`")), Some((2, "mismatched types: expected `i32`, found `&str`"))),
+        ("use std::ops::Deref;\nfn t() {\n    let _ = { let f: fn(&u8) -> u8 = Deref::deref; f(&1) };\n}\n", Some((3, "type `u8` cannot be dereferenced")), Some((3, "type `u8` cannot be dereferenced"))),
+        ("trait Fun {\n    fn callme(f: Self) -> u32 where Self: Sized { let _ = f; 1 }\n    fn m2(&self) -> u32 { 1 }\n    fn m3(x: u8) -> u8 where Self: Sized { x }\n    fn m4() -> u8 where Self: Sized { 4 }\n    fn m5(&mut self) -> u32 { 5 }\n}\nimpl<T> Fun for T {}\nstruct S;\nstruct G<T>(T);\nfn t() {\n    let _ = { let v = vec![1u8]; <Vec<u8> as Fun>::m5(&v) };\n}\n", Some((12, "mismatched types: expected `&mut Vec<u8>`, found `&Vec<u8>`")), Some((12, "mismatched types: expected `&mut Vec<u8>`, found `&Vec<u8>`"))),
+        ("trait Tr { fn foo(&self) -> u8 { 1 } }\nimpl<T: ?Sized> Tr for T {}\nfn t() {\n    let _ = (Tr::foo as fn(&u8) -> u16)(&1);\n}\n", Some((4, "unsupported cast")), Some((4, "unsupported cast"))),
+        ("fn t() {\n    let _ = (ToString::to_string as fn(&u8) -> u8)(&1);\n}\n", Some((2, "mismatched types: expected `u8`, found `String`")), Some((2, "mismatched types: expected `u8`, found `String`"))),
+        ("fn t() {\n    let _ = { let x = 1u8; x.lt(&2u16) };\n}\n", Some((2, "mismatched types: expected `u8`, found `u16`")), Some((2, "mismatched types: expected `u8`, found `u16`"))),
+        ("fn t() {\n    let _ = { let x = &1u8; x.ne(&2i64) };\n}\n", Some((2, "mismatched types: expected `u8`, found `i64`")), Some((2, "mismatched types: expected `u8`, found `i64`"))),
+    ]);
+}

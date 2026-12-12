@@ -120,6 +120,27 @@ const PRIM_BINARY: &[&str] = &[
 ];
 const PRIM_TERNARY: &[&str] = &["mul_add", "clamp"];
 
+/// The closure an operator trait's method (`Add::add`), Deref's or DerefMut's is as a value
+fn op_trait_method(tr: &[u8], m: Option<&[u8]>) -> Option<&'static str> {
+    Some(match (tr, m?) {
+        (b"Add", b"add") => "|__fv, __fw| __fv + __fw",
+        (b"Sub", b"sub") => "|__fv, __fw| __fv - __fw",
+        (b"Mul", b"mul") => "|__fv, __fw| __fv * __fw",
+        (b"Div", b"div") => "|__fv, __fw| __fv / __fw",
+        (b"Rem", b"rem") => "|__fv, __fw| __fv % __fw",
+        (b"BitAnd", b"bitand") => "|__fv, __fw| __fv & __fw",
+        (b"BitOr", b"bitor") => "|__fv, __fw| __fv | __fw",
+        (b"BitXor", b"bitxor") => "|__fv, __fw| __fv ^ __fw",
+        (b"Shl", b"shl") => "|__fv, __fw| __fv << __fw",
+        (b"Shr", b"shr") => "|__fv, __fw| __fv >> __fw",
+        (b"Neg", b"neg") => "|__fv| -__fv",
+        (b"Not", b"not") => "|__fv| !__fv",
+        (b"Deref", b"deref") => "|__fv| &**__fv",
+        (b"DerefMut", b"deref_mut") => "|__fv| &mut **__fv",
+        _ => return None,
+    })
+}
+
 pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
     rewrite_ctor_values_with_spans(src, has_paths, None)
 }
@@ -225,6 +246,11 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         // Before: `(` / `,` / `=` (not `==` etc.)
         let p = k - 1;
+        // (a global std path, `::std::ops::Add::add`: what is before its leading `::`)
+        let global = p >= 2 && is_sym(p, b':') && is_sym(p - 1, b':') && matches!(tok(k), b"std" | b"core");
+        let p = if global { p - 2 } else { p };
+        // (or a match arm's `=>`, for the operator traits' methods below: `"+" => ::std::ops::Add::add,`)
+        let arrow = p >= 1 && is_sym(p, b'>') && is_sym(p - 1, b'=') && toks[p - 1].2 == toks[p].1;
         let eq = is_sym(p, b'=') && !(p >= 1 && matches!(s[toks[p].1 - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'|' | b'&' | b'^' | b'%')) && !is_sym(k, b'=');
         // (not a type alias's right side: `type Ok = Ok;` names a type (a parameter `Ok`), not the variant)
         let alias = eq && p >= 2 && toks[p - 1].0 == 0 && toks[p - 2].0 == 0 && tok(p - 2) == b"type";
@@ -235,20 +261,22 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             && (is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
             && ar.iter().any(|a| a.0.is_empty() && a.2 != 0 && a.1.as_bytes() == tok(k))
             && literal_brace(p, &defs);
-        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field) && !alias;
+        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow) && !alias;
         if !prev_ok {
             k += 1;
             continue;
         }
         // (`core::convert::Into::into` as a value (rgb's `map`): from the std trait past std's modules, the whole path
         // replaced as `Into::into` is)
-        let start = k;
+        let start = if global { p + 1 } else { k };
         if matches!(tok(k), b"std" | b"core" | b"alloc") && !(p >= 1 && is_sym(p, b':')) {
             let mut j = k;
             while j + 3 < toks.len() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && toks[j + 3].0 == 0 && tok(j).first().is_some_and(|c| c.is_ascii_lowercase()) {
                 j += 3;
             }
-            if j > k && matches!(tok(j), b"From" | b"Into" | b"ToString" | b"ToOwned" | b"Clone" | b"AsRef" | b"AsMut" | b"TryFrom" | b"TryInto" | b"Borrow") {
+            if j > k && (matches!(tok(j), b"From" | b"Into" | b"ToString" | b"ToOwned" | b"Clone" | b"AsRef" | b"AsMut" | b"TryFrom" | b"TryInto" | b"Borrow")
+                || op_trait_method(tok(j), toks.get(j + 3).map(|t| &s[t.1..t.2])).is_some())
+            {
                 k = j;
             }
         }
@@ -286,7 +314,31 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         // (a std trait's method or a number's conversion as a value, `.map(From::from)` / `.map(u64::from)` /
         // `.map(ToString::to_string)` (untrusted, #316): a closure of one argument calling the path, which the impls
         // the types choose then answer as a call does)
+        // (an operator trait's method or Deref's as a value, `.fold(0, Add::add)` / `.map(Deref::deref)` / `"+" =>
+        // std::ops::Add::add`: a closure of the operator, which the operand types' impls answer as the method's call
+        // does; not where the program declares a trait of the name)
         if next_ok
+            && last == k + 3
+            && (is_sym(p, b'(') || is_sym(p, b',') || arrow || (eq && !alias_value(p)))
+            && let Some(body) = op_trait_method(ty.as_bytes(), Some(name.as_bytes()))
+            && !src.contains(&format!("trait {ty}"))
+        {
+            repl.push((toks[start].1, toks[last].2, format!("({body})")));
+            k = last + 1;
+            continue;
+        }
+        if arrow {
+            k += 1;
+            continue;
+        }
+        // (or cast to a fn pointer, `(ToString::to_string as fn(&u8) -> String)`: the closure cast, its parameter the
+        // pointer's)
+        let fn_cast = is_sym(p, b'(')
+            && toks.get(last + 2).is_some_and(|t| t.0 == 0)
+            && toks.get(last + 1).is_some_and(|t| t.0 == 0)
+            && tok(last + 1) == b"as"
+            && tok(last + 2) == b"fn";
+        if (next_ok || fn_cast)
             && last == k + 3
             && matches!(name, "from" | "into" | "to_string" | "to_owned" | "clone" | "as_ref" | "as_mut" | "try_from" | "try_into" | "borrow")
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))

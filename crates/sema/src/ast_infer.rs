@@ -4594,6 +4594,21 @@ impl Inf<'_> {
                 }
             }
         }
+        // (`ToString::to_string(x)` / `Clone::clone(&x)` of std's traits: the method call, as the code generator makes
+        // it, so that a closure's result is the method's (`.map(ToString::to_string).count()`, which ctors writes as
+        // `|v| ToString::to_string(v)`)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && let [tr, m] = &p.segs[..]
+            && !p.global && tr.args.is_empty() && m.args.is_empty()
+            && matches!((tr.name.as_str(), m.name.as_str()), ("ToString", "to_string") | ("Clone", "clone"))
+            && !self.prog.user_traits.contains(tr.name.as_str())
+        {
+            let recv = match x {
+                Expr::Ref(false, inner) => &**inner,
+                x => x,
+            };
+            return self.method_call(recv, &m.name, &vec![], &[]);
+        }
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets); also `<&[T;
         // N]>::try_from(&s[..N])` of a slice (chrono))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
@@ -7577,6 +7592,41 @@ impl Inf<'_> {
                     return self.apply_helper(id, tf, avs);
                 }
             }
+        }
+        // (`x.eq(&2)` / `x.lt(&2.0)` of a scalar: PartialEq's / PartialOrd's of the type itself, whose argument is a
+        // reference to the type: the literal is one of it, as `x == 2` and `x.cmp(&2)` take it)
+        if let Some(t) = recv_ty.filter(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char))
+            && matches!(name, "eq" | "ne" | "lt" | "le" | "gt" | "ge")
+            && let [other] = avs.as_slice()
+        {
+            // (Self is the receiver less one reference, as autoderef's first step takes `&self`: `x.ne(&2)` of an
+            // `x: &u8` is u8's, `x.gt(&&0)` of an `x: &&u8` is &u8's)
+            let rr = self.find(r) as usize;
+            let me = match self.shape[rr] {
+                Some(Shape::Ref(_, inner)) => inner,
+                _ => self.known(t),
+            };
+            let rk = self.with(Shape::Ref(false, me));
+            // (an argument with more references than `&Self` is deref-coerced to it: `x.eq(&&2)` of an `x: &u8`)
+            let depth = |s: &mut Self, mut v: u32| {
+                let mut k = 0;
+                while let f = s.find(v) as usize
+                    && let Some(Shape::Ref(_, i)) = s.shape[f]
+                {
+                    k += 1;
+                    v = i;
+                }
+                k
+            };
+            let want = depth(self, rk);
+            let mut o = *other;
+            for _ in want..depth(self, o) {
+                let f = self.find(o) as usize;
+                let Some(Shape::Ref(_, i)) = self.shape[f] else { break };
+                o = i;
+            }
+            self.unify(o, rk);
+            return self.known(Ty::Bool);
         }
         if let Some(t) = recv_ty.filter(|t| t.is_int()) {
             if matches!(name, "to_le_bytes" | "to_be_bytes" | "to_ne_bytes") {
