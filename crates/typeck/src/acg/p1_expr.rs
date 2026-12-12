@@ -9435,9 +9435,9 @@ impl Cx<'_> {
         let id = chosen;
         // (arguments the trait's declaration takes at a type the path does not fix before them: moved if `&mut`)
         self.bk.open_args = if self.bk_on() { self.trait_open_args(func, id) } else { 0 };
-        let inferred = self.texts.opaque_call_types.as_ref()
-            .filter(|types| types.site == &**func as *const Expr as usize && types.callee == id)
-            .cloned();
+        let inferred = self.texts.opaque_call_types.as_deref()
+            .and_then(|calls| calls.iter().rev().find(|types| types.site == &**func as *const Expr as usize && types.callee == id))
+            .cloned().map(Box::new);
         let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None, inferred);
         if kept {
             self.keep_overload.set(None);
