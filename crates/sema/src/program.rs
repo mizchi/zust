@@ -13375,6 +13375,24 @@ impl Program {
                 // Constant arithmetic detects a violated no-overflow precondition.
                 eval(&Expr::Binary(op.into(), recv.clone(), Box::new(rhs.clone()), *span), depth + 1, want)
             }
+            Expr::MethodCall(recv, method, types, args, span) if method == "rem_euclid"
+                && types.is_empty() && let [divisor] = args.as_slice() =>
+            {
+                let (value, kind) = eval(recv, depth, None)?;
+                let kind = kind.filter(|&kind| kind != It::BOOL && kind != It::CHAR)
+                    .ok_or("expected an integer receiver in constant method call")?;
+                let divisor = self.typed_const_argument(
+                    divisor, kind, depth + 1, "mismatched argument type in constant method call", env,
+                )?;
+                let remainder = if !kind.signed {
+                    (value as u128).checked_rem(divisor as u128).map(|remainder| remainder as i128)
+                } else if divisor == -1 && value == kind.wrap(1i128 << (kind.bits - 1)) {
+                    None
+                } else {
+                    value.checked_rem_euclid(divisor)
+                };
+                Ok((remainder.ok_or_else(|| kind.arith_err("%", value, divisor, None, *span))?, Some(kind)))
+            }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
                 if t == Some(It::CHAR) {
