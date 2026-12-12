@@ -4923,6 +4923,16 @@ impl Cx<'_> {
     /// A shared reference argument whose outer borrow cannot flow into the result.
     pub(crate) fn bk_ret_skips_argument_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
+        // A generic lookup such as remove_entry<Q>(&mut self, key: &Q)
+        // -> Option<(K, V)> has no named regions. The known empty result
+        // mask rules out an outer loan, but K or V can still hold references.
+        if sig.regions.is_none() && sig.ret_from == 1 << 63
+            && sig.has_self && index > 0 && matches!(sig.params.first(), Some(Ty::Ref(..)))
+            && matches!(sig.params.get(index), Some(Ty::Ref(false, Ty::Param(_))))
+            && self.prog.has_param(sig.ret)
+        {
+            return true;
+        }
         matches!(sig.params.get(index), Some(Ty::Ref(false, _)))
             && sig.ret_from & crate::types::OPAQUE_FROM == 0
             && !self.prog.has_param(sig.ret)
