@@ -5887,7 +5887,8 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
             return err("`Self` is not valid in the self type of an impl block");
         }
         if let (Some(t), Some(p)) = (sm.impl_trait.as_deref(), principal.as_deref()) {
-            if t == p {
+            // (the object type itself, not a reference to it: `impl Tr for &mut (dyn Tr + 'a)` is an impl of its own)
+            if t == p && std::ptr::eq(self_path, self_ty) {
                 return Err(format!("the object type `dyn {p}` automatically implements the trait `{t}` (E0371)"));
             }
             if t == "Drop" {

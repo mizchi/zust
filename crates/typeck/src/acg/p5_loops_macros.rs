@@ -4978,7 +4978,31 @@ impl Cx<'_> {
         if q.is_none() && let [prim, name] = segs.as_slice() && let Some(msg) = self.no_prim_assoc_const(prim, name, p) {
             return err(SP, msg);
         }
+        // (`<&u8 as Tr>::f` of a trait of the program's that declares f, where no impl of Tr is for the type: rustc's
+        // E0277 at the type)
+        if let (Some(q), [.., tr, m]) = (q.as_deref(), &p.segs[..]) && let Some(msg) = self.unmet_qself_trait(q, &tr.name, &m.name) {
+            return err(SP, msg);
+        }
         unsupported_path(q.as_deref(), p)
+    }
+
+    /// The E0277 of a qualified path `<X as Tr>::m` whose X is a concrete type that does not implement Tr, a trait of
+    /// the program's (not one with blanket impls, whose bounds are not decided here) that declares m
+    #[cold]
+    #[inline(never)]
+    fn unmet_qself_trait(&self, q: &crate::parse::Ty, tr: &str, m: &str) -> Option<String> {
+        if !self.prog.user_traits.contains(tr) || self.prog.blanket_traits.contains(tr) || self.prog.has_user_blanket_impl(tr) {
+            return None;
+        }
+        let declares = self.prog.traits.get(tr)?.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next().and_then(|n| n.split('#').next()) == Some(m));
+        let t = self.parse_ty(q).ok()?;
+        let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str) || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].placeholder.is_none());
+        let concrete = match t {
+            Ty::Ref(_, i) => plain(*i),
+            t => plain(t),
+        };
+        (declares && concrete && !self.prog.has_param(t) && !self.prog.implements(t, tr))
+            .then(|| format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(t)))
     }
 
     /// `i32::ID` / `<i32>::ID` (E0599): a constant's name (`SCREAMING_CASE`) that std's primitive does not have

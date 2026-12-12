@@ -899,6 +899,60 @@ impl Cx<'_> {
         Ok(Some((v, t)))
     }
 
+    /// The number of derefs at which a Box or a struct with a Deref impl (or a reference to one) reaches a scalar whose
+    /// method is the program's impl for a shared reference to it, and that method (`x.get()` with `x: Box<isize>` and
+    /// `impl Get for &isize { fn get(self) }`): rustc's probe autorefs at that step, `(&*x).get()`. None when a step
+    /// before has a method of the name, or the scalar has one by value
+    #[cold]
+    #[inline(never)]
+    fn deref_to_scalar_ref_impl(&self, mut t: Ty, method: &str) -> Option<(usize, u32)> {
+        let mut k = 0;
+        let mut through = false;
+        let rn = format!("__ref_{method}");
+        loop {
+            if k > 8 {
+                return None;
+            }
+            t = match t {
+                Ty::Ref(_, i) => *i,
+                Ty::Box(i) => {
+                    if self.prog.prim_self_method(t, method).is_some() || self.prog.prim_self_method(t, &rn).is_some() {
+                        return None;
+                    }
+                    through = true;
+                    *i
+                }
+                Ty::Struct(s) => {
+                    if self.prog.method(s, method).is_some() || self.prog.method(s, &rn).is_some()
+                        || self.prog.impl_default_method(s, method).is_some()
+                    {
+                        return None;
+                    }
+                    through = true;
+                    self.deref_target(s)?
+                }
+                p if through && (p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char)) => {
+                    if self.prog.prim_self_method(p, method).is_some() {
+                        return None;
+                    }
+                    let id = self.prog.prim_self_method(p, &rn)?;
+                    // (one such impl only: two traits' methods of the name are told apart by the traits in scope,
+                    // which the lookup of the written call goes by)
+                    if self.prog.overloads.get(&self.prog.names[id as usize]).is_some_and(|group| group.len() > 1) {
+                        return None;
+                    }
+                    let sig = &self.prog.sigs[id as usize];
+                    let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from);
+                    return (user && sig.impl_trait.is_some() && matches!(sig.self_ty, Some(Ty::Ref(false, i)) if *i == p)
+                        && sig.params.first() == sig.self_ty.as_ref())
+                        .then_some((k, id));
+                }
+                _ => return None,
+            };
+            k += 1;
+        }
+    }
+
     /// The type a struct's Deref impl reaches, of this instance (`W<Vec<u8>>` with `impl<T> Deref for W<T> { type
     /// Target = T; }`: `Vec<u8>`), when it is known
     pub(crate) fn deref_target(&self, sid: u32) -> Option<Ty> {
@@ -1825,6 +1879,28 @@ impl Cx<'_> {
             let call = self.keep_expr(call);
             return self.expr(call, expected);
         }
+        // (a method of an impl for a reference to the object, `impl Tr for &dyn Tr` (`__dyn_Tr::__ref_f`), whose self is
+        // the receiver as it is: `(&x).f()` of an `x: &dyn Tr` (`f(&self)` at `&&dyn Tr`), `x.h()` of a `self` one.
+        // rustc's probe takes it at its first step, before the object's own (the vtable's) a deref further)
+        if self.prog.any_dyn_ref_impl
+            && let Some(rt @ Ty::Ref(..)) = self.peek(recv)
+            && Self::dyn_ref_principal(rt).is_some()
+            && let Some(call) = self.dyn_ref_impl_call(recv, rt, method, gargs, margs)
+        {
+            let call = self.keep_expr(call);
+            return self.expr(call, expected);
+        }
+        // (a trait's default method of an impl for a reference that leaves it out, `impl Tr for &u8 {}`: rustc's probe
+        // takes it where that reference is Self, `(&x).f()` of an `x: &u8` at `&&u8`, before the referent's own a step
+        // further, or by the autoref of a receiver whose type has no method of the name)
+        if self.user_code && self.explicit_trait.as_ref().is_none_or(|(m, _)| m != method)
+            && !self.prog.ref_impl_defaults(method).is_empty()
+            && let Some(rt) = self.peek(recv)
+            && let Some(call) = self.ref_impl_default_call(recv, rt, method, gargs, margs)
+        {
+            let call = self.keep_expr(call);
+            return self.expr(call, expected);
+        }
         // A derived comparison can apply at the receiver's own type, before autoderef.
         if let [arg] = margs.as_slice()
             && gargs.is_empty()
@@ -2054,6 +2130,22 @@ impl Cx<'_> {
                 Ok(None) => {}
                 Err(e) => return Err(self.at(msp.at, e)),
             }
+        }
+        // (a Box or a Deref struct over a scalar with `impl Get for &isize`'s `get(self)`: `(&*x).get()`, the probe's
+        // autoref at the scalar's step (regions/rcvr-borrowed-to-region))
+        if self.explicit_trait.is_none() && !prim_own && self.prog.scalar_ref_impls()
+            && let Some(t @ (Ty::Box(_) | Ty::Struct(_) | Ty::Ref(_, Ty::Box(_) | Ty::Struct(_)))) = self.peek(recv)
+            && let Some((k, id)) = self.deref_to_scalar_ref_impl(t, method)
+        {
+            let mut place = paren((**recv).clone());
+            for _ in 0..k {
+                place = Expr::Unary("*".into(), Box::new(place), Default::default());
+            }
+            let mut args = vec![Expr::Ref(false, Box::new(place))];
+            args.extend(margs.iter().cloned());
+            let f = self.prog.names[id as usize].clone();
+            let call = self.keep_expr(Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args));
+            return self.expr(call, expected);
         }
         if self.user_code
             && let Some(receiver @ (Ty::Dyn(_) | Ty::Ref(..) | Ty::Box(_))) = receiver_type
@@ -7036,23 +7128,34 @@ impl Cx<'_> {
                     // beside `impl Pow<u8> for &Big`)
                     let autoref = matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..))));
                     let named = self.explicit_trait.as_ref().is_some_and(|(m, _)| m == method);
-                    if !named && (autoref || self.prog.sigs[id as usize].params.first() == Some(&t)) && self.own_method_at(*inner, t, method) {
-                        return Ok(None);
+                    // (a number's own method is called below, as the lookup does not: `x.f()` of an `x: &u8` with `impl Tr
+                    // for u8` beside `impl Tr for &u8`)
+                    // (and with the trait named, its impl for the referent when that takes the receiver as it is:
+                    // `Tr::f(x)` of an `x: &S` is `<S as Tr>::f(x)`, Self the referent, whose `&self` the `&S` is)
+                    let named_own = named && autoref && self.explicit_trait.as_ref().is_some_and(|(_, tr)| {
+                        self.trait_candidate(&format!("{}::{method}", self.ty_key(*inner)), tr)
+                            .is_some_and(|c| self.prog.sigs[c as usize].params.first() == Some(&t))
+                    });
+                    if named_own || !named && (autoref || self.prog.sigs[id as usize].params.first() == Some(&t)) && self.own_method_at(*inner, t, method) {
+                        if matches!(*inner, Ty::Struct(_)) {
+                            return Ok(None);
+                        }
+                    } else {
+                        let f = self.prog.names[id as usize].clone();
+                        let a0 = match self.prog.sigs[id as usize].params.first() {
+                            Some(Ty::Ref(m, Ty::Ref(..))) => Expr::Ref(*m, Box::new(recv.clone())),
+                            _ => recv.clone(),
+                        };
+                        let mut args = vec![a0];
+                        args.extend(margs.iter().cloned());
+                        let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
+                        if id != id0 {
+                            self.keep_overload.set(Some(id));
+                        }
+                        let r = self.expr(&c, expected).map(Some);
+                        self.keep_overload.set(None);
+                        return r;
                     }
-                    let f = self.prog.names[id as usize].clone();
-                    let a0 = match self.prog.sigs[id as usize].params.first() {
-                        Some(Ty::Ref(m, Ty::Ref(..))) => Expr::Ref(*m, Box::new(recv.clone())),
-                        _ => recv.clone(),
-                    };
-                    let mut args = vec![a0];
-                    args.extend(margs.iter().cloned());
-                    let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
-                    if id != id0 {
-                        self.keep_overload.set(Some(id));
-                    }
-                    let r = self.expr(&c, expected).map(Some);
-                    self.keep_overload.set(None);
-                    return r;
                 }
             } else if let Ty::Struct(sid) = *inner {
                 // The reference impl's default uses the reference as Self. A referent method takes precedence
@@ -13420,6 +13523,198 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(Expr::Path(q, p)), args))
     }
 
+    /// The object's trait name of a type `&..&dyn Tr` (its principal's last segment, as `__dyn_Tr` names its impls)
+    fn dyn_ref_principal(t: Ty) -> Option<&'static str> {
+        Program::dyn_ref_principal(t)
+    }
+
+    /// Whether two types `&..&dyn Tr` are one (Program::same_dyn_ref)
+    fn same_dyn_ref(a: Ty, b: Ty) -> bool {
+        Program::same_dyn_ref(a, b)
+    }
+
+    /// A trait's default method of the program's impl for a reference that leaves it out (`impl Tr for &u8 {}` with
+    /// Tr's `fn f(&self) -> u8 { 1 }`), where rustc's probe takes it: each step the receiver one deref further, by value
+    /// then autoref'd, the first whose type is the method's self (`&&u8` for an `f(&self)` of Self = `&u8`, `&u8` for a
+    /// `self` one), unless the referent's own method of the name is at that step or one before (`x.f()` of an `x: &u8`
+    /// is `<u8 as Tr>::f(x)` where u8 has an impl, `<&u8 as Tr>::f(&x)` where it has none). The call by its qualified
+    /// path, which runs the default for that Self. None where the referent has an impl for a reference of its own with
+    /// the name, or two impls' defaults would do
+    #[cold]
+    #[inline(never)]
+    fn ref_impl_default_call(&self, recv: &Expr, rt: Ty, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
+        let cands = self.prog.ref_impl_defaults(method);
+        if cands.is_empty() || self.prog.blanket.contains_key(method) {
+            return None;
+        }
+        // (the referent under the receiver's references: a number, a struct of the program's or an object)
+        let mut x = rt;
+        while let Ty::Ref(_, i) = x {
+            x = *i;
+        }
+        let key = match x {
+            p if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char) => self.prog.tn(p),
+            Ty::Struct(s) if !self.prog.is_placeholder(s) => self.ty_key(x),
+            Ty::Dyn(_) => format!("__dyn_{}", Self::dyn_ref_principal(x)?),
+            _ => return None,
+        };
+        let same = |a: Ty, b: Ty| a == b || Self::same_dyn_ref(a, b);
+        // (of a trait in scope: two traits of one name in two modules are told apart by it)
+        let visible = self.traits_in_scope();
+        let mut fits = cands.iter().filter(|&&(r, ref tr)| {
+            matches!(r, Ty::Ref(m, _) if same(r, Ty::Ref(m, intern(x)))) && visible.is_none_or(|v| v.iter().any(|t| t == tr))
+        });
+        let &(r, ref tr) = fits.next()?;
+        if fits.next().is_some() {
+            return None;
+        }
+        // (a method of an impl for a reference to x that defines it, of this trait or of another one in scope: the
+        // probe's own lookup has it)
+        let rk = format!("{key}::__ref_{method}");
+        let defined = self.prog.index.get(&rk).into_iter().chain(self.prog.overloads.get(&rk).into_iter().flatten()).any(|&id| {
+            self.prog.sigs[id as usize].impl_trait.as_deref().is_none_or(|t2| t2 == tr || visible.is_none_or(|v| v.iter().any(|t| t == t2)))
+        });
+        if defined {
+            return None;
+        }
+        // (how the default takes self: Self = r by value, or a reference to it)
+        let self_mode = |d: u32| -> Option<Option<bool>> {
+            let ds = &self.prog.sigs[d as usize];
+            if !ds.has_self || ds.generics.first().is_none_or(|g| g.0 != "Self") {
+                return None;
+            }
+            match ds.params.first()? {
+                Ty::Param(0) => Some(None),
+                Ty::Ref(m, Ty::Param(0)) => Some(Some(*m)),
+                _ => None,
+            }
+        };
+        let at = |mode: Option<bool>, st: Ty| match mode {
+            Some(m) => Ty::Ref(m, intern(st)),
+            None => st,
+        };
+        let d = self.trait_default(tr, method, r)?;
+        let sp = at(self_mode(d)?, r);
+        // (the referent's own default of an impl of its, `impl Tr for u8 {}`, or the object's method, at its self)
+        let own_default = match x {
+            Ty::Struct(s) => self.prog.impl_default_method(s, method),
+            Ty::Dyn(_) => {
+                // (the principal's method or a supertrait's, which the object has too; an impl for the object itself
+                // is the object's own)
+                let principal = Self::dyn_ref_principal(x)?;
+                if self.prog.index.contains_key(&format!("{key}::{method}")) {
+                    return None;
+                }
+                let (first, _) = self.prog.traits.iter().find(|(t, _)| t.rsplit("::").next() == Some(principal))?;
+                let mut todo = vec![first.as_str()];
+                let mut seen = Vec::new();
+                let mut found = None;
+                while let Some(t) = todo.pop() {
+                    if seen.contains(&t) {
+                        continue;
+                    }
+                    seen.push(t);
+                    found = found.or_else(|| self.prog.traits.get(t).into_iter().flatten().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(method)));
+                    todo.extend(self.prog.trait_supers.get(t).into_iter().flatten().map(|s| s.as_str()));
+                }
+                found
+            }
+            p => self.prog.prim_impls.iter().filter(|(pt, _)| *pt == p).find_map(|(_, t2)| self.trait_default(t2, method, p)),
+        };
+        let own_self = match own_default {
+            Some(o) => Some(at(self_mode(o)?, x)),
+            None => None,
+        };
+        let own_at = |t: Ty| self.own_method_at(x, t, method) || own_self.is_some_and(|o| same(o, t));
+        let (mut t, mut k) = (rt, 0usize);
+        loop {
+            for (step, autoref) in [(t, None), (Ty::Ref(false, intern(t)), Some(false)), (Ty::Ref(true, intern(t)), Some(true))] {
+                if own_at(step) {
+                    return None;
+                }
+                if !same(step, sp) {
+                    continue;
+                }
+                let mut a0 = recv.clone();
+                for _ in 0..k {
+                    a0 = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(a0), Default::default())));
+                }
+                if let Some(m) = autoref {
+                    a0 = Expr::Ref(m, Box::new(a0));
+                }
+                let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{method}", self.prog.tn(r)), expr_start(recv)) else { return None };
+                if let Some(last) = p.segs.last_mut() {
+                    last.args = gargs.to_vec();
+                }
+                let mut args = vec![a0];
+                args.extend(margs.iter().cloned());
+                return Some(Expr::Call(Box::new(Expr::Path(q, p)), args));
+            }
+            let Ty::Ref(_, i) = t else { return None };
+            t = *i;
+            k += 1;
+        }
+    }
+
+    /// The method of an impl for a reference to an object (`impl Tr for &dyn Tr`, `__dyn_Tr::__ref_m`) whose self is
+    /// rt, the receiver's type as it is: the call by its qualified path, `<&dyn Tr as Tr>::m(recv, ..)`. With the trait
+    /// named, only that trait's
+    #[cold]
+    #[inline(never)]
+    fn dyn_ref_impl_call(&self, recv: &Expr, rt: Ty, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
+        let principal = Self::dyn_ref_principal(rt)?;
+        let f = format!("__dyn_{principal}::__ref_{method}");
+        let &first = self.prog.index.get(&f)?;
+        let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.as_str());
+        let group: Vec<u32> = std::iter::once(first).chain(self.prog.overloads.get(&f).into_iter().flatten().copied()).filter(|&c| {
+            let sg = &self.prog.sigs[c as usize];
+            sg.has_self && named.is_none_or(|n| sg.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == n.rsplit("::").next()))
+        }).collect();
+        let at = |t: Ty| group.iter().copied().find(|&c| self.prog.sigs[c as usize].params.first().is_some_and(|&p| Self::same_dyn_ref(p, t)));
+        // (the probe's steps, each the receiver one deref further, by value then autoref'd: `(&&x).f()` of an `x: &dyn
+        // Tr` takes the impl's `f(&self)` at `&&dyn Tr`; the object's own method (the vtable's) where its self is the
+        // step's type comes first. With the trait named, the receiver as it is only)
+        let object_self = |t: Ty| {
+            let Ty::Ref(_, Ty::Dyn(_)) = t else { return false };
+            self.prog.traits.iter().find(|(tr, _)| tr.rsplit("::").next() == Some(principal)).is_some_and(|(_, ds)| {
+                ds.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(method) && matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(..))))
+            })
+        };
+        let (mut t, mut k, mut hit) = (rt, 0usize, None);
+        while hit.is_none() {
+            if let Some(c) = at(t) {
+                hit = Some((c, k, None));
+            } else if named.is_some() || object_self(t) {
+                return None;
+            } else if let Some(c) = at(Ty::Ref(false, intern(t))) {
+                hit = Some((c, k, Some(false)));
+            } else if let Some(c) = at(Ty::Ref(true, intern(t))) {
+                hit = Some((c, k, Some(true)));
+            } else {
+                let Ty::Ref(_, i) = t else { return None };
+                t = *i;
+                k += 1;
+            }
+        }
+        let (c, k, autoref) = hit?;
+        let sg = &self.prog.sigs[c as usize];
+        let (st, tr) = (sg.self_ty?, sg.impl_trait.as_deref()?);
+        let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{method}", self.prog.tn(st)), expr_start(recv)) else { return None };
+        if let Some(last) = p.segs.last_mut() {
+            last.args = gargs.to_vec();
+        }
+        let mut a0 = recv.clone();
+        for _ in 0..k {
+            a0 = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(a0), Default::default())));
+        }
+        if let Some(m) = autoref {
+            a0 = Expr::Ref(m, Box::new(a0));
+        }
+        let mut args = vec![a0];
+        args.extend(margs.iter().cloned());
+        Some(Expr::Call(Box::new(Expr::Path(q, p)), args))
+    }
+
     fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr], sequence_wrapper: bool) -> Option<Expr> {
         if self.env.params.is_empty() { return None; }
         let declared_param = || -> Option<String> {
@@ -13486,7 +13781,20 @@ impl Cx<'_> {
         // (clap_builder's `impl<F: Fn(&str) -> Result<T, E>, ..> TypedValueParser for F` beside `impl<T, P:
         // TypedValueParser<Value = T>> AnyValueParser for P`, both with `parse_ref`))
         let fn_multi = matches!(t, Ty::Fn(_)) && self.prog.multi_blanket_methods.contains(method);
-        if !(targ_blanket || bound_on_reference || ref_multi || fn_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
+        // (a reference the parameter is, `t: T` with `T = &u8`, the bound's trait implemented for that reference itself
+        // (`u8::__ref_f`): its method, `<&u8 as Tr>::f(&t)`, not the referent's own that the lookup takes first for a
+        // `&u8` (`x.f()` is `<u8 as Tr>::f(x)`, or an inherent `S::f(&self)` of a `&S`))
+        let ref_own = match t {
+            Ty::Ref(_, x) if x.is_int() || x.is_float() || matches!(*x, Ty::Bool | Ty::Char) => Some(self.prog.tn(*x)),
+            Ty::Ref(_, Ty::Struct(s)) if !self.prog.is_placeholder(*s) => Some(self.ty_key(Ty::Struct(*s))),
+            // (and an object's, `impl Tr for &dyn Tr`'s `__dyn_Tr::__ref_f`)
+            Ty::Ref(_, Ty::Dyn(_)) => Self::dyn_ref_principal(t).map(|p| format!("__dyn_{p}")),
+            _ => None,
+        }
+        .filter(|key| self.prog.index.contains_key(&format!("{key}::__ref_{method}"))
+            // (or the trait's default, where the impl for the reference leaves the method out: `impl Tr for &u8 {}`)
+            || self.prog.ref_impl_defaults(method).iter().any(|&(r, _)| r == t || Self::same_dyn_ref(r, t)));
+        if !(targ_blanket || bound_on_reference || ref_multi || fn_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref || ref_own.is_some()) {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -13545,7 +13853,23 @@ impl Cx<'_> {
                     k += 1;
                 }
                 let Some((id, tr)) = trs.iter().find_map(|tr| {
-                    let id = if bound_on_reference {
+                    // (the impl for this reference: of `impl Tr for &S<u8>` and `.. for &S<u16>`, the receiver's)
+                    let ref_id = ref_own.as_ref().and_then(|key| {
+                        self.trait_candidate_where(&format!("{key}::__ref_{method}"), tr, |c| {
+                            let sg = &self.prog.sigs[c as usize];
+                            sg.self_ty.is_some_and(|st| Self::same_dyn_ref(st, t) || self.prog.match_ty_exact(st, t, &mut vec![None; sg.generics.len()]))
+                        })
+                    })
+                    .or_else(|| {
+                        ref_own.as_ref()?;
+                        self.prog.ref_impl_defaults(method).iter().any(|(r, t2)| t2 == tr && (*r == t || Self::same_dyn_ref(*r, t)))
+                            .then(|| self.trait_default(tr, method, t)).flatten()
+                    });
+                    let others = targ_blanket || bound_on_reference || ref_multi || fn_multi || ref_inherent || struct_method || unsized_ref
+                        || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit);
+                    let id = if ref_id.is_some() || (ref_own.is_some() && !others) {
+                        ref_id
+                    } else if bound_on_reference {
                         let forwarded = matches!(t, Ty::Ref(_, Ty::Ref(..))) && self.prog.ref_impls_of.contains_key(tr);
                         forwarded.then(|| self.ref_blanket_fn(t, method, Some(tr))).flatten()
                             .or_else(|| self.prog.trait_fn_for(tr, method, t))
@@ -14021,6 +14345,59 @@ impl Cx<'_> {
                             Expr::Ref(_, e) if !std_fmt && !matches!(strip_paren(e), Expr::Index(_, ix, _) if matches!(**ix, Expr::Range(..))) => paren((**e).clone()),
                             _ => paren(a0.clone()),
                         };
+                        // (the path call's Self, the first argument's type less the `&` of a `&self` / `&mut self` method,
+                        // a reference to a number or a struct: `Tr::f(&x)` of an `x: &u8`, or `Tr::h(x)` of a `self` one.
+                        // Its impl's method by the qualified path, `<&u8 as Tr>::f(&x)`, not the referent's that the method
+                        // call would reach, and E0277 there where no impl is for the reference (a trait of the program's
+                        // without blanket impls, whose impls decide it))
+                        let path_self = || match (self.prog.trait_recv_kind(&tr, &ms), self.peek(a0)) {
+                            (Some(Some(_)), Some(Ty::Ref(_, i))) => Some(*i),
+                            (Some(None), a) => a,
+                            _ => None,
+                        };
+                        // (the trait's default for the reference st, where its impl leaves the method out, `impl Tr for
+                        // &S {}`: the impl's own fns are `S::__ref_m`, key the referent's)
+                        let ref_default = |st: Ty, key: &str| self.prog.ref_impl_defaults(&ms).iter().any(|(r, t)| *t == tr && (*r == st || Self::same_dyn_ref(*r, st)))
+                            && self.trait_candidate(&format!("{key}::__ref_{ms}"), &tr).is_none();
+                        // (of an object, `Tr::f(&x)` of an `x: &dyn Tr` with `impl Tr for &dyn Tr`: that impl's)
+                        if !ref_tr && !std_fmt
+                            && let Some(st @ Ty::Ref(_, Ty::Dyn(_))) = path_self()
+                            && let Some(principal) = Self::dyn_ref_principal(st)
+                            && (self.trait_candidate_where(&format!("__dyn_{principal}::__ref_{ms}"), &tr, |c| {
+                                self.prog.sigs[c as usize].self_ty.is_some_and(|x| Self::same_dyn_ref(x, st))
+                            }).is_some() || ref_default(st, &format!("__dyn_{principal}")))
+                            && let Ok(Expr::Path(q, qp)) = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{ms}", self.prog.tn(st)), expr_start(a0))
+                        {
+                            return Some(Expr::Call(Box::new(Expr::Path(q, qp)), cargs.clone()));
+                        }
+                        if !ref_tr && !std_fmt && self.prog.user_traits.contains(&tr) && !self.prog.blanket_traits.contains(&tr) && !self.prog.has_user_blanket_impl(&tr)
+                            && let Some(st @ Ty::Ref(_, i)) = path_self()
+                            && (i.is_int() || i.is_float() || matches!(*i, Ty::Bool | Ty::Char) || matches!(*i, Ty::Struct(sid) if self.prog.structs[sid as usize].placeholder.is_none()))
+                            && !self.prog.has_param(st)
+                            && (matches!(*i, Ty::Struct(_)) || !self.prog.implements(st, &tr) || self.trait_candidate(&format!("{}::__ref_{ms}", self.prog.tn(*i)), &tr).is_some()
+                                || ref_default(st, &self.ty_key(*i)))
+                        {
+                            // (a struct's impl for the reference: the method call with the `&` kept, `(&s).f()`, the trait named;
+                            // the trait's default where the impl has none of the name, by the qualified path below)
+                            if matches!(*i, Ty::Struct(_)) && self.prog.implements(st, &tr) && !ref_default(st, &self.ty_key(*i)) {
+                                return Some(Expr::MethodCall(Box::new(paren(a0.clone())), ms, vec![], rest, crate::parse::Span::default()));
+                            }
+                            // (at the argument, where rustc's E0277 is)
+                            if let Ok(Expr::Path(q, qp)) = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{ms}", self.prog.tn(st)), expr_start(a0)) {
+                                return Some(Expr::Call(Box::new(Expr::Path(q, qp)), cargs.clone()));
+                            }
+                        }
+                        // (Self the referent, `Tr::f(x)` of an `x: &S` beside `impl Tr for &S {}`: S's impl by the
+                        // qualified path, not the reference's default that the method call with Tr named would reach)
+                        if !ref_tr && !std_fmt && self.prog.user_traits.contains(&tr)
+                            && let Some(st) = path_self().filter(|&st| !matches!(st, Ty::Ref(..) | Ty::Dyn(_)) && !self.prog.has_param(st))
+                            && self.prog.ref_impl_defaults(&ms).iter().any(|(r, t)| *t == tr && matches!(r, Ty::Ref(_, i) if **i == st))
+                            && self.trait_candidate(&format!("{}::__ref_{ms}", self.ty_key(st)), &tr).is_none()
+                            && self.prog.implements(st, &tr)
+                            && let Ok(Expr::Path(q, qp)) = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{ms}", self.prog.tn(st)), expr_start(a0))
+                        {
+                            return Some(Expr::Call(Box::new(Expr::Path(q, qp)), cargs.clone()));
+                        }
                         // (a primitive receiver with an impl of this trait: `<u32 as Tr>::m(&x)`, which a builtin
                         // method of the same name (`to_string`) cannot take over as `x.m()` would let it)
                         if let Some(t) = self.peek(&recv).map(|t| self.strip_refs(t)).filter(|_| !std_fmt) {

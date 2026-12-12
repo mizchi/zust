@@ -1,0 +1,21 @@
+scalar: 2 3 3 2 2
+scalar paths: 2 3 3 2
+struct: 9 3 2 3
+struct paths: 2 3 3 2
+dyn: 2 3 3 3 8
+dyn mut: 14
+dyn mut: 14 14
+dyn mut: 3
+defaults: 2 1 1 1 2 7
+defaults: 1 7 1
+defaults: 9 1 1 1 2 7
+defaults: 1 7 1
+object defaults: 2 1 1 1 7
+object defaults: 7 1 1
+object paths: 2 2 2
+object probe: 2 3 3 3
+literals: 8 18 28 0
+literals: 18 18
+literals: 8 8
+boxes: 6 6 6 7 8
+boxes: 6

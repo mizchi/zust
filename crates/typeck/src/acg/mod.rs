@@ -6187,7 +6187,13 @@ impl Cx<'_> {
                             _ => true,
                         }
                 };
-                if let Some(i) = multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten().or_else(|| self.trait_candidate(&key, tr)).or_else(|| self.trait_default(tr, &m, t)) {
+                if let Some(i) = multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten().or_else(|| self.trait_candidate(&key, tr)) {
+                    return Some((i, &self.prog.sigs[i as usize]));
+                }
+                // (the trait's default, where no impl's fn is found below: not before the fns of an impl for the
+                // reference, `<&dyn Tr as Tr>::f` of `impl Tr for &dyn Tr { fn f(&self) }`)
+                let default = || self.trait_default(tr, &m, t);
+                if !matches!(t, Ty::Ref(..)) && let Some(i) = default() {
                     return Some((i, &self.prog.sigs[i as usize]));
                 }
                 // (`<&J as Tr>::m`: the impl for the reference, whose functions are `J::__ref_m`)
@@ -6205,7 +6211,7 @@ impl Cx<'_> {
                         b => self.ty_key(b),
                     };
                     let key = format!("{base}::{pre}{m}");
-                    if let Some(i) = self.trait_candidate_where(&key, tr, own).or_else(|| self.trait_candidate(&key, tr)).or_else(|| self.ref_blanket_fn(t, &m, Some(tr))) {
+                    if let Some(i) = self.trait_candidate_where(&key, tr, own).or_else(|| self.trait_candidate(&key, tr)).or_else(|| self.ref_blanket_fn(t, &m, Some(tr))).or_else(default) {
                         return Some((i, &self.prog.sigs[i as usize]));
                     }
                 }

@@ -1185,6 +1185,10 @@ pub struct Program {
     /// The names of the types with a `deref` method (their `Type::deref` in the index), made the first time
     /// has_deref asks: a method probe asks it of most calls
     pub deref_types: std::sync::OnceLock<FxSet<String>>,
+    /// By method name, the program's impls for a reference (ref_impls: the reference type, the trait) whose trait has a
+    /// default method of the name taking self (`impl Tr for &u8 {}` with Tr's `fn f(&self) -> u8 { 1 }`), made the
+    /// first time ref_impl_defaults asks: whether the impl leaves the method out is the caller's to see
+    pub ref_impl_defaults: std::sync::OnceLock<FxMap<String, Vec<(Ty, String)>>>,
     /// The traits that bound an associated type of theirs (assoc_bounds' keys), by full name and by last segment, made
     /// the first time has_assoc_bounds asks
     pub assoc_bound_traits: std::sync::OnceLock<(FxSet<String>, FxSet<String>)>,
@@ -1294,6 +1298,15 @@ pub struct Program {
     pub traits: FxMap<String, Vec<u32>>,
     /// impls whose self type is a reference to a concrete type (`impl Tr for &i32` / `for &S`): (that type, trait)
     pub ref_impls: HashSet<(Ty, String)>,
+    /// The program's impls for references to objects, `impl<'a> Tr for &'a (dyn Tr + 'a)` (the reference type, the
+    /// trait), told apart by the object's principal (same_dyn_ref), not its lifetime
+    pub dyn_ref_impls: Vec<(Ty, String)>,
+    /// Whether the program has an impl for a reference to an object at all, generic ones included (`impl<'a> Tr for
+    /// &'a dyn Tr`, `__dyn_Tr::__ref_m`): a method call's look for one is skipped without
+    pub any_dyn_ref_impl: bool,
+    /// Whether an impl for a shared reference to a scalar is the program's (`impl Get for &isize`), the first time
+    /// scalar_ref_impls asks
+    pub scalar_ref_impls_cell: std::sync::OnceLock<bool>,
     /// generic impls for references: (self type with the impl's parameters, trait, number of parameters, each
     /// parameter's bounds)
     pub ref_impl_pats: Vec<(Ty, String, usize, Vec<Vec<String>>)>,
@@ -3365,6 +3378,9 @@ impl Program {
             impl_targ_bounds: FxMap::default(),
             impl_targs_lts: HashSet::default(),
             ref_impls: Default::default(),
+            dyn_ref_impls: Vec::new(),
+            any_dyn_ref_impl: false,
+            scalar_ref_impls_cell: std::sync::OnceLock::new(),
             ref_impl_pats: vec![],
             slice_impl_pats: vec![],
             dyn_impls: FxSet::default(),
@@ -3420,6 +3436,7 @@ impl Program {
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             deref_types: Default::default(),
+            ref_impl_defaults: Default::default(),
             assoc_bound_traits: Default::default(),
             prim_picks: Default::default(),
             unions: Default::default(),
@@ -5419,6 +5436,18 @@ impl Program {
             // (an impl for a trait object, `impl<A, R> Tr for dyn Fn(A) -> R`: by the object's trait's name; one with no
             // parameters by the object as written)
             if sn.starts_with("__dyn_") {
+                // (one for a reference to the object, `impl<'a> Tr for &'a (dyn Tr + 'a)`: the reference implements Tr)
+                if let Some(TySyn::Ref(..)) = &sm.impl_self_ty {
+                    p.any_dyn_ref_impl = true;
+                }
+                if let Some(TySyn::Ref(..)) = &sm.impl_self_ty
+                    && p.traits.contains_key(tr)
+                {
+                    let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()).filter(|&t| !p.has_param(t)) {
+                        p.dyn_ref_impls.push((t, tr.clone()));
+                    }
+                }
                 if let Some(TySyn::Dyn(d)) = &sm.impl_self_ty {
                     // (whether its object writes a lifetime other than 'static: the header's regions say, as the
                     // text the summary keeps of the object does not)
@@ -7584,6 +7613,13 @@ impl Program {
             return true;
         }
         if matches!(t, Ty::Ref(..)) && !self.ref_impls.is_empty() && self.ref_impls.contains(&(t, tr.to_string())) {
+            return true;
+        }
+        // (an impl for a reference to an object, `impl<'a> Tr for &'a (dyn Tr + 'a)`: of the same references to the same
+        // principal, whatever the object's lifetime is written as)
+        if let Ty::Ref(_, Ty::Dyn(_) | Ty::Ref(_, Ty::Dyn(_))) = t
+            && self.dyn_ref_impls.iter().any(|(r, t2)| t2 == tr && Self::same_dyn_ref(*r, t))
+        {
             return true;
         }
         if matches!(t, Ty::Ref(..) | Ty::Box(_)) && self.ref_impl_pat_holds(t, tr) {
@@ -19483,6 +19519,68 @@ impl Program {
     pub fn has_deref(&self, sid: u32) -> bool {
         let set = self.deref_types.get_or_init(|| self.index.keys().filter_map(|k| k.strip_suffix("::deref")).map(str::to_string).collect());
         set.contains(self.structs[self.base_of(sid) as usize].name.as_str())
+    }
+
+    /// The object's trait name of a type `&..&dyn Tr`, its principal's last segment
+    pub fn dyn_ref_principal(t: Ty) -> Option<&'static str> {
+        let mut t = t;
+        while let Ty::Ref(_, i) = t {
+            t = *i;
+        }
+        let Ty::Dyn(d) = t else { return None };
+        let base = crate::types::dyn_autos(d).0.trim();
+        let base = base.split('<').next()?.trim();
+        base.split('+').next()?.trim().rsplit("::").next()
+    }
+
+    /// Whether two types `&..&dyn Tr` are one: the same references to the same principal, the object's lifetime and
+    /// written form apart (`&'a (dyn Tr + 'a)`)
+    pub fn same_dyn_ref(a: Ty, b: Ty) -> bool {
+        match (a, b) {
+            (Ty::Ref(m, x), Ty::Ref(n, y)) => m == n && Self::same_dyn_ref(*x, *y),
+            (Ty::Dyn(_), Ty::Dyn(_)) => Self::dyn_ref_principal(a) == Self::dyn_ref_principal(b),
+            _ => false,
+        }
+    }
+
+    /// Whether an impl for a shared reference to a scalar is the program's (`impl Get for &isize`), which a method call
+    /// on a Box or a Deref struct over that scalar may take by an autoref at the scalar's step
+    #[inline]
+    pub fn scalar_ref_impls(&self) -> bool {
+        *self.scalar_ref_impls_cell.get_or_init(|| {
+            self.ref_impls.iter().any(|(r, _)| matches!(r, Ty::Ref(false, p) if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char)))
+        })
+    }
+
+    /// The impls for a reference whose trait, one of the program's, has a default method m taking self (see
+    /// Program::ref_impl_defaults): the reference type and the trait
+    #[inline]
+    pub fn ref_impl_defaults(&self, m: &str) -> &[(Ty, String)] {
+        let map = self.ref_impl_defaults.get_or_init(|| self.build_ref_impl_defaults());
+        if map.is_empty() {
+            return &[];
+        }
+        map.get(m).map_or(&[], Vec::as_slice)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_ref_impl_defaults(&self) -> FxMap<String, Vec<(Ty, String)>> {
+        {
+            let mut map: FxMap<String, Vec<(Ty, String)>> = FxMap::default();
+            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)) {
+                if !self.user_traits.contains(tr) {
+                    continue;
+                }
+                for &d in self.traits.get(tr).into_iter().flatten() {
+                    let sig = &self.sigs[d as usize];
+                    if sig.has_body && sig.has_self && let Some(name) = self.names[d as usize].rsplit("::").next() {
+                        map.entry(name.to_string()).or_default().push((*r, tr.clone()));
+                    }
+                }
+            }
+            map
+        }
     }
 
     fn method_name(name: &str) -> &str {
