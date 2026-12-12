@@ -8587,6 +8587,33 @@ impl Cx<'_> {
             self.lets.insert(e as *const Expr as usize, ut);
             return self.expr(e, Some(ut));
         }
+        // An explicit TryInto trait argument supplies the destination of the standard integer conversion.
+        if let (Expr::Path(owner, path), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [prefix @ .., trait_seg, method] = path.segs.as_slice()
+            && trait_seg.name == "TryInto" && method.name == "try_into" && method.args.is_empty()
+            && (prefix.is_empty() && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
+                || matches!(prefix, [root, module]
+                    if matches!(root.name.as_str(), "core" | "std") && module.name == "convert"
+                        && root.args.is_empty() && module.args.is_empty()))
+            && !self.prog.tdb.user.contains("TryInto")
+            && let [GArg::Ty(written_target)] = trait_seg.args.as_slice()
+            && let Ok(target) = self.parse_ty(written_target) && target.is_int()
+            && let Some(source) = self.peek(arg).filter(|ty| ty.is_int())
+            && owner.as_deref().is_none_or(|ty| self.parse_ty(ty).is_ok_and(|ty| ty == source))
+        {
+            if crate::program::prim_from(source, target) {
+                if let Some(result) = self.result_of(target, "Infallible") {
+                    let cast = Expr::Cast(Box::new(arg.clone()), Box::new(written_target.clone()));
+                    let call = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
+                    return self.expr(call, Some(result));
+                }
+            } else if let Some(result) = self.result_of(target, "TryFromIntError") {
+                let call = self.keep_expr(mcall(arg.clone(), "try_into", vec![]));
+                self.explicit_traits.insert(call as *const Expr as usize, "TryInto".to_string());
+                self.lets.insert(call as *const Expr as usize, result);
+                return self.expr(call, Some(result));
+            }
+        }
         // `From::from(x)` to an expected type T: `T::from(x)`; `Into::into(x)`: `x.into()`
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
             let n = p.segs.len();
