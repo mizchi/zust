@@ -7700,8 +7700,7 @@ impl Cx<'_> {
         // Self; a const one's argument is read as it was)
         if let (Some(wa), None, Some(_)) = (self.seg_targs.as_ref(), sig.self_ty, &sig.trait_of) {
             for (k, &a) in wa.iter().enumerate() {
-                let is_const = sig.generics.get(1 + k).is_some_and(|g| g.1.iter().any(|b| b == "__const"));
-                if let (Some(x @ None), false) = (sol.get_mut(1 + k), is_const) {
+                if let Some(x @ None) = sol.get_mut(1 + k) {
                     *x = Some(a);
                 }
             }
