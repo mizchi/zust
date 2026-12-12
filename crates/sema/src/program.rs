@@ -4384,8 +4384,7 @@ impl Program {
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
         let mut user_impl_methods = Vec::new();
-        let track_os_text = p.aliases.contains_key("OsString")
-            && sums.iter().skip(user).any(|sm| sm.fns.iter().any(|(name, _)| name == "String::__push_os"));
+        let track_os_text = sums.iter().skip(user).any(|sm| sm.fns.iter().any(|(name, _)| name == "String::__push_os"));
         if track_os_text {
             p.std_os_string_alias = true;
             p.std_os_str_alias = true;
