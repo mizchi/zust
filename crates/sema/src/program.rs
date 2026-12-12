@@ -7878,6 +7878,7 @@ impl Program {
             }
             let xt = alias
                 .or_else(|| self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()).copied().map(Ty::Struct))
+                .or_else(|| Ty::prim(x))
                 .or_else(|| {
                     if !x.contains('<') { return None; }
                     let (_, args) = crate::ast_summary::bound_args(tr)?;
@@ -7913,7 +7914,7 @@ impl Program {
                     }
                 }
             }
-            if let Some(xt @ Ty::Struct(_)) = xt {
+            if let Some(xt) = xt {
                 // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
                 // not `W<u8>`'s without `u8: Marker`)
                 let hit = |trn: &str, st: Ty, arg: Ty| {
