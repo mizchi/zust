@@ -2109,6 +2109,13 @@ impl Cx<'_> {
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.vec_fields(sid).is_none()
         {
+            // Resolve a generic receiver from its written bound before probing the Deref target.
+            if matches!(receiver_ty, Ty::Ref(..)) && self.explicit_trait.is_none()
+                && let Some(call) = self.bound_method_call(recv, method, gargs, margs)
+            {
+                let call = self.keep_expr(call);
+                return self.expr(call, expected);
+            }
             // (and `to_owned` of a Clone struct, std's `impl<T: Clone> ToOwned for T` at the receiver's own step: the
             // struct, not its target's owned form, `source.to_owned()` of num-bigint's `BigDigits: Deref<Target = [u64]>`)
             let own_clone = || self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"))
@@ -12827,8 +12834,12 @@ impl Cx<'_> {
         // (and a struct behind it that has no method of the name of its own (`Q = String`): the blanket impl's, Self
         // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
-        // A bound can be implemented for the reference itself, such as `Buf for &[u8]`.
-        let bound_on_reference = matches!(t, Ty::Ref(..)) && matches!(self.strip_refs(t), Ty::Slice(_) | Ty::Array(..) | Ty::Unit);
+        // A bound can be implemented for a reference to a sequence or its wrapper.
+        let bound_on_reference = matches!(t, Ty::Ref(..)) && match self.strip_refs(t) {
+            Ty::Slice(_) | Ty::Array(..) | Ty::Unit => true,
+            Ty::Struct(sid) => self.prog.deref_to_seq.contains(&self.prog.base_of(sid)),
+            _ => false,
+        };
         // (a reference the parameter is, `x: T` with `T = &u32`, and a name two traits declare: the bound's trait, by
         // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent
         // (quote's `ToTokens for &T` beside syn's `impl<T: ToTokens> Spanned for T`))
