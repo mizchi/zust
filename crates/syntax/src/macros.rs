@@ -3,7 +3,7 @@
 //! 1 ファイルの中の `macro_rules! name { (pattern) => { body }; .. }` を集め、`name!(..)` の呼び出しを
 //! 展開したテキストで置き換えてから字句解析に渡す。定義は空白で消す。
 //! - 展開は 1 行に収める (後ろの行番号を変えないため。エラーの列は展開の中ではずれる)
-//! - 式の位置では `({ .. })` で包み、トップレベル (アイテムの位置) ではそのまま
+//! - 式の展開をグループ化し、場所式と既存のブロックは括弧だけで包む。トップレベルではそのまま。
 //! - `$x:expr` などの断片は `( .. )` で包んで埋め込む (Rust の断片は不透明なので `$x * $x` の優先順位が変わらない)
 //! - 断片の種類: expr / ident / ty / pat / path / literal / tt / block / stmt / lifetime / item。
 //!   expr などはパターンの次の区切り (`,` / `;` / `=>` など) が出るまでのトークン列を取る
@@ -3163,15 +3163,33 @@ fn split_items(body: &str, editions: &[(usize, OriginMark)]) -> Option<(String, 
 }
 
 /// Group an expansion for the parser without adding a scope to a block it
-/// already contains. In particular, forwarded blocks keep their own tail scope.
+/// already contains or turning a place expression into a value expression.
 fn wrap_expanded_expression(body: &str, editions: &mut OriginMarks) -> String {
     let trimmed = body.trim();
+    let paren = |editions: &mut OriginMarks| {
+        editions.iter_mut().for_each(|(at, _)| *at += 1);
+        format!("({body})")
+    };
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         let bytes = trimmed.as_bytes();
         let tokens = crate::lexer::tokenize(bytes);
         if brackets(bytes, &tokens).0.first().is_some_and(|&close| close == tokens.len() - 1) {
-            editions.iter_mut().for_each(|(at, _)| *at += 1);
-            return format!("({body})");
+            return paren(editions);
+        }
+    }
+    if trimmed.as_bytes().last().is_some_and(|&end| {
+        end.is_ascii_alphanumeric() || !end.is_ascii() || matches!(end, b'_' | b'>' | b')' | b']' | b'}')
+    }) && let Ok(expr) = crate::parse::parse_expr(trimmed) {
+        use crate::parse::Expr;
+        let mut place = &expr;
+        while let Expr::Paren(inner) = place {
+            place = inner;
+        }
+        // A nested invocation is expanded in a later round and may itself yield a place.
+        if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Macro(..))
+            || matches!(place, Expr::Unary(op, ..) if op == "*")
+        {
+            return paren(editions);
         }
     }
     editions.iter_mut().for_each(|(at, _)| *at += 3);
@@ -7521,7 +7539,8 @@ fn nested() {
             let flat = flat.replace("({", "").replace("})", "");
             for expected in ["forwarded=37", "emitted=37", "before=stringify!(ident)", "local=41", "shadow=42",
                 "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46", "written=47", "named=48"] {
-                assert!(flat.contains(expected), "{expected}: {flat}");
+                let (binding, value) = expected.split_once('=').unwrap();
+                assert!(flat.contains(expected) || flat.contains(&format!("{binding}=({value})")), "{expected}: {flat}");
             }
         }
     }
