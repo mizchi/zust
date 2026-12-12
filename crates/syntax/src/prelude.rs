@@ -2972,13 +2972,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     let into_boxed_path = need.contains("into_boxed_path");
-    let names_boxed_path = need.contains("Box") && need.contains("Path");
     if into_boxed_path || need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || need.contains("__vros") && need.contains("to_str")
         || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename", "DirBuilder"]
         .iter()
         .any(|n| sc.has(n))
     {
+        let names_boxed_path = need.contains("Box") && need.contains("Path");
         need.extend([
             "Path", "OsStr", "OsString", "PathBuf", "__PathExt", "__AsPathStr", "__AsBytes", "__exr_path_new", "__exr_path_mode",
             "__exr_fs_remove_file", "__exr_fs_rename", "__exr_fs_read_link", "__exr_has_nul", "from_utf8", "as_mut_ptr", "vec", "__exr_env_var_os", "__exr_env_split_paths", "IntoIter", "into_iter", "Deref", "deref",
