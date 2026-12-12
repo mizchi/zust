@@ -1673,6 +1673,11 @@ impl Inf<'_> {
             if let Some(last) = p.segs.last() {
                 if last.name == "Box" && p.segs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
                     if let [GArg::Ty(a)] = &last.args[..] {
+                        if let Some(boxed_path) = self.prog.boxed_path_base
+                            && self.parse_ty(t) == Some(Ty::Struct(boxed_path))
+                        {
+                            return self.known(Ty::Struct(boxed_path));
+                        }
                         let i = self.ty_var(a);
                         return self.with(Shape::Bx(i));
                     }

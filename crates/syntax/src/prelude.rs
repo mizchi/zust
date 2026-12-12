@@ -2965,6 +2965,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("is_separator") {
         need.insert("__exr_path_is_separator");
     }
+    if need.contains("into_boxed_path") || (need.contains("Box") && need.contains("Path")) {
+        need.extend(["__BoxPath", "AsRef"]);
+        for (name, helper) in [
+            ("into_raw", "__exr_boxed_path_into_raw"),
+            ("from_raw", "__exr_boxed_path_from_raw"),
+            ("leak", "__exr_boxed_path_leak"),
+        ] {
+            if need.contains(name) {
+                need.insert(helper);
+            }
+        }
+    }
     if need.contains("push") && ["OsString", "as_os_str", "to_os_string", "into_os_string"]
         .iter().any(|name| need.contains(name))
     {
@@ -4091,9 +4103,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("reduce") {
         need.insert("fold");
     }
-    if need.contains("__CowOsStr") {
+    if need.contains("__CowOsStr") || need.contains("__BoxPath") {
         op_impls.push("AsRef");
         need.extend(["AsRef", "as_ref"]);
+    }
+    if need.contains("__BoxPath") {
+        op_impls.push("DerefMut");
+        need.extend(["DerefMut", "deref_mut"]);
     }
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {

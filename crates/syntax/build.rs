@@ -170,7 +170,7 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
     names.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
     names.extend([
             "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
-            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
+            "to_owned", "ToOwned", "Owned", "into_raw", "from_raw", "leak", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
             "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
             "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
             "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
@@ -340,6 +340,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__CowPath"] | ["impl", "Deref" | "__AsPathStr", "for", "__CowPath"] => Some("__CowPath"),
         ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
+        ["impl", "__BoxPath"]
+        | ["impl", "Deref" | "DerefMut" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__BoxPath"]
+        | ["impl", "From", "__BoxPath", "for", "PathBuf"] => Some("__BoxPath"),
         ["impl", "__FromIter", "for", "PathBuf"] => Some("__pathbuf_from_iter"),
         ["impl", "C", "E", "__FromIter", "for", "Result", "C", "E"] => Some("__result_from_iter"),
         ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),
