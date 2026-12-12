@@ -1964,6 +1964,17 @@ impl TraitDb {
     /// A closure has the signature required by an applicable blanket impl, if
     /// no other blanket head can match the same trait arguments.
     pub(crate) fn closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let ty = Ty::Fn(self.partial_closure_signature(p, tr, args)?);
+        (!p.has_param(ty)).then_some(ty)
+    }
+
+    /// Inputs can be known even when the impl leaves the output to the closure body.
+    pub fn closure_input_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static [Ty]> {
+        let signature = self.partial_closure_signature(p, tr, args)?;
+        signature.params.iter().all(|&ty| !p.has_param(ty) && !p.names_placeholder(ty, 0)).then_some(signature.params.as_slice())
+    }
+
+    fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
         if self.callable_signatures.is_empty() {
             return None;
         }
@@ -1985,10 +1996,7 @@ impl TraitDb {
                 return None;
             }
             let hint = *self.callable_signatures.get(&clause.item)?;
-            let ty = p.partial_subst(Ty::Fn(hint), &types);
-            if p.has_param(ty) {
-                return None;
-            }
+            let Ty::Fn(ty) = p.partial_subst(Ty::Fn(hint), &types) else { return None };
             signature = Some(ty);
         }
         signature
