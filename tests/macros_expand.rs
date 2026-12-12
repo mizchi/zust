@@ -59,3 +59,38 @@ fn main() { let _ = text!(A, A, A, A, A); }
         assert!(error.contains("recursion limit reached"), "{error}");
     }
 }
+
+#[test]
+fn a_local_macro_import_requires_a_visible_textual_definition() {
+    let cases = [
+        r#"
+mod source {
+    pub(crate) use message as missing;
+    macro_rules! message { () => { 1u32 }; }
+}
+fn main() { let _ = source::missing!(); }
+"#,
+        r#"
+mod other {
+    macro_rules! message { () => { 1u32 }; }
+}
+mod source {
+    pub(crate) use message as missing;
+}
+fn main() { let _ = source::missing!(); }
+"#,
+        r#"
+mod source {
+    macro_rules! message { () => { 1u32 }; }
+    pub(crate) use {::message as missing};
+}
+fn main() { let _ = source::missing!(); }
+"#,
+    ];
+    for src in cases {
+        for result in [zustc::macros::expand(src), zustc::macros::expand_reference(src)] {
+            let expanded = result.unwrap().unwrap();
+            assert!(expanded.contains("source::missing!()"), "{expanded}");
+        }
+    }
+}

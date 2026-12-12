@@ -6566,14 +6566,33 @@ pub(crate) fn use_walk(
 pub(crate) fn use_walk_in(
     toks: &[(u8, usize, usize)],
     s: &[u8],
-    mut j: usize,
+    j: usize,
     end: usize,
     prefix: Vec<Vec<u8>>,
     out: &mut Vec<(Vec<Vec<u8>>, Vec<u8>)>,
     selfs: &mut Vec<usize>,
 ) -> usize {
+    use_walk_leaves(toks, s, j, end, prefix, false, out, &mut |index, self_item, _| {
+        if self_item {
+            selfs.push(index);
+        }
+    })
+}
+
+/// Report each leaf's `self` and absolute-path flags along with the ordinary use path.
+pub(crate) fn use_walk_leaves(
+    toks: &[(u8, usize, usize)],
+    s: &[u8],
+    mut j: usize,
+    end: usize,
+    prefix: Vec<Vec<u8>>,
+    absolute_prefix: bool,
+    out: &mut Vec<(Vec<Vec<u8>>, Vec<u8>)>,
+    leaf: &mut impl FnMut(usize, bool, bool),
+) -> usize {
     let tk = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut path = prefix.clone();
+    let mut absolute = absolute_prefix;
     while j < end {
         let t = tk(j);
         if toks[j].0 == 0 {
@@ -6585,9 +6604,10 @@ pub(crate) fn use_walk_in(
                 let kw_prefix = prefix.last().is_some_and(|p| matches!(p.as_slice(), b"self" | b"super" | b"crate"));
                 if as_x || !kw_prefix {
                     let local = if as_x { tk(j + 2).to_vec() } else { prefix.last().cloned().unwrap_or_default() };
-                    selfs.push(out.len());
+                    leaf(out.len(), true, absolute);
                     out.push((prefix.clone(), local));
                     path = prefix.clone();
+                    absolute = absolute_prefix;
                     j += if as_x { 3 } else { 1 };
                     continue;
                 }
@@ -6596,8 +6616,10 @@ pub(crate) fn use_walk_in(
                 // 別名
                 if j + 1 < end {
                     let alias = tk(j + 1).to_vec();
+                    leaf(out.len(), false, absolute);
                     out.push((path.clone(), alias));
                     path = prefix.clone();
+                    absolute = absolute_prefix;
                     j += 2;
                     continue;
                 }
@@ -6608,19 +6630,24 @@ pub(crate) fn use_walk_in(
             let next_is_as = j < end && toks[j].0 == 0 && tk(j) == b"as";
             if !next_is_sep && !next_is_as {
                 let last = path.last().cloned().unwrap_or_default();
+                leaf(out.len(), false, absolute);
                 out.push((path.clone(), last));
                 path = prefix.clone();
+                absolute = absolute_prefix;
             }
         } else if t == b":" {
+            absolute |= path.is_empty();
             j += 1;
         } else if t == b"{" {
-            j = use_walk_in(toks, s, j + 1, end, path.clone(), out, selfs);
+            j = use_walk_leaves(toks, s, j + 1, end, path.clone(), absolute, out, leaf);
             path = prefix.clone();
+            absolute = absolute_prefix;
         } else if t == b"}" {
             return j + 1;
         } else {
             // `,` / `*` (`use m::*`: 名前の代わりに `*` を記録する)
             if t == b"*" {
+                leaf(out.len(), false, absolute);
                 out.push((path.clone(), b"*".to_vec()));
             }
             if t != b"," {
@@ -6629,6 +6656,7 @@ pub(crate) fn use_walk_in(
             j += 1;
             if t == b"," {
                 path = prefix.clone();
+                absolute = absolute_prefix;
             }
         }
     }
