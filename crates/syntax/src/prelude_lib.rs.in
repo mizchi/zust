@@ -11006,6 +11006,20 @@ impl CStr {
     }
 }
 
+impl ToOwned for CStr {
+    type Owned = CString;
+
+    fn to_owned(&self) -> CString {
+        CStr::to_owned(self)
+    }
+}
+
+impl Borrow<CStr> for CString {
+    fn borrow(&self) -> &CStr {
+        self.as_c_str()
+    }
+}
+
 // --- std::path / std::ffi (パスは UTF-8 の文字列として持つ: Path = str、OsString = String) ---
 
 // The native and Wasm targets both use slash-separated paths.
