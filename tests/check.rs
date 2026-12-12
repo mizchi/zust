@@ -607,6 +607,37 @@ fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
 }
 
 #[test]
+fn a_macro_can_borrow_a_field_through_a_generic_receiver() {
+    let source = r#"
+macro_rules! field { ($receiver:expr) => { $receiver.0 }; }
+macro_rules! forward { ($receiver:expr) => { field!($receiver) }; }
+trait Measure { fn measure(self: &Self) -> usize; }
+struct Wrapper<T>(T);
+
+impl<T: Measure> Measure for Wrapper<T> {
+    fn measure(self: &Self) -> usize { forward!(self).measure() }
+}
+
+struct Owned(Vec<u8>);
+impl Measure for Owned {
+    fn measure(self: &Self) -> usize { self.0.len() }
+}
+
+fn main() {
+    let wrapper = Wrapper(Owned(vec![1, 2]));
+    println!("{}", wrapper.measure());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let block = source.replace("forward!(self)", "({ self.0 })");
+    let diagnostics = session.check(&block);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("cannot move out")), "{diagnostics:?}");
+}
+
+#[test]
 fn explicit_slice_index_calls_keep_the_receivers_index_bound() {
     let source = r#"
 use std::ops::{Index, IndexMut};
