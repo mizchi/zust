@@ -373,6 +373,12 @@ enum ExpectedSite {
     MethodReceiver(*const Expr),
 }
 
+#[derive(Clone, Copy)]
+enum IntoSource {
+    Value(u32),
+    IteratorItem(u32),
+}
+
 struct Inf<'p> {
     edition: u16,
     s: Solver<'p>,
@@ -403,9 +409,8 @@ struct Inf<'p> {
     /// root's type parameters' instances that have an `AsRef<X>` bound, with X: the bound a receiver of that type
     /// asks of, as the code generator's as_ref_target (`fn f<P: AsRef<Path>, B: AsRef<[u8]>>`, `b.as_ref()`)
     asref_of: Vec<(Ty, String)>,
-    /// The fn's parameters `x: U` whose U has an `Into<X>` bound: (x's variable, X), the type of `x.into()` (quote's
-    /// `iter::once(token.into())` with `U: Into<TokenTree>`)
-    into_of: Vec<(u32, Ty)>,
+    /// Conversion targets supplied by the caller's `Into` bounds on values or iterator items.
+    into_of: Vec<(IntoSource, Ty)>,
     /// Values whose declared type or initializer identifies a standard Path, possibly inside wrappers.
     path_values: crate::fxhash::FxMap<u32, PathNesting>,
     // (the parameters whose written type is a slice, an array or a Vec of paths, `objs: &[&Path]`: a `for` loop's
@@ -782,41 +787,58 @@ fn infer_block(
             s.gen_vars.push((v, *t));
         }
     }
-    // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
+    use crate::traits::trait_name;
     let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
-    // (or `x: impl Into<X>`, the unnamed parameter's bounds as written)
-    let into_bound = generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")))
-        || params.iter().any(|(_, t)| matches!(t, PTy::Impl(_)));
-    for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
-        let bs: Vec<String> = match (p, pty) {
-            (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) => {
-                let [seg] = &tp.segs[..] else { continue };
-                let Some((_, bs)) = generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
-                bs.clone()
+    let generic_into = generics.iter().chain(root_gens)
+        .any(|(_, bounds)| bounds.iter().any(|b| b.contains("Into") && trait_name(b) == "Into"));
+    if generic_into || params.iter().any(|(_, t)| matches!(t, PTy::Impl(_))) {
+        let generic_bounds = |name: &str| generics.iter().chain(root_gens).find(|g| g.0 == name).map(|(_, bs)| bs.as_slice());
+        let into_target = |bounds: &[String]| {
+            let mut candidates = bounds.iter().filter(|b| trait_name(b) == "Into");
+            let (_, args) = crate::ast_summary::bound_args(candidates.next()?)?;
+            let [target] = &args[..] else { return None };
+            if candidates.next().is_some() {
+                return None;
             }
-            (Pat::Ident(_, _, _, None), PTy::Impl(ib)) => match crate::ast_summary::bound_names(ib) {
-                Ok(bs) => bs,
-                Err(_) => continue,
-            },
-            _ => continue,
+            prog.resolve_env_edition(target, env, edition).ok().filter(|t| !prog.has_param(*t))
         };
-        let targets: Vec<Ty> = bs
-            .iter()
-            .filter_map(|b| {
-                let c: String = b.chars().filter(|c| !c.is_whitespace()).collect();
-                let (n, rest) = c.split_once('<')?;
-                if n.rsplit("::").next() != Some("Into") {
-                    return None;
+        for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
+            if !matches!(pat, Pat::Ident(_, _, _, None)) {
+                continue;
+            }
+            let impl_bounds;
+            let bounds = match ty {
+                PTy::Path(None, path) => {
+                    let [segment] = &path.segs[..] else { continue };
+                    let Some(bounds) = generic_bounds(&segment.name) else { continue };
+                    bounds
                 }
-                let x = rest.strip_suffix('>')?;
-                let f = crate::parse::parse_file(&format!("type __B = {x};")).ok()?;
-                let Some(crate::parse::ItemKind::Type(_, _, _, Some(t))) = f.items.first().map(|i| &i.kind) else { return None };
-                let ts = crate::ast_types::tysyn(t, None).ok()?;
-                prog.resolve_env_edition(&ts, env, edition).ok().filter(|t| !prog.has_param(*t))
-            })
-            .collect();
-        if let ([t], Some(&v)) = (&targets[..], pvars.get(k + recv as usize)) {
-            s.into_of.push((v, *t));
+                PTy::Impl(bounds) => {
+                    let Ok(names) = crate::ast_summary::bound_names(bounds) else { continue };
+                    impl_bounds = names;
+                    &impl_bounds
+                }
+                _ => continue,
+            };
+            if let Some(target) = into_target(bounds) {
+                s.into_of.push((IntoSource::Value(variable), target));
+            }
+            if !generic_into {
+                continue;
+            }
+            let mut items = bounds.iter()
+                .filter(|b| {
+                    let name = trait_name(b);
+                    matches!(name, "IntoIterator" | "Iterator") && !prog.user_traits.contains(name)
+                })
+                .flat_map(|b| crate::ast_summary::assoc_bindings(b))
+                .filter(|(name, _)| name == "Item");
+            if let Some((_, TySyn::Named(item))) = items.next()
+                && items.all(|(_, ty)| matches!(ty, TySyn::Named(name) if name == item))
+                && let Some(target) = generic_bounds(&item).and_then(into_target)
+            {
+                s.into_of.push((IntoSource::IteratorItem(variable), target));
+            }
         }
     }
     let callable_hint = opaque.and_then(crate::ast_summary::opaque_fn_type)
@@ -4441,6 +4463,21 @@ impl Inf<'_> {
         true
     }
 
+    fn into_target_for(&mut self, variable: u32, iterator_item: bool) -> Option<Ty> {
+        let root = self.find(variable);
+        let constraints = std::mem::take(&mut self.into_of);
+        let mut targets = constraints.iter().filter_map(|&(source, target)| {
+            let var = match (source, iterator_item) {
+                (IntoSource::Value(var), false) | (IntoSource::IteratorItem(var), true) => var,
+                _ => return None,
+            };
+            (self.find(var) == root).then_some(target)
+        });
+        let result = targets.next().filter(|target| targets.all(|other| other == *target));
+        self.into_of = constraints;
+        result
+    }
+
     fn for_loop(&mut self, p: &Pat, it: &Expr, body: &Block) -> u32 {
         let mut e: &Expr = it;
         let mut adapters: Vec<String> = vec![];
@@ -4456,6 +4493,7 @@ impl Inf<'_> {
         }
         adapters.reverse();
         let mut iter_item = None;
+        let mut into_target = None;
         let item = if let Expr::Range(lo, hi, _) = e {
             let v = self.var();
             for x in lo.iter().chain(hi.iter()) {
@@ -4469,6 +4507,9 @@ impl Inf<'_> {
                 _ => (None, e),
             };
             let bv = self.expr(base_e);
+            if !self.into_of.is_empty() && by_ref.is_none() && adapters.is_empty() {
+                into_target = self.into_target_for(bv, true);
+            }
             let mut mode = by_ref;
             if mode.is_none() {
                 let r = self.find(bv);
@@ -4553,6 +4594,13 @@ impl Inf<'_> {
         };
         self.scopes.push(vec![]);
         self.pat(p, item, None);
+        // Only a by-value binding of the whole item carries the item's Into bound.
+        if let Some(target) = into_target
+            && let Pat::Ident(false, _, name, None) = p
+            && let Some(variable) = self.lookup(name)
+        {
+            self.into_of.push((IntoSource::Value(variable), target));
+        }
         if self.prog.track_path_values
             && let Pat::Ident(_, _, n, None) = p
             && !self.path_slice_vars.is_empty()
@@ -5284,7 +5332,19 @@ impl Inf<'_> {
         let avs = self.argument_vars(args, callee, None, generics, callable, expected);
         // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
         // the argument's type)
-        let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 0));
+        let callee = callee.map(|id| {
+            let name = &self.prog.names[id as usize];
+            if (name == "Arc::from" || name.starts_with("Arc::from#"))
+                && let Expr::Path(None, path) = f
+                && let [.., owner, _] = path.segs.as_slice()
+                && owner.args.is_empty()
+                && let [source] = &avs[..]
+                && let Some(candidate) = self.pick_arc_from(id, *source, expected)
+            {
+                return candidate;
+            }
+            self.pick_by_trait_args(id, &avs, 0)
+        });
         if let Expr::Path(None, p) = f {
             let n = p.segs.len();
             if callee.is_none() && n >= 2 && p.segs[n - 2].name == "Box" && avs.len() == 1 {
@@ -5489,6 +5549,38 @@ impl Inf<'_> {
                     && prog.refs_agree(*ps, st, 0) && prog.refs_agree(*pr, *rhs, 0)
             })
             .unwrap_or(id)
+    }
+
+    /// Resolve this overload before any candidate's parameter is unified with the argument.
+    fn pick_arc_from(&mut self, id: u32, argument: u32, expected: Option<u32>) -> Option<u32> {
+        let prog = self.prog;
+        let Some(Ty::Struct(owner)) = prog.sigs[id as usize].self_ty else { return None };
+        let base = prog.base_of(owner);
+        if !prog.is_prelude_rc(base) {
+            return None;
+        }
+        let candidates = prog.overloads.get("Arc::from")?;
+        let source = self.resolve(argument).filter(|ty| !prog.has_param(*ty))?;
+        let target = expected.and_then(|var| self.resolve(var)).filter(|ty| !prog.has_param(*ty));
+        let fits = |candidate: u32| {
+            let sig = &prog.sigs[candidate as usize];
+            let (Ty::Struct(result), [input]) = (sig.ret, sig.params.as_slice()) else { return false };
+            if prog.base_of(result) != base || sig.impl_trait.as_deref() != Some("From") {
+                return false;
+            }
+            let mut solved = vec![None; sig.generics.len()];
+            if !prog.match_ty_exact(*input, source, &mut solved) {
+                return false;
+            }
+            if let Some(target) = target {
+                return prog.match_ty_exact(sig.ret, target, &mut solved);
+            }
+            // Preserve the slice conversion while its destination is still inferred by later uses.
+            matches!(prog.structs[result as usize].args.as_slice(), [Ty::Slice(_)])
+        };
+        let mut matching = candidates.iter().copied().filter(|&candidate| fits(candidate));
+        let candidate = matching.next()?;
+        matching.next().is_none().then_some(candidate)
     }
 
     fn pick_by_trait_args(&mut self, id: u32, avs: &[u32], skip: usize) -> u32 {
@@ -6228,22 +6320,14 @@ impl Inf<'_> {
             // (the receiver inferred once: the lookup below takes it)
             self.pre_recv = Some((recv as *const Expr as usize, r));
         }
-        // (`x.into()` of a parameter `x: U` with `U: Into<X>`: X)
-        if n == "into" && args.is_empty() && !self.into_of.is_empty() {
-            if let Expr::Path(None, p) = recv {
-                if let [seg] = &p.segs[..] {
-                    if let Some(v) = self.lookup(&seg.name) {
-                        let rv = self.find(v);
-                        let into_of = std::mem::take(&mut self.into_of);
-                        let hit = into_of.iter().find(|(pv, _)| self.find(*pv) == rv).map(|x| x.1);
-                        self.into_of = into_of;
-                        if let Some(t) = hit {
-                            let _ = self.expr(recv);
-                            return self.known(t);
-                        }
-                    }
-                }
-            }
+        if n == "into" && args.is_empty() && tf.is_empty() && !self.into_of.is_empty()
+            && let Expr::Path(None, p) = crate::program::strip_parens(recv)
+            && let [segment] = &p.segs[..]
+            && let Some(variable) = self.lookup(&segment.name)
+            && let Some(target) = self.into_target_for(variable, false)
+        {
+            let _ = self.expr(recv);
+            return self.known(target);
         }
         // (a Vec's `as_ref()` / `as_mut()`: `&[T]` / `&mut [T]` where the bounds in scope ask for slices alone, as the
         // code generator's (a Vec is AsRef<Vec<T>> / AsMut<Vec<T>> too))
@@ -7565,6 +7649,19 @@ impl Inf<'_> {
                     (id, self.with(Shape::Slc(el)))
                 } else {
                     return self.var();
+                };
+                let prog = self.prog;
+                let id = if matches!(ty, Ty::Array(..)) && !avs.is_empty() {
+                    self.resolve(receiver).and_then(|receiver| {
+                        prog.array_callable_overload(id, receiver, avs.len(), |index, arity| {
+                            let (inputs, _) = self.callable(avs[index], arity)?;
+                            (inputs.len() == arity).then(|| inputs.into_iter().map(|input| {
+                                self.known_in_full(input, 0).then(|| self.resolve(input)).flatten()
+                            }).collect())
+                        })
+                    }).unwrap_or(id)
+                } else {
+                    id
                 };
                 self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
                 self.apply_recv(Some(id), avs, receiver)

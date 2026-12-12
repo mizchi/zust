@@ -1,7 +1,7 @@
 use super::*;
 use super::clif::{TrapCode, Type, Value, types};
 use super::lit::Lit;
-use crate::parse::{Block as PBlock, Expr, GArg, Pat, Stmt};
+use crate::parse::{Block as PBlock, Expr, GArg, Pat, Stmt, Ty as PTy};
 use crate::program::PPath;
 use crate::types::{Ty, intern};
 
@@ -7803,8 +7803,7 @@ impl Cx<'_> {
         // Self; a const one's argument is read as it was)
         if let (Some(wa), None, Some(_)) = (self.seg_targs.as_ref(), sig.self_ty, &sig.trait_of) {
             for (k, &a) in wa.iter().enumerate() {
-                let is_const = sig.generics.get(1 + k).is_some_and(|g| g.1.iter().any(|b| b == "__const"));
-                if let (Some(x @ None), false) = (sol.get_mut(1 + k), is_const) {
+                if let Some(x @ None) = sol.get_mut(1 + k) {
                     *x = Some(a);
                 }
             }
@@ -8197,6 +8196,60 @@ impl Cx<'_> {
         let mut candidates = Vec::new();
         self.caller_pred_targs(trait_name, subject, arguments.len(), &names, &types, &mut candidates);
         candidates.iter().any(|args| args == arguments)
+    }
+
+    /// A const value chosen for a monomorphization does not prove the trait in the generic body.
+    #[cold]
+    pub(crate) fn check_qualified_const_bound(&self, subject: &PTy, path: &crate::parse::Seg, actual: &[Ty], pos: Sp) -> R<()> {
+        let caller = &self.prog.sigs[self.root as usize];
+        let is_const = |bounds: &[String]| bounds.iter().any(|bound| bound == crate::types::CONST_GENERIC);
+        if !self.user_code || !caller.generics.iter().any(|(_, bounds)| is_const(bounds)) || !self.prog.tdb.user.contains(&path.name) {
+            return Ok(());
+        }
+        let names: Vec<&str> = caller.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let inputs = path.args.iter().filter(|arg| matches!(arg, GArg::Ty(_) | GArg::Const(_)));
+        let const_param = |arg: &GArg| {
+            let name = match arg {
+                GArg::Ty(PTy::Path(None, path)) => ident_of(path)?.to_string(),
+                GArg::Const(expr) => match crate::ast_types::const_arg_syn(expr).ok()? {
+                    crate::types::TySyn::ConstExpr(name) => name,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            caller.generics.iter().position(|(param, bounds)| *param == name && is_const(bounds))
+        };
+        let mut symbolic = false;
+        let const_at = |index| Ty::Array(intern(Ty::Unit), crate::types::CONST_LEN_BASE + index as u32);
+        let args: Vec<_> = inputs.zip(actual).map(|(arg, &ty)| match const_param(arg) {
+            Some(index) => {
+                symbolic = true;
+                const_at(index)
+            }
+            None => ty,
+        }).collect();
+        if !symbolic {
+            return Ok(());
+        }
+        let Ok(syntax) = crate::ast_types::tysyn(subject, None) else { return Ok(()) };
+        let Ok(ty) = self.prog.resolve_g(&syntax, &names) else { return Ok(()) };
+        let Some(types) = caller.generics.iter().enumerate().map(|(index, (name, bounds))| {
+            if is_const(bounds) {
+                Some(const_at(index))
+            } else {
+                self.env.params.iter().find(|(parameter, _)| parameter == name).map(|(_, ty)| *ty)
+            }
+        }).collect::<Option<Vec<_>>>() else { return Ok(()) };
+        let ty = self.prog.subst(ty, &types);
+        let mut assumptions = Vec::new();
+        self.caller_pred_targs(&path.name, ty, args.len(), &names, &types, &mut assumptions);
+        if !assumptions.contains(&args) && self.prog.tdb.holds_with(self.prog, ty, &path.name, args) == crate::traits::Ans::No {
+            let trait_path = crate::parse::Path { call_origin: None, global: false, segs: vec![path.clone()], pos };
+            let subject = crate::parse::ty_text(subject);
+            let bound = crate::parse::path_text(&trait_path);
+            return err(pos, format!("the trait bound `{subject}: {bound}` is not satisfied (E0277)"));
+        }
+        Ok(())
     }
 
     /// A type parameter that only another one's bound names (`fn check<'r, I, T: Itble<'r, usize, I>>(cont: &T)` called
@@ -9501,6 +9554,25 @@ impl Cx<'_> {
         if recv.is_some() && let Some(c) = self.overload_by_param_bound(cands, at, &fits) {
             return c;
         }
+        if let Some(receiver) = recv
+            && self.explicit_trait.is_none()
+            && let Some(c) = self.prog.array_callable_overload(id, receiver, args.len(), |index, arity| {
+                let arg = strip_paren(args[index]);
+                if let Expr::Closure(_, params, _, _, _) = arg {
+                    return (params.len() == arity).then(|| params.iter().map(|(_, ty)| self.parse_ty(ty.as_ref()?).ok()).collect());
+                }
+                if let Some(function) = self.fn_item(arg) {
+                    let sig = &self.prog.sigs[function as usize];
+                    if !sig.is_generic() && sig.params.len() == arity {
+                        return Some(sig.params.iter().copied().map(Some).collect());
+                    }
+                }
+                let (params, _) = self.prog.callable_sig(self.peek(arg)?)?;
+                (params.len() == arity).then(|| params.into_iter().map(Some).collect())
+            })
+        {
+            return c;
+        }
         // (impls of one trait with different arguments for one type (`impl Conv<u64> for u8`, `impl Conv<bool> for
         // u8`): the receiver fits both, the trait's argument tells them apart, as the trait solver's matching of the
         // impls' heads does. Here the argument is what the call's result must be: the one whose result is that type)
@@ -9740,7 +9812,14 @@ impl Cx<'_> {
         }
         match t {
             Ty::Struct(s) if self.prog.is_placeholder(s) => (!self.placeholder_static(s)).then_some(s),
-            Ty::Struct(s) => self.prog.structs[s as usize].args.iter().find_map(|&a| self.non_static_placeholder(a, depth + 1)),
+            Ty::Struct(s) => {
+                // Closure instantiations include parent parameters and call signature types.
+                // The capture types determine whether the closure itself outlives 'static.
+                let types = super::regionck::captures(self.prog, s)
+                    .map(|(captures, _)| captures)
+                    .unwrap_or(&self.prog.structs[s as usize].args);
+                types.iter().find_map(|&ty| self.non_static_placeholder(ty, depth + 1))
+            }
             Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Slice(i) | Ty::Array(i, _) => self.non_static_placeholder(*i, depth + 1),
             _ => None,
         }
@@ -9836,12 +9915,27 @@ impl Cx<'_> {
         by_outlives || by_trait || by_param || by_implied || bounds.iter().any(|b| b.trim() == "'static")
     }
 
-    /// Of the struct's `from`s (`id` the one the lookup gives), the one whose parameter takes the source type: clap's
-    /// `impl From<OsStr> for PathBuf` beside the prelude's `From<String>`, for `OsString::from(name).into()`. Else id
+    /// Prefer a `From` overload whose source and destination share a consistent substitution.
+    /// Source alone cannot distinguish `From<&str> for Arc<str>` from `From<T> for Arc<T>`.
     pub(crate) fn from_for_source(&self, sid: u32, id: u32, source: Option<Ty>) -> u32 {
         let Some(source) = source.filter(|&t| !self.prog.has_param(t)) else { return id };
         let key = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
         let Some(group) = self.prog.overloads.get(&key).filter(|g| g.len() > 1) else { return id };
+        let target = Ty::Struct(sid);
+        if !self.prog.has_param(target) && !has_hole(self.prog, target) {
+            let fits = |c: u32| {
+                let sig = &self.prog.sigs[c as usize];
+                let [input] = sig.params.as_slice() else { return false };
+                let mut solved = vec![None; sig.generics.len()];
+                self.prog.match_ty(*input, source, &mut solved) && self.prog.match_ty_exact(sig.ret, target, &mut solved)
+            };
+            if fits(id) {
+                return id;
+            }
+            if let Some(candidate) = group.iter().copied().find(|&c| fits(c)) {
+                return candidate;
+            }
+        }
         let takes = |c: u32| self.from_takes(c, source);
         if takes(id) {
             return id;

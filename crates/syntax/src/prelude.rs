@@ -4161,6 +4161,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__arc_from_iter");
         }
     }
+    if need.contains("Arc") && ["From", "Into", "from", "into"].iter().any(|name| need.contains(name)) {
+        op_impls.push("From");
+        need.insert("__arc_from_value");
+    }
     // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
     // beside a `String::from` takes none of them)
     if (need.contains("Rc") || need.contains("Arc"))

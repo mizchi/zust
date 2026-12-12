@@ -1,0 +1,1 @@
+9:12: the trait bound `(): Check<VALUE>` is not satisfied (E0277)

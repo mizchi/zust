@@ -223,7 +223,7 @@ pub fn instantiate_bound(p: &Program, b: &str, gn: &[&str], inst: &[Ty]) -> Opti
 }
 
 /// A bound's trait, its path's last segment (`a::Foo < 'x >`: `Foo`)
-fn trait_name(b: &str) -> &str {
+pub(crate) fn trait_name(b: &str) -> &str {
     let n = b.split(['<', '(']).next().unwrap_or(b).trim();
     n.rsplit("::").next().unwrap_or(n).trim()
 }
