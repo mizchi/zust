@@ -6615,8 +6615,8 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("Drain") && words().any(|w| w == "vec") && words().any(|w| w == "Drain") {
                 return true;
             }
-            if stmt.contains("Iter") && (stmt.contains("linked_list") || stmt.contains("result"))
-                && words().any(|w| matches!(w, "linked_list" | "result")) && words().any(|w| w == "Iter")
+            if stmt.contains("Iter") && (stmt.contains("linked_list") || stmt.contains("result") || stmt.contains("path"))
+                && words().any(|w| matches!(w, "linked_list" | "result" | "path")) && words().any(|w| w == "Iter")
             {
                 return true;
             }
@@ -6651,6 +6651,9 @@ fn renames_std(src: &str) -> bool {
                 return true;
             }
             if words().any(|w| w == "process" || w == "Weak") {
+                return true;
+            }
+            if stmt.contains("path") && src.contains("Iter") && words().any(|w| w == "path") {
                 return true;
             }
             if !standard_root {
@@ -6791,8 +6794,8 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
-        (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
-        (b"linked_list" | b"result", b"Iter") => NS_TYPE,
+        (b"std", b"os" | b"path") | (b"unix", b"net") => NS_TYPE,
+        (b"linked_list" | b"result" | b"path", b"Iter") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"hint", b"assert_unchecked" | b"unreachable_unchecked") => NS_VALUE,

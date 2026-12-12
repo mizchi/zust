@@ -11115,12 +11115,32 @@ impl<'a> Components<'a> {
     fn new(path: &'a str) -> Self {
         let bytes = path.as_bytes();
         if !bytes.is_empty() && bytes[0] == b'/' {
-            Components { leading: Some(Component::RootDir), remaining: &path[1..] }
+            Components { leading: Some(Component::RootDir), remaining: path }
         } else if !bytes.is_empty() && bytes[0] == b'.' && (bytes.len() == 1 || bytes[1] == b'/') {
-            Components { leading: Some(Component::CurDir), remaining: &path[1..] }
+            Components { leading: Some(Component::CurDir), remaining: path }
         } else {
             Components { leading: None, remaining: path }
         }
+    }
+
+    pub fn as_path(&self) -> &'a str {
+        let bytes = self.remaining.as_bytes();
+        let leading = if self.leading.is_some() { 1 } else { 0 };
+        let mut first = 0;
+        let mut end = bytes.len();
+        if leading == 0 {
+            while first < end {
+                let ignored_dot = bytes[first] == b'.' && (first + 1 == end || bytes[first + 1] == b'/');
+                if bytes[first] != b'/' && !ignored_dot { break; }
+                first += 1;
+            }
+        }
+        while end > first + leading {
+            let ignored_dot = bytes[end - 1] == b'.' && (end - 1 == first || bytes[end - 2] == b'/');
+            if bytes[end - 1] != b'/' && !ignored_dot { break; }
+            end -= 1;
+        }
+        &self.remaining[first..end]
     }
 
     fn body_component(text: &'a str) -> Option<Component<'a>> {
@@ -11137,6 +11157,7 @@ impl<'a> Iterator for Components<'a> {
 
     fn next(&mut self) -> Option<Component<'a>> {
         if let Some(leading) = self.leading.take() {
+            self.remaining = &self.remaining[1..];
             return Some(leading);
         }
         while !self.remaining.is_empty() {
@@ -11158,19 +11179,22 @@ impl<'a> Iterator for Components<'a> {
 
 impl<'a> DoubleEndedIterator for Components<'a> {
     fn next_back(&mut self) -> Option<Component<'a>> {
-        while !self.remaining.is_empty() {
+        let leading = if self.leading.is_some() { 1 } else { 0 };
+        while self.remaining.len() > leading {
             let text = self.remaining;
             let bytes = text.as_bytes();
             let mut split = bytes.len();
             while split != 0 && bytes[split - 1] != b'/' {
                 split -= 1;
             }
-            self.remaining = if split != 0 { &text[..split - 1] } else { "" };
+            let end = if split > leading { split - 1 } else { leading };
+            self.remaining = &text[..end];
             let next = &text[split..];
             if let Some(component) = Components::body_component(next) {
                 return Some(component);
             }
         }
+        self.remaining = "";
         self.leading.take()
     }
 }
@@ -11179,6 +11203,12 @@ impl<'a> FusedIterator for Components<'a> {}
 
 #[derive(Clone, Debug)]
 pub struct __PathIter<'a>(Components<'a>);
+
+impl<'a> __PathIter<'a> {
+    pub fn as_path(&self) -> &'a str {
+        self.0.as_path()
+    }
+}
 
 impl<'a> Iterator for __PathIter<'a> {
     type Item = &'a str;
