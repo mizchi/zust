@@ -4343,9 +4343,16 @@ impl Cx<'_> {
         // (only such an alias: one to a struct itself, `type A = S<NoClone>`, is not checked against S's bounds here)
         let to_projection = path.segs.last().and_then(|last| self.prog.aliases.get(&last.name))
             .is_some_and(|(_, rhs)| !matches!(rhs, crate::types::TySyn::Named(_) | crate::types::TySyn::App(..)));
-        let found = found.or_else(|| match self.parse_ty(&crate::parse::Ty::Path(None, path.clone())) {
-            Ok(Ty::Struct(s)) if to_projection && !self.prog.structs[s as usize].is_enum => Some(s),
-            _ => None,
+        let self_projection = !path.global
+            && matches!(path.segs.as_slice(), [owner, _] if owner.name == "Self" && owner.args.is_empty());
+        let found = found.or_else(|| {
+            if !to_projection && !self_projection {
+                return None;
+            }
+            let ty = self_projection.then(|| self.impl_record_projection(&path.segs[1])).flatten()
+                .or_else(|| self.parse_ty(&crate::parse::Ty::Path(None, path.clone())).ok())?;
+            let Ty::Struct(s) = ty else { return None };
+            (!self.prog.structs[s as usize].is_enum && self.prog.assoc_placeholder_of(s).is_none()).then_some(s)
         });
         // (or an alias without parameters to an instance of a generic struct, moxcms' `Vector3f { v: [..] }` with
         // `type Vector3f = Vector3<f32>`: the struct, with the alias's arguments as written ones)
@@ -4384,6 +4391,12 @@ impl Cx<'_> {
             }
             return err(SP, "cannot find struct");
         };
+        if self_projection && self.prog.field_priv.is_some() {
+            let record = &self.prog.structs[sid as usize];
+            if let Some((field, ..)) = record.fields.iter().find(|(name, ..)| self.field_privacy(sid, name, path.pos).is_err()) {
+                return Err(self.at(path.pos, format!("field `{field}` of struct `{}` is private (E0451)", record.name)));
+            }
+        }
         // `S { a: 1, ..base }`: puts base in a temporary variable and moves the unwritten fields out of it
         // (the base's original values of the written fields are dropped at the end of the temporary's scope)
         // (a place as the base (`..x`): the fields not written are read or moved out of it one by one, and the
@@ -4559,6 +4572,28 @@ impl Cx<'_> {
             }
         }
         Ok(r)
+    }
+
+    /// Resolve a struct literal such as `Self::Output { .. }` in its enclosing trait impl.
+    fn impl_record_projection(&self, member: &crate::parse::Seg) -> Option<Ty> {
+        if !member.args.is_empty() {
+            return None;
+        }
+        let prog = self.prog;
+        let sig = prog.sigs.get(self.root as usize)?;
+        let (base, tr) = (self.env.self_ty?, sig.impl_trait.as_deref()?);
+        let tr = tr.split('<').next()?.trim();
+        if let Some(args) = prog.impl_fn_targs.get(&self.root) {
+            return prog.assoc_of_targs(base, tr, args, &member.name);
+        }
+        if let Some(patterns) = prog.generic_impl_fn_targs.get(&self.root) {
+            let params = sig.generics.iter().map(|(name, _)| {
+                self.env.params.iter().find_map(|(param, ty)| (param == name).then_some(*ty))
+            }).collect::<Option<Vec<_>>>()?;
+            let args: Vec<_> = patterns.iter().map(|&ty| prog.subst(ty, &params)).collect();
+            return prog.assoc_of_targs(base, tr, &args, &member.name);
+        }
+        prog.normalize(base, tr, &member.name)
     }
 
     /// A callback whose successful results come only from its own immutable arguments.
