@@ -1389,13 +1389,17 @@ pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String
     let mut out = String::new();
     let mut any = false;
     for (k, t) in toks.iter().enumerate() {
+        let mut replaced = false;
         let piece = match t.kind {
-            TokKind::Ident => f(k, &toks).inspect(|_| any = true).unwrap_or_else(|| t.text.clone()),
+            TokKind::Ident => f(k, &toks).inspect(|_| { any = true; replaced = true; }).unwrap_or_else(|| t.text.clone()),
             _ => t.text.clone(),
         };
         let word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '"';
-        // (two punctuations apart in the text stay apart: `/ *` is no comment, `- >` no arrow)
-        let apart = k > 0 && toks[k - 1].kind == TokKind::Punct && !toks[k - 1].joint && piece.starts_with(|c: char| !word(c) && !c.is_whitespace());
+        // (two punctuations apart in the text stay apart: `/ *` is no comment, `- >` no arrow. A replacement right after
+        // `<` or `&` is read as the program writes it there, `A<&str>` and `&&str` (`A <& str >`, as the object's text
+        // where the program writes it), not `A< &str>`)
+        let apart = k > 0 && toks[k - 1].kind == TokKind::Punct && !toks[k - 1].joint && piece.starts_with(|c: char| !word(c) && !c.is_whitespace())
+            && !(replaced && matches!(toks[k - 1].text.as_str(), "<" | "&"));
         if (out.ends_with(word) && piece.starts_with(word)) || apart {
             out.push(' ');
         }

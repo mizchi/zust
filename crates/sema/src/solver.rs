@@ -129,6 +129,15 @@ pub struct Solver<'p> {
     /// a call's callee and its generics' type variables, whose trait bounds may pick the one impl that fits a type not
     /// known yet (finish_bound_hints)
     pub bound_hints: Vec<(u32, Vec<Option<u32>>)>,
+    /// a value coerced to a trait object and the object's bounds, when the value's type is not known in full: the one
+    /// impl of the object's trait that fits it decides it (finish_bound_hints), as rustc's `T: Trait` obligation of
+    /// the unsizing selects it (`let c: &dyn Bar = &5;` with `impl Bar for u8` only). With the object's variable, for
+    /// a callee's object whose trait's arguments are its type parameters (dyn_args)
+    pub dyn_hints: Vec<(u32, &'static str, u32)>,
+    /// a callee's trait object type with its type parameters in the trait's arguments (`dyn clam<A>`): the object's
+    /// variable and where its arguments' variables start in adt_args and how many, so the object it is given decides
+    /// them (dyn_args_unify)
+    pub dyn_args: Vec<(u32, u32, u32)>,
     /// the callee's type parameters a turbofish gives (index, variable), for the next apply_self (`tr::<u16>()`)
     pub pre_pv: Vec<(usize, u32)>,
     /// (a type argument of `S<..>` passed where `S<[T]>` is expected (a coercion), the `T`): the argument may be
@@ -191,6 +200,8 @@ impl<'p> Solver<'p> {
             clo_info: Default::default(),
             late: vec![],
             bound_hints: vec![],
+            dyn_hints: vec![],
+            dyn_args: vec![],
             pre_pv: vec![],
             unsize_later: vec![],
             gen_fns: vec![],
@@ -447,14 +458,18 @@ impl<'p> Solver<'p> {
         if matches!(self.shape[source as usize], Some(Shape::Clo(..))) {
             self.unify(source, target);
         }
-        self.object_bindings(source, bound);
+        self.object_bindings(source, bound, target);
         Some(target)
     }
 
     /// A value coerced to a trait object that writes associated type bindings (`dyn Iterator<Item = &Path>`): the
     /// value's own associated types are those, so a closure whose output they are is typed by them
     /// (`&mut v.iter().map(AsRef::as_ref)` for a `&mut dyn Iterator<Item = &Path>`)
-    fn object_bindings(&mut self, source: u32, bound: &str) {
+    fn object_bindings(&mut self, source: u32, bound: &'static str, object: u32) {
+        let r = self.find(source);
+        if matches!(self.shape[r as usize], None | Some(Shape::Adt(..))) {
+            self.dyn_hints.push((source, bound, object));
+        }
         let bound = crate::types::dyn_autos(bound).0;
         if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
             let tr = tr.trim();
@@ -524,7 +539,7 @@ impl<'p> Solver<'p> {
                         if is_clo(self, y) {
                             self.unify(x, y);
                         } else if let Some(bound) = bound_of(self, x) {
-                            self.object_bindings(y, bound);
+                            self.object_bindings(y, bound, x);
                         }
                     }
                     (false, true) => {
@@ -532,7 +547,7 @@ impl<'p> Solver<'p> {
                         if is_clo(self, x) {
                             self.unify(x, y);
                         } else if let Some(bound) = bound_of(self, y) {
-                            self.object_bindings(x, bound);
+                            self.object_bindings(x, bound, y);
                         }
                     }
                     _ => {
@@ -647,6 +662,9 @@ impl<'p> Solver<'p> {
                 }
             }
             (Some(Shape::Known(x)), Some(Shape::Known(y))) if x == y => self.link(a, b),
+            // (a callee's `dyn clam<A>` given a `dyn clam<isize>`: A is isize, `f(d, c.x)` with `fn f<A>(x: Box<dyn
+            // clam<A>>, a: A)` then types the literal of c.x)
+            (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) if !self.dyn_args.is_empty() => self.dyn_args_unify(a, b),
             // (an array whose length is a callee's const parameter (len_vars): the other's length is that parameter's)
             // (not an untyped closure's array, as below: `[|s| s.len()]` for `[F; N]` gives E0282)
             (Some(Shape::Arr(x, n)), Some(Shape::Arr(y, m)))
@@ -2205,7 +2223,58 @@ impl<'p> Solver<'p> {
                     }
                 }
             }
+            Ty::Dyn(s) if self.prog.has_param(t) => {
+                let v = self.with(Shape::Known(t));
+                self.dyn_param_args(v, s, pv);
+                v
+            }
             t => self.with(Shape::Known(t)),
+        }
+    }
+
+    /// The variables of a callee's trait object's type arguments that name its type parameters (`dyn clam<A>`'s A),
+    /// for dyn_args_unify
+    #[cold]
+    #[inline(never)]
+    fn dyn_param_args(&mut self, v: u32, s: &'static str, pv: &mut Vec<Option<u32>>) {
+        let principal = crate::types::dyn_autos(s).0;
+        let Some((_, args)) = crate::ast_summary::bound_args(principal) else { return };
+        if args.is_empty() {
+            return;
+        }
+        let Some(tys) = args.iter().map(|a| self.prog.resolve_g(a, &[]).ok()).collect::<Option<Vec<Ty>>>() else { return };
+        let vars: Vec<u32> = tys.into_iter().map(|t| self.known_g(t, pv)).collect();
+        let st = self.adt_args.len() as u32;
+        self.adt_args.extend(&vars);
+        self.dyn_args.push((v, st, vars.len() as u32));
+    }
+
+    /// Two trait objects of one trait, one a callee's with its type parameters in the trait's arguments (dyn_args):
+    /// those are the other's arguments. Not one type (an object's auto traits and lifetime may differ, a coercion)
+    #[cold]
+    #[inline(never)]
+    fn dyn_args_unify(&mut self, a: u32, b: u32) {
+        for i in 0..self.dyn_args.len() {
+            let (v, st, n) = self.dyn_args[i];
+            let r = self.find(v);
+            let (generic, other) = if r == a { (a, b) } else if r == b { (b, a) } else { continue };
+            let (Some(Shape::Known(Ty::Dyn(gs))), Some(Shape::Known(Ty::Dyn(os)))) = (self.shape[generic as usize], self.shape[other as usize]) else { return };
+            let (Some((gtr, _)), Some((otr, oargs))) =
+                (crate::ast_summary::bound_args(crate::types::dyn_autos(gs).0), crate::ast_summary::bound_args(crate::types::dyn_autos(os).0))
+            else {
+                return;
+            };
+            if gtr != otr || oargs.len() != n as usize {
+                return;
+            }
+            for (j, arg) in oargs.iter().enumerate() {
+                // (an argument of the caller's own parameters, or one not resolved: left to the lowering)
+                let Some(t) = self.prog.resolve_g(arg, &[]).ok().filter(|&t| !self.prog.has_param(t)) else { continue };
+                let k = self.known(t);
+                let p = self.adt_args[(st + j as u32) as usize];
+                self.unify(p, k);
+            }
+            return;
         }
     }
 
@@ -2533,6 +2602,9 @@ impl<'p> Solver<'p> {
         // another's type fit one impl alone, whichever comes first)
         let prog = self.prog;
         let mut pending: Vec<(u32, &str, Option<Vec<u32>>)> = vec![];
+        if !self.dyn_hints.is_empty() {
+            self.dyn_hint_bounds(&mut pending);
+        }
         for (id, mut pv) in std::mem::take(&mut self.bound_hints) {
             let generics = &prog.sigs[id as usize].generics;
             for (g, (_, bounds)) in generics.iter().enumerate() {
@@ -2568,6 +2640,56 @@ impl<'p> Solver<'p> {
         }
         if !self.gen_fns.is_empty() && prog.tdb.has_callable_signatures() {
             self.hint_trait_bounded_fn_items(&pending, root);
+        }
+    }
+
+    /// The values coerced to trait objects (dyn_hints) as the bounds finish_bound_hints tries: an integer literal's
+    /// type takes the one integer type that implements a trait without arguments at once (int_by_traits); an ADT
+    /// not known in full, or a literal for a trait with arguments, the one impl that fits it and the object's
+    /// arguments (`Box::new(c)` of a `c: Foo<{integer}>` to `Box<dyn clam<i64>>` with `impl<A> clam<A> for Foo<A>`)
+    #[cold]
+    #[inline(never)]
+    fn dyn_hint_bounds(&mut self, pending: &mut Vec<(u32, &'p str, Option<Vec<u32>>)>) {
+        let prog = self.prog;
+        for (v, bound, object) in std::mem::take(&mut self.dyn_hints) {
+            let principal = crate::types::dyn_autos(bound).0;
+            let tr = principal.split('<').next().unwrap_or(principal).trim();
+            if !prog.user_traits.contains(tr) || principal.contains('=') {
+                continue;
+            }
+            let root = self.find(v);
+            let literal = self.shape[root as usize].is_none() && self.int_lit[root as usize];
+            if !literal && !matches!(self.shape[root as usize], Some(Shape::Adt(..))) {
+                continue;
+            }
+            let Some((_, args)) = crate::ast_summary::bound_args(principal) else { continue };
+            if args.is_empty() {
+                if literal {
+                    self.int_by_traits(v, &[principal.to_string()], None);
+                } else {
+                    pending.push((v, tr, None));
+                }
+                continue;
+            }
+            if !prog.impl_targs.contains_key(tr) || prog.trait_ngen.get(tr) != Some(&(args.len() + 1)) {
+                continue;
+            }
+            let Some(tys) = args.iter().map(|a| prog.resolve_g(a, &[]).ok().filter(|&t| !prog.has_param(t))).collect::<Option<Vec<Ty>>>() else {
+                // (a callee's object whose trait's arguments are its type parameters, `fn c<T>(x: Box<dyn Foo2<T>>)`:
+                // the variables of those, which the impl that fits the value decides (`c(Box::new(S(1)), 2u16)` with
+                // `impl<T> Foo2<T> for S<T>`: T and the literal are u16))
+                let r = self.find(object);
+                let Some((st, n)) = (0..self.dyn_args.len()).find_map(|i| {
+                    let (o, st, n) = self.dyn_args[i];
+                    (n as usize == args.len() && self.find(o) == r).then_some((st as usize, n as usize))
+                }) else {
+                    continue;
+                };
+                pending.push((v, tr, Some(self.adt_args[st..st + n].to_vec())));
+                continue;
+            };
+            let vars = tys.into_iter().map(|t| self.known(t)).collect();
+            pending.push((v, tr, Some(vars)));
         }
     }
 
