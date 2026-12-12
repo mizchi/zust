@@ -5539,9 +5539,18 @@ impl Program {
                         }
                     }
                 }
-                if !sm.impl_trait_args.is_empty() {
+                // (a trait of the program's whose parameters have defaults the header leaves out, `impl Tr for u32`
+                // of a `trait Tr<T = u8>`: its arguments with those, for the trait's default methods)
+                let defaulted = !p.trait_type_defaults.is_empty() && p.user_traits.contains(tr)
+                    && p.trait_type_defaults.get(tr).is_some_and(|(_, d)| sm.impl_trait_args.len() < d.len());
+                if !sm.impl_trait_args.is_empty() || defaulted {
                     let st = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
-                    let args: Option<Vec<Ty>> = sm.impl_trait_args.iter().map(|a| p.resolve_g(a, &gn).ok()).collect();
+                    let mut args: Option<Vec<Ty>> = sm.impl_trait_args.iter().map(|a| p.resolve_g(a, &gn).ok()).collect();
+                    if let (true, Some(st), Some(a)) = (defaulted, st, args.as_mut()) {
+                        if p.fill_trait_type_defaults(tr, st, a).is_err() {
+                            args = None;
+                        }
+                    }
                     if let (Some(st), Some(args)) = (st, args) {
                         // (one std's blanket impls give already, E0119: `impl<T, U: Into<T>> TryFrom<U> for T` with the
                         // program's `impl From<U> for T`, `impl<T> AsRef<T> for Box<T>`. The reflexive `From<S> for S` /
@@ -8631,7 +8640,7 @@ impl Program {
         Ok(())
     }
 
-    pub(crate) fn has_trait_type_defaults(&self, name: &str) -> bool {
+    pub fn has_trait_type_defaults(&self, name: &str) -> bool {
         self.trait_type_defaults.contains_key(name)
     }
 
@@ -18143,6 +18152,9 @@ impl Program {
                     Some(match *args.get(i as usize)? {
                         Ty::Param(HOLE) => "_".to_string(),
                         Ty::Param(j) if j == i => return None,
+                        // (a const parameter's value, `dyn Foo<N>` with N = 3: written `dyn Foo<3>`, as the program
+                        // writes the object, not as the type that stands for the value)
+                        a @ (Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) if let Some(value) = a.const_argument_bits() => value.to_string(),
                         a => self.dyn_src(a, n).unwrap_or_else(|| n.to_string()),
                     })
                 });
@@ -18355,6 +18367,54 @@ impl Program {
 
     /// A `dyn` type's text read: its trait's name, and its type arguments (a closure trait's parameters and result,
     /// as `Fn(A) -> R`'s), each with the name of the associated type it binds, if it does
+    /// A value of type x coerced to a callee's trait object whose trait's arguments name the callee's parameters
+    /// (`fn a<T>(x: &dyn Foo<T>)` given an `&S<u8>`): those parameters from the trait's arguments of the one impl of
+    /// the trait for x (`impl<T> Foo<T> for S<T>`: T = u8), as rustc's unsizing obligation `S<u8>: Foo<?T>` selects
+    /// it. False when no impl or more than one fits, or an argument would still name the impl's parameters
+    #[cold]
+    #[inline(never)]
+    pub fn dyn_coerced_args(&self, object: &str, x: Ty, sol: &mut [Option<Ty>]) -> bool {
+        let Some((tr, parts)) = self.dyn_parts(crate::types::dyn_autos(object).0) else { return false };
+        let mut positional: Vec<Ty> = parts.into_iter().filter(|(name, _)| name.is_none()).map(|(_, t)| t).collect();
+        if positional.is_empty() || self.has_param(x) {
+            return false;
+        }
+        // (the arguments the object leaves to its trait's defaults, `dyn Traitor<N>` of a `trait Traitor<const N: u8 =
+        // 1, const M: u8 = N>`: M is N)
+        if self.fill_trait_type_defaults(&tr, Ty::Dyn(intern_str(object)), &mut positional).is_err() {
+            return false;
+        }
+        let Some(impls) = self.impl_targs.get(&tr) else { return false };
+        let mut found: Option<Vec<Ty>> = None;
+        for (st, args, n) in impls {
+            let mut isol = vec![None; *n];
+            if args.len() != positional.len() || !self.match_ty_exact(*st, x, &mut isol) {
+                continue;
+            }
+            let args: Vec<Ty> = args.iter().map(|&a| self.partial_subst(a, &isol)).collect();
+            if found.is_some() || args.iter().any(|&a| self.has_param(a)) {
+                return false;
+            }
+            found = Some(args);
+        }
+        let Some(args) = found else { return false };
+        let mut next = sol.to_vec();
+        if !positional.iter().zip(&args).all(|(&p, &a)| self.match_ty(p, a, &mut next)) {
+            return false;
+        }
+        sol.copy_from_slice(&next);
+        true
+    }
+
+    /// Whether a callee's trait object type has the callee's type parameters in its trait's own arguments (`dyn
+    /// Clam<A>`), not only in its bindings (`dyn Iterator<Item = T>`)
+    #[cold]
+    #[inline(never)]
+    pub fn dyn_positional_params(&self, object: &str) -> bool {
+        self.dyn_parts(crate::types::dyn_autos(object).0)
+            .is_some_and(|(_, parts)| parts.iter().any(|(name, t)| name.is_none() && self.has_param(*t)))
+    }
+
     fn dyn_parts(&self, s: &str) -> Option<(String, Vec<(Option<String>, Ty)>)> {
         use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
         let f = crate::parse::parse_file(&format!("type __B = dyn {s};")).ok()?;
@@ -18377,6 +18437,14 @@ impl Program {
                 GArg::Ty(t) => out.push((None, ty(t)?)),
                 GArg::Bind(n, t) => out.push((Some(n.clone()), ty(t)?)),
                 GArg::Lifetime(_) => {}
+                // (an integer const argument, `dyn Foo<3>`: the type that stands for its value, ConstArg's)
+                GArg::Const(crate::parse::Expr::Lit(text, _)) => {
+                    let value = match crate::lit::lit(text)? {
+                        crate::lit::Lit::Int(i) => i.base10_digits().parse::<u128>().ok()?,
+                        _ => return None,
+                    };
+                    out.push((None, Ty::const_argument(value)));
+                }
                 GArg::Const(_) => return None,
             }
         }

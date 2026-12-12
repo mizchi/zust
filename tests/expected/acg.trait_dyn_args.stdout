@@ -1,0 +1,9 @@
+literals: 105 106 107 108 109 221 113 112 1
+literals: 421099511627776 34 56
+pairs: 255/1099511627776 -3/-3 "t"/7
+coerced: 1 99 4 4
+coerced: 202 101 299 404
+coerced: 88 119 44 44
+coerced: 202 808 299
+defaults: 1 8 1 5 5 7 5
+consts: 12 3 3 8 6
