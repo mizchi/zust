@@ -214,6 +214,43 @@ fn main() { println!("{}", Render); }
 }
 
 #[test]
+fn scalar_extension_import_invalidates_cached_calls() {
+    let dir = std::env::temp_dir().join(format!("d2cache_scalar_extension_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"
+mod choices {
+    pub trait Generic { fn flavor(self) -> u8; }
+    impl<T> Generic for T { fn flavor(self) -> u8 { 1 } }
+
+    pub trait Concrete { fn flavor(self) -> u8; }
+    impl Concrete for u16 { fn flavor(self) -> u8 { 2 } }
+}
+mod selected {
+    use super::choices::TRAIT as _;
+
+    #[inline(always)]
+    pub fn result() -> u8 { 5u16.flavor() }
+}
+fn main() { println!("{}", selected::result()); }
+"#;
+    for opt in [false, true] {
+        let out = dir.join(if opt { "optimized" } else { "debug" });
+        let cache = out.with_extension("cache");
+        let run = |name: &str| {
+            let mut session = Session::new(Options { opt, jobs: 1, ..Default::default() });
+            session.load_cache(&cache);
+            session.build(&source.replace("TRAIT", name), &out).unwrap();
+            session.save_cache(&cache).unwrap();
+            std::process::Command::new(&out).output().unwrap().stdout
+        };
+        assert_eq!(run("Generic"), b"1\n");
+        assert_eq!(run("Concrete"), b"2\n");
+        assert_eq!(run("Generic"), b"1\n");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn variant_import_invalidates_only_referencing_functions() {
     let dir = std::env::temp_dir().join(format!("d2cache_variant_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

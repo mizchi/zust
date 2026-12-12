@@ -8574,7 +8574,7 @@ impl Cx<'_> {
                 segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos,
             });
             if self.parse_ty(&owner).ok() == Some(ty) {
-                if !self.prog.numeric_from_scopes.is_empty() && (ty.is_int() || ty.is_float()) {
+                if !self.prog.trait_import_scopes.is_empty() && (ty.is_int() || ty.is_float()) {
                     self.check_numeric_from_path(p)?;
                 }
                 let candidate = self.callee(func).map(|(id, _)| id).or_else(|| match ty {
@@ -8825,7 +8825,7 @@ impl Cx<'_> {
                             let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, concrete)), cargs.clone()));
                             return self.expr(call, expected);
                         }
-                        if !self_num && !self.prog.numeric_from_scopes.is_empty() {
+                        if !self_num && !self.prog.trait_import_scopes.is_empty() {
                             self.check_numeric_from_path(p)?;
                         }
                         // (the program's own `from` of the number is one of another trait's; its `impl From<J> for f64`
@@ -9601,8 +9601,9 @@ impl Cx<'_> {
             return Ok(());
         }
         let (line, column) = self.origin.diagnostic_pos(path.pos);
-        let line = crate::prep::hoisted_at(&self.prog.numeric_from_hoists, line as usize).map_or(line, |original| original as u32);
-        if self.prog.ambiguous_number_from(path, &self.env, (line, column.saturating_sub(1))) {
+        let position = self.prog.trait_import_position(line, column.saturating_sub(1));
+        if self.prog.ambiguous_number_from(path, &self.env, position) {
+            let line = position.0;
             return Err(format!("{line}:{column}: multiple applicable items in scope (E0034)"));
         }
         Ok(())
