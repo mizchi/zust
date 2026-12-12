@@ -490,13 +490,13 @@ pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 #[derive(Default)]
 struct OsTextHints {
     values: crate::fxhash::FxMap<u32, crate::program::OsText>,
-    push_calls: Vec<(crate::parse::Pos, u64)>,
+    calls: Vec<(crate::parse::Pos, u64)>,
 }
 
 /// 式の構文木のハッシュ → 型 (同じ形の式で型が違うものは None)。コード生成が複製した式の型を引くため
 #[derive(Clone, Default)]
 pub struct TextTypes {
-    pub os_string_push: Box<[(crate::parse::Pos, u64)]>,
+    pub os_string_calls: Box<[(crate::parse::Pos, u64)]>,
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
@@ -756,7 +756,12 @@ fn infer_block(
             }
         }
     }
-    if prog.os_string_push.is_some() {
+    if prog.track_os_text() {
+        if recv && root.is_some_and(|(id, _)| prog.os_string_receivers.contains(&id))
+            && let Some(&receiver) = pvars.first()
+        {
+            s.set_os_text(receiver, crate::program::OsText::Owned);
+        }
         for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
             if matches!(pat, Pat::Ident(..)) {
                 s.record_written_os_text(variable, ty);
@@ -925,7 +930,7 @@ fn infer_block(
     let texts = TextTypes {
         types: texts,
         path_to_owned: s.path_to_owned_calls,
-        os_string_push: s.os_texts.map_or_else(Box::default, |hints| hints.push_calls.into_boxed_slice()),
+        os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
@@ -2379,7 +2384,7 @@ impl Inf<'_> {
                             {
                                 self.path_vars.insert(v);
                             }
-                            if self.prog.os_string_push.is_some() && let Some(ty) = ann_ty {
+                            if self.prog.track_os_text() && let Some(ty) = ann_ty {
                                 self.record_written_os_text(v, ty);
                             }
                             self.scopes.last_mut().unwrap().push((n.clone(), v));
@@ -3779,7 +3784,7 @@ impl Inf<'_> {
             Expr::Continue(..) => self.known(Ty::Never),
             Expr::Call(f, args) => {
                 let result = self.call(f, args, self.aggregate_var(e));
-                if self.prog.os_string_push.is_some() && self.os_string_constructor(f) {
+                if self.prog.track_os_text() && self.os_string_constructor(f) {
                     self.set_os_text(result, crate::program::OsText::Owned);
                 }
                 result
@@ -3808,14 +3813,33 @@ impl Inf<'_> {
                             && hints.values.get(&receiver) == Some(&OsText::Owned)
                         {
                             if record {
-                                hints.push_calls.push((sp.at, expr_hash(e)));
+                                hints.calls.push((sp.at, expr_hash(e)));
                             }
                             let value = self.expr(argument);
                             return self.apply_helper(push, tf, vec![value]);
                         }
                         self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
                     }
-                    if matches!(name.as_str(), "to_owned" | "clone") && tf.is_empty() && args.is_empty() {
+                }
+                if self.prog.track_os_text() && self.named_trait.is_none() && tf.is_empty() && args.is_empty() {
+                    if name == "into_vec" && let Some(id) = self.prog.os_string_into_vec
+                        && self.clo_root.is_some_and(|(root, _, _)| self.prog.os_string_ext_at(root, sp.at))
+                    {
+                        let receiver = self.expr(recv);
+                        let record = self.no_record == 0 || self.pos_record > 0;
+                        if let Some(hints) = self.os_texts.as_deref_mut()
+                            && hints.values.get(&receiver) == Some(&crate::program::OsText::Owned)
+                        {
+                            if record {
+                                hints.calls.push((sp.at, expr_hash(e)));
+                            }
+                            let ret = self.prog.sigs[id as usize].ret;
+                            return self.known(ret);
+                        }
+                        self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                    }
+                    if matches!(name.as_str(), "to_owned" | "clone") {
+                        use crate::program::OsText;
                         let receiver = self.expr(recv);
                         self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
                         if self.os_texts.as_deref().and_then(|hints| hints.values.get(&receiver))
@@ -5654,7 +5678,7 @@ impl Inf<'_> {
     }
 
     fn record_os_text_result(&mut self, id: u32, result: u32) {
-        if self.prog.os_string_push.is_some() && let Some(&kind) = self.prog.os_text_returns.get(&id) {
+        if self.prog.track_os_text() && let Some(&kind) = self.prog.os_text_returns.get(&id) {
             self.set_os_text(result, kind);
         }
     }

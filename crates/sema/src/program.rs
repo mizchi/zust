@@ -898,12 +898,19 @@ pub struct Program {
     pub path_params: FxMap<u32, Vec<usize>>,
     pub path_returns: FxSet<u32>,
     pub os_string_push: Option<u32>,
+    pub os_string_into_vec: Option<u32>,
+    pub os_string_receivers: FxSet<u32>,
+    pub os_string_ext_scopes: Vec<crate::lexer::UseScope>,
+    pub os_string_ext_hoists: Vec<(usize, usize)>,
+    pub os_string_ext_item_cols: Vec<u32>,
     pub os_text_returns: FxMap<u32, OsText>,
     std_os_string_alias: bool,
     std_os_str_alias: bool,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
+    /// Impl headers for trait methods whose borrowed string-like Self may share the str representation.
+    pub str_ref_impl_headers: FxMap<u32, u32>,
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
@@ -2627,6 +2634,26 @@ impl Program {
         }).unwrap_or(self.fmt_imports)
     }
 
+    pub(crate) fn os_string_ext_at(&self, root: u32, position: crate::parse::Pos) -> bool {
+        let Some(item) = self.item_of[root as usize] else { return false };
+        let Some(&first) = self.item_lines.get(item as usize) else { return false };
+        let line = first + position.line.saturating_sub(1);
+        let line = crate::prep::hoisted_at(&self.os_string_ext_hoists, line as usize)
+            .map_or(line, |original| original as u32);
+        let first_col = if position.line == 1 {
+            self.os_string_ext_item_cols.get(item as usize).copied().unwrap_or_default()
+        } else {
+            0
+        };
+        let position = (line, first_col + position.col);
+        self.os_string_ext_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position < hi)
+            .is_some_and(|&(_, _, visible)| visible != 0)
+    }
+
+    pub(crate) fn track_os_text(&self) -> bool {
+        self.os_string_push.is_some() || self.os_string_into_vec.is_some()
+    }
+
     pub fn denies_future_collision_at(&self, position: (u32, u32)) -> bool {
         let mut deny = false;
         for &(start, end, level) in &self.future_collision_lints {
@@ -3025,11 +3052,17 @@ impl Program {
             path_params: FxMap::default(),
             path_returns: FxSet::default(),
             os_string_push: None,
+            os_string_into_vec: None,
+            os_string_receivers: FxSet::default(),
+            os_string_ext_scopes: vec![],
+            os_string_ext_hoists: vec![],
+            os_string_ext_item_cols: vec![],
             os_text_returns: FxMap::default(),
             std_os_string_alias: false,
             std_os_str_alias: false,
             sigs: vec![],
             item_of: vec![],
+            str_ref_impl_headers: FxMap::default(),
             structs: AdtTable::new(),
             struct_index: FxMap::default(),
             cow_os_str_base: None,
@@ -4383,6 +4416,7 @@ impl Program {
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let erased_text_impls = p.aliases.contains_key("Path") || p.aliases.contains_key("OsStr");
         let mut user_impl_methods = Vec::new();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             if mixed_editions {
@@ -4744,6 +4778,12 @@ impl Program {
                     if returns_path {
                         p.path_returns.insert(id);
                     }
+                }
+                if erased_text_impls && ii < user && ss.has_self && ss.impl_trait.is_some()
+                    && matches!(self_ty, Some(Ty::Ref(_, Ty::Str)))
+                    && let ItemKind::ImplMember(header) = it.kind
+                {
+                    p.str_ref_impl_headers.insert(p.sigs.len() as u32, header);
                 }
                 p.sigs.push(FnSig {
                     params,
@@ -6076,7 +6116,8 @@ impl Program {
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.os_string_push = p.index.get("String::__push_os").copied();
-        if p.os_string_push.is_some() {
+        p.os_string_into_vec = p.index.get("__exr_os_string_into_vec").copied();
+        if p.track_os_text() {
             p.std_os_string_alias = true;
             p.std_os_str_alias = true;
             for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
@@ -6087,13 +6128,20 @@ impl Program {
                 }
             }
             // Initial function IDs follow each item's functions and closures in summary order.
-            let returns = sums.iter().take(items.len()).flat_map(|summary| {
-                summary.fns.iter().map(|(_, sig)| &sig.ret)
-                    .chain(summary.closures.iter().map(|closure| &closure.sig.ret))
+            let signatures = sums.iter().enumerate().take(items.len()).flat_map(|(item, summary)| {
+                summary.fns.iter().map(move |(_, sig)| (item, sig))
+                    .chain(summary.closures.iter().map(move |closure| (item, &closure.sig)))
             });
-            for (id, ret) in returns.enumerate() {
-                if let Some(kind) = p.os_text_type(ret) {
+            for (id, (item, sig)) in signatures.enumerate() {
+                if let Some(kind) = p.os_text_type(&sig.ret) {
                     p.os_text_returns.insert(id as u32, kind);
+                }
+                if p.os_string_into_vec.is_some() && sig.has_self
+                    && let ItemKind::ImplMember(header) = items[item].kind
+                    && let Some(owner) = &sums[header as usize].impl_self_ty
+                    && p.os_text_type(owner) == Some(OsText::Owned)
+                {
+                    p.os_string_receivers.insert(id as u32);
                 }
             }
         }

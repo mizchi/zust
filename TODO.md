@@ -17,13 +17,13 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-12 11:10 UTC on `6c62f0d`: 255 of 273 crates build (94.3% of their downloads); 304 errors in 24 packages.
+Survey of 2026-12-12 11:44 UTC on `b5124bb`: 252 of 273 crates build (93.1% of their downloads); 295 errors in 25 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.7% | 0 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.4% | 0 |
-| 3 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.4% | 0 |
+| 1 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 1.6% | 3 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.7% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.4% | 0 |
 | 4 | unsupported expression in constant | none yet | 0.3% | 1 |
 | 5 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.3% | 0 |
 | 6 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 0 |
@@ -38,12 +38,12 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
+| T1 | [#661](https://github.com/mizchi/zust/issues/661) | 1.6% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.7% | 1 | mismatched types (to sort by cause) |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.4% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.4% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.3% | 1 | value paths zustc cannot resolve |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
-| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.1% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.1% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |

@@ -11793,6 +11793,10 @@ pub fn __exr_os_str_as_bytes(s: &str) -> &[u8] {
     s.as_bytes()
 }
 
+pub fn __exr_os_string_into_vec(s: String) -> Vec<u8> {
+    s.into_bytes()
+}
+
 unsafe extern "C" {
     #[link_name = "readlink"]
     fn __exr_readlink(path: *const u8, buf: *mut u8, n: usize) -> isize;
