@@ -9812,12 +9812,27 @@ impl Cx<'_> {
         by_outlives || by_trait || by_param || by_implied || bounds.iter().any(|b| b.trim() == "'static")
     }
 
-    /// Of the struct's `from`s (`id` the one the lookup gives), the one whose parameter takes the source type: clap's
-    /// `impl From<OsStr> for PathBuf` beside the prelude's `From<String>`, for `OsString::from(name).into()`. Else id
+    /// Prefer a `From` overload whose source and destination share a consistent substitution.
+    /// Source alone cannot distinguish `From<&str> for Arc<str>` from `From<T> for Arc<T>`.
     pub(crate) fn from_for_source(&self, sid: u32, id: u32, source: Option<Ty>) -> u32 {
         let Some(source) = source.filter(|&t| !self.prog.has_param(t)) else { return id };
         let key = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
         let Some(group) = self.prog.overloads.get(&key).filter(|g| g.len() > 1) else { return id };
+        let target = Ty::Struct(sid);
+        if !self.prog.has_param(target) && !has_hole(self.prog, target) {
+            let fits = |c: u32| {
+                let sig = &self.prog.sigs[c as usize];
+                let [input] = sig.params.as_slice() else { return false };
+                let mut solved = vec![None; sig.generics.len()];
+                self.prog.match_ty(*input, source, &mut solved) && self.prog.match_ty_exact(sig.ret, target, &mut solved)
+            };
+            if fits(id) {
+                return id;
+            }
+            if let Some(candidate) = group.iter().copied().find(|&c| fits(c)) {
+                return candidate;
+            }
+        }
         let takes = |c: u32| self.from_takes(c, source);
         if takes(id) {
             return id;

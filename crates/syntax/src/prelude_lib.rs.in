@@ -14958,6 +14958,12 @@ impl<T> __FromIter for Rc<[T]> {
     }
 }
 
+impl<T> From<T> for Arc<T> {
+    fn from(value: T) -> Arc<T> {
+        Arc::new(value)
+    }
+}
+
 impl<T> __FromIter for Arc<[T]> {
     fn __from_iter<I: Iterator>(it: I) -> Arc<[T]> {
         let values = <Vec<T> as __FromIter>::__from_iter(it);

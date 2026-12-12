@@ -328,6 +328,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "Display" | "Debug" | "Error", "for", "__IoCustom"] => Some("get_ref"),
         // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
         // as_deref: only for a program that names Rc / Arc with those)
+        ["impl", "T", "From", "T", "for", "Arc", "T"] => Some("__arc_from_value"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"From") => Some("__rc_from"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"AsRef") => Some("__rc_asref"),
         ["impl", "AsRef", "str", "for", "String"] => Some("__string_asref"),
