@@ -105,6 +105,21 @@ impl Cx<'_> {
             && pats.iter().any(|p| crate::ast_closure::binds_by_value(p))
     }
 
+    /// Uses in an arm can resolve the return type of a method in the scrutinee.
+    fn inferred_scrutinee_type(&self, expr: &Expr) -> Option<Ty> {
+        let expr = strip_paren(expr);
+        if !matches!(expr, Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..)) {
+            return None;
+        }
+        self.lets.get(&(expr as *const Expr as usize)).copied()
+            .filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))
+    }
+
+    fn let_scrutinee(&mut self, pat: &Pat, expr: &Expr) -> R<Option<Place>> {
+        let expected = self.bare_none_ty(expr, &[pat])?.or_else(|| self.inferred_scrutinee_type(expr));
+        self.scrut_place(expr, expected, &[pat])
+    }
+
     /// `match None { Some(3u8) => .. }` / `if let Some(x) = None`: the Option type, its payload from a `Some(..)`
     /// pattern; with none, `()` (rustc's `!` fallback for `Some(v) => v` in a diverging context)
     pub(crate) fn bare_none_ty(&mut self, scrut: &Expr, pats: &[&Pat]) -> R<Option<Ty>> {
@@ -357,10 +372,7 @@ impl Cx<'_> {
             {
                 self.result_of(t, "Infallible")
             }
-            e @ (Expr::Call(..) | Expr::MethodCall(..)) if self.lets.contains_key(&(e as *const Expr as usize)) => {
-                let t = self.lets[&(e as *const Expr as usize)];
-                (!self.prog.has_param(t) && !has_hole(self.prog, t)).then_some(t)
-            }
+            e @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..)) => self.inferred_scrutinee_type(e),
             _ => self.bare_none_ty(scrut, &pats)?,
         };
         // (what the scrutinee holds flows into the match's value only where an arm binds from it: `match *k { A => &[1],
@@ -612,7 +624,7 @@ impl Cx<'_> {
                 }
                 for c in cs {
                     if let Expr::Let(lpat, lexpr) = c {
-                        let Some(lplace) = ({ let ex = self.bare_none_ty(lexpr, &[&**lpat])?; self.scrut_place(lexpr, ex, &[&**lpat])? }) else {
+                        let Some(lplace) = self.let_scrutinee(lpat, lexpr)? else {
                             break;
                         };
                         // (a pattern that is not of the value's type: at the pattern, `Ok(x) if let Err(_) = x`)
@@ -764,7 +776,7 @@ impl Cx<'_> {
         // (an unannotated `let`'s initializer: so is each branch's value (Bk::exp_hint), as for if_)
         let hint = self.bk_take_hint();
         let t0 = self.temps.len();
-        let Some(place) = ({ let ex = self.bare_none_ty(lexpr, &[&**lpat])?; self.scrut_place(lexpr, ex, &[&**lpat])? }) else {
+        let Some(place) = self.let_scrutinee(lpat, lexpr)? else {
             return Ok((None, Ty::Never));
         };
         let sflag = self.last_scrut;
@@ -872,7 +884,7 @@ impl Cx<'_> {
         // 毎回 match 対象を評価し直す (一時値は 1 回ごとに drop する)
         let t0 = self.temps.len();
         let bk_t0 = self.bk.stmt_temps.len();
-        let Some(place) = ({ let ex = self.bare_none_ty(e, &[pat])?; self.scrut_place(e, ex, &[pat])? }) else {
+        let Some(place) = self.let_scrutinee(pat, e)? else {
             return Ok((None, Ty::Never));
         };
         // An iterator loop is lowered to `while let Some(item) = next()`, but the item pattern must be irrefutable.
