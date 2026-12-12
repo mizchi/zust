@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797073400506,
+  "lastUpdate": 1797073407866,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -379014,6 +379014,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/db77428704ec1eec88fb23c79402b6e8ebb87264"
         },
         "date": 1797072532329,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 64.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.295,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b845562fe569068173965b80ba87076f19137773",
+          "message": "macros: an expansion round's edits made in one pass (#1847)\n\n* macros: an expansion round's edits made in one pass\n\nEach round spliced every macro call's expansion into the whole text with\nString::replace_range, from the back, so each edit moved all the text after\nit: tens of thousands of edits over a text of hundreds of KB. A callgrind\nprofile of building service's proc-macro workers put 55% of its instructions\nthere. The edits are now gathered and the text is built once; where a round's\nranges overlap, they are made one by one as before.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* macros: a round of a few edits still spliced in place\n\nBuilding the text anew copies all of it, where an edit in place moves only the\ntext after it: for a round of a few edits (most of a small crate's), that was\nmore work. KPI patterns check rose 0.05% on it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* macros: splice in place when that moves less than the whole text\n\nThe cutoff by count of edits did not follow the cost: in place, each edit moves\nthe text after it; anew, the whole text is copied once. Edits whose tails sum\nto no more than the text are made in place.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T10:51:33Z",
+          "tree_id": "55c9eff1dd88c572244f1693f08d3e22a4c7f24e",
+          "url": "https://github.com/mizchi/zust/commit/b845562fe569068173965b80ba87076f19137773"
+        },
+        "date": 1797073407143,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
