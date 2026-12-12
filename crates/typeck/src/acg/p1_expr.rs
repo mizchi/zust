@@ -9204,7 +9204,15 @@ impl Cx<'_> {
                     let wa: Vec<Ty> = tys.iter().filter_map(|t| self.parse_ty(t).ok()).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)).collect();
                     if wa.len() == tys.len() {
                         fixed_trait_args = true;
-                        if let Some(st) = self.seg_self
+                        let tr = &p.segs[0].name;
+                        // The caller's bound supplies the trait method while its type parameters are still rigid.
+                        if self.prog.tdb.user.contains(tr) && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa))
+                            && let Some(declaration) = self.prog.traits.get(tr).and_then(|methods| methods.iter().copied().find(|&d| {
+                                self.prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str())
+                            }))
+                        {
+                            id = declaration;
+                        } else if let Some(st) = self.seg_self
                             && !(self.is_prelude_sub_declaration(id) && matches!(wa.as_slice(), [rhs] if self.has_structured_sub_bound(st, *rhs)))
                         {
                             let name = format!("{}::{}", self.ty_key(st), p.segs[1].name);
