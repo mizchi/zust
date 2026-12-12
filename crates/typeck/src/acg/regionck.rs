@@ -1075,7 +1075,7 @@ pub(crate) fn placeholder_static_bounds(prog: &Program, inst_args: &[Ty]) -> boo
 
 /// A closure's captures: their types (among its type arguments: a capture by reference is a pointer to it) and
 /// whether each is held by value
-fn captures(prog: &Program, sid: u32) -> Option<(&[Ty], &[bool])> {
+pub(super) fn captures(prog: &Program, sid: u32) -> Option<(&[Ty], &[bool])> {
     let cd = prog.closures.get(prog.closure_of_struct.get(&prog.base_of(sid))?)?;
     let args = prog.structs[sid as usize].args.get(cd.n_parent..cd.n_parent + cd.captures.len())?;
     Some((args, &cd.moved))
