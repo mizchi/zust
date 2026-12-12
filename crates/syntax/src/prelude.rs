@@ -4924,6 +4924,18 @@ fn manually_drop_clone_selects_its_trait() {
     assert!(!selected.contains("pub trait Clone {"));
 }
 
+#[test]
+fn create_method_selects_dir_builder_only_with_its_type() {
+    let src = "trait Factory { fn create(&self); } fn make(f: impl Factory) { f.create(); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(!selected.contains("impl DirBuilder"));
+
+    let src = "use std::fs::DirBuilder; fn main() { let _ = DirBuilder::new().create(\"dir\"); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(selected.contains("impl DirBuilder"));
+    assert!(selected.contains("__exr_create_dir_all_mode"));
+}
+
 #[cfg(test)]
 mod fmt_write_tests {
     #[test]
