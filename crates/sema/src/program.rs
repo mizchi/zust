@@ -11004,11 +11004,21 @@ impl Program {
                     }
                 }
                 Stmt::Expr(Expr::If(condition, yes, no), _) => {
-                    if self.const_statement_condition(condition, env, depth + 1, types)? {
-                        self.eval_const_statement_block(yes, env, depth + 1, types)?;
-                    } else if let Some(no) = no {
-                        let Expr::Block(None, _, no) = &**no else { return Err("unsupported statement in a const fn".into()) };
-                        self.eval_const_statement_block(no, env, depth + 1, types)?;
+                    let mut branch = (condition, yes, no);
+                    let selected = loop {
+                        let (condition, yes, no) = branch;
+                        if self.const_statement_condition(condition, env, depth + 1, types)? {
+                            break Some(yes);
+                        }
+                        match no.as_deref() {
+                            Some(Expr::If(condition, yes, no)) => branch = (condition, yes, no),
+                            Some(Expr::Block(None, _, block)) => break Some(block),
+                            None => break None,
+                            _ => return Err("unsupported statement in a const fn".into()),
+                        }
+                    };
+                    if let Some(block) = selected {
+                        self.eval_const_statement_block(block, env, depth + 1, types)?;
                     }
                 }
                 Stmt::Expr(Expr::Const(block), _) if let Some(types) = types => {
