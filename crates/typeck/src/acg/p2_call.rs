@@ -7558,6 +7558,23 @@ impl Cx<'_> {
         if !sol.iter().skip(1).any(|x| x.is_none()) {
             return;
         }
+        // A default body knows its trait arguments when calling another method on Self.
+        let caller = &self.prog.sigs[self.root as usize];
+        if caller.trait_of.as_deref() == Some(tr)
+            && let Some(&count) = self.prog.trait_ngen.get(tr).filter(|&&count| count > 1)
+            && let Some((_, self_ty)) = self.env.params.iter().find(|(name, _)| name == "Self")
+            && *self_ty == st
+            && self.bound_call != 0
+            && let Expr::MethodCall(receiver, ..) = unsafe { &*(self.bound_call as *const Expr) }
+            && self.gen_ty(receiver, 0).map(|ty| self.strip_refs(ty)) == Some(Ty::Param(0))
+        {
+            for (slot, (name, _)) in sol.iter_mut().zip(&caller.generics).take(count).skip(1) {
+                if slot.is_none() {
+                    *slot = self.env.params.iter().find(|(parameter, _)| parameter == name).map(|&(_, ty)| ty);
+                }
+            }
+            return;
+        }
         // A generic receiver's declared bound supplies its trait arguments.
         // A matching blanket impl can otherwise choose arguments for a different bound.
         if let Ty::Struct(placeholder) = st

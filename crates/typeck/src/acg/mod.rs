@@ -6555,6 +6555,9 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// `W: Static<Option<usize>>` when the caller supplies one concrete type for both.
 fn needs_bound_receiver(prog: &Program, root: u32) -> bool {
     let Some(sig) = prog.sigs.get(root as usize).filter(|sig| sig.generics.len() > 1) else { return false };
+    if sig.trait_of.as_ref().is_some_and(|tr| prog.trait_ngen.get(tr).is_some_and(|&n| n > 1)) {
+        return true;
+    }
     if prog.impl_targs.is_empty() {
         return false;
     }
