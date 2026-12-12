@@ -5273,7 +5273,7 @@ impl Program {
         };
         let box_meets = |tr: &str, boxed: usize, st: &Option<TySyn>, of_dyn: &Option<TySyn>| {
             let unmet = |b: &String| match (st, of_dyn) {
-                (Some(st), _) => bound_unmet_syn(b, st, sums, user),
+                (Some(st), _) => bound_unmet_syn(b, st, sums, user) || boxed_local_unmet(b, st, sums, user),
                 // (the generic impl for a Box of a trait object: only a closure bound, which says nothing of the
                 // impl's own parameters)
                 (None, Some(d)) => is_closure_bound(b) && bound_unmet_syn(b, d, sums, user),
@@ -18995,6 +18995,44 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
             });
     }
     false
+}
+
+/// A std trait bound that `Box<X>` (Boxes nested) cannot meet, with X a type of the program's without an impl or a
+/// derive of the trait (nor the program one for a Box): std implements these for `Box<X>` only when X has them, and the goal is knowable, Box being
+/// fundamental and X local, so no other crate adds the impl (`impl<T: Iterator> Tr for T` beside `impl Tr for
+/// Box<L>` do not overlap)
+fn boxed_local_unmet(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
+    const FORWARDED: [&str; 18] = [
+        "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "Display", "Debug", "Clone", "Default", "Error", "Hash",
+        "Hasher", "PartialEq", "Eq", "PartialOrd", "Ord", "Read", "Write", "BufRead", "Future",
+    ];
+    let user = user.min(sums.len());
+    let b = b.trim();
+    // (a bound that binds the trait's associated types only, `Iterator<Item = u8>`: the trait is still unmet)
+    let (path, bindings) = b.split_once('<').unwrap_or((b, ""));
+    let path = path.trim();
+    let tr = path.rsplit("::").next().unwrap_or(path);
+    if path.contains(['(', '+']) || b.contains('+') || !bindings.is_empty() && !bindings.split(',').all(|x| x.contains('='))
+        || !FORWARDED.contains(&tr) || sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(tr))
+    {
+        return false;
+    }
+    let mut c = c;
+    let mut boxed = false;
+    while let TySyn::App(n, args) = c
+        && n == "Box"
+        && let [inner] = args.as_slice()
+    {
+        c = inner;
+        boxed = true;
+    }
+    let (TySyn::Named(name) | TySyn::App(name, _)) = c else { return false };
+    let local = sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == *name) || s.enums.iter().any(|d| d.0 == *name));
+    let of_trait = |s: &Summary| s.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr));
+    boxed
+        && local
+        && !sums[..user].iter().any(|s| of_trait(s) && matches!(s.impl_self.as_deref(), Some(n) if n == name || n == "Box"))
+        && !sums[..user].iter().any(|s| s.derives.iter().any(|(t, ds)| t == name && ds.iter().any(|d| d.rsplit("::").next() == Some(tr))))
 }
 
 /// A bound written `Fn(..)`, `FnMut(..)` or `FnOnce(..)`
