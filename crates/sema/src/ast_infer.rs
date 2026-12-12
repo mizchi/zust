@@ -609,6 +609,8 @@ fn infer_block(
     source_origin: Option<(u32, u32)>,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
+    // (inference outside the fn's compilation (an opaque return's) sees the trait imports its compilation sees)
+    let source_origin = source_origin.or_else(|| root.and_then(|(id, _)| prog.trait_import_origin(id)));
     let edition = root.map_or(prog.edition, |(id, _)| prog.edition_of_fn(id));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
     let (mut asref, mut asmut): (Vec<String>, Vec<String>) = (vec![], vec![]);

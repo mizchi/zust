@@ -3336,6 +3336,9 @@ impl Session {
             }
             if deferred_trait_import_key.is_some() || !prog.trait_import_scopes.is_empty() {
                 prog.trait_import_hoists.clone_from(&marks);
+                if prog.has_scoped_scalar_methods() {
+                    prog.trait_import_item_cols.clone_from(&item_cols);
+                }
             }
         }
         prog.disambiguate_numeric_from = disambiguate_numeric_from;
@@ -3386,7 +3389,7 @@ impl Session {
         if scoped_methods {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
-        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || scoped_methods || !prog.os_string_ext_scopes.is_empty() {
+        if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || scoped_methods || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)

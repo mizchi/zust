@@ -1216,6 +1216,8 @@ pub struct Program {
     pub trait_import_scopes: Vec<crate::lexer::TraitScope>,
     deferred_trait_imports: Option<Arc<DeferredTraitImports>>,
     pub trait_import_hoists: Vec<(usize, usize)>,
+    /// The first columns of the items, for trait_import_origin.
+    pub trait_import_item_cols: Vec<u32>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
@@ -3260,6 +3262,7 @@ impl Program {
             trait_import_scopes: vec![],
             deferred_trait_imports: None,
             trait_import_hoists: vec![],
+            trait_import_item_cols: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
             pin_trait_scopes: Default::default(),
@@ -8883,6 +8886,10 @@ impl Program {
         loop {
             for adjustment in [None, Some(false), Some(true)] {
                 let actual = adjustment.map_or(current, |mutable| Ty::Ref(mutable, intern(current)));
+                // (a std prelude trait's method taken at this try (`x.into()` by value): the ordinary lookup's)
+                if self.std_trait_at(actual, method) {
+                    return Ok(None);
+                }
                 let mut found = None;
                 for (name, autoref) in traits {
                     if !visible.contains(name) {
@@ -8897,18 +8904,32 @@ impl Program {
                         if found.is_some() {
                             return Err(());
                         }
-                        found = Some((id, autoref));
+                        found = Some((id, name));
                     }
                 }
-                if let Some((id, autoref)) = found {
-                    // The ordinary lowering implements two-phase borrowing for a mutable method receiver.
-                    return Ok((autoref != &Some(true)).then_some(PrimPick::Fn(id, derefs, adjustment)));
+                if let Some((id, name)) = found {
+                    // (a generic trait's impls are chosen by the arguments and the expected result: the ordinary lookup's)
+                    if self.trait_params.contains_key(name) {
+                        return Ok(None);
+                    }
+                    // (a `&mut self` method too: its lowering, ref_impl_call, makes the `&mut` autoref)
+                    return Ok(Some(PrimPick::Fn(id, derefs, adjustment)));
                 }
             }
             let Ty::Ref(_, inner) = current else { return Ok(None) };
             current = *inner;
             derefs += 1;
         }
+    }
+
+    /// The source origin (line base, first column) of fn id's item, for inference outside its compilation.
+    pub fn trait_import_origin(&self, id: u32) -> Option<(u32, u32)> {
+        if !self.has_scoped_scalar_methods() {
+            return None;
+        }
+        let item = self.item_of.get(id as usize).copied().flatten()? as usize;
+        let line = *self.item_lines.get(item)?;
+        Some((line.checked_sub(1)?, self.trait_import_item_cols.get(item).copied().unwrap_or_default()))
     }
 
     pub fn trait_import_position(&self, line: u32, column: u32) -> (u32, u32) {

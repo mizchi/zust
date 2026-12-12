@@ -1937,7 +1937,10 @@ impl Cx<'_> {
             let position = self.prog.trait_import_position(line, column.saturating_sub(1));
             match self.prog.scoped_scalar_method(receiver, method, position) {
                 Ok(Some(crate::program::PrimPick::Fn(id, derefs, autoref))) => {
-                    return self.ref_impl_call(recv, id, derefs, autoref, gargs, margs, expected, msp);
+                    // (the receiver's and the result's trees for the region check, as the ordinary primitive call's)
+                    let r = self.ref_impl_call_at(recv, id, (derefs, autoref), gargs, margs, expected, msp, true);
+                    self.rg_took_call(e);
+                    return r;
                 }
                 Err(()) => return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")),
                 _ => {}
@@ -12784,6 +12787,12 @@ impl Cx<'_> {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn ref_impl_call(&mut self, recv: &Expr, f: u32, derefs: usize, autoref: Option<bool>, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, msp: crate::parse::Span) -> R<V> {
+        self.ref_impl_call_at(recv, f, (derefs, autoref), gargs, margs, expected, msp, false)
+    }
+
+    /// ref_impl_call, with the passed receiver's tree for the region check (rg_prim_recv) when `regions`
+    #[allow(clippy::too_many_arguments)]
+    fn ref_impl_call_at(&mut self, recv: &Expr, f: u32, (derefs, autoref): (usize, Option<bool>), gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, msp: crate::parse::Span, regions: bool) -> R<V> {
         self.check_unsafe_call(f, msp.start)?;
         if self.prog.tdb.hr_where {
             self.method_hr_where(f, recv, msp.at);
@@ -12814,10 +12823,12 @@ impl Cx<'_> {
             _ if derefs == 0 => None,
             _ => Some(d),
         };
+        let mut passed = recv;
         let (v, vt) = match r {
             None => self.expr(recv, None)?,
             Some(r) => {
                 let r: &Expr = self.keep_expr(r);
+                passed = r;
                 // (the types of the new nodes, outermost first, and of the receiver's copy, for what looks them up)
                 let mut n = r;
                 for ty in tys.iter().rev() {
@@ -12842,6 +12853,9 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         }
         let Some(v) = v else { return Ok((None, Ty::Never)) };
+        if regions {
+            self.rg_prim_recv(passed, recv, 0);
+        }
         let args: Vec<&Expr> = margs.iter().collect();
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
         self.keep_overload.set(Some(f));
