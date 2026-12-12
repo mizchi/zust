@@ -1267,6 +1267,9 @@ pub struct Program {
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The blanket extension traits a trait object receiver may use, by their own names, and their item scopes
+    /// (lexer::trait_name_block_scopes) per 63 of them
+    dyn_blanket_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<Vec<(u32, u32, u64)>>)>,
     /// The same of the traits a `()` receiver's method call may use (unit_traits), for unit_trait_hidden
     pub unit_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// When the program implements a trait for `()`: the traits declared at the top level of its root
@@ -2935,6 +2938,44 @@ impl Program {
         self.hidden_traits(&self.ref_trait_scopes, names, std::iter::once(tr)) != 0
     }
 
+    /// Whether the item being compiled surely lacks a blanket extension trait for a dynamic receiver: by the lexical
+    /// scope of the item (lexer::trait_name_block_scopes: a sibling fn's `use` does not count), and with no cap on the
+    /// number of such traits (each 63 names have their own scopes)
+    pub fn dyn_blanket_trait_hidden(&self, tr: &str) -> bool {
+        if self.own_src.is_empty() {
+            return false;
+        }
+        let Some(line) = SCOPE_ITEM.with(|c| c.get()).and_then(|ii| self.item_lines.get(ii as usize).copied()) else { return false };
+        if line == 0 || line > self.own_last_line {
+            return false;
+        }
+        let (names, chunks) = self.dyn_blanket_trait_scopes.get_or_init(|| {
+            let mut out: Vec<_> = self.blanket.values().chain(self.blanket_all.values().flatten())
+                .filter_map(|&id| {
+                    let sig = &self.sigs[id as usize];
+                    if !matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(_)))) {
+                        return None;
+                    }
+                    sig.trait_of.as_deref().or(sig.impl_trait.as_deref()).map(trait_short_name)
+                })
+                .map(str::to_string)
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            let tokens = if out.is_empty() { vec![] } else { crate::lexer::tokenize(self.own_src.as_bytes()) };
+            let chunks = out.chunks(63).map(|chunk| {
+                let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                crate::lexer::trait_name_block_scopes(&self.own_src, Some(&tokens), &refs)
+            }).collect();
+            (out, chunks)
+        });
+        let Some(at) = names.iter().position(|name| name == trait_short_name(tr)) else { return false };
+        let Some(&(_, _, bits)) = chunks[at / 63].iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
+            return false;
+        };
+        bits & 1 << 63 == 0 && bits & 1 << (at % 63) == 0
+    }
+
     /// The traits of the program (not the prelude's, which every module has in scope: `impl IntoIterator for S` beside
     /// `S::into_iter(&self)`), by their own names, whose impl gives a type a method taking `self` beside an inherent
     /// method of the name taking `self` (`impl Pow<u8> for BigUint`'s `pow` beside `BigUint::pow(&self, u32)`)
@@ -3420,6 +3461,7 @@ impl Program {
             method_trait_scopes: Default::default(),
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
+            dyn_blanket_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
             unit_traits: vec![],
             item_lines: vec![],

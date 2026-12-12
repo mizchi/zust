@@ -103,6 +103,8 @@ pub struct Clause {
     /// the regions of the impl's head, where it names some (Summary::impl_head): a goal that selects the impl
     /// relates its own to them (regionck's trait obligations)
     pub head: Option<Box<crate::types::RHeadSyn>>,
+    /// bit i when the impl's parameter i is declared `?Sized` (the rest are implicitly Sized)
+    pub maybe_unsized: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -683,7 +685,10 @@ impl TraitDb {
             }
             let loose = exact && std_eqs;
             let exact = exact && !std_eqs;
-            db.clauses.entry(tr).or_default().push(Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose, where_ok: s.where_types.is_empty(), assocs, alias, head });
+            let maybe_unsized = gn.iter().take(64).enumerate()
+                .filter(|(_, g)| s.adt_unsized.iter().any(|u| u == *g))
+                .fold(0u64, |bits, (i, _)| bits | 1 << i);
+            db.clauses.entry(tr).or_default().push(Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose, where_ok: s.where_types.is_empty(), assocs, alias, head, maybe_unsized });
         }
         db.close_lt_traits();
         db

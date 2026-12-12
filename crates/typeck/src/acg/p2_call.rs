@@ -1839,7 +1839,8 @@ impl Cx<'_> {
         // (a method of what a prelude `Pin<&mut &[u8]>` points at, which is no struct: `self.len()` of `self: Pin<&mut
         //  &[u8]>` (tokio's `impl AsyncRead for &[u8]`), called on `*self`, the `&[u8]`. Not Pin's own, nor a method
         //  that takes the pin, `self: Pin<&mut Self>`)
-        if let Some(Ty::Struct(sid)) = self.peek(recv) {
+        let receiver_type = self.peek(recv);
+        if let Some(Ty::Struct(sid)) = receiver_type {
             let base = self.prog.base_of(sid);
             let pin = self.prog.structs[base as usize].name == "Pin" && self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
             if pin && method == "poll" && self.user_code && self.prog.deny_future_prelude_collision
@@ -2053,6 +2054,14 @@ impl Cx<'_> {
                 Ok(None) => {}
                 Err(e) => return Err(self.at(msp.at, e)),
             }
+        }
+        if self.user_code
+            && let Some(receiver @ (Ty::Dyn(_) | Ty::Ref(..) | Ty::Box(_))) = receiver_type
+            && let Some(object) = dyn_pointer_target(receiver)
+            && let Some(&first) = self.prog.blanket.get(method)
+            && let Some((id, derefs, autoref)) = self.dyn_blanket_receiver(receiver, object, method, first, msp.at)?
+        {
+            return self.ref_impl_call(recv, id, derefs, autoref, gargs, margs, expected, msp);
         }
         if method == "fmt" && margs.len() == 1 && gargs.is_empty() {
             if let Some(r) = self.fmt_method(recv, &margs[0], expected, msp.at)? {
@@ -12880,6 +12889,82 @@ impl Cx<'_> {
         self.prog.ref_impl_fn(cs, method, st)
     }
 
+    /// Probe a blanket extension on a trait object or one of the sized pointers to it.
+    /// Calls with a vtable slot or a method declared for the object use the dynamic dispatch path.
+    #[cold]
+    fn dyn_blanket_receiver(&self, mut receiver: Ty, text: &str, method: &str, first: u32, pos: Sp) -> R<Option<(u32, usize, Option<bool>)>> {
+        let prog = self.prog;
+        let first_trait = crate::types::dyn_autos(text).0.split(['<', '(']).next().unwrap_or("").trim();
+        let named = self.explicit_trait.as_ref().filter(|(name, _)| name == method).map(|(_, tr)| tr.as_str());
+        let matching = |id: u32| {
+            let sig = &prog.sigs[id as usize];
+            sig.has_self && prog.names[id as usize].rsplit("::").next() == Some(method)
+                && named.is_none_or(|tr| sig.trait_of.as_deref() == Some(tr))
+        };
+        let short = first_trait.rsplit("::").next().unwrap_or(first_trait);
+        if prog.dyn_methods(first_trait).into_iter().any(matching)
+            || prog.index.contains_key(&format!("__dyn_{short}::{method}"))
+            || prog.boxed_dyn_iterator_method(receiver, method).is_some()
+            || prog.dyn_impl_traits(text).into_iter().any(|tr| {
+                prog.traits.get(tr).is_some_and(|ids| ids.iter().copied().any(matching))
+            })
+        {
+            return Ok(None);
+        }
+        let candidates = prog.blanket_all.get(method).map_or(std::slice::from_ref(&first), Vec::as_slice);
+        let visible = self.traits_in_scope();
+        let mut derefs = 0;
+        loop {
+            let mut best = None;
+            let mut rank = 3;
+            let mut ambiguous = false;
+            for &id in candidates {
+                let sig = &prog.sigs[id as usize];
+                let Some(Ty::Ref(mutable, Ty::Param(_))) = sig.params.first() else { continue };
+                let Some(owner) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { continue };
+                let tr = owner.split('<').next().unwrap_or(owner).trim();
+                if !named.map_or_else(
+                    || prog.associated_trait_in_scope(tr)
+                        && !prog.dyn_blanket_trait_hidden(tr)
+                        && visible.is_none_or(|scope| scope.iter().any(|name| name == tr)
+                            || !prog.trait_scopes.iter().any(|(_, _, names)| names.iter().any(|name| name == tr))),
+                    |name| tr == name,
+                ) {
+                    continue;
+                }
+                // (the impl's parameter is implicitly Sized unless declared `?Sized`: `impl<T> Ext for T` is not
+                //  `dyn Base`'s, only the pointer's, by autoref)
+                let applies = |ty: Ty| {
+                    prog.tdb.select_by_self(prog, ty, tr).is_some_and(|(clause, _)| match clause.self_ty {
+                        Some(Ty::Param(k)) => !ty.is_unsized() || (k < 64 && clause.maybe_unsized & 1 << k != 0),
+                        _ => false,
+                    }) && prog.impl_bounds_hold(id, ty)
+                };
+                let (step, autoref) = match receiver {
+                    Ty::Ref(by_mut, inner) if by_mut == *mutable && applies(*inner) => (0, None),
+                    _ if applies(receiver) => (1 + u8::from(*mutable), Some(*mutable)),
+                    _ => continue,
+                };
+                if step < rank {
+                    best = Some((id, derefs, autoref));
+                    rank = step;
+                    ambiguous = false;
+                } else if step == rank {
+                    ambiguous = true;
+                }
+            }
+            if ambiguous {
+                return err(pos, "multiple applicable items in scope (E0034)");
+            }
+            if best.is_some() {
+                return Ok(best);
+            }
+            let (Ty::Ref(_, inner) | Ty::Box(inner)) = receiver else { return Ok(None) };
+            receiver = *inner;
+            derefs += 1;
+        }
+    }
+
     /// #144: the method of an impl for references to a type parameter (`impl<T: B> Tr for &T`, Program::ref_dispatch)
     /// that rustc's probe takes for `recv.m(..)`: (the fn: the impl's, or the trait's default it leaves out; the derefs
     /// of the receiver; the autoref then taken, `&mut` or `&`). None where the probe takes another method, which the
@@ -13012,7 +13097,7 @@ impl Cx<'_> {
         let mut tys = vec![];
         for _ in 0..derefs {
             t = match t {
-                Some(Ty::Ref(_, i)) => Some(*i),
+                Some(Ty::Ref(_, i) | Ty::Box(i)) => Some(*i),
                 _ => None,
             };
             d = Expr::Unary("*".into(), Box::new(paren(d)), Default::default());
@@ -14037,6 +14122,16 @@ pub(crate) fn is_int_lit(e: &Expr) -> bool {
         Expr::Lit(t, _) => t.starts_with(|c: char| c.is_ascii_digit()) && !t.contains('.') && !t.contains(['i', 'u']) && !t.contains('e'),
         Expr::Unary(op, x, _) => op == "-" && is_int_lit(x),
         _ => false,
+    }
+}
+
+fn dyn_pointer_target(mut ty: Ty) -> Option<&'static str> {
+    while let Ty::Ref(_, pointee) | Ty::Box(pointee) = ty {
+        ty = *pointee;
+    }
+    match ty {
+        Ty::Dyn(text) => Some(text),
+        _ => None,
     }
 }
 

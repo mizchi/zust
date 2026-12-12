@@ -6376,6 +6376,18 @@ fn trait_import_scopes(
 /// errs towards in scope (rustc's import resolution is not followed), so a trait whose bit is clear surely is not:
 /// `x.wrapping_sub(1)` of `x: &u64` in a module that never names a dependency's `WrappingSub` is u64's own method
 pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
+    trait_name_scopes_with(src, tokens, names, false)
+}
+
+/// trait_name_scopes, with the names written inside an item's braces at a module's top level (a fn body's `use`)
+/// kept to that item: a scope from the line after the module-level token before the item to its closing brace,
+/// with the module's bits too. `fn other() { use m::Ext; }` brings Ext into no sibling fn. An item that starts on
+/// the line another ends, and a macro's braces (`m! { .. }`, `macro_rules! m { .. }`), keep the module's
+pub fn trait_name_block_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
+    trait_name_scopes_with(src, tokens, names, true)
+}
+
+fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], blocks: bool) -> Vec<(u32, u32, u64)> {
     let s = src.as_bytes();
     let own;
     let toks = match tokens {
@@ -6401,16 +6413,31 @@ pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names
     }
     // (the open modules: scope, brace depth inside it)
     let mut stack: Vec<(usize, i32)> = vec![];
+    // (blocks: the open item's braces at a module's top level, its scope and brace depth inside it; the module scope
+    // of each; the line where the item before ended (`;`, `}`, a module's `{`) and the line of the next token after it)
+    let mut block: Option<(usize, i32)> = None;
+    let mut parents: Vec<(usize, usize)> = vec![];
+    let mut boundary = 0u32;
+    let mut item_line: Option<u32> = None;
+    let mut nest = 0i32;
     let mut depth = 0i32;
     let mut k = 0;
     while k < toks.len() {
-        let scope = stack.last().map_or(0, |&(sc, _)| sc);
+        let module = stack.last().map_or(0, |&(sc, _)| sc);
+        let scope = block.map_or(module, |(sc, _)| sc);
+        let module_depth = stack.last().map_or(0, |&(_, d)| d);
+        let top = blocks && block.is_none() && depth == module_depth;
+        if top {
+            item_line.get_or_insert_with(|| line_of(k));
+        }
         if toks[k].0 == 0 {
             let t = text(k);
-            if t == b"mod" && toks.get(k + 1).is_some_and(|x| x.0 == 0) && is_sym(k + 2, b'{') {
+            if block.is_none() && t == b"mod" && toks.get(k + 1).is_some_and(|x| x.0 == 0) && is_sym(k + 2, b'{') {
                 out.push((line_of(k + 2), u32::MAX, 0));
                 depth += 1;
                 stack.push((out.len() - 1, depth));
+                boundary = line_of(k + 2);
+                item_line = None;
                 k += 3;
                 continue;
             }
@@ -6435,16 +6462,48 @@ pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names
             }
         } else if is_sym(k, b'{') {
             depth += 1;
+            // (a macro's braces, what it expands to may be at the module's top level; an item that starts on the
+            // line another ends, which a line cannot tell apart from it)
+            let macro_body = k > 0 && (is_sym(k - 1, b'!') || (k > 1 && is_sym(k - 2, b'!')));
+            if top && nest == 0 && !macro_body && item_line.is_some_and(|line| line > boundary) {
+                out.push((boundary + 1, u32::MAX, 0));
+                parents.push((out.len() - 1, module));
+                block = Some((out.len() - 1, depth));
+            }
         } else if is_sym(k, b'}') {
-            if let Some(&(sc, d)) = stack.last()
+            if let Some((sc, d)) = block
+                && d == depth
+            {
+                out[sc].1 = line_of(k);
+                block = None;
+            } else if block.is_none()
+                && let Some(&(sc, d)) = stack.last()
                 && d == depth
             {
                 out[sc].1 = line_of(k);
                 stack.pop();
             }
             depth -= 1;
+            if blocks && block.is_none() && depth == stack.last().map_or(0, |&(_, d)| d) {
+                boundary = line_of(k);
+                item_line = None;
+                nest = 0;
+            }
+        } else if top {
+            if is_sym(k, b'(') || is_sym(k, b'[') {
+                nest += 1;
+            } else if is_sym(k, b')') || is_sym(k, b']') {
+                nest -= 1;
+            } else if is_sym(k, b';') && nest == 0 {
+                boundary = line_of(k);
+                item_line = None;
+            }
         }
         k += 1;
+    }
+    // (an item's scope has its module's traits too)
+    for (sc, parent) in parents {
+        out[sc].2 |= out[parent].2;
     }
     out
 }
