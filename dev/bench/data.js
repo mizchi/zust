@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797083189394,
+  "lastUpdate": 1797083198314,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -461655,6 +461655,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/33101b05d93769378e189e11b0abd76d15951f02"
         },
         "date": 1797081721489,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2184,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1673,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6439,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e1c5e0edc0aeae7fe1940bc776af7f51f2b88ea5",
+          "message": "Expand environment macros emitted by early derive expansion (#1884)",
+          "timestamp": "2026-12-12T22:29:55+09:00",
+          "tree_id": "6674f694d0c732af1a2a65159361199f76ac8226",
+          "url": "https://github.com/mizchi/zust/commit/e1c5e0edc0aeae7fe1940bc776af7f51f2b88ea5"
+        },
+        "date": 1797083196906,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
