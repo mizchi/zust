@@ -1864,6 +1864,7 @@ compile-fail	coherence/coherence-inherited-subtyping.rs
 check-pass	coherence/coherence-multidispatch-tuple.rs
 compile-fail	coherence/coherence-no-direct-lifetime-dispatch.rs
 compile-fail	coherence/coherence-overlap-all-t-and-tuple.rs
+compile-fail	coherence/coherence-overlap-downstream-fundamental.rs
 compile-fail	coherence/coherence-overlap-downstream-inherent.rs
 compile-fail	coherence/coherence-overlap-downstream.rs
 compile-fail	coherence/coherence-overlap-issue-23516-inherent.rs
