@@ -121,9 +121,11 @@ impl Program {
             let Some(self_ty) = method.self_ty else { continue };
             let mut trait_args = Vec::new();
             if !implementation_header.impl_trait_args.is_empty() {
-                let names: Vec<_> = impl_params.iter().map(|(name, _)| name.as_str()).collect();
+                let impl_param = |name: &str| {
+                    impl_params.iter().position(|(param, _)| param == name).map(|i| Ty::Param(i as u8))
+                };
                 let Ok(args) = implementation_header.impl_trait_args.iter().map(|ty| {
-                    self.resolve_g(ty, &names).map(|arg| signature_const_arg(arg, impl_params))
+                    self.resolve_with(ty, &impl_param).map(|arg| signature_const_arg(arg, impl_params))
                 }).collect::<R<Vec<_>>>() else { continue };
                 trait_args = args;
             }
@@ -198,7 +200,9 @@ impl Program {
                 if self.base_of(a) != self.base_of(b) { return true; }
                 // In ADT arguments, const parameters may be stored as parameter indices
                 // or as symbolic lengths. Ordinary type parameters remain distinct.
-                da.args.iter().zip(&db.args).any(|(&a, &b)| differs(signature_const_arg(a, generics), signature_const_arg(b, generics)))
+                da.args.iter().zip(&db.args).any(|(&a, &b)| {
+                    a != b && differs(signature_const_arg(a, generics), signature_const_arg(b, generics))
+                })
             }
             (Ty::Ref(am, a), Ty::Ref(bm, b)) | (Ty::Ptr(am, a), Ty::Ptr(bm, b)) => am != bm || differs(*a, *b),
             (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => differs(*a, *b),
