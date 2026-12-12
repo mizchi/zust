@@ -3863,8 +3863,8 @@ impl Program {
                 p.impld_traits.insert(tr.split('<').next().unwrap_or(tr).trim().to_string());
             }
         }
-        // A projection keeps the trait arguments when they bind an impl parameter absent from Self.
-        // That parameter can determine the associated type or be needed to prove the impl's bounds.
+        // A projection keeps the trait arguments when an impl parameter absent
+        // from Self determines the associated type or has a trait bound to prove.
         for (ii, sm) in sums.iter().enumerate().take(user.min(sums.len())) {
             if sm.assocs.is_empty() {
                 continue;
@@ -3872,9 +3872,11 @@ impl Program {
             let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { continue };
             let hd = &sums[h as usize];
             let Some(tr) = hd.impl_trait.as_deref().filter(|_| !hd.impl_trait_args.is_empty()) else { continue };
-            if hd.impl_generics.iter().any(|(name, _)| {
+            if hd.impl_generics.iter().any(|(name, bounds)| {
                 hd.impl_trait_args.iter().any(|arg| syn_names(arg, name))
                     && !hd.impl_self_ty.as_ref().is_some_and(|ty| syn_names(ty, name))
+                    && (bounds.iter().any(|bound| !bound.starts_with(['\'', '?']) && !bound.starts_with(crate::types::CONST_GENERIC))
+                        || sm.assocs.iter().any(|assoc| assoc.generics.contains(name) && syn_names(&assoc.value, name)))
             }) {
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
                 p.targ_traits.insert(tr.rsplit("::").next().unwrap_or(tr).to_string());
