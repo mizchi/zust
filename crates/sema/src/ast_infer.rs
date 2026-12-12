@@ -6,7 +6,7 @@
 use crate::ast_closure;
 use crate::parse::{Block, Expr, GArg, Pat, Path, Stmt, Ty as PTy};
 use crate::program::{FnSig, PPath, Program, TyEnv};
-use crate::solver::{Shape, Solver};
+use crate::solver::{DeferredOpaque, Shape, Solver};
 use crate::types::{Ty, TySyn, VariantKind, intern, intern_fn, FnTy};
 
 /// 注釈なし let と、値を作る式の型 (ノードのアドレス → 型)
@@ -817,6 +817,9 @@ fn infer_block(
     s.finish_cow_collects();
     s.finish_collects();
     s.finish_assocs();
+    if s.deferred_opaque.is_some() {
+        s.finish_deferred_opaque();
+    }
     s.finish_int_into_conversions();
     s.finish_adt_into_conversions();
     s.finish_result_overloads();
@@ -1512,8 +1515,8 @@ impl Inf<'_> {
         }
         let r = self.known_g(ret, &mut pv);
         self.record_path_result(id, r);
-        if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 && prog.opaque_generic.contains_key(&id) {
-            self.pending_opaque.push((id, pv.clone(), r));
+        if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 {
+            self.queue_opaque_call(id, r, &mut pv);
         }
         if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
             self.bound_hints.push((id, pv.clone()));
@@ -2530,6 +2533,74 @@ impl Inf<'_> {
     }
 
     #[cold]
+    fn remember_opaque_bound(&mut self, expr: &Expr, id: u32, result: u32, mut factory_args: Vec<Option<u32>>) {
+        let Expr::Call(callee, _) = expr else { return };
+        let Expr::Path(None, _) = callee.as_ref() else { return };
+        let Some((trait_name, arguments)) = self.single_opaque_bound(id) else { return };
+        let prog = self.prog;
+        if arguments.is_empty() || prog.trait_ngen.get(&trait_name) != Some(&(arguments.len() + 1)) {
+            return;
+        }
+        let names: Vec<_> = prog.sigs[id as usize].generics.iter().map(|(name, _)| name.as_str()).collect();
+        let Some(arguments) = arguments.iter().map(|arg| prog.resolve_g(arg, &names).ok()).collect::<Option<Vec<_>>>() else { return };
+        let trait_args = arguments.into_iter().map(|ty| self.known_g(ty, &mut factory_args)).collect();
+        self.deferred_opaque.get_or_insert_with(|| Box::new(Vec::new())).push(DeferredOpaque {
+            site: callee.as_ref() as *const Expr as usize,
+            callee: id, result, factory_args, trait_name, trait_args,
+        });
+    }
+
+    #[cold]
+    fn finish_deferred_opaque(&mut self) {
+        let Some(mut pending) = self.deferred_opaque.take() else { return };
+        loop {
+            let before = pending.len();
+            pending.retain(|call| {
+                let Some(ty) = self.opaque_call_return(call.callee, &call.factory_args) else { return true };
+                let inferred = call.factory_args.iter().map(|&var| var.and_then(|var| self.resolve(var))).collect();
+                self.record_opaque_call_types(OpaqueCallTypes {
+                    site: call.site, callee: call.callee, arguments: inferred,
+                });
+                let concrete = self.known(ty);
+                self.unify(call.result, concrete);
+                false
+            });
+            if pending.is_empty() || pending.len() == before {
+                break;
+            }
+            self.finish_assocs();
+        }
+    }
+
+    fn record_opaque_call_types(&mut self, call: OpaqueCallTypes) {
+        self.opaque_call_types.get_or_insert_with(|| Box::new(Vec::new())).push(call);
+    }
+
+    #[cold]
+    fn deferred_opaque_method(&mut self, receiver: u32, name: &str, args: &[Expr], expected: Option<u32>) -> Option<u32> {
+        let prog = self.prog;
+        let witness = self.opaque_witness(receiver)?;
+        let trait_name = witness.trait_name.clone();
+        let trait_args = witness.trait_args.clone();
+        if self.named_trait.as_ref().is_some_and(|(method, owner)| method == name && *owner != trait_name) {
+            return None;
+        }
+        let mut methods = prog.traits.get(&trait_name)?.iter().copied().filter(|&id| {
+            let sig = &prog.sigs[id as usize];
+            sig.has_self && sig.params.len() == args.len() + 1
+                && prog.names[id as usize].rsplit("::").next() == Some(name)
+        });
+        let (Some(id), None) = (methods.next(), methods.next()) else { return None };
+        let vars = std::iter::once(Some(receiver)).chain(trait_args.into_iter().map(Some)).collect();
+        let args = args.iter().map(|arg| self.expr(arg)).collect();
+        let result = self.apply_with(Some(id), args, 1, None, vars);
+        if let Some(expected) = expected {
+            self.unify(result, expected);
+        }
+        Some(result)
+    }
+
+    #[cold]
     fn opaque_bound_call(&mut self, callee: &Expr, id: u32, args: &[Expr], written: &[GArg], tr: &str, expected: &[Ty]) -> Option<u32> {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
@@ -2571,7 +2642,7 @@ impl Inf<'_> {
             self.expr(arg)
         }).collect();
         let pre = types.iter().map(|ty| ty.map(|ty| self.known(ty))).collect();
-        self.opaque_call_types.get_or_insert_with(|| Box::new(Vec::new())).push(OpaqueCallTypes {
+        self.record_opaque_call_types(OpaqueCallTypes {
             site: callee as *const Expr as usize, callee: id, arguments: types,
         });
         Some(self.apply_with(Some(id), arguments, 0, None, pre))
@@ -2783,6 +2854,8 @@ impl Inf<'_> {
                 if let Some(ty) = self.opaque_call_return(id, &args) {
                     let concrete = self.known(ty);
                     self.unify(result, concrete);
+                } else if result == v {
+                    self.remember_opaque_bound(e, id, result, args);
                 }
             }
         }
@@ -6080,6 +6153,11 @@ impl Inf<'_> {
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
         let mut rv = self.deref_expr(r);
+        if tf.is_empty() && self.deferred_opaque.is_some()
+            && let Some(result) = self.deferred_opaque_method(rv, n, args, expected)
+        {
+            return result;
+        }
         let mut root = self.find(rv);
         // (a `&mut dyn Iterator` receiver is the reference itself, not the object auto_deref reaches: `objs.peekable()`'s
         // Self, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I` (cc))
