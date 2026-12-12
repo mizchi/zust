@@ -4558,7 +4558,7 @@ impl Cx<'_> {
         if written.is_some() {
             self.adt_targs = written;
         }
-        let r = self.adt_value(sid, None, &args, expected, SP)?;
+        let r = self.adt_value(sid, None, &args, expected, SP, None)?;
         // (a generic union's instance: its fields are `Copy` or `ManuallyDrop`, as the definition's bounds require
         // (`union U<T: Copy> { a: T }` with `U { a: Rc::new(0u32) }`, E0277))
         if let (true, Ty::Struct(inst)) = (union, r.1) {
@@ -8064,7 +8064,7 @@ impl Cx<'_> {
             if left == right {
                 return self.variant_value(sid, left, &args, expected);
             }
-            let result = self.adt_value(sid, Some(left), &args, expected, SP)?;
+            let result = self.adt_value(sid, Some(left), &args, expected, SP, None)?;
             if let (Some(value), ty) = result {
                 self.rg_variants(ty, &[left, right], &args);
                 let tag = clif_ty(tag).unwrap();
@@ -9150,7 +9150,7 @@ impl Cx<'_> {
                         self.adt_targs = Some(ts);
                     }
                     let args: Vec<(usize, &Expr)> = cargs.iter().enumerate().collect();
-                    let r = self.adt_value(sid, None, &args, expected, SP);
+                    let r = self.adt_value(sid, None, &args, expected, SP, None);
                     if let Ok((_, t)) = &r {
                         self.rg_ctor(c, *t, &args);
                         self.rg_written_ctor(c, p);

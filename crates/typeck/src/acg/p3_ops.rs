@@ -2005,7 +2005,7 @@ impl Cx<'_> {
                 self.prog.cow_variant_from_arg(sid, vi, expected, ty, infer_sized)
             })
             .unwrap_or(sid);
-        let r = self.adt_value(sid, Some(vi), args, expected, SP);
+        let r = self.adt_value(sid, Some(vi), args, expected, SP, None);
         if let Ok((_, t)) = &r {
             self.rg_variant(*t, vi, args);
         }
@@ -2014,7 +2014,10 @@ impl Cx<'_> {
 
     /// Builds a struct (vi = None) / enum variant (vi = Some) value in a temporary. args is (field index,
     /// expression). A generic definition gets its instance from the expected type, then from the argument types
-    pub(crate) fn adt_value(&mut self, base: u32, vi: Option<usize>, args: &[(usize, &Expr)], expected: Option<Ty>, span: Sp) -> R<V> {
+    pub(crate) fn adt_value(
+        &mut self, base: u32, vi: Option<usize>, args: &[(usize, &Expr)], expected: Option<Ty>, span: Sp,
+        mut field_sources: Option<&mut Vec<Vec<borrowck::Src>>>,
+    ) -> R<V> {
         if !self.rg.on && !self.prog.adt_regions.is_empty() {
             self.rg_adt_on(self.prog.base_of(base));
         }
@@ -2121,8 +2124,14 @@ impl Cx<'_> {
                     self.bk.hint_ann_next = Some(ft);
                 }
             }
+            if field_sources.is_some() {
+                self.bk_frame();
+            }
             let (v, vt) = self.expr(e, exp)?;
             if vt == Ty::Never {
+                if field_sources.is_some() {
+                    self.bk_frame_end();
+                }
                 return Ok((None, Ty::Never));
             }
             if let Some(hint) = &mut hint_sol {
@@ -2132,6 +2141,9 @@ impl Cx<'_> {
             // the value holds the loan (`S { f: x }` with `f: &i32`, then `*x = 1` while it lives, E0506))
             if let (Some(w @ Ty::Ref(..)), false) = (exp, moved) {
                 self.bk_reborrow_let(e, w);
+            }
+            if let Some(sources) = field_sources.as_mut() {
+                sources.push(self.bk_frame_end());
             }
             if inst.is_none() {
                 self.prog.match_ty(gen_fields[fi].1, vt, &mut sol);
@@ -2841,7 +2853,12 @@ impl Cx<'_> {
         let Expr::Tuple(elems) = e else { unreachable!() };
         let base = self.prog.tuple_base(elems.len());
         let args: Vec<(usize, &Expr)> = elems.iter().enumerate().collect();
-        self.adt_value(base, None, &args, expected, SP)
+        let mut sources = (self.bk.tuple_scrutinee == e as *const Expr as usize).then(Vec::new);
+        let result = self.adt_value(base, None, &args, expected, SP, sources.as_mut());
+        if sources.is_some() {
+            self.bk.scrut_fields = sources;
+        }
+        result
     }
 
     pub(crate) fn array_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
