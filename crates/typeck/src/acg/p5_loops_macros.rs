@@ -3998,6 +3998,13 @@ impl Cx<'_> {
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
+        let expected = expected.or_else(|| {
+            if !self.prog.sigs[id as usize].is_generic() {
+                return None;
+            }
+            self.lets.get(&(e as *const Expr as usize)).copied()
+                .filter(|&ty| matches!(ty, Ty::Fn(_)) && !self.prog.has_param(ty))
+        });
         self.fn_value_with_owner(e, id, expected, None)
     }
 

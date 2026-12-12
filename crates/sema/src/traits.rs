@@ -1891,6 +1891,24 @@ impl TraitDb {
         !self.callable_signatures.is_empty()
     }
 
+    /// The signature of a unique callable blanket impl whose trait arguments
+    /// are distinct impl parameters. These positions can share inference variables
+    /// with the caller before the trait arguments are fully resolved.
+    pub(crate) fn callable_signature_template(&self, tr: &str, arity: usize) -> Option<(&'static crate::types::FnTy, &[Ty])> {
+        let mut candidates = self.clauses.get(tr)?.iter().filter(|clause| {
+            clause.self_ty.is_none_or(|ty| matches!(ty, Ty::Param(_)))
+                && clause.args.as_ref().is_none_or(|args| args.len() == arity)
+        });
+        let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
+        let args = clause.args.as_deref()?;
+        if !clause.exact || !clause.where_ok || !args.iter().enumerate().all(|(index, arg)| {
+            matches!(arg, Ty::Param(_)) && !args[..index].contains(arg)
+        }) {
+            return None;
+        }
+        Some((*self.callable_signatures.get(&clause.item)?, args))
+    }
+
     /// A closure has the signature required by an applicable blanket impl, if
     /// no other blanket head can match the same trait arguments.
     pub(crate) fn closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Ty> {
