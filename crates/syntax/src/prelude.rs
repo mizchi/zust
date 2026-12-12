@@ -3026,6 +3026,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("NonZero") {
         need.extend(["NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
             "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize"]);
+        if sc.has("try_into") {
+            need.insert("try_from");
+        }
     }
     // The &str split / lines and so on are prelude functions (ones returning an iterator need its parts too)
     for (m, f) in [
