@@ -3679,7 +3679,7 @@ impl Cx<'_> {
                 if method == "map_err" && self.explicit_trait.is_none() && gargs.is_empty() && margs.len() == 1 {
                     return self.result_map_err_receiver_hint(recv, expected);
                 }
-                if !matches!(method, "unwrap" | "unwrap_or_else") {
+                if !matches!(method, "unwrap" | "unwrap_unchecked" | "unwrap_or_else") {
                     return None;
                 }
                 let ty @ Ty::Struct(id) = self.peek(recv)? else { return None };
