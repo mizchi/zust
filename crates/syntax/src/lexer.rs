@@ -8810,9 +8810,9 @@ fn rename_module_collisions_pass(
                 continue;
             }
             // A macro expansion can leave the qualified assertion after the import was resolved.
-            if !leading && call && is_sym(after, b'(')
-                && let [root, module, function] = segs.as_slice()
-                && matches!(root.as_slice(), b"std" | b"core") && module == b"hint" && function == b"assert_unchecked"
+            if let [root, module, function] = segs.as_slice()
+                && function == b"assert_unchecked" && module == b"hint" && matches!(root.as_slice(), b"std" | b"core")
+                && !leading && call && is_sym(after, b'(')
                 && resolve_path(sc, &segs[..1], k, &names, false).is_none()
                 && names.lookup_type(sc, root).is_none_or(|name| name == *root)
                 && !block_imports.iter().any(|(open, close, name, path, owner, ns)| {
