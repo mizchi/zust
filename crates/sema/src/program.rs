@@ -4509,41 +4509,40 @@ impl Program {
                     }
                     continue;
                 }
-                // (an impl's const whose type names the impl's parameters: a hole, typed at each use)
-                // (the impl's const parameter in the type, `[MaybeUninit<T>; N]` (arrayvec): a hole too)
-                let impl_const = |e: &str| match it.kind {
-                    crate::lexer::ItemKind::ImplMember(h) => e
-                        .strip_prefix("cannot find constant `")
-                        .and_then(|r| r.strip_suffix('`'))
-                        .is_some_and(|c| sums[h as usize].impl_generics.iter().any(|g| g.0 == c)),
-                    _ => false,
+                let header = match it.kind {
+                    crate::lexer::ItemKind::ImplMember(h) => Some(&sums[h as usize]),
+                    _ => None,
                 };
-                // (and one whose type names an impl parameter that a const or type of the program also names,
-                // `impl<const N: usize> S<N> { const A: [u8; N] = [0; N]; }` beside `const N: usize = 2;`: the
-                // parameter, not that const)
-                let names_param = || match it.kind {
-                    crate::lexer::ItemKind::ImplMember(h) => {
-                        let ts = format!("{t:?}");
-                        sums[h as usize].impl_generics.iter().any(|g| names_word(&ts, &g.0))
-                    }
-                    _ => false,
+                let gn: Vec<_> = header.into_iter().flat_map(|header| {
+                    header.impl_generics.iter().map(|(name, _)| name.as_str())
+                }).collect();
+                let hole_ok = n.contains("::") && header.is_some() && !format!("{t:?}").contains("Assoc(");
+                let names_param = hole_ok && !gn.is_empty() && {
+                    let syntax = format!("{t:?}");
+                    gn.iter().any(|name| names_word(&syntax, name))
                 };
-                let hole_ok = n.contains("::") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(");
-                p.consts[k].ty = match p.resolve(t) {
-                    // (a projection `C::M` stays an error: its type is not the hole a use could fill)
+                // Resolve the declaration in the impl's scope before validating const
+                // arguments. Its own parameters can shadow constants from the program.
+                let resolved = if names_param { p.resolve_g(t, &gn) } else { p.resolve(t) };
+                let scoped_value_ty = names_param.then(|| resolved.as_ref().ok().copied()).flatten();
+                let impl_const = |error: &str| error.strip_prefix("cannot find constant `")
+                    .and_then(|rest| rest.strip_suffix('`'))
+                    .is_some_and(|name| gn.contains(&name));
+                p.consts[k].ty = match resolved {
+                    // A projection stays an error. Its type is not a hole a use could fill.
                     Err(e) if hole_ok && (e.starts_with("cannot find type") || impl_const(&e)) => Ty::Param(HOLE),
-                    Ok(_) if hole_ok && names_param() => Ty::Param(HOLE),
+                    Ok(_) if names_param => Ty::Param(HOLE),
                     r => r.map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?,
                 };
-                if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
-                    let hs = &sums[h as usize];
-                    let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                if let Some(hs) = header {
                     if matches!(hs.impl_self.as_deref(), Some("__slice" | "__array")) && hs.impl_trait.is_some() {
                         let info = p.const_impl_info(items, sums, ii, hs, &gn);
                         p.const_impls.insert(k as u32, info);
                     }
                     if !gn.is_empty() {
-                        let value_ty = if p.consts[k].ty == Ty::Param(HOLE) { p.resolve_g(t, &gn).ok() } else { None };
+                        let value_ty = if p.consts[k].ty == Ty::Param(HOLE) {
+                            scoped_value_ty.or_else(|| p.resolve_g(t, &gn).ok())
+                        } else { None };
                         let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
                         if (value_ty.is_some() || init_uses_params)
                             && let Some(self_ty) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok())
