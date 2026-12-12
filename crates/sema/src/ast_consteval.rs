@@ -2689,24 +2689,26 @@ fn nested_array_value(prog: &Program, expr: &Expr, ty: Ty, depth: u32) -> R<Expr
     Ok(crate::program::typed_lit(value, Some(kind), crate::parse::expr_pos(expr)))
 }
 
-/// Return a local array's name and its indices, from the outermost dimension to the innermost.
-fn nested_array_indices<'a>(expr: &'a Expr, indices: &mut Vec<&'a Expr>) -> Option<&'a str> {
-    match strip_parens(expr) {
-        Expr::Index(base, index, _) => {
-            let name = nested_array_indices(base, indices)?;
-            indices.push(index);
-            Some(name)
-        }
-        Expr::Path(None, path) if !path.global => ident(path),
-        _ => None,
-    }
-}
-
+/// Return a nested array local and its indices, collecting indices after finding the local.
 fn nested_array_local<'a>(expr: &'a Expr, env: &[(String, CVal)]) -> Option<(usize, Vec<&'a Expr>)> {
+    fn indexed_local<'a>(expr: &'a Expr, env: &[(String, CVal)], indices: &mut Vec<&'a Expr>) -> Option<usize> {
+        match strip_parens(expr) {
+            Expr::Index(base, index, _) => {
+                let slot = indexed_local(base, env, indices)?;
+                indices.push(index);
+                Some(slot)
+            }
+            Expr::Path(None, path) => {
+                let name = ident(path)?;
+                let slot = env.iter().rposition(|(key, _)| key == name)?;
+                matches!(env[slot].1, CVal::NestedArray(..)).then_some(slot)
+            }
+            _ => None,
+        }
+    }
     let mut indices = Vec::new();
-    let name = nested_array_indices(expr, &mut indices)?;
-    let slot = env.iter().rposition(|(key, _)| key == name)?;
-    matches!(env[slot].1, CVal::NestedArray(..)).then_some((slot, indices))
+    let slot = indexed_local(expr, env, &mut indices)?;
+    Some((slot, indices))
 }
 
 /// A tuple of integers as a value of tuple type ty, each field a literal of its field's type: an element of an array of
