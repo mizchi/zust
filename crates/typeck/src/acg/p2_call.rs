@@ -2199,6 +2199,16 @@ impl Cx<'_> {
                 }
             }
         }
+        let owns_box_method = |ty| self.prog.prim_method(ty, method).is_some_and(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            let Some(boxed @ Ty::Box(_)) = sig.self_ty else { return false };
+            sig.has_self && self.prog.refs_agree(boxed, ty, 0) && self.prog.impl_bounds_hold(id, ty)
+        });
+        let borrows_slice_mutably = |element| {
+            Program::slice_mut_self(method) || self.prog.prim_method(Ty::Slice(element), method).is_some_and(|id| {
+                matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, Ty::Slice(_))))
+            })
+        };
         // (`b.m()` with b: `&Box<[T]>` (a `ref` binding of a boxed slice, regex-syntax's `Literal(ref bytes)`): the
         // slice's method through `&**b`, a deref per reference and the Box's)
         if let Some(t0 @ Ty::Ref(..)) = local_ty.or_else(|| self.peek(recv)) {
@@ -2209,8 +2219,8 @@ impl Cx<'_> {
                 n += 1;
             }
             if let Ty::Box(Ty::Slice(el)) = t {
-                if !matches!(method.as_str(), "clone" | "to_owned" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp" | "borrow" | "as_ref" | "as_mut" | "borrow_mut") {
-                    let mutating = all_mut && crate::program::Program::slice_mut_self(method);
+                if !owns_box_method(t) && !matches!(method.as_str(), "clone" | "to_owned" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp" | "borrow" | "as_ref" | "as_mut" | "borrow_mut") {
+                    let mutating = all_mut && borrows_slice_mutably(el);
                     let mut d = (**recv).clone();
                     for _ in 0..=n {
                         d = Expr::Unary("*".into(), Box::new(paren(d)), Default::default());
@@ -2237,7 +2247,7 @@ impl Cx<'_> {
             let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, callee)), vec![(**recv).clone()]));
             return self.expr(call, expected);
         }
-        if let Some(Ty::Box(Ty::Slice(el))) = local_ty.or_else(|| self.peek(recv)) {
+        if let Some(boxed @ Ty::Box(Ty::Slice(el))) = local_ty.or_else(|| self.peek(recv)) {
             // (into a `Box<[T; N]>`: the box itself)
             if method == "try_into" && margs.is_empty() {
                 if let Some(Ty::Struct(rs)) = self.lets.get(&(e as *const Expr as usize)).copied().or(expected) {
@@ -2246,9 +2256,9 @@ impl Cx<'_> {
                     }
                 }
             }
-            let mutating = matches!(method.as_str(), "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right" | "as_mut_ptr" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut");
             // (nor `into`, which takes the box: `From<T> for T` and std's other impls for it)
-            if !matches!(method.as_str(), "clone" | "into_vec" | "into_iter" | "into") {
+            if !owns_box_method(boxed) && !matches!(method.as_str(), "clone" | "into_vec" | "into_iter" | "into") {
+                let mutating = borrows_slice_mutably(el);
                 let r = Expr::Ref(mutating, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default())));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(r)), method.to_string(), gargs.clone(), margs.clone(), msp));
                 // (the new receiver's type, for what looks the method up by it)
