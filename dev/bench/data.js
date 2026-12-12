@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797072518635,
+  "lastUpdate": 1797072526025,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -281284,6 +281284,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 267.621,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "db77428704ec1eec88fb23c79402b6e8ebb87264",
+          "message": "tests/acg: forwarded_callable_trait_arguments compiles under rustc (#1853)\n\nacg_like_rustc compiles each fixture with rustc too, and rustc rejected this\none (E0277): wrap's closure is returned as impl Parser<I, O, E>, whose impl for\nclosures needs I: Input. wrap now has the bound. Output unchanged: 7 10.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T10:28:02Z",
+          "tree_id": "e89798a58c1599214182c1488b6eea7e66ae84d7",
+          "url": "https://github.com/mizchi/zust/commit/db77428704ec1eec88fb23c79402b6e8ebb87264"
+        },
+        "date": 1797072524930,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.953,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.699,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.833,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.384,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.175,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.966,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 15.007,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 472.392,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 272.32,
             "unit": "MiB"
           }
         ]
