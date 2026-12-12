@@ -2522,6 +2522,9 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
                 }
                 env.push((name.clone(), Expr::Paren(Box::new(x))));
             }
+            Stmt::Let(pat, None, Some(init), None, _) if let Some(len) = unit_array_pattern_len(pat) => {
+                check_const_unit_array(prog, len, init, &env)?;
+            }
             Stmt::Let(Pat::Slice(patterns), _, Some(init), None, _) if i + 1 < n => {
                 let value = subst(prog, init, &env)?;
                 let fields = const_destructured_array(prog, &value, 0)?;
@@ -2538,10 +2541,48 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
             }
             Stmt::Item(item) if matches!(item.kind, crate::parse::ItemKind::Use(_)) => {}
             Stmt::Expr(x, false) if i + 1 == n => return subst(prog, x, &env),
+            Stmt::Expr(Expr::Block(None, false, block), _) => check_const_unit_block(prog, block, &env)?,
             _ => return Err("unsupported const fn body in a constant".into()),
         }
     }
-    Err("unsupported const fn body in a constant".into())
+    Ok(Expr::Tuple(Vec::new()))
+}
+
+fn unit_array_pattern_len(pat: &crate::parse::Pat) -> Option<usize> {
+    use crate::parse::Pat;
+    let Pat::Slice(items) = pat else { return None };
+    (!items.is_empty() && items.iter().all(|item| matches!(item, Pat::Tuple(fields) if fields.is_empty())))
+        .then_some(items.len())
+}
+
+fn check_const_unit_array(prog: &Program, expected: usize, init: &Expr, env: &[(String, Expr)]) -> R<()> {
+    let value = subst(prog, init, env)?;
+    let is_unit = |value: &Expr| matches!(strip_parens(value), Expr::Tuple(fields) if fields.is_empty());
+    let actual = match strip_parens(&value) {
+        Expr::Repeat(item, count) if is_unit(item) => prog.eval_const_as(count, Ty::Usize)?,
+        Expr::Array(items) if items.iter().all(is_unit) => items.len() as i128,
+        _ => return Err("unsupported unit array in a constant pattern".into()),
+    };
+    if actual != expected as i128 {
+        return Err(format!("pattern requires {expected} elements but array has {actual} (E0527)"));
+    }
+    Ok(())
+}
+
+/// Execute discarded blocks of unit array patterns, including layout assertions expanded by macros.
+fn check_const_unit_block(prog: &Program, block: &crate::parse::Block, env: &[(String, Expr)]) -> R<()> {
+    use crate::parse::Stmt;
+    for statement in &block.stmts {
+        match statement {
+            Stmt::Let(pat, None, Some(init), None, _) if let Some(len) = unit_array_pattern_len(pat) => {
+                check_const_unit_array(prog, len, init, env)?;
+            }
+            Stmt::Expr(Expr::Block(None, false, block), _) => check_const_unit_block(prog, block, env)?,
+            Stmt::Expr(Expr::Tuple(fields), _) if fields.is_empty() => {}
+            _ => return Err("unsupported statement in a discarded const block".into()),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn const_destructured_array(prog: &Program, expr: &Expr, depth: u32) -> R<Vec<Expr>> {
