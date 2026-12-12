@@ -5448,6 +5448,10 @@ impl Program {
             let i = ii as usize;
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
         };
+        let impl_head = |ii: u32| {
+            let i = ii as usize;
+            sums.get(header(i).unwrap_or(i)).and_then(|s| s.impl_head.as_deref())
+        };
         p.check_trait_signature_types(items, sums, &user_impl_methods, dependency_items)?;
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
@@ -5483,6 +5487,9 @@ impl Program {
                 }
                 if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii as u32), user as u32) {
                     return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii].line));
+                }
+                if self_regions_mismatch(&p, ds, ms, impl_regions(ii as u32).zip(impl_head(ii as u32)), user as u32) {
+                    return Err(format!("{}:1: method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", items[ii].line));
                 }
             }
         }
@@ -5568,6 +5575,10 @@ impl Program {
                                     return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                                 }
                             }
+                        }
+                        let item = p.item_of[mi as usize];
+                        if self_regions_mismatch(&p, ds, ms, item.and_then(impl_regions).zip(item.and_then(impl_head)), user as u32) {
+                            return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                         }
                     }
                 }
@@ -17976,7 +17987,7 @@ impl Program {
             let Some((name, ty)) = summary.assoc_const_decl.as_deref() else { continue };
             let header = &sums[owner as usize];
             if let Some(trait_name) = header.trait_decl.as_deref() {
-                declared.insert((trait_name, name.as_str()), (ty, header));
+                declared.insert((trait_name, name.as_str()), (ty, header, summary.const_slots.as_deref()));
             }
         }
         if declared.is_empty() {
@@ -18003,7 +18014,7 @@ impl Program {
             };
             for (name, ty, _) in &summary.consts {
                 let name = name.rsplit("::").next().unwrap_or(name).split('#').next().unwrap_or(name);
-                let Some(&(decl, trait_header)) = declared.get(&(trait_name.as_str(), name)) else { continue };
+                let Some(&(decl, trait_header, decl_slots)) = declared.get(&(trait_name.as_str(), name)) else { continue };
                 let params: Vec<_> = trait_header.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).collect();
                 if params.len() != args.len() {
                     continue;
@@ -18013,9 +18024,17 @@ impl Program {
                     self_ty: Some(self_ty),
                     params: params.into_iter().zip(&args).map(|((name, _), &ty)| (name.clone(), ty)).collect(),
                 };
-                let (Ok(expected), Ok(actual)) = (self.resolve_env(decl, &expected), self.resolve_env(ty, &actual)) else { continue };
-                if expected != actual && !self.has_param(expected) && !self.has_param(actual) {
+                let (Ok(expected_ty), Ok(actual_ty)) = (self.resolve_env(decl, &expected), self.resolve_env(ty, &actual)) else { continue };
+                if expected_ty != actual_ty && !self.has_param(expected_ty) && !self.has_param(actual_ty) {
                     return Err(format!("{}:1: implemented const `{name}` has an incompatible type for trait (E0326)", item.line));
+                }
+                // (E0308: the impl's type with other lifetimes than the trait's, `&'a str` for `&'static str`)
+                if expected_ty == actual_ty
+                    && let (Some(decl_slots), Some(own_slots)) = (decl_slots, summary.const_slots.as_deref())
+                    && let Ok(declared_ty) = self.resolve_env(decl, &TyEnv { self_ty: Some(Ty::Param(CONST_SELF)), ..expected })
+                    && const_regions_mismatch(self, (declared_ty, decl_slots), (actual_ty, own_slots), (trait_header, implementation, self_ty), sums.len() as u32)
+                {
+                    return Err(format!("{}:1: const not compatible with trait: lifetime mismatch in `{name}` of `{trait_name}` (E0308)", item.line));
                 }
             }
         }
@@ -20107,6 +20126,9 @@ struct MethodRegionSlots {
     paired: Vec<(u8, u8, Var)>,
     /// A missing slot denotes 'static in an ADT's written outlives bounds.
     implied: Vec<(Option<usize>, Option<usize>)>,
+    /// The entries of paired where the declaration has `Self` (MethodRegionWalk::self_sub): their first code is of
+    /// the impl's self type, a code of the implementation's signature
+    from_self: Vec<usize>,
 }
 
 impl MethodRegionSlots {
@@ -20122,6 +20144,9 @@ struct MethodRegionWalk<'p> {
     program: &'p Program,
     variances: VarianceCache,
     adt_outlives: FxMap<u32, Vec<(u8, u8)>>,
+    /// The declaration's `Self` (its type parameter), the impl's self type and its region slots: where the declaration
+    /// has `Self` and the implementation that type, the walk pairs the implementation's slots with the self type's
+    self_sub: Option<(u8, Ty, Vec<u8>)>,
 }
 
 impl MethodRegionWalk<'_> {
@@ -20246,11 +20271,243 @@ fn visit_method_regions(
             }
             visit_method_regions(walk, (df.ret, mf.ret), slots, variance, depth + 1, (outer, true), regions)?;
         }
+        // (the declaration's `Self` where the implementation has the impl's self type: the self type's slots, of the
+        // implementation's codes, against the implementation's)
+        (Ty::Param(s), _) if walk.self_sub.as_ref().is_some_and(|&(k, t, _)| k == s && t == m) => {
+            let own = walk.self_sub.as_ref().map(|(_, _, own)| own.clone())?;
+            let (before, first) = (slots.1.len(), regions.paired.len());
+            let mut sub = (own.as_slice(), slots.1);
+            visit_method_regions(walk, (m, m), &mut sub, variance, depth + 1, scope, regions)?;
+            if !sub.0.is_empty() { return None; }
+            let used = before - sub.1.len();
+            slots.1 = &slots.1[used..];
+            regions.from_self.extend(first..regions.paired.len());
+        }
         (Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_), _) => return None,
         _ if d == m => {}
         _ => return None,
     }
     Some(())
+}
+
+/// The region slots of t written with no lifetime (in visit_method_regions' order); None where the walk would not
+/// follow t
+fn elided_slots(p: &Program, t: Ty, out: &mut Vec<u8>, depth: u32) -> Option<()> {
+    if depth > 24 { return None; }
+    match t {
+        Ty::Ref(_, inner) => {
+            out.push(R_ELIDED);
+            elided_slots(p, *inner, out, depth + 1)?;
+        }
+        Ty::Ptr(_, inner) | Ty::Array(inner, _) | Ty::Slice(inner) => elided_slots(p, *inner, out, depth + 1)?,
+        Ty::Box(inner) => {
+            out.push(R_ELIDED_ADT);
+            elided_slots(p, *inner, out, depth + 1)?;
+        }
+        Ty::Struct(sid) if !t.is_dst_struct() => {
+            if !p.is_tuple(sid) { out.push(R_ELIDED_ADT); }
+            for &arg in &p.structs[sid as usize].args {
+                elided_slots(p, arg, out, depth + 1)?;
+            }
+        }
+        Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_) | Ty::Dyn(_) => return None,
+        _ => {}
+    }
+    Some(())
+}
+
+/// The type parameter that stands for `Self` in an associated constant's declared type (const_regions_mismatch)
+const CONST_SELF: u8 = 0xF0;
+
+/// E0308 (const not compatible with trait): an impl's associated constant whose type is the trait's but for its
+/// regions (`const NAME: &'a str` for the trait's `&'static str`, associated-consts/associated-const-impl-wrong-
+/// lifetime.rs): the impl's type must be a subtype of the declaration's, with the impl's self type for `Self` and the
+/// lifetimes its trait path writes for the trait's. An elided region of a constant's type is 'static. Under the
+/// outlives the header declares (not those its types imply: `impl<'a, 'b> Foo<'a> for &'a &'b ()` may not give its
+/// `&'b str` for `&'a str`); a trait path whose type arguments name lifetimes is left alone
+fn const_regions_mismatch(p: &Program, declared: (Ty, &[u8]), own: (Ty, &[u8]), (trait_header, header, self_ty): (&Summary, &Summary, Ty), prelude_from: u32) -> bool {
+    let (Some(h), Some(head)) = (header.hdr_regions.as_deref(), header.impl_head.as_deref()) else { return false };
+    if head.trait_args.iter().flatten().any(|&code| code <= R_STATIC) {
+        return false;
+    }
+    let trait_lts = trait_header.hdr_regions.as_deref().map_or(0, |r| r.lts.len());
+    if trait_lts != h.trait_lts.len() {
+        return false;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Region { Static, Header(u8) }
+    let region = |code: u8| match code {
+        R_STATIC | R_ELIDED => Some(Region::Static),
+        code if (code as usize) < h.lts.len() => Some(Region::Header(code)),
+        _ => None,
+    };
+    // (the declaration's: the trait's lifetimes are those the impl's trait path writes)
+    let declared_region = |code: u8| match code {
+        R_STATIC | R_ELIDED => Some(Region::Static),
+        code if (code as usize) < trait_lts => region(h.trait_lts[code as usize]).filter(|_| h.trait_lts[code as usize] != R_ELIDED),
+        _ => None,
+    };
+    let mut walk = MethodRegionWalk {
+        program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+        self_sub: Some((CONST_SELF, self_ty, h.self_slots.clone())),
+    };
+    // (only the outlives the header declares: rustc's comparison of constants assumes none its types imply)
+    let assumptions: Vec<(Region, Region)> = h.outlives.iter().filter_map(|&(long, short)| Some((region(long)?, region(short)?))).collect();
+    let mut slots = MethodRegionSlots::default();
+    if visit_method_regions(&mut walk, (declared.0, own.0), &mut (declared.1, own.1), Var::Co, 0, (None, false), &mut slots).is_none() {
+        return false;
+    }
+    let outlives = |long: Region, short: Region| {
+        if long == Region::Static || long == short { return true; }
+        let mut reachable = vec![long];
+        let mut i = 0;
+        while let Some(&current) = reachable.get(i) {
+            for &(a, b) in &assumptions {
+                if a != current { continue; }
+                if b == short || b == Region::Static { return true; }
+                if !reachable.contains(&b) { reachable.push(b); }
+            }
+            i += 1;
+        }
+        false
+    };
+    slots.paired.iter().enumerate().any(|(at, &(d, m, variance))| {
+        let d = if slots.from_self.contains(&at) { region(d) } else { declared_region(d) };
+        let (Some(d), Some(m)) = (d, region(m)) else { return false };
+        // (the impl's type a subtype of the declaration's: the impl's region outlives the declaration's where covariant)
+        matches!(variance, Var::Co | Var::Inv) && !outlives(m, d) || matches!(variance, Var::Contra | Var::Inv) && !outlives(d, m)
+    })
+}
+
+/// E0308 (method not compatible with trait): a parameter or the result that the trait's declaration writes with
+/// `Self` (`x: Self`, `&Self`, `Option<Self>`) and the impl with its self type of other lifetimes (`fn foo(x: Foo<'b,
+/// 'a>)` in `impl<'a, 'b> Tr for Foo<'a, 'b>`, traits/matching-lifetimes.rs). The impl's signature must be a subtype of
+/// the declaration's with the self type for `Self`: a parameter's region of the self type must outlive the impl's
+/// there, and the impl's result's region its self type's, by variance. Only regions that are the header's lifetimes
+/// or 'static are compared (the method's own are the impl's to choose), under the outlives the header declares or its
+/// self type implies, and those the declaration's parameters imply with the self type for `Self` (not what the impl's
+/// own signature implies: rustc reads the trait's). A declaration with where clauses of its own is left alone
+fn self_regions_mismatch(p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&RImplSyn, &RHeadSyn)>, prelude_from: u32) -> bool {
+    let (Some(mr), Some(self_ty), Some((header, head))) = (ms.regions.as_deref(), ms.self_ty, header) else { return false };
+    // (what the trait path's type arguments imply (`impl<'a, 'b> Tr<&'a &'b ()> for ..`) is not read: left alone)
+    if head.trait_args.iter().flatten().any(|&code| code <= R_STATIC) {
+        return false;
+    }
+    if mr.self_slots.is_empty() || ds.params.len() != ms.params.len() || ds.has_self != ms.has_self || mr.slots.len() != ms.params.len() + 1 {
+        return false;
+    }
+    let dr = ds.regions.as_deref();
+    if dr.is_some_and(|r| !r.outlives.is_empty() || !r.ty_outlives.is_empty()) {
+        return false;
+    }
+    // (a declaration that names no lifetime has no regions: its slots are all elided ones)
+    let elided;
+    let dslots = match dr {
+        Some(dr) => &dr.slots,
+        None => {
+            let mut all = Vec::with_capacity(ds.params.len() + 1);
+            for &t in ds.params.iter().chain([&ds.ret]) {
+                let mut v = vec![];
+                if elided_slots(p, t, &mut v, 0).is_none() { return false; }
+                all.push(v);
+            }
+            elided = all;
+            &elided
+        }
+    };
+    if dslots.len() != ds.params.len() + 1 {
+        return false;
+    }
+    let Some(k) = ds.generics.iter().position(|(name, _)| name == "Self") else { return false };
+    /// The regions compared are Static and Header ones (codes of the impl's signature); the declaration's own
+    /// lifetimes (Own, by code) and elided ones (Elided, by parameter and slot) only relate them
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Region { Static, Header(u8), Own(u8), Elided(usize, usize) }
+    let region = |code: u8| match code {
+        R_STATIC => Some(Region::Static),
+        code if code < mr.outer => Some(Region::Header(code)),
+        _ => None,
+    };
+    let d_outer = dr.map_or(0, |r| r.outer);
+    // (a declaration's code: the trait's lifetimes are those the impl's trait path writes)
+    let declared = |code: u8, parameter: usize, slot: usize| match code {
+        R_STATIC => Some(Region::Static),
+        code if code < d_outer => {
+            let h = Some(header).filter(|h| h.trait_lts.len() == d_outer as usize)?;
+            let name = h.lts.get(*h.trait_lts.get(code as usize)? as usize);
+            match h.trait_lts[code as usize] {
+                R_STATIC => Some(Region::Static),
+                _ => region(mr.lts[..mr.outer as usize].iter().position(|l| Some(l) == name)? as u8),
+            }
+        }
+        code if dr.is_some_and(|r| (code as usize) < r.lts.len()) => Some(Region::Own(code)),
+        R_ELIDED => Some(Region::Elided(parameter, slot)),
+        _ => None,
+    };
+    let mut walk = MethodRegionWalk {
+        program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+        self_sub: Some((k as u8, self_ty, mr.self_slots.clone())),
+    };
+    let mut assumptions: Vec<(Region, Region)> = mr.outlives.iter().filter_map(|&(long, short)| Some((region(long)?, region(short)?))).collect();
+    // (what the self type's well-formedness implies: `&'a &'b u8`, a struct's `&'a &'b` field: 'b: 'a)
+    {
+        let mut slots = MethodRegionSlots::default();
+        let own = mr.self_slots.as_slice();
+        if visit_method_regions(&mut walk, (self_ty, self_ty), &mut (own, own), Var::Co, 0, (None, false), &mut slots).is_some() {
+            let code = |slot: Option<usize>| match slot {
+                None => Some(Region::Static),
+                Some(slot) => region(slots.paired.get(slot)?.0),
+            };
+            assumptions.extend(slots.implied.iter().filter_map(|&(long, short)| Some((code(long)?, code(short)?))));
+        }
+    }
+    let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
+    let mut requirements = Vec::new();
+    for (i, ((dt, mt), (dslots, mslots))) in types.zip(dslots.iter().zip(&mr.slots)).enumerate() {
+        let input = i < ds.params.len();
+        let mut slots = MethodRegionSlots::default();
+        if visit_method_regions(&mut walk, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots).is_none() {
+            // (a parameter the walk does not follow may imply what the comparison would need)
+            if input && p.has_param(dt) { return false; }
+            continue;
+        }
+        if input {
+            // (the declaration's parameter types are well formed: `&'x Self` implies Self's regions outlive 'x)
+            let at = |slot: Option<usize>| match slot {
+                None => Some(Region::Static),
+                Some(slot) => {
+                    let &(code, _, _) = slots.paired.get(slot)?;
+                    if slots.from_self.contains(&slot) { region(code) } else if is_bound_code(code) { None } else { declared(code, i, slot) }
+                }
+            };
+            for &(long, short) in &slots.implied {
+                let (Some(long), Some(short)) = (at(long), at(short)) else { return false };
+                assumptions.push((long, short));
+            }
+        }
+        for &at in &slots.from_self {
+            let (own, written, variance) = slots.paired[at];
+            let (Some(own), Some(written)) = (region(own), region(written)) else { continue };
+            let variance = if input { variance } else { variance.then(Var::Contra) };
+            if matches!(variance, Var::Co | Var::Inv) { requirements.push((own, written)); }
+            if matches!(variance, Var::Contra | Var::Inv) { requirements.push((written, own)); }
+        }
+    }
+    let outlives = |long: Region, short: Region| {
+        if long == Region::Static || long == short { return true; }
+        let mut reachable = vec![long];
+        let mut i = 0;
+        while let Some(&current) = reachable.get(i) {
+            for &(a, b) in &assumptions {
+                if a != current { continue; }
+                if b == short || b == Region::Static { return true; }
+                if !reachable.contains(&b) { reachable.push(b); }
+            }
+            i += 1;
+        }
+        false
+    };
+    requirements.iter().any(|&(long, short)| !outlives(long, short))
 }
 
 /// E0053 beyond the receiver: `unsafe` on one side only, or a parameter's or the result's type other than the
@@ -20358,7 +20615,7 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         let decl_region = |code| region(ds, dr, code, ds.params.len(), 0, &decl_static, true);
         assumptions.extend(dr.outlives.iter().filter_map(|&(long, short)| Some((decl_region(long)?, decl_region(short)?))));
         let mut walk = MethodRegionWalk {
-            program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+            program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(), self_sub: None,
         };
         let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
         for (i, ((dt, mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
