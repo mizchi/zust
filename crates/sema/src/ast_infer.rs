@@ -6804,13 +6804,8 @@ impl Inf<'_> {
                     None => self.var(),
                 }
             }
-            "as_ptr" | "as_mut_ptr" => {
-                let k = self.resolve(el).map(|t| Ty::Ptr(n == "as_mut_ptr", intern(t)));
-                match k {
-                    Some(t) => self.known(t),
-                    None => self.var(),
-                }
-            }
+            // The pointer's expected pointee can constrain the receiver's element, even for `[]`.
+            "as_ptr" | "as_mut_ptr" => self.with(Shape::Ptr(n == "as_mut_ptr", el)),
             "join" | "concat" if avs.len() <= 1 && self.prog.index.contains_key("__exr_join_str") => {
                 let root = self.find(el);
                 if n == "concat" && matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.is_vec(base)) {
