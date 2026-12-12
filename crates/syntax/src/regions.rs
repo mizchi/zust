@@ -16,7 +16,7 @@ pub fn names_lt(t: &PTy) -> bool {
         PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => names_lt(i),
         PTy::Tuple(ts) => ts.iter().any(names_lt),
         PTy::Path(q, p) => q.as_deref().is_some_and(names_lt) || path_names_lt(p),
-        PTy::Fn(ps, r) => ps.iter().any(names_lt) || names_lt(r),
+        PTy::Fn(ps, r, _) => ps.iter().any(names_lt) || names_lt(r),
         PTy::Impl(bs) | PTy::Dyn(bs) => bounds_name_lt(bs),
         PTy::Never | PTy::Infer | PTy::Macro(_) => false,
     }
@@ -132,7 +132,7 @@ pub fn has_hole(t: &PTy) -> bool {
         PTy::Infer | PTy::Impl(_) | PTy::Dyn(_) | PTy::Macro(_) => true,
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_hole(i),
         PTy::Tuple(ts) => ts.iter().any(has_hole),
-        PTy::Fn(ps, r) => ps.iter().any(has_hole) || has_hole(r),
+        PTy::Fn(ps, r, _) => ps.iter().any(has_hole) || has_hole(r),
         PTy::Path(q, p) => q.is_some() || p.segs.iter().any(|s| s.fn_args.is_some() || s.args.iter().any(|a| matches!(a, GArg::Ty(x) | GArg::Bind(_, x) if has_hole(x)))),
         PTy::Never => false,
     }
@@ -143,7 +143,7 @@ pub fn mentions_ty(t: &PTy, n: &str) -> bool {
     match t {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => mentions_ty(i, n),
         PTy::Tuple(ts) => ts.iter().any(|x| mentions_ty(x, n)),
-        PTy::Fn(ps, r) => ps.iter().any(|x| mentions_ty(x, n)) || mentions_ty(r, n),
+        PTy::Fn(ps, r, _) => ps.iter().any(|x| mentions_ty(x, n)) || mentions_ty(r, n),
         PTy::Path(q, p) => {
             (p.segs.len() == 1 && p.segs[0].name == n && q.is_none())
                 || q.as_deref().is_some_and(|q| mentions_ty(q, n))
@@ -168,7 +168,7 @@ pub fn mentions_lt(t: &PTy, l: &str) -> bool {
         PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => mentions_lt(i, l),
         PTy::Tuple(ts) => ts.iter().any(|t| mentions_lt(t, l)),
         PTy::Path(q, p) => q.as_deref().is_some_and(|q| mentions_lt(q, l)) || in_path(p),
-        PTy::Fn(ps, r) => ps.iter().any(|t| mentions_lt(t, l)) || mentions_lt(r, l),
+        PTy::Fn(ps, r, _) => ps.iter().any(|t| mentions_lt(t, l)) || mentions_lt(r, l),
         PTy::Impl(bs) | PTy::Dyn(bs) => bs.iter().any(|b| match b {
             Bound::Lifetime(x) => x == l,
             Bound::Trait(_, p) => in_path(p),
@@ -195,7 +195,7 @@ pub fn constrains_lt(t: &PTy, l: &str) -> bool {
         PTy::Tuple(ts) => ts.iter().any(|t| constrains_lt(t, l)),
         PTy::Path(Some(_), _) => false,
         PTy::Path(None, p) => in_path(p),
-        PTy::Fn(ps, r) => ps.iter().any(|t| constrains_lt(t, l)) || constrains_lt(r, l),
+        PTy::Fn(ps, r, _) => ps.iter().any(|t| constrains_lt(t, l)) || constrains_lt(r, l),
         PTy::Impl(bs) | PTy::Dyn(bs) => bs.iter().any(|b| match b {
             Bound::Lifetime(x) => x == l,
             Bound::Trait(_, p) => in_path(p),
@@ -408,7 +408,7 @@ pub fn mentions_static(t: &PTy) -> bool {
         PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => mentions_static(i),
         PTy::Tuple(ts) => ts.iter().any(mentions_static),
         PTy::Path(None, p) => path_mentions_static(p),
-        PTy::Fn(ps, r) => ps.iter().any(mentions_static) || mentions_static(r),
+        PTy::Fn(ps, r, _) => ps.iter().any(mentions_static) || mentions_static(r),
         PTy::Dyn(bs) | PTy::Impl(bs) => bs.iter().any(|b| match b {
             Bound::Lifetime(l) => l == "'static",
             Bound::Trait(_, p) => path_mentions_static(p),
@@ -584,7 +584,7 @@ pub(crate) fn path_lts(p: &crate::parse::Path, out: &mut Vec<String>) {
             }
             PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty(i, out),
             PTy::Tuple(ts) => ts.iter().for_each(|t| ty(t, out)),
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 ps.iter().for_each(|t| ty(t, out));
                 ty(r, out)
             }
@@ -806,7 +806,7 @@ impl<'a> Slots<'a> {
                 }
             }
             // (a fn pointer: its parameters' regions, then its result's; those it binds are its own)
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 out.push(R_FN);
                 self.in_fn += 1;
                 for p in ps {
@@ -1002,7 +1002,7 @@ fn lt_paths(t: &PTy, paths: &str, out: &mut Vec<(String, String)>, d: u32) {
                 }
             }
         }
-        PTy::Fn(ps, r) => {
+        PTy::Fn(ps, r, _) => {
             for t in ps.iter().chain(std::iter::once(&**r)) {
                 lt_paths(t, paths, out, d + 1);
             }
@@ -1424,7 +1424,7 @@ pub fn closure_fn_binders(ann: &PTy, exp: &PTy, outer: &[String], callee: &[Stri
         (PTy::Ref(la, ma, ia), PTy::Ref(le, me, ie)) if ma == me => region(la.as_deref(), le.as_deref(), named) && go(ia, ie, in_fn, named),
         (PTy::Ptr(_, ia), PTy::Ptr(_, ie)) | (PTy::Slice(ia), PTy::Slice(ie)) | (PTy::Array(ia, _), PTy::Array(ie, _)) => go(ia, ie, in_fn, named),
         (PTy::Tuple(xs), PTy::Tuple(ys)) if xs.len() == ys.len() => xs.iter().zip(ys).all(|(a, e)| go(a, e, in_fn, named)),
-        (PTy::Fn(pa, ra), PTy::Fn(pe, re)) if pa.len() == pe.len() => pa.iter().zip(pe).all(|(a, e)| go(a, e, in_fn + 1, named)) && go(ra, re, in_fn + 1, named),
+        (PTy::Fn(pa, ra, _), PTy::Fn(pe, re, _)) if pa.len() == pe.len() => pa.iter().zip(pe).all(|(a, e)| go(a, e, in_fn + 1, named)) && go(ra, re, in_fn + 1, named),
         (PTy::Path(None, pa), PTy::Path(None, pe)) => {
             let (Some(sa), Some(se)) = (pa.segs.last(), pe.segs.last()) else { return true };
             if sa.name != se.name || sa.args.len() != se.args.len() || sa.fn_args.is_some() || se.fn_args.is_some() {
@@ -1454,7 +1454,7 @@ fn fn_ptr_param(t: &PTy, inside: bool, tps: &[&str], depth: u32) -> bool {
     match t {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fn_ptr_param(i, inside, tps, depth + 1),
         PTy::Tuple(ts) => ts.iter().any(|x| fn_ptr_param(x, inside, tps, depth + 1)),
-        PTy::Fn(ps, r) => ps.iter().any(|x| fn_ptr_param(x, true, tps, depth + 1)) || fn_ptr_param(r, true, tps, depth + 1),
+        PTy::Fn(ps, r, _) => ps.iter().any(|x| fn_ptr_param(x, true, tps, depth + 1)) || fn_ptr_param(r, true, tps, depth + 1),
         PTy::Path(None, p) if inside && p.segs.len() == 1 && p.segs[0].args.is_empty() && tps.contains(&p.segs[0].name.as_str()) => true,
         PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) | GArg::Bind(_, x) if fn_ptr_param(x, inside, tps, depth + 1)))),
         _ => false,
@@ -1470,7 +1470,7 @@ pub fn fn_ptr_ref(t: &PTy, inside: bool, depth: u32) -> bool {
         PTy::Ref(..) if inside => true,
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fn_ptr_ref(i, inside, depth + 1),
         PTy::Tuple(ts) => ts.iter().any(|x| fn_ptr_ref(x, inside, depth + 1)),
-        PTy::Fn(ps, r) => ps.iter().any(|x| fn_ptr_ref(x, true, depth + 1)) || fn_ptr_ref(r, true, depth + 1),
+        PTy::Fn(ps, r, _) => ps.iter().any(|x| fn_ptr_ref(x, true, depth + 1)) || fn_ptr_ref(r, true, depth + 1),
         PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| match a {
             GArg::Ty(x) | GArg::Bind(_, x) => fn_ptr_ref(x, inside, depth + 1),
             GArg::Lifetime(_) => inside,

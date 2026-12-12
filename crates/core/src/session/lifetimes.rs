@@ -354,7 +354,7 @@ impl Cx<'_> {
             }
             Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => self.comps(i, out, d + 1),
             Ty::Tuple(ts) => ts.iter().for_each(|t| self.comps(t, out, d + 1)),
-            Ty::Fn(ps, r) => {
+            Ty::Fn(ps, r, _) => {
                 ps.iter().for_each(|t| self.comps(t, out, d + 1));
                 self.comps(r, out, d + 1);
             }
@@ -451,7 +451,7 @@ fn subst(t: &mut Ty, lts: &[(&str, &str)], tys: &[(&str, &Ty)], d: u32) {
         }
         Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => subst(i, lts, tys, d + 1),
         Ty::Tuple(ts) => ts.iter_mut().for_each(|t| subst(t, lts, tys, d + 1)),
-        Ty::Fn(ps, r) => ps.iter_mut().chain(std::iter::once(&mut **r)).for_each(|t| subst(t, lts, tys, d + 1)),
+        Ty::Fn(ps, r, _) => ps.iter_mut().chain(std::iter::once(&mut **r)).for_each(|t| subst(t, lts, tys, d + 1)),
         Ty::Impl(bs) | Ty::Dyn(bs) => {
             for b in bs {
                 match b {
@@ -552,7 +552,7 @@ fn required(cx: &Cx, lts: &[&str], t: &Ty, global: &[Vec<Inferred>], out: &mut V
         }
         Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => required(cx, lts, i, global, out, d + 1),
         Ty::Tuple(ts) => ts.iter().for_each(|t| required(cx, lts, t, global, out, d + 1)),
-        Ty::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| required(cx, lts, t, global, out, d + 1)),
+        Ty::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| required(cx, lts, t, global, out, d + 1)),
         Ty::Dyn(bs) => bs.iter().for_each(|b| if let Bound::Trait(_, p) = b { path(p, out) }),
         Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self" => {
             if let Some(s) = cx.self_ty {
@@ -717,7 +717,7 @@ fn names_in(t: &Ty, out: &mut Vec<String>) {
         }
         Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => names_in(i, out),
         Ty::Tuple(ts) => ts.iter().for_each(|t| names_in(t, out)),
-        Ty::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| names_in(t, out)),
+        Ty::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| names_in(t, out)),
         Ty::Impl(bs) | Ty::Dyn(bs) => bounds_names(bs, out),
         Ty::Path(q, p) => {
             if let Some(q) = q {
@@ -772,7 +772,7 @@ fn name_elided(t: &mut Ty, m: &Model, k: &mut u32, bound: bool, d: u32) {
         }
         Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => name_elided(i, m, k, bound, d + 1),
         Ty::Tuple(ts) => ts.iter_mut().for_each(|t| name_elided(t, m, k, bound, d + 1)),
-        Ty::Fn(ps, r) => ps.iter_mut().chain(std::iter::once(&mut **r)).for_each(|t| name_elided(t, m, k, true, d + 1)),
+        Ty::Fn(ps, r, _) => ps.iter_mut().chain(std::iter::once(&mut **r)).for_each(|t| name_elided(t, m, k, true, d + 1)),
         Ty::Path(None, p) => {
             let n = p.segs.len();
             for (j, s) in p.segs.iter_mut().enumerate() {
@@ -819,7 +819,7 @@ fn implied(cx: &Cx, t: &Ty, out: &mut Vec<(String, String)>, d: u32) {
         Ty::Tuple(ts) => ts.iter().for_each(|t| implied(cx, t, out, d + 1)),
         // (a fn pointer's types too, but for what names its own regions, which are elided ones here, or another
         // binder's (not among the item's))
-        Ty::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| implied(cx, t, out, d + 1)),
+        Ty::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| implied(cx, t, out, d + 1)),
         Ty::Path(None, p) => {
             if p.segs.len() == 1 && p.segs[0].name == "Self" {
                 if let Some(s) = cx.self_ty {
@@ -988,7 +988,7 @@ fn hidden<'t>(t: &'t Ty, m: &Model, tparams: &[&str], out: &mut Vec<&'t Path>, d
     match t {
         Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => hidden(i, m, tparams, out, d + 1),
         Ty::Tuple(ts) => ts.iter().for_each(|t| hidden(t, m, tparams, out, d + 1)),
-        Ty::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| hidden(t, m, tparams, out, d + 1)),
+        Ty::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| hidden(t, m, tparams, out, d + 1)),
         Ty::Dyn(bs) | Ty::Impl(bs) => bs.iter().for_each(|b| if let Bound::Trait(_, p) = b { path(p, out) }),
         Ty::Path(None, p) => path(p, out),
         _ => {}

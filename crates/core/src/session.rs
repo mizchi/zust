@@ -1097,7 +1097,7 @@ pub fn cpu_count() -> usize { 1 }
 /// コンパイラ自身の識別 (実行ファイルの大きさと更新時刻): 作り直したらキャッシュを使わない
 fn compiler_id() -> Key {
     let mut h = KeyHasher::new();
-    h.add("session-1");
+    h.add("session-2");
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut buf = [0u8; 256];
@@ -2061,7 +2061,7 @@ impl Session {
                         T::Named(n) => st.contains_key(n.as_str()),
                         T::App(n, a) => st.contains_key(n.as_str()) || a.iter().any(|t| names(t, st)),
                         T::Ref(_, i) | T::Ptr(_, i) | T::Slice(i) | T::Array(i, _) => names(i, st),
-                        T::Tuple(a) | T::FnPtr(a) => a.iter().any(|t| names(t, st)),
+                        T::Tuple(a) | T::FnPtr(a, _) => a.iter().any(|t| names(t, st)),
                         T::Dyn(b) => st.keys().any(|k| b.contains(k)),
                         _ => false,
                     }
@@ -14647,7 +14647,7 @@ fn syn_sendable(t: &crate::types::TySyn) -> bool {
         crate::types::TySyn::Prim(Ty::Vec(_)) => true,
         crate::types::TySyn::Prim(p) => crate::types::TYS.contains(p),
         crate::types::TySyn::Ref(_, i) | crate::types::TySyn::Array(i, _) | crate::types::TySyn::Slice(i) | crate::types::TySyn::Ptr(_, i) | crate::types::TySyn::Assoc(i, _) => syn_sendable(i),
-        crate::types::TySyn::App(_, v) | crate::types::TySyn::Tuple(v) | crate::types::TySyn::FnPtr(v) => v.iter().all(syn_sendable),
+        crate::types::TySyn::App(_, v) | crate::types::TySyn::Tuple(v) | crate::types::TySyn::FnPtr(v, _) => v.iter().all(syn_sendable),
         crate::types::TySyn::Named(_) | crate::types::TySyn::Str | crate::types::TySyn::Dyn(_)
         | crate::types::TySyn::Infer | crate::types::TySyn::ConstExpr(_) => true,
     }
@@ -15490,7 +15490,7 @@ fn ty_names(t: &crate::parse::Ty, n: &str) -> bool {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) => ty_names(i, n),
         PTy::Array(i, len) => ty_names(i, n) || in_const(len),
         PTy::Tuple(ts) => ts.iter().any(|t| ty_names(t, n)),
-        PTy::Fn(ps, r) => ps.iter().any(|t| ty_names(t, n)) || ty_names(r, n),
+        PTy::Fn(ps, r, _) => ps.iter().any(|t| ty_names(t, n)) || ty_names(r, n),
         PTy::Impl(bs) | PTy::Dyn(bs) => bounds(bs),
         _ => false,
     }
@@ -15526,7 +15526,7 @@ fn comp_names(t: &crate::parse::Ty, n: &str) -> bool {
         PTy::Ref(r, _, i) => (lt && r.as_deref() == Some(n)) || comp_names(i, n),
         PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => comp_names(i, n),
         PTy::Tuple(ts) => ts.iter().any(|t| comp_names(t, n)),
-        PTy::Fn(ps, r) => ps.iter().any(|t| comp_names(t, n)) || comp_names(r, n),
+        PTy::Fn(ps, r, _) => ps.iter().any(|t| comp_names(t, n)) || comp_names(r, n),
         PTy::Impl(bs) | PTy::Dyn(bs) => bs.iter().any(|b| match b {
             Bound::Lifetime(x) => lt && x == n,
             Bound::Trait(_, p) => path(p),
@@ -15546,7 +15546,7 @@ fn wf_implies(t: &crate::parse::Ty, n: &str, l: &str) -> bool {
         PTy::Ref(Some(r), _, i) if r == l && names(i) => true,
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => wf_implies(i, n, l),
         PTy::Tuple(ts) => ts.iter().any(|t| wf_implies(t, n, l)),
-        PTy::Fn(ps, r) => ps.iter().any(|t| wf_implies(t, n, l)) || wf_implies(r, n, l),
+        PTy::Fn(ps, r, _) => ps.iter().any(|t| wf_implies(t, n, l)) || wf_implies(r, n, l),
         PTy::Path(q, p) => {
             q.as_deref().is_some_and(|q| wf_implies(q, n, l))
                 || p.segs.iter().any(|s| {
@@ -20178,7 +20178,7 @@ fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], use
                 return;
             }
             match t {
-                P::Fn(ps, r) => {
+                P::Fn(ps, r, _) => {
                     for x in ps.iter().chain(std::iter::once(&**r)) {
                         walk(x, true, own, tparams, gats, out);
                     }
@@ -21594,7 +21594,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             }
             PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => in_ty(x, f),
             PTy::Tuple(v) => v.iter().for_each(|x| in_ty(x, f)),
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 ps.iter().for_each(|x| in_ty(x, f));
                 in_ty(r, f);
             }
@@ -21797,7 +21797,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     fn has_fnptr(t: &crate::types::TySyn) -> bool {
         use crate::types::TySyn;
         match t {
-            TySyn::FnPtr(_) => true,
+            TySyn::FnPtr(_, _) => true,
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => has_fnptr(i),
             TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(has_fnptr),
             _ => false,
@@ -21901,7 +21901,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             PTy::Slice(i) => PTy::Slice(Box::new(subst(i, lts, tys))),
             PTy::Array(i, n) => PTy::Array(Box::new(subst(i, lts, tys)), n.clone()),
             PTy::Tuple(ts) => PTy::Tuple(ts.iter().map(|t| subst(t, lts, tys)).collect()),
-            PTy::Fn(ps, r) => PTy::Fn(ps.iter().map(|t| subst(t, lts, tys)).collect(), Box::new(subst(r, lts, tys))),
+            PTy::Fn(ps, r, foreign_abi) => PTy::Fn(ps.iter().map(|t| subst(t, lts, tys)).collect(), Box::new(subst(r, lts, tys)), *foreign_abi),
             _ => t.clone(),
         }
     }
@@ -21923,7 +21923,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             }
             PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => one_seg_paths(x, out),
             PTy::Tuple(v) => v.iter().for_each(|x| one_seg_paths(x, out)),
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 ps.iter().for_each(|x| one_seg_paths(x, out));
                 one_seg_paths(r, out);
             }
@@ -22267,7 +22267,7 @@ fn link_elided(t: &mut crate::parse::Ty, n: &mut usize) {
         }
     }
     match t {
-        PTy::Fn(ps, r) => {
+        PTy::Fn(ps, r, _) => {
             ps.iter_mut().for_each(|p| link_elided(p, n));
             link_elided(r, n);
             let mut lts = vec![];
@@ -22675,7 +22675,7 @@ fn items_with_fn_types(sums: &[Summary], n: usize) -> Vec<usize> {
     fn tysyn_fn(t: &crate::types::TySyn) -> bool {
         use crate::types::TySyn;
         match t {
-            TySyn::FnPtr(_) => true,
+            TySyn::FnPtr(_, _) => true,
             TySyn::Dyn(s) | TySyn::Named(s) => s.contains("Fn"),
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => tysyn_fn(i),
             TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(tysyn_fn),
@@ -22784,7 +22784,7 @@ fn proj_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
             return;
         }
         match t {
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 *found = check(ps, r, false);
                 ps.iter().for_each(|p| walk(p, check, found));
                 walk(r, check, found);
@@ -23347,7 +23347,7 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
             return;
         }
         match t {
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 if bad(ps, r) {
                     *found = Some(at);
                     return;
@@ -23573,7 +23573,7 @@ fn fnptr_qself_error(sums: &[Summary], user: usize, t: &crate::parse::Ty, depth:
         }
         PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => go(x),
         PTy::Tuple(v) => v.iter().find_map(go),
-        PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).find_map(go),
+        PTy::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).find_map(go),
         _ => None,
     }
 }
@@ -23585,7 +23585,7 @@ fn fnptr_qself_error(sums: &[Summary], user: usize, t: &crate::parse::Ty, depth:
 /// with parameters may give it: then nothing is reported
 fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &crate::parse::Seg) -> Option<String> {
     use crate::parse::Ty as PTy;
-    let crate::parse::Ty::Fn(ps, r) = q else { return None };
+    let crate::parse::Ty::Fn(ps, r, _) = q else { return None };
     // (the lifetimes q names, none of a fn pointer type inside it, whose binder is not known either)
     fn nested_fn(t: &PTy, depth: u32) -> bool {
         depth > 8
@@ -23607,7 +23607,7 @@ fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &c
         depth > 8
             || match t {
                 TySyn::Named(n) => gens.iter().any(|g| g.0 == *n),
-                TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| names_param(x, gens, depth + 1)),
+                TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(|x| names_param(x, gens, depth + 1)),
                 TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => names_param(i, gens, depth + 1),
                 TySyn::Infer => true,
                 _ => false,
@@ -23714,7 +23714,7 @@ fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: us
     // pointer type or a trait object, whose binders the types do not keep; and all of them read)
     fn plain(t: &TySyn) -> bool {
         match t {
-            TySyn::FnPtr(_) | TySyn::Dyn(_) | TySyn::Infer => false,
+            TySyn::FnPtr(_, _) | TySyn::Dyn(_) | TySyn::Infer => false,
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => plain(i),
             TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().all(plain),
             _ => true,
@@ -23809,7 +23809,7 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                 shorthands(b, out);
             }
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => shorthands(i, out),
-            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().for_each(|x| shorthands(x, out)),
+            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().for_each(|x| shorthands(x, out)),
             _ => {}
         }
     }
@@ -23901,7 +23901,7 @@ fn adt_projects_self(sm: &Summary, definitions: &[Summary]) -> bool {
     fn any_type(ty: &TySyn, test: &dyn Fn(&TySyn) -> bool) -> bool {
         test(ty) || match ty {
             TySyn::Ref(_, t) | TySyn::Ptr(_, t) | TySyn::Array(t, _) | TySyn::Slice(t) | TySyn::Assoc(t, _) => any_type(t, test),
-            TySyn::App(_, arguments) | TySyn::Tuple(arguments) | TySyn::FnPtr(arguments) => arguments.iter().any(|t| any_type(t, test)),
+            TySyn::App(_, arguments) | TySyn::Tuple(arguments) | TySyn::FnPtr(arguments, _) => arguments.iter().any(|t| any_type(t, test)),
             _ => false,
         }
     }
@@ -23937,7 +23937,7 @@ fn adt_shorthand_param(sm: &Summary) -> bool {
         match t {
             TySyn::Assoc(b, n) => (matches!(&**b, TySyn::Named(x) if ps.contains(x)) && !n.starts_with('#')) || names(b, ps),
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(i, ps),
-            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| names(x, ps)),
+            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(|x| names(x, ps)),
             _ => false,
         }
     }
@@ -24331,7 +24331,7 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
         match t {
             TySyn::Assoc(b, _) => matches!(&**b, TySyn::Named(n) if !gn.contains(&n.as_str())) || named_proj(b, gn),
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => named_proj(i, gn),
-            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| named_proj(x, gn)),
+            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(|x| named_proj(x, gn)),
             _ => false,
         }
     }
@@ -26064,7 +26064,7 @@ fn const_argument_in_type(t: &crate::parse::Ty, names: ConstArgumentParameters<'
         Ty::Ref(_, _, t) | Ty::Ptr(_, t) | Ty::Slice(t) => const_argument_in_type(t, names),
         Ty::Array(t, len) => const_argument_in_type(t, names).or_else(|| const_argument_expression(len, names)),
         Ty::Tuple(args) => args.iter().find_map(|t| const_argument_in_type(t, names)),
-        Ty::Fn(args, ret) => args.iter().find_map(|t| const_argument_in_type(t, names))
+        Ty::Fn(args, ret, _) => args.iter().find_map(|t| const_argument_in_type(t, names))
             .or_else(|| const_argument_in_type(ret, names)),
         Ty::Dyn(bounds) | Ty::Impl(bounds) => bounds.iter().find_map(|b| const_argument_in_bound(b, names)),
         Ty::Never | Ty::Infer | Ty::Macro(_) => None,
@@ -26189,7 +26189,7 @@ fn const_expr_type_parameter(e: &Expr, types: &[&str]) -> Option<crate::parse::P
             Ty::Path(q, p) => q.as_deref().and_then(|t| in_type(t, types)).or_else(|| in_path(p, types, true)),
             Ty::Ref(_, _, inner) | Ty::Ptr(_, inner) | Ty::Slice(inner) | Ty::Array(inner, _) => in_type(inner, types),
             Ty::Tuple(args) => args.iter().find_map(|t| in_type(t, types)),
-            Ty::Fn(args, ret) => args.iter().find_map(|t| in_type(t, types)).or_else(|| in_type(ret, types)),
+            Ty::Fn(args, ret, _) => args.iter().find_map(|t| in_type(t, types)).or_else(|| in_type(ret, types)),
             Ty::Dyn(bounds) | Ty::Impl(bounds) => bounds.iter().find_map(|b| match b {
                 crate::parse::Bound::Trait(_, p) => in_path(p, types, false),
                 _ => None,

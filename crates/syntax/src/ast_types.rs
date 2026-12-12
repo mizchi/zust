@@ -317,13 +317,13 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
             }
             TySyn::Tuple(out)
         }
-        PTy::Fn(ps, r) => {
+        PTy::Fn(ps, r, foreign_abi) => {
             let mut v = Vec::new();
             for a in ps {
                 v.push(tysyn(a, self_ty)?);
             }
             v.push(tysyn(r, self_ty)?);
-            TySyn::FnPtr(v)
+            TySyn::FnPtr(v, *foreign_abi)
         }
         PTy::Dyn(bs) => {
             let mut tr: Option<String> = None;

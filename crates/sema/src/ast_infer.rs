@@ -1216,7 +1216,7 @@ impl Inf<'_> {
             let sig = &self.prog.sigs[id as usize];
             let params = sig.params.iter().map(|&ty| self.prog.subst(ty, &types)).collect();
             let ret = self.prog.subst(sig.ret, &types);
-            return self.known(Ty::Fn(intern_fn(FnTy { params, ret })));
+            return self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, params, ret })));
         }
         // (`T::from` as a value, a From impl's fn: which impl, or std's reflexive `From<T> for T`, is the one its
         // argument fits, `.map(String::from)` of Strings or of `&str`s. A `fn(?) -> T` whose parameter the call
@@ -1250,7 +1250,7 @@ impl Inf<'_> {
                 } =>
             {
                 let s = &self.prog.sigs[id as usize];
-                let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
+                let f = intern_fn(FnTy { foreign_abi: s.foreign_abi, params: s.params.clone(), ret: s.ret });
                 self.known(Ty::Fn(f))
             }
             // (a free generic fn with every type argument written (`id::<&'static u32>`): its instance's
@@ -1261,7 +1261,7 @@ impl Inf<'_> {
                 match ts.filter(|ts| ts.len() == ng && ng > 0 && ts.iter().all(|&t| !self.prog.has_param(t))) {
                     Some(ts) => {
                         let s = &self.prog.sigs[id as usize];
-                        let f = intern_fn(FnTy { params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
+                        let f = intern_fn(FnTy { foreign_abi: s.foreign_abi, params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
                         self.known(Ty::Fn(f))
                     }
                     None => self.gen_fn_value(id, p),
@@ -1273,7 +1273,7 @@ impl Inf<'_> {
             None if p.segs.len() == 2 && p.segs[1].name == "default" && p.segs[1].args.is_empty() => {
                 let syn = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
                 match self.parse_ty(&syn).filter(|&t| !self.prog.has_param(t) && self.prog.implements(t, "Default")) {
-                    Some(t) => self.known(Ty::Fn(intern_fn(FnTy { params: vec![], ret: t }))),
+                    Some(t) => self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, params: vec![], ret: t }))),
                     None => self.var(),
                 }
             }
@@ -1714,17 +1714,17 @@ impl Inf<'_> {
                     PTy::Infer => true,
                     PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => infers(i, depth + 1),
                     PTy::Tuple(v) => v.iter().any(|x| infers(x, depth + 1)),
-                    PTy::Fn(ps, r) => ps.iter().any(|x| infers(x, depth + 1)) || infers(r, depth + 1),
+                    PTy::Fn(ps, r, _) => ps.iter().any(|x| infers(x, depth + 1)) || infers(r, depth + 1),
                     PTy::Path(None, p) => p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(x) if infers(x, depth + 1))),
                     _ => false,
                 }
         }
-        if let PTy::Fn(ps, r) = t {
+        if let PTy::Fn(ps, r, abi) = t {
             if ps.iter().chain(std::iter::once(&**r)).any(|x| infers(x, 0)) {
                 let vs: Vec<u32> = ps.iter().chain(std::iter::once(&**r)).map(|x| self.ty_var(x)).collect();
                 let st = self.adt_args.len() as u32;
                 self.adt_args.extend(vs);
-                return self.with(Shape::Fnp(st, ps.len() as u32));
+                return self.with(Shape::Fnp(st, ps.len() as u32, *abi));
             }
         }
         if let Some(k) = self.parse_ty(t) {
@@ -3525,7 +3525,7 @@ impl Inf<'_> {
                             Some(t) if t.is_int() && p.segs.len() == 2 && segs[1] == "saturating_add"
                                 && p.segs.iter().all(|seg| seg.args.is_empty()) && self.fn_by(p).is_none() =>
                             {
-                                self.known(Ty::Fn(intern_fn(FnTy { params: vec![t, t], ret: t })))
+                                self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, params: vec![t, t], ret: t })))
                             }
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
                             // (`char::UNICODE_VERSION`: a `(u8, u8, u8)`)
@@ -5336,7 +5336,7 @@ impl Inf<'_> {
                 if !fs.generics.is_empty() {
                     continue;
                 }
-                let ft = Ty::Fn(intern_fn(crate::types::FnTy { params: fs.params.clone(), ret: fs.ret }));
+                let ft = Ty::Fn(intern_fn(crate::types::FnTy { foreign_abi: fs.foreign_abi, params: fs.params.clone(), ret: fs.ret }));
                 any |= self.prog.match_ty(pt, ft, &mut sol);
             }
             if any {

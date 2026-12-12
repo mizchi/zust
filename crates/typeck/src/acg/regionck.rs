@@ -1154,7 +1154,7 @@ fn dyn_arg_lts(t: &PTy, aliases: &HashMap<String, (Vec<String>, crate::types::Ty
             }
             PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => named(i, aliases, out, depth + 1),
             PTy::Tuple(ts) => ts.iter().for_each(|x| named(x, aliases, out, depth + 1)),
-            PTy::Fn(ps, r) => {
+            PTy::Fn(ps, r, _) => {
                 ps.iter().for_each(|x| named(x, aliases, out, depth + 1));
                 named(r, aliases, out, depth + 1);
             }
@@ -4259,7 +4259,7 @@ impl Cx<'_> {
     /// The tree of a fn pointer annotation with holes (`fn(_, &'a T) -> &'static T`), part by part: a hole's regions
     /// fresh, the other parts' as written. None where a hole is not a whole part
     fn rg_fn_ann_holes(&mut self, a: &PTy, t: Ty) -> Option<RT> {
-        let (PTy::Fn(ps, r), Ty::Fn(ft)) = (a, t) else { return None };
+        let (PTy::Fn(ps, r, _), Ty::Fn(ft)) = (a, t) else { return None };
         if ps.len() != ft.params.len() {
             return None;
         }
@@ -4400,7 +4400,7 @@ impl Cx<'_> {
         if params.iter().any(|&t| prog.has_param(t)) || prog.has_param(ret) {
             return None;
         }
-        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret }));
+        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret }));
         (count(prog, t, 0) == Some(tree.len())).then_some((t, tree))
     }
 
@@ -6594,7 +6594,7 @@ impl Cx<'_> {
     /// lifetimes or 'static (`let _: fn(&()) = |_: &'a ()| {};`): as where a bound binds it (rg_closure_ann_bound)
     pub(crate) fn rg_closure_fnptr(&mut self, ann: &PTy, init: &Expr) {
         let c = super::strip_paren(init);
-        let (PTy::Fn(ps, _), Expr::Closure(_, inputs, ..)) = (ann, c) else { return };
+        let (PTy::Fn(ps, _, _), Expr::Closure(_, inputs, ..)) = (ann, c) else { return };
         if ps.len() != inputs.len() || !inputs.iter().any(|(_, a)| a.as_ref().is_some_and(crate::regions::names_lt)) {
             return;
         }

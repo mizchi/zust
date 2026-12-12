@@ -157,6 +157,7 @@ P2d p2d_scale(P2d p, double k) { P2d r = { p.x * k, p.y * k }; return r; }
 P4f p4f_rev(P4f p) { P4f r = { p.d, p.c, p.b, p.a }; return r; }
 Mix mix_swap(Mix m, int bump) { Mix r = { (long)m.b + bump, (double)m.a }; return r; }
 Small small_inc(Small s) { Small r = { s.a + 1, (char)(s.b + 1) }; return r; }
+Small (*small_callback(void))(Small) { return small_inc; }
 double p3f_sum(P3f p, P2d q) { return p.a + p.b + p.c + q.x + q.y; }
 typedef union { double a; double b; } Ud;
 Ud ud_half(Ud u) { Ud r; r.a = u.b / 2; return r; }
@@ -177,11 +178,16 @@ unsafe extern "C" {
     fn p4f_rev(p: P4f) -> P4f;
     fn mix_swap(m: Mix, bump: i32) -> Mix;
     fn small_inc(s: Small) -> Small;
+    fn small_callback() -> unsafe extern "C" fn(Small) -> Small;
     fn p3f_sum(p: P3f, q: P2d) -> f64;
     fn ud_half(u: Ud) -> Ud;
     fn six_p2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, p: P2d) -> f64;
     fn nine_p2d(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, p: P2d) -> i64;
 }
+fn invoke<T>(f: unsafe extern "C" fn(T, f64) -> T, value: T, scale: f64) -> T {
+    unsafe { f(value, scale) }
+}
+
 fn main() {
     unsafe {
         println!("{:?}", p2d_scale(P2d { x: 1.5, y: -2.0 }, 3.0));
@@ -193,6 +199,18 @@ fn main() {
         println!("{}", six_p2d(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, P2d { x: 0.5, y: 4.0 }));
         // (the general registers used up by scalars: a struct of doubles still goes in FP registers)
         println!("{}", nine_p2d(1, 2, 3, 4, 5, 6, 7, 8, 9, P2d { x: 2.0, y: 50.0 }));
+
+        let scaled = invoke(p2d_scale, P2d { x: 1.5, y: -2.0 }, 3.0);
+        assert_eq!(scaled.x, 4.5);
+        assert_eq!(scaled.y, -6.0);
+        let swap: unsafe extern "C" fn(Mix, i32) -> Mix = mix_swap;
+        let mixed = swap(Mix { a: 7, b: 9.75 }, 100);
+        assert_eq!(mixed.a, 109);
+        assert_eq!(mixed.b, 7.0);
+        let callback = small_callback();
+        let incremented = callback(Small { a: 41, b: 9 });
+        assert_eq!(incremented.a, 42);
+        assert_eq!(incremented.b, 10);
     }
 }
 "#;
