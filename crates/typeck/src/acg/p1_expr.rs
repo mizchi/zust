@@ -130,6 +130,7 @@ impl Cx<'_> {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn private_field_at(&self, sid: u32, field: &str, at: Sp) -> Option<(&'static str, &str)> {
         if !self.user_code || at.line == 0 {
             return None;

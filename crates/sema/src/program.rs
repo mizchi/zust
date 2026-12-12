@@ -182,10 +182,10 @@ impl FieldPriv {
         }
     }
 
-    fn inaccessible_field(&self, owner: &str, field: &str, line: u32) -> Option<&'static str> {
+    fn inaccessible_field(&self, owner: &str, field: &str, line: impl FnOnce() -> Option<u32>) -> Option<&'static str> {
         let (kind, fields) = self.fields.get(owner)?;
         let (_, scope) = fields.iter().find(|(name, _)| name == field)?;
-        let site = self.module_of(line)?;
+        let site = self.module_of(line()?)?;
         (!self.within(site, *scope)).then_some(*kind)
     }
 }
@@ -19813,19 +19813,23 @@ impl Program {
     }
 
     /// The kind and name of the type when its field is private at the access site.
+    #[inline]
     pub fn inaccessible_field(&self, sid: u32, field: &str, line: Option<u32>) -> Option<(&'static str, &str)> {
         if self.field_priv.is_none() && self.tuple_field_priv.is_none() {
             return None;
         }
+        self.scoped_field_access(sid, field, line)
+    }
+
+    #[cold]
+    fn scoped_field_access(&self, sid: u32, field: &str, line: Option<u32>) -> Option<(&'static str, &str)> {
         let owner = self.structs[self.base_of(sid) as usize].name.as_str();
         let item = || SCOPE_ITEM.with(|item| item.get()).map(|item| item as usize);
         let kind = self.field_priv.as_deref().and_then(|privacy| {
-            let line = line.or_else(|| self.item_lines.get(item()?).copied())?;
-            privacy.inaccessible_field(owner, field, line)
+            privacy.inaccessible_field(owner, field, || line.or_else(|| self.item_lines.get(item()?).copied()))
         }).or_else(|| {
             let privacy = self.tuple_field_priv.as_deref()?;
-            let line = *self.tuple_field_item_lines.get(item()?)?;
-            privacy.inaccessible_field(owner, field, line)
+            privacy.inaccessible_field(owner, field, || self.tuple_field_item_lines.get(item()?).copied())
         })?;
         Some((kind, owner))
     }

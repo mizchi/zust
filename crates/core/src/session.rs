@@ -3394,15 +3394,18 @@ impl Session {
             let tokens = crate::lexer::tokenize(own.as_bytes());
             let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods);
         }
-        if !self.ctx.map.inputs.is_empty() && has_mod_word && prog.sigs.iter().any(|sig| {
-            sig.impl_trait.as_deref().is_some_and(|name| name.rsplit("::").next() == Some("Deref"))
-                && sig.self_ty.is_some_and(|ty| {
-                    let Ty::Struct(sid) = ty else { return false };
-                    let base = prog.base_of(sid) as usize;
-                    prog.struct_item.get(base).is_some_and(|&item| (item as usize) < user_src)
-                        && prog.structs[base].fields.first().is_some_and(|(name, ..)| name == "0")
-                })
-        }) {
+        if !self.ctx.map.inputs.is_empty() && has_mod_word
+            && items[..user_src].last().is_some_and(|item| src[..item.end].contains("Deref"))
+            && prog.sigs.iter().any(|sig| {
+                sig.impl_trait.as_deref().is_some_and(|name| name.rsplit("::").next() == Some("Deref"))
+                    && sig.self_ty.is_some_and(|ty| {
+                        let Ty::Struct(sid) = ty else { return false };
+                        let base = prog.base_of(sid) as usize;
+                        prog.struct_item.get(base).is_some_and(|&item| (item as usize) < user_src)
+                            && prog.structs[base].fields.first().is_some_and(|(name, ..)| name == "0")
+                    })
+            })
+        {
             let tokens;
             let tokens = if let Some(tokens) = &src0_toks { tokens } else {
                 tokens = crate::lexer::tokenize(src0.as_bytes());
@@ -3420,6 +3423,7 @@ impl Session {
         if scoped_methods {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
+        let fpriv = fpriv.take().filter(|privacy| !privacy.fields.is_empty() || !privacy.methods.is_empty());
         if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || fpriv.is_some()
             || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods()
         {
@@ -3454,7 +3458,7 @@ impl Session {
         prog.variant_binding_key = binding_key;
         // (the program has modules: read from its source as written, before flattening blanks their headers)
         prog.has_mods = has_mod_word;
-        prog.field_priv = fpriv.take();
+        prog.field_priv = fpriv;
         prog.lower_consts = prog.consts.iter().any(|c| !c.name.contains("::") && c.name.trim_start_matches('_').starts_with(|ch: char| ch.is_lowercase()));
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
