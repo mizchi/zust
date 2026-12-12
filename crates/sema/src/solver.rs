@@ -2383,6 +2383,58 @@ impl Solver<'_> {
                 break;
             }
         }
+        if !self.gen_fns.is_empty() && prog.tdb.has_callable_signatures() {
+            self.hint_trait_bounded_fn_items(&pending);
+        }
+    }
+
+    /// A bound on a function item can constrain its signature through a callable blanket impl.
+    #[cold]
+    fn hint_trait_bounded_fn_items(&mut self, bounds: &[(u32, &str, Option<Vec<u32>>)]) {
+        let prog = self.prog;
+        let mut hints = crate::fxhash::FxMap::<u32, Option<(&crate::types::FnTy, Vec<(u8, u32)>)>>::default();
+        for (var, tr, args) in bounds {
+            let Some(args) = args else { continue };
+            let root = self.find(*var);
+            if self.shape[root as usize].is_some() || !(0..self.gen_fns.len()).any(|index| {
+                let item = self.gen_fns[index].0;
+                self.find(item) == root
+            }) {
+                continue;
+            }
+            let candidate = if let Some((signature, template)) = prog.tdb.callable_signature_template(tr, args.len()) {
+                let bindings = template.iter().zip(args).filter_map(|(&ty, &var)| {
+                    let Ty::Param(index) = ty else { return None };
+                    Some((index, self.find(var)))
+                }).collect();
+                (signature, bindings)
+            } else {
+                let actual = args.iter().map(|&arg| {
+                    self.known_in_full(arg, 0).then(|| self.resolve(arg)).flatten()
+                }).collect::<Option<Vec<_>>>();
+                let Some(Ty::Fn(signature)) = actual.and_then(|args| prog.tdb.closure_signature(prog, tr, &args)) else { continue };
+                (signature, vec![])
+            };
+            hints.entry(root).and_modify(|hint| {
+                if hint.as_ref() != Some(&candidate) {
+                    *hint = None;
+                }
+            }).or_insert(Some(candidate));
+        }
+        for (root, hint) in hints {
+            let Some((signature, bindings)) = hint else { continue };
+            let Some((params, result)) = self.gen_fn_sig(root, signature.params.len()) else { continue };
+            let mut variables = vec![];
+            for (index, var) in bindings {
+                let len = variables.len().max(index as usize + 1);
+                variables.resize(len, None);
+                variables[index as usize] = Some(var);
+            }
+            for (var, ty) in params.into_iter().zip(signature.params.iter().copied()).chain([(result, signature.ret)]) {
+                let ty = self.known_g(ty, &mut variables);
+                self.unify(var, ty);
+            }
+        }
     }
 
     /// Infer a partially known type from the only impl that can satisfy a bound with type arguments.
