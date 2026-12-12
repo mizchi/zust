@@ -882,6 +882,29 @@ struct ConstCallableObligation {
     static_return: Option<Ty>,
 }
 
+/// A standard Path behind references, smart pointers, or Option, as written before Path becomes str.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathNesting(u32);
+
+#[derive(Clone, Copy)]
+pub(crate) enum PathWrapper {
+    Pointer = 1,
+    Option = 2,
+}
+
+impl PathNesting {
+    pub(crate) const PATH: Self = Self(0);
+
+    fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
+        // Each wrapper uses two bits. The outermost wrapper is in the low bits.
+        (self.0 <= u32::MAX >> 2).then_some(Self((self.0 << 2) | wrapper as u32))
+    }
+
+    pub(crate) fn unwrap(self, wrapper: PathWrapper) -> Option<Self> {
+        (self.0 & 3 == wrapper as u32).then_some(Self(self.0 >> 2))
+    }
+}
+
 #[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
@@ -896,6 +919,7 @@ pub struct Program {
     pub track_path_values: bool,
     /// Parameters written as `Path`, before resolution erases the prelude alias.
     pub path_params: FxMap<u32, Vec<usize>>,
+    path_fields: FxMap<u32, Vec<(String, PathNesting)>>,
     pub path_returns: FxSet<u32>,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
@@ -3012,6 +3036,7 @@ impl Program {
             path_to_owned: None,
             track_path_values: false,
             path_params: FxMap::default(),
+            path_fields: FxMap::default(),
             path_returns: FxSet::default(),
             sigs: vec![],
             item_of: vec![],
@@ -6047,6 +6072,16 @@ impl Program {
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
+        if p.track_path_values {
+            for (name, fields) in sums.iter().take(user).flat_map(|sm| &sm.structs) {
+                let Some(&id) = p.struct_index.get(name) else { continue };
+                for (name, ty) in fields {
+                    if let Some(path) = p.path_nesting(ty, |name| p.structs[id as usize].generics.iter().any(|param| param == name)) {
+                        p.path_fields.entry(id).or_default().push((name.clone(), path));
+                    }
+                }
+            }
+        }
         if let Some(checks) = p.scalar_const_bound_checks.take() {
             for ScalarConstBoundCheck { ty, bound, line } in checks.lock().unwrap().iter() {
                 if !p.scalar_const_bound_holds(*ty, bound) {
@@ -6711,6 +6746,63 @@ impl Program {
         for (m, e) in add {
             self.ref_dispatch.entry(m).or_default().push(e);
         }
+    }
+
+    pub(crate) fn path_nesting(&self, ty: &TySyn, is_parameter: impl Fn(&str) -> bool) -> Option<PathNesting> {
+        self.path_nesting_at(ty, &is_parameter, 0)
+    }
+
+    fn path_nesting_at(&self, mut ty: &TySyn, is_parameter: &impl Fn(&str) -> bool, depth: u32) -> Option<PathNesting> {
+        if depth == 16 {
+            return None;
+        }
+        while let TySyn::Ref(_, inner) = ty {
+            ty = inner;
+        }
+        if let TySyn::Named(name) = ty && is_parameter(name) {
+            return None;
+        }
+        if self.std_path_type(ty) {
+            return Some(PathNesting::PATH);
+        }
+        match ty {
+            TySyn::Named(name) => {
+                let (params, target) = self.aliases.get(name)?;
+                if self.struct_index.contains_key(name) || !params.is_empty() {
+                    return None;
+                }
+                self.path_nesting_at(target, is_parameter, depth + 1)
+            }
+            TySyn::App(name, args) if let [inner] = args.as_slice() => {
+                let wrapper = match name.as_str() {
+                    "Box" if !self.struct_index.contains_key(name) => PathWrapper::Pointer,
+                    "std::boxed::Box" | "alloc::boxed::Box" => PathWrapper::Pointer,
+                    "Arc" | "Rc" => {
+                        let &id = self.struct_index.get(name)?;
+                        if *self.struct_item.get(id as usize)? < self.std_items_from {
+                            return None;
+                        }
+                        PathWrapper::Pointer
+                    }
+                    "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc" => PathWrapper::Pointer,
+                    "Option" => {
+                        let &id = self.struct_index.get(name)?;
+                        if *self.struct_item.get(id as usize)? < self.std_items_from {
+                            return None;
+                        }
+                        PathWrapper::Option
+                    }
+                    "std::option::Option" | "core::option::Option" => PathWrapper::Option,
+                    _ => return None,
+                };
+                self.path_nesting_at(inner, is_parameter, depth + 1)?.wrap(wrapper)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn field_path(&self, base: u32, field: &str) -> Option<PathNesting> {
+        self.path_fields.get(&base)?.iter().find_map(|(name, path)| (name == field).then_some(*path))
     }
 
     /// Whether a type's text names std's Path or OsStr (`Path`, `std::path::Path`, `OsStr`), which the prelude has as

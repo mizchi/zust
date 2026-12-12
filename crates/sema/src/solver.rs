@@ -1811,23 +1811,23 @@ impl<'p> Solver<'p> {
         self.prog.structs[st as usize].args.iter().position(|&a| a == Ty::Param(i))
     }
     /// 自動 deref しながらフィールドの型を引く
-    pub fn field(&mut self, base: u32, name: &str) -> u32 {
+    pub(crate) fn field(&mut self, base: u32, name: &str) -> (u32, Option<crate::program::PathNesting>) {
         self.field_at(base, name, 0)
     }
     /// (depth: the derefs followed. As far as rustc's recursion limit (128): a cycle through other types (`A` to `B` to
     /// `A`) ends, and lowering reports it (E0055))
-    fn field_at(&mut self, base: u32, name: &str, depth: u32) -> u32 {
+    fn field_at(&mut self, base: u32, name: &str, depth: u32) -> (u32, Option<crate::program::PathNesting>) {
         let v = self.deref_expr(base);
         let r = self.find(v);
         let sid = match self.shape[r as usize] {
             Some(Shape::Known(Ty::Struct(sid))) => sid,
             Some(Shape::Adt(b, _, _)) => b,
-            _ => return self.var(),
+            _ => return (self.var(), None),
         };
         let b = self.prog.base_of(sid);
         let vars = self.adt_view(v, b);
         match self.prog.field(b, name) {
-            Some((ft, _)) => self.field_var(ft, &vars),
+            Some((ft, _)) => (self.field_var(ft, &vars), self.prog.field_path(b, name)),
             // (フィールドがなく Deref を実装した型 (`self.prog` で self: &Inf → Solver): deref の先のフィールド)
             None => match self.prog.method(sid, "deref").map(|d| (d, self.prog.sigs[d as usize].ret)) {
                 // (not to itself: `impl Deref for Foo { type Target = Foo }` would never end)
@@ -1840,7 +1840,7 @@ impl<'p> Solver<'p> {
                     let k = vars[self.deref_arg(d, *i).unwrap_or(0)];
                     self.field_at(k, name, depth + 1)
                 }
-                _ => self.var(),
+                _ => (self.var(), None),
             },
         }
     }
@@ -3152,12 +3152,13 @@ impl<'p> Solver<'p> {
         }
     }
 
-    pub fn bind_name(&mut self, name: String, v: u32, mode: Option<bool>) {
+    pub fn bind_name(&mut self, name: String, v: u32, mode: Option<bool>) -> u32 {
         let v = match mode {
             Some(m) => self.with(Shape::Ref(m, v)),
             None => v,
         };
         self.scopes.last_mut().unwrap().push((name, v));
+        v
     }
 
     /// (two plain loops: a `flat_map` over the reversed scopes was not inlined, and cost about 8M instructions of a
