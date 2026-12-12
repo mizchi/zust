@@ -1730,6 +1730,12 @@ impl Cx<'_> {
         {
             return err(msp.at, format!("multiple applicable items in scope {}", super::RIGID_METHOD_AMBIGUITY));
         }
+        if method == "push" && self.explicit_trait.is_none() && !self.texts.os_string_push.is_empty()
+            && self.texts.os_string_push.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let call = self.keep_expr(Expr::MethodCall(recv.clone(), "__push_os".into(), gargs.clone(), margs.clone(), msp));
+            return self.method_call_inner(call, expected);
+        }
         if method == "to_owned" && self.explicit_trait.is_none()
             && self.texts.path_to_owned.contains(&crate::ast_infer::expr_hash(e))
         {

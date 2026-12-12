@@ -11160,6 +11160,12 @@ pub type Path = str;
 pub type OsStr = str;
 pub type OsString = String;
 
+impl String {
+    pub fn __push_os<P: __AsPathStr>(&mut self, value: P) {
+        self.push_str(value.__as_path_str());
+    }
+}
+
 pub fn __exr_str_to_os_string<G>(s: &str) -> OsString {
     String::from(s)
 }
@@ -11235,7 +11241,7 @@ pub struct PrefixComponent<'a> {
 }
 
 impl<'a> PrefixComponent<'a> {
-    pub fn as_os_str(&self) -> &'a str {
+    pub fn as_os_str(&self) -> &'a OsStr {
         self.text
     }
     pub fn kind(&self) -> Prefix<'a> {
@@ -11253,7 +11259,7 @@ pub enum Component<'a> {
 }
 
 impl<'a> Component<'a> {
-    pub fn as_os_str(self) -> &'a str {
+    pub fn as_os_str(self) -> &'a OsStr {
         match self {
             Component::Prefix(prefix) => prefix.as_os_str(),
             Component::RootDir => "/",
@@ -11493,7 +11499,7 @@ pub trait __PathExt {
     fn with_file_name<S: __AsPathStr>(&self, name: S) -> PathBuf;
     fn to_string_lossy(&self) -> Cow<'_, str>;
     fn to_str(&self) -> Option<&str>;
-    fn as_os_str(&self) -> &str;
+    fn as_os_str(&self) -> &OsStr;
     fn to_path_buf(&self) -> PathBuf;
     fn exists(&self) -> bool;
     fn try_exists(&self) -> Result<bool, IoError>;
@@ -11589,7 +11595,7 @@ impl __PathExt for str {
     fn as_encoded_bytes(&self) -> &[u8] {
         self.as_bytes()
     }
-    fn as_os_str(&self) -> &str {
+    fn as_os_str(&self) -> &OsStr {
         self
     }
     fn to_path_buf(&self) -> PathBuf {
@@ -11671,7 +11677,7 @@ impl PathBuf {
     pub fn as_path(&self) -> &str {
         self.s.as_str()
     }
-    pub fn into_os_string(self) -> String {
+    pub fn into_os_string(self) -> OsString {
         self.s
     }
     pub fn into_boxed_path(self) -> __BoxPath {
@@ -11758,7 +11764,7 @@ impl String {
         Ok(self)
     }
     // (OsString's own, which a path names as a value: `iter.map(OsString::as_os_str)` (clap_builder))
-    pub fn as_os_str(&self) -> &str {
+    pub fn as_os_str(&self) -> &OsStr {
         self.as_str()
     }
     pub fn into_boxed_os_str(self) -> Box<str> {
