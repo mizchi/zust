@@ -2360,13 +2360,15 @@ impl Solver<'_> {
                 return false;
             }
             let concrete = fit.concrete.unwrap();
-            for bindings in fit.params {
-                let resolved: Vec<_> = bindings.into_iter().map(|b| match b {
-                    FitBind::Var(var) => concrete.get(&var).copied().map_or(b, FitBind::Ty),
-                    FitBind::Ty(_) => b,
-                }).collect();
-                for (i, &binding) in resolved.iter().enumerate() {
-                    if !resolved[..i].iter().all(|&previous| self.fit_compat(previous, binding, 0)) {
+            for mut bindings in fit.params {
+                if bindings.len() < 2 { continue; }
+                for binding in &mut bindings {
+                    if let FitBind::Var(var) = *binding && let Some(&ty) = concrete.get(&var) {
+                        *binding = FitBind::Ty(ty);
+                    }
+                }
+                for (i, &binding) in bindings.iter().enumerate() {
+                    if !bindings[..i].iter().all(|&previous| self.fit_compat(previous, binding, 0)) {
                         return false;
                     }
                 }
@@ -2576,7 +2578,7 @@ impl Solver<'_> {
         }
         // (each earlier binding against the new one, part by part where both are known: `Vec<(u8, _)>` is no
         // `Vec<(u16, _)>`, `Vec<_>` no `u8`)
-        for p in sol[g].clone() {
+        for &p in &sol[g] {
             if !self.fit_compat(p, b, 0) {
                 return false;
             }
