@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797089467487,
+  "lastUpdate": 1797089475138,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -464252,6 +464252,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/daa713aa5171a0c49e9abcc1982468c178986429"
         },
         "date": 1797088726836,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.97,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2186,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1674,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 93.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6439,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f521b4a19cc996284b03f8f166f0fa4ae607dc40",
+          "message": "Evaluate scalar const methods on records when emission is unsupported (#1897)",
+          "timestamp": "2026-12-13T00:16:05+09:00",
+          "tree_id": "cb8dbf8adab62faea327f888f45a15ae9f77a004",
+          "url": "https://github.com/mizchi/zust/commit/f521b4a19cc996284b03f8f166f0fa4ae607dc40"
+        },
+        "date": 1797089474050,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
