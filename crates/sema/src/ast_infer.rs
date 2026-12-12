@@ -4613,7 +4613,7 @@ impl Inf<'_> {
                 Expr::Ref(false, inner) => &**inner,
                 x => x,
             };
-            return self.method_call(recv, &m.name, &vec![], &[]);
+            return self.method_call(recv, &m.name, &vec![], &[], Default::default());
         }
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets); also `<&[T;
         // N]>::try_from(&s[..N])` of a slice (chrono))
