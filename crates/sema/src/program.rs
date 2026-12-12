@@ -10615,7 +10615,12 @@ impl Program {
                 let types = self.const_fn_tys.get(name).map(|(types, _)| types.as_slice()).unwrap_or_default();
                 let mut env = vec![];
                 for (i, (parameter, arg)) in parameters.iter().zip(args).enumerate() {
-                    let want = types.get(i).and_then(|ty| It::of_name(&self.prim_of_name(ty)));
+                    let declared = types.get(i);
+                    let want = declared.and_then(|ty| It::of_name(&self.prim_of_name(ty)));
+                    if want.is_none() && let Some(record) = declared.and_then(|name| self.const_record_argument(name, arg, depth + 1)) {
+                        env.push((parameter.clone(), 0, None, Some(record?)));
+                        continue;
+                    }
                     let (value, ty) = self.eval_t(arg, depth + 1, want)?;
                     let ty = want.or(ty);
                     env.push((parameter.clone(), ty.map_or(value, |t| t.wrap(value)), ty, None));
@@ -10642,6 +10647,10 @@ impl Program {
                 let (field, from_const) = self.const_field(x, f, depth + 1)?;
                 let (part, other) = self.const_part(&field, depth + 1, pick)?;
                 Ok((part, from_const || other))
+            }
+            Expr::Path(None, p) if let Some((id, name)) = crate::ast_consteval::assoc_const(self, p) => {
+                let value = self.const_initializer(name, &self.consts[id as usize].expr)?;
+                Ok((self.const_part(&value, depth + 1, pick)?.0, true))
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let ci = *self.const_index.get(p.segs[0].name.as_str()).ok_or("unsupported expression in constant")?;
@@ -10783,6 +10792,22 @@ impl Program {
             }
             _ => None,
         }).map(|(record, _)| record)
+    }
+
+    /// Bind a non-generic record argument as an evaluated value in the callee's environment.
+    fn const_record_argument(&self, declared: &str, arg: &crate::parse::Expr, depth: u32) -> Option<R<crate::parse::Expr>> {
+        let id = self.struct_index.get(declared).copied().or_else(|| self.alias_adt(declared))?;
+        let definition = &self.structs[id as usize];
+        if definition.is_enum || !definition.generics.is_empty() {
+            return None;
+        }
+        Some((|| {
+            let value = self.const_record_value(arg, depth)?;
+            if self.const_ty_of(&value) != Some(Ty::Struct(id)) {
+                return Err("mismatched record argument type in constant call".into());
+            }
+            Ok(value)
+        })())
     }
 
     pub(crate) fn const_record_value(&self, expr: &crate::parse::Expr, depth: u32) -> R<crate::parse::Expr> {
@@ -13317,6 +13342,10 @@ impl Program {
                         env.push((n.clone(), 0, None, Some(a.clone())));
                         continue;
                     }
+                    if pt.is_none() && let Some(record) = param.and_then(|name| self.const_record_argument(name, a, depth + 1)) {
+                        env.push((n.clone(), 0, None, Some(record?)));
+                        continue;
+                    }
                     let (v, t) = eval(a, depth + 1, pt)?;
                     let t = pt.or(t);
                     env.push((n.clone(), t.map_or(v, |it| it.wrap(v)), t, None));
@@ -14064,7 +14093,13 @@ impl Program {
                 {
                     return Some(ty);
                 }
-                let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
+                let name = self.const_fn_name(path)?;
+                let (_, ret) = self.const_fn_tys.get(name)?;
+                if ret == "Self" && let Some(owner) = self.const_self_name(name)
+                    && let Some(&id) = self.struct_index.get(&owner)
+                {
+                    return Some(Ty::Struct(id));
+                }
                 self.struct_index.get(ret).copied().map(Ty::Struct).or_else(|| self.alias_adt(ret).map(Ty::Struct)).or_else(|| {
                     let signature = &self.sigs[self.fn_by_p(&PPath::of(path), None)? as usize];
                     (!signature.is_generic() && matches!(signature.ret, Ty::Struct(_))).then_some(signature.ret)
@@ -14083,6 +14118,27 @@ impl Program {
                 Ty::Struct(sid) => self.field(sid, f).map(|(ty, _)| ty),
                 _ => None,
             },
+            // (an associated record constant, `S::C` of `const C: Self = Self { x: !0 }`: its type, also before the
+            // constants' types are resolved (a layout's `[u8; N]`), for its fields' types)
+            Expr::Path(None, p) if let Some((ci, name)) = crate::ast_consteval::assoc_const(self, p) => {
+                let mut t = match self.consts[ci as usize].ty {
+                    Ty::Unit => {
+                        let TySyn::Named(written) = self.early_syn.get(&ci)? else { return None };
+                        let owner = if written == "Self" { self.const_self_name(name)? } else { written.clone() };
+                        let id = self.struct_index.get(&owner).copied().or_else(|| self.alias_adt(&owner))?;
+                        let definition = &self.structs[id as usize];
+                        if definition.is_enum || !definition.generics.is_empty() {
+                            return None;
+                        }
+                        Ty::Struct(id)
+                    }
+                    t => t,
+                };
+                while let Ty::Ref(_, x) = t {
+                    t = *x;
+                }
+                Some(t)
+            }
             // (through references: `const R: &[u8; 1]` indexes as a `[u8; 1]`)
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let mut t = self.const_index.get(p.segs[0].name.as_str()).map(|&ci| self.consts[ci as usize].ty)?;
