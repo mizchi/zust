@@ -8096,14 +8096,21 @@ fn rename_module_collisions_pass(
                 let mut full = vec![];
                 let future_type = matches!(mpath, [root, module] if matches!(root.as_slice(), b"std" | b"core")
                     && module == b"future" && matches!(name[0].as_slice(), b"Ready" | b"Pending"));
-                if future_type {
-                    full.extend_from_slice(b"::");
-                }
-                for (i, seg) in path.iter().enumerate() {
-                    if i > 0 {
+                if matches!(mpath, [root, module] if matches!(root.as_slice(), b"std" | b"core")
+                    && module == b"hint" && name[0] == b"assert_unchecked")
+                {
+                    // Keep the import's identity after scope flattening, including in const bodies.
+                    full.extend_from_slice(b"__core_assert_unchecked");
+                } else {
+                    if future_type {
                         full.extend_from_slice(b"::");
                     }
-                    full.extend_from_slice(seg);
+                    for (i, seg) in path.iter().enumerate() {
+                        if i > 0 {
+                            full.extend_from_slice(b"::");
+                        }
+                        full.extend_from_slice(seg);
+                    }
                 }
                 // (a `self` entry, `use std::io::{self as sio};`, the module only: no macro)
                 let std_sync_module = match path.as_slice() {
