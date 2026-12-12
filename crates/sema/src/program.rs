@@ -5458,6 +5458,8 @@ impl Program {
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.impl_head.as_deref())
         };
         p.check_trait_signature_types(items, sums, &user_impl_methods, dependency_items)?;
+        // (self_regions_mismatch's variances and ADT outlives, computed once for all the program's methods)
+        let mut self_walks = SelfRegionWalks::default();
         // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
         // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
         let captures_all = |s: &FnSig| {
@@ -5493,7 +5495,7 @@ impl Program {
                 if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii as u32), user as u32) {
                     return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii].line));
                 }
-                if self_regions_mismatch(&p, ds, ms, impl_regions(ii as u32).zip(impl_head(ii as u32)), user as u32) {
+                if self_regions_mismatch(&p, ds, ms, impl_regions(ii as u32).zip(impl_head(ii as u32)), user as u32, &mut self_walks) {
                     return Err(format!("{}:1: method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", items[ii].line));
                 }
             }
@@ -5582,7 +5584,7 @@ impl Program {
                             }
                         }
                         let item = p.item_of[mi as usize];
-                        if self_regions_mismatch(&p, ds, ms, item.and_then(impl_regions).zip(item.and_then(impl_head)), user as u32) {
+                        if self_regions_mismatch(&p, ds, ms, item.and_then(impl_regions).zip(item.and_then(impl_head)), user as u32, &mut self_walks) {
                             return Err(format!("{}method not compatible with trait: lifetime mismatch in `{m}` of `{tr}` (E0308)", line()));
                         }
                     }
@@ -20400,7 +20402,9 @@ fn const_regions_mismatch(p: &Program, declared: (Ty, &[u8]), own: (Ty, &[u8]), 
 /// or 'static are compared (the method's own are the impl's to choose), under the outlives the header declares or its
 /// self type implies, and those the declaration's parameters imply with the self type for `Self` (not what the impl's
 /// own signature implies: rustc reads the trait's). A declaration with where clauses of its own is left alone
-fn self_regions_mismatch(p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&RImplSyn, &RHeadSyn)>, prelude_from: u32) -> bool {
+fn self_regions_mismatch(
+    p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&RImplSyn, &RHeadSyn)>, prelude_from: u32, cache: &mut SelfRegionWalks,
+) -> bool {
     let (Some(mr), Some(self_ty), Some((header, head))) = (ms.regions.as_deref(), ms.self_ty, header) else { return false };
     // (what the trait path's type arguments imply (`impl<'a, 'b> Tr<&'a &'b ()> for ..`) is not read: left alone)
     if head.trait_args.iter().flatten().any(|&code| code <= R_STATIC) {
@@ -20432,6 +20436,22 @@ fn self_regions_mismatch(p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&R
         return false;
     }
     let Some(k) = ds.generics.iter().position(|(name, _)| name == "Self") else { return false };
+    // (only a parameter or the result the declaration writes with `Self` (not in a projection, which the walk does
+    // not follow) can differ: none, or only a receiver whose slots end with the self type's (`&self`, `self:
+    // Box<Self>`), which is the self type itself, leaves nothing to compare)
+    fn names_self(p: &Program, t: Ty, k: u8) -> bool {
+        match t {
+            Ty::Assoc(_) => false,
+            Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Box(x) | Ty::Array(x, _) => names_self(p, *x, k),
+            Ty::Struct(sid) => p.structs[sid as usize].args.iter().any(|&a| names_self(p, a, k)),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&t| names_self(p, t, k)),
+            _ => p.names_param(t, k),
+        }
+    }
+    let receiver = |i: usize| i == 0 && ds.has_self && mr.slots[0].ends_with(&mr.self_slots);
+    if !ds.params.iter().chain([&ds.ret]).enumerate().any(|(i, &t)| !receiver(i) && names_self(p, t, k as u8)) {
+        return false;
+    }
     /// The regions compared are Static and Header ones (codes of the impl's signature); the declaration's own
     /// lifetimes (Own, by code) and elided ones (Elided, by parameter and slot) only relate them
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20458,69 +20478,84 @@ fn self_regions_mismatch(p: &Program, ds: &FnSig, ms: &FnSig, header: Option<(&R
         _ => None,
     };
     let mut walk = MethodRegionWalk {
-        program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+        program: p,
+        variances: cache.variances.take().unwrap_or_else(|| VarianceCache::before_driver_setup(prelude_from)),
+        adt_outlives: std::mem::take(&mut cache.adt_outlives),
         self_sub: Some((k as u8, self_ty, mr.self_slots.clone())),
     };
-    let mut assumptions: Vec<(Region, Region)> = mr.outlives.iter().filter_map(|&(long, short)| Some((region(long)?, region(short)?))).collect();
-    // (what the self type's well-formedness implies: `&'a &'b u8`, a struct's `&'a &'b` field: 'b: 'a)
-    {
-        let mut slots = MethodRegionSlots::default();
-        let own = mr.self_slots.as_slice();
-        if visit_method_regions(&mut walk, (self_ty, self_ty), &mut (own, own), Var::Co, 0, (None, false), &mut slots).is_some() {
-            let code = |slot: Option<usize>| match slot {
-                None => Some(Region::Static),
-                Some(slot) => region(slots.paired.get(slot)?.0),
-            };
-            assumptions.extend(slots.implied.iter().filter_map(|&(long, short)| Some((code(long)?, code(short)?))));
+    // (the rest with the walk's caches, which go back to `cache` after)
+    let mismatch = 'walk: {
+        let mut assumptions: Vec<(Region, Region)> = mr.outlives.iter().filter_map(|&(long, short)| Some((region(long)?, region(short)?))).collect();
+        // (what the self type's well-formedness implies: `&'a &'b u8`, a struct's `&'a &'b` field: 'b: 'a)
+        {
+            let mut slots = MethodRegionSlots::default();
+            let own = mr.self_slots.as_slice();
+            if visit_method_regions(&mut walk, (self_ty, self_ty), &mut (own, own), Var::Co, 0, (None, false), &mut slots).is_some() {
+                let code = |slot: Option<usize>| match slot {
+                    None => Some(Region::Static),
+                    Some(slot) => region(slots.paired.get(slot)?.0),
+                };
+                assumptions.extend(slots.implied.iter().filter_map(|&(long, short)| Some((code(long)?, code(short)?))));
+            }
         }
-    }
-    let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
-    let mut requirements = Vec::new();
-    for (i, ((dt, mt), (dslots, mslots))) in types.zip(dslots.iter().zip(&mr.slots)).enumerate() {
-        let input = i < ds.params.len();
-        let mut slots = MethodRegionSlots::default();
-        if visit_method_regions(&mut walk, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots).is_none() {
-            // (a parameter the walk does not follow may imply what the comparison would need)
-            if input && p.has_param(dt) { return false; }
-            continue;
-        }
-        if input {
-            // (the declaration's parameter types are well formed: `&'x Self` implies Self's regions outlive 'x)
-            let at = |slot: Option<usize>| match slot {
-                None => Some(Region::Static),
-                Some(slot) => {
-                    let &(code, _, _) = slots.paired.get(slot)?;
-                    if slots.from_self.contains(&slot) { region(code) } else if is_bound_code(code) { None } else { declared(code, i, slot) }
+        let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
+        let mut requirements = Vec::new();
+        for (i, ((dt, mt), (dslots, mslots))) in types.zip(dslots.iter().zip(&mr.slots)).enumerate() {
+            let input = i < ds.params.len();
+            let mut slots = MethodRegionSlots::default();
+            if visit_method_regions(&mut walk, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots).is_none() {
+                // (a parameter the walk does not follow may imply what the comparison would need)
+                if input && p.has_param(dt) { break 'walk false; }
+                continue;
+            }
+            if input {
+                // (the declaration's parameter types are well formed: `&'x Self` implies Self's regions outlive 'x)
+                let at = |slot: Option<usize>| match slot {
+                    None => Some(Region::Static),
+                    Some(slot) => {
+                        let &(code, _, _) = slots.paired.get(slot)?;
+                        if slots.from_self.contains(&slot) { region(code) } else if is_bound_code(code) { None } else { declared(code, i, slot) }
+                    }
+                };
+                for &(long, short) in &slots.implied {
+                    let (Some(long), Some(short)) = (at(long), at(short)) else { break 'walk false };
+                    assumptions.push((long, short));
                 }
-            };
-            for &(long, short) in &slots.implied {
-                let (Some(long), Some(short)) = (at(long), at(short)) else { return false };
-                assumptions.push((long, short));
+            }
+            for &at in &slots.from_self {
+                let (own, written, variance) = slots.paired[at];
+                let (Some(own), Some(written)) = (region(own), region(written)) else { continue };
+                let variance = if input { variance } else { variance.then(Var::Contra) };
+                if matches!(variance, Var::Co | Var::Inv) { requirements.push((own, written)); }
+                if matches!(variance, Var::Contra | Var::Inv) { requirements.push((written, own)); }
             }
         }
-        for &at in &slots.from_self {
-            let (own, written, variance) = slots.paired[at];
-            let (Some(own), Some(written)) = (region(own), region(written)) else { continue };
-            let variance = if input { variance } else { variance.then(Var::Contra) };
-            if matches!(variance, Var::Co | Var::Inv) { requirements.push((own, written)); }
-            if matches!(variance, Var::Contra | Var::Inv) { requirements.push((written, own)); }
-        }
-    }
-    let outlives = |long: Region, short: Region| {
-        if long == Region::Static || long == short { return true; }
-        let mut reachable = vec![long];
-        let mut i = 0;
-        while let Some(&current) = reachable.get(i) {
-            for &(a, b) in &assumptions {
-                if a != current { continue; }
-                if b == short || b == Region::Static { return true; }
-                if !reachable.contains(&b) { reachable.push(b); }
+        let outlives = |long: Region, short: Region| {
+            if long == Region::Static || long == short { return true; }
+            let mut reachable = vec![long];
+            let mut i = 0;
+            while let Some(&current) = reachable.get(i) {
+                for &(a, b) in &assumptions {
+                    if a != current { continue; }
+                    if b == short || b == Region::Static { return true; }
+                    if !reachable.contains(&b) { reachable.push(b); }
+                }
+                i += 1;
             }
-            i += 1;
-        }
-        false
+            false
+        };
+        requirements.iter().any(|&(long, short)| !outlives(long, short))
     };
-    requirements.iter().any(|&(long, short)| !outlives(long, short))
+    cache.variances = Some(walk.variances);
+    cache.adt_outlives = walk.adt_outlives;
+    mismatch
+}
+
+/// The variances and ADT outlives of self_regions_mismatch's walks, kept from one method to the next
+#[derive(Default)]
+struct SelfRegionWalks {
+    variances: Option<VarianceCache>,
+    adt_outlives: FxMap<u32, Vec<(u8, u8)>>,
 }
 
 /// E0053 beyond the receiver: `unsafe` on one side only, or a parameter's or the result's type other than the
