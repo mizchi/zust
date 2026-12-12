@@ -10,11 +10,17 @@ impl Item {
 
 struct Array(Vec<Item>);
 
-impl Array {
+trait Read {
+    fn iter(&self) -> ValuesIter<'_>;
+}
+
+impl Read for Array {
     fn iter(&self) -> ValuesIter<'_> {
         Box::new(self.iter_values())
     }
+}
 
+impl Array {
     fn iter_values(&self) -> impl Iterator<Item = &u8> {
         self.0.iter().filter_map(Item::as_value)
     }

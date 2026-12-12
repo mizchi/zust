@@ -14291,11 +14291,11 @@ impl Program {
             TySyn::FnPtr(ts) => take(pos, out, R_FN) && ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, true, depth + 1)),
             TySyn::Named(n) | TySyn::App(n, _) => {
                 let args: &[TySyn] = if let TySyn::App(_, a) = t { a } else { &[] };
-                if n == "Self" {
-                    return false;
-                }
                 if args.is_empty() && tps.contains(&n.as_str()) {
                     return true;
+                }
+                if n == "Self" {
+                    return false;
                 }
                 // (an alias with lifetime parameters: its codes with each of its own lifetimes the use's, elided ones
                 // where the use writes none; type arguments only of no region, whose codes (none, or a path's mark) are
