@@ -4340,11 +4340,11 @@ impl Cx<'_> {
         };
         // (or an alias to a projection, which the type names: ref-cast's `CurrentCrate::<&Value, &Self> {}` with
         // `type CurrentCrate<From, To> = <To as RefCastOkay<From>>::CurrentCrate`)
-        // (only such an alias: one to a struct itself, `type A = S<NoClone>`, is not checked against S's bounds here)
-        let to_projection = path.segs.last().and_then(|last| self.prog.aliases.get(&last.name))
-            .is_some_and(|(_, rhs)| !matches!(rhs, crate::types::TySyn::Named(_) | crate::types::TySyn::App(..)));
         let self_projection = !path.global
             && matches!(path.segs.as_slice(), [owner, _] if owner.name == "Self" && owner.args.is_empty());
+        // An alias directly naming a struct leaves this lookup to the ordinary alias path below.
+        let to_projection = found.is_none() && path.segs.last().and_then(|last| self.prog.aliases.get(&last.name))
+            .is_some_and(|(_, rhs)| !matches!(rhs, crate::types::TySyn::Named(_) | crate::types::TySyn::App(..)));
         let found = found.or_else(|| {
             if !to_projection && !self_projection {
                 return None;
