@@ -9811,25 +9811,33 @@ impl Cx<'_> {
             if !matches!(pt, Ty::Fn(_)) || !self.prog.has_param(pt) {
                 continue;
             }
-            let ft = match self.fn_item(a) {
-                Some(fid) if self.prog.sigs[fid as usize].generics.is_empty() => {
-                    let fs = &self.prog.sigs[fid as usize];
-                    Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: fs.params.clone(), ret: fs.ret })))
-                }
-                Some(_) => None,
-                // (a closure: its parameters' and result's types as the inference has them (`g(|_| 3)` with
-                // `fn g<O>(f: fn(u8) -> O)`), as the fn pointer it is coerced to)
-                None if matches!(strip_paren(a), Expr::Closure(..)) => {
-                    let Expr::Closure(_, ps, _, _, _) = strip_paren(a) else { unreachable!() };
-                    let pts: Option<Vec<Ty>> = ps.iter().map(|(p, _)| self.lets.get(&(p as *const Pat as usize)).copied()).collect();
-                    match (pts, self.peek(a)) {
-                        (Some(pts), Some(r)) if !pts.iter().chain([&r]).any(|&t| self.prog.has_param(t) || has_hole(self.prog, t)) => {
-                            Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: pts, ret: r })))
+            let known_pointer = || self.peek(a).filter(|t| matches!(t, Ty::Fn(_)) && !self.prog.has_param(*t));
+            let ft = match a {
+                Expr::Path(..) => match self.fn_item(a) {
+                    Some(fid) if self.prog.sigs[fid as usize].generics.is_empty() => {
+                        let fs = &self.prog.sigs[fid as usize];
+                        Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: fs.params.clone(), ret: fs.ret })))
+                    }
+                    Some(_) => None,
+                    None => known_pointer(),
+                },
+                Expr::Closure(..) | Expr::Paren(..) | Expr::Block(None, ..) => {
+                    // A block tail is a coercion site too, including an unsafe block
+                    // that lets the closure call an unsafe function.
+                    let tail = borrowck::value_tail(a);
+                    if let Expr::Closure(_, ps, _, _, _) = tail {
+                        let pts: Option<Vec<Ty>> = ps.iter().map(|(p, _)| self.lets.get(&(p as *const Pat as usize)).copied()).collect();
+                        match (pts, self.peek(tail)) {
+                            (Some(pts), Some(r)) if !pts.iter().chain([&r]).any(|&t| self.prog.has_param(t) || has_hole(self.prog, t)) => {
+                                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: pts, ret: r })))
+                            }
+                            _ => None,
                         }
-                        _ => None,
+                    } else {
+                        known_pointer()
                     }
                 }
-                None => self.peek(a).filter(|t| matches!(t, Ty::Fn(_)) && !self.prog.has_param(*t)),
+                _ => known_pointer(),
             };
             if let Some(ft) = ft {
                 self.prog.match_ty(pt, ft, &mut sol);
