@@ -2092,6 +2092,11 @@ impl Cx<'_> {
                 }
             };
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none_or(|id| !default_applies(id)) {
+                // A trait method on a reference to the wrapper may match before Deref's target is reached.
+                if matches!(receiver_ty, Ty::Ref(..)) && let Some(result) = self.prim_trait_method(e, expected)? {
+                    self.rg_took_call(e);
+                    return Ok(result);
+                }
                 // A conversion from the original receiver is available at this
                 // probe step, before any method of the dereference target.
                 if method == "into" && gargs.is_empty() && margs.is_empty()

@@ -1004,6 +1004,42 @@ fn main() {
 }
 
 #[test]
+fn reference_trait_method_precedes_deref_to_a_slice() {
+    let source = r#"
+use std::ops::Deref;
+
+struct Bytes([u8]);
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+
+trait Stream {
+    type Checkpoint;
+    fn checkpoint(&self) -> Self::Checkpoint;
+}
+
+impl<T> Stream for &[T] {
+    type Checkpoint = bool;
+    fn checkpoint(&self) -> Self::Checkpoint { self.is_empty() }
+}
+
+impl Stream for &Bytes {
+    type Checkpoint = usize;
+    fn checkpoint(&self) -> Self::Checkpoint { self.len() }
+}
+
+fn checkpoint(bytes: &&Bytes) -> usize { bytes.checkpoint() }
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;
