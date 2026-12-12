@@ -4898,15 +4898,34 @@ impl Cx<'_> {
     /// loan (object's `if let Some(member) = &next_member { file.names = member.data(data)?; next_member = .. }`). Not where the result has an elided region (it is self's), one the
     /// checker does not follow, a projection, or where self's region is declared to outlive another
     pub(crate) fn bk_ret_skips_self_region(&self, id: u32) -> bool {
+        self.prog.sigs[id as usize].has_self && self.bk_ret_skips_reference_region(id, 0)
+    }
+
+    /// A shared reference argument whose outer borrow cannot flow into the result.
+    pub(crate) fn bk_ret_skips_argument_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
-        if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) {
+        matches!(sig.params.get(index), Some(Ty::Ref(false, _)))
+            && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && !self.prog.has_param(sig.ret)
+            && sig.regions.as_deref().is_some_and(|regions| {
+                regions.ty_outlives.is_empty() && regions.derived_ty.is_empty()
+                    && regions.slots.get(index).and_then(|codes| codes.first()).is_some_and(|&outer| {
+                        !regions.derived.iter().any(|&(_, from, to)| from == outer || to == outer)
+                    })
+            })
+            && self.bk_ret_skips_reference_region(id, index)
+    }
+
+    fn bk_ret_skips_reference_region(&self, id: u32, index: usize) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        if !matches!(sig.params.get(index), Some(Ty::Ref(..))) {
             return false;
         }
         let Some(rs) = sig.regions.as_deref() else { return false };
         if rs.slots.len() != sig.params.len() + 1 || !rs.ret_proj.is_empty() {
             return false;
         }
-        let (Some(own), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return false };
+        let (Some(own), Some(ret)) = (rs.slots.get(index), rs.slots.last()) else { return false };
         let Some(&outer) = own.first() else { return false };
         let named = |c: u8| c < crate::types::R_STATIC;
         // (a path the result writes without lifetimes (`Result<&'data [u8], E>`) only of types that have none: one
