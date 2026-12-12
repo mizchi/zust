@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797069966640,
+  "lastUpdate": 1797069975259,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -280600,6 +280600,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 270.047,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "16a605556200da987ee59dd42e9014013765e1f9",
+          "message": "Infer closures from methods on an opaque return value (#1845)\n\n* Infer closures from methods on an opaque return value\n\n* Use supported Option operations for the receiver hint\n\n* Keep opaque call hints off the ordinary inference path",
+          "timestamp": "2026-12-12T18:49:08+09:00",
+          "tree_id": "e7893c3875f567e9884a5c6b3e1f9307a1dfa604",
+          "url": "https://github.com/mizchi/zust/commit/16a605556200da987ee59dd42e9014013765e1f9"
+        },
+        "date": 1797069974277,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.325,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.684,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.069,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 37.576,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.639,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.299,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 19.215,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 543.668,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 264.969,
             "unit": "MiB"
           }
         ]
