@@ -4267,9 +4267,13 @@ fn overlap_from_back(ranges: impl Iterator<Item = (usize, usize)>) -> bool {
 /// Edits of the text (the range each replaces and its new text) given from its back, made in one pass. Made one by
 /// one, each moved the whole text after it: an expansion round of a big crate made tens of thousands of them, which
 /// was most of the time of a build that expands its dependencies' macros. The loops above make the edits in place
-/// themselves when theirs overlap (overlap_from_back), as before
+/// themselves when theirs overlap (overlap_from_back), as before. A few edits are still made in place: each moves only
+/// the text after it, where building the text anew copies all of it (most rounds of a small crate)
 fn splice_from_back(text: &mut String, edits: Vec<(usize, usize, String)>) {
-    if edits.is_empty() {
+    if edits.len() < 4 {
+        for (a, e, r) in edits {
+            text.replace_range(a..e, &r);
+        }
         return;
     }
     let len = edits.iter().fold(text.len(), |n, (a, e, r)| n - (e - a) + r.len());
