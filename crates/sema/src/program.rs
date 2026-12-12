@@ -6830,6 +6830,38 @@ impl Program {
     }
 
     /// What core / std implement for references, smart pointers and iterables (None: not decided here)
+    /// Match the signature and callable kind provided by a trait object.
+    #[cold]
+    fn dyn_callable_bound(&self, ty: Ty, bound: &str) -> Option<bool> {
+        let (object, shared) = match ty {
+            Ty::Ref(mutable, Ty::Dyn(object)) => (*object, Some(!mutable)),
+            Ty::Box(Ty::Dyn(object)) => (*object, None),
+            Ty::Dyn(object) => (object, None),
+            _ => return None,
+        };
+        let object = crate::types::dyn_autos(object).0;
+        // Written regions are handled by the callable region checks.
+        if object.contains('\'') || bound.contains('\'') {
+            return None;
+        }
+        let (actual, params, result) = parse_fn_bound(object)?;
+        let wanted = parse_fn_bound(bound);
+        let required = wanted.as_ref().map_or(bound, |(kind, _, _)| kind.as_str());
+        if !matches!(required, "Fn" | "FnMut" | "FnOnce") {
+            return None;
+        }
+        let required = match shared {
+            Some(true) => "Fn",
+            Some(false) if required == "Fn" => return Some(false),
+            Some(false) => "FnMut",
+            None => required,
+        };
+        if required != actual && actual != "Fn" && required != "FnOnce" {
+            return Some(false);
+        }
+        Some(wanted.is_none_or(|(_, want_params, want_result)| params == want_params && result == want_result))
+    }
+
     fn implements_std(&self, t: Ty, tr: &str) -> Option<bool> {
         if tr == "__SplitCharsPattern" {
             return Some(is_split_chars_pattern(t));
@@ -6905,6 +6937,8 @@ impl Program {
             (Ty::Ref(true, i), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash") => Some(self.implements(*i, tr)),
             // (`&mut I` is an iterator when I is)
             (Ty::Ref(true, i), "Iterator") => Some(self.implements(*i, "Iterator")),
+            (Ty::Dyn(_) | Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)), _) if tr.starts_with("Fn")
+                && let Some(holds) = self.dyn_callable_bound(t, tr) => Some(holds),
             // (`&dyn Fn(..)` / `&mut dyn FnMut(..)` / `Box<dyn Fn(..) + Send>` call as the trait object does, std's impls
             // for references and `impl<Args, F: Fn<Args> + ?Sized> Fn<Args> for Box<F>`)
             (Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)), _) if parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce") => Some(self.implements(match t {
