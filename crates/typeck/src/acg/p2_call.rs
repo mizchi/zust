@@ -2122,6 +2122,10 @@ impl Cx<'_> {
                 }
             }
         }
+        if let Some(call) = self.generic_blanket_ref_call(recv, method, gargs, margs) {
+            let call = self.keep_expr(call);
+            return self.expr(call, expected);
+        }
         // (#144: a method of `impl<T: B> Tr for &T` that rustc's probe takes for this receiver, which runs the impl's
         // own code (or the trait's default with Self = &X): `n.name()` of `n: N` with N = &S)
         if !self.prog.ref_dispatch.is_empty() && !prim_own {
@@ -13779,6 +13783,62 @@ impl Cx<'_> {
         let mut args = vec![a0];
         args.extend(margs.iter().cloned());
         Some(Expr::Call(Box::new(Expr::Path(q, p)), args))
+    }
+
+    /// Preserve an extension method available on the written reference to a type parameter.
+    /// A method that only the concrete receiver provides cannot participate in the generic lookup.
+    fn generic_blanket_ref_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
+        let prog = self.prog;
+        if !self.user_code || self.env.params.is_empty() || self.explicit_trait.is_some() || !prog.blanket.contains_key(method) {
+            return None;
+        }
+        let Ty::Ref(mutable, referent) = self.gen_ty(recv, 0)? else { return None };
+        let Ty::Param(index) = *referent else { return None };
+        let generics = &prog.sigs.get(self.root as usize)?.generics;
+        let (name, bounds) = generics.get(index as usize)?;
+        let actual = self.env.params.iter().find(|(param, _)| param == name)?.1;
+        if prog.holds_placeholder(actual, 0) || self.peek(recv)? != Ty::Ref(mutable, intern(actual)) {
+            return None;
+        }
+        let declarations = prog.fns_named(method)?;
+        let traits = || declarations.iter().filter_map(|&id| {
+            let signature = &prog.sigs[id as usize];
+            signature.trait_of.as_deref().filter(|_| signature.has_self).map(|owner| (id, owner))
+        });
+        let (_, first) = traits().next()?;
+        if !traits().any(|(_, owner)| owner != first)
+            || super::bound_method_candidates(prog, bounds, method).next().is_some()
+        {
+            return None;
+        }
+
+        let rigid = Ty::Struct(prog.placeholder(self.root, index as u32, name, bounds));
+        let reference = Ty::Ref(mutable, intern(rigid));
+        if let Some(implementations) = prog.ref_dispatch.get(method)
+            && matches!(self.ref_impl_walk(implementations, reference, method, Some(index as usize), 1), Some((_, 0, None)))
+        {
+            return None;
+        }
+        let mut candidates = traits().filter(|&(id, owner)| {
+            let signature = &prog.sigs[id as usize];
+            matches!(signature.params.first(), Some(Ty::Ref(m, Ty::Param(0))) if *m == mutable)
+                && self.traits_in_scope().is_none_or(|scope| scope.iter().any(|name| name == owner))
+                && prog.associated_trait_in_scope(owner)
+                && prog.blanket_bounds.contains_key(owner)
+                && prog.tdb.select_rigid(prog, rigid, owner, &[]).is_some_and(|(clause, _)| matches!(clause.self_ty, Some(Ty::Param(_))))
+        });
+        let (_, owner) = candidates.next()?;
+        if candidates.any(|(_, other)| other != owner) {
+            return None;
+        }
+
+        let source = prog.dyn_src(actual, "")?;
+        let Expr::Path(q, mut path) = crate::parse::parse_expr_at(
+            &format!("<{source} as {owner}>::{method}"), expr_start(recv),
+        ).ok()? else { return None };
+        path.segs.last_mut()?.args = gargs.to_vec();
+        let args = std::iter::once(recv.clone()).chain(margs.iter().cloned()).collect();
+        Some(Expr::Call(Box::new(Expr::Path(q, path)), args))
     }
 
     fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr], sequence_wrapper: bool) -> Option<Expr> {
