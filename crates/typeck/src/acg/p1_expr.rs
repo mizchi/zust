@@ -10,6 +10,19 @@ pub(crate) fn label_name(l: &str) -> String {
     l.trim_start_matches('\'').to_string()
 }
 
+/// The fallback type of an unsuffixed numeric literal.
+fn numeric_literal_fallback(e: &Expr) -> Option<Ty> {
+    match strip_paren(e) {
+        Expr::Unary(op, operand, _) if op == "-" => numeric_literal_fallback(operand),
+        Expr::Lit(token, _) => match lit::lit(token)? {
+            Lit::Int(i) if i.suffix().is_empty() => Some(Ty::I32),
+            Lit::Float(f) if f.suffix().is_empty() => Some(Ty::F64),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Makes a closure body an ordinary fn: `fn call(__env: (), a: _, __p1: _) { let (x, y) = __p1; body }`.
 /// (as closure::synth. Given to the body's type inference (infer_ctx) to find the open argument and return types)
 pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
@@ -380,21 +393,8 @@ impl Cx<'_> {
                     if let Some(s) = self.parse_ty(sty).ok().filter(|&s| !self.prog.has_param(s) && !has_hole(self.prog, s)) {
                         // (a literal of the source's kind takes it as its suffix (`6` as `6u8`, out of range an error as for
                         // `300u8`); one of the other kind is a mismatch (`from(3.5)` for a u8), as rustc says)
-                        // (the literal's parsed kind, only without a suffix: `1f32` and `1E3` are floats, `5u8` keeps its own)
-                        fn unsuffixed(e: &Expr) -> Option<bool> {
-                            match e {
-                                Expr::Paren(i) => unsuffixed(i),
-                                Expr::Unary(op, i, _) if op == "-" => unsuffixed(i),
-                                Expr::Lit(t, _) => match super::lit::lit(t)? {
-                                    super::lit::Lit::Int(i) if i.suffix().is_empty() => Some(true),
-                                    super::lit::Lit::Float(f) if f.suffix().is_empty() => Some(false),
-                                    _ => None,
-                                },
-                                _ => None,
-                            }
-                        }
-                        let kind = unsuffixed(x);
-                        let (int, float) = (kind == Some(true), kind == Some(false));
+                        let fallback = numeric_literal_fallback(x);
+                        let (int, float) = (fallback == Some(Ty::I32), fallback == Some(Ty::F64));
                         if int || float {
                             if (int && !s.is_int()) || (float && !s.is_float()) {
                                 let found = if int { "integer" } else { "floating-point number" };
@@ -9404,7 +9404,18 @@ impl Cx<'_> {
             },
             _ => None,
         };
-        let mut explicit_impl = None;
+        let mut explicit_impl = if !self.prog.self_ty_groups.is_empty()
+            && !self.prog.sigs[id as usize].has_self && self.prog.sigs[id as usize].impl_trait.is_some()
+            && let Expr::Path(None, path) = &**func
+        {
+            let expected = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+            self.pick_static_trait_call(id, path, &args, expected)?
+        } else {
+            None
+        };
+        if let Some(candidate) = explicit_impl {
+            id = candidate;
+        }
         let mut fixed_trait_args = false;
         // `Buf::<8>::new()` / `Vec::<i32>::new()`: type arguments of the type segment
         if let Expr::Path(qs, p) = &**func {
@@ -9683,7 +9694,7 @@ impl Cx<'_> {
             }
         }
         if let Some(one) = explicit_impl {
-            // The qualified trait arguments fix the impl before literals are inferred.
+            // The written trait arguments or inferred result fix the impl before literals are lowered.
             chosen = one;
             self.keep_overload.set(Some(one));
             kept = true;
@@ -9708,6 +9719,45 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         r
+    }
+
+    #[cold]
+    fn pick_static_trait_call(&self, id: u32, path: &Path, args: &[&Expr], expected: Option<Ty>) -> R<Option<u32>> {
+        let Some((base, _, candidates)) = self.prog.static_trait_overloads(id, path) else { return Ok(None) };
+        let concrete = |ty: Ty| ty != Ty::Never && !self.prog.has_param(ty);
+        let inputs: Vec<_> = args.iter().map(|arg| {
+            (self.peek(arg).filter(|&ty| concrete(ty)), numeric_literal_fallback(arg))
+        }).collect();
+        let fits = |param, actual: Option<Ty>| actual.is_none_or(|ty| self.prog.match_ty_exact(param, ty, &mut []));
+        let matching = candidates.iter().copied().filter(|&candidate| {
+            let sig = &self.prog.sigs[candidate as usize];
+            sig.params.len() == inputs.len()
+                && fits(sig.ret, expected.filter(|&ty| concrete(ty)))
+                && sig.params.iter().zip(&inputs).all(|(&param, &(actual, literal))| match literal {
+                    Some(Ty::I32) => param.is_int(),
+                    Some(Ty::F64) => param.is_float(),
+                    _ => fits(param, actual),
+                })
+        });
+        let mut choices = matching.clone();
+        let Some(first) = choices.next() else { return Ok(None) };
+        if choices.next().is_none() {
+            return Ok(Some(first));
+        }
+        // Numeric fallback is relevant only when the arguments and result have
+        // left more than one candidate.
+        let mut choices = matching.filter(|&candidate| {
+            self.prog.sigs[candidate as usize].params.iter().zip(&inputs)
+                .all(|(&param, &(actual, literal))| fits(param, actual.or(literal)))
+        });
+        match (choices.next(), choices.next()) {
+            (Some(one), None) => Ok(Some(one)),
+            _ if self.user_code && inputs.iter().all(|&(actual, literal)| actual.is_some() || literal.is_some()) => {
+                let owner = &self.prog.structs[base as usize].name;
+                Err(self.at(path.pos, format!("type annotations needed for `{owner}<..>` (E0283)")))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// An unqualified associated call can name functions from multiple traits at once.
