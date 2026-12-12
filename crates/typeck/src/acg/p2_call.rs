@@ -1499,7 +1499,9 @@ impl Cx<'_> {
             Ty::Struct(id) if !self.prog.is_placeholder(id) && self.prog.holds_placeholder(pointee, 0) => Some(self.prog.base_of(id)),
             _ => None,
         };
-        let allow_ref = operator_trait.is_none() && matches!(receiver_ty, Ty::Ref(..)) && !Program::std_inherent(pointee, method);
+        // The reference-to-parameter method path retains higher-ranked region obligations.
+        let allow_ref = operator_trait.is_none() && matches!(receiver_ty, Ty::Ref(..))
+            && !self.prog.is_placeholder_ty(pointee) && !Program::std_inherent(pointee, method);
         if base.is_none() && !allow_ref {
             return None;
         }
