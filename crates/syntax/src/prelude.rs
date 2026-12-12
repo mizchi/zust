@@ -2118,9 +2118,7 @@ fn range_field(src: &str) -> bool {
     })
 }
 
-/// Whether the program names an Rc / Arc of a str or a slice: `Rc<str>`, `Arc<[u8]>`, as the byte index finds them
-/// written plainly, or spelled with a turbofish or spaces (`Arc::<str>::from`, `Arc <str>`), looked for only where the
-/// source has such a spelling at all
+/// Whether the program names an Rc / Arc of text or a slice, including the Path and OsStr aliases of str.
 fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
         return true;
@@ -2136,7 +2134,9 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     {
         return true;
     }
-    if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
+    let spaced = ["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p));
+    let path = !spaced && (sc.has("Path") || sc.has("OsStr")) && (sc.has("Rc<") || sc.has("Arc<"));
+    if !spaced && !path {
         return false;
     }
     ["Rc", "Arc"].iter().any(|name| src.match_indices(name).any(|(i, _)| {
@@ -2144,7 +2144,11 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
         let r = r.strip_prefix("::").map_or(r, str::trim_start);
         r.strip_prefix('<').is_some_and(|r| {
             let r = r.trim_start();
-            r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            r.starts_with('[')
+                || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+                || r.split_once(['>', ',']).is_some_and(|(ty, _)| {
+                    matches!(ty.trim_end(), "Path" | "OsStr" | "std::path::Path" | "std::ffi::OsStr")
+                })
         })
     }))
 }
@@ -2366,7 +2370,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                         continue;
                     }
                 }
-                if *n != "Iterator" && ITER_NAMES.contains(n) && !method_call_at(bytes, a as usize, b as usize) && !after_path {
+                let iterator_call = || after_path
+                    || method_call_at(bytes, a as usize, b as usize)
+                    || bytes[..a as usize].trim_ascii_end().ends_with(b"::");
+                if *n != "Iterator" && ITER_NAMES.contains(n) && !iterator_call() {
                     continue;
                 }
                 // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
@@ -2404,7 +2411,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
                     names.push(VEC_FROM);
                 }
-                if *n == "bytes" && (after_path || method_call_at(bytes, a as usize, b as usize)) && !names.contains(&BYTES_CALL) {
+                if *n == "bytes" && iterator_call() && !names.contains(&BYTES_CALL) {
                     names.push(BYTES_CALL);
                 }
                 if !names.contains(n) {
@@ -2942,6 +2949,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("OsStrExt") && type_function_path(&sc, "OsStrExt", "as_bytes") {
         need.insert("__exr_os_str_as_bytes");
     }
+    if need.contains("into_vec") && need.contains("OsString") {
+        need.extend(["__exr_os_string_into_vec", "into_bytes"]);
+    }
     if sc.has("create_dir_all") || need.contains("DirBuilder") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
@@ -2950,6 +2960,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.has("is_separator") {
         need.insert("__exr_path_is_separator");
+    }
+    if need.contains("push") && ["OsString", "as_os_str", "to_os_string", "into_os_string"]
+        .iter().any(|name| need.contains(name))
+    {
+        need.extend(["__push_os", "__AsPathStr", "push_str"]);
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
@@ -3025,6 +3040,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("trim_start_matches", "__exr_str_trim_start_matches_chars"),
         ("trim_end_matches", "__exr_str_trim_end_matches_chars"),
         ("trim_matches", "__exr_str_trim_matches_chars"),
+        ("strip_prefix", "__exr_str_strip_prefix_chars"),
+        ("strip_suffix", "__exr_str_strip_suffix_chars"),
     ] {
         // (and the deprecated alias, which lowers to the method's helper: `trim_left_matches(['x', 'y'])`)
         let alias = match method {
@@ -3034,7 +3051,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         };
         for method in std::iter::once(method).chain(alias) {
             // (the methods `str` shares with slices and iterators: not their `xs.contains(&x)`)
-            let by_ref = method == "starts_with" || method == "ends_with";
+            let by_ref = matches!(method, "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix");
             // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
             // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
             // the index too)
@@ -3048,7 +3065,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref))
             } {
                 need.insert(helper);
-                if method != "starts_with" && method != "ends_with" {
+                if matches!(method, "strip_prefix" | "strip_suffix") {
+                    need.insert("__SplitCharsPattern");
+                } else if method != "starts_with" && method != "ends_with" {
                     need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
                 }
             }

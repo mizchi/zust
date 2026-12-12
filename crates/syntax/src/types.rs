@@ -623,6 +623,10 @@ pub struct Summary {
     /// An impl's constants whose types name its lifetimes (`impl<'a> Foo<'a> { const C: &'a u32 }`): the region codes of
     /// the type against the impl's lifetimes (a use instantiates them with those its path writes: `<Foo<'a>>::C`)
     pub const_regions: Vec<(String, Vec<u8>)>,
+    /// A trait's associated constant, or a trait impl's: the region slots of its type, against the trait's or the
+    /// impl's lifetimes (an impl's `Self` the self type's slots; an elided region is 'static), for the impl's against
+    /// the trait's (Program::check_associated_constant_types). None where a slot is not followed
+    pub const_slots: Option<Box<Vec<u8>>>,
     /// An impl's associated types whose values name its lifetimes (`impl<'a> Foo for &'a () { type Out = &'a u32; }`,
     /// `type Out = &'static u32`): by the index in assocs, the region codes of the value against the impl's lifetimes
     /// (a projection written in a body instantiates them with those its self type writes: `<&'static () as Foo>::Out`)

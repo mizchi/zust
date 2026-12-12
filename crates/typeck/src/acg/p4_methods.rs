@@ -1202,7 +1202,9 @@ impl Cx<'_> {
                 // (splitn's pattern is its second argument)
                 let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
                 let mut empty_pattern_types = None;
-                let h = if m == "split" && !fn_pat {
+                if !fn_pat && (m == "split" || matches!(m, "strip_prefix" | "strip_suffix")
+                    && self.prog.index.contains_key(&format!("__exr_str_{chars_name}")))
+                {
                     if let Some(p) = mc_args.first() {
                         let array = match strip_paren(p) {
                             Expr::Ref(false, inner) => strip_paren(inner),
@@ -1218,6 +1220,8 @@ impl Cx<'_> {
                             empty_pattern_types = Some([(pattern_key, pattern_type), (array_key, array_type)]);
                         }
                     }
+                }
+                let h = if m == "split" && !fn_pat {
                     if mc_args.first().and_then(|a| self.peek(a)).is_some_and(crate::program::is_split_chars_pattern) {
                         "split_chars"
                     } else {
@@ -1248,6 +1252,17 @@ impl Cx<'_> {
                 }
                 if let Some(r) = result? {
                     return Ok(Some(r));
+                }
+                // Path and OS string views share the representation of str, and the prelude provides their methods.
+                if self.explicit_trait.is_none()
+                    && let Some(id) = self.trait_candidate_where(&format!("str::{mc_name}"), "__PathExt", |id| {
+                        self.prog.is_inherent_standin(id) && self.prog.sigs[id as usize].params.len() == mc_args.len() + 1
+                    })
+                {
+                    let args: Vec<_> = mc_args.iter().collect();
+                    let tf = (!mc_tf.is_empty()).then_some(mc_tf.as_slice());
+                    let receiver = (fat, Ty::Ref(false, intern(Ty::Str)));
+                    return self.call_fn(id, Some(receiver), &args, tf, None, SP).map(Some);
                 }
                 return err(SP, format!("no method `{mc_name}` on `&str`"));
             }

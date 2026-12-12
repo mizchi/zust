@@ -9924,6 +9924,11 @@ impl From<&str> for String {
         r
     }
 }
+impl From<&String> for String {
+    fn from(s: &String) -> String {
+        s.clone()
+    }
+}
 impl From<char> for String {
     fn from(c: char) -> String {
         let mut r = String::new();
@@ -11151,6 +11156,12 @@ pub type Path = str;
 pub type OsStr = str;
 pub type OsString = String;
 
+impl String {
+    pub fn __push_os<P: __AsPathStr>(&mut self, value: P) {
+        self.push_str(value.__as_path_str());
+    }
+}
+
 pub fn __exr_str_to_os_string<G>(s: &str) -> OsString {
     String::from(s)
 }
@@ -11226,7 +11237,7 @@ pub struct PrefixComponent<'a> {
 }
 
 impl<'a> PrefixComponent<'a> {
-    pub fn as_os_str(&self) -> &'a str {
+    pub fn as_os_str(&self) -> &'a OsStr {
         self.text
     }
     pub fn kind(&self) -> Prefix<'a> {
@@ -11244,7 +11255,7 @@ pub enum Component<'a> {
 }
 
 impl<'a> Component<'a> {
-    pub fn as_os_str(self) -> &'a str {
+    pub fn as_os_str(self) -> &'a OsStr {
         match self {
             Component::Prefix(prefix) => prefix.as_os_str(),
             Component::RootDir => "/",
@@ -11484,7 +11495,7 @@ pub trait __PathExt {
     fn with_file_name<S: __AsPathStr>(&self, name: S) -> PathBuf;
     fn to_string_lossy(&self) -> Cow<'_, str>;
     fn to_str(&self) -> Option<&str>;
-    fn as_os_str(&self) -> &str;
+    fn as_os_str(&self) -> &OsStr;
     fn to_path_buf(&self) -> PathBuf;
     fn exists(&self) -> bool;
     fn try_exists(&self) -> Result<bool, IoError>;
@@ -11580,7 +11591,7 @@ impl __PathExt for str {
     fn as_encoded_bytes(&self) -> &[u8] {
         self.as_bytes()
     }
-    fn as_os_str(&self) -> &str {
+    fn as_os_str(&self) -> &OsStr {
         self
     }
     fn to_path_buf(&self) -> PathBuf {
@@ -11662,7 +11673,7 @@ impl PathBuf {
     pub fn as_path(&self) -> &str {
         self.s.as_str()
     }
-    pub fn into_os_string(self) -> String {
+    pub fn into_os_string(self) -> OsString {
         self.s
     }
     // (`Box<Path>` is a `Box<str>` here)
@@ -11677,7 +11688,7 @@ impl String {
         Ok(self)
     }
     // (OsString's own, which a path names as a value: `iter.map(OsString::as_os_str)` (clap_builder))
-    pub fn as_os_str(&self) -> &str {
+    pub fn as_os_str(&self) -> &OsStr {
         self.as_str()
     }
     pub fn into_boxed_os_str(self) -> Box<str> {
@@ -11702,15 +11713,9 @@ impl __FromIter for PathBuf {
     }
 }
 
-impl From<&str> for PathBuf {
-    fn from(s: &str) -> PathBuf {
-        PathBuf { s: String::from(s) }
-    }
-}
-
-impl From<&PathBuf> for PathBuf {
-    fn from(path: &PathBuf) -> PathBuf {
-        PathBuf { s: path.s.clone() }
+impl<T: __AsPathStr + ?Sized> From<&T> for PathBuf {
+    fn from(path: &T) -> PathBuf {
+        PathBuf { s: String::from(path.__as_path_str()) }
     }
 }
 
@@ -11749,6 +11754,11 @@ impl __AsPathStr for PathBuf {
 impl<T: __AsPathStr> __AsPathStr for &T {
     fn __as_path_str(&self) -> &str {
         T::__as_path_str(*self)
+    }
+}
+impl<T: __AsPathStr + ?Sized> __AsPathStr for &mut T {
+    fn __as_path_str(&self) -> &str {
+        T::__as_path_str(&**self)
     }
 }
 impl __AsBytes for PathBuf {
@@ -11791,6 +11801,10 @@ pub fn __exr_os_str_of_bytes(b: &[u8]) -> &str {
 // `OsStrExt::as_bytes(s)` (std::os::unix::ffi's, by the trait's path): the text's bytes
 pub fn __exr_os_str_as_bytes(s: &str) -> &[u8] {
     s.as_bytes()
+}
+
+pub fn __exr_os_string_into_vec(s: String) -> Vec<u8> {
+    s.into_bytes()
 }
 
 unsafe extern "C" {
@@ -24208,6 +24222,35 @@ fn __exr_str_strip_prefix<G>(s: &str, p: &str) -> Option<&str> {
 fn __exr_str_strip_suffix<G>(s: &str, p: &str) -> Option<&str> {
     if __exr_str_ends_with::<()>(s, p) {
         Some(__exr_sub::<()>(s.as_ptr(), s.len() - p.len()))
+    } else {
+        None
+    }
+}
+
+fn __exr_str_strip_prefix_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> Option<&str> {
+    if s.is_empty() {
+        return None;
+    }
+    let (first, width) = __exr_decode_at::<()>(s.as_ptr(), 0);
+    if __exr_slice_contains::<char>(pattern.__split_chars(), &first) {
+        Some(__exr_sub::<()>(unsafe { s.as_ptr().add(width) }, s.len() - width))
+    } else {
+        None
+    }
+}
+
+fn __exr_str_strip_suffix_chars<G, P: __SplitCharsPattern>(s: &str, pattern: P) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut start = bytes.len() - 1;
+    while start > 0 && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    let (last, _) = __exr_decode_at::<()>(s.as_ptr(), start);
+    if __exr_slice_contains::<char>(pattern.__split_chars(), &last) {
+        Some(__exr_sub::<()>(s.as_ptr(), start))
     } else {
         None
     }

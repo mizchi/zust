@@ -953,6 +953,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
     {
         return write(prog, &record, ty, v, off, depth + 1);
     }
+    if matches!(ty, Ty::Struct(_)) && matches!(e, Expr::MethodCall(_, _, _, args, _) if !args.is_empty())
+        && let Some(record) = prog.const_record_method_value(e, Some(ty), depth + 1)
+    {
+        return write(prog, &record?, ty, v, off, depth + 1);
+    }
     if matches!(ty, Ty::Array(..) | Ty::Struct(_))
         && let Expr::MethodCall(receiver, name, generics, args, _) = e
         && generics.is_empty() && args.is_empty()
