@@ -927,6 +927,8 @@ pub struct Program {
     cow_slice_base: Option<u32>,
     pub(crate) cow_sized_base: Option<u32>,
     cow_path_base: Option<u32>,
+    pub boxed_path_base: Option<u32>,
+    boxed_path_alias_shadowed: bool,
     /// Variant name → (enum, index): finds variants from `use E::*;` by short name (not when several share it)
     pub variant_names: FxMap<String, Option<(u32, usize)>>,
     /// The prelude enums' variants a variant of the program's own enum took the short name from, (name, (enum,
@@ -3022,6 +3024,8 @@ impl Program {
             cow_slice_base: None,
             cow_sized_base: None,
             cow_path_base: None,
+            boxed_path_base: None,
+            boxed_path_alias_shadowed: false,
             variant_names: FxMap::default(),
             variant_shadowed: vec![],
             opaque: vec![],
@@ -3768,6 +3772,12 @@ impl Program {
                         "Cow" => p.cow_slice_base = Some(id),
                         "__CowSized" => p.cow_sized_base = Some(id),
                         "__CowPath" => p.cow_path_base = Some(id),
+                        "__BoxPath" => {
+                            p.boxed_path_base = Some(id);
+                            p.boxed_path_alias_shadowed = sums.iter().take(user).any(|summary| {
+                                summary.aliases.iter().any(|(name, _, _)| name == "Path")
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -6751,6 +6761,24 @@ impl Program {
                 && self.aliases.get(name).is_none_or(|(_, ty)| matches!(ty, TySyn::Str)))
     }
 
+    fn std_boxed_path_pointee<'a>(&'a self, mut ty: &'a TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> bool {
+        for _ in 0..16 {
+            let TySyn::Named(name) = ty else { return false };
+            if names(name).is_some() {
+                return false;
+            }
+            if (name != "Path" || !self.boxed_path_alias_shadowed) && self.std_path_type(ty) {
+                return true;
+            }
+            let Some((params, target)) = self.aliases.get(name) else { return false };
+            if !params.is_empty() {
+                return false;
+            }
+            ty = target;
+        }
+        false
+    }
+
     pub fn implements(&self, t: Ty, tr: &str) -> bool {
         self.evaluate(t, tr) != Certainty::No
     }
@@ -9710,6 +9738,11 @@ impl Program {
                 }
             }
             TySyn::App(n, args) if n == "Box" && args.len() == 1 && !self.struct_index.contains_key(n) => {
+                if let Some(boxed_path) = self.boxed_path_base
+                    && self.std_boxed_path_pointee(&args[0], names)
+                {
+                    return Ok(Ty::Struct(boxed_path));
+                }
                 Ty::Box(intern(self.bare_dyn(&args[0], names, edition).unwrap_or_else(|| r(&args[0]))?))
             }
             // An alias with type parameters (`type R<T> = Result<T, String>;`), those left out taking their defaults

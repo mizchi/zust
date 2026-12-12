@@ -2951,6 +2951,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("is_separator") {
         need.insert("__exr_path_is_separator");
     }
+    if need.contains("into_boxed_path") || (need.contains("Box") && need.contains("Path")) {
+        need.insert("__BoxPath");
+        for (name, helper) in [
+            ("into_raw", "__exr_boxed_path_into_raw"),
+            ("from_raw", "__exr_boxed_path_from_raw"),
+            ("leak", "__exr_boxed_path_leak"),
+        ] {
+            if need.contains(name) {
+                need.insert(helper);
+            }
+        }
+    }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || need.contains("__vros") && need.contains("to_str")

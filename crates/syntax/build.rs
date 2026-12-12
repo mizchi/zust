@@ -170,7 +170,7 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
     names.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
     names.extend([
             "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
-            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
+            "to_owned", "ToOwned", "Owned", "into_raw", "from_raw", "leak", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
             "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
             "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
             "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
