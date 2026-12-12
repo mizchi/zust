@@ -13579,6 +13579,10 @@ impl Session {
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        // (the macro spans of the fn's own item, at offsets from its start (MacroSpans::range_key): the origins of its tokens,
+        // which its parse reads (parse_fn_with_spans). Not the whole source's, whose offsets every edit that changes a
+        // length before them moves: one edit of the crate's own code made every fn of a dependency with spans miss)
+        let item_spans = || a.macro_spans.as_ref().map(|m| m.range_key(a.items[ii].start, a.items[ii].end)).unwrap_or_default();
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
             if let Some(key) = a.numeric_from_scope_key && ii < pf
@@ -13656,7 +13660,7 @@ impl Session {
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
             // (and the traits whose projections keep their arguments, Program::targ_traits)
             if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
-            if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
+            if ii < pf && a.macro_spans_key != 0 { h.add(&item_spans()); }
             h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             hash_variant_imports(id, &mut h);
@@ -13756,7 +13760,7 @@ impl Session {
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
         // (and the traits whose projections keep their arguments, Program::targ_traits)
         if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
-        if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
+        if a.macro_spans_key != 0 { h.add(&item_spans()); }
         h.add(&a.backend_id);
         h.add(&a.items[ii].hash);
         hash_variant_imports(id, &mut h);

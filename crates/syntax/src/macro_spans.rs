@@ -58,6 +58,27 @@ mod tests {
         assert_eq!((spans.proc_location(14), spans.occurrence(10)), (None, Some((5, 1))));
     }
 
+    /// A range's key does not follow its place in the source nor the expansions numbered before it, only the origins
+    /// of its own text (a fn's cache key: an edit before a dependency's fn leaves its key as it was)
+    #[test]
+    fn range_keys_hold_only_what_the_range_comes_from() {
+        let spans = |shift: usize, before: bool| {
+            let mut s = MacroSpans::new(2021);
+            if before {
+                let e = s.expansion(2021, false);
+                s.replace(2, 3, 3, [(0, e.into())]);
+            }
+            let t = s.expansion(2018, true);
+            s.replace(shift + 10, 4, 6, [(0, t.into()), (3, TokenOrigin { context: s.root.context, metavariable: Some(t) })]);
+            s
+        };
+        let a = spans(20, false).range_key(28, 40);
+        assert_eq!(a, spans(120, false).range_key(128, 140));
+        assert_eq!(a, spans(20, true).range_key(28, 40));
+        assert_ne!(a, spans(20, false).range_key(29, 40));
+        assert!(spans(20, false).range_key(0, 10).iter().all(|&(_, _, e, ext, m)| e == 0 && !ext && m.is_none()));
+    }
+
     #[test]
     fn edits_keep_the_origins_of_retained_interface_tokens() {
         let src = "use std::println as print;\nfn discard() { 2; }\npub fn retain<T>() { print!(\"hi\"); env(); }\n";
@@ -306,6 +327,32 @@ impl MacroSpans {
             }
         }
         Some(Self { root, changes, next_expansion, proc_locations, occurrences, track_locations: false })
+    }
+
+    /// What the origins of the text in start..end say, as a fn's cache key holds it: the origin at start and each
+    /// change in the range, at its offset from start, their expansions numbered in the order they first appear there.
+    /// An edit elsewhere in the source (one that moves the range, or adds an expansion before it, which numbers those
+    /// after it again) leaves it as it is; what the range's own tokens come from changes it
+    pub fn range_key(&self, start: usize, end: usize) -> Vec<(u32, u16, u32, bool, Option<(u16, u32, bool)>)> {
+        let mut seen: Vec<u32> = vec![0];
+        let mut number = |e: u32| -> u32 {
+            match seen.iter().position(|&x| x == e) {
+                Some(i) => i as u32,
+                None => {
+                    seen.push(e);
+                    (seen.len() - 1) as u32
+                }
+            }
+        };
+        let from = self.changes.partition_point(|&(at, _)| at <= start);
+        let to = self.changes.partition_point(|&(at, _)| at < end);
+        std::iter::once((start, self.at(start))).chain(self.changes[from..to].iter().copied())
+            .map(|(at, o)| {
+                let c = o.context;
+                let m = o.metavariable.map(|m| (m.edition, number(m.expansion), m.external));
+                ((at - start) as u32, c.edition, number(c.expansion), c.external, m)
+            })
+            .collect()
     }
 
     pub(crate) fn at(&self, offset: usize) -> TokenOrigin {
