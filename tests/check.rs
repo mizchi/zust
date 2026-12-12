@@ -1659,6 +1659,14 @@ fn main() {
 }
 
 #[test]
+fn expanded_standard_assertions_are_checked_during_const_evaluation() {
+    let source = include_str!("acg/expanded_const_assertions.rs");
+    let bad = source.replace("guard::assumed(true)", "guard::assumed(false)");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&bad);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`assume` called with `false` (E0080)")), "{diagnostics:?}");
+}
+
+#[test]
 fn named_const_arguments_keep_their_declared_types() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = include_str!("acg/named_integer_const_arguments.rs");
