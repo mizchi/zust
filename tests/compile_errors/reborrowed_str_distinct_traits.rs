@@ -18,4 +18,7 @@ fn inspect(text: &mut &str) -> bool {
     text.inspect(&1u8)
 }
 
-fn main() {}
+fn main() {
+    let mut text = "text";
+    let _ = inspect(&mut text);
+}
