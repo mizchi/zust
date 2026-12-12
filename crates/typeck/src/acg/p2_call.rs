@@ -4592,7 +4592,7 @@ impl Cx<'_> {
                     if self.rg_on() || self.rg.eligible {
                         self.rg.call_sp = borrowck::pos(e);
                     }
-                    let r = self.call_fn_mode(id, Some((bv, Ty::Box(bi))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field);
+                    let r = self.call_fn_mode(id, Some((bv, Ty::Box(bi))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None);
                     // (the result's tree is this call's, as on the other path)
                     self.rg_took_call(e);
                     // (the call takes the receiver after its arguments: what the holder holds ends there, not
@@ -4643,7 +4643,7 @@ impl Cx<'_> {
                         }
                     };
                     self.check_unsafe_call(id, msp.start)?;
-                    return self.call_fn_mode(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field);
+                    return self.call_fn_mode(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None);
                 }
             }
         }
@@ -4985,7 +4985,7 @@ impl Cx<'_> {
             && a.first().is_some_and(|c| self.bk_clo_referent_call(c)))
             && matches!(recv_ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "Option" | "Result"));
         let apart = if ref_rvalue { self.ref_recv_apart_begin(recv_mark) } else { self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, referent) };
-        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field);
+        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None);
         if let Some(t0) = apart {
             self.bk_call_temps_end(t0);
         }
@@ -9421,10 +9421,10 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call_fn(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp) -> R<V> {
-        self.call_fn_mode(id, recv, args, turbofish, expected, span, false, false, None)
+        self.call_fn_mode(id, recv, args, turbofish, expected, span, false, false, None, None)
     }
 
-    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, fixed_trait_args: bool, moved_field: Option<StackSlot>) -> R<V> {
+    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, fixed_trait_args: bool, moved_field: Option<StackSlot>, inferred: Option<Box<crate::ast_infer::OpaqueCallTypes>>) -> R<V> {
         // (a compound assignment's: taken here, so that a call among its arguments does not)
         let act = self.bk.activate.take();
         let t0 = self.bk.call_temps.len();
@@ -9439,7 +9439,7 @@ impl Cx<'_> {
         let tp0 = std::mem::replace(&mut self.trait_pick, tp);
         // (a method call nothing expects a type of, of a generic callee: the type inference's, Cx::method_peek_hint)
         let hinted = self.peek_m != 0 && expected.is_none() && self.peek_ret.is_none() && self.prog.sigs[id as usize].is_generic() && self.method_peek_hint(id, recv.map(|r| r.1), args.first().copied());
-        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once, moved_field);
+        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once, moved_field, inferred);
         if hinted {
             self.peek_ret = None;
         }
@@ -9676,7 +9676,7 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>) -> R<V> {
+    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>, inferred: Option<Box<crate::ast_infer::OpaqueCallTypes>>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
         let open_args = std::mem::take(&mut self.bk.open_args);
@@ -9750,11 +9750,16 @@ impl Cx<'_> {
         }
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
-        let explicit_types = self.turbofish_sol(&sig0, turbofish)?;
+        let mut initial_types = self.turbofish_sol(&sig0, turbofish)?;
+        if let Some(types) = inferred.filter(|types| types.callee == id) {
+            for (slot, ty) in initial_types.iter_mut().zip(types.arguments) {
+                *slot = slot.or(ty);
+            }
+        }
         // A qualified path applies only to its callee, including when lowering nested argument calls.
         self.seg_self = None;
         self.seg_targs = None;
-        let mut sol = explicit_types.clone();
+        let mut sol = initial_types.clone();
         // `Box::pin(future::pending())` first pins the concrete pending future, then unsizes it to the expected object.
         if self.prog.names[id as usize] == "__exr_box_pin" && sol == [None]
             && let [arg] = args && let Expr::Call(function, arguments) = strip_paren(arg)
@@ -11218,7 +11223,7 @@ impl Cx<'_> {
             self.clear_flag(flag);
         }
         // 引数の型から改めて解く。引数に現れない型パラメータ (クロージャの戻り値など) は sol から
-        let mut sol0 = explicit_types;
+        let mut sol0 = initial_types;
         for (a, b) in sol0.iter_mut().zip(&sol) {
             if a.is_none() {
                 *a = *b;
