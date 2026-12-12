@@ -2161,7 +2161,26 @@ impl Cx<'_> {
                         .is_none_or(|bs| blanket_impls_hold(prog, Ty::Struct(sid), bs, &mut vec![], &mut vec![]))
                 }
             };
-            if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none_or(|id| !default_applies(id)) {
+            let referenced_sequence = |cx: &Self| {
+                cx.deref_target(sid).filter(|&target| {
+                    let sequence = cx.strip_refs(target);
+                    matches!(target, Ty::Ref(..)) && matches!(sequence, Ty::Str | Ty::Slice(_))
+                        && Program::std_inherent(sequence, method) && !cx.takes_mut_self(sequence, method)
+                })
+            };
+            let has_own = || self.prog.self_method(sid, method).is_some_and(|id| {
+                let signature = &prog.sigs[id as usize];
+                if signature.impl_trait.is_none() || self.explicit_trait.is_some() || referenced_sequence(self).is_none() {
+                    return true;
+                }
+                let fits = |candidate| {
+                    let sig = &prog.sigs[candidate as usize];
+                    sig.has_self && prog.impl_bounds_hold(candidate, Ty::Struct(sid))
+                };
+                fits(id) || prog.overloads.get(&prog.names[id as usize])
+                    .is_some_and(|group| group.iter().copied().any(fits))
+            });
+            if !derived_clone && !has_own() && self.prog.self_default_method(sid, method).is_none_or(|id| !default_applies(id)) {
                 // Resolve a generic receiver from its bound before falling back to the Deref target.
                 if !self.env.params.is_empty() && matches!(receiver_ty, Ty::Ref(..)) && self.explicit_trait.is_none()
                     && let Some(call) = self.bound_method_call(recv, method, gargs, margs, true)
@@ -2200,11 +2219,7 @@ impl Cx<'_> {
                 if let Some(did) = self.prog.method(sid, "deref") {
                     let target = match self.prog.sigs[did as usize].ret {
                         Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) => Some(*target),
-                        _ if self.explicit_trait.is_none() => self.deref_target(sid).filter(|&target| {
-                            let slice = self.strip_refs(target);
-                            matches!(target, Ty::Ref(..)) && matches!(slice, Ty::Slice(_))
-                                && Program::std_inherent(slice, method) && !self.takes_mut_self(slice, method)
-                        }),
+                        _ if self.explicit_trait.is_none() => referenced_sequence(self),
                         _ => None,
                     };
                     if let Some(target) = target {
@@ -3525,8 +3540,17 @@ impl Cx<'_> {
                 if let Some(did) = self.prog.method(sid, "deref") {
                     // (or the receiver's instance gives it: `type Target = L::Target` of an `Either<String, &str>`)
                     let d = mcall(paren(recv.clone()), "deref", vec![]);
-                    let unsized_target = |t: Option<Ty>| matches!(t, Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))));
-                    if matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
+                    let unsized_target = |t: Option<Ty>| match t {
+                        Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))) => true,
+                        // Reaching an inherent method through a referenced sequence can use the same rewrite.
+                        // Extension methods still need the regular receiver walk to preserve generic bounds.
+                        Some(ty @ Ty::Ref(..)) => {
+                            let sequence = self.strip_refs(ty);
+                            matches!(sequence, Ty::Str | Ty::Slice(_)) && Program::std_inherent(sequence, method)
+                        }
+                        _ => false,
+                    };
+                    if unsized_target(Some(self.prog.sigs[did as usize].ret))
                         || self.prog.has_param(self.prog.sigs[did as usize].ret) && unsized_target(self.peek(&d))
                     {
                         let e = Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), crate::parse::Span::default());
