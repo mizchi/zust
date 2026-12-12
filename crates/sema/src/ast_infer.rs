@@ -4986,7 +4986,8 @@ impl Inf<'_> {
             return result;
         }
         if let Some(id) = callee
-            && let Some(bound) = self.opaque_receiver.take_if(|bound| bound.callee == id && std::ptr::eq(bound.site, f))
+            && self.opaque_receiver.as_ref().is_some_and(|bound| bound.callee == id && std::ptr::eq(bound.site, f))
+            && let Some(bound) = self.opaque_receiver.take()
         {
             if let Some(result) = self.opaque_bound_call(f, id, args, generics, &bound.trait_name, &bound.arguments) {
                 return result;
