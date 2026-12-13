@@ -2144,9 +2144,9 @@ pub struct Cx<'p> {
     /// The initializer of the `let` with a type annotation being typed, by address (0 if none): the type it is
     /// expected to have is written, not what inference found
     pub ann_init: usize,
-    /// The first argument (by address) of the call that is the initializer of the `let` with no type annotation being
-    /// typed (0 if none): the type the call is expected to have is what inference found for the binding, which its
-    /// arguments decided, not an expectation
+    /// The first argument (by address) of the call that is the initializer of the `let` with no type annotation (or
+    /// `_`) being typed (0 if none): the type the call is expected to have is what inference found for the binding,
+    /// which its arguments decided, not an expectation
     pub hint_args: usize,
     /// The variants (offset in the local, enum, variant) of the split under way (split_moved)
     pub part_vars: Vec<(i32, u32, usize)>,
@@ -5051,7 +5051,7 @@ impl Cx<'_> {
                             _ => full,
                         };
                         let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
-                        let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.is_none() { first_arg(init) } else { 0 });
+                        let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.as_ref().is_none_or(|a| matches!(a, crate::parse::Ty::Infer)) { first_arg(init) } else { 0 });
                         let r = match strip_paren(init) {
                             repeat @ Expr::Repeat(..) => self.repeat_lit(repeat, exp, true).map_err(|m| self.at(err_pos(init), m)),
                             _ => self.expr(init, exp),
@@ -5263,7 +5263,7 @@ impl Cx<'_> {
                     let plain = if ann_ty.is_none() && self.bk_on() { borrowck::value_tail(init) as *const Expr as usize } else { 0 };
                     let plain0 = std::mem::replace(&mut self.bk.plain_init, plain);
                     let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
-                    let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.is_none() { first_arg(init) } else { 0 });
+                    let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.as_ref().is_none_or(|a| matches!(a, crate::parse::Ty::Infer)) { first_arg(init) } else { 0 });
                     let args_start = self.mark_format_args_scopes(init);
                     let r = self.expr(init, ann.or(hint));
                     self.ann_init = ai0;

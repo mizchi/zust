@@ -5194,8 +5194,11 @@ impl Cx<'_> {
         // `<S as Tr>::m`)
         if q.is_none() && segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.prog.traits.contains_key(&segs[0]) {
             if let Some(Ty::Fn(f)) = _expected {
+                // (past its reference, but not for `Ord::max` / `Ord::min`, which take self by value: the `&i32` of
+                // `fn(&'a i32, &'a i32) -> &'a i32` is theirs, for the comparison traits' arm below)
+                let by_value = matches!(segs[1].as_str(), "max" | "min") && std_cmp_trait(&segs[1]) == Some(segs[0].as_str());
                 let st = match f.params.first() {
-                    Some(Ty::Ref(_, i)) => Some(**i),
+                    Some(Ty::Ref(_, i)) if !by_value => Some(**i),
                     Some(&t) => Some(t),
                     None => None,
                 };

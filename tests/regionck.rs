@@ -13884,5 +13884,9 @@ fn part148_fn_items_decided_by_the_expected_result() {
         ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn ok<T>() {\n    let _: &dyn Foo = &(ex as fn());\n    let p: fn() = ex;\n    let _: &dyn Foo = &p;\n}\n", None, None),
         ("fn pick<'a>(a: &'a i32, b: &'a i32) -> &'a i32 {\n    let f: fn(&'a i32, &'a i32) -> &'a i32 = Ord::max;\n    let g: fn(&'a i32, &'a i32) -> &'a i32 = Ord::min;\n    let _ = g(a, b);\n    f(a, b)\n}\n", None, None),
         ("fn main_() {\n    let f: fn(i32, i32) -> i32 = <i32 as Ord>::max;\n    let g: fn(u8, u8) -> u8 = Ord::min;\n    let _ = (f(1, 2), g(3, 4));\n}\n", None, None),
+        // (the same with a `PartialEq` impl of the program's, which selects std's `Ord` declaration: `Ord::max` by its
+        // path then, its `Self` the reference still; and a `_` annotation, which decides nothing either)
+        ("struct X;\nimpl PartialEq for X {\n    fn eq(&self, _: &Self) -> bool { true }\n}\nfn pick<'a>(a: &'a i32, b: &'a i32) -> &'a i32 {\n    let f: fn(&'a i32, &'a i32) -> &'a i32 = Ord::max;\n    let g: fn(&'a i32, &'a i32) -> &'a i32 = Ord::min;\n    let h: fn(i32, i32) -> i32 = Ord::max;\n    let _ = (g(a, b), h(1, 2), X == X);\n    f(a, b)\n}\n", None, None),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn same<F: Foo>(f: F) -> F { f }\nfn main_() {\n    let _: _ = same(ex);\n}\n", Some((6, "the trait bound `fn() {ex}: Foo` is not satisfied")), Some((6, "the trait bound `fn() {ex}: Foo` is not satisfied"))),
     ]);
 }
