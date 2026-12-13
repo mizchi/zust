@@ -5,7 +5,7 @@
 
 use crate::ast_closure;
 use crate::parse::{Block, Expr, GArg, Pat, Path, Stmt, Ty as PTy};
-use crate::program::{FnSig, PPath, Program, TyEnv};
+use crate::program::{FnSig, PPath, Program, TupleArgument, TyEnv};
 use crate::solver::{DeferredOpaque, Shape, Solver};
 use crate::types::{Ty, TySyn, VariantKind, intern, intern_fn, FnTy};
 use crate::program::{PathNesting, PathWrapper};
@@ -2192,11 +2192,14 @@ impl Inf<'_> {
         for (receiver, result) in std::mem::take(&mut self.adt_into_conversions) {
             let root = self.find(receiver) as usize;
             let Some(Shape::Adt(base, _, _)) = self.shape[root] else { continue };
-            if self.resolve(receiver).is_some() {
-                continue;
-            }
             let Some(Ty::Struct(sid)) = self.resolve(result) else { continue };
             if self.prog.base_of(sid) != base {
+                if self.prog.is_tuple(base) && let Some(from) = self.prog.method(sid, "from") {
+                    self.constrain_tuple_conversion(from, receiver);
+                }
+                continue;
+            }
+            if self.resolve(receiver).is_some() {
                 continue;
             }
             let prog = self.prog;
@@ -2212,6 +2215,37 @@ impl Inf<'_> {
             if !other {
                 self.unify(receiver, result);
             }
+        }
+    }
+
+    /// Back-propagate numeric types from a uniquely applicable tuple conversion.
+    fn constrain_tuple_conversion(&mut self, id: u32, source: u32) {
+        let root = self.find(source);
+        let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return };
+        if !self.prog.is_tuple(base) {
+            return;
+        }
+        let arguments = (start..start + len).map(|index| {
+            let field = self.adt_args[index as usize];
+            let root = self.find(field) as usize;
+            match self.shape[root] {
+                None if self.int_lit[root] => return Some(TupleArgument::Integer),
+                Some(Shape::Arr(element, len)) => {
+                    let element = self.find(element) as usize;
+                    if len < crate::types::CONST_LEN_BASE && self.shape[element].is_none() && self.int_lit[element] {
+                        return Some(TupleArgument::IntegerArray(len));
+                    }
+                }
+                _ => {}
+            }
+            self.resolve(field).map(TupleArgument::Known)
+        }).collect::<Option<Vec<_>>>();
+        if let Some(arguments) = arguments
+            && arguments.iter().any(|argument| !matches!(argument, TupleArgument::Known(_)))
+            && let Some(input) = self.prog.tuple_conversion_source(id, &arguments)
+        {
+            let known = self.known(input);
+            self.unify(source, known);
         }
     }
 
@@ -5938,6 +5972,11 @@ impl Inf<'_> {
             }
         } else { None };
         let avs = self.argument_vars(args, callee, None, generics, callable, expected);
+        if let (Some(id), [source]) = (callee, avs.as_slice())
+            && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("From")
+        {
+            self.constrain_tuple_conversion(id, *source);
+        }
         if let (Some(id), Expr::Path(None, path)) = (callee, f)
             && !self.prog.self_ty_groups.is_empty()
             && !self.prog.sigs[id as usize].has_self
@@ -6741,7 +6780,7 @@ impl Inf<'_> {
             // is taken (rustix's syscall! arguments): finish_adt_into_conversions)
             if let Some(Shape::Adt(base, _, count)) = self.shape[root as usize]
                 && count > 0 && !self.is_vec(base) && self.prog.self_method(base, n).is_none()
-                && self.resolve(receiver).is_none()
+                && (self.prog.is_tuple(base) || self.resolve(receiver).is_none())
             {
                 let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
                 self.adt_into_conversions.push((receiver, result));

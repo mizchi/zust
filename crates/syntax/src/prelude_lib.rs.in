@@ -10826,19 +10826,9 @@ impl From<SocketAddrV6> for SocketAddr {
         SocketAddr::V6(a)
     }
 }
-impl From<(IpAddr, u16)> for SocketAddr {
-    fn from(p: (IpAddr, u16)) -> SocketAddr {
-        SocketAddr::new(p.0, p.1)
-    }
-}
-impl From<(Ipv4Addr, u16)> for SocketAddr {
-    fn from(p: (Ipv4Addr, u16)) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(p.0, p.1))
-    }
-}
-impl From<(Ipv6Addr, u16)> for SocketAddr {
-    fn from(p: (Ipv6Addr, u16)) -> SocketAddr {
-        SocketAddr::V6(SocketAddrV6::new(p.0, p.1, 0, 0))
+impl<I: Into<IpAddr>> From<(I, u16)> for SocketAddr {
+    fn from(pieces: (I, u16)) -> SocketAddr {
+        SocketAddr::new(pieces.0.into(), pieces.1)
     }
 }
 

@@ -8085,6 +8085,44 @@ fn a_use_of_a_lowercase_enum_brings_only_the_variants_it_names_and_or_bindings_o
 }
 
 #[test]
+fn socket_addr_from_and_into_infer_tuple_fields() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(r#"
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+struct Host;
+impl Into<IpAddr> for Host {
+    fn into(self) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+    }
+}
+
+fn main() {
+    let v4: SocketAddr = ([127, 0, 0, 1], 80).into();
+    let v6: SocketAddr = ([0, 0, 0, 0, 0, 0, 0, 1], 443).into();
+    let bytes = [192, 0, 2, 1];
+    let local = SocketAddr::from((bytes, 8080));
+    let repeated: SocketAddr = ([0; 4], 8081).into();
+    let custom: SocketAddr = (Host, 9).into();
+    assert!(v4.is_ipv4() && v4.port() == 80);
+    assert!(v6.is_ipv6() && v6.port() == 443);
+    assert!(local.ip() == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)) && local.port() == 8080);
+    assert!(repeated.ip() == IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)) && repeated.port() == 8081);
+    assert!(custom.ip() == IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)) && custom.port() == 9);
+}
+    "#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    for argument in ["[0u8; 8]", "[0u16; 4]"] {
+        let source = format!(
+            "use std::net::SocketAddr; fn main() {{ let _ = SocketAddr::from(({argument}, 80u16)); }}"
+        );
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("Into<IpAddr>")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn vec_from_and_into_a_vec_by_std_s_from_impls() {
     let first = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
