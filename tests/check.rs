@@ -9767,6 +9767,33 @@ fn main() {}
 }
 
 #[test]
+fn collected_map_items_keep_borrows_from_the_iterator_when_used() {
+    let source = r#"
+enum Output<'a> { Owned(Vec<u8>), Borrowed(&'a [u8]) }
+fn view(data: &[u8]) -> Result<&[u8], ()> { Ok(data) }
+
+fn direct<'a>(input: Vec<Vec<u8>>) -> Vec<Output<'a>> {
+    input.iter().map(|data| Output::Borrowed(data.as_slice())).collect()
+}
+
+fn early<'a>(input: Vec<Vec<u8>>) -> Vec<Output<'a>> {
+    input.iter().map(|data| {
+        if data.is_empty() { return Output::Borrowed(data.as_slice()); }
+        Output::Owned(data.to_vec())
+    }).collect()
+}
+
+fn through_result<'a>(input: Vec<Vec<u8>>) -> Result<Vec<Output<'a>>, ()> {
+    input.iter().map(|data| view(data).map(Output::Borrowed)).collect()
+}
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(errors.iter().all(|error| error.msg.contains("E0515")), "{errors:?}");
+}
+
+#[test]
 fn boxed_futures_keep_borrows_from_async_captures() {
     let source = r#"
 use std::future::Future;

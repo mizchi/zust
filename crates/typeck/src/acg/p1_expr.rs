@@ -6936,7 +6936,7 @@ impl Cx<'_> {
         let receiver_temps = if let Some(mark) = recv_mark.filter(|_| self.bk_on() && self.static_result(ds)) {
             // Receiver evaluation may have borrowed an owner to reach this
             // object. Keep those loans alive through dispatch only.
-            self.recv_apart_begin(decl, ds.params[0], mark, true, false)
+            self.recv_apart_begin(decl, ds.params[0], mark, true, None)
         } else {
             None
         };
