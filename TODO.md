@@ -17,22 +17,22 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-13 16:56 UTC on `46a3894`: 266 of 273 crates build (97.9% of their downloads); 33 errors in 7 packages.
+Survey of 2026-12-13 17:43 UTC on `4a205bc`: 267 of 273 crates build (98.1% of their downloads); 31 errors in 7 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | build: the size for values of type `…` cannot be known at compilation time (E027… | none yet | 0.2% | 1 |
-| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 0 |
-| 3 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.2% | 0 |
-| 4 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 0 |
-| 5 | `…` does not live long enough (stored where it outlives the function) | none yet | 0.2% | 0 |
-| 6 | cannot assign to `…` because it is borrowed (at N:N) | none yet | 0.2% | 0 |
-| 7 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 0 |
-| 8 | cannot infer the type of this closure parameter; add a type annotation | none yet | 0.1% | 0 |
-| 9 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
-| 10 | passing this struct by value to an extern fn is not supported (only C structs of… | none yet | 0.1% | 0 |
-| 11 | type `…` has no fields | none yet | 0.1% | 0 |
-| 12 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 0 |
+| 2 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.2% | 0 |
+| 3 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 0 |
+| 4 | `…` does not live long enough (stored where it outlives the function) | none yet | 0.2% | 0 |
+| 5 | cannot assign to `…` because it is borrowed (at N:N) | none yet | 0.2% | 0 |
+| 6 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 0 |
+| 7 | cannot infer the type of this closure parameter; add a type annotation | none yet | 0.1% | 0 |
+| 8 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
+| 9 | passing this struct by value to an extern fn is not supported (only C structs of… | none yet | 0.1% | 0 |
+| 10 | type `…` has no fields | none yet | 0.1% | 0 |
+| 11 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
+| 12 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -44,7 +44,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 
-No issue yet, the next to file: build: the size for values of type `…` cannot be known at co… (0.2%); `…` does not live long enough (dropped while still borrowed) (0.2%); `…` does not live long enough (stored where it outlives the … (0.2%); cannot assign to `…` because it is borrowed (at N:N) (0.2%); cannot use `…` because it was mutably borrowed (at N:N) (0.2%).
+No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.2%); `…` does not live long enough (stored where it outlives the … (0.2%); cannot assign to `…` because it is borrowed (at N:N) (0.2%); cannot use `…` because it was mutably borrowed (at N:N) (0.2%); cannot infer the type of this closure parameter; add a type … (0.1%).
 
 <!-- /crate-priorities -->
 
