@@ -3122,6 +3122,13 @@ impl Cx<'_> {
         let (_, oty, ooff) = self.prog.structs[inst as usize].variants[ok_vi].fields[0];
         let fp = self.field_place(place, oty, ooff)?;
         let (okv, _) = self.read(fp);
+        let error_captures = if family == "Result" && self.bk_on()
+            && matches!(strip_paren(texpr), Expr::MethodCall(_, method, _, _, _) if method == "map_err")
+        {
+            self.bk.result_error_captures.remove(&(strip_paren(texpr) as *const Expr as usize))
+        } else {
+            None
+        };
         let cont = self.b.create_block();
         let param = clif_ty(oty).map(|ct| self.b.append_block_param(cont, ct));
         match okv {
@@ -3246,11 +3253,25 @@ impl Cx<'_> {
             if !super::borrowck::has_refs(self.prog, oty, 0) && super::borrowck::has_refs(self.prog, ety, 0) {
                 self.bk_ret(texpr);
             }
+            if let Some(loans) = &error_captures
+                && super::regionck::count(self.prog, ety, 0).is_none_or(|count| count != 0)
+            {
+                let returned: Vec<_> = loans.iter().filter_map(|&loan| self.bk_unconfined(borrowck::Src::Loan(loan))).collect();
+                if !returned.is_empty() {
+                    self.bk_ev(borrowck::Ev::Ret(returned, borrowck::pos(texpr)));
+                }
+            }
         }
         self.bk_cap_escape();
         self.drop_for_exit(0, 0);
         self.emit_return(Some(a));
         self.b.switch_to_block(cont);
+        // The callback runs only on Err; the success value keeps the operand's other loans.
+        if let Some(loans) = error_captures
+            && let Some(frame) = self.bk.frames.last_mut()
+        {
+            frame.retain(|source| !matches!(source, borrowck::Src::Loan(loan) if loans.contains(loan)));
+        }
         Ok((param, oty))
     }
 

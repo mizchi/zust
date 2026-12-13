@@ -219,6 +219,8 @@ pub struct Bk {
     pub frames: Vec<Vec<Src>>,
     /// Iterator loans that are live for a call but do not reach its items, by call address.
     pub iterator_item_loans: HashMap<usize, Vec<u32>>,
+    /// Closure captures evaluated by Result::map_err, which can flow only into Err.
+    pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
     pub filter_map_callback_loans: HashMap<usize, Vec<u32>>,
     /// Nesting of `place()`: only the outermost records an access
