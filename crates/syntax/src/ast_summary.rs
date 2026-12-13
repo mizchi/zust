@@ -103,25 +103,24 @@ fn layout_reprs(attrs: &[String]) -> R<Vec<String>> {
 
 /// The name in `#[link_name = "malloc"]`
 fn link_name(attrs: &[String]) -> Option<String> {
-    for a in attrs {
-        let c = compact(a);
-        if let Some(v) = c.strip_prefix("#[link_name=\"").and_then(|x| x.strip_suffix("\"]")) {
-            return Some(v.to_string());
-        }
-    }
-    None
+    symbol_name(attrs, "link_name")
 }
 
 fn export_name(attrs: &[String]) -> Option<String> {
-    for attr in attrs.iter().filter(|a| a.contains("export_name")) {
+    symbol_name(attrs, "export_name")
+}
+
+fn symbol_name(attrs: &[String], key: &str) -> Option<String> {
+    for attr in attrs.iter().filter(|a| a.contains(key)) {
         let attr = crate::cfg::blank_comments(attr);
-        let Some(inner) = attr.strip_prefix("#[").and_then(|a| a.strip_suffix(']')) else { continue };
+        let Some(inner) = attr.strip_prefix('#').and_then(|a| a.trim_start().strip_prefix('['))
+            .and_then(|a| a.strip_suffix(']')) else { continue };
         let inner = inner.trim();
         let inner = inner.strip_prefix("unsafe").and_then(|a| a.trim_start().strip_prefix('('))
             .and_then(|a| a.strip_suffix(')')).unwrap_or(inner);
         let Some((name, value)) = inner.split_once('=') else { continue };
-        if name.trim() == "export_name" {
-            return crate::cfg::str_value(value);
+        if name.trim() == key {
+            return crate::macro_text::literal_string(value);
         }
     }
     None
@@ -6040,12 +6039,14 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
-    if sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty()
-        && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
-    {
+    let const_array = sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty();
+    if const_array && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC]) {
         note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
     } else {
         note_const_fn(item, sm, fs, &name, false);
+        if const_array && sig.params.iter().any(|ty| matches!(ty, TySyn::Array(..) | TySyn::Ref(false, _))) {
+            note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
+        }
     }
     note_unit_const_fn(item, sm, &sig, fs, body, &name);
     // Layout helpers can require a named bound even when they take no value arguments.

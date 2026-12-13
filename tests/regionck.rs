@@ -13052,6 +13052,28 @@ fn part145_methods_of_traits_out_of_scope() {
 }
 
 #[test]
+fn struct_trait_methods_in_same_line_and_expanded_modules() {
+    const DECLARE: &str = "mod ext { pub struct Value; pub trait Ext { fn get(&self) -> u8; } impl Ext for Value { fn get(&self) -> u8 { 7 } } }\n";
+    let nested = format!("{DECLARE}mod outer {{ mod inner {{ use crate::ext::{{Ext, Value}}; pub fn f() -> u8 {{ Value.get() }} }} pub use inner::f; }}\n");
+    let siblings = format!("{DECLARE}mod imported {{ use crate::ext::{{Ext, Value}}; pub fn f() -> u8 {{ Value.get() }} }} mod missing {{ use crate::ext::Value; pub fn f() -> u8 {{ Value.get() }} }}\n");
+    let expanded = format!("macro_rules! items {{ ($($item:tt)*) => {{ $($item)* }}; }}\n{DECLARE}items! {{\nmod outer {{\nmod inner {{ use crate::ext::{{Ext, Value}}; pub fn f() -> u8 {{ Value.get() }} }}\npub use inner::f;\n}}\n}}\n");
+    let shifted = format!(
+        "{DECLARE}mod lib {{ pub mod long_module_name_for_calls {{ pub fn touch() {{}} }} }}\n\
+         mod before {{ use crate::lib::long_module_name_for_calls as x; pub fn setup() {{ {} }} }} \
+         mod imported {{ use crate::ext::{{Ext, Value}}; pub fn f() -> u8 {{ Value.get() }} }} \
+         mod after {{ pub fn unused() {{}} }}\n",
+        "x::touch(); ".repeat(12),
+    );
+    let missing = Some((2, "no method named `get` found for `Value`"));
+    part118_cases(&[
+        (&nested, None, None),
+        (&siblings, missing, missing),
+        (&expanded, None, None),
+        (&shifted, None, None),
+    ]);
+}
+
+#[test]
 fn part145_ambiguous_consts_of_impls_in_any_order_and_of_generic_impls() {
     // (a const two traits give one self type: E0034 also where a third trait's impl for another instance comes first
     // (`impl C for S<u16>` before `impl A for S<u8>` and `impl B for S<u8>`), and where one of the two impls is generic

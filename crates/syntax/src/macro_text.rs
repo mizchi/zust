@@ -3,6 +3,18 @@
 use crate::lit::{self, Lit};
 use crate::parse::{Expr, TokKind, tokenize};
 
+/// Evaluate a string attribute value after declarative macro expansion.
+pub fn literal_string(value: &str) -> Option<String> {
+    if let Some(text) = crate::cfg::str_value(value) {
+        return Some(text);
+    }
+    if !value.contains('!') {
+        return None;
+    }
+    let Expr::Macro(path, group, _) = crate::parse::parse_expr(value.trim()).ok()? else { return None };
+    lit_macro_text(path.literal_macro_name()?, &group).ok()
+}
+
 /// The contents of `( .. )` / `[ .. ]` / `{ .. }`
 pub fn strip_delims(g: &str) -> Option<&str> {
     let t = g.trim();

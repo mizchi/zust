@@ -6376,7 +6376,15 @@ fn trait_import_scopes(
 /// errs towards in scope (rustc's import resolution is not followed), so a trait whose bit is clear surely is not:
 /// `x.wrapping_sub(1)` of `x: &u64` in a module that never names a dependency's `WrappingSub` is u64's own method
 pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
-    trait_name_scopes_with(src, tokens, names, false)
+    trait_name_scopes_with::<false>(src, tokens, names, false)
+        .into_iter().map(|(lo, hi, bits)| (lo.0, hi.0, bits)).collect()
+}
+
+/// Inclusive lexical source boundaries and the names mentioned in the module.
+pub type TraitNameScope = ((u32, u32), (u32, u32), u64);
+
+pub fn trait_name_position_scopes(src: &str, names: &[&str]) -> Vec<TraitNameScope> {
+    trait_name_scopes_with::<true>(src, None, names, false)
 }
 
 /// trait_name_scopes, with the names written inside an item's braces at a module's top level (a fn body's `use`)
@@ -6384,7 +6392,8 @@ pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names
 /// with the module's bits too. `fn other() { use m::Ext; }` brings Ext into no sibling fn. An item that starts on
 /// the line another ends, and a macro's braces (`m! { .. }`, `macro_rules! m { .. }`), keep the module's
 pub fn trait_name_block_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
-    trait_name_scopes_with(src, tokens, names, true)
+    trait_name_scopes_with::<false>(src, tokens, names, true)
+        .into_iter().map(|(lo, hi, bits)| (lo.0, hi.0, bits)).collect()
 }
 
 pub const IO_TRAIT_NAMES: [&str; 4] = ["Read", "BufRead", "Write", "Seek"];
@@ -6418,7 +6427,9 @@ pub fn io_trait_import_scopes(src: &str) -> Vec<UseScope> {
     })
 }
 
-fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], blocks: bool) -> Vec<(u32, u32, u64)> {
+fn trait_name_scopes_with<const COLUMNS: bool>(
+    src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], blocks: bool,
+) -> Vec<TraitNameScope> {
     let s = src.as_bytes();
     let own;
     let toks = match tokens {
@@ -6432,7 +6443,26 @@ fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, name
     let is_sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && t.2 == t.1 + 1 && s[t.1] == c);
     let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
     let line_of = |k: usize| (newlines.partition_point(|&at| at < toks[k].1) + 1) as u32;
-    let mut out: Vec<(u32, u32, u64)> = vec![(1, u32::MAX, 0)];
+    let mut previous = (0u32, 0usize, 0u32);
+    let mut position_of = |k: usize| {
+        let offset = toks[k].1;
+        let line = line_of(k);
+        let column = if COLUMNS {
+            let (base, column) = if previous.0 == line {
+                (previous.1, previous.2)
+            } else {
+                ((line as usize).checked_sub(2).map_or(0, |last| newlines[last] + 1), 0)
+            };
+            let column = column + src[base..offset].chars().count() as u32;
+            previous = (line, offset, column);
+            column
+        } else {
+            0
+        };
+        (line, column)
+    };
+    let end_of_source = (u32::MAX, u32::MAX);
+    let mut out: Vec<TraitNameScope> = vec![((1, 0), end_of_source, 0)];
     // (the names' first bytes and lengths: most identifiers are none of them, and are passed over by these alone)
     let mut first = [false; 256];
     let mut lens = 0u64;
@@ -6470,7 +6500,7 @@ fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, name
         if toks[k].0 == 0 {
             let t = text(k);
             if block.is_none() && t == b"mod" && toks.get(k + 1).is_some_and(|x| x.0 == 0) && is_sym(k + 2, b'{') {
-                out.push((line_of(k + 2), u32::MAX, 0));
+                out.push((position_of(k + 2), end_of_source, 0));
                 depth += 1;
                 stack.push((out.len() - 1, depth));
                 boundary = line_of(k + 2);
@@ -6506,7 +6536,7 @@ fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, name
             // line another ends, which a line cannot tell apart from it)
             let macro_body = k > 0 && (is_sym(k - 1, b'!') || (k > 1 && is_sym(k - 2, b'!')));
             if top && nest == 0 && !macro_body && item_line.is_some_and(|line| line > boundary) {
-                out.push((boundary + 1, u32::MAX, 0));
+                out.push(((boundary + 1, 0), end_of_source, 0));
                 parents.push((out.len() - 1, module));
                 block = Some((out.len() - 1, depth));
             }
@@ -6514,13 +6544,13 @@ fn trait_name_scopes_with(src: &str, tokens: Option<&[(u8, usize, usize)]>, name
             if let Some((sc, d)) = block
                 && d == depth
             {
-                out[sc].1 = line_of(k);
+                out[sc].1 = position_of(k);
                 block = None;
             } else if block.is_none()
                 && let Some(&(sc, d)) = stack.last()
                 && d == depth
             {
-                out[sc].1 = line_of(k);
+                out[sc].1 = position_of(k);
                 stack.pop();
             }
             depth -= 1;

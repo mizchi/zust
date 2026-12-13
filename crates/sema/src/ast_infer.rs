@@ -1235,6 +1235,13 @@ impl Inf<'_> {
             let ret = self.prog.subst(sig.ret, &types);
             return self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, params, ret })));
         }
+        if let Some(id) = id
+            && let Some(mut variables) = self.alias_owner_parameters(id, p, &[])
+        {
+            let sig = &self.prog.sigs[id as usize];
+            let pointer = intern_fn(FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret });
+            return self.known_g(Ty::Fn(pointer), &mut variables);
+        }
         // (`T::from` as a value, a From impl's fn: which impl, or std's reflexive `From<T> for T`, is the one its
         // argument fits, `.map(String::from)` of Strings or of `&str`s. A `fn(?) -> T` whose parameter the call
         // through it gives, as a generic fn's value (gen_fn_value); acg picks the fn (fn_value_with_owner))
@@ -1329,6 +1336,23 @@ impl Inf<'_> {
                 self.pre_pv.push((index, value));
             }
         }
+    }
+
+    fn alias_owner_parameters(&mut self, id: u32, path: &Path, written: &[(usize, u32)]) -> Option<Vec<Option<u32>>> {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let owner = sig.self_ty.or_else(|| sig.trait_of.as_ref().map(|_| Ty::Param(0)))?;
+        let (alias, count) = prog.inferred_alias_self(path, self.env, self.edition)?;
+        let mut parameters = vec![None; sig.generics.len()];
+        for &(index, variable) in written {
+            if let Some(parameter) = parameters.get_mut(index) {
+                *parameter = Some(variable);
+            }
+        }
+        let alias = self.known_g(alias, &mut vec![None; count]);
+        let actual = self.known_g(owner, &mut parameters);
+        self.unify(alias, actual);
+        Some(parameters)
     }
 
     fn written_owner_parameters(&self, id: u32, path: &Path) -> Option<Vec<Option<Ty>>> {
@@ -5360,6 +5384,15 @@ impl Inf<'_> {
                     None => 0,
                 };
                 let rest = &p.segs[k..];
+                if q.is_none()
+                    && let Some((pattern, arity)) = self.prog.inferred_alias_self(p, self.env, self.edition)
+                    && self.fn_by(p).is_none_or(|id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        sig.trait_of.as_deref() == Some("Default") || sig.impl_trait.as_deref() == Some("Default")
+                    })
+                {
+                    return self.known_g(pattern, &mut vec![None; arity]);
+                }
                 // `Store::default()` is a value expression, so omitted type arguments can be inferred.
                 if q.is_none()
                     && let [owner, method] = rest
@@ -5700,8 +5733,21 @@ impl Inf<'_> {
         // (a parameter that is a fn pointer over the callee's type parameters, `f: fn(T) -> T`, and an argument that
         // is a fn item that is not generic: its signature gives them, `spawn(1 + 40, double)` with `fn double(isize)`)
         if let Some(id) = callee {
-            if let Expr::Path(None, p) = f && let [.., owner, _] = p.segs.as_slice() && !owner.args.is_empty() {
-                self.constrain_written_owner(id, p);
+            if let Expr::Path(None, p) = f && let [.., owner, _] = p.segs.as_slice() {
+                if self.prog.aliases.contains_key(&owner.name) {
+                    let written = std::mem::take(&mut self.pre_pv);
+                    if let Some(params) = self.alias_owner_parameters(id, p, &written) {
+                        self.pre_pv = params.into_iter().enumerate()
+                            .filter_map(|(index, variable)| variable.map(|variable| (index, variable))).collect();
+                    } else {
+                        self.pre_pv = written;
+                        if !owner.args.is_empty() {
+                            self.constrain_written_owner(id, p);
+                        }
+                    }
+                } else if !owner.args.is_empty() {
+                    self.constrain_written_owner(id, p);
+                }
             }
             let sig = &self.prog.sigs[id as usize];
             let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
@@ -7259,7 +7305,11 @@ impl Inf<'_> {
             }
         }
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型
-        if matches!(n, "zip" | "chain") && avs.len() == 1 {
+        if matches!(n, "zip" | "chain") && avs.len() == 1 && callee.is_none_or(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) == Some("Iterator")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+        }) {
             let mut base = self.resolve(avs[0]);
             let is_ref = matches!(base, Some(Ty::Ref(..)));
             // (`it.zip(dst)` with dst: &mut [T] / `zip(&mut v)`: its iter_mut, as IntoIterator for &mut gives)

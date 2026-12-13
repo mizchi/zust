@@ -7093,7 +7093,7 @@ where
     let library = zustc::session::CrateSpec {
         name: "borrowed_keys".into(), root: source.clone(), display: "lib.rs".into(), lib: true,
         edition: None, exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![],
-        env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
+        env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
     };
     let check = |text: &str| {
         std::fs::write(&source, text).unwrap();
@@ -7141,7 +7141,7 @@ fn std_function_and_macro_reexports_in_check_and_build() {
     let source = dir.join("main.rs");
     let crates = [zustc::session::CrateSpec {
         name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, edition: None, exe: Some("app".into()),
-        deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
+        deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
     }];
     for (path, name, conflict) in [
         ("std::fmt::write", "write", false),
@@ -7172,7 +7172,7 @@ fn dependency_crate_import_can_shadow_the_std_crate() {
     std::fs::create_dir_all(&dir).unwrap();
     let spec = |name: &str, lib| zustc::session::CrateSpec {
         name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib, edition: None,
-        exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
+        exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
     };
     let helper = spec("helper", true);
     std::fs::write(&helper.root, "pub fn write() {} pub mod platform { pub fn write() {} } pub use crate::platform as api;").unwrap();
@@ -10737,6 +10737,31 @@ fn main() {}
 
 /// A type with a default parameter written bare where its instance is expected: `St::DEFAULT` of `struct St<S =
 /// String>` in `impl<S> Default for St<S>` is `St<S>`'s, inferred as rustc does, not `St<String>`'s (taffy's Style)
+#[test]
+fn associated_alias_owner_constraints() {
+    let definitions = r#"
+struct Pair<A, B>(A, B);
+impl<A: Default, B: Default> Pair<A, B> {
+    fn empty() -> Self { Self(A::default(), B::default()) }
+}
+impl Pair<u32, u8> { fn specific() -> Self { Self(1, 2) } }
+impl Pair<u32, u16> { fn specific() -> Self { Self(3, 4) } }
+type Same<T = u8> = Pair<T, T>;
+type Fixed<T = u8> = Pair<u32, T>;
+"#;
+    for (body, message) in [
+        ("let _: Pair<u8, u16> = Same::empty();", "mismatched types"),
+        ("let _: Pair<u8, u16> = Same::<_>::empty();", "mismatched types"),
+        ("let _: Pair<u32, u16> = <Fixed>::empty();", "mismatched types"),
+        ("let _: Pair<u32, u16> = Fixed::specific();", "multiple applicable items"),
+        ("let _ = Fixed::empty();", "cannot infer"),
+    ] {
+        let source = format!("{definitions} fn main() {{ {body} }}");
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+        assert!(errors.iter().any(|error| error.msg.contains(message)), "{body}: {errors:?}");
+    }
+}
+
 #[test]
 fn bare_defaulted_type_in_generic_const_use() {
     let source = r#"

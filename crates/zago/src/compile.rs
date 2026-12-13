@@ -345,6 +345,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         exe: None,
         cfgs: vec![],
         env: vec![],
+        native_archives: vec![],
         proc_macro: None,
         proc_macro_key: None,
         shared: false,
@@ -604,6 +605,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             exe: None,
             cfgs: vec![],
             env: vec![],
+            native_archives: vec![],
             proc_macro: None,
             proc_macro_key: None,
             shared: false,
@@ -714,6 +716,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 exe: None,
                 cfgs: vec![],
                 env: vec![],
+                native_archives: vec![],
                 proc_macro: artifact,
                 proc_macro_key,
                 shared: false,
@@ -753,6 +756,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             exe: None,
             cfgs,
             env,
+            native_archives: bs_out.get(&n).map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
             proc_macro: None,
             proc_macro_key: None,
             // (a registry package's sources do not change: its crate may come from the store shared by projects)
@@ -811,6 +815,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 exe: Some(b.name.clone()),
                 cfgs,
                 env,
+                native_archives: bs_out.get(&n).filter(|_| pk.m.lib.is_none())
+                    .map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
                 proc_macro: None,
                 proc_macro_key: None,
                 shared: false,
@@ -918,6 +924,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     cfgs,
                     env,
                     // (`harness = false`: its own `main`; `cfg(test)` comes from `cfgs` above)
+                    native_archives: bs_out.get(&n).filter(|_| !with_lib)
+                        .map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
                     proc_macro: None,
                     proc_macro_key: None,
                     shared: false,
@@ -1085,6 +1093,9 @@ fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
         }
         for (k, v) in &c.env {
             e.push_str(&format!(" env={}={}", esc(k), if redact { "…".to_string() } else { esc(v) }));
+        }
+        for archive in &c.native_archives {
+            e.push_str(&format!(" native-archive={}", esc(&archive.to_string_lossy())));
         }
         match &c.proc_macro {
             Some(Artifact::Dylib(p)) => e.push_str(&format!(" pm={}", esc(&p.display().to_string()))),

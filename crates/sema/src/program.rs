@@ -1294,7 +1294,10 @@ pub struct Program {
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the program's traits implemented for its structs and enums (impls), for struct_trait_hidden
-    pub struct_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    pub struct_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
+    pub expanded_struct_trait_source: Option<String>,
+    /// Original source positions of items for aggregate trait method lookup.
+    pub struct_trait_item_positions: Vec<(u32, u32)>,
     /// The blanket extension traits a trait object receiver may use, by their own names, and their item scopes
     /// (lexer::trait_name_block_scopes) per 63 of them
     dyn_blanket_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<Vec<(u32, u32, u64)>>)>,
@@ -2373,7 +2376,20 @@ impl Insts {
                 let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.rsplit("::").next().unwrap_or(n);
-                    let inst_tr = || crate::traits::instantiate_bound(prog, tr, &gn, &args);
+                    let inst_tr = || {
+                        // Substitute array lengths as consts before displaying the bound's argument.
+                        if n == "From" && tr.contains(';')
+                            && let Some((_, inputs)) = crate::ast_summary::bound_args(tr)
+                            && let [input] = inputs.as_slice()
+                            && let Ok(input @ Ty::Array(..)) = prog.resolve_g(input, &gn)
+                        {
+                            let input = prog.subst(input, &args);
+                            if !prog.has_param(input) && !prog.names_placeholder(input, 0) {
+                                return Some(format!("From<{}>", prog.tn(input)));
+                            }
+                        }
+                        crate::traits::instantiate_bound(prog, tr, &gn, &args)
+                    };
                     let blanket = matches!(n, "Borrow" | "BorrowMut" | "Any" | "DoubleEndedIterator");
                     // (`&F` is every Fn trait F is; `&mut F` is FnMut and FnOnce when F is FnMut, never Fn of itself)
                     let fn_of_ref = match t {
@@ -2990,7 +3006,8 @@ impl Program {
     /// with no other method of the name is E0599 (`s.the_fn()` in a module that names neither the trait nor a glob;
     /// coherence_inherent). Not where a `use` renames the trait (`use a::A as B;`): the module may name it so
     pub fn struct_trait_hidden(&self, tr: &str) -> bool {
-        if self.own_src.is_empty() {
+        let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
+        if source.is_empty() {
             return false;
         }
         let short = trait_short_name_bytes(tr);
@@ -3004,17 +3021,26 @@ impl Program {
                 && line <= self.own_last_line
                 && self.traits_at_item(ii).is_some_and(|names| !names.iter().any(|n| trait_short_name_bytes(n) == short))
         } else {
-            let names = || {
+            let Some(position) = SCOPE_ITEM.with(|item| item.get())
+                .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return false };
+            if position.0 == 0 || position.0 > self.own_last_line {
+                return false;
+            }
+            let (names, scopes) = self.struct_trait_scopes.get_or_init(|| {
                 let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
-                let mut out: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
+                let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
                     .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
-                out.sort();
-                out.dedup();
-                out
-            };
-            self.hidden_traits(&self.struct_trait_scopes, names, std::iter::once(tr)) != 0
+                names.sort_unstable();
+                names.dedup();
+                let refs: Vec<_> = names.iter().map(String::as_str).collect();
+                let scopes = if names.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
+                (names, scopes)
+            });
+            let Some(bit) = names.iter().take(63).position(|name| name == short) else { return false };
+            scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+                .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
-        hidden && !renamed_in(&self.own_src, short) && !macro_bodies_name(&self.own_src, short)
+        hidden && !renamed_in(source, short) && !macro_bodies_name(&self.own_src, short)
     }
 
     /// Whether the item being compiled surely lacks a blanket extension trait for a dynamic receiver: by the lexical
@@ -3553,6 +3579,8 @@ impl Program {
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             struct_trait_scopes: Default::default(),
+            expanded_struct_trait_source: None,
+            struct_trait_item_positions: vec![],
             dyn_blanket_trait_scopes: Default::default(),
             io_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
@@ -4938,7 +4966,7 @@ impl Program {
                                     return false;
                                 }
                                 let apart = matches!((own_block, block_of(c), mine, cs.self_ty),
-                                    (Some(i), Some(j), Some(a), Some(b)) if i != j && !p.self_tys_overlap(a, b, [&sums[i as usize], &sums[j as usize]]));
+                                    (Some(i), Some(j), Some(a), Some(b)) if i != j && !p.self_tys_overlap(a, b, Some([&sums[i as usize], &sums[j as usize]])));
                                 !apart
                             })
                         });
@@ -12846,7 +12874,7 @@ impl Program {
     }
 
     /// Check a scalar argument's literal before the evaluator truncates it to the parameter's width.
-    fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
+    pub(crate) fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
         use crate::parse::Expr;
         let exact_kind = kind == It::BOOL || kind == It::CHAR;
         let (literal, negative) = match strip_parens(expression) {
@@ -13838,14 +13866,20 @@ impl Program {
                         let hit = self.const_enum_pattern(&arm.pat, variant).ok_or("unsupported match in constant")?;
                         if hit && selected.is_none() { selected = Some(arm); }
                     }
-                } else if arms.iter().all(|arm| const_bool_pattern(&arm.pat, false).is_some()) {
+                } else {
                     let (value, ty) = eval(scrutinee, depth + 1, None)?;
-                    if ty != Some(It::BOOL) {
+                    if ty == Some(It::BOOL) && arms.iter().all(|arm| const_bool_pattern(&arm.pat, false).is_some()) {
+                        selected = arms.iter().find(|arm| const_bool_pattern(&arm.pat, value != 0) == Some(true));
+                    } else if ty != Some(It::BOOL) && arms.iter().all(|arm| crate::ast_consteval::scalar_const_pattern(&arm.pat)) {
+                        for arm in arms {
+                            if crate::ast_consteval::matches_scalar_pattern(self, &arm.pat, value, ty, depth + 1)? {
+                                selected = Some(arm);
+                                break;
+                            }
+                        }
+                    } else {
                         return Err("unsupported match in constant".into());
                     }
-                    selected = arms.iter().find(|arm| const_bool_pattern(&arm.pat, value != 0) == Some(true));
-                } else {
-                    return Err("unsupported match in constant".into());
                 }
                 let arm = selected.ok_or("non-exhaustive match in constant")?;
                 let want = want.or_else(|| arms.iter().find_map(|candidate| self.static_ty(&candidate.body)));
@@ -14613,7 +14647,7 @@ impl Program {
                 };
                 Ok((remainder.ok_or_else(|| kind.arith_err("%", value, divisor, None, *span))?, Some(kind)))
             }
-            Expr::MethodCall(recv, m, _, args, sp) => {
+            Expr::MethodCall(recv, m, types, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
                 if t == Some(It::CHAR) {
                     return Err(format!("unsupported method `{m}` in constant"));
@@ -14624,6 +14658,7 @@ impl Program {
                         "is_ascii_alphabetic" => return boolean(byte.is_ascii_alphabetic()),
                         "is_ascii_alphanumeric" => return boolean(byte.is_ascii_alphanumeric()),
                         "is_ascii_digit" => return boolean(byte.is_ascii_digit()),
+                        "to_ascii_lowercase" if types.is_empty() => return Ok((i128::from(byte.to_ascii_lowercase()), Some(It::U8))),
                         _ => {}
                     }
                 }
@@ -19383,7 +19418,7 @@ impl Program {
     /// Whether two impls' self types could be one type: they unify, each impl's type and const parameters its own
     /// (`Cake<T>` and `Cake<Box<U>>` could, `[u8; N]` and `[u8; 1]` at N = 1, `fn(T)` and `fn(i32)`; `W<i32>` and
     /// `W<u8>` could not, nor `Either<&L, &R>` and `Either<&mut L, &mut R>`, nor `W<T, T>` and `W<u8, u16>`)
-    fn self_tys_overlap(&self, a: Ty, b: Ty, headers: [&Summary; 2]) -> bool {
+    fn self_tys_overlap(&self, a: Ty, b: Ty, headers: Option<[&Summary; 2]>) -> bool {
         use crate::types::CONST_LEN_BASE;
         // (a binding: of impl s's parameter (a type parameter, or a const one), to a type of impl s2's. A const value is
         // `Array(Unit, n)`, as match_ty has it, and an array length `CONST_LEN_BASE + i` is const parameter i: one
@@ -19464,6 +19499,7 @@ impl Program {
         }
         let mut u = U { p: self, tys: FxMap::default() };
         if !u.ty(0, a, 1, b, 0) { return false; }
+        let Some(headers) = headers else { return true };
         // Unification can link parameters from both headers before one is fixed to a DST.
         // Check the implicit Sized obligation against the final bindings on both sides.
         fn unsized_binding(u: &U<'_>, side: u8, t: Ty, depth: u32) -> bool {
@@ -19588,7 +19624,7 @@ impl Program {
                         _ => None,
                     };
                     let apart = matches!((ia.self_ty, ib.self_ty, header(a), header(b)),
-                        (Some(x), Some(y), Some(ha), Some(hb)) if !self.self_tys_overlap(x, y, [ha, hb]));
+                        (Some(x), Some(y), Some(ha), Some(hb)) if !self.self_tys_overlap(x, y, Some([ha, hb])));
                     if !apart {
                         let c = &self.consts[a as usize];
                         return Err(format!("{}:1: duplicate definition of `{}`", items[c.item as usize].line, c.name));
@@ -19651,6 +19687,57 @@ impl Program {
         let ty = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone()], pos: Default::default() });
         let ts = crate::ast_types::tysyn(&ty, Some(&TySyn::Named("Self".into()))).ok()?;
         self.resolve_env(&ts, env).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// An alias in a value path. Keep the type symbolic so fixed arguments
+    /// and repeated parameters survive inference.
+    pub fn inferred_alias_self(&self, path: &crate::parse::Path, env: &TyEnv, edition: u16) -> Option<(Ty, usize)> {
+        let [prefix @ .., owner, _] = path.segs.as_slice() else { return None };
+        let name = &owner.name;
+        if !self.aliases.contains_key(name) || env.params.iter().any(|(parameter, _)| parameter == name) {
+            return None;
+        }
+        if !prefix.is_empty() && self.strip_mods_p(&PPath::of(path)).is_none_or(|p| p.segs.len() != 2) {
+            return None;
+        }
+        let (sid, arity) = if owner.args.is_empty() {
+            self.generic_nominal_alias_pattern(name, edition)?
+        } else {
+            if !owner.args.iter().any(|arg| matches!(arg, crate::parse::GArg::Ty(ty) if crate::ast_summary::has_infer(ty))) {
+                return None;
+            }
+            let qualifier = crate::parse::Path { global: false, segs: vec![owner.clone()], call_origin: None, pos: path.pos };
+            self.generic_record_alias(&qualifier, env, edition)?.ok()?
+        };
+        Some((Ty::Struct(sid), arity))
+    }
+
+    fn generic_nominal_alias_pattern(&self, name: &str, edition: u16) -> Option<(u32, usize)> {
+        let (parameters, body) = self.aliases.get(name)?;
+        if parameters.is_empty() || !matches!(body, TySyn::Named(_) | TySyn::App(..)) {
+            return None;
+        }
+        let parameters: Vec<_> = parameters.iter().map(String::as_str).collect();
+        let edition = self.alias_editions.get(name).copied().unwrap_or(edition);
+        let Ty::Struct(sid) = self.resolve_g_edition(body, &parameters, edition).ok()? else { return None };
+        Some((sid, parameters.len()))
+    }
+
+    /// Inherent items are looked up using the owner before arguments or the
+    /// expected result constrain the call. Distinct compatible impls are ambiguous.
+    pub fn alias_inherent_fn(&self, id: u32, owner: Ty) -> R<Option<u32>> {
+        let name = self.names[id as usize].split('#').next().unwrap_or("");
+        let Some(group) = self.overloads.get(name) else { return Ok(None) };
+        let mut matches = group.iter().copied().filter(|&candidate| {
+            let sig = &self.sigs[candidate as usize];
+            sig.impl_trait.is_none() && sig.trait_of.is_none()
+                && sig.self_ty.is_some_and(|ty| self.self_tys_overlap(owner, ty, None))
+        });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err("multiple applicable items in scope (E0034)".into());
+        }
+        Ok(first)
     }
 
     /// Of the functions of one name in impls for other instances of a type (self_ty_groups: `impl W<u8> { fn new() }`
@@ -20983,31 +21070,7 @@ pub fn lit_int(t: &str) -> Option<i128> {
     Some(v as i128)
 }
 
-pub fn char_lit(s: &str) -> Option<char> {
-    let mut cs = s.chars();
-    let c = cs.next()?;
-    if c != '\\' {
-        return Some(c);
-    }
-    Some(match cs.next()? {
-        'n' => '\n',
-        't' => '\t',
-        'r' => '\r',
-        '0' => '\0',
-        '\\' => '\\',
-        '\'' => '\'',
-        '"' => '"',
-        'x' => {
-            let h: String = cs.take(2).collect();
-            u8::from_str_radix(&h, 16).ok()? as char
-        }
-        'u' => {
-            let h: String = cs.filter(|c| c.is_ascii_hexdigit()).collect();
-            char::from_u32(u32::from_str_radix(&h, 16).ok()?)?
-        }
-        _ => return None,
-    })
-}
+pub use crate::lit::char_lit;
 
 /// Compare impl headers with the resolved const and collection arguments that method dispatch uses.
 fn normalize_impl_header(p: &Program, ty: &mut TySyn, generics: &[String]) {
@@ -23089,13 +23152,9 @@ impl Program {
             debug_assert_eq!(only.name, last.name);
             last.name.as_str()
         };
-        let (params, rhs) = self.aliases.get(name)?;
-        if params.is_empty() || !matches!(rhs, TySyn::Named(_) | TySyn::App(..)) {
-            return None;
-        }
-        let names: Vec<&str> = params.iter().map(String::as_str).collect();
+        let (sid, _) = self.generic_nominal_alias_pattern(name, edition)?;
+        let (params, _) = self.aliases.get(name)?;
         let alias_edition = self.alias_editions.get(name).copied().unwrap_or(edition);
-        let Ty::Struct(sid) = self.resolve_g_edition(rhs, &names, alias_edition).ok()? else { return None };
         if self.structs[sid as usize].is_enum || self.assoc_placeholder_of(sid).is_some() {
             return None;
         }
@@ -23876,7 +23935,7 @@ fn const_scalar_pattern(pattern: &crate::parse::Pat) -> bool {
     match pattern {
         Pat::Path(_) => true,
         Pat::Or(alternatives, _) => alternatives.iter().all(const_scalar_pattern),
-        _ => const_bool_pattern(pattern, false).is_some(),
+        _ => crate::ast_consteval::scalar_const_pattern(pattern),
     }
 }
 

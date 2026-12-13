@@ -3246,12 +3246,11 @@ impl Session {
         // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
         // (whether the source has modules: one search, for trait scopes and for has_mods below)
         // (the keyword, not `mode`: a `mod` not after an identifier's letter and followed by a space)
-        let has_mod_word = src0.contains("mod") && {
+        let has_mod_word = memchr::memmem::find_iter(src0.as_bytes(), b"mod").any(|i| {
             let b = src0.as_bytes();
-            src0.match_indices("mod").any(|(i, _)| {
-                (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
-            })
-        };
+            (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                && b.get(i + 3).is_some_and(u8::is_ascii_whitespace)
+        });
         if !has_mod_word && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() && externs.is_empty()
             && src0.contains("ops") && !src0.contains("no_std")
             && let Some(error) = invalid_builtin_operator_impl(&prog, &src, &items[..user], &sums, self.edition())
@@ -3352,11 +3351,12 @@ impl Session {
             }
         }
         prog.disambiguate_numeric_from = disambiguate_numeric_from;
-        let own = if own_lines == 0 {
-            src0
-        } else {
-            src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(end, _)| &src0[..end])
+        let own_source = |source: &str| {
+            if own_lines == 0 { source.len() } else {
+                source.match_indices('\n').nth(own_lines - 1).map_or(source.len(), |(end, _)| end)
+            }
         };
+        let own = &src0[..own_source(src0)];
         // Reuse the tokens from the module scan when available.
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
@@ -3382,9 +3382,46 @@ impl Session {
             prog.trait_import_hoists.clone_from(&marks);
             prog.trait_import_item_cols.clone_from(&item_cols);
         }
+        let scope_source = self.sel.prep.module_scope_source.as_ref();
+        let expanded_scopes = scope_source.map(|scope| &scope.source[..own_source(&scope.source)]);
         if scoped_io_methods || (has_mod_word || own_lines != 0) && src0.contains("trait") {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
+        }
+        if !prog.user_traits.is_empty() && (!prog.own_src.is_empty() || expanded_scopes.is_some()) {
+            prog.expanded_struct_trait_source = expanded_scopes.filter(|source| *source != prog.own_src).map(str::to_owned);
+            prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
+            let positions = items[..user_src].iter().zip(&item_cols);
+            prog.struct_trait_item_positions = if let Some((scope, source)) = scope_source.zip(expanded_scopes) {
+                let newlines: Vec<_> = memchr::memchr_iter(b'\n', source.as_bytes()).collect();
+                let mut previous = (0usize, 0usize, 0u32);
+                positions.map(|(item, &column)| {
+                    if let Some(line) = crate::prep::hoisted_at(&marks, item.line) {
+                        return (line as u32, column);
+                    }
+                    let start = scope.original_offset(item.start);
+                    if start >= source.len() {
+                        return (0, 0);
+                    }
+                    let start = source.floor_char_boundary(start);
+                    let row = newlines.partition_point(|&at| at < start);
+                    let (base, column) = if previous.0 == row && previous.1 <= start {
+                        (previous.1, previous.2)
+                    } else {
+                        (row.checked_sub(1).map_or(0, |r| newlines[r] + 1), 0)
+                    };
+                    let column = column + source[base..start].chars().count() as u32;
+                    previous = (row, start, column);
+                    (row as u32 + 1, column)
+                }).collect()
+            } else if marks.is_empty() {
+                positions.map(|(item, &column)| (item.line as u32, column)).collect()
+            } else {
+                positions.map(|(item, &column)| {
+                    let line = crate::prep::hoisted_at(&marks, item.line).unwrap_or(item.line);
+                    (line as u32, column)
+                }).collect()
+            };
         }
         // For a workspace crate, recover the visibility of competing inherent methods from the combined source.
         if !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
@@ -7448,7 +7485,7 @@ fn attr_name_msg(name: &str, input: &str) -> Option<String> {
     match (name, input.strip_prefix('='), input.strip_prefix('(').and_then(|r| r.strip_suffix(')'))) {
         ("link", _, Some(list)) if link_kinds_ok(list) => link_name_msg(list),
         ("derive", _, Some(_)) => Some("expected path to a trait, found literal (E0777)".to_string()),
-        ("link_name" | "export_name", Some(v), _) => match str_value(v.trim()) {
+        ("link_name" | "export_name", Some(v), _) => match crate::macro_text::literal_string(&crate::cfg::blank_comments(v)) {
             Some(v) if v.is_empty() && name == "link_name" => Some("link name must not be empty (E0454)".to_string()),
             Some(v) if v.is_empty() => Some("`export_name` may not be empty".to_string()),
             Some(v) if v.contains('\0') && name == "link_name" => Some("link name may not contain null characters (E0648)".to_string()),
@@ -7717,7 +7754,9 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             "crate_type" | "recursion_limit" | "type_length_limit" | "crate_name" => form == '=' && str_lit(inner),
             // (`link_name = "x"`, `export_name = "x"`, `link_section = ".x"`; `link_ordinal(N)`, an integer)
             // (E0454 / E0648: a link name or export name that is empty or has a NUL)
-            "link_name" | "export_name" | "link_section" => form == '=' && str_lit(inner) && (name == "link_section" || str_value(inner).is_none_or(|v| !v.is_empty() && !v.contains('\0'))),
+            "link_name" | "export_name" => form == '='
+                && crate::macro_text::literal_string(inner).is_some_and(|v| !v.is_empty() && !v.contains('\0')),
+            "link_section" => form == '=' && str_lit(inner),
             "link_ordinal" => form == '(' && inner.trim().starts_with(|c: char| c.is_ascii_digit()) && inner.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
             "inline" => form == ' ' || (form == '(' && matches!(inner, "always" | "never")),
             "must_use" => form == ' ' || (form == '=' && str_lit(inner)),

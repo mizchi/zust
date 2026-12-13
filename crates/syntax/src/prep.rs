@@ -24,6 +24,24 @@ pub struct Prep {
     /// When nested items were moved to the end: (start line in the input (0-based), number of newlines) of each moved item
     pub moved: Option<Vec<(usize, usize)>>,
     expanded_lint_source: Option<String>,
+    module_scope_source: Option<Box<ModuleScopeSource>>,
+}
+
+pub struct ModuleScopeSource {
+    pub source: String,
+    pub(crate) offsets: crate::macro_spans::ScopeOffsets,
+}
+
+impl ModuleScopeSource {
+    pub fn original_offset(&self, offset: usize) -> usize {
+        self.offsets.original(offset)
+    }
+}
+
+impl Prep {
+    fn keeps_scope_source(&self) -> bool {
+        self.expanded_lint_source.is_some() || self.module_scope_source.is_some()
+    }
 }
 
 fn count_nl(b: &[u8]) -> usize {
@@ -68,13 +86,65 @@ fn has_raw_mod(src: &str) -> bool {
     false
 }
 
+/// Expansion can put a module or import on the invocation's line after the written source was scanned.
+fn expands_module_scope(written: &str, expanded: &str) -> bool {
+    // Most expansions leave the surrounding modules and imports byte-for-byte intact.
+    // Skip their complete lines, keeping the line pairing when the changed region adds lines.
+    let matching_head = written.as_bytes().as_chunks::<64>().0.iter()
+        .zip(expanded.as_bytes().as_chunks::<64>().0)
+        .take_while(|(before, after)| before == after).count() * 64;
+    let start = memchr::memrchr(b'\n', &written.as_bytes()[..matching_head]).map_or(0, |at| at + 1);
+    let (mut written, mut expanded) = (&written[start..], &expanded[start..]);
+    let matching_tail = written.as_bytes().as_rchunks::<64>().1.iter().rev()
+        .zip(expanded.as_bytes().as_rchunks::<64>().1.iter().rev())
+        .take_while(|(before, after)| before == after).count() * 64;
+    if let Some(line_end) = memchr::memchr(b'\n', &expanded.as_bytes()[expanded.len() - matching_tail..]) {
+        let written_end = written.len() - matching_tail + line_end + 1;
+        let expanded_end = expanded.len() - matching_tail + line_end + 1;
+        if memchr::memchr_iter(b'\n', &written.as_bytes()[..written_end]).count()
+            == memchr::memchr_iter(b'\n', &expanded.as_bytes()[..expanded_end]).count()
+        {
+            written = &written[..written_end];
+            expanded = &expanded[..expanded_end];
+        }
+    }
+    let scope_keyword = |line: &str| {
+        [b"mod", b"use"].iter().any(|word| {
+            let b = line.as_bytes();
+            memchr::memmem::find_iter(b, *word).any(|at| {
+                (at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_'))
+                    && b.get(at + word.len()).is_some_and(u8::is_ascii_whitespace)
+            })
+        })
+    };
+    written.lines().chain(std::iter::repeat("")).zip(expanded.lines())
+        .any(|(before, after)| before != after && scope_keyword(after))
+}
+
+/// A flattened module can share a line with its items and its siblings.
+fn has_compact_modules(src: &str) -> bool {
+    memchr::memmem::find_iter(src.as_bytes(), b"mod").any(|at| {
+        let rest = &src[at + 3..];
+        if !rest.starts_with(char::is_whitespace)
+            || at > 0 && src.as_bytes()[at - 1].is_ascii_alphanumeric()
+        {
+            return false;
+        }
+        let rest = crate::cfg::trim_trivia(rest);
+        let name_end = rest.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '#').unwrap_or(rest.len());
+        name_end != 0 && crate::cfg::trim_trivia(&rest[name_end..]).strip_prefix('{')
+            .is_some_and(|body| !body.split('\n').next().unwrap_or("").trim().is_empty())
+    })
+}
+
 /// Preprocesses the whole (in with_prelude_in's original order)
 pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>) -> R<Prep> {
-    prep_full_with_spans(src, crates, fix, cfg, None)
+    prep_full_with_spans(src, crates, fix, cfg, None, None)
 }
 
 fn prep_full_with_spans(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>,
 ) -> R<Prep> {
     let tl = lexer::expand_thread_local_with_spans(src, spans.as_deref_mut());
     let s1: &str = match &tl {
@@ -86,6 +156,20 @@ fn prep_full_with_spans(
         Some(t) => t.as_str(),
         None => s1,
     };
+    let scope_end = |text: &str| match module_scope_lines {
+        Some(0) => 0,
+        Some(lines) => text.match_indices('\n').nth(lines - 1).map_or(text.len(), |(at, _)| at),
+        None => text.len(),
+    };
+    let own = &s2[..scope_end(s2)];
+    let scope_source = (has_compact_modules(own)
+        || expanded.is_some() && expands_module_scope(&s1[..scope_end(s1)], own))
+        .then(|| s2.to_owned());
+    let mut local_spans = (scope_source.is_some() && spans.is_none()).then(|| MacroSpans::new(0));
+    let mut spans = spans.or(local_spans.as_mut());
+    if let Some(spans) = spans.as_deref_mut() {
+        spans.scope_offsets = scope_source.as_ref().map(|_| Default::default());
+    }
     let aliases = if may_have_std_aliases { crate::macros::lower_std_macro_aliases_with_spans(s2, None, spans.as_deref_mut()) } else { None };
     let s2 = aliases.as_deref().unwrap_or(s2);
     if let Some(p) = std::env::var_os("ZUSTC_DUMP_PRE") {
@@ -185,12 +269,16 @@ fn prep_full_with_spans(
     let text = crate::ctors::rewrite_ctor_values_with_spans(s4, has_paths, spans.as_deref_mut());
     // Only shorthand projections such as I::Output need the SliceIndex bound's argument.
     let text = if has_paths {
-        crate::slice_index::qualify_outputs_with_spans(text.as_deref().unwrap_or(s4), spans).or(text)
+        crate::slice_index::qualify_outputs_with_spans(text.as_deref().unwrap_or(s4), spans.as_deref_mut()).or(text)
     } else {
         text
     }.unwrap_or_else(|| s4.to_owned());
     let expanded_lint_source = expanded.filter(|source| crate::cfg::has_outer_crate_attr(source));
-    Ok(Prep { text, moved, expanded_lint_source })
+    let module_scope_source = scope_source.map(|source| {
+        let offsets = spans.and_then(|spans| spans.scope_offsets.take()).unwrap_or_default();
+        Box::new(ModuleScopeSource { source, offsets })
+    });
+    Ok(Prep { text, moved, expanded_lint_source, module_scope_source })
 }
 
 /// The start of a source file without a byte order mark and a shebang line (`#!/usr/bin/env ..`, blanked to keep the
@@ -493,6 +581,8 @@ pub struct PrepMemo {
     keep_first: bool,
     /// The expanded source before flattening, only for outer crate attributes lost in that step.
     pub expanded_lint_source: Option<String>,
+    /// The source and offset map needed when module boundaries share a line.
+    pub module_scope_source: Option<Box<ModuleScopeSource>>,
     /// The dependency crates' prepared interfaces, whose chunks the source's lines from rmeta_from on (0-based) take
     /// as they are (prep_reusing)
     pub rmeta: Vec<std::sync::Arc<Rmeta>>,
@@ -2018,14 +2108,14 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
     memo.inc = false;
     let start = file_start(src);
     let src: &str = start.as_deref().unwrap_or(src);
-    // Once an expansion carries lint scopes, keep a complete source for those scopes
+    // Once an expansion changes attribute or module scopes, keep a complete source for those scopes
     // across edits. A reduced source omits the unchanged expansions that define them.
-    let needs_lint_source = memo.expanded_lint_source.is_some();
-    if needs_lint_source {
+    let needs_scope_source = memo.expanded_lint_source.is_some() || memo.module_scope_source.is_some();
+    if needs_scope_source {
         memo.forget();
     }
     if !memo.rmeta.is_empty()
-        && !needs_lint_source
+        && !needs_scope_source
         && !memo.keep_first
         && let Some((text, fx, _)) = prep_reusing(src, crates, cfg, &memo.rmeta, memo.rmeta_from)?
     {
@@ -2052,15 +2142,15 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
         fix.extend(fx);
         return Ok(text);
     }
-    if needs_lint_source || std::env::var_os("ZUSTC_NO_PREP_INC").is_some() || (memo.calls == 1 && !memo.keep_first && std::env::var_os("ZUSTC_PREP_VERIFY").is_none()) {
-        return prep_full(src, crates, fix, cfg).map(|p| remember_lint_source(p, memo));
+    if needs_scope_source || std::env::var_os("ZUSTC_NO_PREP_INC").is_some() || (memo.calls == 1 && !memo.keep_first && std::env::var_os("ZUSTC_PREP_VERIFY").is_none()) {
+        return prep_full(src, crates, fix, cfg).map(|p| remember_scope_source(p, memo));
     }
     let r = prep_inc(src, crates, cfg, memo);
     let (text, fx) = match r {
         Ok(Some(x)) => x,
         Ok(None) => {
             memo.forget();
-            return prep_full(src, crates, fix, cfg).map(|p| remember_lint_source(p, memo));
+            return prep_full(src, crates, fix, cfg).map(|p| remember_scope_source(p, memo));
         }
         Err(e) => {
             memo.forget();
@@ -2093,13 +2183,16 @@ pub(crate) fn prep_with_spans(
         spans.rewrite([(0, 3, 0)]);
     }
     let start = file_start(src);
-    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans))?;
+    let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
+    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans), scope_lines)?;
     memo.expanded_lint_source = p.expanded_lint_source.take();
+    memo.module_scope_source = p.module_scope_source.take();
     Ok(marked_with_spans(p, Some(spans)))
 }
 
-fn remember_lint_source(mut prepared: Prep, memo: &mut PrepMemo) -> String {
+fn remember_scope_source(mut prepared: Prep, memo: &mut PrepMemo) -> String {
     memo.expanded_lint_source = prepared.expanded_lint_source.take();
+    memo.module_scope_source = prepared.module_scope_source.take();
     marked(prepared)
 }
 
@@ -2264,7 +2357,7 @@ fn prep_inc(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo
                 Ok(p) => p,
                 Err(_) => return Ok(None),
             };
-            if p.expanded_lint_source.is_some() {
+            if p.keeps_scope_source() {
                 return Ok(None);
             }
             let Some(got) = split_out(&p, &lines, &f, &missing) else { return Ok(None) };
@@ -2277,9 +2370,9 @@ fn prep_inc(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo
     } else {
         let mut f = vec![];
         let p = prep_full(src, crates, &mut f, cfg)?;
-        if p.expanded_lint_source.is_some() {
+        if p.keeps_scope_source() {
             memo.forget();
-            return Ok(Some((remember_lint_source(p, memo), f)));
+            return Ok(Some((remember_scope_source(p, memo), f)));
         }
         let all = vec![true; nchunk];
         let Some(got) = split_out(&p, &lines, &f, &all) else { return Ok(None) };
@@ -2408,11 +2501,13 @@ fn prep_reusing(
             }
         }
         let mut f = vec![];
-        let p = match prep_full(&red, crates, &mut f, cfg) {
+        // Only the current crate uses its item positions for aggregate trait lookup.
+        // An interface being prepared for storage has no current-crate callers.
+        let p = match prep_full_with_spans(&red, crates, &mut f, cfg, None, Some(from)) {
             Ok(p) => p,
             Err(_) => return Ok(None),
         };
-        if p.expanded_lint_source.is_some() {
+        if p.keeps_scope_source() {
             return Ok(None);
         }
         let Some(got) = split_out(&p, &lines, &f, &missing) else { return Ok(None) };
