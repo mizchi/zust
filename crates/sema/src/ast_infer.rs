@@ -6862,6 +6862,25 @@ impl Inf<'_> {
             Some(Shape::Adt(b, _, _)) => Some(b),
             _ => None,
         };
+        if args.is_empty() && tf.is_empty() && matches!(n, "as_mut" | "as_ref") && self.named_trait.is_none()
+            && let Some(pin) = sid.filter(|&sid| self.prog.is_prelude_pin(sid)).map(|sid| self.prog.base_of(sid))
+            && let [pointer] = self.adt_view(rv, pin).as_slice()
+        {
+            // Pin::as_mut and Pin::as_ref reborrow the pointee. Keep the pointee's type variable, including dyn T.
+            let mutable = n == "as_mut";
+            let root = self.find(*pointer);
+            let pointee = match self.shape[root as usize] {
+                Some(Shape::Bx(target)) => Some(target),
+                Some(Shape::Ref(borrow, target)) if borrow || !mutable => Some(target),
+                Some(Shape::Known(Ty::Box(target))) => Some(self.known(*target)),
+                Some(Shape::Known(Ty::Ref(borrow, target))) if borrow || !mutable => Some(self.known(*target)),
+                _ => None,
+            };
+            if let Some(pointee) = pointee {
+                let borrow = self.with(Shape::Ref(mutable, pointee));
+                return self.adt(pin, vec![borrow]);
+            }
+        }
         // (a method with `self`: an associated function of the name is none (self_method), by the reference the receiver
         // reaches its struct through last, as the lowering's lookup (self_method_at))
         let mut wrap = None;
