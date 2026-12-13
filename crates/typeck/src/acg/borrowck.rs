@@ -3754,6 +3754,11 @@ impl Cx<'_> {
                 let base = prog.base_of(sid);
                 let sd = &prog.structs[sid as usize];
                 let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
+                if prog.closure_of_struct.contains_key(&base) {
+                    // Dropping a closure drops its captures. The types of its
+                    // inputs and return value are also in args, without storage.
+                    return sd.fields.iter().any(|field| self.dropck(field.1, depth + 1));
+                }
                 // (a guard of the prelude (`c.borrow()`'s `Ref`, a `MutexGuard`): its `Drop` releases what it borrows, so
                 // that must still be there, as std's guards (no `#[may_dangle]`))
                 if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "StrDrain") {
@@ -3768,7 +3773,7 @@ impl Cx<'_> {
                     return sd.args.iter().any(|&a| self.dropck(a, depth + 1))
                         && (sd.fields.iter().any(|f| self.dropck(f.1, depth + 1)) || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.dropck(f.1, depth + 1))));
                 }
-                if prelude || prog.closure_of_struct.contains_key(&base) {
+                if prelude {
                     return sd.args.iter().any(|&a| self.dropck(a, depth + 1));
                 }
                 // (a `Drop` of a type that holds no reference sees no loan: `Token` in `(Cell<Option<&i32>>, Token)`,
