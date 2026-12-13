@@ -1052,7 +1052,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 let value = if matches!(ty, Ty::Array(Ty::Array(..), _)) {
                     run_enum_const_fn(prog, p, ty, function, &args, bindings, depth + 1)?
                 } else {
-                    inline_enum_const_fn(prog, parameters, body, &args, bindings, depth + 1)?
+                    match inline_enum_const_fn(prog, parameters, body, &args, bindings.clone(), depth + 1) {
+                        Err(error) if matches!(ty, Ty::Array(element, _) if element.is_int() || *element == Ty::Bool)
+                            && matches!(error.as_str(),
+                                "unsupported const fn body in a constant" | "unsupported expression in a const fn of a constant") =>
+                        {
+                            run_enum_const_fn(prog, p, ty, function, &args, bindings, depth + 1)?
+                        }
+                        result => result?,
+                    }
                 };
                 return write(prog, &value, ty, v, off, depth + 1);
             }
@@ -2823,13 +2831,49 @@ fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
     })
 }
 
-fn scalar_const_pattern(pat: &crate::parse::Pat) -> bool {
+pub(crate) fn scalar_const_pattern(pat: &crate::parse::Pat) -> bool {
     use crate::parse::Pat;
     match pat {
         Pat::Wild | Pat::Lit(_) | Pat::Range(..) => true,
         Pat::Or(patterns, _) => patterns.iter().all(scalar_const_pattern),
         _ => false,
     }
+}
+
+/// Match a value stored with an integer constant's width and sign.
+pub(crate) fn matches_scalar_pattern(prog: &Program, pat: &crate::parse::Pat, value: i128, ty: Option<It>, depth: u32) -> R<bool> {
+    use crate::parse::Pat;
+
+    let bound = |expr: &Expr| -> R<i128> {
+        let (bits, kind) = prog.eval_t(expr, depth, ty)?;
+        if let (Some(expected), Some(actual)) = (ty, kind)
+            && expected.name() != actual.name()
+        {
+            return Err("mismatched constant pattern type (E0308)".into());
+        }
+        Ok(bits)
+    };
+    // u128 values are stored as i128 bit patterns.
+    let unsigned = ty.is_some_and(|ty| !ty.signed);
+    let less = |a: i128, b: i128| if unsigned { (a as u128) < (b as u128) } else { a < b };
+    Ok(match pat {
+        Pat::Wild => true,
+        Pat::Lit(expr) => value == bound(expr)?,
+        Pat::Range(lo, hi, inclusive) => {
+            let lo = lo.as_deref().map(bound).transpose()?;
+            let hi = hi.as_deref().map(bound).transpose()?;
+            lo.is_none_or(|lo| !less(value, lo)) && hi.is_none_or(|hi| less(value, hi) || *inclusive && value == hi)
+        }
+        Pat::Or(patterns, _) => {
+            for pattern in patterns {
+                if matches_scalar_pattern(prog, pattern, value, ty, depth)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        _ => return Err("unsupported pattern in array constant".into()),
+    })
 }
 
 fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
@@ -3036,30 +3080,6 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             None => false,
         }
     }
-    fn matches_int(prog: &Program, pat: &Pat, value: i128, ty: Option<It>) -> R<bool> {
-        let bound = |e| prog.eval_t(e, 0, ty).map(|(v, _)| v);
-        // (u128 values are stored as i128 bit patterns)
-        let unsigned = ty.is_some_and(|t| !t.signed);
-        let less = |a: i128, b: i128| if unsigned { (a as u128) < (b as u128) } else { a < b };
-        Ok(match pat {
-            Pat::Wild => true,
-            Pat::Lit(x) => value == bound(x)?,
-            Pat::Range(lo, hi, inclusive) => {
-                let lo = lo.as_deref().map(bound).transpose()?;
-                let hi = hi.as_deref().map(bound).transpose()?;
-                lo.is_none_or(|lo| !less(value, lo)) && hi.is_none_or(|hi| less(value, hi) || *inclusive && value == hi)
-            }
-            Pat::Or(ps, _) => {
-                for p in ps {
-                    if matches_int(prog, p, value, ty)? {
-                        return Ok(true);
-                    }
-                }
-                false
-            }
-            _ => return Err("unsupported pattern in array constant".to_string()),
-        })
-    }
     // (the expression with the locals put in: an integer local's value, an array element's by its index)
     fn put(prog: &Program, e: &Expr, env: &[(String, CVal)]) -> R<Expr> {
         let r = |x: &Expr| put(prog, x, env).map(Box::new);
@@ -3186,7 +3206,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             Expr::Macro(p, text, sp) if ident(p) == Some("matches") => {
                 let (scrutinee, pattern, guard) = crate::ast_closure::matches_parts(text, sp.start).ok_or("invalid matches! in array constant")?;
                 let (value, ty) = eval(prog, &scrutinee, env, pattern_int_type(prog, &pattern))?;
-                let matched = matches_int(prog, &pattern, value, ty)?
+                let matched = matches_scalar_pattern(prog, &pattern, value, ty, 0)?
                     && match guard {
                         Some(guard) => bool_from_bits(prog.eval_const(&put(prog, &guard, env)?, 0)?),
                         None => true,
@@ -3347,7 +3367,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
         Ok(match (pat, value.map(|value| (value, ty))) {
             (Pat::TupleStruct(path, fields), Some((value, ty))) if variant_named(path, "Some") => match fields.as_slice() {
                 [Pat::Ident(false, _, name, None)] => Some(vec![(name.clone(), CVal::Int(value, Some(ty)))]),
-                [pat] if scalar_const_pattern(pat) => matches_int(prog, pat, value, Some(ty))?.then(Vec::new),
+                [pat] if scalar_const_pattern(pat) => matches_scalar_pattern(prog, pat, value, Some(ty), 0)?.then(Vec::new),
                 _ => return Err("unsupported Some pattern in a constant".into()),
             },
             (Pat::TupleStruct(path, _), None) if variant_named(path, "Some") => None,
@@ -3368,7 +3388,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         binding = Some((name.clone(), crate::program::typed_lit(ty.wrap(value), Some(ty), Default::default())));
                     }
                     [pat] if scalar_const_pattern(pat) => {
-                        if !matches_int(prog, pat, value, Some(ty))? { continue; }
+                        if !matches_scalar_pattern(prog, pat, value, Some(ty), 0)? { continue; }
                     }
                     _ => return Err("unsupported Some pattern in array constant".into()),
                 },
@@ -3395,7 +3415,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
         let want = arms.iter().find_map(|arm| pattern_int_type(prog, &arm.pat));
         let (value, ty) = eval(prog, scrutinee, env, want)?;
         for arm in arms {
-            if matches_int(prog, &arm.pat, value, ty)?
+            if matches_scalar_pattern(prog, &arm.pat, value, ty, 0)?
                 && match &arm.guard {
                     Some(guard) => bool_from_bits(prog.eval_const(&put(prog, guard, env)?, 0)?),
                     None => true,

@@ -13832,14 +13832,20 @@ impl Program {
                         let hit = self.const_enum_pattern(&arm.pat, variant).ok_or("unsupported match in constant")?;
                         if hit && selected.is_none() { selected = Some(arm); }
                     }
-                } else if arms.iter().all(|arm| const_bool_pattern(&arm.pat, false).is_some()) {
+                } else {
                     let (value, ty) = eval(scrutinee, depth + 1, None)?;
-                    if ty != Some(It::BOOL) {
+                    if ty == Some(It::BOOL) && arms.iter().all(|arm| const_bool_pattern(&arm.pat, false).is_some()) {
+                        selected = arms.iter().find(|arm| const_bool_pattern(&arm.pat, value != 0) == Some(true));
+                    } else if ty != Some(It::BOOL) && arms.iter().all(|arm| crate::ast_consteval::scalar_const_pattern(&arm.pat)) {
+                        for arm in arms {
+                            if crate::ast_consteval::matches_scalar_pattern(self, &arm.pat, value, ty, depth + 1)? {
+                                selected = Some(arm);
+                                break;
+                            }
+                        }
+                    } else {
                         return Err("unsupported match in constant".into());
                     }
-                    selected = arms.iter().find(|arm| const_bool_pattern(&arm.pat, value != 0) == Some(true));
-                } else {
-                    return Err("unsupported match in constant".into());
                 }
                 let arm = selected.ok_or("non-exhaustive match in constant")?;
                 let want = want.or_else(|| arms.iter().find_map(|candidate| self.static_ty(&candidate.body)));
@@ -14607,7 +14613,7 @@ impl Program {
                 };
                 Ok((remainder.ok_or_else(|| kind.arith_err("%", value, divisor, None, *span))?, Some(kind)))
             }
-            Expr::MethodCall(recv, m, _, args, sp) => {
+            Expr::MethodCall(recv, m, types, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
                 if t == Some(It::CHAR) {
                     return Err(format!("unsupported method `{m}` in constant"));
@@ -14618,6 +14624,7 @@ impl Program {
                         "is_ascii_alphabetic" => return boolean(byte.is_ascii_alphabetic()),
                         "is_ascii_alphanumeric" => return boolean(byte.is_ascii_alphanumeric()),
                         "is_ascii_digit" => return boolean(byte.is_ascii_digit()),
+                        "to_ascii_lowercase" if types.is_empty() => return Ok((i128::from(byte.to_ascii_lowercase()), Some(It::U8))),
                         _ => {}
                     }
                 }
@@ -23917,7 +23924,7 @@ fn const_scalar_pattern(pattern: &crate::parse::Pat) -> bool {
     match pattern {
         Pat::Path(_) => true,
         Pat::Or(alternatives, _) => alternatives.iter().all(const_scalar_pattern),
-        _ => const_bool_pattern(pattern, false).is_some(),
+        _ => crate::ast_consteval::scalar_const_pattern(pattern),
     }
 }
 
