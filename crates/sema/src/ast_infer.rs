@@ -1240,6 +1240,16 @@ impl Inf<'_> {
             self.gen_fns.push((v, id, Some((vec![param], ret))));
             return v;
         }
+        if !self.prog.self_ty_groups.is_empty() && let Some(id) = id
+            && self.prog.sigs[id as usize].impl_trait.is_some() && !self.prog.sigs[id as usize].has_self
+            && let Some((base, decl, _)) = self.prog.static_trait_overloads(id, p)
+        {
+            let owner = self.open_static_owner(base);
+            let mut variables = vec![Some(owner)];
+            let sig = &self.prog.sigs[decl as usize];
+            let pointer = FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret };
+            return self.known_g(Ty::Fn(intern_fn(pointer)), &mut variables);
+        }
         match id {
             Some(id) if !self.prog.const_index.contains_key(&p.segs.last().unwrap().name)
                 && {
@@ -5579,9 +5589,13 @@ impl Inf<'_> {
         if matches.next().is_none() {
             return Some(self.apply(Some(first), args.to_vec(), 0));
         }
-        let parameters = (0..prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
-        let owner = self.adt(base, parameters);
+        let owner = self.open_static_owner(base);
         Some(self.apply_with(Some(decl), args.to_vec(), 0, None, vec![Some(owner)]))
+    }
+
+    fn open_static_owner(&mut self, base: u32) -> u32 {
+        let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
+        self.adt(base, parameters)
     }
 
     fn closure(&mut self, c: &Expr) -> u32 {
