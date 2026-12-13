@@ -3,6 +3,14 @@
 use zustc::{Options, Session};
 
 #[test]
+fn pinned_inherent_method_checks_the_object_lifetime() {
+    let source = include_str!("acg/pinned_dyn_inherent_method.rs")
+        .replace("trait Task: 'static {}", "trait Task {}");
+    let errors = check(&source);
+    assert!(errors.iter().any(|(_, message)| message.contains("must outlive `'static`")), "{errors:?}");
+}
+
+#[test]
 fn default_method_on_mut_slice_keeps_the_returned_reborrow() {
     let errors = check(r#"
 trait Echo {

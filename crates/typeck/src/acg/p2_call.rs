@@ -1917,6 +1917,39 @@ impl Cx<'_> {
         //  that takes the pin, `self: Pin<&mut Self>`)
         let receiver_type = self.peek(recv);
         if let Some(Ty::Struct(sid)) = receiver_type {
+            // The Pin itself is the receiver of an inherent method with
+            // `self: Pin<&mut Self>`. The object's vtable and Deref do not
+            // supply that method.
+            let receiver = Ty::Struct(sid);
+            if self.explicit_trait.is_none()
+                && let Some((mutable, Ty::Dyn(object))) = self.prog.pinned_reference(receiver)
+                && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())
+            {
+                let (principal, _) = self.dyn_trait_args(object);
+                let base = principal.rsplit("::").next().unwrap_or(&principal);
+                let name = format!("__dyn_{base}::{method}");
+                let first = self.prog.index.get(&name).copied();
+                let mut candidates = first.into_iter().chain(self.prog.overloads.get(&name).into_iter().flatten().copied());
+                if let Some(id) = candidates.find(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.has_self && sig.impl_trait.is_none() && sig.params.first() == Some(&receiver)
+                })
+                {
+                    let vtable_method = self.prog.dyn_methods(&principal).into_iter().any(|other| {
+                        let sig = &self.prog.sigs[other as usize];
+                        sig.has_self && self.prog.names[other as usize].rsplit("::").next() == Some(method)
+                            && sig.params.first().and_then(|&ty| self.prog.pinned_reference(ty))
+                                == Some((mutable, Ty::Param(0)))
+                    });
+                    if vtable_method && self.user_code {
+                        return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                    }
+                    self.check_unsafe_call(id, msp.start)?;
+                    let args: Vec<&Expr> = std::iter::once(recv.as_ref()).chain(margs.iter()).collect();
+                    let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+                    return self.call_fn(id, None, &args, tf, expected, msp.at);
+                }
+            }
             let base = self.prog.base_of(sid);
             let pin = self.prog.structs[base as usize].name == "Pin" && self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
             if pin && method == "poll" && self.user_code && self.prog.deny_future_prelude_collision
