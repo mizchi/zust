@@ -117,11 +117,12 @@ fn has_compact_modules(src: &str) -> bool {
 
 /// Preprocesses the whole (in with_prelude_in's original order)
 pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>) -> R<Prep> {
-    prep_full_with_spans(src, crates, fix, cfg, None)
+    prep_full_with_spans(src, crates, fix, cfg, None, None)
 }
 
 fn prep_full_with_spans(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>,
 ) -> R<Prep> {
     let tl = lexer::expand_thread_local_with_spans(src, spans.as_deref_mut());
     let s1: &str = match &tl {
@@ -133,7 +134,14 @@ fn prep_full_with_spans(
         Some(t) => t.as_str(),
         None => s1,
     };
-    let scope_source = (has_compact_modules(s2) || expanded.as_deref().is_some_and(|s| expands_module_scope(s1, s)))
+    let scope_end = |text: &str| match module_scope_lines {
+        Some(0) => 0,
+        Some(lines) => text.match_indices('\n').nth(lines - 1).map_or(text.len(), |(at, _)| at),
+        None => text.len(),
+    };
+    let own = &s2[..scope_end(s2)];
+    let scope_source = (has_compact_modules(own)
+        || expanded.is_some() && expands_module_scope(&s1[..scope_end(s1)], own))
         .then(|| s2.to_owned());
     let mut local_spans = (scope_source.is_some() && spans.is_none()).then(|| MacroSpans::new(0));
     let mut spans = spans.or(local_spans.as_mut());
@@ -2153,7 +2161,8 @@ pub(crate) fn prep_with_spans(
         spans.rewrite([(0, 3, 0)]);
     }
     let start = file_start(src);
-    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans))?;
+    let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
+    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans), scope_lines)?;
     memo.expanded_lint_source = p.expanded_lint_source.take();
     memo.module_scope_source = p.module_scope_source.take();
     Ok(marked_with_spans(p, Some(spans)))
@@ -2470,7 +2479,9 @@ fn prep_reusing(
             }
         }
         let mut f = vec![];
-        let p = match prep_full(&red, crates, &mut f, cfg) {
+        // Only the current crate uses its item positions for aggregate trait lookup.
+        // An interface being prepared for storage has no current-crate callers.
+        let p = match prep_full_with_spans(&red, crates, &mut f, cfg, None, Some(from)) {
             Ok(p) => p,
             Err(_) => return Ok(None),
         };
