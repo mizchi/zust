@@ -14587,6 +14587,19 @@ impl Cx<'_> {
     /// the program has no impl of for Q (the builtin ones: `<[u8] as PartialOrd<[u8]>>::partial_cmp`): the block
     /// `{ let __q: &Q = a; __q.m(b..) }`, a's form (`&Q`, `&mut Q`, `Q`) as it is passed, so a coerces to Q's
     /// reference as rustc's call does (`&Bytes` derefs to `&[u8]`) and the method is Q's (#265)
+    /// The module path before the trait of `<Q as a::Tr>::m` is one the program may have: none, std's, core's, the
+    /// crate's, one a `use` names, a module of the program's items, or one through which a `use` may re-export the
+    /// trait (`mod m { pub use std::clone::Clone; }`: a `use` names the trait). `<X as missing::Clone>::clone` names no
+    /// module (rustc's E0433), so it is not std's trait
+    pub(crate) fn trait_prefix_known(&self, p: &Path) -> bool {
+        let n = p.segs.len().saturating_sub(2);
+        let Some(head) = p.segs[..n].first() else { return true };
+        let name = head.name.as_str();
+        matches!(name, "std" | "core" | "alloc" | "crate" | "self" | "super")
+            || p.segs[..=n].iter().any(|s| self.prog.use_names.contains(s.name.as_str()))
+            || self.prog.index.keys().any(|k| k.strip_prefix(name).is_some_and(|r| r.starts_with("::")))
+    }
+
     pub(crate) fn builtin_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
         // (`<[u8]>::get_unchecked(s, ..mid)` / `<str>::len(s)`: an inherent method of a slice, array or `str` by its
         // path, which no impl of the program's gives: the method call on the first argument as a `&Q`, as above
@@ -14629,7 +14642,7 @@ impl Cx<'_> {
             "PartialEq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Display" | "Clone" | "ToString" | "AsRef" | "AsMut" | "Borrow" | "ToOwned"
                 | "Iterator" | "IntoIterator" | "LowerHex" | "UpperHex" | "Binary" | "Octal"
         );
-        if !std_trait || self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some(tr.name.as_str())) {
+        if !std_trait || self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some(tr.name.as_str())) || !self.trait_prefix_known(p) {
             return None;
         }
         let qt = self.parse_ty(q).ok()?;
@@ -14778,7 +14791,8 @@ impl Cx<'_> {
                     return Some(place);
                 }
                 a = match a {
-                    Ty::Box(i) if !i.is_fat() && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
+                    // (`&&s` for a `&S`: the reference's deref, as the call's coercion takes it)
+                    Ty::Box(i) | Ty::Ref(_, i) if !i.is_fat() && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
                     // (a Deref to a sized target, as a place's deref takes one; `Deref<Target = [u8]>` is bound)
                     Ty::Struct(sid) => match self.prog.method(sid, "deref").map(|d| self.prog.sigs[d as usize].ret) {
                         Some(Ty::Ref(_, i)) if !self.prog.has_param(*i) && !i.is_fat() && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,

@@ -4929,6 +4929,7 @@ impl Cx<'_> {
         if let Some(qt) = q.as_deref() && let [.., tr, member] = p.segs.as_slice()
             && tr.name == "Clone" && member.name == "clone" && tr.args.is_empty() && member.args.is_empty()
             && !self.prog.user_traits.contains("Clone")
+            && self.trait_prefix_known(p)
             && let Ok(ty @ Ty::Struct(sid)) = self.parse_ty(qt)
             && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
             && self.prog.implements(ty, "Clone")

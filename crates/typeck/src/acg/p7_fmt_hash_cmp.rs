@@ -331,6 +331,14 @@ impl Cx<'_> {
             return None;
         }
         match t {
+            // (a reference with a Debug impl of its own, `impl Debug for &X`, is not judged by X's: impls for references
+            // are not in impls)
+            Ty::Ref(_, i)
+                if self.prog.ref_impl_pats.iter().any(|p| p.1 == "Debug")
+                    || self.prog.ref_impls.iter().any(|(r, tr)| tr == "Debug" && matches!(r, Ty::Ref(_, j) if **j == *i)) =>
+            {
+                None
+            }
             Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.debug_lacking(*i, outer, depth + 1),
             Ty::Struct(sid) => {
                 let p = self.prog;
