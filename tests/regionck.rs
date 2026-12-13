@@ -13475,3 +13475,63 @@ fn main() {}
         assert!(errors.iter().any(|(_, msg)| msg.contains(expected)), "{errors:?}");
     }
 }
+
+#[test]
+fn a_closure_can_return_a_static_method_result_from_a_local_receiver() {
+    let source = r#"
+use std::ops::Deref;
+struct Value(u8);
+static VALUE: Value = Value(1);
+struct Session(Value);
+impl Session {
+    fn value(&self) -> &'static Value { &VALUE }
+    fn local(&self) -> &Value { &self.0 }
+}
+struct Wrapped<T>(T);
+impl<T> Deref for Wrapped<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+fn direct() -> Option<&'static Value> {
+    let session = Session(Value(2));
+    Some(()).map(|()| session.value())
+}
+fn through_deref() -> Option<(&'static Value, u8)> {
+    let session = Wrapped(Session(Value(2)));
+    Some(3).map(|entry| (session.value(), entry))
+}
+fn through_reference() -> Option<(&'static Value, u8)> {
+    let state = Session(Value(2));
+    let session = Wrapped(&state);
+    Some(3).map(|entry| (session.value(), entry))
+}
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let borrowed = source.replace("session.value()", "session.local()");
+    let errors = check(&borrowed);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(errors.iter().all(|(_, message)| message.contains("borrows `session`") || message.contains("`state` does not live long enough")), "{errors:?}");
+
+    let errors = check(r#"
+use std::ops::Deref;
+struct Session(u8);
+static VALUE: u8 = 1;
+impl Session { fn value(&self) -> &'static u8 { &VALUE } }
+struct Wrapped(Session);
+impl Deref for Wrapped {
+    type Target = Session;
+    fn deref(&self) -> &Session { &self.0 }
+}
+impl Wrapped { fn value(&self) -> &u8 { &self.0.0 } }
+fn local() -> Option<&'static u8> {
+    let session = Wrapped(Session(2));
+    Some(()).map(|()| session.value())
+}
+fn main() {}
+"#);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("borrows `session`"), "{errors:?}");
+}
