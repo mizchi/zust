@@ -12900,6 +12900,203 @@ fn part144_arguments_of_trait_objects_well_formed() {
 }
 
 #[test]
+fn part145_std_marker_traits_in_written_types_and_at_calls() {
+    // (std's Copy, Send, Sync and Unpin as the bounds of a struct's parameters, in a field's type, a fn's parameter or
+    // result and a let's annotation (`Box<MustBeCopy<String>>`, `AS<Cell<u8>>`, `NB<u8>` of a `struct NB<T: Tr>`),
+    // and as a callee's bounds at a call (`need(t)` of a `fn need<T: Unpin>` from a `fn f<T>`, `need(W(t))`,
+    // `need(P { .. })` with a PhantomPinned field), E0277 at rustc 1.97's line; the same where they hold (a `T:
+    // Unpin` caller, `&mut T`, `Box<T>`, a supertrait `trait Tr: Unpin`, `&'static str` and arrays of Copy elements),
+    // each accepted)
+    part118_cases(&[
+        ("struct MustBeCopy<T: Copy> { t: T }\nstruct Bar { x: Box<MustBeCopy<String>> }\nfn main_() {}\n", Some((2, "the trait bound `String: Copy` is not satisfied")), Some((2, "the trait bound `String: Copy` is not satisfied"))),
+        ("struct MustBeCopy<T: Copy> { t: T }\nfn f(_: MustBeCopy<String>) {}\nfn main_() {}\n", Some((2, "the trait bound `String: Copy` is not satisfied")), Some((2, "the trait bound `String: Copy` is not satisfied"))),
+        ("struct AS<T: Sync>(T);\nstruct Bar { x: AS<std::cell::Cell<u8>> }\nfn main_() {}\n", Some((2, "`Cell<u8>` cannot be shared between threads safely")), Some((2, "`Cell<u8>` cannot be shared between threads safely"))),
+        ("struct MustBeCopy<T: Copy> { t: T }\nfn f() -> Option<MustBeCopy<Vec<u8>>> { None }\nfn main_() {}\n", Some((2, "the trait bound `Vec<u8>: Copy` is not satisfied")), Some((2, "the trait bound `Vec<u8>: Copy` is not satisfied"))),
+        ("struct MustBeCopy<T: Copy> { t: T }\nstruct Bar { x: MustBeCopy<u8>, y: Option<MustBeCopy<&'static str>> }\ntype A = MustBeCopy<String>;\nfn main_() {}\n", None, None),
+        ("trait Tr {}\nstruct NB<T: Tr>(T);\nstruct Bar { x: NB<u8> }\nfn main_() {}\n", Some((3, "the trait bound `u8: Tr` is not satisfied")), Some((3, "the trait bound `u8: Tr` is not satisfied"))),
+        ("trait Tr {}\nstruct NB<T: Tr>(T);\nfn f(_: NB<u8>) {}\nfn main_() {}\n", Some((3, "the trait bound `u8: Tr` is not satisfied")), Some((3, "the trait bound `u8: Tr` is not satisfied"))),
+        ("use std::cell::Cell;\nstruct MustBeCopy<T: Copy> { t: T }\nstruct AS<T: Sync>(T);\nstruct AN<T: Send>(T);\nstruct Ok1 { a: MustBeCopy<u8>, b: MustBeCopy<&'static str>, c: MustBeCopy<(u8, char)>, d: MustBeCopy<[u8; 3]>, e: AS<u8>, f: AN<String>, g: AS<Vec<u8>>, h: AN<Box<u8>>, i: AS<std::sync::Arc<u8>>, j: MustBeCopy<*const u8>, k: MustBeCopy<fn()> }\n#[derive(Clone, Copy)] struct P;\nstruct Ok2 { a: MustBeCopy<P>, b: AS<P>, c: AN<Cell<u8>>, d: MustBeCopy<Option<u8>> }\nstruct G<T: Copy>(MustBeCopy<T>);\nfn main_() {}\n", None, None),
+        ("struct NB<T: Tr>(T);\ntrait Tr {}\nfn main_() { let _: NB<u8> = loop {}; }\n", Some((3, "the trait bound `u8: Tr` is not satisfied")), Some((3, "the trait bound `u8: Tr` is not satisfied"))),
+        ("struct NB<T: Tr>(T);\ntrait Tr {}\nfn main_() { let x: NB<u8> = loop {}; }\n", Some((3, "the trait bound `u8: Tr` is not satisfied")), Some((3, "the trait bound `u8: Tr` is not satisfied"))),
+        ("fn need<T: Sync>(_: &T) {}\nfn f<T>(t: &T) { need(t) }\nfn main_() {}\n", Some((2, "`T` cannot be shared between threads safely")), Some((2, "`T` cannot be shared between threads safely"))),
+        ("use std::marker::PhantomPinned;\nfn need<T: Unpin>(_: &T) {}\nstruct P { _m: PhantomPinned }\nenum E { A(P), B }\nfn main_() { need(&(1u8, E::B)); }\n", Some((5, "`PhantomPinned` cannot be unpinned")), Some((5, "`PhantomPinned` cannot be unpinned"))),
+        ("fn need<T: Send>(_: T) {}\nfn f<T>(t: T) { need(t) }\nfn main_() {}\n", Some((2, "`T` cannot be sent between threads safely")), Some((2, "`T` cannot be sent between threads safely"))),
+        ("fn need<T: Unpin>(_: T) {}\nfn f<T>(t: T) { need(t) }\nfn main_() {}\n", Some((2, "`T` cannot be unpinned")), Some((2, "`T` cannot be unpinned"))),
+        ("fn need<T: Unpin>(_: T) {}\nfn f<T: Unpin>(t: T) { need(t) }\nfn g<T>(t: &mut T) { need(t) }\nfn h<T>(t: Box<T>) { need(t) }\nfn main_() {}\n", None, None),
+        ("use std::marker::PhantomPinned;\nfn need<T: Unpin>(_: T) {}\nstruct P { _m: PhantomPinned }\nfn main_() { need(P { _m: PhantomPinned }); }\n", Some((4, "`PhantomPinned` cannot be unpinned")), Some((4, "`PhantomPinned` cannot be unpinned"))),
+        ("fn need<T: Unpin>(_: T) {}\nstruct W<T>(T);\nfn f<T>(t: T) { need(W(t)) }\nfn main_() {}\n", Some((3, "`T` cannot be unpinned")), Some((3, "`T` cannot be unpinned"))),
+        ("fn need<T: Unpin>(_: &T) {}\ntrait Tr: Unpin {}\nfn f<T: Tr>(t: &T) { need(t) }\nfn g<T>(t: &T) where T: Unpin { need(t) }\nfn h<T: ?Sized + Unpin>(t: &T) { need(t) }\nfn main_() {}\n", Some((5, "the size for values of type `T` cannot be known at compilation time")), Some((5, "the size for values of type `T` cannot be known at compilation time"))),
+        ("fn need<T: Unpin>(_: T) {}\ntrait Tr { fn m(self) where Self: Sized { need(self) } }\nfn main_() {}\n", Some((2, "`Self` cannot be unpinned")), Some((2, "`Self` cannot be unpinned"))),
+        ("fn need<T: Unpin>(_: T) {}\nfn f<T>(t: Option<T>) { need(t) }\nfn main_() {}\n", Some((2, "`T` cannot be unpinned")), Some((2, "`T` cannot be unpinned"))),
+        ("fn need<T: Copy>(_: T) {}\nfn f<T: Clone>(t: T) { need(t) }\nfn main_() { f(String::new()); }\n", Some((2, "the trait bound `String: Copy` is not satisfied (for `T`)")), Some((2, "the trait bound `String: Copy` is not satisfied (for `T`)"))),
+        ("fn need<T: Copy>(_: T) {}\nfn f<T: std::fmt::Debug>(t: T) { need(t) }\nfn main_() {}\n", Some((2, "the trait bound `T: Copy` is not satisfied")), Some((2, "the trait bound `T: Copy` is not satisfied"))),
+        ("fn need<T: Unpin>(_: T) {}\nfn f<T>(t: T) { need(Some(t)) }\nfn main_() {}\n", Some((2, "`T` cannot be unpinned")), Some((2, "`T` cannot be unpinned"))),
+        ("fn need<T: Unpin>(_: T) {}\nfn f<T>(t: T) { need((t, 1u8)) }\nfn main_() {}\n", Some((2, "`T` cannot be unpinned")), Some((2, "`T` cannot be unpinned"))),
+        ("fn need<T: Sync>(_: T) {}\nfn f<T: Clone>(t: T) { need(t) }\nfn main_() { f(std::rc::Rc::new(1)); }\n", Some((2, "the trait bound `Rc<i32>: Sync` is not satisfied (for `T`)")), Some((2, "the trait bound `Rc<i32>: Sync` is not satisfied (for `T`)"))),
+        ("fn need<T: Sync>(_: T) {}\ntrait Q {}\nfn f<T: Q>(t: T) { need(t) }\nfn main_() {}\n", Some((3, "`T` cannot be shared between threads safely")), Some((3, "`T` cannot be shared between threads safely"))),
+        ("fn copy<R: Unpin, W>(_: R, _: W) {}\nfn f<T>(r: T) { copy(r, ()); }\nfn main_() {}\n", Some((2, "`T` cannot be unpinned")), Some((2, "`T` cannot be unpinned"))),
+        ("use std::marker::PhantomData;\nstruct AssertSync<T: Sync>(PhantomData<T>);\nstruct Foo { bar: *const u8 }\nfn main_() { let _: AssertSync<Foo> = AssertSync(PhantomData); }\n", Some((4, "the trait bound `Foo: Sync` is not satisfied")), Some((4, "the trait bound `Foo: Sync` is not satisfied"))),
+        ("fn need<T: Sync>(_: &T) {}\nstruct Foo { bar: *const u8 }\nfn main_() { need(&Foo { bar: std::ptr::null() }); }\n", Some((3, "the trait bound `Foo: Sync` is not satisfied (for `T`)")), Some((3, "the trait bound `Foo: Sync` is not satisfied (for `T`)"))),
+        ("struct NeedsSend<T: Send>(T);\nstruct S(NeedsSend<std::iter::Empty<std::rc::Rc<u8>>>);\nstruct T(NeedsSend<std::sync::atomic::AtomicPtr<u8>>);\nfn main_() {}\n", None, None),
+        ("struct NeedsSend<T: Send>(T);\nstruct S(NeedsSend<std::iter::Once<std::rc::Rc<u8>>>);\nfn main_() {}\n", Some((2, "cannot be sent between threads safely")), Some((2, "cannot be sent between threads safely"))),
+        ("use std::marker::PhantomPinned;\ntrait Unpin {}\nimpl<T> Unpin for T {}\nfn need<T: Unpin>(_: T) {}\nfn main_() { need(PhantomPinned); }\n", None, None),
+        ("struct AN<T: Send>(T);\ntype A = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[u8; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1];\nfn main_() { let _: AN<A>; }\n", None, None),
+        ("struct AN<T: Send>(T);\ntype A = std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;\nfn main_() { let _: AN<A>; }\n", None, None),
+        ("struct AN<T: Send>(T);\ntype A = std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::rc::Rc<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;\nfn main_() { let _: AN<A>; }\n", Some((3, "Send` is not satisfied")), Some((3, "Send` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn part145_std_marker_traits_of_annotated_lets() {
+    // (`let _: AS<X> = AS(PhantomData)` of a `struct AS<T: Sync>`, `AN<T: Send>` and `MC<T: Copy>`: E0277 at the let
+    // for a raw pointer's struct, Rc, Cell and a reference to one, an enum holding an Rc, String, Box, Vec, `&mut u8`,
+    // a tuple, array or derived-Copy struct holding a String; accepted for a `unsafe impl Sync` struct, Vec, Arc,
+    // `Cell<u8>: Send`, derived and written Copy impls, Option<u8> and Duration. Each as rustc 1.97)
+    const PRE: &str = "use std::marker::PhantomData;\nuse std::rc::Rc;\nuse std::cell::Cell;\nstruct AS<T: Sync>(PhantomData<T>);\nstruct AN<T: Send>(PhantomData<T>);\nstruct MC<T: Copy>(PhantomData<T>);\nstruct Raw { p: *const u8 }\nstruct Plain { x: u32 }\n#[derive(Clone, Copy)] struct Cp { x: u32 }\n#[derive(Clone, Copy)] struct W<T>(T);\nstruct Ph<T>(PhantomData<T>);\nimpl<T> Clone for Ph<T> { fn clone(&self) -> Self { *self } }\nimpl<T> Copy for Ph<T> {}\nstruct SyncRaw { p: *const u8 }\nunsafe impl Sync for SyncRaw {}\nenum E { A(Rc<u8>), B }\n\n";
+    let cases: &[(&str, Option<&str>)] = &[
+        ("AS<Raw>", Some("`Raw: Sync`")),
+        ("AS<Plain>", None),
+        ("AS<SyncRaw>", None),
+        ("AS<Rc<u8>>", Some("`Rc<u8>: Sync`")),
+        ("AS<Cell<u8>>", Some("`Cell<u8>: Sync`")),
+        ("AS<&'static Cell<u8>>", Some("`&Cell<u8>: Sync`")),
+        ("AS<Vec<u8>>", None),
+        ("AS<std::sync::Arc<u8>>", None),
+        ("AN<Cell<u8>>", None),
+        ("AN<Rc<u8>>", Some("`Rc<u8>: Send`")),
+        ("AN<E>", Some("`E: Send`")),
+        ("AN<&'static Cell<u8>>", Some("`&Cell<u8>: Send`")),
+        ("MC<String>", Some("`String: Copy`")),
+        ("MC<Plain>", Some("`Plain: Copy`")),
+        ("MC<Cp>", None),
+        ("MC<W<u8>>", None),
+        ("MC<W<String>>", Some("`W<String>: Copy`")),
+        ("MC<Ph<String>>", None),
+        ("MC<(u8, String)>", Some("`(u8, String): Copy`")),
+        ("MC<[String; 2]>", Some("`[String; 2]: Copy`")),
+        ("MC<Option<u8>>", None),
+        ("MC<&'static mut u8>", Some("`&mut u8: Copy`")),
+        ("MC<Box<u8>>", Some("`Box<u8>: Copy`")),
+        ("MC<Vec<u8>>", Some("`Vec<u8>: Copy`")),
+        ("MC<std::time::Duration>", None),
+        ("MC<E>", Some("`E: Copy`")),
+    ];
+    for (ty, e) in cases {
+        let ctor = &ty[..2];
+        let src = format!("{PRE}fn g() {{\n    let _: {ty} = {ctor}(PhantomData);\n}}\n");
+        let msg = e.map(|bound| format!("the trait bound {bound} is not satisfied"));
+        part118_cases(&[(src.as_str(), msg.as_deref().map(|m| (19, m)), msg.as_deref().map(|m| (19, m)))]);
+    }
+}
+
+#[test]
+fn part145_arrays_in_qualified_paths() {
+    // (`<[(); 0] as Foo>::foo()` with only `impl Foo for [(); 1]`, and other lengths or element types, by a fn, a
+    // method's path, a const or a trait's default method: E0277 at the path, as rustc 1.97; impls for `[T; N]`,
+    // `[u8; N]`, `[T: Copy; 2]` and each length written, accepted)
+    part118_cases(&[
+        ("trait Foo { fn foo(); }\nimpl Foo for i32 { fn foo() {} }\nfn main_() { <u8 as Foo>::foo() }\n", Some((3, "the trait bound `u8: Foo` is not satisfied")), Some((3, "the trait bound `u8: Foo` is not satisfied"))),
+        ("trait Foo { fn foo(); }\nstruct S;\nstruct T;\nimpl Foo for S { fn foo() {} }\nfn main_() { <T as Foo>::foo() }\n", Some((5, "the trait bound `T: Foo` is not satisfied")), Some((5, "the trait bound `T: Foo` is not satisfied"))),
+        ("trait Foo { fn foo(); }\nimpl Foo for u8 { fn foo() {} }\nfn main_() { <u16 as Foo>::foo() }\n", Some((3, "the trait bound `u16: Foo` is not satisfied")), Some((3, "the trait bound `u16: Foo` is not satisfied"))),
+        ("trait Foo { fn foo(); }\nimpl<T, const N: usize> Foo for [T; N] { fn foo() {} }\nfn main_() { <[u8; 0] as Foo>::foo(); <[(); 3] as Foo>::foo(); }\n", None, None),
+        ("trait Foo { fn foo(); }\nimpl<const N: usize> Foo for [u8; N] { fn foo() {} }\nfn main_() { <[u8; 0] as Foo>::foo(); <[u8; 7] as Foo>::foo(); }\n", None, None),
+        ("trait Foo { fn foo(); }\nimpl Foo for [u8; 1] { fn foo() {} }\nimpl Foo for [u16; 2] { fn foo() {} }\nfn main_() { <[u8; 1] as Foo>::foo(); <[u16; 2] as Foo>::foo(); }\n", None, None),
+        ("trait Foo { fn foo(); }\nimpl Foo for [u8; 1] { fn foo() {} }\nfn main_() { <[u16; 1] as Foo>::foo(); }\n", Some((3, "the trait bound `[u16; 1]: Foo` is not satisfied")), Some((3, "the trait bound `[u16; 1]: Foo` is not satisfied"))),
+        ("trait Foo { fn foo(); }\nimpl<T: Copy> Foo for [T; 2] { fn foo() {} }\nfn main_() { <[u8; 2] as Foo>::foo(); }\n", None, None),
+        ("trait Foo { const N: usize; }\nimpl Foo for [u8; 4] { const N: usize = 4; }\nfn main_() { let _ = <[u8; 4] as Foo>::N; }\n", None, None),
+        ("trait Foo { fn foo(); }\nimpl Foo for [(); 1] { fn foo() {} }\nfn main_() { <[(); 0] as Foo>::foo() }\n", Some((3, "the trait bound `[(); 0]: Foo` is not satisfied")), Some((3, "the trait bound `[(); 0]: Foo` is not satisfied"))),
+        ("trait Foo { fn foo(); }\nimpl Foo for [u8; 1] { fn foo() {} }\nfn main_() { <[u8; 0] as Foo>::foo() }\n", Some((3, "the trait bound `[u8; 0]: Foo` is not satisfied")), Some((3, "the trait bound `[u8; 0]: Foo` is not satisfied"))),
+        ("trait Foo { const N: usize; }\nimpl Foo for [u8; 1] { const N: usize = 1; }\nfn main_() { let _ = <[u8; 2] as Foo>::N; }\n", Some((3, "the trait bound `[u8; 2]: Foo` is not satisfied")), Some((3, "the trait bound `[u8; 2]: Foo` is not satisfied"))),
+        ("trait Foo { fn foo(&self); }\nimpl Foo for [u8; 1] { fn foo(&self) {} }\nfn main_() { <[u8; 2] as Foo>::foo(&[0, 0]) }\n", Some((3, "the trait bound `[u8; 2]: Foo` is not satisfied")), Some((3, "the trait bound `[u8; 2]: Foo` is not satisfied"))),
+        ("trait Foo { fn foo(); }\nimpl Foo for [u8; 1] { fn foo() {} }\nfn need<T: Foo>() {}\nfn main_() { need::<[u8; 2]>() }\n", Some((4, "the trait bound `[u8; 2]: Foo` is not satisfied (for `T`)")), Some((4, "the trait bound `[u8; 2]: Foo` is not satisfied (for `T`)"))),
+        ("trait Foo { fn foo() {} }\nimpl Foo for [u8; 1] {}\nfn main_() { <[u8; 2] as Foo>::foo() }\n", Some((3, "the trait bound `[u8; 2]: Foo` is not satisfied")), Some((3, "the trait bound `[u8; 2]: Foo` is not satisfied"))),
+        ("trait Foo { fn foo(); }\nimpl Foo for [u8; 1] { fn foo() {} }\nimpl Foo for [u8; 2] { fn foo() {} }\nfn main_() { <[u8; 2] as Foo>::foo(); <[u8; 1] as Foo>::foo() }\n", None, None),
+        ("trait Foo { fn foo() -> i32; }\nimpl Foo for [u8; 1] { fn foo() -> i32 { 1 } }\nfn g<T: Foo>() -> i32 { T::foo() }\nfn main_() { println!(\"{}\", g::<[u8; 3]>()); }\n", Some((4, "the trait bound `[u8; 3]: Foo` is not satisfied (for `T`)")), Some((4, "the trait bound `[u8; 3]: Foo` is not satisfied (for `T`)"))),
+        ("trait Foo { fn foo() -> i32; }\nimpl Foo for [u8; 1] { fn foo() -> i32 { 1 } }\nimpl Foo for [u8; 2] { fn foo() -> i32 { 2 } }\nfn main_() { println!(\"{} {}\", <[u8; 1] as Foo>::foo(), <[u8; 2] as Foo>::foo()); }\n", None, None),
+        ("trait Foo { fn foo(&self) -> i32; }\nimpl Foo for [u8; 1] { fn foo(&self) -> i32 { 1 } }\nimpl Foo for [u8; 2] { fn foo(&self) -> i32 { 2 } }\nimpl Foo for [i32; 2] { fn foo(&self) -> i32 { 3 } }\nfn main_() { println!(\"{} {} {}\", [0u8; 1].foo(), [0u8; 2].foo(), [0i32; 2].foo()); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part145_methods_of_traits_out_of_scope() {
+    // (a method of a trait that the calling module neither declares nor imports: E0599 "no method named `foo` found",
+    // as rustc 1.97, also where the crate root or a sibling module imports it, or a supertrait's method that the
+    // module does not import. Accepted where the module imports the trait by a glob, a re-export, an alias, `as _`, a
+    // `use` inside the fn, closure or a macro's body, through a parameter's bound or by a qualified path. The same of
+    // traits of one name in two modules, and of a trait named as one of std's (`trait Read`, which zustc renames))
+    part118_cases(&[
+        ("mod a { pub trait A { fn foo(&self) {} } pub struct S; impl A for S {} pub fn f(s: &S) { s.foo() } }\nfn main_() { a::f(&a::S); }\n", None, None),
+        ("mod a { pub trait A { fn foo(&self); } pub struct S; impl A for S { fn foo(&self) {} } }\nmod b { use crate::a::A; pub fn f(s: &crate::a::S) { s.foo() } }\nmod c { use crate::a::*; pub fn f(s: &S) { s.foo() } }\nmod d { use super::a::{self, A as _}; pub fn f(s: &a::S) { s.foo(); (&&s).foo(); Box::new(a::S).foo() } }\nfn main_() {}\n", None, None),
+        ("mod a { pub trait A { fn a(&self) {} } pub trait B: A { fn b(&self); } pub struct S; impl A for S {} }\nmod x { use crate::a::{B, S}; impl B for S { fn b(&self) { self.a() } } }\nfn main_() {}\n", Some((2, "no method named `a` found for `S`")), Some((2, "no method named `a` found for `S`"))),
+        ("mod a { pub trait A { fn foo(&self) {} } pub struct S; impl A for S {} }\nmacro_rules! call { ($e:expr) => { { use crate::a::A; $e.foo() } } }\nmod c { pub fn f(s: &crate::a::S) { call!(s) } }\nfn main_() {}\n", None, None),
+        ("mod a { pub trait A { fn foo(&self) {} } pub enum E { X } impl A for E {} pub struct W<T>(pub T); impl<T> A for W<T> {} }\nmod b { pub use crate::a::A; }\nmod c { use crate::b::A; pub fn f(e: crate::a::E, w: crate::a::W<u8>) { e.foo(); w.foo(); } }\nmod d { use crate::*; pub fn f(e: a::E) { use b::A; e.foo(); } }\nfn main_() {}\n", None, None),
+        ("mod a { pub trait A { fn foo(&self) {} } pub struct S; impl A for S {} }\nmod c { pub fn f<T: crate::a::A>(t: &T) { t.foo() } pub fn g(s: &crate::a::S) { let c = || { use crate::a::A; s.foo() }; c() } }\nfn main_() { struct L; trait T { fn x(&self) {} } impl T for L {} L.x(); }\n", None, None),
+        ("mod a { pub trait A { fn foo(&self) {} } pub struct S; impl A for S {} }\nmod b { pub use crate::a::A as Al; }\nmod c { use crate::b::Al; pub fn f(s: &crate::a::S) { s.foo() } }\nfn main_() {}\n", None, None),
+        ("mod a { pub trait A { fn foo(&self) {} } pub struct S; impl A for S {} }\nmod c { pub fn f(s: &crate::a::S) { crate::a::A::foo(s); <crate::a::S as crate::a::A>::foo(s) } }\nfn main_() {}\n", None, None),
+        ("mod a { pub trait A { fn foo(&self) {} } pub struct S; impl A for S {} }\nuse a::A;\nmod c { pub fn f(s: &crate::a::S) { s.foo() } }\nfn main_() {}\n", Some((3, "no method named `foo` found for `S`")), Some((3, "no method named `foo` found for `S`"))),
+        ("mod a { pub trait A { fn foo(&self) {} } pub struct S; impl A for S {} }\nmod c { pub fn f(s: &crate::a::S) { s.foo() } }\n", Some((2, "no method named `foo` found for `S`")), Some((2, "no method named `foo` found for `S`"))),
+        ("mod a {\n    pub mod b { pub trait T { fn t(&self) {} } impl T for super::S {} }\n    pub struct S;\n}\nmod c {\n    use crate::a::S;\n    pub fn f() { S.t() }\n}\n", Some((7, "no method named `t` found for `S`")), Some((7, "no method named `t` found for `S`"))),
+        ("mod a {\n    pub struct S;\n    mod inner { pub trait T { fn t(&self) -> u8 { 1 } } impl T for super::S {} }\n    pub fn f(s: &S) -> u8 { use inner::T; s.t() }\n}\nfn g() -> u8 { a::S.t() }\n", Some((6, "no method named `t` found for `S`")), Some((6, "no method named `t` found for `S`"))),
+        ("mod a {\n    pub struct S;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for S { fn h(&self) -> u8 { 1 } }\n}\nmod b {\n    pub struct T;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for T { fn h(&self) -> u8 { 2 } }\n}\nmod c {\n    use crate::a::S;\n    pub fn f() -> u8 { S.h() }\n}\n", Some((13, "no method named `h` found for `S`")), Some((13, "no method named `h` found for `S`"))),
+        ("mod a {\n    pub struct S;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for S { fn h(&self) -> u8 { 1 } }\n}\nmod b {\n    pub struct T;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for T { fn h(&self) -> u8 { 2 } }\n    pub fn g() -> u8 { T.h() }\n}\nmod c {\n    use crate::a::{S, Handler};\n    pub fn f() -> u8 { S.h() }\n}\n", None, None),
+        ("mod a {\n    pub struct S;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for S { fn h(&self) -> u8 { 1 } }\n}\nmod b {\n    pub struct T;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for T { fn h(&self) -> u8 { 2 } }\n}\nfn g() -> u8 { b::T.h() }\n", Some((11, "no method named `h` found for `T`")), Some((11, "no method named `h` found for `T`"))),
+        ("mod a {\n    pub struct S;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for S { fn h(&self) -> u8 { 1 } }\n}\nmod b {\n    pub struct T;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for T { fn h(&self) -> u8 { 2 } }\n    pub mod inner {\n        pub fn g() -> u8 { super::T.h() }\n    }\n}\n", Some((11, "no method named `h` found for `T`")), Some((11, "no method named `h` found for `T`"))),
+        ("mod a {\n    pub struct S;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for S { fn h(&self) -> u8 { 1 } }\n}\nmod b {\n    pub struct T;\n    pub trait Handler { fn h(&self) -> u8; }\n    impl Handler for T { fn h(&self) -> u8 { 2 } }\n    pub mod inner {\n        use super::*;\n        pub fn g() -> u8 { T.h() }\n    }\n}\nuse b::Handler as _;\nfn g() -> u8 { b::inner::g() + b::T.h() }\nuse a::*;\nfn k() -> u8 { S.h() }\n", None, None),
+        ("mod a {\n    pub struct P(pub u8);\n    pub trait Measure { fn measure(&self) -> u64; }\n    impl Measure for String { fn measure(&self) -> u64 { 1 } }\n    impl Measure for P { fn measure(&self) -> u64 { 3 } }\n    pub fn total<T: Measure>(xs: &[T]) -> u64 { xs.iter().map(|x| x.measure()).sum() }\n}\nmod b {\n    pub trait Measure { fn measure(&self) -> u64; }\n    impl Measure for String { fn measure(&self) -> u64 { 2 } }\n    impl Measure for crate::a::P { fn measure(&self) -> u64 { 4 } }\n    pub fn total<T: Measure>(xs: &[T]) -> u64 { xs.iter().map(|x| x.measure()).sum() }\n}\nfn g() -> u64 { a::total(&[String::new()]) + b::total(&[String::new()]) + a::total(&[a::P(1)]) + b::total(&[a::P(1)]) }\n", None, None),
+        ("mod plain {\n    pub struct S;\n    pub trait Len { fn len(&self) -> usize; }\n    impl Len for S { fn len(&self) -> usize { 0 } }\n}\npub trait Read { fn position(&self) -> usize; }\npub struct R;\nimpl Read for R { fn position(&self) -> usize { 0 } }\npub struct W { d: R }\nimpl Read for W { fn position(&self) -> usize { self.d.position() } }\nfn main_() { let _ = W { d: R }.position(); let _ = plain::S; }\n", None, None),
+        ("mod a { pub trait Write { fn w(&self) {} } pub struct S; impl Write for S {} }\nmod c { pub fn f(s: &crate::a::S) { s.w() } }\nmod d { use crate::a::Write; pub fn f(s: &crate::a::S) { s.w() } }\n", Some((2, "no method named `w` found for `S`")), Some((2, "no method named `w` found for `S`"))),
+        ("mod a { pub trait A { fn foo(&self) {} } pub struct S; impl A for S {} }\nmod b { pub use crate::a::A  as Al; }\nmod c { use crate::b::Al; pub fn f(s: &crate::a::S) { s.foo() } }\nfn main_() {}\n", None, None),
+        ("mod a { pub trait A { fn foo(&self) -> u8; } }\nmod b { pub trait B { fn foo(&self) -> u8; } }\nstruct S;\nimpl a::A for S { fn foo(&self) -> u8 { 1 } }\nimpl b::B for S { fn foo(&self) -> u8 { 2 } }\nmod m { use crate::b::B; pub fn f(s: &crate::S) -> u8 { s.foo() } }\nfn main_() { let _ = m::f(&S); }\n", None, None),
+        ("mod a { pub trait A { fn foo(&self) -> u8 { 1 } } }\nmod b { pub trait B { fn foo(&self) -> u8 { 2 } } }\nstruct S;\nimpl a::A for S {}\nimpl b::B for S {}\nmod m { use crate::b::B; pub fn f(s: &crate::S) -> u8 { s.foo() } }\nmod n { pub fn g(s: &crate::S) -> u8 { s.foo() } }\n", Some((7, "no method named `foo` found for `S`")), Some((7, "no method named `foo` found for `S`"))),
+    ]);
+}
+
+#[test]
+fn part145_ambiguous_consts_of_impls_in_any_order_and_of_generic_impls() {
+    // (a const two traits give one self type: E0034 also where a third trait's impl for another instance comes first
+    // (`impl C for S<u16>` before `impl A for S<u8>` and `impl B for S<u8>`), and where one of the two impls is generic
+    // without bounds (`impl<T> A for W<T>` beside `impl B for W<u8>`: `W::ID`, `W::<u8>::ID`, `<W<u8>>::ID`, either
+    // order). Accepted where the generic impl's bound leaves the type out (`T: Copy` for `W<String>`), for another
+    // instance (`W::<u16>::ID`), of a fn's parameter (`W::<T>::ID`), for self types that do not unify and beside an
+    // inherent const. Each as rustc 1.97)
+    part118_cases(&[
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T> { const ID: u8 = 1; }\nimpl B for W<u8> { const ID: u8 = 2; }\nfn main_() { let _: u8 = W::ID; }\n", Some((6, "multiple applicable items in scope")), Some((6, "multiple applicable items in scope"))),
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T> { const ID: u8 = 1; }\nimpl B for W<u8> { const ID: u8 = 2; }\nimpl W<u8> { const ID: u8 = 3; }\nfn main_() { let _ = W::<u8>::ID; }\n", None, None),
+        ("struct W<T, U>(T, U);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T, u8> { const ID: u8 = 1; }\nimpl<U> B for W<u16, U> { const ID: u8 = 2; }\nfn main_() { let _ = W::<u8, u8>::ID; }\n", None, None),
+        ("struct W<T, U>(T, U);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T, u8> { const ID: u8 = 1; }\nimpl<U> B for W<u16, U> { const ID: u8 = 2; }\nfn main_() { let _ = W::ID; }\n", Some((6, "multiple applicable items in scope")), Some((6, "multiple applicable items in scope"))),
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T> { const ID: u8 = 1; }\nimpl B for W<u8> { const ID: u8 = 2; }\nfn f<T>() -> u8 { W::<T>::ID }\nfn main_() { f::<u8>(); }\n", None, None),
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T> { const ID: u8 = 1; }\nimpl B for W<u8> { const ID: u8 = 2; }\nfn main_() { let _ = W::<u16>::ID; }\n", None, None),
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T: Copy> A for W<T> { const ID: u8 = 1; }\nimpl B for W<String> { const ID: u8 = 2; }\nfn main_() { let _ = W::<String>::ID; }\n", None, None),
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl B for W<u8> { const ID: u8 = 2; }\nimpl<T> A for W<T> { const ID: u8 = 1; }\nfn main_() { let _ = W::<u8>::ID; }\n", Some((6, "multiple applicable items in scope")), Some((6, "multiple applicable items in scope"))),
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T> { const ID: u8 = 1; }\nimpl<T> B for W<Vec<T>> { const ID: u8 = 2; }\nfn main_() { let _ = W::<u8>::ID; }\n", None, None),
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T> { const ID: u8 = 1; }\nimpl B for W<u8> { const ID: u8 = 2; }\nfn main_() { let _ = <W<u8>>::ID; }\n", Some((6, "multiple applicable items in scope")), Some((6, "multiple applicable items in scope"))),
+        ("struct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<T> { const ID: u8 = 1; }\nimpl B for W<u8> { const ID: u8 = 2; }\nfn f<T>() -> u8 { <W<T>>::ID }\nfn main_() { f::<u8>(); }\n", None, None),
+        ("struct S<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\ntrait C { const ID: u8; }\nimpl C for S<u16> { const ID: u8 = 3; }\nimpl A for S<u8> { const ID: u8 = 1; }\nimpl B for S<u8> { const ID: u8 = 2; }\nconst X: u8 = S::<u8>::ID;\nfn main_() { let _ = X; }\n", Some((8, "multiple applicable items in scope")), Some((8, "multiple applicable items in scope"))),
+        ("const N: usize = 2;\nstruct W<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl<T> A for W<([u8; N], T)> { const ID: u8 = 1; }\nimpl B for W<([u8; 1], u8)> { const ID: u8 = 2; }\nfn main_() { let _ = W::<([u8; 1], u8)>::ID; }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part145_clone_of_std_pointers_and_cells() {
+    // (std's Rc, Arc and their Weak are Clone, and RefCell and OnceCell when what they hold is: accepted as a `T:
+    // Clone` argument though the program calls no `clone` (a false E0277 before); a RefCell of a Cell<String> and a
+    // OnceCell of a Mutex are not, as rustc 1.97)
+    part118_cases(&[
+        ("fn f<T: Clone>(t: T) { let _ = t; }\nfn main_() { f(std::rc::Rc::new(1)); }\n", None, None),
+        ("fn need<T: Sync>(_: T) {}\nfn f<T: Clone + Sync>(t: T) { need(t) }\nfn main_() { f(std::rc::Rc::new(1)); }\n", Some((3, "the trait bound `Rc<i32>: Sync` is not satisfied (for `T`)")), Some((3, "the trait bound `Rc<i32>: Sync` is not satisfied (for `T`)"))),
+        ("fn need<T: Send>(_: T) {}\nfn f<T: Clone>(t: T) { need(t) }\nfn main_() { f(std::rc::Rc::new(1)); }\n", Some((2, "the trait bound `Rc<i32>: Send` is not satisfied (for `T`)")), Some((2, "the trait bound `Rc<i32>: Send` is not satisfied (for `T`)"))),
+        ("use std::rc::Rc;\nfn f<T: Clone>(t: T) { let _ = t; }\nfn main_() { f(Rc::new(1)); }\n", None, None),
+        ("fn f<T: Clone>(t: T) { let _ = t; }\nfn main_() { let r = std::rc::Rc::new(1u8); f(r); }\n", None, None),
+        ("fn f<T: Clone>(t: T) { let _ = t; }\nfn main_() { f(std::sync::Arc::new(1)); f(Box::new(1)); f(vec![1]); }\n", None, None),
+        ("fn f<T: std::fmt::Debug>(t: T) { let _ = t; }\nfn main_() { f(std::rc::Rc::new(1)); }\n", None, None),
+        ("fn f<T: Clone>(t: T) { let _ = t; }\nfn g() { f(std::rc::Rc::downgrade(&std::rc::Rc::new(1))); f(std::sync::Arc::downgrade(&std::sync::Arc::new(1))); }\n", None, None),
+        ("fn f<T: Clone>(t: T) { let _ = t; }\nfn g() { f(std::cell::RefCell::new(1)); f(std::cell::OnceCell::<u8>::new()); f(std::rc::Rc::new(std::sync::Mutex::new(1))); }\n", None, None),
+        ("fn f<T: Clone>(t: T) { let _ = t; }\nfn g() { f(std::cell::RefCell::new(std::cell::Cell::new(String::new()))); }\n", Some((2, "the trait bound `RefCell<Cell<String>>: Clone` is not satisfied")), Some((2, "the trait bound `RefCell<Cell<String>>: Clone` is not satisfied"))),
+        ("fn f<T: Clone>(t: T) { let _ = t; }\nfn g() { f(std::cell::OnceCell::<std::sync::Mutex<u8>>::new()); }\n", Some((2, "the trait bound `OnceCell<Mutex<u8>>: Clone` is not satisfied")), Some((2, "the trait bound `OnceCell<Mutex<u8>>: Clone` is not satisfied"))),
+    ]);
+}
+
+#[test]
 fn vtable_argument_loans_follow_the_declared_regions() {
     let cases = [
         (r#"

@@ -18,7 +18,7 @@ patterns check	812.186	0.5	cbb49bf7
 patterns edit	269.486	0.5	cbb49bf7
 rw errors no-op	10.972	2	cbb49bf7
 rw errors edit-app	479.94	0.5	cbb49bf7
-rw errors edit-type	617.944	0.5	cbb49bf7
+rw errors edit-type	621.136	0.5	7975203f
 rw derive no-op	13.895	2	cbb49bf7
 rw derive edit-app	11319.852	0.5	cbb49bf7
 rw derive edit-type	9906.032	0.5	cbb49bf7

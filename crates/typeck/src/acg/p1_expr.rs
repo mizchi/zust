@@ -89,7 +89,15 @@ impl Cx<'_> {
                 let base = sd.base?;
                 for (k, tr) in prog.adt_trait_bounds.get(&base).into_iter().flatten() {
                     let Some(&a) = sd.args.get(*k) else { continue };
-                    if prog.has_param(a) || prog.names_placeholder(a, 0) || !prog.tdb.user.contains(tr.as_str()) {
+                    if prog.has_param(a) || prog.names_placeholder(a, 0) {
+                        continue;
+                    }
+                    // (std's marker traits, `struct AssertSync<T: Sync>` given a struct with a raw pointer field, or
+                    // `MustBeCopy<String>`: by what the type is made of)
+                    if !prog.tdb.user.contains(tr.as_str()) {
+                        if marker_surely_lacks(prog, a, tr) {
+                            return Some((a, tr.clone()));
+                        }
                         continue;
                     }
                     if prog.tdb.holds(prog, a, tr) == crate::traits::Ans::No {
@@ -10727,4 +10735,49 @@ struct LowerMark {
     pending_pair: Option<(Value, Option<Value>, Ty)>,
     index_panic_block: Option<crate::ir::Block>,
     last_scrut: Option<crate::ir::StackSlot>,
+}
+
+/// A concrete type t that surely does not implement std's marker trait tr (Copy, Send, Sync or Unpin), where the program's
+/// bounded struct asks it (`MustBeCopy<String>`, `AssertSync<Foo>` of a `struct Foo { p: *const u8 }`). Copy only for
+/// the types whose impls are all known: the program's structs and enums, std's owning collections and pointers, and
+/// tuples and arrays of them
+pub fn marker_surely_lacks(prog: &Program, t: Ty, tr: &str) -> bool {
+    match tr {
+        "Send" => super::p2_call::surely_not_auto(prog, t, false),
+        "Sync" => super::p2_call::surely_not_auto(prog, t, true),
+        "Copy" => surely_not_copy(prog, t, 0),
+        "Unpin" => prog.not_unpin(t, 0).is_some(),
+        _ => false,
+    }
+}
+
+fn surely_not_copy(prog: &Program, t: Ty, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match t {
+        Ty::Box(_) | Ty::Ref(true, _) => true,
+        Ty::Array(e, _) => surely_not_copy(prog, *e, depth + 1),
+        Ty::Struct(sid) => {
+            let sd = &prog.structs[sid as usize];
+            if sd.placeholder.is_some() || sd.symbolic || prog.closure_of_struct.contains_key(&prog.base_of(sid)) {
+                return false;
+            }
+            if prog.is_tuple(sid) {
+                return sd.fields.iter().any(|f| surely_not_copy(prog, f.1, depth + 1));
+            }
+            let base = prog.base_of(sid);
+            let own = prog.struct_item.get(base as usize).is_some_and(|&i| i < prog.prelude_from);
+            if own {
+                // (no impl of Copy, or one with a field that is not Copy, or a derived one, which asks it of each type
+                // argument, with an argument that is not; a written impl asks what its header says, not read here)
+                let derived = prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == "Copy"));
+                return !prog.impls.contains(&(base, "Copy".to_string()))
+                    || sd.fields.iter().chain(sd.variants.iter().flat_map(|v| v.fields.iter())).any(|f| surely_not_copy(prog, f.1, depth + 1))
+                    || derived && sd.args.iter().any(|&a| surely_not_copy(prog, a, depth + 1));
+            }
+            matches!(prog.structs[base as usize].name.as_str(), "String" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Rc" | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock")
+        }
+        _ => false,
+    }
 }

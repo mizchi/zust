@@ -5477,7 +5477,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             }
         } else if let Bound::Trait(false, p) = b {
             assoc_bound_traits(p, &mut assoc_bound, 0);
-            if let Some(name) = p.segs.last().map(|segment| segment.name.as_str()).filter(|name| matches!(*name, "Send" | "Sync"))
+            // (and Unpin, for a type parameter bounded by the trait: Program::not_unpin)
+            if let Some(name) = p.segs.last().map(|segment| segment.name.as_str()).filter(|name| matches!(*name, "Send" | "Sync" | "Unpin"))
                 && !auto_supers.iter().any(|existing| existing == name)
             {
                 auto_supers.push(name.to_string());

@@ -4901,7 +4901,10 @@ impl Cx<'_> {
                     let Some(init) = init else {
                         // (`let _: T;`: T must name a type (a well-formed one); nothing else happens)
                         if let Some(t) = ann_ty {
-                            self.parse_ty(t)?;
+                            let a = self.parse_ty(t)?;
+                            if self.user_code && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
+                                return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                            }
                             self.rg_let_uninit(None, t, *let_at);
                         }
                         continue;
@@ -4935,6 +4938,11 @@ impl Cx<'_> {
                         Some((_, Err(e))) if e.contains(crate::traits::SOLVED_NO) || e.contains("(E0284)") => return Err(e),
                         _ => None,
                     };
+                    // (a written type that names a struct of the program's whose parameter's bound does not hold, as of a
+                    // named binding: `let _: AssertSync<Foo> = ..;` (E0277))
+                    if self.user_code && let Some(a) = ann && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
+                        return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                    }
                     let ann = ann.map(|a| {
                         if has_hole(self.prog, a) { self.peek(init).map_or(a, |t| fill_let_holes(self.prog, a, t)) } else { a }
                     });
@@ -6260,7 +6268,10 @@ impl Cx<'_> {
                             _ => true,
                         }
                 };
-                if let Some(i) = multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten().or_else(|| self.trait_candidate(&key, tr)) {
+                // (an array's of the impl for its length: `<[(); 0] as Foo>::foo` is not `impl Foo for [(); 1]`'s)
+                if let Some(i) = multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten()
+                    .or_else(|| if matches!(t, Ty::Array(..)) { self.trait_candidate_where(&key, tr, |c| self.self_fits(c, t)) } else { self.trait_candidate(&key, tr) })
+                {
                     return Some((i, &self.prog.sigs[i as usize]));
                 }
                 // (the trait's default, where no impl's fn is found below: not before the fns of an impl for the
