@@ -2171,6 +2171,7 @@ pub struct Cx<'p> {
 pub enum Indirect {
     Vtable {
         object: Value, index: usize, caller: Option<Sp>, receiver_by_address: bool, receiver_drop: Option<StackSlot>,
+        declaration: Option<u32>,
     },
     Ptr(Value, bool),
 }
