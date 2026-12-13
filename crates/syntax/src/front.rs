@@ -167,6 +167,12 @@ pub fn with_prelude_with_spans(
     // (the source before prep flattens its modules: their names)
     let orig = src;
     let pre = crate::prep::prep_with_spans(src, crates, fix, cfg, &mut cache.prep, spans.as_deref_mut())?;
+    let mut local_spans = (spans.is_none() && cache.prep.module_scope_source.is_some())
+        .then(|| crate::macro_spans::MacroSpans::new(0));
+    let mut spans = spans.or(local_spans.as_mut());
+    if let (Some(spans), Some(scope)) = (spans.as_deref_mut(), &mut cache.prep.module_scope_source) {
+        spans.scope_offsets = Some(std::mem::take(&mut scope.offsets));
+    }
     tm.lap("prep", String::new());
     // (`std::os::unix::net::SocketAddr` by the prelude's name for it: a text of the same length)
     let pre = match crate::prelude::unix_socket_addr(&pre) {
@@ -185,7 +191,10 @@ pub fn with_prelude_with_spans(
     // (the prelude's types the program defines for itself, renamed in the prelude below; the program's std paths to
     // one name the prelude's: rewritten, and split again (rare: a type of the program's named as one, and a std path))
     let defined = crate::prelude::shadowed_defs(&pre, &items);
-    let to_shadowed = crate::prelude::std_paths_to_shadowed_with_spans(&pre, &defined, orig, crates, spans);
+    let to_shadowed = crate::prelude::std_paths_to_shadowed_with_spans(&pre, &defined, orig, crates, spans.as_deref_mut());
+    if let (Some(spans), Some(scope)) = (spans, &mut cache.prep.module_scope_source) {
+        scope.offsets = spans.scope_offsets.take().unwrap_or_default();
+    }
     if let Some(r) = &to_shadowed {
         items = split_inc(r, &mut cache.split)?;
     }
