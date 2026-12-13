@@ -9475,6 +9475,16 @@ impl Cx<'_> {
             let lowered = self.keep_expr(lowered);
             return self.lower_borrow(lowered, c, expected);
         }
+        // A standard trait path uses the argument's referent as Self. In
+        // particular, a Clone wrapper owns another wrapper even if it derefs
+        // to a slice whose owned type is Vec.
+        if let (Expr::Path(None, path), [argument]) = (&**func, cargs.as_slice())
+            && self.prog.std_to_owned_path(path)
+            && let Some(&clone) = self.prog.index.get("__exr_to_owned_clone")
+            && self.peek(argument).and_then(|ty| self.prog.to_owned_clone_target(ty)).is_some()
+        {
+            return self.call_fn(clone, None, &[argument], None, expected, path.pos);
+        }
         if let Some(e) = self.prim_method_call(c) {
             // The written scalar type supplies the argument of a by-value byte conversion.
             if let (Expr::Path(None, path), Expr::MethodCall(_, method, ..)) = (&**func, &e)

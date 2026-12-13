@@ -4811,6 +4811,22 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
+        if let (Expr::Path(None, path), [argument]) = (f, args)
+            && self.prog.std_to_owned_path(path)
+        {
+            let value = self.expr(argument);
+            if let Some(ty) = self.resolve(value) {
+                if let Some(owned) = self.prog.to_owned_clone_target(ty) {
+                    return self.known(owned);
+                }
+                if let Ty::Ref(_, target) = ty
+                    && let Some(owned) = self.prog.assoc_of_trait(*target, "Owned", "ToOwned")
+                {
+                    return self.known(owned);
+                }
+            }
+            return self.apply(self.fn_by(path), vec![value], 0);
+        }
         // (`str::trim(s)` / `str::to_string(s)`: a method of `str` by the primitive's path, the method call on s, as
         // the code generator's; what `.map(str::trim)` is written as (ctors). Not `core::str`'s functions,
         // `str::from_utf8(b)`, nor a program's own `str` module's)
