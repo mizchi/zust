@@ -5216,7 +5216,14 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
             }
         }
     }
-    let mut value = tysyn(t, Some(&ow.self_ty))?;
+    let mut value = if let Some(trait_name) = ow.impl_trait.as_deref()
+        && !ow.trait_args.is_empty()
+        && names_self(t, 0)
+    {
+        crate::ast_types::impl_assoc_value(t, ow, trait_name)?
+    } else {
+        tysyn(t, Some(&ow.self_ty))?
+    };
     qualify_callable_output(&mut value, &ow.generics);
     sm.assocs.push(AssocSyn {
         name: n.clone(),
