@@ -3958,7 +3958,11 @@ impl Program {
                             }
                         }
                         (Some(tr), other) => {
-                            if other.is_some() && !n.contains(" as ") {
+                            // (two traits' for one self type as written (`impl A for S<u8>` and `impl B for S<u16>` are
+                            // told apart by `S::<u8>::ID`); a primitive's own const goes first (`u8::MAX`))
+                            let same_self = header(ii).zip(header(pk)).is_some_and(|(a, b)| sums[a as usize].impl_self_ty == sums[b as usize].impl_self_ty);
+                            let prim_own = n.rsplit_once("::").and_then(|(b, l)| Ty::prim(b).map(|t| prim_assoc_const(t, l).is_some())).unwrap_or(false);
+                            if other.is_some() && !n.contains(" as ") && same_self && !prim_own {
                                 p.ambiguous_consts.insert(n.clone());
                             }
                             let (base, last) = n.rsplit_once("::").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
@@ -18551,12 +18555,17 @@ impl Program {
     /// The first of the program's const initializers that reads a const two of the program's traits give its type, by
     /// a path that names neither trait (`const X: i32 = <i32>::ID;`): rustc's E0034 at the const, used or not. Session
     /// asks it of a program without modules, where both traits are in scope
-    pub fn ambiguous_const_initializer(&self, items: &[SrcItem], user: usize) -> Option<String> {
+    pub fn ambiguous_const_initializer(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> Option<String> {
         if self.ambiguous_consts.is_empty() {
             return None;
         }
         let c = self.consts.iter().filter(|c| (c.item as usize) < user).find(|c| {
-            crate::parse::parse_expr(&c.expr).is_ok_and(|e| names_ambiguous_const(&e, &self.ambiguous_consts))
+            // (the type parameters of the const's impl: `S::ID` of `impl<S: A> Holder<S>` is the bound's)
+            let generics: &[(String, Vec<String>)] = match items[c.item as usize].kind {
+                crate::lexer::ItemKind::ImplMember(h) => sums.get(h as usize).map_or(&[], |sm| sm.impl_generics.as_slice()),
+                _ => &[],
+            };
+            crate::parse::parse_expr(&c.expr).is_ok_and(|e| names_ambiguous_const(&e, &self.ambiguous_consts, &|n| generics.iter().any(|g| g.0 == n)))
         })?;
         Some(format!("{}:1: multiple applicable items in scope (E0034)", items[c.item as usize].line))
     }
@@ -20813,21 +20822,22 @@ fn impl_unification_generics(summary: &Summary) -> Vec<String> {
 
 /// Whether an expression reads a const two of the program's traits give its type by a path that names neither trait:
 /// `<i32>::ID` or `S::ID` (not `Self::ID`, whose impl chooses)
-pub fn names_ambiguous_const(e: &crate::parse::Expr, ambiguous: &FxSet<String>) -> bool {
+pub fn names_ambiguous_const(e: &crate::parse::Expr, ambiguous: &FxSet<String>, param: &dyn Fn(&str) -> bool) -> bool {
     use crate::parse::{Expr, Ty as PTy};
+    // (the owner as written, not a type parameter in scope: `S::ID` of a `fn g<S: Foo>` is its bound's)
     let name = match e {
         Expr::Path(Some(q), p) if p.segs.len() == 1 => match &**q {
-            PTy::Path(None, qp) => qp.segs.last().map(|s| format!("{}::{}", s.name, p.segs[0].name)),
+            PTy::Path(None, qp) if qp.segs.len() != 1 || !param(&qp.segs[0].name) => qp.segs.last().map(|s| format!("{}::{}", s.name, p.segs[0].name)),
             _ => None,
         },
-        Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name != "Self" => Some(format!("{}::{}", p.segs[0].name, p.segs[1].name)),
+        Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name != "Self" && !param(&p.segs[0].name) => Some(format!("{}::{}", p.segs[0].name, p.segs[1].name)),
         _ => None,
     };
     if name.is_some_and(|n| ambiguous.contains(&n)) {
         return true;
     }
     let mut found = false;
-    crate::ast_closure::each_child_pub(e, &mut |c| found = found || names_ambiguous_const(c, ambiguous));
+    crate::ast_closure::each_child_pub(e, &mut |c| found = found || names_ambiguous_const(c, ambiguous, param));
     found
 }
 

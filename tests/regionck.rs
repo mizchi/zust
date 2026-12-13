@@ -12802,6 +12802,24 @@ fn part144_objects_of_std_comparison_traits_and_qualified_items() {
 }
 
 #[test]
+fn part144_shadowed_names_self_types_parameters_and_comparison_impls_of_primitives() {
+    // (each accepted, as rustc 1.97: a primitive's comparison supertrait met by an impl for the program's type that
+    // shadows std's (`struct String;`); a const two traits give two instances of one type (`S::<u8>::ID` of `impl A for
+    // S<u8>` and `impl B for S<u16>`); an impl's parameter's path to its bound's const (`S::ID` of `impl<S: A>`) and a
+    // fn's (`fn g<S: Foo>`), the parameter named as a type of the program's; a primitive's own const beside two traits'
+    // (`u8::MAX`); and a primitive compared with an object by an impl of the program's (`impl PartialEq<dyn Local> for
+    // u8`))
+    part118_cases(&[
+        ("struct String;\nimpl PartialEq<String> for u8 { fn eq(&self, _: &String) -> bool { true } }\ntrait Foo: PartialEq<String> {}\nimpl Foo for u8 {}\n", None, None),
+        ("struct S<T>(T);\ntrait A { const ID: u8; }\ntrait B { const ID: u8; }\nimpl A for S<u8> { const ID: u8 = 1; }\nimpl B for S<u16> { const ID: u8 = 2; }\nconst X: u8 = S::<u8>::ID;\nfn g() -> u8 { X }\n", None, None),
+        ("trait A { const ID: u8; }\ntrait B { const ID: u8; }\nstruct S;\nimpl A for S { const ID: u8 = 1; }\nimpl B for S { const ID: u8 = 2; }\nstruct Holder<T>(T);\nimpl<S: A> Holder<S> { const X: u8 = S::ID; }\nfn g() -> u8 { Holder::<S>::X }\n", None, None),
+        ("trait A { const MAX: u8; }\ntrait B { const MAX: u8; }\nimpl A for u8 { const MAX: u8 = 1; }\nimpl B for u8 { const MAX: u8 = 2; }\nconst X: u8 = u8::MAX;\nfn g() -> u8 { X }\n", None, None),
+        ("trait Local {}\nimpl PartialEq<dyn Local> for u8 { fn eq(&self, _: &dyn Local) -> bool { true } }\nfn f(x: &'static dyn Local) -> bool { 1u8 == *x }\n", None, None),
+        ("trait Foo { const ID: i32; }\ntrait Bar { const ID: i32; }\nstruct S;\nimpl Foo for S { const ID: i32 = 5; }\nimpl Bar for S { const ID: i32 = 7; }\nfn g<S: Foo>() -> i32 { S::ID }\nfn h() -> i32 { g::<S>() }\n", None, None),
+    ]);
+}
+
+#[test]
 fn part144_impls_of_std_operator_traits_with_other_signatures() {
     // (an impl's method of std's operator traits against the trait's `fn mul(self, rhs: Rhs) -> Self::Output`, `fn
     // neg(self) -> Self::Output` and `fn mul_assign(&mut self, rhs: Rhs)`: a parameter of another type (`s: &f64` for

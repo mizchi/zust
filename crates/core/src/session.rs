@@ -3690,7 +3690,7 @@ impl Session {
         resolve_opaque(&mut prog, &src, &items)?;
         // (a const initializer that reads a const two traits give a type, by a path naming neither (E0034): where the
         // program has modules, one of the traits may be out of scope)
-        if !prog.has_mods && let Some(err) = prog.ambiguous_const_initializer(&items, user) {
+        if !prog.has_mods && let Some(err) = prog.ambiguous_const_initializer(&items, &sums, user) {
             return Err(err);
         }
         // (the words of the program's `use` declarations, fn bodies' too: from the lexer's identifier tokens, the
@@ -4322,16 +4322,19 @@ impl Session {
                             let n = crate::traits::display_ty(&prog, t);
                             for (args, _) in with_args.iter().filter(|a| !a.1 && a.0 != "Self" && a.0 != n) {
                                 const PRIMS: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char"];
-                                let user_struct = prog.struct_index.get(args.as_str()).is_some_and(|&sid| prog.struct_item.get(sid as usize).is_some_and(|&si| (si as usize) < user));
-                                let other = if PRIMS.contains(&args.as_str()) || matches!(args.as_str(), "str" | "String") {
-                                    false
-                                } else if user_struct {
+                                // (the program's type of the name, one that shadows std's too (`struct String;`, which the
+                                // frontend renames `__u_String`): its impls are compared by the type, not by its name)
+                                let user_struct = [args.clone(), format!("__u_{args}")].iter().find_map(|n| prog.struct_index.get(n.as_str()).copied())
+                                    .filter(|&sid| prog.struct_item.get(sid as usize).is_some_and(|&si| (si as usize) < user));
+                                let other = if let Some(want) = user_struct {
                                     sums.iter().take(user.min(items.len())).any(|ism| {
                                         ism.impl_generics.is_empty()
                                             && ism.impl_trait.as_deref().is_some_and(|x| x.split('<').next().unwrap_or(x).trim() == sup)
                                             && ism.impl_self_ty.as_ref().is_some_and(|ist| prog.resolve_g(ist, &[]).ok() == Some(t))
-                                            && ism.impl_trait_args.first().and_then(|a| prog.resolve_g(a, &[]).ok()).is_some_and(|a| crate::traits::display_ty(&prog, a) == *args)
+                                            && ism.impl_trait_args.first().and_then(|a| prog.resolve_g(a, &[]).ok()).is_some_and(|a| matches!(a, Ty::Struct(s) if prog.base_of(s) == prog.base_of(want)))
                                     })
+                                } else if PRIMS.contains(&args.as_str()) || matches!(args.as_str(), "str" | "String") {
+                                    false
                                 } else {
                                     continue;
                                 };
