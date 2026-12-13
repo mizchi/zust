@@ -639,7 +639,7 @@ impl TraitDb {
                     && let Some(params) = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect()
                     && let Ok(ret) = p.resolve_g(&ret, &gn)
                 {
-                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret }));
+                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
                 }
             }
             if matches!(self_ty, Some(Ty::Struct(_))) && args.as_ref().is_some_and(Vec::is_empty) {
@@ -651,7 +651,7 @@ impl TraitDb {
                     let (_, params, ret) = crate::ast_summary::parse_fn_bound(&predicate.raw)?;
                     let params = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect::<Option<Vec<_>>>()?;
                     let ret = p.resolve_g(&ret, &gn).ok()?;
-                    Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret })))
+                    Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret })))
                 }).collect();
                 if !signatures.is_empty() {
                     db.nominal_callable_bounds.entry(tr.clone()).or_default().insert(ii, signatures);
@@ -2089,7 +2089,13 @@ impl TraitDb {
         &self, p: &Program, subject: Ty, name: &str, args: &[Ty], assumed_trait: Option<(Ty, &str, &[Ty])>,
     ) -> Option<Vec<Ty>> {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
-        cx.infer_bound_args(subject, name, args, 8, assumed_trait).ok().flatten()
+        cx.infer_bound_args(subject, name, args, 8, assumed_trait, false).ok().flatten()
+    }
+
+    /// The known async item cannot suspend. Only its input values can affect the future's auto traits.
+    pub fn infer_bound_args_for_nonsuspending_callable(&self, p: &Program, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        cx.infer_bound_args(subject, name, args, 8, None, true).ok().flatten()
     }
 
     /// Recover the arguments of a nominal self type from a trait goal with known arguments.
@@ -2633,8 +2639,8 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
         S::Tuple(xs) => format!("({})", list(xs)),
         S::Dyn(d) => format!("dyn {d}"),
         // (the last is the return value; `()` is not written)
-        S::FnPtr(xs, foreign_abi) => {
-            let abi = if *foreign_abi { "extern \"C\" " } else { "" };
+        S::FnPtr(xs, qualifiers) => {
+            let abi = qualifiers.prefix();
             match xs.split_last() {
                 Some((r, ps)) if matches!(r, S::Prim(Ty::Unit)) || matches!(r, S::Tuple(v) if v.is_empty()) => format!("{abi}fn({})", list(ps)),
                 Some((r, ps)) => format!("{abi}fn({}) -> {}", list(ps), ty_text(r, depth + 1)),
@@ -2841,7 +2847,7 @@ fn unify(p: &Program, a: Ty, b: Ty, sol: &mut [Option<Ty>], depth: u32) -> Optio
             }
         }
         (Ty::Fn(f), Ty::Fn(g)) => {
-            if f.foreign_abi != g.foreign_abi || f.params.len() != g.params.len() {
+            if f.qualifiers() != g.qualifiers() || f.params.len() != g.params.len() {
                 return Some(false);
             }
             if has_ref(p, a, 0) || has_ref(p, b, 0) {
@@ -3083,8 +3089,58 @@ impl Cx<'_> {
         Some(inferred)
     }
 
+    /// Use signatures and built-in projections to solve parameters used only in impl predicates.
+    #[cold]
+    fn infer_builtin_bound(&self, clause: &Clause, pred: &Pred, subject: Ty, sol: &mut [Option<Ty>]) -> Ans {
+        if pred.hr.is_some() || pred.raw.contains('\'') || self.db.user.contains(&pred.tr) {
+            return Ans::Overflow;
+        }
+        if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") && Some(pred.ty) == clause.self_ty
+            && pred.args.is_none() && pred.eqs_read && pred.eqs.is_empty()
+        {
+            let (Some(formal), Ty::Fn(actual)) = (self.db.callable_signatures.get(&clause.item), subject) else {
+                return Ans::Overflow;
+            };
+            if !actual.implements_call_traits() {
+                return Ans::No;
+            }
+            if formal.params.len() != actual.params.len() {
+                return Ans::No;
+            }
+            // Types with borrowed inputs may need a higher-ranked signature comparison.
+            if actual.params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0)) {
+                return Ans::Overflow;
+            }
+            return self.infer_builtin_types(
+                formal.params.iter().copied().zip(actual.params.iter().copied()).chain([(formal.ret, actual.ret)]),
+                sol,
+            );
+        }
+        if pred.tr == "Future" && pred.eqs_read && pred.args.as_ref().is_some_and(Vec::is_empty)
+            && let [(name, formal)] = pred.eqs.as_slice()
+            && name == "Output"
+            && let Some(actual) = self.p.builtin_async_output(subject)
+        {
+            return self.infer_builtin_types(std::iter::once((*formal, actual)), sol);
+        }
+        Ans::Overflow
+    }
+
+    fn infer_builtin_types(&self, mut pairs: impl Iterator<Item = (Ty, Ty)> + Clone, sol: &mut [Option<Ty>]) -> Ans {
+        let mut inferred = sol.to_vec();
+        if !pairs.clone().all(|(formal, actual)| mtch(self.p, formal, actual, &mut inferred, false, 0)) {
+            return Ans::No;
+        }
+        if !pairs.all(|(formal, actual)| self.isubst(formal, &inferred, 0) == Some(actual)) {
+            return Ans::Overflow;
+        }
+        sol.copy_from_slice(&inferred);
+        Ans::Yes
+    }
+
     fn infer_bound_args(
         &mut self, subject: Ty, name: &str, args: &[Ty], depth: u32, assumed_trait: Option<(Ty, &str, &[Ty])>,
+        async_no_suspend: bool,
     ) -> Result<Option<Vec<Ty>>, ()> {
         if depth == 0 || !ground(self.p, subject, 0) || self.steps >= 128 {
             return Err(());
@@ -3137,15 +3193,37 @@ impl Cx<'_> {
                     *value = Some(ty);
                 }
             }
-            if !clause.exact || !clause.where_ok {
+            if !(clause.exact || clause.loose) || !clause.where_ok {
                 return Err(());
             }
 
             let mut excluded = false;
             let mut discharged = Vec::new();
+            let mut builtin = false;
+            let mut callable_output = None;
             for (index, pred) in clause.body.iter().enumerate() {
                 // Ground predicates can rule out an otherwise matching candidate.
                 let Some(subject) = self.isubst(pred.ty, &sol, 0) else { continue };
+                if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce" | "Future") {
+                    match self.infer_builtin_bound(clause, pred, subject, &mut sol) {
+                        Ans::Yes => {
+                            builtin = true;
+                            if pred.tr != "Future" && async_no_suspend
+                                && let Ty::Fn(actual) = subject
+                                && let Some(formal) = self.db.callable_signatures.get(&clause.item)
+                            {
+                                callable_output = Some((formal.ret, actual));
+                            }
+                            discharged.push(index);
+                            continue;
+                        }
+                        Ans::No => {
+                            excluded = true;
+                            break;
+                        }
+                        Ans::Overflow => {}
+                    }
+                }
                 let Some(formals) = pred.args.as_ref() else { continue };
                 let partial: Vec<_> = sol.iter().zip(&shapes)
                     .map(|(value, shape)| value.or(*shape).unwrap_or(Ty::Param(crate::program::HOLE)))
@@ -3177,7 +3255,7 @@ impl Cx<'_> {
                         excluded = true;
                         break;
                     }
-                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait)? {
+                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait, false)? {
                     if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
                         excluded = true;
                         break;
@@ -3189,6 +3267,43 @@ impl Cx<'_> {
             }
             if excluded {
                 continue;
+            }
+            // A loose head is usable once all of its standard projection equalities are proved.
+            if clause.loose && clause.body.iter().enumerate().any(|(index, pred)| {
+                !self.db.user.contains(&pred.tr) && pred.raw.contains('=') && !discharged.contains(&index)
+            }) {
+                return Err(());
+            }
+            if builtin {
+                // An erased async future stores no capture information in its type. Use the actual
+                // item's inputs only when its body is known to have no suspension points.
+                for (index, pred) in clause.body.iter().enumerate().filter(|(_, pred)| {
+                    matches!(pred.tr.as_str(), "Send" | "Sync" | "Unpin") && pred.raw.trim() == pred.tr
+                        && !self.db.user.contains(&pred.tr)
+                }) {
+                    if discharged.contains(&index) || !self.isubst(pred.ty, &sol, 0).is_some_and(|ty| self.p.builtin_async_output(ty).is_some()) {
+                        continue;
+                    }
+                    if pred.tr == "Unpin" {
+                        excluded = true;
+                        break;
+                    }
+                    let Some((_, actual)) = callable_output.filter(|(formal, _)| *formal == pred.ty) else {
+                        return Err(());
+                    };
+                    for &parameter in &actual.params {
+                        match self.auto_goal(parameter, &pred.tr, &[]) {
+                            Ans::Yes => {}
+                            Ans::No => excluded = true,
+                            Ans::Overflow => return Err(()),
+                        }
+                    }
+                    discharged.push(index);
+                }
+                discharged.sort_unstable();
+                if excluded {
+                    continue;
+                }
             }
             let concrete = head.iter().map(|&t| self.isubst(t, &sol, 0)).collect::<Option<Vec<_>>>().ok_or(())?;
             if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
@@ -3905,7 +4020,7 @@ impl Cx<'_> {
                     ps.push(self.isubst(x, sol, depth + 1)?);
                 }
                 let ret = self.isubst(f.ret, sol, depth + 1)?;
-                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: f.foreign_abi, params: ps, ret }))
+                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
             }
             Ty::Struct(sid) if self.p.has_param(t) || has_assoc(self.p, t, 0) => {
                 let sd = &self.p.structs[sid as usize];
@@ -4159,7 +4274,12 @@ impl Cx<'_> {
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
-        if matches!(tr, "Fn" | "FnMut" | "FnOnce") && self.never_callable(t) {
+        if matches!(tr, "Copy" | "Clone") && matches!(t, Ty::Fn(_)) && raw.trim() == tr {
+            return Ans::Yes;
+        }
+        if matches!(tr, "Fn" | "FnMut" | "FnOnce")
+            && (matches!(t, Ty::Fn(signature) if !signature.implements_call_traits()) || self.never_callable(t))
+        {
             return Ans::No;
         }
         // (an unsized type (str, a slice, a trait object) is never Copy, Clone, Sized or Default: those need a value of
@@ -4319,7 +4439,7 @@ fn constrain_open_arg(p: &Program, formal: Ty, actual: Ty, shapes: &mut [Option<
             constrain_open_arg(p, *x, *y, shapes)
         }
         (Ty::Assoc(_), _) => true,
-        (Ty::Fn(a), Ty::Fn(b)) => a.foreign_abi == b.foreign_abi,
+        (Ty::Fn(a), Ty::Fn(b)) => a.qualifiers() == b.qualifiers(),
         _ => formal == actual,
     }
 }
@@ -4367,7 +4487,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
             }
         }
         (Ty::Fn(a), Ty::Fn(b)) => {
-            a.foreign_abi == b.foreign_abi && a.params.len() == b.params.len()
+            a.qualifiers() == b.qualifiers() && a.params.len() == b.params.len()
                 && a.params.iter().zip(&b.params).all(|(&x, &y)| mtch(p, x, y, sol, lenient, depth + 1))
                 && mtch(p, a.ret, b.ret, sol, lenient, depth + 1)
         }
@@ -4419,7 +4539,7 @@ mod tests {
     #[test]
     fn default_call_exclusion_requires_concrete_function_pointer_types() {
         let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
-        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params: vec![param], ret: Ty::Unit }));
+        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
         let generic = callback(Ty::Struct(p.placeholder(0, 0, "T", &[])));
         assert!(!p.tdb.excludes_default_call(&p, generic, "Choose", &[Ty::U8], true));
         assert!(!p.tdb.excludes_default_call(&p, Ty::Unit, "Choose", &[generic], true));

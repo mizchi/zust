@@ -5,7 +5,7 @@
 
 use crate::ast_closure;
 use crate::parse::{Block, Expr, GArg, Pat, Path, Stmt, Ty as PTy};
-use crate::program::{FnSig, PPath, Program, TyEnv};
+use crate::program::{FnSig, PPath, Program, TupleArgument, TyEnv};
 use crate::solver::{DeferredOpaque, Shape, Solver};
 use crate::types::{Ty, TySyn, VariantKind, intern, intern_fn, FnTy};
 use crate::program::{PathNesting, PathWrapper};
@@ -1243,13 +1243,13 @@ impl Inf<'_> {
             let sig = &self.prog.sigs[id as usize];
             let params = sig.params.iter().map(|&ty| self.prog.subst(ty, &types)).collect();
             let ret = self.prog.subst(sig.ret, &types);
-            return self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, params, ret })));
+            return self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
         }
         if let Some(id) = id
             && let Some(mut variables) = self.alias_owner_parameters(id, p, &[])
         {
             let sig = &self.prog.sigs[id as usize];
-            let pointer = intern_fn(FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret });
+            let pointer = intern_fn(FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
             return self.known_g(Ty::Fn(pointer), &mut variables);
         }
         // (`T::from` as a value, a From impl's fn: which impl, or std's reflexive `From<T> for T`, is the one its
@@ -1281,7 +1281,7 @@ impl Inf<'_> {
             let owner = self.open_static_owner(base);
             let mut variables = vec![Some(owner)];
             let sig = &self.prog.sigs[decl as usize];
-            let pointer = FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret };
+            let pointer = FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret };
             return self.known_g(Ty::Fn(intern_fn(pointer)), &mut variables);
         }
         match id {
@@ -1294,7 +1294,7 @@ impl Inf<'_> {
                 } =>
             {
                 let s = &self.prog.sigs[id as usize];
-                let f = intern_fn(FnTy { foreign_abi: s.foreign_abi, params: s.params.clone(), ret: s.ret });
+                let f = intern_fn(FnTy { foreign_abi: s.foreign_abi, is_unsafe: s.pointer_is_unsafe(), params: s.params.clone(), ret: s.ret });
                 self.known(Ty::Fn(f))
             }
             // (a free generic fn with every type argument written (`id::<&'static u32>`): its instance's
@@ -1305,7 +1305,7 @@ impl Inf<'_> {
                 match ts.filter(|ts| ts.len() == ng && ng > 0 && ts.iter().all(|&t| !self.prog.has_param(t))) {
                     Some(ts) => {
                         let s = &self.prog.sigs[id as usize];
-                        let f = intern_fn(FnTy { foreign_abi: s.foreign_abi, params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
+                        let f = intern_fn(FnTy { foreign_abi: s.foreign_abi, is_unsafe: s.pointer_is_unsafe(), params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
                         self.known(Ty::Fn(f))
                     }
                     None => self.gen_fn_value(id, p),
@@ -1317,7 +1317,7 @@ impl Inf<'_> {
             None if p.segs.len() == 2 && p.segs[1].name == "default" && p.segs[1].args.is_empty() => {
                 let syn = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
                 match self.parse_ty(&syn).filter(|&t| !self.prog.has_param(t) && self.prog.implements(t, "Default")) {
-                    Some(t) => self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, params: vec![], ret: t }))),
+                    Some(t) => self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params: vec![], ret: t }))),
                     None => self.var(),
                 }
             }
@@ -2192,11 +2192,14 @@ impl Inf<'_> {
         for (receiver, result) in std::mem::take(&mut self.adt_into_conversions) {
             let root = self.find(receiver) as usize;
             let Some(Shape::Adt(base, _, _)) = self.shape[root] else { continue };
-            if self.resolve(receiver).is_some() {
-                continue;
-            }
             let Some(Ty::Struct(sid)) = self.resolve(result) else { continue };
             if self.prog.base_of(sid) != base {
+                if self.prog.is_tuple(base) && let Some(from) = self.prog.method(sid, "from") {
+                    self.constrain_tuple_conversion(from, receiver);
+                }
+                continue;
+            }
+            if self.resolve(receiver).is_some() {
                 continue;
             }
             let prog = self.prog;
@@ -2212,6 +2215,37 @@ impl Inf<'_> {
             if !other {
                 self.unify(receiver, result);
             }
+        }
+    }
+
+    /// Back-propagate numeric types from a uniquely applicable tuple conversion.
+    fn constrain_tuple_conversion(&mut self, id: u32, source: u32) {
+        let root = self.find(source);
+        let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return };
+        if !self.prog.is_tuple(base) {
+            return;
+        }
+        let arguments = (start..start + len).map(|index| {
+            let field = self.adt_args[index as usize];
+            let root = self.find(field) as usize;
+            match self.shape[root] {
+                None if self.int_lit[root] => return Some(TupleArgument::Integer),
+                Some(Shape::Arr(element, len)) => {
+                    let element = self.find(element) as usize;
+                    if len < crate::types::CONST_LEN_BASE && self.shape[element].is_none() && self.int_lit[element] {
+                        return Some(TupleArgument::IntegerArray(len));
+                    }
+                }
+                _ => {}
+            }
+            self.resolve(field).map(TupleArgument::Known)
+        }).collect::<Option<Vec<_>>>();
+        if let Some(arguments) = arguments
+            && arguments.iter().any(|argument| !matches!(argument, TupleArgument::Known(_)))
+            && let Some(input) = self.prog.tuple_conversion_source(id, &arguments)
+        {
+            let known = self.known(input);
+            self.unify(source, known);
         }
     }
 
@@ -2657,7 +2691,11 @@ impl Inf<'_> {
                     let v = match ann {
                         Some(t) => {
                             let k = self.known(t);
-                            self.unify(v, k);
+                            if matches!(t, Ty::Ref(_, Ty::Dyn(_))) {
+                                self.unify_assigned(k, v);
+                            } else {
+                                self.unify(v, k);
+                            }
                             // A slice binding keeps the written slice shape even when its element type is inferred
                             // from an initializer that borrows an array or Vec.
                             if self.prog.has_param(t) && !matches!(t, Ty::Ref(_, Ty::Slice(_))) { v } else { k }
@@ -4090,7 +4128,7 @@ impl Inf<'_> {
                             Some(t) if t.is_int() && p.segs.len() == 2 && segs[1] == "saturating_add"
                                 && p.segs.iter().all(|seg| seg.args.is_empty()) && self.fn_by(p).is_none() =>
                             {
-                                self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, params: vec![t, t], ret: t })))
+                                self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params: vec![t, t], ret: t })))
                             }
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
                             // (`char::UNICODE_VERSION`: a `(u8, u8, u8)`)
@@ -4352,7 +4390,7 @@ impl Inf<'_> {
                 let l = self.expr(l);
                 let expected = if self.ordered_arguments { self.resolve(l) } else { None };
                 let r = self.expr_expected(r, expected);
-                self.unify(l, r);
+                self.unify_assigned(l, r);
                 self.known(Ty::Unit)
             }
             Expr::If(c, t, els) => {
@@ -5934,6 +5972,11 @@ impl Inf<'_> {
             }
         } else { None };
         let avs = self.argument_vars(args, callee, None, generics, callable, expected);
+        if let (Some(id), [source]) = (callee, avs.as_slice())
+            && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("From")
+        {
+            self.constrain_tuple_conversion(id, *source);
+        }
         if let (Some(id), Expr::Path(None, path)) = (callee, f)
             && !self.prog.self_ty_groups.is_empty()
             && !self.prog.sigs[id as usize].has_self
@@ -6013,7 +6056,7 @@ impl Inf<'_> {
                 if !fs.generics.is_empty() {
                     continue;
                 }
-                let ft = Ty::Fn(intern_fn(crate::types::FnTy { foreign_abi: fs.foreign_abi, params: fs.params.clone(), ret: fs.ret }));
+                let ft = Ty::Fn(intern_fn(crate::types::FnTy { foreign_abi: fs.foreign_abi, is_unsafe: fs.pointer_is_unsafe(), params: fs.params.clone(), ret: fs.ret }));
                 any |= self.prog.match_ty(pt, ft, &mut sol);
             }
             if any {
@@ -6737,7 +6780,7 @@ impl Inf<'_> {
             // is taken (rustix's syscall! arguments): finish_adt_into_conversions)
             if let Some(Shape::Adt(base, _, count)) = self.shape[root as usize]
                 && count > 0 && !self.is_vec(base) && self.prog.self_method(base, n).is_none()
-                && self.resolve(receiver).is_none()
+                && (self.prog.is_tuple(base) || self.resolve(receiver).is_none())
             {
                 let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
                 self.adt_into_conversions.push((receiver, result));

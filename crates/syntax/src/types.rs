@@ -167,12 +167,54 @@ pub fn intern_str(s: &str) -> &'static String {
     r
 }
 
+/// Qualifiers of a function pointer, retained before its signature is resolved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FnQualifiers {
+    pub foreign_abi: bool,
+    pub is_unsafe: bool,
+}
+
+impl FnQualifiers {
+    pub fn prefix(self) -> &'static str {
+        match (self.foreign_abi, self.is_unsafe) {
+            (false, false) => "",
+            (false, true) => "unsafe ",
+            (true, false) => "extern \"C\" ",
+            (true, true) => "unsafe extern \"C\" ",
+        }
+    }
+}
+
 /// The contents of a fn pointer type `fn(A, B) -> R`
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnTy {
     pub foreign_abi: bool,
+    pub is_unsafe: bool,
     pub params: Vec<Ty>,
     pub ret: Ty,
+}
+
+impl std::hash::Hash for FnTy {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let qualifiers = u8::from(self.foreign_abi) | (u8::from(self.is_unsafe) << 1);
+        (qualifiers, &self.params, self.ret).hash(state);
+    }
+}
+
+impl FnTy {
+    pub fn qualifiers(&self) -> FnQualifiers {
+        FnQualifiers { foreign_abi: self.foreign_abi, is_unsafe: self.is_unsafe }
+    }
+
+    pub fn implements_call_traits(&self) -> bool {
+        !self.foreign_abi && !self.is_unsafe
+    }
+
+    /// A safe pointer can be used in a position permitting unsafe calls.
+    pub fn coerces_to(&self, expected: &Self) -> bool {
+        !self.is_unsafe && expected.is_unsafe && self.foreign_abi == expected.foreign_abi
+            && self.params == expected.params && self.ret == expected.ret
+    }
 }
 
 pub fn intern_fn(f: FnTy) -> &'static FnTy {
@@ -301,7 +343,7 @@ pub enum TySyn {
     /// `dyn Trait` (the string of the bound)
     Dyn(String),
     /// `fn(A, B) -> R` (the last is the return value)
-    FnPtr(Vec<TySyn>, bool),
+    FnPtr(Vec<TySyn>, FnQualifiers),
     /// An associated type `T::Item` / `Self::Item`
     Assoc(Box<TySyn>, String),
     /// `_`, left to type inference (`collect::<Vec<_>>()`)
@@ -329,6 +371,10 @@ pub struct SigSyn {
     pub extern_rust: bool,
     /// Whether a function definition uses an ABI other than Rust.
     pub foreign_abi: bool,
+    /// Additional target features required to call this function without `unsafe`.
+    pub target_features: Option<Box<Vec<String>>>,
+    /// The coroutine of an async item without any suspension point stores only its inputs.
+    pub async_no_suspend: bool,
     /// A C variadic fn's (parse::VARIADIC): the arguments past the named ones are passed as they are
     pub variadic: bool,
     pub is_main: bool,

@@ -184,6 +184,46 @@ fn by_mut_reference<F: FnMut()>(_: &mut F) {}
 }
 
 #[test]
+fn unsafe_function_pointers_keep_their_qualifier_in_blanket_bounds() {
+    let declarations = r#"
+type UnsafeCallback = unsafe fn() -> u8;
+trait Dispatch<T> {}
+impl<F: FnOnce() -> u8> Dispatch<()> for F {}
+fn dispatch<F: Dispatch<()>>(_: F) {}
+fn safe() -> u8 { 1 }
+unsafe fn unchecked() -> u8 { 2 }
+fn invoke(f: UnsafeCallback) -> u8 { unsafe { f() } }
+"#;
+    let check = |body| {
+        let source = format!("{declarations}fn main() {{ {body} }}");
+        Session::new(Options { jobs: 1, ..Options::default() }).check(&source)
+    };
+    let diagnostics = check("dispatch(safe); let f: fn() -> u8 = safe; invoke(f); invoke(safe as UnsafeCallback);");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for body in ["dispatch(unchecked);", "let f: UnsafeCallback = unchecked; dispatch(f);"] {
+        let diagnostics = check(body);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("unsafe fn() -> u8") && d.msg.contains("E0277")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn callable_impl_inference_requires_the_future_bounds() {
+    let source = include_str!("acg/callable_impl_arguments.rs");
+    let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for body in [
+        "async fn zero() -> u16 { 7 }",
+        "async fn zero() -> u8 { let value = std::rc::Rc::new(7u8); async {}.await; *value }",
+    ] {
+        let invalid = source.replace("async fn zero() -> u8 { 7 }", body);
+        let call_line = invalid.lines().position(|line| line.contains("dispatch(zero")).unwrap() + 1;
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.line == call_line), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn calls_through_type_parameters_require_callable_bounds() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "fn invoke<F CALLABLE>(f: F) { f(); }\nfn main() { invoke(|| {}); }";
@@ -1313,6 +1353,30 @@ fn main() {
 "#;
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("`text` does not live long enough")), "{diagnostics:?}");
+}
+
+#[test]
+fn slice_observers_follow_multiple_deref_steps() {
+    let source = r#"use std::ops::Deref;
+use std::sync::Arc;
+struct Slice(Box<[u8]>);
+impl Deref for Slice {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+fn read(value: &Arc<Slice>) -> u8 {
+    assert_eq!(value.len(), 2);
+    assert!(!value.is_empty());
+    unsafe { *value.as_ptr() }
+}
+fn main() {
+    let value = Arc::new(Slice(Box::new([7, 9])));
+    assert_eq!(read(&value), 7);
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let errors = s.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -8021,6 +8085,44 @@ fn a_use_of_a_lowercase_enum_brings_only_the_variants_it_names_and_or_bindings_o
 }
 
 #[test]
+fn socket_addr_from_and_into_infer_tuple_fields() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(r#"
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+struct Host;
+impl Into<IpAddr> for Host {
+    fn into(self) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+    }
+}
+
+fn main() {
+    let v4: SocketAddr = ([127, 0, 0, 1], 80).into();
+    let v6: SocketAddr = ([0, 0, 0, 0, 0, 0, 0, 1], 443).into();
+    let bytes = [192, 0, 2, 1];
+    let local = SocketAddr::from((bytes, 8080));
+    let repeated: SocketAddr = ([0; 4], 8081).into();
+    let custom: SocketAddr = (Host, 9).into();
+    assert!(v4.is_ipv4() && v4.port() == 80);
+    assert!(v6.is_ipv6() && v6.port() == 443);
+    assert!(local.ip() == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)) && local.port() == 8080);
+    assert!(repeated.ip() == IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)) && repeated.port() == 8081);
+    assert!(custom.ip() == IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)) && custom.port() == 9);
+}
+    "#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    for argument in ["[0u8; 8]", "[0u16; 4]"] {
+        let source = format!(
+            "use std::net::SocketAddr; fn main() {{ let _ = SocketAddr::from(({argument}, 80u16)); }}"
+        );
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("Into<IpAddr>")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn vec_from_and_into_a_vec_by_std_s_from_impls() {
     let first = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
@@ -8297,6 +8399,29 @@ fn impl_in_generics_but_not_a_raw_identifier() {
     assert_eq!(first("fn f<T: Iterator<Item = impl Copy>>() {}\nfn main() {}\n"), None);
     assert_eq!(first("struct S<T: Iterator<Item = impl Copy>>(T);\nfn main() {}\n").as_deref(), Some("`impl Trait` is not allowed in generics"));
     assert_eq!(first("trait r#impl {}\nfn f<T: Iterator<Item: r#impl>>() {}\nfn main() {}\n"), None);
+}
+
+#[test]
+fn reference_coercion_in_assignment_preserves_the_source_type() {
+    let source = r#"trait Number { fn number(&self) -> u8; }
+struct Record { field: u8 }
+impl Number for Record { fn number(&self) -> u8 { self.field } }
+fn number(value: &Record) -> u8 {
+    let erased: &dyn Number;
+    erased = value;
+    let a = value.field;
+    let named: &dyn Number = value;
+    a + value.field + erased.number() + named.number()
+}
+fn main() { assert_eq!(number(&Record { field: 3 }), 12); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let errors = s.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let invalid = source.replace("impl Number for Record { fn number(&self) -> u8 { self.field } }", "");
+    let errors = s.check(&invalid);
+    assert!(errors.iter().any(|error| error.msg.contains("Number")), "{errors:?}");
 }
 
 /// `let _: Rc<dyn Tr> = ..` drops its annotation only for an Rc (an Arc for an Arc): another value is a mismatch, as
@@ -9876,6 +10001,30 @@ fn main() {}
     let errors = Session::new(Options::default()).check(source);
     assert_eq!(errors.len(), 3, "{errors:?}");
     assert!(errors.iter().all(|error| error.msg.contains("E0515")), "{errors:?}");
+}
+
+#[test]
+fn expected_future_output_resolves_a_pinned_argument() {
+    let source = r#"use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+struct Value<T>(T);
+impl<T> Future for Value<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<T> { Poll::Pending }
+}
+struct Reply;
+fn accepts<F: Future<Output = Result<Reply, ()>>>(_: F) {}
+fn error<T>(value: ()) -> Value<Result<T, ()>> { Value(Err(value)) }
+fn main() { accepts(Box::pin(error(()))); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let errors = s.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let mismatched = source.replace("Box::pin(error(()))", "Box::pin(error::<u8>(()))");
+    let errors = s.check(&mismatched);
+    assert!(errors.iter().any(|error| error.msg.contains("type mismatch resolving")), "{errors:?}");
 }
 
 #[test]

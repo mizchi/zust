@@ -3,6 +3,34 @@
 use zustc::{Options, Session};
 
 #[test]
+fn closure_drop_follows_captures_instead_of_result_types() {
+    let errors = check(r#"
+use std::sync::Arc;
+type Error = Arc<dyn std::error::Error + Send + Sync>;
+struct Data { items: Vec<u8> }
+fn update(data: &mut Data) -> Result<(), Error> {
+    data.items = data.items.iter().map(|item| Ok::<u8, Error>(*item)).collect::<Result<_, _>>()?;
+    Ok(())
+}
+fn main() {}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let errors = check(r#"
+struct Watch<'a>(&'a mut u8);
+impl Drop for Watch<'_> { fn drop(&mut self) { *self.0 += 1; } }
+fn main() {
+    let mut value = 1;
+    let watch = Watch(&mut value);
+    let _closure = move || { let _ = &watch; };
+    value = 3;
+    assert_eq!(value, 3);
+}
+"#);
+    assert!(errors.iter().any(|(_, message)| message.contains("cannot assign to `value` because it is borrowed")), "{errors:?}");
+}
+
+#[test]
 fn associated_type_alias_keeps_the_future_object_lifetime() {
     let source = r#"
 use std::convert::Infallible;
@@ -2478,6 +2506,28 @@ fn path_call_self_lifetimes() {
 /// (`impl<T> Fake for T`) is found for `()`, a reference to a number or `()`, and a reference to a `Box`: Self is the
 /// referent, and the reference is the receiver
 #[test]
+fn vtable_aggregate_arguments_do_not_borrow_an_owned_result() {
+    let source = r#"trait Output {}
+trait Factory {
+    fn make(&self, input: Option<&[u8]>) -> Box<dyn Output>;
+}
+fn update(factory: &dyn Factory, stored: &mut Box<dyn Output>) {
+    let bytes = [4u8];
+    *stored = factory.make(Some(&bytes));
+}
+fn main() {}
+"#;
+    errors_at(source, &[], "independent boxed output");
+    let borrowed = source.replace(
+        "fn make(&self, input: Option<&[u8]>) -> Box<dyn Output>;",
+        "fn make<'a>(&self, input: Option<&'a [u8]>) -> Box<dyn Output + 'a>;",
+    );
+    errors_at(&borrowed, &[(7, "does not live long enough")], "output borrows the input");
+    let static_input = source.replace("Option<&[u8]>", "Option<&'static [u8]>");
+    errors_at(&static_input, &[(7, "does not live long enough")], "input requires a static borrow");
+}
+
+#[test]
 fn dyn_receiver_loans_and_blanket_receivers() {
     let pre = "trait Fake { fn use_mut(&mut self) {} fn use_ref(&self) {} }\nimpl<T> Fake for T {}\ntrait Foo { fn borrowed(&self) -> &(); fn mut_borrowed(&mut self) -> &(); }\n";
     let at = |body: &str| check(&format!("{pre}{body}\nfn main() {{}}\n"));
@@ -2726,6 +2776,46 @@ fn move_closure_holds_what_its_value_captures_hold() {
     let d = check("fn main() {\n    let mut vec: Vec<i32> = Vec::new();\n    let _closure = move || {\n        vec.clear();\n        let mut iter = vec.iter();\n        move || iter.next()\n    };\n}\n");
     assert!(d.len() == 1 && d[0].0 == 6, "{d:?}");
     assert_eq!(check("fn f<'a>(s: &'a str) -> impl Fn() -> usize + 'a {\n    move || s.len()\n}\nfn main() {\n    let v = vec![1u32, 2];\n    let r = &v;\n    let g = move || r.len();\n    println!(\"{} {}\", f(\"ab\")(), g());\n}\n"), vec![]);
+}
+
+#[test]
+fn owned_clone_preserves_references_in_the_pointee() {
+    let source = r#"use std::ops::Deref;
+#[derive(Clone)]
+struct Chain<'a>(Vec<&'a [u8]>);
+struct Session<'a> { chain: Chain<'a> }
+impl<'a> Session<'a> {
+    fn chain(&self) -> &Chain<'a> { &self.chain }
+}
+struct Wrapper<T>(T);
+impl<T> Deref for Wrapper<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+fn save<'a>(session: Option<Wrapper<Session<'a>>>, target: &mut Option<Chain<'a>>) {
+    if let Some(session) = session {
+        *target = Some(session.chain().clone());
+    }
+}
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let local_reference = r#"#[derive(Clone)]
+struct Chain<'a>(Vec<&'a u8>);
+struct Session<'a> { chain: Chain<'a> }
+impl<'a> Session<'a> {
+    fn chain(&self) -> &Chain<'a> { &self.chain }
+}
+fn save<'a>(target: &mut Option<Chain<'a>>) {
+    let local = 5;
+    let session = Session { chain: Chain(vec![&local]) };
+    *target = Some(session.chain().clone());
+}
+fn main() {}
+"#;
+    errors_at(local_reference, &[(9, "`local` does not live long enough")], "borrow held by the cloned value");
 }
 
 /// `(&x).clone()` with x: T and no `Clone` bound is the reference's copy: it borrows x (borrowck/
@@ -13563,4 +13653,64 @@ fn main() {}
         let errors = check(source);
         assert!(errors.iter().any(|(_, msg)| msg.contains(expected)), "{errors:?}");
     }
+}
+
+#[test]
+fn a_closure_can_return_a_static_method_result_from_a_local_receiver() {
+    let source = r#"
+use std::ops::Deref;
+struct Value(u8);
+static VALUE: Value = Value(1);
+struct Session(Value);
+impl Session {
+    fn value(&self) -> &'static Value { &VALUE }
+    fn local(&self) -> &Value { &self.0 }
+}
+struct Wrapped<T>(T);
+impl<T> Deref for Wrapped<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+fn direct() -> Option<&'static Value> {
+    let session = Session(Value(2));
+    Some(()).map(|()| session.value())
+}
+fn through_deref() -> Option<(&'static Value, u8)> {
+    let session = Wrapped(Session(Value(2)));
+    Some(3).map(|entry| (session.value(), entry))
+}
+fn through_reference() -> Option<(&'static Value, u8)> {
+    let state = Session(Value(2));
+    let session = Wrapped(&state);
+    Some(3).map(|entry| (session.value(), entry))
+}
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let borrowed = source.replace("session.value()", "session.local()");
+    let errors = check(&borrowed);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(errors.iter().all(|(_, message)| message.contains("borrows `session`") || message.contains("`state` does not live long enough")), "{errors:?}");
+
+    let errors = check(r#"
+use std::ops::Deref;
+struct Session(u8);
+static VALUE: u8 = 1;
+impl Session { fn value(&self) -> &'static u8 { &VALUE } }
+struct Wrapped(Session);
+impl Deref for Wrapped {
+    type Target = Session;
+    fn deref(&self) -> &Session { &self.0 }
+}
+impl Wrapped { fn value(&self) -> &u8 { &self.0.0 } }
+fn local() -> Option<&'static u8> {
+    let session = Wrapped(Session(2));
+    Some(()).map(|()| session.value())
+}
+fn main() {}
+"#);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("borrows `session`"), "{errors:?}");
 }

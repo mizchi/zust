@@ -2910,7 +2910,7 @@ impl Cx<'_> {
                             self.requested.push(iid);
                             let fr = self.fref(iid, &sig);
                             let v = self.b.ins().func_addr(PTR, fr);
-                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }));
+                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
                             self.same(SP, t, to)?;
                             return Ok((Some(v), t));
                         }
@@ -3127,6 +3127,7 @@ impl Cx<'_> {
                         return err(SP, format!("cannot cast thin pointer `{}` to wide pointer `{}` (E0607)", self.prog.tn(from), self.prog.tn(to)));
                     }
                     (Ty::Ptr(..), Ty::Ptr(..)) => return Ok((v, to)),
+                    (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected) => return Ok((v, to)),
                     // (a fn pointer as a raw pointer: the same address)
                     (Ty::Fn(_), Ty::Ptr(..)) => return Ok((v, to)),
                     (Ty::Ptr(..), t) if matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {
@@ -5054,7 +5055,7 @@ impl Cx<'_> {
             self.requested.push(iid);
             let fr = self.fref(iid, &sig);
             let v = self.b.ins().func_addr(PTR, fr);
-            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }));
+            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
@@ -5134,17 +5135,23 @@ impl Cx<'_> {
                                 self.callable_param_independent_inputs_of(callee, *n).contains(i)
                             }))
                         {
-                            self.bk_confine_context(c as *const Expr as usize, Some(ln), local, sid);
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
                         }
                         // (the `Context` those polls are given, `poll(&mut cx)`: a poll result holds nothing of it)
                         if fs.is_empty() && matches!(lt, Ty::Struct(s) if self.std_struct_name(s) == "Context")
                             && crate::ast_closure::poll_context_uses_only(c, &name) && self.polls_keep_context_apart()
                         {
-                            self.bk_confine_context(c as *const Expr as usize, Some(ln), local, sid);
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
+                        if refs && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| {
+                            matches!(mode, crate::ast_closure::CaptureBorrow::Receiver) && self.bk_short_shared_receiver(call, lt)
+                        }) {
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
                         // Before edition 2021 the whole reference is captured even when
                         // the closure only copies scalar fields through it.
                         if self.edition() < 2021 && fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable
@@ -5216,7 +5223,7 @@ impl Cx<'_> {
                                 self.callable_param_independent_inputs_of(callee, *n).contains(i)
                             }))
                         {
-                            self.bk_confine_context(c as *const Expr as usize, None, local, sid);
+                            self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
                         }
                     }
                 }
@@ -6237,7 +6244,7 @@ impl Cx<'_> {
             let apart = declaration.is_some_and(|id| {
                 let sig = &self.prog.sigs[id as usize];
                 let param = sig.params[index + 1];
-                matches!(param, Ty::Ref(..)) && !self.bk_ret_from(id, index + 1)
+                !self.bk_ret_from(id, index + 1)
                     && self.elided_argument_apart(id, sig, index + 1, param)
             });
             if apart {
@@ -7225,6 +7232,7 @@ impl Cx<'_> {
         let mut fn_items: Vec<u32> = vec![];
         let mut members = 0;
         let mut any_closure = false;
+        let mut is_unsafe = false;
         let mut agree = |sig: &mut Option<(Vec<Ty>, Ty)>, s: (Vec<Ty>, Ty)| -> bool {
             if s.0.iter().chain([&s.1]).any(|&x| self.prog.has_param(x)) {
                 return false;
@@ -7298,6 +7306,7 @@ impl Cx<'_> {
                             any_closure = true;
                         }
                         Ty::Fn(f) => {
+                            is_unsafe |= f.is_unsafe;
                             if !agree(&mut sig, (f.params.clone(), f.ret)) {
                                 return None;
                             }
@@ -7313,12 +7322,14 @@ impl Cx<'_> {
                             let fs = &self.prog.sigs[fid as usize];
                             kinds.push(Some(Ty::Param(crate::program::HOLE)));
                             fn_items.push(fid);
+                            is_unsafe |= self.prog.pointer_is_unsafe_in(fs, self.root);
                             (fs.params.clone(), fs.ret)
                         }
                         Some(_) => return None,
                         None => match self.peek(c)? {
                             Ty::Fn(f) => {
                                 kinds.push(Some(Ty::Fn(f)));
+                                is_unsafe |= f.is_unsafe;
                                 (f.params.clone(), f.ret)
                             }
                             _ => return None,
@@ -7354,7 +7365,7 @@ impl Cx<'_> {
         if !any_closure && !kinds.iter().any(|k| matches!(k, Some(Ty::Param(_)))) {
             return None;
         }
-        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret })))
+        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe, params, ret })))
     }
 
     /// If t is a closure type (a struct instance), its argument and return types

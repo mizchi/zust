@@ -496,7 +496,8 @@ impl Cx<'_> {
         if method != "clone" || !margs.is_empty() {
             return Ok(None);
         }
-        if let Some(pt) = self.peek(receiver) {
+        let receiver_ty = self.peek(receiver);
+        if let Some(pt) = receiver_ty {
             if self.explicit_trait.is_none() && self.prog.struct_index.contains_key("ManuallyDrop") {
                 let declared = self.gen_ty(receiver, 0).map(|ty| (self.root, ty));
                 if let Some(want) = self.prog.manually_drop_ref_clone(pt, declared) {
@@ -616,13 +617,31 @@ impl Cx<'_> {
             }
         }
         // (the clone of `&str` / `&[T]` is a copy of the reference)
-        let (v, vt) = self.operand(receiver, None, true)?;
+        let track_sources = self.bk_on() && matches!(receiver_ty,
+            Some(Ty::Ref(_, inner)) if self.bk_ty(*inner) == (false, true));
+        if track_sources {
+            self.bk_frame();
+        }
+        let operand = self.operand(receiver, None, true);
+        let sources = if track_sources { self.bk_frame_end_quiet() } else { vec![] };
+        let (v, vt) = operand?;
         let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)
         if let Ty::Struct(sid) = t {
             if let Some(id) = self.prog.method(sid, "clone") {
+                for source in sources {
+                    self.bk.src(source);
+                }
                 return self.call_fn(id, Some((a, Ty::Ref(false, intern(t)))), &[], None, None, SP).map(Some);
+            }
+        }
+        if matches!(vt, Ty::Ref(_, inner) if *inner == t) {
+            // Carry the pointee's existing references into the cloned value.
+            self.bk_copy_out(&sources, t);
+        } else {
+            for source in sources {
+                self.bk.src(source);
             }
         }
         if !self.needs_drop(t) {

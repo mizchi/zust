@@ -2077,6 +2077,14 @@ impl Cx<'_> {
         let mut result_ty: Option<Ty> = None;
         let mut param: Option<Value> = None;
         // (the `&str` / `&[T]` both branches are coerced to, as for a match's arms)
+        let expected = if self.ann_init == 0 && matches!(expected, Some(Ty::Fn(pointer)) if pointer.is_unsafe)
+            && let Some(Stmt::Expr(then, false)) = then_branch.stmts.last()
+            && let Some(otherwise) = else_branch.as_deref()
+        {
+            self.closures_lub(&[then, super::borrowck::value_tail(otherwise)]).or(expected)
+        } else {
+            expected
+        };
         let expected = expected.or_else(|| else_branch.as_ref().and_then(|_| self.branch_common(e)));
 
         self.b.switch_to_block(then_blk);
@@ -2150,6 +2158,10 @@ impl Cx<'_> {
             (Some(Ty::Ptr(rm, ri)), Ty::Ptr(m, i)) if ri == i && rm != m => {
                 *result_ty = Some(Ty::Ptr(false, ri));
                 Ty::Ptr(false, i)
+            }
+            (Some(Ty::Fn(previous)), Ty::Fn(current)) if previous.coerces_to(current) => {
+                *result_ty = Some(t);
+                t
             }
             _ => t,
         };

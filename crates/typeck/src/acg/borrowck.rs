@@ -3754,6 +3754,11 @@ impl Cx<'_> {
                 let base = prog.base_of(sid);
                 let sd = &prog.structs[sid as usize];
                 let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
+                if prog.closure_of_struct.contains_key(&base) {
+                    // Dropping a closure drops its captures. The types of its
+                    // inputs and return value are also in args, without storage.
+                    return sd.fields.iter().any(|field| self.dropck(field.1, depth + 1));
+                }
                 // (a guard of the prelude (`c.borrow()`'s `Ref`, a `MutexGuard`): its `Drop` releases what it borrows, so
                 // that must still be there, as std's guards (no `#[may_dangle]`))
                 if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "StrDrain") {
@@ -3768,7 +3773,7 @@ impl Cx<'_> {
                     return sd.args.iter().any(|&a| self.dropck(a, depth + 1))
                         && (sd.fields.iter().any(|f| self.dropck(f.1, depth + 1)) || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.dropck(f.1, depth + 1))));
                 }
-                if prelude || prog.closure_of_struct.contains_key(&base) {
+                if prelude {
                     return sd.args.iter().any(|&a| self.dropck(a, depth + 1));
                 }
                 // (a `Drop` of a type that holds no reference sees no loan: `Token` in `(Cell<Option<&i32>>, Token)`,
@@ -4128,13 +4133,13 @@ impl Cx<'_> {
         !self.bk.confined.is_empty() || !self.bk.confined_pin.is_empty()
     }
 
-    /// A closure (instance sid) that uses the `Context` it captures by the loan ln only as the argument of the polls
-    /// of pinned futures (ast_closure::poll_context_uses_only): a poll result holds nothing the context holds
-    pub(crate) fn bk_confine_context(&mut self, c: usize, ln: Option<u32>, context: u32, sid: u32) {
+    /// A closure (instance sid) uses a capture without keeping any of its loans in the result.
+    /// The closure itself still holds its capture and the loans it needs to run.
+    pub(crate) fn bk_confine_capture(&mut self, c: usize, ln: Option<u32>, local: u32, sid: u32) {
         if let Some(ln) = ln {
             self.bk.confined.insert(ln, sid);
         }
-        self.bk_confine_held(c, context, None);
+        self.bk_confine_held(c, local, None);
     }
 
     /// The closure's sources hold what the captured local holds (bk_capture): through a local of this closure's own,
@@ -5211,7 +5216,8 @@ impl Cx<'_> {
         })
     }
 
-    /// A shared receiver borrow is confined to a call with no other arguments and a result without references.
+    /// A shared receiver borrow is confined to a call with no other arguments when its
+    /// result has no regions, or every region of its result is explicitly static.
     pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty) -> bool {
         // (a scalar's method with no arguments whose result holds no reference (`offset.into()`, `n.to_be()`): it
         // has nowhere to keep a borrow of the scalar; object's `names(..).map(|name| Sym { name, off: offset.into() })`)
@@ -5233,17 +5239,49 @@ impl Cx<'_> {
         {
             return true;
         }
-        let Some(id) = self.prog.self_method_of(sid, name) else { return false };
+        let Some((receiver, id)) = self.bk_short_receiver_method(sid, name) else { return false };
         let sig = &self.prog.sigs[id as usize];
         !sig.is_generic() && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none()
             && sig.trait_of.is_none() && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
             && matches!(sig.params.as_slice(), [Ty::Ref(false, inner)] if **inner == receiver)
             && sig.ret_from & crate::types::OPAQUE_FROM == 0
-            && !has_refs(self.prog, sig.ret, 0)
             && sig.regions.as_deref().map_or_else(
-                || !has_refs(self.prog, receiver, 0),
-                |regions| regions.slots.first().and_then(|codes| codes.first()) == Some(&crate::types::R_ELIDED),
+                || !has_refs(self.prog, sig.ret, 0) && !has_refs(self.prog, receiver, 0),
+                |regions| {
+                    regions.slots.first().and_then(|codes| codes.first()) == Some(&crate::types::R_ELIDED)
+                        && (!has_refs(self.prog, sig.ret, 0) || regions.slots.last().is_some_and(|codes| {
+                            let written = codes.iter().copied().filter(|&code| code != crate::types::R_ELIDED_ADT);
+                            // An omitted ADT argument may stand for zero or more regions.
+                            // All actual slots must be accounted for by explicit static ones.
+                            regions.slots.len() == 2 && regions.ret_proj.is_empty()
+                                && written.clone().all(|code| code == crate::types::R_STATIC)
+                                && super::regionck::count(self.prog, sig.ret, 0).is_some_and(|count| count != 0 && count == written.count())
+                        }))
+                },
             )
+    }
+
+    /// Follow a known Deref impl only when the current step has no method candidate.
+    fn bk_short_receiver_method(&self, mut sid: u32, name: &str) -> Option<(Ty, u32)> {
+        for _ in 0..8 {
+            let receiver = Ty::Struct(sid);
+            if let Some(id) = self.prog.self_method_of(sid, name) {
+                return Some((receiver, id));
+            }
+            if !self.prog.has_deref(sid) || self.prog.method(sid, name).is_some() || self.prog.blanket_method(name).is_some()
+                || self.prog.ref_dispatch.contains_key(name) || !self.prog.ref_impl_defaults(name).is_empty()
+                || self.prog.user_traits.contains("Deref")
+            {
+                return None;
+            }
+            let deref = self.prog.trait_fn_for("Deref", "deref", receiver)?;
+            if self.prog.method(sid, "deref") != Some(deref) {
+                return None;
+            }
+            let Ty::Struct(target) = self.strip_refs(self.deref_target(sid)?) else { return None };
+            sid = target;
+        }
+        None
     }
 
     /// Whether no argument of the method call `recv.m(..)` can be given the borrow of its receiver: the method its
