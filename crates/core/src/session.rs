@@ -4273,8 +4273,18 @@ impl Session {
                         let h = h.as_str();
                         let open = format!("{sup}<");
                         let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                        // (the depth of `<` at a place: one nested in another bound's arguments, `PartialEq<u16>` in
+                        // `PartialEq<Box<dyn PartialEq<u16>>>`, is not a supertrait. An `->` closes nothing)
+                        let nested = |at: usize| {
+                            let b = h.as_bytes();
+                            (0..at).fold(0i32, |d, k| match b[k] {
+                                b'<' => d + 1,
+                                b'>' if k == 0 || b[k - 1] != b'-' => d - 1,
+                                _ => d,
+                            }) != 0
+                        };
                         for (at, _) in h.match_indices(&open) {
-                            if word(h[..at].chars().next_back()) {
+                            if word(h[..at].chars().next_back()) || nested(at) {
                                 continue;
                             }
                             let i = at + open.len();

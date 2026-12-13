@@ -22811,14 +22811,36 @@ impl Program {
                 let mut given = written.iter().filter(|(n, _)| n == x || n.rsplit("::").next() == Some(tail)).map(|(_, a)| a);
                 let first = given.next().cloned();
                 // (a deeper trait written twice with two sets of arguments, `trait Root: Mid<u8> + Mid<i32>` with
-                // `trait Mid<T>: PartialEq<T>`: not told here either)
+                // `trait Mid<T>: PartialEq<T>`: not told here either. One that does not lead to dn is passed over:
+                // `trait Mid<T> {}` beside `trait Cmp: PartialEq<u8>` in `trait Root: Mid<u8> + Mid<i32> + Cmp`)
                 if given.any(|a| Some(a) != first.as_ref()) {
-                    return None;
+                    if self.trait_leads_to(x, dn) {
+                        return None;
+                    }
+                    continue;
                 }
                 todo.push((x.as_str(), first.unwrap_or_default()));
             }
         }
         None
+    }
+
+    /// Whether trait tr names dn among its supertraits, or among theirs (super_written's walk, without arguments)
+    fn trait_leads_to(&self, tr: &str, dn: &str) -> bool {
+        let head = |s: &str| s.split('<').next().is_some_and(|h| h.trim().rsplit("::").next() == Some(dn));
+        let mut todo = vec![tr];
+        let mut seen = Vec::<&str>::new();
+        while let Some(t) = todo.pop() {
+            if seen.contains(&t) || seen.len() > 16 {
+                continue;
+            }
+            seen.push(t);
+            if self.trait_super_args.get(t).is_some_and(|(_, sups)| sups.iter().any(|s| head(s))) {
+                return true;
+            }
+            todo.extend(self.trait_supers.get(t).into_iter().flatten().filter(|x| !x.starts_with('#')).map(String::as_str));
+        }
+        false
     }
 
     /// The type arguments of the supertrait dn of trait tr given args (written as text, by place of tr's type
