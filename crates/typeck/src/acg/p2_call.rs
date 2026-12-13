@@ -276,8 +276,11 @@ impl Cx<'_> {
             self.peek_m = e as *const Expr as usize;
         }
         self.bk.last_call = None;
+        // (not where a path named the trait whose method it is, `Ext::unwrap(r)` of `impl Ext for Result<(), X>`: that
+        // trait's method, not std's)
         if let Expr::MethodCall(recv, name, _, args, sp) = e
             && matches!(name.as_str(), "unwrap" | "expect" | "unwrap_err" | "expect_err" | "unwrap_or_default")
+            && !self.explicit_traits.contains_key(&(e as *const Expr as usize))
             && let Some(m) = self.unwrap_bound(recv, name, args.len())
         {
             return Err(self.at(sp.at, m));

@@ -21899,6 +21899,21 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             return None;
         }
         let t = prog.resolve_g(&crate::ast_types::tysyn(q, None).ok()?, &[]).ok()?;
+        // (an impl of the comparison with trait arguments, `impl<T> PartialEq<T> for X`, is not in the table under
+        // the trait's bare name but among the comparison impls' methods: one for t whose right side is t, or any)
+        let compares = |t: Ty| {
+            let ids = match name {
+                "PartialEq" => &prog.peq,
+                "PartialOrd" => &prog.pord,
+                _ => return false,
+            };
+            ids.iter().any(|&id| {
+                let sig = &prog.sigs[id as usize];
+                let [Ty::Ref(_, left), Ty::Ref(_, right)] = sig.params.as_slice() else { return false };
+                let mut sol = vec![None; sig.generics.len()];
+                prog.match_ty_exact(**left, t, &mut sol) && (matches!(**right, Ty::Param(_)) || prog.match_ty_exact(**right, t, &mut sol))
+            })
+        };
         let lacks = |t: Ty| match t {
             Ty::Struct(sid) => {
                 let sd = &prog.structs[sid as usize];
@@ -21906,11 +21921,13 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 sd.placeholder.is_none() && !prog.is_tuple(b) && !prog.has_param(t)
                     && prog.struct_item.get(b as usize).is_some_and(|&i| i < prog.prelude_from)
                     && !prog.impls.contains(&(b, name.to_string()))
+                    && !compares(t)
             }
             _ => false,
         };
         let unmet = match t {
-            // (`[T; 0]` is Default whatever T is)
+            // (`[T; 0]` is Default whatever T is; past 32, no `[T; N]` is, whatever T is: std's impls stop there)
+            Ty::Array(_, n) if name == "Default" && n > 32 => true,
             Ty::Array(e, n) => lacks(*e) && !(name == "Default" && n == 0),
             t => lacks(t),
         };
@@ -25594,7 +25611,13 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     bad = Some((vi, fi, message));
                     break 'fields;
                 }
-                if symbolic {
+                // (std's ranges are not ordered whatever their argument: a `Range<T>` field of the derive's parameter
+                // is checked as a field of known type is)
+                let std_range = matches!(*ft, Ty::Struct(s) if prog.structs[s as usize].base.is_some_and(|b| {
+                    prog.struct_item.get(b as usize).is_some_and(|&item| item >= prog.prelude_from)
+                        && is_std_range(crate::prelude::unrenamed(&prog.structs[b as usize].name))
+                }));
+                if symbolic && !std_range {
                     // (a field of an instance of a generic type of the program's with the derive's parameters, `I<T>`:
                     // the derive's impl has `T: Clone` and the declared bounds of T, which an impl of I must meet)
                     if !has_where
@@ -25613,6 +25636,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     if let Some(n) = float.map(str::to_string).or_else(|| {
                         field.map(|field| {
                             let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { field };
+                            // (a range of the derive's parameter by its name, `std::ops::Range<T>`)
+                            if symbolic {
+                                return crate::traits::display_ty(prog, prog.subst(ty, &derive_placeholders(prog, sid)));
+                            }
                             prog.tn(ty).replace("__u_", "")
                         })
                     }) {
