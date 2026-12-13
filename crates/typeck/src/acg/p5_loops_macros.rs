@@ -1085,11 +1085,21 @@ impl Cx<'_> {
             // (the iterator holds what the iterable expression borrows: `for x in &mut xs { xs.push(1) }`)
             self.bk_frame();
             let previous = borrowed_iter.filter(|_| !has_next).map(|id| self.keep_overload.replace(Some(id)));
+            let zip_expr = strip_paren(src_e);
+            let zip = self.bk_on()
+                && matches!(zip_expr, Expr::MethodCall(_, method, _, _, _) if method == "zip")
+                && matches!(&**fpat, Pat::Tuple(parts) if parts.iter().all(|part|
+                    matches!(part, Pat::Ident(false, _, _, None) | Pat::Wild | Pat::Rest)));
+            let saved_zip = zip.then(|| self.bk.zip_for_sources.replace((zip_expr as *const Expr as usize, None)));
             let r = self.expr(src_e, None);
+            let zip_sources = saved_zip.and_then(|saved| std::mem::replace(&mut self.bk.zip_for_sources, saved))
+                .and_then(|(_, sources)| sources);
             if let Some(previous) = previous {
                 self.keep_overload.set(previous);
             }
             let srcs = self.bk_frame_end();
+            // Keep the full iterator holder. Only the two bindings of a Zip item get narrower sources.
+            let zip_sources = zip_sources.filter(|fields| srcs.iter().all(|src| fields.iter().any(|field| field.contains(src))));
             let (v, t) = r?;
             if t == Ty::Never {
                 self.pop_scope();
@@ -1113,7 +1123,7 @@ impl Cx<'_> {
                 self.explicit_traits.insert(call as *const Expr as usize, "Iterator".to_string());
             }
             let pat = Pat::TupleStruct(path_of("Some"), vec![(**fpat).clone()]);
-            let r = self.while_let_parts(&pat, call, fbody, "for");
+            let r = self.while_let_parts(&pat, call, fbody, "for", zip_sources);
             self.pop_scope();
             r?;
             return Ok((None, Ty::Unit));
