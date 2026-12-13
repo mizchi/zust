@@ -17,20 +17,20 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-13 13:57 UTC on `98f5427`: 266 of 273 crates build (97.9% of their downloads); 38 errors in 9 packages.
+Survey of 2026-12-13 14:32 UTC on `7bddbba`: 266 of 273 crates build (97.9% of their downloads); 36 errors in 8 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | unsupported impl self type | none yet | 0.2% | 1 |
+| 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.2% | 1 |
 | 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 0 |
 | 3 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.2% | 0 |
-| 4 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.2% | 0 |
-| 5 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 0 |
-| 6 | `…` does not live long enough (stored where it outlives the function) | none yet | 0.2% | 0 |
-| 7 | cannot assign to `…` because it is borrowed (at N:N) | none yet | 0.2% | 0 |
-| 8 | cannot return value referencing local variable `…` (E0515) | none yet | 0.2% | 0 |
-| 9 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 0 |
-| 10 | cannot infer the type of this closure parameter; add a type annotation | none yet | 0.1% | 0 |
+| 4 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 0 |
+| 5 | `…` does not live long enough (stored where it outlives the function) | none yet | 0.2% | 0 |
+| 6 | cannot assign to `…` because it is borrowed (at N:N) | none yet | 0.2% | 0 |
+| 7 | cannot return value referencing local variable `…` (E0515) | none yet | 0.2% | 0 |
+| 8 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 0 |
+| 9 | cannot infer the type of this closure parameter; add a type annotation | none yet | 0.1% | 0 |
+| 10 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
 | 11 | passing this struct by value to an extern fn is not supported (only C structs of… | none yet | 0.1% | 0 |
 | 12 | type `…` has no fields | none yet | 0.1% | 0 |
 
@@ -38,14 +38,14 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
+| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 1 | mismatched types (to sort by cause) |
-| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 1 | E0277: std impls the prelude lacks, found as a bound |
+| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.0% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.0% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
-| T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.0% | 1 | parser: syntax zustc does not parse |
 
-No issue yet, the next to file: unsupported impl self type (0.2%); `…` does not live long enough (dropped while still borrowed) (0.2%); `…` does not live long enough (stored where it outlives the … (0.2%); cannot assign to `…` because it is borrowed (at N:N) (0.2%); cannot return value referencing local variable `…` (E0515) (0.2%).
+No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.2%); `…` does not live long enough (stored where it outlives the … (0.2%); cannot assign to `…` because it is borrowed (at N:N) (0.2%); cannot return value referencing local variable `…` (E0515) (0.2%); cannot use `…` because it was mutably borrowed (at N:N) (0.2%).
 
 <!-- /crate-priorities -->
 
