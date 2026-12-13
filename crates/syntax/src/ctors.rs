@@ -412,6 +412,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             k += 1;
             continue;
         }
+        // A reference or pointer can parenthesize its referent inside a field type.
+        let call_argument = is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0
+            && !matches!(tok(p - 1), b"for" | b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce" | b"mut" | b"const")
+            && toks[p - 1].1.checked_sub(1).is_none_or(|at| s[at] != b'\'');
         // Resolve `Self::Variant` and the bare tuple struct constructor `Self` against their enclosing impl.
         let self_variant = ty == "Self";
         let self_struct = ty.is_empty() && name == "Self";
@@ -424,8 +428,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             continue;
         }
         let (ty, name) = if self_variant || self_struct {
-            let arg = is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce");
-            if self_struct && !arg {
+            if self_struct && !call_argument {
                 k += 1;
                 continue;
             }
@@ -450,7 +453,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 .find(|a| a.0.is_empty() && a.1 == *name)
                 // (or the value of a `let` / `const` / assignment: `let f: fn(isize) -> Foo = Foo;`, not `type A = Foo;`)
                 // Type positions include fn pointers, Fn bounds, and the tuple type in `impl Trait for (Foo,)`.
-                .filter(|_| (is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"for" | b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
+                .filter(|_| call_argument
                     || (eq && is_sym(last + 1, b';') && !alias_value(p) && !(p >= 1 && is_sym(p - 1, b'>')))
                     || field)
                 .map(|a| a.2)
@@ -473,10 +476,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                             let path = head.trim_start().strip_prefix("use ").unwrap_or("");
                             !path.is_empty() && !path.contains("num") && !path.contains("cmp")
                         })
-                        && is_sym(p, b'(')
-                        && p >= 1
-                        && toks[p - 1].0 == 0
-                        && !matches!(tok(p - 1), b"for" | b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
+                        && call_argument)
                     .then_some(1)
                 }),
             (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2).or_else(|| {
@@ -639,6 +639,13 @@ fn primitive_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], mut name: &'a s
 #[cfg(test)]
 mod tests {
     use super::rewrite_ctor_values;
+
+    #[test]
+    fn parenthesized_field_types_stay_types() {
+        let source = "struct Value(u8); struct Projection<'a> { field: ({ &'a mut (Value) }), raw: *const (Value), shared: &'a (Value) } fn f() { consume(Value); }";
+        let expected = source.replace("consume(Value)", "consume(|__c0| Value(__c0))");
+        assert_eq!(rewrite_ctor_values(source, false), Some(expected));
+    }
 
     #[test]
     fn constructor_values_do_not_rewrite_declaration_headers() {
