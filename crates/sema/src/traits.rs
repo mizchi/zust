@@ -2095,57 +2095,8 @@ impl TraitDb {
     /// Recover the arguments of a nominal self type from a trait goal with known arguments.
     #[cold]
     pub fn infer_nominal_bound_subject(&self, p: &Program, base: u32, name: &str, args: &[Ty]) -> Option<Ty> {
-        if args.iter().any(|&ty| !ground(p, ty, 0) || p.names_placeholder(ty, 0)) {
-            return None;
-        }
-        let clauses = self.clauses.get(name)?;
-        let (linear, nominal, open) = if clauses.len() > INDEX_IMPLS_AFTER
-            && let Some(index) = self.nominal_impl_indexes(p).get(name)
-        {
-            (&[][..], index.by_base.get(&base).map_or(&[][..], Vec::as_slice), index.open.as_slice())
-        } else {
-            (clauses.as_slice(), &[][..], &[][..])
-        };
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
-        let mut found = None;
-        for clause in linear.iter().chain(merge_sorted(nominal, open).map(|index| &clauses[index])) {
-            if let Some(head) = clause.self_ty.and_then(|ty| head(p, ty)) && head != Head::Struct(base) {
-                continue;
-            }
-            let written = clause.args.as_deref()?;
-            // (an impl that leaves defaulted trait arguments out, `impl Tr<u32> for S` of
-            // `trait Tr<A, B = u8>`, is compared with them filled in)
-            let defaulted = clause.self_ty.and_then(|subject| cx.defaulted_impl_args(name, subject, written, args.len()));
-            let arguments = defaulted.as_deref().unwrap_or(written);
-            if args.len() != arguments.len() {
-                return None;
-            }
-            let mut substitutions = vec![None; clause.n];
-            if !arguments.iter().zip(args).all(|(&formal, &actual)| mtch(p, formal, actual, &mut substitutions, false, 0)) {
-                continue;
-            }
-            if !clause.exact || !clause.where_ok {
-                return None;
-            }
-            let subject = cx.isubst(clause.self_ty?, &substitutions, 0)?;
-            let Ty::Struct(id) = subject else { continue };
-            if p.base_of(id) != base {
-                continue;
-            }
-            if !ground(p, subject, 0) || p.structs[id as usize].base.is_none() {
-                return None;
-            }
-            match cx.body(FUEL, clause, &substitutions) {
-                Ans::No => continue,
-                Ans::Overflow => return None,
-                Ans::Yes => {}
-            }
-            if found.is_some_and(|ty| ty != subject) {
-                return None;
-            }
-            found = Some(subject);
-        }
-        found
+        cx.infer_nominal_bound_subject(base, name, args, 8)
     }
 
     pub fn holds_in(&self, p: &Program, t: Ty, b: &str, gn: &[&str], inst: &[Ty]) -> Ans {
@@ -3010,6 +2961,75 @@ impl BindingOwner<'_> {
 }
 
 impl Cx<'_> {
+    fn infer_nominal_bound_subject(&mut self, base: u32, name: &str, args: &[Ty], depth: u32) -> Option<Ty> {
+        let p = self.p;
+        if depth == 0 || self.steps >= 128 || args.iter().any(|&ty| !ground(p, ty, 0) || p.names_placeholder(ty, 0)) {
+            return None;
+        }
+        self.steps += 1;
+        let clauses = self.db.clauses.get(name)?;
+        let (linear, nominal, open) = if clauses.len() > INDEX_IMPLS_AFTER
+            && let Some(index) = self.db.nominal_impl_indexes(p).get(name)
+        {
+            (&[][..], index.by_base.get(&base).map_or(&[][..], Vec::as_slice), index.open.as_slice())
+        } else {
+            (clauses.as_slice(), &[][..], &[][..])
+        };
+        let mut found = None;
+        for clause in linear.iter().chain(merge_sorted(nominal, open).map(|index| &clauses[index])) {
+            if let Some(head) = clause.self_ty.and_then(|ty| head(p, ty)) && head != Head::Struct(base) {
+                continue;
+            }
+            let written = clause.args.as_deref()?;
+            // (an impl that leaves defaulted trait arguments out, `impl Tr<u32> for S` of
+            // `trait Tr<A, B = u8>`, is compared with them filled in)
+            let defaulted = clause.self_ty.and_then(|subject| self.defaulted_impl_args(name, subject, written, args.len()));
+            let arguments = defaulted.as_deref().unwrap_or(written);
+            if args.len() != arguments.len() {
+                return None;
+            }
+            let mut substitutions = vec![None; clause.n];
+            if !arguments.iter().zip(args).all(|(&formal, &actual)| mtch(p, formal, actual, &mut substitutions, false, 0)) {
+                continue;
+            }
+            if !clause.exact || !clause.where_ok {
+                return None;
+            }
+            let this = clause.self_ty?;
+            if let Ty::Param(param) = this
+                && substitutions.get(param as usize).is_some_and(Option::is_none)
+            {
+                let mut predicates = clause.body.iter().filter(|pred| {
+                    pred.ty == this && pred.hr.is_none() && !pred.raw.contains('\'')
+                        && pred.eqs_read && pred.eqs.is_empty() && self.db.user.contains(&pred.tr)
+                });
+                // An exact forwarding predicate can pick the instance of the same nominal receiver.
+                // Confirm the whole clause after binding it, including any remaining predicates.
+                let (Some(pred), None) = (predicates.next(), predicates.next()) else { return None };
+                let args = pred.args.as_ref()?.iter().map(|&ty| self.isubst(ty, &substitutions, 0)).collect::<Option<Vec<_>>>()?;
+                substitutions[param as usize] = Some(self.infer_nominal_bound_subject(base, &pred.tr, &args, depth - 1)?);
+            }
+            let subject = self.isubst(this, &substitutions, 0)?;
+            let Ty::Struct(id) = subject else { continue };
+            if p.base_of(id) != base {
+                continue;
+            }
+            if !ground(p, subject, 0) || p.structs[id as usize].base.is_none() {
+                return None;
+            }
+            match self.body(FUEL, clause, &substitutions) {
+                Ans::No => continue,
+                Ans::Overflow => return None,
+                Ans::Yes => {}
+            }
+            if found.is_some_and(|ty| ty != subject) {
+                return None;
+            }
+            found = Some(subject);
+        }
+        found
+    }
+
     /// A concrete closure's signature determines arguments of a forwarded
     /// callable impl. Prove the impl's other predicates with those arguments.
     /// Capture checks stay conservative because inference does not lower the body.
@@ -3216,6 +3236,12 @@ impl Cx<'_> {
             return Ans::Yes;
         }
         if borrow_query.is_none() && !self.db.user.contains(tr) {
+            if self.strict && matches!(tr, "From" | "Into") && let Some([other]) = args {
+                let (source, target) = if tr == "Into" { (t, *other) } else { (*other, t) };
+                if !self.db.user.contains("From") && self.standard_from(fuel - 1, source, target) {
+                    return Ans::Yes;
+                }
+            }
             if let Some(bs) = self.rigid_bounds(t) {
                 // (an impl's parameter: a std trait only by its bounds)
                 let iterator_trait = iterator_supertraits(tr).is_some();
@@ -4100,6 +4126,36 @@ impl Cx<'_> {
             })
     }
 
+    /// Standard `Into` reverses the same `From` obligation. Use only conversions
+    /// we can prove from resolved types, since this can select a blanket impl.
+    #[cold]
+    fn standard_from(&mut self, fuel: u32, source: Ty, target: Ty) -> bool {
+        if self.p.maybe_unsized(source) || self.p.maybe_unsized(target) {
+            return false;
+        }
+        if source == target {
+            // Equal erased references need not be the same Rust type. A rigid
+            // parameter, in contrast, denotes the same type at both positions.
+            return self.p.is_placeholder_ty(source) || self.p.types_without_lifetimes(source, 0);
+        }
+        let Ty::Box(Ty::Dyn(object)) = target else { return false };
+        let (error, send, sync) = crate::types::dyn_autos(object);
+        if !matches!(error, "Error" | "std::error::Error" | "core::error::Error")
+            || self.db.user.contains("Error") || send != sync
+        {
+            return false;
+        }
+        // The string conversions own a copy. `From<E: Error>` stores E and
+        // requires it to outlive the object (which may default to 'static).
+        if matches!(source, Ty::Ref(false, Ty::Str))
+            || matches!(source, Ty::Struct(id) if matches!(prelude_struct_name(self.p, id), "String" | "__CowStr"))
+        {
+            return true;
+        }
+        self.p.types_without_lifetimes(source, 0) && self.solve(fuel, source, "Error", "Error", Some(&[])) == Ans::Yes
+            && (!send || self.auto_goal(source, "Send", &[]) == Ans::Yes && self.auto_goal(source, "Sync", &[]) == Ans::Yes)
+    }
+
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
@@ -4347,13 +4403,17 @@ mod tests {
     use super::{Ans, Cx, FUEL, MEMOIZE_AFTER, Program, Search, Ty, pred_of};
 
     fn program(source: &str) -> Program {
+        program_with_prelude(source, usize::MAX)
+    }
+
+    fn program_with_prelude(source: &str, user_items: usize) -> Program {
         let items = crate::lexer::split(source).unwrap();
         let mut summaries = Vec::new();
         for item in &items {
             let owner = crate::ast_summary::owner_of(item, &summaries);
             summaries.push(crate::ast_summary::parse_and_summarize(source, item, owner.as_ref()).unwrap());
         }
-        Program::build_with(&items, &mut summaries, false, items.len()).unwrap()
+        Program::build_with(&items, &mut summaries, false, user_items.min(items.len())).unwrap()
     }
 
     #[test]
@@ -4378,6 +4438,50 @@ mod tests {
         let mut cx = Cx { db: &p.tdb, p: &p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         assert_eq!(cx.solve_pred(FUEL, &pred_of(&p, ty, "A", &[]).unwrap()), Ans::Yes);
         assert!(cx.steps < 256, "visited {} goals", cx.steps);
+    }
+
+    #[test]
+    fn reflexive_conversion_proofs_require_a_sized_type_without_erased_lifetimes() {
+        let p = program("trait Object {} struct Tag; struct Owned(Box<dyn Object>); struct Borrowed<'a>(&'a str);
+            fn placeholders<T, U: ?Sized>() {}");
+        let resolve = |name: &str| p.resolve_g(&super::TySyn::Named(name.into()), &[]).unwrap();
+        let tag = resolve("Tag");
+        let owned = resolve("Owned");
+        let borrowed = resolve("Borrowed");
+        let function = p.index["placeholders"];
+        let rigid = Ty::Struct(p.placeholder(function, 0, "T", &[]));
+        let maybe_unsized = Ty::Struct(p.placeholder(function, 1, "U", &["?Sized".to_string()]));
+        let slice = Ty::Ref(false, crate::types::intern(Ty::Str));
+        let mut cx = Cx { db: &p.tdb, p: &p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        for trait_name in ["From", "Into"] {
+            for ty in [Ty::Unit, tag, owned, rigid] {
+                assert_eq!(cx.solve(FUEL, ty, trait_name, trait_name, Some(&[ty])), Ans::Yes);
+            }
+            for ty in [Ty::Str, slice, borrowed, maybe_unsized] {
+                assert_ne!(cx.solve(FUEL, ty, trait_name, trait_name, Some(&[ty])), Ans::Yes);
+            }
+        }
+    }
+
+    #[test]
+    fn boxed_error_conversion_proofs_require_the_objects_bounds() {
+        let source = "struct Owned(Box<dyn Error + Send + Sync>); impl Error for Owned {}
+            struct Borrowed<'a>(&'a str); impl Error for Borrowed<'_> {}
+            struct ThreadLocal(*mut u8); impl Error for ThreadLocal {}
+            struct Missing;";
+        let user_items = crate::lexer::split(source).unwrap().len();
+        let p = program_with_prelude(&format!("{source} trait Error {{}}"), user_items);
+        let holds = |name: &str, bound| {
+            let ty = p.resolve_g(&super::TySyn::Named(name.into()), &[]).unwrap();
+            p.tdb.holds_exact(&p, ty, bound)
+        };
+        let thread_safe = "Into<Box<dyn Error + Send + Sync>>";
+        assert_eq!(holds("Owned", thread_safe), Ans::Yes);
+        assert_eq!(holds("ThreadLocal", "Into<Box<dyn Error>>"), Ans::Yes);
+        for name in ["Borrowed", "ThreadLocal", "Missing"] {
+            assert_ne!(holds(name, thread_safe), Ans::Yes);
+        }
+        assert_ne!(holds("Owned", "Into<Box<dyn Error + Send>>"), Ans::Yes);
     }
 
     #[test]

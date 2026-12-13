@@ -13923,10 +13923,16 @@ impl Program {
             Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) | Ty::Ptr(_, inner) => recur(*inner),
             Ty::Struct(id) => {
                 let decl = &self.structs[id as usize];
-                self.adt_regions.get(&self.base_of(id)).is_none_or(|regions| regions.lts.is_empty())
+                let base = self.base_of(id);
+                // These synthetic types can hide regions in their arguments or captures.
+                decl.placeholder.is_none() && !self.is_async_fut(id) && !self.is_closure(base)
+                    && self.adt_regions.get(&base).is_none_or(|regions| regions.lts.is_empty())
                     && decl.args.iter().all(|&ty| recur(ty))
-                    && decl.fields.iter().chain(decl.variants.iter().flat_map(|variant| &variant.fields))
-                        .all(|field| recur(field.1))
+                    // A declared nominal type cannot acquire a free region from a
+                    // field unless its declaration or type arguments supply one.
+                    && (self.struct_item.get(base as usize).is_some_and(|&i| i < self.prelude_from)
+                        || decl.fields.iter().chain(decl.variants.iter().flat_map(|variant| &variant.fields))
+                            .all(|field| recur(field.1)))
             }
             ty => ty.is_int() || ty.is_float(),
         }
