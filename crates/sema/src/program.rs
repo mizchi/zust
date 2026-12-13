@@ -1291,6 +1291,8 @@ pub struct Program {
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the program's traits implemented for its structs and enums (impls), for struct_trait_hidden
+    pub struct_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The blanket extension traits a trait object receiver may use, by their own names, and their item scopes
     /// (lexer::trait_name_block_scopes) per 63 of them
     dyn_blanket_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<Vec<(u32, u32, u64)>>)>,
@@ -2199,6 +2201,11 @@ impl Insts {
                 if !prog.has_param(t) && prog.evaluate(t, tr) == Certainty::Maybe(MaybeCause::Cycle) {
                     return Err(format!("overflow evaluating the requirement `{}: {tr}` (E0275)", prog.tn(t)));
                 }
+                // (Unpin, std's auto trait for being moved out of a Pin: of a type parameter by its bounds, else by what
+                // the type is made of, a placeholder's in it too (`Option<T>`) (`copy(r, w)` of an unbounded `r: T` for `fn copy<R: Unpin, W>`, typeck/issue-90164))
+                if tr.trim() == "Unpin" && let Some(c) = prog.not_unpin(t, 0) {
+                    return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, c), "Unpin"), crate::traits::SOLVED_NO));
+                }
                 // (zustc check's last round: a type with a placeholder in it (`&G#`) may meet the bound by a where clause
                 // of the generic fn the request comes from (`&'max G: Get`), which is not known here)
                 if self.lenient && prog.holds_placeholder(t, 0) && !prog.is_placeholder_ty(t) {
@@ -2975,6 +2982,38 @@ impl Program {
         self.hidden_traits(&self.ref_trait_scopes, names, std::iter::once(tr)) != 0
     }
 
+    /// Whether the program's trait tr, whose impl for a struct or an enum of the program's gives a method call on its
+    /// value the method, is surely not in scope at the item being compiled: rustc's probe passes over it, and a call
+    /// with no other method of the name is E0599 (`s.the_fn()` in a module that names neither the trait nor a glob;
+    /// coherence_inherent). Not where a `use` renames the trait (`use a::A as B;`): the module may name it so
+    pub fn struct_trait_hidden(&self, tr: &str) -> bool {
+        if self.own_src.is_empty() {
+            return false;
+        }
+        let short = trait_short_name_bytes(tr);
+        // (a trait of a name that two scopes give their traits: trait_scopes, which the build made, has the ones in
+        // scope on each line, so the source is not read again. By the name, as below: the method a generic fn's
+        // instance finds may be another module's trait of the name)
+        let hidden = if self.trait_scopes.iter().any(|(_, _, names)| names.iter().any(|n| n == tr)) {
+            let Some(ii) = SCOPE_ITEM.with(|c| c.get()) else { return false };
+            let line = self.item_lines.get(ii as usize).copied().unwrap_or(0);
+            line != 0
+                && line <= self.own_last_line
+                && self.traits_at_item(ii).is_some_and(|names| !names.iter().any(|n| trait_short_name_bytes(n) == short))
+        } else {
+            let names = || {
+                let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+                let mut out: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
+                    .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
+                out.sort();
+                out.dedup();
+                out
+            };
+            self.hidden_traits(&self.struct_trait_scopes, names, std::iter::once(tr)) != 0
+        };
+        hidden && !self.own_src.contains(&format!("{short} as ")) && !macro_bodies_name(&self.own_src, short)
+    }
+
     /// Whether the item being compiled surely lacks a blanket extension trait for a dynamic receiver: by the lexical
     /// scope of the item (lexer::trait_name_block_scopes: a sibling fn's `use` does not count), and with no cap on the
     /// number of such traits (each 63 names have their own scopes)
@@ -3509,6 +3548,7 @@ impl Program {
             method_trait_scopes: Default::default(),
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
+            struct_trait_scopes: Default::default(),
             dyn_blanket_trait_scopes: Default::default(),
             io_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
@@ -3911,6 +3951,9 @@ impl Program {
         }
         let sums: &[Summary] = &*sums_mut;
         // 0. The names of consts / statics (before types, since array lengths use them)
+        // (the impl headers and traits of the trait impls' consts of each name so far: two traits' for one self type
+        // are ambiguous whichever impl came first, `impl C for S<u16>` before `impl A for S<u8>` and `impl B for S<u8>`)
+        let mut trait_consts: FxMap<String, Vec<(u32, String)>> = FxMap::default();
         for (ii, sm) in sums.iter().enumerate() {
             let cs = sm
                 .consts
@@ -3933,6 +3976,11 @@ impl Program {
                     _ => None,
                 };
                 let mut n = n.clone();
+                if let (Some(h), Some(tr)) = (header(ii), trait_of(ii)) {
+                    if !n.contains(" as ") {
+                        trait_consts.entry(n.clone()).or_default().push((h, tr));
+                    }
+                }
                 // (the const of another impl block this one stands beside under one name: see const_groups)
                 let mut beside: Option<u32> = None;
                 if let Some(&prev) = p.const_index.get(&n) {
@@ -3960,14 +4008,42 @@ impl Program {
                         (Some(tr), other) => {
                             // (two traits' for one self type as written (`impl A for S<u8>` and `impl B for S<u16>` are
                             // told apart by `S::<u8>::ID`); a primitive's own const goes first (`u8::MAX`))
-                            let same_self = header(ii).zip(header(pk)).is_some_and(|(a, b)| sums[a as usize].impl_self_ty == sums[b as usize].impl_self_ty);
+                            // (the earlier impls of other traits whose self types can be this one's: the same as written, or
+                            // one of them generic and without bounds, `impl<T> A for W<T>` beside `impl B for W<u8>` (a bound
+                            // may leave the type out, `impl<T: Copy> A for W<T>` beside `impl B for W<String>`))
+                            let unbounded = |h: u32| sums[h as usize].impl_generics.iter().all(|g| g.1.is_empty());
+                            let overlapping: Vec<u32> = header(ii)
+                                .and_then(|a| Some((a, sums[a as usize].impl_self_ty.as_ref()?)))
+                                .map(|(a, st)| {
+                                    let ga = impl_unification_generics(&sums[a as usize]);
+                                    trait_consts.get(&n).map_or(vec![], |v| {
+                                        v.iter()
+                                            .filter(|(b, t)| *b != a && *t != tr)
+                                            .filter(|(b, _)| sums[*b as usize].impl_self_ty.as_ref().is_some_and(|sb| {
+                                                sb == st || {
+                                                    let gb = impl_unification_generics(&sums[*b as usize]);
+                                                    (!ga.is_empty() || !gb.is_empty()) && unbounded(a) && unbounded(*b) && syn_unify(st, &ga, sb, &gb, &mut vec![])
+                                                }
+                                            }))
+                                            .map(|(b, _)| *b)
+                                            .collect()
+                                    })
+                                })
+                                .unwrap_or_default();
                             let prim_own = n.rsplit_once("::").and_then(|(b, l)| Ty::prim(b).map(|t| prim_assoc_const(t, l).is_some())).unwrap_or(false);
-                            if other.is_some() && !n.contains(" as ") && same_self && !prim_own {
+                            if other.is_some() && !n.contains(" as ") && !overlapping.is_empty() && !prim_own {
                                 p.ambiguous_consts.insert(n.clone());
                                 // (and for the self type as written, which a path with type arguments must name: `S::<u8>::ID`
-                                // is ambiguous, `S::<u16>::ID` of a third trait's `impl C for S<u16>` is not)
-                                if let Some(st) = header(ii).and_then(|h| sums[h as usize].impl_self_ty.as_ref()) {
-                                    p.ambiguous_consts.insert(ambiguous_const_key(&n, st));
+                                // is ambiguous, `S::<u16>::ID` of a third trait's `impl C for S<u16>` is not. Of a generic impl
+                                // beside a concrete one, the concrete one's: `W::<u8>::ID` is ambiguous, `W::<u16>::ID` and
+                                // `W::<T>::ID` of a `fn f<T>` are not)
+                                let all: Vec<u32> = overlapping.iter().copied().chain(header(ii)).collect();
+                                for &h in &all {
+                                    let sm = &sums[h as usize];
+                                    let same = all.iter().all(|&b| sums[b as usize].impl_self_ty == sm.impl_self_ty);
+                                    if let (Some(st), true) = (sm.impl_self_ty.as_ref(), same || sm.impl_generics.is_empty()) {
+                                        p.ambiguous_consts.insert(ambiguous_const_key(&n, st));
+                                    }
                                 }
                             }
                             let (base, last) = n.rsplit_once("::").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
@@ -7689,6 +7765,42 @@ impl Program {
         }
     }
 
+    /// The part of t that surely keeps it from being Unpin, the type rustc names (`T` of a `W<T>` whose parameter has
+    /// no bound giving Unpin, std's PhantomPinned): through tuples, arrays, Option / Result / PhantomData and the
+    /// program's own types' fields; references, pointers and Box are Unpin whatever they point to, and anything else
+    /// (closures, futures, objects, std's other types) is left open
+    pub fn not_unpin(&self, t: Ty, depth: u32) -> Option<Ty> {
+        if depth > 8 {
+            return None;
+        }
+        match t {
+            Ty::Array(e, _) | Ty::Slice(e) => self.not_unpin(*e, depth + 1),
+            Ty::Struct(sid) => {
+                let sd = &self.structs[sid as usize];
+                if let Some(bs) = &sd.placeholder {
+                    let open = bs.iter().filter(|b| !b.trim().starts_with('?')).any(|b| self.tdb.gives_auto(self, b, "Unpin") != Some(false));
+                    return (!open).then_some(t);
+                }
+                let base = self.base_of(sid);
+                if sd.symbolic || self.closure_of_struct.contains_key(&base) || self.impls.contains(&(base, "Unpin".to_string())) {
+                    return None;
+                }
+                if self.is_tuple(sid) {
+                    return sd.fields.iter().find_map(|f| self.not_unpin(f.1, depth + 1));
+                }
+                if self.struct_item.get(base as usize).is_some_and(|&i| i < self.prelude_from) {
+                    return sd.fields.iter().chain(sd.variants.iter().flat_map(|v| v.fields.iter())).find_map(|f| self.not_unpin(f.1, depth + 1));
+                }
+                match self.structs[base as usize].name.as_str() {
+                    "PhantomPinned" => Some(t),
+                    "Option" | "Result" | "PhantomData" => sd.args.iter().find_map(|&a| self.not_unpin(a, depth + 1)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// implements, not counting a blanket impl of tr (`impl<T: Marker> Other for T`): an impl for t's type itself
     pub fn implements_concrete(&self, t: Ty, tr: &str) -> bool {
         // (a placeholder implements the traits its parameter's bounds name, and the auto traits)
@@ -8135,6 +8247,16 @@ impl Program {
                     && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String" | "__CowStr") =>
             {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
+            }
+            // (std's shared pointers are Clone whatever they hold, and RefCell / OnceCell when what they hold is: the
+            // prelude's `clone` is an inherent method, which a program that calls none of them does not keep)
+            Ty::Struct(sid)
+                if tr == "Clone"
+                    && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Rc" | "Arc" | "__RcWeak" | "__ArcWeak" | "RefCell" | "OnceCell")
+                    && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+            {
+                matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Rc" | "Arc" | "__RcWeak" | "__ArcWeak")
+                    || self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
             // Types with eq / clone methods (the prelude's String / Vec and so on; a program's own type with an impl of
             // the trait: an inherent `fn clone` alone is no Clone)
@@ -23775,6 +23897,14 @@ mod subst_tests {
         assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
     }
 
+    /// trait_short_name_bytes gives trait_short_name's name for a path, a flattened name and arguments
+    #[test]
+    fn trait_short_names_by_bytes() {
+        for tr in ["Handler", "a::Handler", "metrics1__Measure", "a::b__C", "a__b::C", "A__", "a___b", "Tr<u8>", "x::Tr <T, U>", "std::ops::Add<i32>", "", "_", "::"] {
+            assert_eq!(trait_short_name_bytes(tr), trait_short_name(tr), "{tr}");
+        }
+    }
+
     #[test]
     fn braced_const_parameter_unifies_with_a_concrete_argument() {
         let header = |source: &str| {
@@ -23846,12 +23976,51 @@ mod subst_tests {
     }
 }
 
+/// Whether a `macro_rules!` body of src names word: what the macro expands to may bring it into scope where it is
+/// invoked (`{ use crate::a::A; $e.foo() }`)
+fn macro_bodies_name(src: &str, word: &str) -> bool {
+    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    src.match_indices("macro_rules!").any(|(at, _)| {
+        let rest = &src.as_bytes()[at..];
+        let Some(open) = rest.iter().position(|&c| matches!(c, b'{' | b'(' | b'[')) else { return false };
+        let mut depth = 0i32;
+        let mut end = rest.len();
+        for (i, &c) in rest.iter().enumerate().skip(open) {
+            match c {
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &src[at + open..at + end];
+        body.match_indices(word).any(|(i, _)| {
+            let b = body.as_bytes();
+            (i == 0 || !id(b[i - 1])) && b.get(i + word.len()).is_none_or(|&c| !id(c))
+        })
+    })
+}
+
 /// A trait's own name, without its path, its crate's flattening prefix or its arguments (`num_traits__pow__Pow<u8>` is
 /// `Pow`)
 fn trait_short_name(tr: &str) -> &str {
     let tr = tr.split('<').next().unwrap_or(tr).trim();
     let tr = tr.rsplit("::").next().unwrap_or(tr);
     tr.rsplit("__").next().unwrap_or(tr)
+}
+
+/// trait_short_name by bytes, for what a method call asks (Program::struct_trait_hidden): the name after the last `::`
+/// or `__` of the path before any `<`
+fn trait_short_name_bytes(tr: &str) -> &str {
+    let tr = tr.find('<').map_or(tr, |i| tr[..i].trim_end());
+    let b = tr.as_bytes();
+    let start = (1..b.len()).rev().find(|&i| b[i] == b[i - 1] && (b[i] == b':' || b[i] == b'_')).map_or(0, |i| i + 1);
+    &tr[start..]
 }
 
 /// A type for the drop check (Program::dropck_overflow): a type parameter of the definition the walk is in, an ADT (its

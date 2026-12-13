@@ -1891,6 +1891,7 @@ run-pass	coherence/coherence-rfc447-constrained.rs
 check-pass	coherence/coherence-subtyping.rs
 compile-fail	coherence/coherence-tuple-conflict.rs
 run-pass	coherence/coherence-where-clause.rs
+compile-fail	coherence/coherence_inherent.rs
 check-pass	coherence/coherent-due-to-fulfill.rs
 compile-fail	coherence/conflicting-impl-with-err.rs
 compile-fail	coherence/const-errs-dont-conflict-103369.rs
@@ -2222,6 +2223,7 @@ compile-fail	consts/const-err-early.rs
 compile-fail	consts/const-err-enum-discriminant.rs
 compile-fail	consts/const-err-multi.rs
 run-pass	consts/const-err-rpass.rs
+compile-fail	consts/const-eval-array-len-in-impl.rs
 compile-fail	consts/const-eval-fail-too-big.rs
 compile-fail	consts/const-eval/array-len-mismatch-type.rs
 compile-fail	consts/const-eval/assign-to-static-within-other-static.rs
@@ -7689,6 +7691,7 @@ compile-fail	recursion/recursion_limit/overflow.rs
 compile-fail	recursion/recursion_limit/zero.rs
 run-pass	recursion/recursive-enum-box.rs
 compile-fail	recursion/recursive-enum.rs
+compile-fail	recursion/recursive-requirements.rs
 compile-fail	recursion/recursive-static-definition.rs
 run-pass	recursion/recursive-struct-with-raw-pointer-field.rs
 compile-fail	recursion/recursive-types-are-not-uninhabited.rs
@@ -9140,6 +9143,7 @@ compile-fail	suggestions/unused-closure-argument.rs
 check-pass	suggestions/unused-imports.rs
 compile-fail	suggestions/use-parentheses-to-call-closure-issue-145404.rs
 compile-fail	suggestions/use-placement-resolve.rs
+compile-fail	suggestions/use-placement-typeck.rs
 compile-fail	suggestions/use-type-argument-instead-of-assoc-type.rs
 compile-fail	suggestions/while-let-typo.rs
 compile-fail	suggestions/wrap-dyn-in-suggestion-issue-120223.rs
@@ -9534,6 +9538,7 @@ run-pass	traits/multidispatch1.rs
 run-pass	traits/multidispatch2.rs
 run-pass	traits/mut-trait-in-struct-8249.rs
 compile-fail	traits/negative-impls/feature-gate-negative_impls.rs
+compile-fail	traits/nested-mod-trait-method-lookup-leak-10465.rs
 compile-fail	traits/next-solver/coherence/issue-102048.rs
 compile-fail	traits/next-solver/diagnostics/where-clause-doesnt-apply.rs
 check-pass	traits/next-solver/normalize/normalize-type-outlives.rs
@@ -9967,6 +9972,7 @@ compile-fail	typeck/issue-89856.rs
 check-pass	typeck/issue-89935.rs
 compile-fail	typeck/issue-90027-async-fn-return-suggestion.rs
 compile-fail	typeck/issue-90101.rs
+compile-fail	typeck/issue-90164.rs
 compile-fail	typeck/issue-90319.rs
 compile-fail	typeck/issue-90483-inaccessible-field-adjustment.rs
 compile-fail	typeck/issue-90804-incorrect-reference-suggestion.rs

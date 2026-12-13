@@ -21963,12 +21963,16 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 }
                 Ty::Unit | Ty::Bool | Ty::Char => prog.prim_impls.iter().any(|(pt, x)| *pt == t && same(x)),
                 _ if t.is_int() || t.is_float() => prog.prim_impls.iter().any(|(pt, x)| *pt == t && same(x)),
+                // (an array of the impls for arrays of its length and element: `[(); 0]` beside `impl Foo for [(); 1]`)
+                Ty::Array(..) => prog.implements(t, &tr.name),
                 _ => true,
             };
             if has_impl || prog.has_param(t) {
                 return None;
             }
             let tt = crate::parse::path_text(&crate::parse::Path { call_origin: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
+            // (an array's with its length, which the written text does not keep)
+            let text = if matches!(t, Ty::Array(..)) { crate::traits::display_ty(prog, t) } else { text };
             return Some(format!("the trait bound `{text}: {tt}` is not satisfied (E0277)"));
         };
         if s.name == "Self" {
@@ -25079,6 +25083,12 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                 }
                 a if !prog.has_param(a) => {
                     let own = sums[..user.min(sums.len())].iter().any(|s| s.trait_decl.as_deref() == Some(tr.as_str()));
+                    // (std's marker traits by what the type is made of: `Box<MustBeCopy<String>>`, `AS<Cell<u8>>` of a
+                    // `struct AS<T: Sync>`)
+                    if !own && matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin") && crate::acg::marker_surely_lacks(prog, a, tr) {
+                        let n = prog.tn(a).replace("__u_", "");
+                        return Some(format!("{} (E0277)", crate::traits::not_held(&n, tr)));
+                    }
                     let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit) || matches!(a, Ty::Struct(x) if prog.structs[x as usize].base.is_none() && prog.structs[x as usize].generics.is_empty());
                     let prelude = !own && judged && sums.iter().any(|s| s.trait_decl.as_deref() == Some(tr.as_str()));
                     if (own || prelude) && !prog.bound_holds(sums, user, a, tr, 0) {

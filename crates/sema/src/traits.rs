@@ -482,6 +482,7 @@ pub fn not_held(t: &str, tr: &str) -> String {
     match tr {
         "Send" => format!("`{t}` cannot be sent between threads safely"),
         "Sync" => format!("`{t}` cannot be shared between threads safely"),
+        "Unpin" => format!("`{t}` cannot be unpinned"),
         "Iterator" => format!("`{t}` is not an iterator"),
         "Sized" => format!("the size for values of type `{t}` cannot be known at compilation time"),
         "Display" | "Debug" => format!("`{t}` doesn't implement `{tr}`"),

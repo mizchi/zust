@@ -997,6 +997,27 @@ impl Cx<'_> {
         })
     }
 
+    /// Whether id, the method a call on a value of sid's type found, is a trait's of the program that the module of
+    /// the item being compiled surely does not have in scope, with no inherent method of the name for the type
+    #[cold]
+    #[inline(never)]
+    fn struct_trait_out_of_scope(&self, id: u32, sid: u32, name: &str) -> bool {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let Some(tr) = sig.impl_trait.as_deref().or(sig.trait_of.as_deref()) else { return false };
+        let tr = tr.find('<').map_or(tr, |i| tr[..i].trim_end());
+        if !prog.tdb.user.contains(tr) || prog.structs[sid as usize].placeholder.is_some() || prog.holds_placeholder(Ty::Struct(sid), 0) {
+            return false;
+        }
+        // (the trait's scope first: it is in scope at most calls, and the inherent methods are looked up only then)
+        if !prog.struct_trait_hidden(tr) {
+            return false;
+        }
+        let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
+        !prog.index.get(&key).copied().into_iter().chain(prog.overloads.get(&key).into_iter().flatten().copied())
+            .any(|c| prog.sigs[c as usize].impl_trait.is_none() && prog.sigs[c as usize].trait_of.is_none())
+    }
+
     pub(crate) fn self_fits(&self, i: u32, t: Ty) -> bool {
         let sg = &self.prog.sigs[i as usize];
         sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)]) && self.prog.refs_agree(st, t, 0))
@@ -4647,6 +4668,10 @@ impl Cx<'_> {
             } else {
                 own.or_else(|| prog.self_default_method(sid, &name).filter(|&id| fits_pin(id, sid)))
             };
+            // (not a method of a trait of the program's that the call's module surely does not have in scope, where no
+            // inherent method of the name is: rustc's probe passes over it (E0599, coherence_inherent). Not of a
+            // placeholder, whose bounds' methods are in scope wherever they are written)
+            let found = found.filter(|&id| explicit || !self.user_code || prog.own_src.is_empty() || !self.struct_trait_out_of_scope(id, sid, &name));
             let found = found.filter(|&id| {
                 if self.prog.blanket_method(&name).as_ref() != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;
