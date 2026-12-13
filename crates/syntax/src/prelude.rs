@@ -4088,8 +4088,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if random_state_default {
         need.extend(["Default", "default"]);
     }
+    // (std's comparison traits written with a right-hand side among a trait's supertraits, `trait Foo: PartialEq<i32>`,
+    // and an object of it: the declarations its table is built from, and the glue that compares two values of a type
+    // of std's, `i32: PartialEq<i32>`, for the table's entry)
+    let dyn_cmp_super = sc.has("dyn") && (sc.has("PartialEq<") || sc.has("PartialOrd<"));
+    if dyn_cmp_super {
+        need.extend(["__exr_eq_dyn", "__exr_pcmp_dyn", "__exr_pcmp_m", "__exr_pcmp_fl", "__exr_cmp", "__exr_ordering", "__exr_pord_code", "__exr_ord_i32"]);
+    }
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
-        || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default;
+        || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
     // Generic operators need their trait declarations to type-check an operation without a concrete implementation.
     for &(tr, method) in crate::prelude_names::VALUE_OPERATOR_METHODS {

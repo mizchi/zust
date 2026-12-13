@@ -1243,13 +1243,24 @@ impl Cx<'_> {
                 return Err(self.at(self.op_pos(e), msg));
             }
         }
+        // (the call is std's trait's, as the operator's: not a method of the same name of the object's own trait,
+        // `trait A: PartialEq<Foo> { fn eq(&self, _: &Foo) -> bool }`)
         if tr == "PartialEq" {
             let call = mcall(recv, "eq", vec![arg]);
             let ne = if op == "!=" { Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(call))), Default::default()) } else { call };
             let ne = self.keep_expr(ne);
+            let call = match ne {
+                Expr::Unary(_, inner, _) => match &**inner {
+                    Expr::Paren(call) => &**call,
+                    call => call,
+                },
+                call => call,
+            };
+            self.explicit_traits.insert(call as *const Expr as usize, tr.to_string());
             return self.expr(ne, expected).map(Some);
         }
         let call = self.keep_expr(mcall(recv, "partial_cmp", vec![arg]));
+        self.explicit_traits.insert(call as *const Expr as usize, tr.to_string());
         let (v, t) = self.expr(call, None)?;
         let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
         let (c, _) = self.call_named("__exr_pord_code", vec![Ty::Unit], &[(v, Ty::Ref(false, intern(t)))], SP)?;

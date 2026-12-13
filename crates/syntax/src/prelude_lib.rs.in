@@ -21001,6 +21001,10 @@ fn __exr_cmp_m<T>(a: &T, b: &T) -> Ordering {
     __exr_ordering::<()>(__exr_cmp::<T>(a, b))
 }
 
+// (the table entries of `i32: PartialEq<i32>` under `trait Foo: PartialEq<i32>` and of `&str: PartialOrd<String>`
+// under `trait Bar: PartialOrd<String>`, for an object of a type of std's)
+fn __exr_eq_dyn<T: ?Sized + PartialEq<R>, R: ?Sized>(a: &T, b: &R) -> bool { *a == *b }
+fn __exr_pcmp_dyn<T: ?Sized + PartialOrd<R>, R: ?Sized>(a: &T, b: &R) -> Option<Ordering> { a.partial_cmp(b) }
 fn __exr_lt_m<T: ?Sized + PartialOrd>(a: &T, b: &T) -> bool { *a < *b }
 fn __exr_le_m<T: ?Sized + PartialOrd>(a: &T, b: &T) -> bool { *a <= *b }
 fn __exr_gt_m<T: ?Sized + PartialOrd>(a: &T, b: &T) -> bool { *a > *b }

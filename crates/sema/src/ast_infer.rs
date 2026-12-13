@@ -3043,6 +3043,42 @@ impl Inf<'_> {
         })
     }
 
+    /// The right-hand side std's comparison trait tr (PartialEq / PartialOrd) is written with among the supertraits
+    /// of the trait of object v, where it is written once (`trait A: PartialOrd<u8>`: `u8`)
+    #[cold]
+    fn dyn_cmp_rhs(&mut self, v: u32, tr: &str) -> Option<Ty> {
+        let f = self.find(v);
+        let d: &'static str = match self.shape[f as usize] {
+            Some(Shape::Known(Ty::Dyn(d))) => d,
+            Some(Shape::Known(Ty::Ref(_, Ty::Dyn(d)))) => d,
+            _ => return None,
+        };
+        let obj = crate::types::dyn_autos(d).0;
+        let (trn, written) = match obj.split_once('<') {
+            Some((t, rest)) if !t.trim().contains(' ') && !t.trim().is_empty() => (t.trim(), rest.trim_end().strip_suffix('>').unwrap_or(rest)),
+            _ => (obj.trim(), ""),
+        };
+        let w = self.prog.super_written(trn, &crate::program::written_type_args(written), tr)?;
+        let (_, rest) = w.split_once('<')?;
+        let Ok(Expr::Cast(_, pt)) = crate::parse::parse_expr(&format!("0 as {}", rest.trim_end().strip_suffix('>')?)) else { return None };
+        self.parse_ty(&pt).filter(|&t| !self.prog.has_param(t))
+    }
+
+    /// A literal's variable lit compared with object obj (`*a < x` with `let x = 1` and `trait A: PartialOrd<u8>`): the
+    /// number the supertrait's right-hand side is, as the comparison needs
+    fn object_literal(&mut self, obj: u32, lit: u32, tr: &str) {
+        let f = self.find(lit) as usize;
+        if self.shape[f].is_some() || !(self.int_lit[f] || self.float_lit[f]) {
+            return;
+        }
+        if let Some(t) = self.dyn_cmp_rhs(obj, tr)
+            && if self.int_lit[f] { t.is_int() } else { matches!(t, Ty::F32 | Ty::F64) }
+        {
+            let k = self.known(t);
+            self.unify(lit, k);
+        }
+    }
+
     fn binary(&mut self, op: &str, le: &Expr, re: &Expr) -> u32 {
         let l = self.expr(le);
         let r = self.expr(re);
@@ -3074,7 +3110,21 @@ impl Inf<'_> {
                 }
             }
         }
-        let (l, r) = if adt || matches!(op, "&&" | "||" | "<<" | ">>" | "<<=" | ">>=") {
+        // (a side that is an object or a reference to one, `a == b` of an `a: &dyn Foo` and a `b: &i32` with `trait Foo:
+        // PartialEq<i32>`: the sides as they are, not the number behind the other's reference)
+        let object = |this: &mut Self, v: u32| {
+            let f = this.find(v);
+            match this.shape[f as usize] {
+                Some(Shape::Known(Ty::Dyn(_) | Ty::Ref(_, Ty::Dyn(_)))) => true,
+                Some(Shape::Ref(_, x)) => {
+                    let fx = this.find(x);
+                    matches!(this.shape[fx as usize], Some(Shape::Known(Ty::Dyn(_))))
+                }
+                _ => false,
+            }
+        };
+        let cmp = matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=");
+        let (l, r) = if adt || matches!(op, "&&" | "||" | "<<" | ">>" | "<<=" | ">>=") || cmp && (object(self, l) || object(self, r)) {
             (l, r)
         } else {
             (self.num_operand(l), self.num_operand(r))
@@ -3088,7 +3138,19 @@ impl Inf<'_> {
             }
             "==" | "!=" => {
                 let (fl, fr) = (self.find(l), self.find(r));
-                match (self.shape[fl as usize], self.shape[fr as usize]) {
+                // (an object against a value of another type, `*a == 1` of an `a: &dyn Foo` with `trait Foo:
+                // PartialEq<i32>`: the supertrait's right-hand side, not one type)
+                // (a literal's variable has no shape yet: a number all the same)
+                let dynish = |s: Option<Shape>| matches!(s, Some(Shape::Known(Ty::Dyn(_))));
+                let known = |this: &Self, f: u32| this.shape[f as usize].is_some() || this.int_lit[f as usize] || this.float_lit[f as usize];
+                let (sl, sr) = (self.shape[fl as usize], self.shape[fr as usize]);
+                if known(self, fl) && known(self, fr) && dynish(sl) != dynish(sr) {
+                    if dynish(sl) {
+                        self.object_literal(l, r, "PartialEq");
+                    }
+                    return self.known(Ty::Bool);
+                }
+                match (sl, sr) {
                     (Some(Shape::Ref(_, x)), Some(s)) if !matches!(s, Shape::Ref(..)) => self.seq_unify(x, r),
                     (Some(s), Some(Shape::Ref(_, y))) if !matches!(s, Shape::Ref(..)) => self.seq_unify(l, y),
                     (Some(Shape::Ref(_, x)), Some(Shape::Ref(_, y))) => {
@@ -3098,7 +3160,10 @@ impl Inf<'_> {
                         let dynish = |s: &Option<Shape>| matches!(s, Some(Shape::Known(Ty::Dyn(_))));
                         // (an object against a value of another type, `a == &Foo` of an `a: &dyn A` with `trait A:
                         // PartialEq<Foo>`: the supertrait's right-hand side, not one type)
-                        if dynish(&self.shape[fx as usize]) != dynish(&self.shape[fy as usize]) && self.shape[fy as usize].is_some() && self.shape[fx as usize].is_some() {
+                        if dynish(&self.shape[fx as usize]) != dynish(&self.shape[fy as usize]) && known(self, fx) && known(self, fy) {
+                            if dynish(&self.shape[fx as usize]) {
+                                self.object_literal(x, y, "PartialEq");
+                            }
                         } else if seqish(&self.shape[fx as usize]) && seqish(&self.shape[fy as usize]) {
                             self.seq_unify(x, y)
                         } else {
@@ -3121,12 +3186,15 @@ impl Inf<'_> {
                             Some(matches!(this.shape[fx as usize], Some(Shape::Known(Ty::Dyn(_)))))
                         }
                         Some(_) => Some(false),
-                        None => None,
+                        None => (this.int_lit[f as usize] || this.float_lit[f as usize]).then_some(false),
                     }
                 };
                 if let (Some(a), Some(b)) = (dynish(self, l), dynish(self, r))
                     && a != b
                 {
+                    if a {
+                        self.object_literal(l, r, "PartialOrd");
+                    }
                     return self.known(Ty::Bool);
                 }
                 self.unify(l, r);
@@ -4234,7 +4302,13 @@ impl Inf<'_> {
                 // SAFETY: as above
                 // (as `==` does: `&[u8]` against `[1, 2, 3]` only makes the elements one type)
                 let unify = simple(unsafe { &*a }) || simple(unsafe { &*b }) || self.known_in_full(va, 0) || self.known_in_full(vb, 0);
-                if unify {
+                // (an object against a value of another type, `assert_eq!(*f, 1)` of an `f: &dyn Foo` with `trait Foo:
+                // PartialEq<i32>`, as `==` takes it)
+                let (fa, fb) = (self.find(va), self.find(vb));
+                let dynish = |s: Option<Shape>| matches!(s, Some(Shape::Known(Ty::Dyn(_))));
+                let known = |this: &Self, f: u32| this.shape[f as usize].is_some() || this.int_lit[f as usize] || this.float_lit[f as usize];
+                let object = known(self, fa) && known(self, fb) && dynish(self.shape[fa as usize]) != dynish(self.shape[fb as usize]);
+                if unify && !object {
                     self.seq_unify(va, vb);
                 }
             }

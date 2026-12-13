@@ -22760,39 +22760,57 @@ impl Program {
     }
 
     /// The supertrait named dn of trait tr (through supertraits of supertraits) as written with its type arguments,
-    /// tr's own type parameters in them replaced by the object's (args, written as text): `Foo < u64 >` of `trait
-    /// Bar<X, Y>: Foo<Y>` through `dyn Bar<u8, u64>`. None when no supertrait on the way writes arguments, or one
-    /// deeper than tr's own names its trait's parameters, or one trait names dn twice
+    /// tr's own type parameters in them replaced by the object's (args, written as text), and each deeper trait's by
+    /// the arguments it is written with on the way: `Foo < u64 >` of `trait Bar<X, Y>: Foo<Y>` through `dyn Bar<u8,
+    /// u64>`, `PartialEq < Foo >` of `trait Root: Mid<Foo>` with `trait Mid<T>: PartialEq<T>`. None when no supertrait
+    /// on the way writes arguments, or one names a parameter no argument is given for, or one trait names dn twice
     pub fn super_written(&self, tr: &str, args: &[&str], dn: &str) -> Option<String> {
         if self.trait_super_args.is_empty() {
             return None;
         }
-        let (mut todo, mut seen) = (vec![tr], Vec::<&str>::new());
-        while let Some(t) = todo.pop() {
+        let mut todo: Vec<(&str, Vec<String>)> = vec![(tr, args.iter().map(|a| a.to_string()).collect())];
+        let mut seen = Vec::<&str>::new();
+        while let Some((t, targs)) = todo.pop() {
             if seen.contains(&t) || seen.len() > 16 {
                 continue;
             }
             seen.push(t);
+            let mut written = vec![];
             if let Some((tps, sups)) = self.trait_super_args.get(t) {
-                let named = |s: &&String| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn);
+                // (a supertrait's text, the trait's parameters replaced by its arguments)
+                let subst = |s: &str| -> Option<String> {
+                    let mut out = vec![];
+                    for tok in s.split(' ') {
+                        match tps.iter().position(|p| p == tok) {
+                            Some(i) => out.push(targs.get(i)?.as_str()),
+                            None => out.push(tok),
+                        }
+                    }
+                    Some(out.join(" "))
+                };
+                let head = |s: &str| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("").to_string()).unwrap_or_default();
+                let named = |s: &&String| head(s) == dn;
                 // (the trait twice, with two sets of arguments (`trait CompareToInts: CompareTo<i64> + CompareTo<u64>`):
                 // which one a call means is not told here)
                 if sups.iter().filter(named).count() > 1 {
                     return None;
                 }
                 if let Some(s) = sups.iter().find(named) {
-                    let mut out = vec![];
-                    for tok in s.split(' ') {
-                        match tps.iter().position(|p| p == tok) {
-                            Some(i) if t == tr => out.push(*args.get(i)?),
-                            Some(_) => return None,
-                            None => out.push(tok),
-                        }
-                    }
-                    return Some(out.join(" "));
+                    return subst(s);
+                }
+                // (a deeper trait takes the arguments it is written with here)
+                for s in sups {
+                    let Some(text) = subst(s) else { continue };
+                    let inner = text.split_once('<').map(|(_, r)| r.trim_end().strip_suffix('>').unwrap_or(r).to_string()).unwrap_or_default();
+                    let name = text.split('<').next().unwrap_or("").trim().to_string();
+                    written.push((name, written_type_args(&inner).into_iter().map(str::to_string).collect::<Vec<_>>()));
                 }
             }
-            todo.extend(self.trait_supers.get(t).into_iter().flatten().filter(|x| !x.starts_with('#')).map(|x| x.as_str()));
+            for x in self.trait_supers.get(t).into_iter().flatten().filter(|x| !x.starts_with('#')) {
+                let tail = x.rsplit("::").next().unwrap_or(x);
+                let given = written.iter().find(|(n, _)| n == x || n.rsplit("::").next() == Some(tail)).map(|(_, a)| a.clone());
+                todo.push((x.as_str(), given.unwrap_or_default()));
+            }
         }
         None
     }

@@ -4266,7 +4266,10 @@ impl Session {
                         };
                         let params = prog.trait_parameters(decl);
                         let h = blank_comments(src.get(items[ti].start..items[ti].end).unwrap_or(""));
-                        let h = h.split('{').next().unwrap_or("");
+                        // (the bounds on `Self` alone: `trait A<T: From<u8>>: From<u16>` writes `From<u16>`, and
+                        // `T: From<u8>` is the parameter's)
+                        let h = header_self_bounds(h.split('{').next().unwrap_or(""));
+                        let h = h.as_str();
                         let open = format!("{sup}<");
                         let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
                         for (at, _) in h.match_indices(&open) {
@@ -21156,6 +21159,48 @@ fn gat_projection_under_binder(subj: &str) -> Option<(Vec<String>, String, Optio
     let args = args.strip_suffix('>')?;
     let lts: Vec<String> = args.split(',').map(|a| a.trim().to_string()).filter(|a| a.starts_with('\'')).collect();
     Some((binder, p, tr, g.trim().to_string(), lts))
+}
+
+/// The bounds a trait's header puts on `Self`: its supertrait list and the predicates of its where clause on `Self`,
+/// joined by `+` (`trait A<T: From<u8>>: From<u16> where Self: Into<u32>, T: Copy`: `From<u16> + Into<u32>`). The
+/// bounds of the trait's parameters are not among them
+fn header_self_bounds(head: &str) -> String {
+    let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+    let word = |s: &str, w: &str| s.match_indices(w).find(|(i, _)| ok(s[..*i].chars().next_back()) && ok(s[i + w.len()..].chars().next())).map(|(i, _)| i);
+    let Some(t) = word(head, "trait") else { return String::new() };
+    let rest = head[t + 5..].trim_start();
+    let rest = rest[rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len())..].trim_start();
+    // (past the trait's generics, `<T: From<u8>, F: Fn() -> u8>`: the `>` of `->` closes nothing)
+    let rest = match rest.strip_prefix('<') {
+        Some(_) => {
+            let b = rest.as_bytes();
+            let mut depth = 0i32;
+            let end = (0..b.len()).find(|&i| {
+                match b[i] {
+                    b'>' if i > 0 && b[i - 1] == b'-' => {}
+                    b'<' => depth += 1,
+                    b'>' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            rest[end.map_or(rest.len(), |e| e + 1)..].trim_start()
+        }
+        None => rest,
+    };
+    let mut out = String::new();
+    if let Some(list) = rest.strip_prefix(':') {
+        out.push_str(&list[..word(list, "where").unwrap_or(list.len())]);
+    }
+    for (subj, bounds) in where_preds(rest).unwrap_or_default() {
+        if subj.trim() == "Self" {
+            for b in bounds {
+                out.push_str(" + ");
+                out.push_str(&b);
+            }
+        }
+    }
+    out
 }
 
 fn where_preds(head: &str) -> Option<Vec<(String, Vec<String>)>> {

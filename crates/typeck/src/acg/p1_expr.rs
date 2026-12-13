@@ -5872,8 +5872,11 @@ impl Cx<'_> {
                 && !self.prog.has_param(r)
             {
                 // (std's comparison trait with another right-hand side, the table of `PartialEq<Foo>` under a `trait A:
-                // PartialEq<Foo>`: the program's impl for it)
-                self.cmp_impl(tr, t, r).is_none()
+                // PartialEq<Foo>`: the program's impl for it. The table of a supertrait, whose impl the trait's impl was
+                // checked against, and a type of std's take any other impl (std's, a generic one of the program's)
+                // through the glue of the entries below)
+                let program = matches!(t, Ty::Struct(s) if self.std_struct_name(s).is_empty());
+                supers && program && self.cmp_impl(tr, t, r).is_none()
             } else {
                 !self.prog.implements(t, tr)
             };
@@ -5941,6 +5944,18 @@ impl Cx<'_> {
                 if let Some(entry) = self.cmp_rhs_entry(d, t, &targs) {
                     fns.push(entry);
                     continue;
+                }
+                // (any other impl: std's, `i32: PartialEq<i32>` of `trait Foo: PartialEq<i32>` with `impl Foo for i32` or
+                // `&str: PartialEq<String>`, a derived one, `E: PartialEq<E>`, or a generic one of the program's,
+                // `impl<R> PartialEq<R> for Aimpl`: the glue that compares the value with the right-hand side as `==` /
+                // `partial_cmp` do)
+                if let Some(r) = self.cmp_rhs(d, &targs) {
+                    let eq = self.prog.sigs[d as usize].trait_of.as_deref().is_some_and(|o| o.rsplit("::").next() == Some("PartialEq"));
+                    if let Some(&glue) = self.prog.index.get(if eq { "__exr_eq_dyn" } else { "__exr_pcmp_dyn" }) {
+                        let (fid, _) = self.resolve_call(glue, &recv, vec![Some(t), Some(r)], None, span)?;
+                        fns.push(fid);
+                        continue;
+                    }
                 }
                 let ds = &self.prog.sigs[d as usize];
                 // (generics of its own past those of its trait's: a supertrait's `position<P>` of Iterator through a
