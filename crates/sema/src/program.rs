@@ -5,6 +5,7 @@
 // (Fx hashing throughout: deterministic iteration and instruction counts, unlike the std maps' random seeds)
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 type HashSet<K> = crate::fxhash::FxSet<K>;
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::fxhash::{FxMap, FxSet};
@@ -4974,12 +4975,12 @@ impl Program {
         // (each trait impl's own associated types, by its header: `Self::X` in its methods' signatures is its own X, with
         // the impl's parameters as they are, also when X names a parameter only the trait's arguments bind (`impl<E>
         // Structure<E> for Slice { type FfiPtr = (*const E::FfiUnit, usize); }`, which no lookup by Slice can fill))
-        let mut own_assocs: FxMap<usize, Vec<(&AssocSyn, Option<&[u8]>)>> = FxMap::default();
+        let mut own_assocs: FxMap<usize, Vec<(&AssocSyn, Option<Cow<'_, [u8]>>)>> = FxMap::default();
         for (ii, sm) in sums.iter().enumerate() {
             if let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) {
                 if sums.get(h as usize).is_some_and(|x| x.impl_trait.is_some()) {
                     for (i, a) in sm.assocs.iter().enumerate() {
-                        let regions = sm.assoc_regions.iter().find(|(k, _)| *k as usize == i).map(|(_, codes)| codes.as_slice());
+                        let regions = p.assoc_value_region_codes(sm, i);
                         own_assocs.entry(h as usize).or_default().push((a, regions));
                     }
                 }
@@ -5155,15 +5156,15 @@ impl Program {
                             let k = g.iter().position(|x| x == "#gat").unwrap_or(g.len());
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
-                                if k == g.len() && let Some(codes) = regions {
+                                if k == g.len() && let Some(codes) = regions.as_deref() {
                                     if matches!(&ss.ret, TySyn::Assoc(base, name) if &**base == self_ty && name == n) {
-                                        result_assoc_regions = Some(*codes);
+                                        result_assoc_regions = Some(codes);
                                     }
                                     for (i, ty) in ss.params.iter().chain([&ss.ret]).enumerate() {
                                         if matches!(ty, TySyn::Ref(_, inner)
                                             if matches!(&**inner, TySyn::Assoc(base, name) if &**base == self_ty && name == n))
                                         {
-                                            borrowed_assoc_regions.push((i, *codes));
+                                            borrowed_assoc_regions.push((i, codes));
                                         }
                                     }
                                 }
@@ -5437,10 +5438,11 @@ impl Program {
                                 slots.extend_from_slice(codes);
                             }
                         }
-                        // The impl's associated value supplies the regions of a bare `Self::Assoc` result.
+                        // The impl's value supplies the regions of a bare `Self::Assoc` result.
+                        // It can contain a named lifetime even when the method elides every lifetime.
                         if let Some(codes) = result_assoc_regions
                             && let Some(slots) = r.slots.last_mut()
-                            && slots.as_slice() == [crate::types::R_UNKNOWN]
+                            && !codes.contains(&crate::types::R_UNKNOWN)
                         {
                             slots.clear();
                             slots.extend_from_slice(codes);
@@ -15447,22 +15449,23 @@ impl Program {
         Some(codes.clone())
     }
 
+    fn names_region_alias(&self, t: &TySyn, depth: u32) -> bool {
+        depth < 16
+            && match t {
+                TySyn::Named(n) => self.alias_rcodes.contains_key(n),
+                TySyn::App(n, a) => self.alias_rcodes.contains_key(n) || a.iter().any(|x| self.names_region_alias(x, depth + 1)),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self.names_region_alias(i, depth + 1),
+                TySyn::Tuple(ts) | TySyn::FnPtr(ts, _) => ts.iter().any(|x| self.names_region_alias(x, depth + 1)),
+                _ => false,
+            }
+    }
+
     pub fn alias_spliced(&self, ss: &SigSyn) -> Option<RSigSyn> {
         if self.alias_rcodes.is_empty() {
             return None;
         }
-        fn names(p: &Program, t: &TySyn, depth: u32) -> bool {
-            depth < 16
-                && match t {
-                    TySyn::Named(n) => p.alias_rcodes.contains_key(n),
-                    TySyn::App(n, a) => p.alias_rcodes.contains_key(n) || a.iter().any(|x| names(p, x, depth + 1)),
-                    TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(p, i, depth + 1),
-                    TySyn::Tuple(ts) | TySyn::FnPtr(ts, _) => ts.iter().any(|x| names(p, x, depth + 1)),
-                    _ => false,
-                }
-        }
         let tys: Vec<&TySyn> = ss.params.iter().chain([&ss.ret]).collect();
-        if !tys.iter().any(|t| names(self, t, 0)) {
+        if !tys.iter().any(|t| self.names_region_alias(t, 0)) {
             return None;
         }
         let tps: Vec<&str> = ss.generics.iter().map(|g| g.0.as_str()).collect();
@@ -17743,11 +17746,27 @@ impl Program {
     /// The region codes of the associated type just pushed (the k-th of item ii's summary), if its value names a
     /// lifetime (Summary::assoc_regions), with its impl's self type's
     fn note_assoc_regions(&mut self, items: &[SrcItem], sums: &[Summary], ii: usize, k: usize) {
-        let Some((_, codes)) = sums[ii].assoc_regions.iter().find(|x| x.0 as usize == k) else { return };
         let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { return };
+        let Some(codes) = self.assoc_value_region_codes(&sums[ii], k) else { return };
         // (an impl that names no lifetime has no header regions: no self slots)
         let (self_slots, outlives, trait_lts) = sums[h as usize].hdr_regions.as_ref().map(|r| (r.self_slots.clone(), r.outlives.clone(), r.trait_lts.clone())).unwrap_or_default();
-        self.assoc_regions.insert(self.assocs.len() as u32 - 1, (codes.clone(), self_slots, outlives, trait_lts));
+        self.assoc_regions.insert(self.assocs.len() as u32 - 1, (codes.into_owned(), self_slots, outlives, trait_lts));
+    }
+
+    /// Expand the region slots of an alias used as an associated type value.
+    fn assoc_value_region_codes<'a>(&self, sm: &'a Summary, k: usize) -> Option<Cow<'a, [u8]>> {
+        let codes = sm.assoc_regions.iter().find(|(index, _)| *index as usize == k).map(|(_, codes)| codes.as_slice());
+        let assoc = &sm.assocs[k];
+        if !self.alias_rcodes.is_empty() && self.names_region_alias(&assoc.value, 0) {
+            let generics = assoc.generics.iter().map(String::as_str).collect::<Vec<_>>();
+            let (mut consumed, mut expanded) = (0, Vec::new());
+            if self.splice_alias_codes(&assoc.value, codes, &mut consumed, &mut expanded, &generics, false, 0)
+                && codes.is_none_or(|written| consumed == written.len())
+            {
+                return Some(Cow::Owned(expanded));
+            }
+        }
+        codes.map(Cow::Borrowed)
     }
 
     pub fn assoc_of(&self, t: Ty, name: &str) -> Option<Ty> {
