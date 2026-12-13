@@ -1420,6 +1420,8 @@ pub struct CrateSpec {
     /// the compile-time environment for `env!` / `option_env!` (`env=KEY=VALUE`): cargo's `CARGO_PKG_*`, `OUT_DIR`,
     /// a build script's `rustc-env`
     pub env: Vec<(String, String)>,
+    /// Native archives or system archive arguments needed by executables that use this crate.
+    pub native_archives: Vec<std::path::PathBuf>,
     /// The host artifact behind a proc-macro crate's stub library (`pm=PATH` or `pm-worker=EXPORTS=PATH`).
     pub proc_macro: Option<crate::pm::Artifact>,
     /// (a proc-macro crate) what its dylib was built from (zago: the hash it names it by), in the fingerprints in place
@@ -1472,7 +1474,8 @@ fn ws_unescape(s: &str) -> String {
 /// (in place of a dependency, `edition=YEAR` sets the Rust edition; `features=a,b` enables features;
 /// a bin's `exe=NAME` is the name of the executable; `cfg=name` / `cfg=name=value`
 /// is a cfg, `env=KEY=VALUE` is a value for `env!`: `%`, `#` and whitespace in the value are `%XX` (ws_escape); `pm=PATH` is a proc-macro crate's dylib;
-/// `extern=ALIAS=NAME` is the dependency NAME under the name ALIAS, a renamed dependency (CrateSpec::aliases))
+/// `extern=ALIAS=NAME` is the dependency NAME under the name ALIAS, a renamed dependency (CrateSpec::aliases);
+/// `native-archive=PATH` adds a native archive to downstream executables)
 /// (everything from `#` on is a comment; paths are relative to the description file's directory)
 pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1520,6 +1523,10 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
             name: w[1].to_string(),
             root: dir.join(w[2]),
             display: w[2].to_string(),
+            native_archives: w[3..].iter().filter_map(|part| part.strip_prefix("native-archive=")).map(|path| {
+                let path = ws_unescape(path);
+                if path.starts_with("-l:") { path.into() } else { dir.join(path) }
+            }).collect(),
             lib: w[0] == "lib",
             edition,
             deps,
@@ -1904,6 +1911,9 @@ impl Session {
         let mut inputs = WorkspaceInputs { files: vec![], env: env.to_vec() };
         for (_, m) in maps.iter().flatten() {
             inputs.add_source_map(m);
+        }
+        if !wasm {
+            inputs.files.extend(crates.iter().flat_map(|c| c.native_archives.iter()).filter(|path| path.is_absolute()).cloned());
         }
         if !inputs.normalize() || !inputs.unchanged_since(loaded_at, &[]) {
             return;
@@ -3367,6 +3377,11 @@ impl Session {
                 continue;
             }
             let deps = all_deps(i);
+            // A native archive that uses another crate's archive must precede it.
+            let archives: Vec<_> = if module_writer.is_some() { vec![] } else {
+                std::iter::once(i).chain(deps.iter().rev().copied())
+                    .flat_map(|j| crates[j].native_archives.iter()).collect()
+            };
             let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
             let exe = match module_writer {
                 Some(_) => out_dir.join(format!("{exe_name}.wasm").as_str()),
@@ -3386,6 +3401,10 @@ impl Session {
                     stamp.push_str(&format!(" {} {t}", m.len()));
                 }
                 stamp.push('\n');
+            }
+            for archive in &archives {
+                use std::fmt::Write;
+                let _ = writeln!(stamp, "native {:?} {:?}", archive, file_stat(archive.as_path()));
             }
             let stamp_path = out_dir.join(format!("{exe_name}.linked").as_str());
             if !changed[i] && !deps.iter().any(|&j| changed[j]) && exe.exists() && std::fs::read_to_string(stamp_path.as_path()).is_ok_and(|s| s == stamp) {
@@ -3409,7 +3428,7 @@ impl Session {
                     std::fs::write(exe.as_path(), m).map_err(|e| format!("{}: {e}", exe.display()))?;
                 }
                 None => {
-                    let refs: Vec<&std::path::Path> = objs.iter().map(|p| p.as_path()).collect();
+                    let refs: Vec<_> = objs.iter().chain(archives).map(|p| p.as_path()).collect();
                     self.opts.link(&refs, exe.as_path())?;
                 }
             }
