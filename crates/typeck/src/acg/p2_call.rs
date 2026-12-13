@@ -12944,7 +12944,7 @@ impl Cx<'_> {
 
     /// Whether e names a parameter of the fn (its binding in the fn's outermost scope, not one a `let` shadows it by).
     /// Not a closure's (one whose type is inferred may be of an opaque type)
-    fn is_fn_param(&self, e: &Expr) -> bool {
+    pub(crate) fn is_fn_param(&self, e: &Expr) -> bool {
         if self.closure_body {
             return false;
         }
