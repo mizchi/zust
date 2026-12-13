@@ -3,6 +3,57 @@
 use zustc::{Options, Session};
 
 #[test]
+fn associated_type_alias_keeps_the_future_object_lifetime() {
+    let source = r#"
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+fn make() -> Pin<Box<dyn Future<Output = Result<u16, Infallible>> + Send>> {
+    Box::pin(std::future::ready(Ok(42)))
+}
+trait Produce {
+    type Future;
+    fn produce(&mut self) -> Self::Future;
+}
+struct Inner;
+impl Produce for Inner {
+    type Future = BoxFuture<'static, Result<u16, Infallible>>;
+    fn produce(&mut self) -> Self::Future { make() }
+}
+fn forward(inner: &mut Inner) -> Pin<Box<dyn Future<Output = Result<u16, Infallible>> + Send>> {
+    inner.produce()
+}
+fn main() { let _ = forward(&mut Inner); }
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn associated_type_alias_keeps_the_impl_lifetime() {
+    let source = r#"
+type Borrowed<'a> = &'a u8;
+trait Produce {
+    type Output;
+    fn produce(&mut self) -> Self::Output;
+}
+struct Inner<'a>(&'a u8);
+impl<'a> Produce for Inner<'a> {
+    type Output = Borrowed<'a>;
+    fn produce(&mut self) -> Self::Output { self.0 }
+}
+fn forward<'a>(inner: &mut Inner<'a>) -> &'a u8 { inner.produce() }
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let too_long = source.replace("-> &'a u8 { inner.produce() }", "-> &'static u8 { inner.produce() }");
+    let errors = check(&too_long);
+    assert!(errors.iter().any(|(_, message)| message.contains("must outlive `'static`")), "{errors:?}");
+}
+
+#[test]
 fn pinned_inherent_method_checks_the_object_lifetime() {
     let source = include_str!("acg/pinned_dyn_inherent_method.rs")
         .replace("trait Task: 'static {}", "trait Task {}");
