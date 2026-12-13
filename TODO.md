@@ -17,12 +17,12 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-13 11:47 UTC on `6bf0773`: 262 of 273 crates build (96.5% of their downloads); 104 errors in 14 packages.
+Survey of 2026-12-13 12:20 UTC on `a75a111`: 263 of 273 crates build (96.8% of their downloads); 104 errors in 14 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.3% | 3 |
-| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.5% | 1 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 0 |
 | 3 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.1% | 0 |
 | 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 0 |
 | 5 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.1% | 0 |
@@ -39,7 +39,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T1 | [#256](https://github.com/mizchi/zust/issues/256) | 1.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.5% | 1 | mismatched types (to sort by cause) |
+| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 1 | mismatched types (to sort by cause) |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.1% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.1% | 1 | false E0277 from recursive impls (typenum) |
