@@ -8179,6 +8179,29 @@ fn a_dyn_call_s_where_clause_an_unsafe_drop_in_place_patterns_through_references
 }
 
 #[test]
+fn foreign_functions_use_the_integer_abi_of_fieldless_enums() {
+    let source = r#"
+#[repr(u32)]
+enum Form { Short = 2, Long = 4 }
+unsafe extern "C" {
+    fn round_trip(form: Form) -> Form;
+}
+fn main() {
+    let form = unsafe { round_trip(Form::Short) };
+    assert_eq!(form as u32, 2);
+}
+    "#;
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let payload = source.replace("Long = 4", "Long(String)")
+        .replace("-> Form;", "-> u32;").replace("assert_eq!(form as u32, 2);", "assert_eq!(form, 2);");
+    let diagnostics = check(&payload);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("passing this struct by value")), "{diagnostics:?}");
+}
+
+#[test]
 fn a_transmute_of_fn_pointers_that_pass_differently_and_a_constant_array_s_len() {
     let first = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });

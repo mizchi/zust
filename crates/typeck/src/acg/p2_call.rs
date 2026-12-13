@@ -12947,15 +12947,32 @@ impl Cx<'_> {
         if self.prog.target.is_aarch64() && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
     }
 
+    /// A fieldless enum with an explicit integer representation has that integer's C ABI.
+    fn c_enum_tag(&self, ty: Ty) -> Option<Type> {
+        let Ty::Struct(id) = ty else { return None };
+        let sd = &self.prog.structs[id as usize];
+        let base = &self.prog.structs[self.prog.base_of(id) as usize];
+        if !sd.is_enum || !self.prog.reprs.contains_key(&base.name) || sd.variants.is_empty()
+            || sd.variants.iter().any(|variant| !variant.fields.is_empty())
+            || self.prog.size_align(sd.tag) != (sd.size, sd.align)
+        {
+            return None;
+        }
+        clif_ty(sd.tag)
+    }
+
     /// Lowers aggregate values at a foreign call. Rust fat pointers use a pair of scalar registers and zero-sized
     /// values are ignored. C aggregates use the target's aggregate classification and may return through sret.
     pub(crate) fn c_call(&mut self, target: CCall, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
         let mut it = cv.into_iter();
         let mut args = vec![];
+        let imported_c = matches!(target, CCall::Symbol(_)) && !sig.extern_rust;
         let ret_regs = match sret {
             Some(_) => {
                 let p = it.next().unwrap();
-                let classes = if sig.extern_rust && sig.ret.is_fat() {
+                let classes = if imported_c && let Some(tag) = self.c_enum_tag(sig.ret) {
+                    Some(vec![tag])
+                } else if sig.extern_rust && sig.ret.is_fat() {
                     Some(vec![PTR, PTR])
                 } else if sig.extern_rust && self.prog.size_align(sig.ret).0 == 0 {
                     Some(vec![])
@@ -12987,8 +13004,10 @@ impl Cx<'_> {
                 continue;
             }
             let v = it.next().unwrap();
-            if !pt.is_agg() {
-                match clif_ty(pt) {
+            let tag = if imported_c { self.c_enum_tag(pt) } else { None };
+            if !pt.is_agg() || tag.is_some() {
+                let v = if let Some(tag) = tag { self.b.ins().load(tag, mf(), v, 0) } else { v };
+                match tag.or_else(|| clif_ty(pt)) {
                     Some(t) if t.is_float() => nsrn += 1,
                     // (AAPCS64 starts an i128 at an even register)
                     Some(types::I128) => ngrn = if self.prog.target.is_aarch64() { ngrn.next_multiple_of(2) } else { ngrn } + 2,
