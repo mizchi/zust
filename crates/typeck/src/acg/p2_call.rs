@@ -5568,6 +5568,15 @@ impl Cx<'_> {
             self.bk_call_temps_end(t0);
         }
         self.bk_push(bk_late);
+        if method == "map_err" && r.is_ok() && self.bk_on()
+            && self.std_struct_name(sid) == "Result"
+            && self.prog.sigs[id as usize].impl_trait.is_none()
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && let [callback] = margs.as_slice()
+            && let Some(captures) = self.bk.cap_loans.get(&(strip_paren(callback) as *const Expr as usize))
+        {
+            self.bk.result_error_captures.insert(e as *const Expr as usize, captures.clone());
+        }
         if r.is_ok() && self.bk_on() && method == "filter_map"
             && self.prog.names[id as usize] == "Iterator::filter_map"
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
