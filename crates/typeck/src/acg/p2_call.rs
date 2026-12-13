@@ -6883,7 +6883,7 @@ impl Cx<'_> {
         {
             return true;
         }
-        matches!(at, Ty::Ref(mt, _) if !matches!(x, Ty::Struct(_)) && self.prog.builtin_method(x, m) == Some(Some(mt)))
+        matches!(at, Ty::Ref(mt, inner) if *inner == x && !matches!(x, Ty::Struct(_)) && self.prog.builtin_method(x, m) == Some(Some(mt)))
     }
 
     /// prim_trait_method's call on a receiver `&..&X` (X a struct) where trait impls of the method's name are for X's
@@ -7174,15 +7174,7 @@ impl Cx<'_> {
                     .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))?;
                 if let Some(id) = default {
                     let sig = &self.prog.sigs[id as usize];
-                    let tr = sig.trait_of.as_deref().unwrap();
-                    let count = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
-                    let mut trait_types = vec![None; count];
-                    trait_types[0] = Some(t);
-                    self.trait_args_from_receiver(sig, &mut trait_types);
-                    let Some(types) = trait_types.into_iter().skip(1).map(|ty| ty.map(|ty| self.prog.tn(ty))).collect::<Option<Vec<_>>>() else {
-                        return Ok(None);
-                    };
-                    let tr = if types.is_empty() { tr.to_string() } else { format!("{tr}<{}>", types.join(", ")) };
+                    let Some(tr) = self.slice_ref_trait_path(sig, t) else { return Ok(None) };
                     // The ordinary call path keeps a receiver reborrow alive
                     // when the default method returns a reference to its Self.
                     let source = format!("<{} as {tr}>::{method}", self.prog.tn(t));
@@ -8546,18 +8538,27 @@ impl Cx<'_> {
                 {
                     continue;
                 }
-                let cands = self.impl_args_for_bound(&tr, st);
-                if let [a] = cands.as_slice() {
-                    if a.len() == want.len() {
-                        let mut s2 = sol.to_vec();
-                        // A projection with a known base constrains the impl's argument.
-                        if want.iter().zip(a).all(|(&w, &x)| {
-                            let formal = self.prog.partial_subst(w, sol);
-                            self.prog.match_ty_exact(formal, x, &mut s2)
-                        }) {
-                            sol.copy_from_slice(&s2);
-                        }
+                let candidates = self.impl_args_for_bound(&tr, st);
+                let array_conversion = tr == "From" && matches!(want.as_slice(), [Ty::Array(..)])
+                    && !self.prog.tdb.user.contains(&tr);
+                if !array_conversion && candidates.len() != 1 {
+                    continue;
+                }
+                // The standard identity conversion can supply the array length.
+                // Other conversions for the result type have to match the written source type.
+                let identity = (array_conversion && matches!(st, Ty::Array(..))).then(|| vec![st]);
+                let mut inferred = candidates.into_iter().chain(identity).filter_map(|args| {
+                    if args.len() != want.len() {
+                        return None;
                     }
+                    let mut solution = sol.to_vec();
+                    want.iter().zip(args).all(|(&formal, actual)| {
+                        let formal = self.prog.partial_subst(formal, sol);
+                        self.prog.match_ty_exact(formal, actual, &mut solution)
+                    }).then_some(solution)
+                });
+                if let Some(candidate) = inferred.next() && inferred.all(|other| other == candidate) {
+                    sol.copy_from_slice(&candidate);
                 }
             }
         }
@@ -13896,6 +13897,19 @@ impl Cx<'_> {
         Program::same_dyn_ref(a, b)
     }
 
+    fn slice_ref_trait_path(&self, sig: &FnSig, receiver: Ty) -> Option<String> {
+        let tr = sig.trait_of.as_deref()?;
+        let count = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
+        if count <= 1 {
+            return Some(tr.to_owned());
+        }
+        let mut types = vec![None; count];
+        types[0] = Some(receiver);
+        self.trait_args_from_receiver(sig, &mut types);
+        let args = types.into_iter().skip(1).map(|ty| ty.map(|ty| self.prog.tn(ty))).collect::<Option<Vec<_>>>()?;
+        Some(format!("{tr}<{}>", args.join(", ")))
+    }
+
     /// A trait's default method of the program's impl for a reference that leaves it out (`impl Tr for &u8 {}` with
     /// Tr's `fn f(&self) -> u8 { 1 }`), where rustc's probe takes it: each step the receiver one deref further, by value
     /// then autoref'd, the first whose type is the method's self (`&&u8` for an `f(&self)` of Self = `&u8`, `&u8` for a
@@ -13910,7 +13924,7 @@ impl Cx<'_> {
         if cands.is_empty() || self.prog.blanket.contains_key(method) {
             return None;
         }
-        // (the referent under the receiver's references: a number, a struct of the program's or an object)
+        // The referent under the receiver's references.
         let mut x = rt;
         while let Ty::Ref(_, i) = x {
             x = *i;
@@ -13919,23 +13933,43 @@ impl Cx<'_> {
             p if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char) => self.prog.tn(p),
             Ty::Struct(s) if !self.prog.is_placeholder(s) => self.ty_key(x),
             Ty::Dyn(_) => format!("__dyn_{}", Self::dyn_ref_principal(x)?),
+            Ty::Slice(_) if matches!(rt, Ty::Ref(_, Ty::Ref(..))) => "__slice".into(),
             _ => return None,
         };
+        let slice = matches!(x, Ty::Slice(_));
         let same = |a: Ty, b: Ty| a == b || Self::same_dyn_ref(a, b);
         // (of a trait in scope: two traits of one name in two modules are told apart by it)
-        let visible = self.traits_in_scope();
-        let mut fits = cands.iter().filter(|&&(r, ref tr)| {
-            matches!(r, Ty::Ref(m, _) if same(r, Ty::Ref(m, intern(x)))) && visible.is_none_or(|v| v.iter().any(|t| t == tr))
+        let scope = self.traits_in_scope();
+        let visible = |tr: &str| {
+            scope.is_none_or(|names| {
+                names.iter().any(|name| name == tr) || slice && {
+                    let short = tr.rsplit("__").next();
+                    !names.iter().any(|name| name.rsplit("__").next() == short)
+                }
+            }) && (!slice || !self.prog.ref_trait_hidden(tr))
+        };
+        let mut fits = cands.iter().filter_map(|(pattern, tr)| {
+            let Ty::Ref(mutable, _) = *pattern else { return None };
+            let receiver = Ty::Ref(mutable, intern(x));
+            let matched = if same(*pattern, receiver) {
+                *pattern
+            } else if slice && self.prog.has_param(*pattern) && self.prog.ref_impl_pat_holds(receiver, tr) {
+                receiver
+            } else {
+                return None;
+            };
+            visible(tr).then_some((matched, tr))
         });
-        let &(r, ref tr) = fits.next()?;
-        if fits.next().is_some() {
+        let (r, tr) = fits.next()?;
+        if fits.any(|candidate| candidate != (r, tr)) {
             return None;
         }
         // (a method of an impl for a reference to x that defines it, of this trait or of another one in scope: the
         // probe's own lookup has it)
         let rk = format!("{key}::__ref_{method}");
         let defined = self.prog.index.get(&rk).into_iter().chain(self.prog.overloads.get(&rk).into_iter().flatten()).any(|&id| {
-            self.prog.sigs[id as usize].impl_trait.as_deref().is_none_or(|t2| t2 == tr || visible.is_none_or(|v| v.iter().any(|t| t == t2)))
+            (!slice || self.self_fits(id, r))
+                && self.prog.sigs[id as usize].impl_trait.as_deref().is_none_or(|t2| t2 == tr || visible(t2))
         });
         if defined {
             return None;
@@ -14005,7 +14039,8 @@ impl Cx<'_> {
                 if let Some(m) = autoref {
                     a0 = Expr::Ref(m, Box::new(a0));
                 }
-                let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{method}", self.prog.tn(r)), expr_start(recv)) else { return None };
+                let trait_path = if slice { self.slice_ref_trait_path(&self.prog.sigs[d as usize], r)? } else { tr.to_owned() };
+                let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&format!("<{} as {trait_path}>::{method}", self.prog.tn(r)), expr_start(recv)) else { return None };
                 if let Some(last) = p.segs.last_mut() {
                     last.args = gargs.to_vec();
                 }

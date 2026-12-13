@@ -7118,7 +7118,11 @@ impl Inf<'_> {
             }
         }
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型
-        if matches!(n, "zip" | "chain") && avs.len() == 1 {
+        if matches!(n, "zip" | "chain") && avs.len() == 1 && callee.is_none_or(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) == Some("Iterator")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+        }) {
             let mut base = self.resolve(avs[0]);
             let is_ref = matches!(base, Some(Ty::Ref(..)));
             // (`it.zip(dst)` with dst: &mut [T] / `zip(&mut v)`: its iter_mut, as IntoIterator for &mut gives)

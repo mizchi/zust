@@ -2447,7 +2447,20 @@ impl Insts {
                 let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.rsplit("::").next().unwrap_or(n);
-                    let inst_tr = || crate::traits::instantiate_bound(prog, tr, &gn, &args);
+                    let inst_tr = || {
+                        // Substitute array lengths as consts before displaying the bound's argument.
+                        if n == "From" && tr.contains(';')
+                            && let Some((_, inputs)) = crate::ast_summary::bound_args(tr)
+                            && let [input] = inputs.as_slice()
+                            && let Ok(input @ Ty::Array(..)) = prog.resolve_g(input, &gn)
+                        {
+                            let input = prog.subst(input, &args);
+                            if !prog.has_param(input) && !prog.names_placeholder(input, 0) {
+                                return Some(format!("From<{}>", prog.tn(input)));
+                            }
+                        }
+                        crate::traits::instantiate_bound(prog, tr, &gn, &args)
+                    };
                     let blanket = matches!(n, "Borrow" | "BorrowMut" | "Any" | "DoubleEndedIterator");
                     // (`&F` is every Fn trait F is; `&mut F` is FnMut and FnOnce when F is FnMut, never Fn of itself)
                     let fn_of_ref = match t {
