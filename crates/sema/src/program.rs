@@ -4935,7 +4935,7 @@ impl Program {
                                     return false;
                                 }
                                 let apart = matches!((own_block, block_of(c), mine, cs.self_ty),
-                                    (Some(i), Some(j), Some(a), Some(b)) if i != j && !p.self_tys_overlap(a, b, [&sums[i as usize], &sums[j as usize]]));
+                                    (Some(i), Some(j), Some(a), Some(b)) if i != j && !p.self_tys_overlap(a, b, Some([&sums[i as usize], &sums[j as usize]])));
                                 !apart
                             })
                         });
@@ -19377,7 +19377,7 @@ impl Program {
     /// Whether two impls' self types could be one type: they unify, each impl's type and const parameters its own
     /// (`Cake<T>` and `Cake<Box<U>>` could, `[u8; N]` and `[u8; 1]` at N = 1, `fn(T)` and `fn(i32)`; `W<i32>` and
     /// `W<u8>` could not, nor `Either<&L, &R>` and `Either<&mut L, &mut R>`, nor `W<T, T>` and `W<u8, u16>`)
-    fn self_tys_overlap(&self, a: Ty, b: Ty, headers: [&Summary; 2]) -> bool {
+    fn self_tys_overlap(&self, a: Ty, b: Ty, headers: Option<[&Summary; 2]>) -> bool {
         use crate::types::CONST_LEN_BASE;
         // (a binding: of impl s's parameter (a type parameter, or a const one), to a type of impl s2's. A const value is
         // `Array(Unit, n)`, as match_ty has it, and an array length `CONST_LEN_BASE + i` is const parameter i: one
@@ -19458,6 +19458,7 @@ impl Program {
         }
         let mut u = U { p: self, tys: FxMap::default() };
         if !u.ty(0, a, 1, b, 0) { return false; }
+        let Some(headers) = headers else { return true };
         // Unification can link parameters from both headers before one is fixed to a DST.
         // Check the implicit Sized obligation against the final bindings on both sides.
         fn unsized_binding(u: &U<'_>, side: u8, t: Ty, depth: u32) -> bool {
@@ -19582,7 +19583,7 @@ impl Program {
                         _ => None,
                     };
                     let apart = matches!((ia.self_ty, ib.self_ty, header(a), header(b)),
-                        (Some(x), Some(y), Some(ha), Some(hb)) if !self.self_tys_overlap(x, y, [ha, hb]));
+                        (Some(x), Some(y), Some(ha), Some(hb)) if !self.self_tys_overlap(x, y, Some([ha, hb])));
                     if !apart {
                         let c = &self.consts[a as usize];
                         return Err(format!("{}:1: duplicate definition of `{}`", items[c.item as usize].line, c.name));
@@ -19645,6 +19646,57 @@ impl Program {
         let ty = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone()], pos: Default::default() });
         let ts = crate::ast_types::tysyn(&ty, Some(&TySyn::Named("Self".into()))).ok()?;
         self.resolve_env(&ts, env).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// An alias in a value path. Keep the type symbolic so fixed arguments
+    /// and repeated parameters survive inference.
+    pub fn inferred_alias_self(&self, path: &crate::parse::Path, env: &TyEnv, edition: u16) -> Option<(Ty, usize)> {
+        let [prefix @ .., owner, _] = path.segs.as_slice() else { return None };
+        let name = &owner.name;
+        if !self.aliases.contains_key(name) || env.params.iter().any(|(parameter, _)| parameter == name) {
+            return None;
+        }
+        if !prefix.is_empty() && self.strip_mods_p(&PPath::of(path)).is_none_or(|p| p.segs.len() != 2) {
+            return None;
+        }
+        let (sid, arity) = if owner.args.is_empty() {
+            self.generic_nominal_alias_pattern(name, edition)?
+        } else {
+            if !owner.args.iter().any(|arg| matches!(arg, crate::parse::GArg::Ty(ty) if crate::ast_summary::has_infer(ty))) {
+                return None;
+            }
+            let qualifier = crate::parse::Path { global: false, segs: vec![owner.clone()], call_origin: None, pos: path.pos };
+            self.generic_record_alias(&qualifier, env, edition)?.ok()?
+        };
+        Some((Ty::Struct(sid), arity))
+    }
+
+    fn generic_nominal_alias_pattern(&self, name: &str, edition: u16) -> Option<(u32, usize)> {
+        let (parameters, body) = self.aliases.get(name)?;
+        if parameters.is_empty() || !matches!(body, TySyn::Named(_) | TySyn::App(..)) {
+            return None;
+        }
+        let parameters: Vec<_> = parameters.iter().map(String::as_str).collect();
+        let edition = self.alias_editions.get(name).copied().unwrap_or(edition);
+        let Ty::Struct(sid) = self.resolve_g_edition(body, &parameters, edition).ok()? else { return None };
+        Some((sid, parameters.len()))
+    }
+
+    /// Inherent items are looked up using the owner before arguments or the
+    /// expected result constrain the call. Distinct compatible impls are ambiguous.
+    pub fn alias_inherent_fn(&self, id: u32, owner: Ty) -> R<Option<u32>> {
+        let name = self.names[id as usize].split('#').next().unwrap_or("");
+        let Some(group) = self.overloads.get(name) else { return Ok(None) };
+        let mut matches = group.iter().copied().filter(|&candidate| {
+            let sig = &self.sigs[candidate as usize];
+            sig.impl_trait.is_none() && sig.trait_of.is_none()
+                && sig.self_ty.is_some_and(|ty| self.self_tys_overlap(owner, ty, None))
+        });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err("multiple applicable items in scope (E0034)".into());
+        }
+        Ok(first)
     }
 
     /// Of the functions of one name in impls for other instances of a type (self_ty_groups: `impl W<u8> { fn new() }`
@@ -23082,13 +23134,9 @@ impl Program {
             debug_assert_eq!(only.name, last.name);
             last.name.as_str()
         };
-        let (params, rhs) = self.aliases.get(name)?;
-        if params.is_empty() || !matches!(rhs, TySyn::Named(_) | TySyn::App(..)) {
-            return None;
-        }
-        let names: Vec<&str> = params.iter().map(String::as_str).collect();
+        let (sid, _) = self.generic_nominal_alias_pattern(name, edition)?;
+        let (params, _) = self.aliases.get(name)?;
         let alias_edition = self.alias_editions.get(name).copied().unwrap_or(edition);
-        let Ty::Struct(sid) = self.resolve_g_edition(rhs, &names, alias_edition).ok()? else { return None };
         if self.structs[sid as usize].is_enum || self.assoc_placeholder_of(sid).is_some() {
             return None;
         }

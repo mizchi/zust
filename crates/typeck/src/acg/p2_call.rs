@@ -5079,7 +5079,7 @@ impl Cx<'_> {
                     if self.rg_on() || self.rg.eligible {
                         self.rg.call_sp = borrowck::pos(e);
                     }
-                    let r = self.call_fn_mode(id, Some((bv, Ty::Box(bi))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None);
+                    let r = self.call_fn_mode(id, Some((bv, Ty::Box(bi))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None, None);
                     // (the result's tree is this call's, as on the other path)
                     self.rg_took_call(e);
                     // (the call takes the receiver after its arguments: what the holder holds ends there, not
@@ -5144,7 +5144,7 @@ impl Cx<'_> {
                         }
                     };
                     self.check_unsafe_call(id, msp.start)?;
-                    return self.call_fn_mode(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None);
+                    return self.call_fn_mode(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None, None);
                 }
             }
         }
@@ -5500,7 +5500,7 @@ impl Cx<'_> {
             let split = detached_collect.then_some(true).or_else(|| referent.then_some(false));
             self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split)
         };
-        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None);
+        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None, None);
         if let Some(t0) = apart {
             self.bk_call_temps_end(t0);
         }
@@ -8032,6 +8032,27 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// The alias's fixed pieces seed the call. Keep its full shape for
+    /// validation once the impl's arguments have been inferred.
+    pub(crate) fn alias_self_arguments(&self, sig: &FnSig, pattern: Ty, sol: &mut [Option<Ty>]) {
+        let Some(owner) = sig.self_ty.or_else(|| sig.trait_of.as_ref().map(|_| Ty::Param(0))) else { return };
+        let mut args = vec![None; sol.len()];
+        if self.prog.match_ty_exact(owner, pattern, &mut args) {
+            for (slot, arg) in sol.iter_mut().zip(args) {
+                *slot = slot.or(arg.filter(|&t| !self.prog.has_param(t)));
+            }
+        }
+    }
+
+    pub(crate) fn check_alias_self(&self, sig: &FnSig, (pattern, arity): (Ty, usize), at: Sp) -> R<()> {
+        if let Some(owner) = sig.self_ty
+            && !self.prog.match_ty_exact(pattern, owner, &mut vec![None; arity])
+        {
+            return err(at, format!("mismatched types: `{}` does not match the type alias in this call (E0308)", self.prog.tn(owner)));
+        }
+        Ok(())
+    }
+
     pub(crate) fn turbofish_sol(&self, sig: &FnSig, turbofish: Option<&[GArg]>) -> R<Vec<Option<Ty>>> {
         let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
         if let (Some(t), Some(st)) = (self.seg_self, sig.self_ty) {
@@ -10311,10 +10332,10 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call_fn(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp) -> R<V> {
-        self.call_fn_mode(id, recv, args, turbofish, expected, span, false, false, None, None)
+        self.call_fn_mode(id, recv, args, turbofish, expected, span, false, false, None, None, None)
     }
 
-    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, fixed_trait_args: bool, moved_field: Option<StackSlot>, inferred: Option<Box<crate::ast_infer::OpaqueCallTypes>>) -> R<V> {
+    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, fixed_trait_args: bool, moved_field: Option<StackSlot>, inferred: Option<Box<crate::ast_infer::OpaqueCallTypes>>, alias_owner: Option<(Ty, usize)>) -> R<V> {
         // (a compound assignment's: taken here, so that a call among its arguments does not)
         let act = self.bk.activate.take();
         let t0 = self.bk.call_temps.len();
@@ -10329,7 +10350,7 @@ impl Cx<'_> {
         let tp0 = std::mem::replace(&mut self.trait_pick, tp);
         // (a method call nothing expects a type of, of a generic callee: the type inference's, Cx::method_peek_hint)
         let hinted = self.peek_m != 0 && expected.is_none() && self.peek_ret.is_none() && self.prog.sigs[id as usize].is_generic() && self.method_peek_hint(id, recv.map(|r| r.1), args.first().copied());
-        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once, moved_field, inferred);
+        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once, moved_field, inferred, alias_owner);
         if hinted {
             self.peek_ret = None;
         }
@@ -10584,7 +10605,7 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>, inferred: Option<Box<crate::ast_infer::OpaqueCallTypes>>) -> R<V> {
+    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>, inferred: Option<Box<crate::ast_infer::OpaqueCallTypes>>, alias_owner: Option<(Ty, usize)>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
         let open_args = std::mem::take(&mut self.bk.open_args);
@@ -10659,6 +10680,9 @@ impl Cx<'_> {
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
         let mut initial_types = self.turbofish_sol(&sig0, turbofish)?;
+        if let Some((pattern, _)) = alias_owner {
+            self.alias_self_arguments(&sig0, pattern, &mut initial_types);
+        }
         if let Some(actual) = &self.seg_targs
             && let Some(patterns) = self.prog.generic_impl_fn_targs.get(&id)
             && !self.bind_impl_targs(patterns, actual, &mut initial_types)
@@ -12333,6 +12357,9 @@ impl Cx<'_> {
         let r = self.resolve_call(id, &arg_tys, sol0, expected, span);
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
         let (mut target, sig) = r?;
+        if let Some(alias) = alias_owner {
+            self.check_alias_self(&sig, alias, if span.line == 0 { rg_sp } else { span })?;
+        }
         let name = self.prog.names[id as usize].as_str();
         if self.user_code && matches!(name, "Iterator::collect" | "Iterator::sum" | "Iterator::product")
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)

@@ -4171,7 +4171,8 @@ impl Cx<'_> {
         } else {
             None
         };
-        let expected = if overloads.is_some() {
+        let alias_owner = if q.is_none() { self.prog.inferred_alias_self(p, &self.env, self.edition()) } else { None };
+        let expected = if overloads.is_some() || alias_owner.is_some() {
             let is_known_pointer = |ty: Ty| matches!(ty, Ty::Fn(_)) && !self.prog.has_param(ty);
             expected.filter(|&ty| is_known_pointer(ty))
                 .or_else(|| self.lets.get(&(e as *const Expr as usize)).copied().filter(|&ty| is_known_pointer(ty)))
@@ -4228,6 +4229,10 @@ impl Cx<'_> {
         if matches!(expected, Some(Ty::Fn(_))) && self.prog.names[id as usize] == "__core_transmute" {
             return err(SP, "cannot coerce intrinsics to function pointers");
         }
+        let id = match alias_owner {
+            Some((pattern, _)) => self.prog.alias_inherent_fn(id, pattern).map_err(|e| self.at(p.pos, e))?.unwrap_or(id),
+            None => id,
+        };
         let sig0 = self.prog.sigs[id as usize].clone();
         let last = p.segs.last().unwrap();
         let tf: Option<&[GArg]> = if last.args.is_empty() { None } else { Some(&last.args[..]) };
@@ -4235,8 +4240,11 @@ impl Cx<'_> {
             self.lifetime_args(&sig0, tf, false)?;
         }
         let mut sol = self.turbofish_sol(&sig0, tf)?;
+        if let Some((pattern, _)) = alias_owner {
+            self.alias_self_arguments(&sig0, pattern, &mut sol);
+        }
         // A trait's default function item takes Self from the qualified type.
-        if sig0.trait_of.is_some() && sol.first() == Some(&None) {
+        if alias_owner.is_none() && sig0.trait_of.is_some() && sol.first() == Some(&None) {
             let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
             if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
@@ -4245,9 +4253,7 @@ impl Cx<'_> {
         // (an impl's method through its self type, `<Box<Num> as Parse>::parse` of `impl<T: Parse> Parse for Box<T>`:
         // the impl's parameters from it)
         if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none))
-            && !(q.is_none() && sig0.impl_trait.is_none()
-                && matches!(p.segs.as_slice(), [.., owner, _] if owner.args.is_empty()
-                    && self.prog.bare_alias_default_base(&owner.name).is_some()))
+            && alias_owner.is_none()
         {
             let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_self_ty(p));
             if let Some(qt) = qt.filter(|&t| !self.prog.has_param(t)) {
@@ -4289,6 +4295,9 @@ impl Cx<'_> {
         } else {
             (id, sig0)
         };
+        if let Some(alias) = alias_owner {
+            self.check_alias_self(&sig, alias, p.pos)?;
+        }
         // An externally defined C function uses the same aggregate classification for either kind of call.
         if sig.is_extern != sig.foreign_abi
             && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))
