@@ -504,6 +504,33 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// A trait-object assignment can update the destination through coercion.
+    /// The concrete reference still has the same type at its other uses.
+    pub(crate) fn unify_assigned(&mut self, target: u32, source: u32) {
+        let destination = self.find(target);
+        let value = self.find(source);
+        if let (Some(Shape::Ref(_, to)), Some(Shape::Ref(_, from))) =
+            (self.shape[destination as usize], self.shape[value as usize])
+        {
+            let to = self.find(to);
+            let from = self.find(from);
+            match (self.shape[to as usize], self.shape[from as usize]) {
+                (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) => {}
+                (Some(Shape::Known(Ty::Dyn(bound))), Some(actual)) => {
+                    if matches!(actual, Shape::Clo(..)) {
+                        self.unify(to, from);
+                    } else {
+                        self.object_bindings(from, bound, to);
+                    }
+                    return;
+                }
+                (Some(_), Some(Shape::Known(Ty::Dyn(_)))) => return,
+                _ => {}
+            }
+        }
+        self.unify(target, source);
+    }
+
     pub fn unify(&mut self, a: u32, b: u32) {
         let (a, b) = (self.find(a), self.find(b));
         if a == b {

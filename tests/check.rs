@@ -8299,6 +8299,29 @@ fn impl_in_generics_but_not_a_raw_identifier() {
     assert_eq!(first("trait r#impl {}\nfn f<T: Iterator<Item: r#impl>>() {}\nfn main() {}\n"), None);
 }
 
+#[test]
+fn reference_coercion_in_assignment_preserves_the_source_type() {
+    let source = r#"trait Number { fn number(&self) -> u8; }
+struct Record { field: u8 }
+impl Number for Record { fn number(&self) -> u8 { self.field } }
+fn number(value: &Record) -> u8 {
+    let erased: &dyn Number;
+    erased = value;
+    let a = value.field;
+    let named: &dyn Number = value;
+    a + value.field + erased.number() + named.number()
+}
+fn main() { assert_eq!(number(&Record { field: 3 }), 12); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let errors = s.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let invalid = source.replace("impl Number for Record { fn number(&self) -> u8 { self.field } }", "");
+    let errors = s.check(&invalid);
+    assert!(errors.iter().any(|error| error.msg.contains("Number")), "{errors:?}");
+}
+
 /// `let _: Rc<dyn Tr> = ..` drops its annotation only for an Rc (an Arc for an Arc): another value is a mismatch, as
 /// rustc reports it (CodeRabbit on #224)
 #[test]
