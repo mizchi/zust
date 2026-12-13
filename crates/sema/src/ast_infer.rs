@@ -3888,39 +3888,43 @@ impl Inf<'_> {
                 value
             }
             Expr::Struct(p, fs, base) => {
-                let mut args = vec![];
-                // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
+                let variant = self.variant_by(p);
                 let prog = self.prog;
-                let aliased = || match p.segs.as_slice() {
-                    [s] if s.args.is_empty() => prog.alias_struct(&s.name),
-                    _ => None,
-                };
-                let fields = if self.ordered_arguments {
-                    self.variant_by(p).map(|(s, v)| (s, Some(v)))
-                        .or_else(|| self.struct_by_turbofish(p).or_else(|| self.struct_by(p)).or_else(aliased).map(|s| (s, None)))
-                        .map(|(s, v)| self.constructor_fields(p, s, v, self.aggregate_var(e))).unwrap_or_default()
-                } else { Vec::new() };
-                for (n, x) in fs {
-                    let param = fields.iter().find(|(name, _)| name == n).map(|f| f.1);
-                    args.push((n.clone(), self.expr_for_param(x, param)));
-                }
-                let v = if let Some((sid, vi)) = self.variant_by(p) {
-                    self.adt_ctor(sid, Some(vi), args)
-                } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
-                    // (with the instance a turbofish writes, `OppOrder::<3, u32> { arr: [0, 0, 0] }`)
-                    let v = self.adt_ctor(sid, None, args);
-                    if p.segs.last().is_some_and(|s| !s.args.is_empty()) && let Some(t) = self.variant_turbofish(p, sid) {
+                let direct = variant.is_none().then(|| {
+                    self.struct_by(p).or_else(|| self.struct_by_turbofish(p)).or_else(|| match p.segs.as_slice() {
+                        [seg] if seg.args.is_empty() => prog.alias_struct(&seg.name),
+                        _ => None,
+                    })
+                }).flatten();
+                let expected = self.aggregate_var(e);
+                let v = if let Some((sid, vi)) = variant.map(|(s, v)| (s, Some(v))).or_else(|| direct.map(|s| (s, None))) {
+                    let fields = self.constructor_fields(p, sid, vi, expected);
+                    let args = fs.iter().map(|(name, expr)| {
+                        let param = fields.iter().find(|(field, _)| field == name).map(|f| f.1);
+                        (name.clone(), self.expr_for_param(expr, param))
+                    }).collect();
+                    let v = self.adt_ctor(sid, vi, args);
+                    if vi.is_none() && let Some(t) = self.variant_turbofish(p, sid) {
                         self.unify_written(v, t);
                     }
                     v
-                } else if let Some(sid) = self.struct_by_turbofish(p) {
-                    // (`S::<u32> { t: 1 }`: the instance the turbofish writes)
-                    let v = self.adt_ctor(sid, None, args);
-                    if let Some(t) = self.variant_turbofish(p, sid) {
-                        self.unify_written(v, t);
+                } else if let Some(Ok((sid, arity))) = prog.generic_record_alias(p, self.env, self.edition) {
+                    // One variable per alias parameter preserves equality between repeated arguments such as Pair<T, T>.
+                    let mut params = vec![None; arity];
+                    let v = self.known_g(Ty::Struct(sid), &mut params);
+                    if let Some(expected) = expected {
+                        self.unify(v, expected);
+                    }
+                    let fields = self.pat_fields(v, sid, None);
+                    for (name, expr) in fs {
+                        let param = fields.iter().find(|(field, _)| field == name).map(|f| f.1);
+                        self.expr_for_param(expr, param);
                     }
                     v
                 } else {
+                    for (_, expr) in fs {
+                        self.expr(expr);
+                    }
                     self.var()
                 };
                 // (`S { a, ..base }`: the base is the struct's type, `..input.parse()?` of `fn parse<T: Parse>` a
@@ -4811,6 +4815,22 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
+        if let (Expr::Path(None, path), [argument]) = (f, args)
+            && self.prog.std_to_owned_path(path)
+        {
+            let value = self.expr(argument);
+            if let Some(ty) = self.resolve(value) {
+                if let Some(owned) = self.prog.to_owned_clone_target(ty) {
+                    return self.known(owned);
+                }
+                if let Ty::Ref(_, target) = ty
+                    && let Some(owned) = self.prog.assoc_of_trait(*target, "Owned", "ToOwned")
+                {
+                    return self.known(owned);
+                }
+            }
+            return self.apply(self.fn_by(path), vec![value], 0);
+        }
         // (`str::trim(s)` / `str::to_string(s)`: a method of `str` by the primitive's path, the method call on s, as
         // the code generator's; what `.map(str::trim)` is written as (ctors). Not `core::str`'s functions,
         // `str::from_utf8(b)`, nor a program's own `str` module's)
@@ -6846,6 +6866,25 @@ impl Inf<'_> {
             Some(Shape::Adt(b, _, _)) => Some(b),
             _ => None,
         };
+        if args.is_empty() && tf.is_empty() && matches!(n, "as_mut" | "as_ref") && self.named_trait.is_none()
+            && let Some(pin) = sid.filter(|&sid| self.prog.is_prelude_pin(sid)).map(|sid| self.prog.base_of(sid))
+            && let [pointer] = self.adt_view(rv, pin).as_slice()
+        {
+            // Pin::as_mut and Pin::as_ref reborrow the pointee. Keep the pointee's type variable, including dyn T.
+            let mutable = n == "as_mut";
+            let root = self.find(*pointer);
+            let pointee = match self.shape[root as usize] {
+                Some(Shape::Bx(target)) => Some(target),
+                Some(Shape::Ref(borrow, target)) if borrow || !mutable => Some(target),
+                Some(Shape::Known(Ty::Box(target))) => Some(self.known(*target)),
+                Some(Shape::Known(Ty::Ref(borrow, target))) if borrow || !mutable => Some(self.known(*target)),
+                _ => None,
+            };
+            if let Some(pointee) = pointee {
+                let borrow = self.with(Shape::Ref(mutable, pointee));
+                return self.adt(pin, vec![borrow]);
+            }
+        }
         // (a method with `self`: an associated function of the name is none (self_method), by the reference the receiver
         // reaches its struct through last, as the lowering's lookup (self_method_at))
         let mut wrap = None;
@@ -7807,7 +7846,7 @@ impl Inf<'_> {
                     // (or a default method of its trait: `data.m()` with `trait Tr { fn m(self) {..} }`)
                     let id = self.prog.prim_self_method(t, n).filter(|&id| self.prog.sigs[id as usize].impl_trait.is_some() && self.prog.sigs[id as usize].params.first() == Some(&t));
                     let visible = |d: &u32| !self.prog.sigs[*d as usize].trait_of.as_deref().is_some_and(|tr| self.prog.ref_trait_hidden(tr));
-                    id.or_else(|| self.prog.ref_self_default(t, n, None).ok().flatten().filter(visible)).map(|id| (id, t))
+                    id.or_else(|| self.prog.ref_self_default(t, n, None, |_| true).ok().flatten().filter(visible)).map(|id| (id, t))
                 };
                 // (before the slice's own: rustc's probe takes the method by value at the reference's step, where one
                 // of `impl Read for &[u8]` would take `&mut &[u8]`)

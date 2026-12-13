@@ -669,7 +669,7 @@ impl Cx<'_> {
                 }).collect();
                 srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
                 if !loans.is_empty() {
-                    self.bk.collected_map_loans.insert(e as *const Expr as usize, loans);
+                    self.bk.iterator_item_loans.insert(e as *const Expr as usize, loans);
                 }
             }
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
@@ -1974,6 +1974,39 @@ impl Cx<'_> {
         //  that takes the pin, `self: Pin<&mut Self>`)
         let receiver_type = self.peek(recv);
         if let Some(Ty::Struct(sid)) = receiver_type {
+            // The Pin itself is the receiver of an inherent method with
+            // `self: Pin<&mut Self>`. The object's vtable and Deref do not
+            // supply that method.
+            let receiver = Ty::Struct(sid);
+            if self.explicit_trait.is_none()
+                && let Some((mutable, Ty::Dyn(object))) = self.prog.pinned_reference(receiver)
+                && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())
+            {
+                let (principal, _) = self.dyn_trait_args(object);
+                let base = principal.rsplit("::").next().unwrap_or(&principal);
+                let name = format!("__dyn_{base}::{method}");
+                let first = self.prog.index.get(&name).copied();
+                let mut candidates = first.into_iter().chain(self.prog.overloads.get(&name).into_iter().flatten().copied());
+                if let Some(id) = candidates.find(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.has_self && sig.impl_trait.is_none() && sig.params.first() == Some(&receiver)
+                })
+                {
+                    let vtable_method = self.prog.dyn_methods(&principal).into_iter().any(|other| {
+                        let sig = &self.prog.sigs[other as usize];
+                        sig.has_self && self.prog.names[other as usize].rsplit("::").next() == Some(method)
+                            && sig.params.first().and_then(|&ty| self.prog.pinned_reference(ty))
+                                == Some((mutable, Ty::Param(0)))
+                    });
+                    if vtable_method && self.user_code {
+                        return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                    }
+                    self.check_unsafe_call(id, msp.start)?;
+                    let args: Vec<&Expr> = std::iter::once(recv.as_ref()).chain(margs.iter()).collect();
+                    let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+                    return self.call_fn(id, None, &args, tf, expected, msp.at);
+                }
+            }
             let base = self.prog.base_of(sid);
             let pin = self.prog.structs[base as usize].name == "Pin" && self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
             if pin && method == "poll" && self.user_code && self.prog.deny_future_prelude_collision
@@ -4210,7 +4243,7 @@ impl Cx<'_> {
                     self.bk_acc(recv, borrowck::Acc::Move);
                 }
                 let args = margs.iter().collect::<Vec<_>>();
-                let apart = self.recv_apart_begin(id, receiver, recv_mark, false, false);
+                let apart = self.recv_apart_begin(id, receiver, recv_mark, false, None);
                 let result = self.call_fn(id, Some((value, receiver)), &args, tf, expected, SP);
                 if let Some(temporaries) = apart {
                     self.bk_call_temps_end(temporaries);
@@ -4856,7 +4889,7 @@ impl Cx<'_> {
                         };
                         self.prog.match_ty_exact(self_t, rt, &mut vec![None; sig.generics.len()])
                     };
-                    if own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref())
+                    if own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref(), |_| true)
                         .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{name}` (E0034)")))?.is_some()
                     {
                         pick = Some(m);
@@ -5062,7 +5095,7 @@ impl Cx<'_> {
                     if !(self.unsafe_ok == 0 && self.prog.sigs[id as usize].is_unsafe && self.mixed_safety(id)) {
                         self.check_unsafe_call(id, msp.start)?;
                     }
-                    let apart = self.recv_apart_begin(id, p0t, recv_mark, false, false);
+                    let apart = self.recv_apart_begin(id, p0t, recv_mark, false, None);
                     // (the method the Pin receiver step chose, by the traits in scope: not another trait's of the same
                     // receiver that the overload choice would take first)
                     let keep = pin_target_method == Some((sid, Ok(id)));
@@ -5439,7 +5472,21 @@ impl Cx<'_> {
         let referent = matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
             && a.first().is_some_and(|c| self.bk_clo_referent_call(c)))
             && matches!(recv_ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "Option" | "Result"));
-        let apart = if ref_rvalue { self.ref_recv_apart_begin(recv_mark) } else { self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, referent) };
+        let detached_collect = if self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && let Some(copies_referent) = self.bk_mapped_items(recv)
+        {
+            self.bk.mapped_collections.insert(e as *const Expr as usize, copies_referent);
+            !copies_referent
+        } else {
+            false
+        };
+        let apart = if ref_rvalue {
+            self.ref_recv_apart_begin(recv_mark)
+        } else {
+            let split = detached_collect.then_some(true).or_else(|| referent.then_some(false));
+            self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split)
+        };
         let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None);
         if let Some(t0) = apart {
             self.bk_call_temps_end(t0);
@@ -5480,6 +5527,36 @@ impl Cx<'_> {
             self.bk_call_temps_end(t0);
         }
         self.bk_push(bk_late);
+        if r.is_ok() && self.bk_on() && method == "filter_map"
+            && self.prog.names[id as usize] == "Iterator::filter_map"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && let [callback] = margs.as_slice()
+            && let Some(loans) = self.bk.cap_loans.get(&(strip_paren(callback) as *const Expr as usize))
+        {
+            let loans: Vec<u32> = loans.iter().copied()
+                .filter(|loan| self.bk.confined.contains_key(loan) && !self.bk.confined_as.contains_key(loan))
+                .collect();
+            if !loans.is_empty() {
+                self.bk.filter_map_callback_loans.insert(e as *const Expr as usize, loans);
+            }
+        }
+        if r.is_ok() && self.bk_on() && method == "next"
+            && self.std_struct_name(sid) == "FilterMap"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Iterator")
+            && let Some(loans) = self.bk.filter_map_callback_loans.remove(&(strip_paren(recv) as *const Expr as usize))
+        {
+            // These loans keep the callback alive through the call, then end before its item is used.
+            if let Some(frame) = recv_mark.0.checked_sub(1).and_then(|i| self.bk.frames.get_mut(i))
+                && frame.len() > recv_mark.1
+            {
+                let kept: Vec<_> = frame.drain(recv_mark.1..)
+                    .filter(|source| !matches!(source, borrowck::Src::Loan(loan) if loans.contains(loan)))
+                    .collect();
+                frame.extend(kept);
+            }
+            self.bk.iterator_item_loans.insert(e as *const Expr as usize, loans);
+        }
         r
     }
 
@@ -5883,8 +5960,7 @@ impl Cx<'_> {
             && crate::ast_closure::moves_capture_places(closure, std::slice::from_ref(name), &|expr, names, _| {
                 !names.is_empty() && self.call_moves_capture(expr, name)
             })
-            || self.prog.moved_by_name(ty)
-                && crate::ast_closure::gives_away(closure, name, &|method| self.prog.method_takes_self(ty, method))
+            || self.prog.capture_moves_by_value(closure, name, ty)
     }
 
     /// std's `AsMut<str>` of `recv.as_mut()`: `recv.as_mut_str()` of a String, `&mut *recv` of a str (through `&mut`
@@ -7046,7 +7122,7 @@ impl Cx<'_> {
             let by_value_default = own
                 .filter(|&id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..)))))
                 .filter(|_| self.explicit_trait.as_ref().is_none_or(|(m, _)| m != method))
-                .and_then(|_| self.prog.ref_self_default(t, method, None).ok().flatten())
+                .and_then(|_| self.prog.ref_self_default(t, method, None, |_| true).ok().flatten())
                 .filter(|&d| self.prog.sigs[d as usize].has_self && !matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(..))))
                 .filter(|&d| !self.prog.sigs[d as usize].trait_of.as_deref().is_some_and(|tr| self.prog.ref_trait_hidden(tr)));
             if let Some(d) = by_value_default {
@@ -7065,6 +7141,48 @@ impl Cx<'_> {
                 args.extend(margs.iter().cloned());
                 let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
                 return self.expr(&c, expected).map(Some);
+            }
+        }
+        if let Ty::Ref(_, slice @ Ty::Slice(_)) = t
+            && !self.prog.ref_impl_defaults(method).is_empty()
+        {
+            let named = self.explicit_trait.as_ref().filter(|(name, _)| name == method).map(|(_, tr)| tr.as_str());
+            let overridden = self.prog.prim_self_method(t, method).is_some_and(|id| self.self_fits(id, t));
+            if !overridden && (named.is_some() || !self.own_method_at(*slice, t, method)) {
+                let visible = |tr: &str| {
+                    let short = tr.rsplit("__").next();
+                    self.traits_in_scope().is_none_or(|scope| {
+                        scope.iter().any(|name| name == tr)
+                            || !scope.iter().any(|name| name.rsplit("__").next() == short)
+                    })
+                        && !self.prog.ref_trait_hidden(tr)
+                };
+                let default = self.prog.ref_self_default(t, method, named, visible)
+                    .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))?;
+                if let Some(id) = default {
+                    let sig = &self.prog.sigs[id as usize];
+                    let tr = sig.trait_of.as_deref().unwrap();
+                    let count = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
+                    let mut trait_types = vec![None; count];
+                    trait_types[0] = Some(t);
+                    self.trait_args_from_receiver(sig, &mut trait_types);
+                    let Some(types) = trait_types.into_iter().skip(1).map(|ty| ty.map(|ty| self.prog.tn(ty))).collect::<Option<Vec<_>>>() else {
+                        return Ok(None);
+                    };
+                    let tr = if types.is_empty() { tr.to_string() } else { format!("{tr}<{}>", types.join(", ")) };
+                    // The ordinary call path keeps a receiver reborrow alive
+                    // when the default method returns a reference to its Self.
+                    let source = format!("<{} as {tr}>::{method}", self.prog.tn(t));
+                    let Ok(Expr::Path(owner, mut path)) = crate::parse::parse_expr_at(&source, msp.at) else { return Ok(None) };
+                    path.segs.last_mut().unwrap().args = gargs.clone();
+                    let receiver = match sig.params.first() {
+                        Some(Ty::Ref(m, Ty::Param(0))) => Expr::Ref(*m, Box::new(recv.clone())),
+                        _ => recv.clone(),
+                    };
+                    let args = std::iter::once(receiver).chain(margs.iter().cloned()).collect();
+                    let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(owner, path)), args));
+                    return self.expr(call, expected).map(Some);
+                }
             }
         }
         // (impls of traits of one method for `X<T>`, `&X<T>`, `&&X<T>`.. with bounds, `(&&&&&&x).value_parser()` of
@@ -7279,7 +7397,7 @@ impl Cx<'_> {
                     .is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(),
                         Some(Ty::Ref(m, inner)) if Some(*m) == wrap && !matches!(**inner, Ty::Ref(..))));
                 let default = if named.is_some() || !same_receiver {
-                    self.prog.ref_self_default(t, method, named.as_deref())
+                    self.prog.ref_self_default(t, method, named.as_deref(), |_| true)
                         .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))?
                 } else {
                     None
@@ -7667,7 +7785,7 @@ impl Cx<'_> {
             }
             _ => (v, t),
         };
-        let apart = if recv_is_ref { None } else { self.recv_apart_begin(id, recv_ty, recv_mark, false, false) };
+        let apart = if recv_is_ref { None } else { self.recv_apart_begin(id, recv_ty, recv_mark, false, None) };
         let args: Vec<&Expr> = margs.iter().collect();
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP).map(Some);
         if let Some(t0) = apart {
@@ -7703,7 +7821,7 @@ impl Cx<'_> {
 
     /// A receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until the
     /// call (bk_call_temps_end of the result), not in the result
-    pub(crate) fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, referent: bool) -> Option<usize> {
+    pub(crate) fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, split: Option<bool>) -> Option<usize> {
         let apart_t0 = self.bk.call_temps.len();
         // (a `&self` / `&mut self` method whose result names no lifetime, tokio oneshot's `inner.poll_recv(cx)` of
         // `fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>>`: the receiver's loans are held
@@ -7747,8 +7865,8 @@ impl Cx<'_> {
             && self.bk.frames.len() == recv_mark.0
             && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
         {
-            if referent {
-                Some(false)
+            if split.is_some() {
+                split
             } else if self.static_result(&self.prog.sigs[id as usize]) && !self.bk_ret_from(id, 0) {
                 Some(true)
             } else if !via_deref && !matches!(recv_ty, Ty::Ref(..)) {
@@ -13021,7 +13139,7 @@ impl Cx<'_> {
 
     /// Whether e names a parameter of the fn (its binding in the fn's outermost scope, not one a `let` shadows it by).
     /// Not a closure's (one whose type is inferred may be of an opaque type)
-    fn is_fn_param(&self, e: &Expr) -> bool {
+    pub(crate) fn is_fn_param(&self, e: &Expr) -> bool {
         if self.closure_body {
             return false;
         }

@@ -516,7 +516,7 @@ impl Cx<'_> {
             self.bk_bind_end();
             r?;
             if concrete_pattern {
-                self.record_concrete_pattern();
+                self.record_concrete_pattern(0);
             }
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
                 self.or_group_types(g, pat, &mut group_tys)?;
@@ -738,17 +738,24 @@ impl Cx<'_> {
         })
     }
 
-    fn is_concrete_pattern_input(&self, scrutinee: &Expr) -> bool {
+    pub(crate) fn is_concrete_pattern_input(&self, scrutinee: &Expr) -> bool {
         // An explicit borrow is concrete only if its referent has a known type.
         let mut source = strip_paren(scrutinee);
         while let Expr::Ref(_, referent) = source {
             source = strip_paren(referent);
         }
         self.gen_ty(source, 0).is_some_and(|ty| !self.prog.has_param(ty))
+            // Signature tracking skips monomorphic bodies. Their named
+            // parameters still have a declared type, independent of any
+            // opaque type that happens to use the same representation.
+            || !self.prog.opaque.is_empty() && !self.prog.ref_dispatch.is_empty()
+                && self.prog.sigs[self.root as usize].generics.is_empty()
+                && self.is_fn_param(source)
     }
 
-    fn record_concrete_pattern(&mut self) {
+    pub(crate) fn record_concrete_pattern(&mut self, start: usize) {
         self.gen_lets.extend(self.scopes.last().into_iter().flatten()
+            .skip(start)
             .map(|(_, loc, ty)| (*loc, *ty)));
     }
 
@@ -798,7 +805,7 @@ impl Cx<'_> {
         self.bk_bind_end();
         r?;
         if concrete_pattern {
-            self.record_concrete_pattern();
+            self.record_concrete_pattern(0);
         } else if let Pat::TupleStruct(path, fields) = &**lpat
             && path.segs.last().is_some_and(|segment| segment.name == "Some")
             && let [Pat::Ident(false, _, name, None)] = fields.as_slice()

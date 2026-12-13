@@ -15750,6 +15750,17 @@ impl Program {
         false
     }
 
+    /// The builtin scalar equality impl determines an unknown sequence element
+    /// on the right if no heterogeneous impl supplies another type.
+    #[cold]
+    pub fn unique_scalar_eq_rhs(&self, ty: Ty) -> bool {
+        (ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Char | Ty::Unit))
+            && !self.peq.iter().any(|&id| {
+                let [Ty::Ref(_, lhs), Ty::Ref(_, rhs)] = self.sigs[id as usize].params.as_slice() else { return false };
+                **rhs != ty && self.match_ty_exact(**lhs, ty, &mut [])
+            })
+    }
+
     /// A literal's numeric type when a single concrete PartialEq implementation accepts that
     /// family on the right. Multiple candidate widths leave integer/float fallback in place.
     pub fn numeric_eq_rhs(&self, lhs: Ty, float: bool) -> Option<Ty> {
@@ -15972,6 +15983,15 @@ impl Program {
         }
     }
 
+    /// Inference and lowering must agree on whether the closure owns a named capture.
+    pub fn capture_moves_by_value(&self, closure: &crate::parse::Expr, name: &str, ty: Ty) -> bool {
+        let moves_by_name = self.moved_by_name(ty);
+        // IntoFuture::into_future takes its argument by value. In particular,
+        // awaiting a named mutable reference consumes that reference.
+        let moves_on_await = moves_by_name || matches!(ty, Ty::Ref(true, _));
+        crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, &|method| self.method_takes_self(ty, method))
+    }
+
     pub fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {
         let Ty::Struct(id) = ty else { return None };
         let base = self.base_of(id);
@@ -16133,7 +16153,7 @@ impl Program {
     /// The default method m of a trait implemented for the reference type t itself and not for what it refers to,
     /// which the impl leaves out: `collect_seq` of serde's Serializer for a `&mut Ser<W>` (`impl<W: io::Write>
     /// Serializer for &mut Ser<W>`). Of the trait `named`, when the call names one
-    pub fn ref_self_default(&self, t: Ty, m: &str, named: Option<&str>) -> Result<Option<u32>, ()> {
+    pub fn ref_self_default(&self, t: Ty, m: &str, named: Option<&str>, visible: impl Fn(&str) -> bool) -> Result<Option<u32>, ()> {
         if !matches!(t, Ty::Ref(..)) || (self.ref_impls.is_empty() && self.ref_impl_pats.is_empty()) {
             return Ok(None);
         }
@@ -16141,7 +16161,7 @@ impl Program {
         let by_pat = self.ref_impl_pats.iter().filter(|p| matches!(p.0, Ty::Ref(..))).map(|p| &p.1);
         let candidates = exact
             .chain(by_pat)
-            .filter(|tr| named.is_none_or(|n| n == tr.as_str()))
+            .filter(|tr| named.map_or_else(|| visible(tr), |n| n == tr.as_str()))
             .filter_map(|tr| {
                 let d = self.traits.get(tr)?.iter().copied().find(|&d| {
                     let sg = &self.sigs[d as usize];
@@ -17521,6 +17541,20 @@ impl Program {
         (source != iter).then_some(iter)
     }
 
+    pub fn std_to_owned_path(&self, path: &crate::parse::Path) -> bool {
+        matches!(path.segs.as_slice(), [owner, method]
+            if !path.global && owner.name == "ToOwned" && method.name == "to_owned"
+                && owner.args.is_empty() && method.args.is_empty())
+            && !self.user_traits.contains("ToOwned")
+            && !self.struct_index.contains_key("ToOwned")
+    }
+
+    /// The Self selected by std's blanket ToOwned impl at a shared-borrow argument.
+    pub fn to_owned_clone_target(&self, argument: Ty) -> Option<Ty> {
+        let Ty::Ref(_, target) = argument else { return None };
+        (self.evaluate(*target, "Clone") == Certainty::Yes).then_some(*target)
+    }
+
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
     /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
@@ -18239,7 +18273,14 @@ impl Program {
     pub fn future_output(&self, t: Ty) -> Option<Ty> {
         // (`(&mut fut).await`: std's `impl Future for &mut F` polls F (`__exr_await_mut`))
         if let Ty::Ref(true, inner) = t {
-            return self.future_output(*inner).filter(|_| self.index.contains_key("__exr_await_mut"));
+            if !self.index.contains_key("__exr_await_mut") {
+                return None;
+            }
+            // A borrowed Ready must be polled through the reference instead of taking it apart.
+            if let Ty::Struct(sid) = *inner && self.is_std_ready(sid) {
+                return self.structs[sid as usize].args.first().copied();
+            }
+            return self.future_output(*inner);
         }
         if !matches!(t, Ty::Struct(_)) || !self.index.contains_key("__exr_await") || !self.traits.contains_key("Future") {
             return None;
@@ -19980,7 +20021,10 @@ impl Program {
     fn build_ref_impl_defaults(&self) -> FxMap<String, Vec<(Ty, String)>> {
         {
             let mut map: FxMap<String, Vec<(Ty, String)>> = FxMap::default();
-            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)) {
+            let slice_patterns = self.ref_impl_pats.iter().filter_map(|(receiver, tr, _, _)| {
+                matches!(receiver, Ty::Ref(_, Ty::Slice(_))).then_some((receiver, tr))
+            });
+            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)).chain(slice_patterns) {
                 if !self.user_traits.contains(tr) {
                     continue;
                 }
@@ -23022,6 +23066,93 @@ impl Program {
             a = self.aliases.get(s)?;
         }
         None
+    }
+
+    /// The record type an alias constructs, expressed in terms of the alias's own parameters.
+    /// A bare literal infers those parameters even when the alias has defaults.
+    pub fn generic_record_alias(&self, path: &crate::parse::Path, env: &TyEnv, edition: u16) -> Option<R<(u32, usize)>> {
+        use crate::parse::GArg;
+
+        let last = path.segs.last()?;
+        let name = if !path.global && path.segs.len() == 1 {
+            last.name.as_str()
+        } else {
+            let qualified = self.strip_mods_p(&PPath::of(path))?;
+            let [only] = qualified.segs.as_slice() else { return None };
+            debug_assert_eq!(only.name, last.name);
+            last.name.as_str()
+        };
+        let (params, rhs) = self.aliases.get(name)?;
+        if params.is_empty() || !matches!(rhs, TySyn::Named(_) | TySyn::App(..)) {
+            return None;
+        }
+        let names: Vec<&str> = params.iter().map(String::as_str).collect();
+        let alias_edition = self.alias_editions.get(name).copied().unwrap_or(edition);
+        let Ty::Struct(sid) = self.resolve_g_edition(rhs, &names, alias_edition).ok()? else { return None };
+        if self.structs[sid as usize].is_enum || self.assoc_placeholder_of(sid).is_some() {
+            return None;
+        }
+        fn bind_holes(syn: &mut TySyn, next: &mut u8) -> R<()> {
+            match syn {
+                TySyn::Infer => {
+                    if *next == HOLE {
+                        return Err("too many inferred arguments for struct alias".into());
+                    }
+                    *syn = TySyn::Prim(Ty::Param(*next));
+                    *next += 1;
+                }
+                TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
+                    for arg in args {
+                        bind_holes(arg, next)?;
+                    }
+                }
+                TySyn::Array(ty, _) | TySyn::Ref(_, ty) | TySyn::Ptr(_, ty)
+                | TySyn::Slice(ty) | TySyn::Assoc(ty, _) => bind_holes(ty, next)?,
+                _ => {}
+            }
+            Ok(())
+        }
+
+        let written = (|| {
+            let mut args = Vec::new();
+            let mut next = 0;
+            for arg in &last.args {
+                let mut syn = match arg {
+                    GArg::Ty(ty) => match crate::ast_types::bool_arg(ty) {
+                        Some(value) => value,
+                        None => crate::ast_types::tysyn(ty, Some(&TySyn::Named("Self".into())))?,
+                    },
+                    GArg::Const(expr) => crate::ast_types::const_arg_syn(expr)?,
+                    _ => continue,
+                };
+                if let Some((_, declared)) = self.alias_const_param_tys.get(name).into_iter().flatten()
+                    .find(|(index, _)| *index == args.len())
+                {
+                    self.check_named_const_argument(&syn, declared, &|n| env.params.iter().any(|(p, _)| p == n))?;
+                }
+                bind_holes(&mut syn, &mut next)?;
+                args.push(self.resolve_env_edition(&syn, env, edition)?);
+            }
+            if args.is_empty() {
+                return Ok((sid, params.len()));
+            }
+            if args.len() != params.len() {
+                if !self.alias_fills(name, args.len()) {
+                    return Err(format!("wrong number of generic arguments for `{name}` (E0107)"));
+                }
+                let _defaults = AliasExpansion::enter(name, AliasExpansionStage::DefaultArguments(args.len()))?;
+                self.fill_defaults(params, &self.alias_defaults[name], &mut args, alias_edition)?;
+            }
+            // Substitute after filling defaults so that a hole and a default referring to it share a variable.
+            let record = &self.structs[sid as usize];
+            if let Some(base) = record.base {
+                let targs = record.args.iter().map(|&arg| self.subst(arg, &args)).collect();
+                Ok((self.instantiate(base, targs)?, next as usize))
+            } else {
+                Ok((sid, next as usize))
+            }
+        })();
+        Some(written)
     }
 
     /// The supertrait named dn of trait tr (through supertraits of supertraits) as written with its type arguments,

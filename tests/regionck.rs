@@ -3,6 +3,32 @@
 use zustc::{Options, Session};
 
 #[test]
+fn pinned_inherent_method_checks_the_object_lifetime() {
+    let source = include_str!("acg/pinned_dyn_inherent_method.rs")
+        .replace("trait Task: 'static {}", "trait Task {}");
+    let errors = check(&source);
+    assert!(errors.iter().any(|(_, message)| message.contains("must outlive `'static`")), "{errors:?}");
+}
+
+#[test]
+fn default_method_on_mut_slice_keeps_the_returned_reborrow() {
+    let errors = check(r#"
+trait Echo {
+    fn echo(self) -> Self where Self: Sized { self }
+}
+impl<T> Echo for &mut [T] {}
+
+fn conflict(data: &mut [u32]) {
+    let first = data.echo();
+    let second = data.echo();
+    first[0] += second[0];
+}
+fn main() {}
+"#);
+    assert!(errors.iter().any(|(_, message)| message.contains("mutably borrowed")), "{errors:?}");
+}
+
+#[test]
 fn by_value_reference_receiver_is_live_through_arguments() {
     let src = r#"
 struct Owner(String);

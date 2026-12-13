@@ -140,6 +140,8 @@ pub struct TraitDb {
     pub clauses: FxMap<String, Vec<Clause>>,
     /// Signatures demanded by a blanket impl's bound on its callable Self.
     callable_signatures: FxMap<usize, &'static crate::types::FnTy>,
+    /// Callable parameter signatures on nominal impls, indexed by trait and impl item.
+    nominal_callable_bounds: FxMap<String, FxMap<usize, Vec<(u8, &'static crate::types::FnTy)>>>,
     /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
     /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
     /// (acg's method_hr_where)
@@ -638,6 +640,21 @@ impl TraitDb {
                     && let Ok(ret) = p.resolve_g(&ret, &gn)
                 {
                     db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret }));
+                }
+            }
+            if matches!(self_ty, Some(Ty::Struct(_))) && args.as_ref().is_some_and(Vec::is_empty) {
+                let signatures: Vec<_> = body.iter().filter_map(|predicate| {
+                    let Ty::Param(index) = predicate.ty else { return None };
+                    if !matches!(predicate.tr.as_str(), "Fn" | "FnMut" | "FnOnce") || db.user.contains(&predicate.tr) {
+                        return None;
+                    }
+                    let (_, params, ret) = crate::ast_summary::parse_fn_bound(&predicate.raw)?;
+                    let params = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect::<Option<Vec<_>>>()?;
+                    let ret = p.resolve_g(&ret, &gn).ok()?;
+                    Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret })))
+                }).collect();
+                if !signatures.is_empty() {
+                    db.nominal_callable_bounds.entry(tr.clone()).or_default().insert(ii, signatures);
                 }
             }
             let mut assocs = vec![];
@@ -1919,6 +1936,21 @@ impl TraitDb {
 
     pub(crate) fn has_callable_signatures(&self) -> bool {
         !self.callable_signatures.is_empty()
+    }
+
+    /// Callable constraints are available only when no other impl head could apply.
+    pub(crate) fn nominal_callable_impl(
+        &self, trait_name: &str, mut fits: impl FnMut(Ty) -> bool,
+    ) -> Option<(Ty, usize, &[(u8, &'static crate::types::FnTy)])> {
+        let signatures = self.nominal_callable_bounds.get(trait_name)?;
+        let mut matching = self.clauses.get(trait_name)?.iter().filter(|clause| {
+            clause.args.as_ref().is_none_or(Vec::is_empty) && clause.self_ty.is_none_or(&mut fits)
+        });
+        let (Some(clause), None) = (matching.next(), matching.next()) else { return None };
+        if !(clause.exact || clause.loose) || !clause.where_ok {
+            return None;
+        }
+        Some((clause.self_ty?, clause.n, signatures.get(&clause.item)?))
     }
 
     pub(crate) fn impl_head_predicates(&self, tr: &str, subject: Ty, args: &[Ty], generics: usize) -> Option<&[Pred]> {

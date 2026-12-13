@@ -2291,10 +2291,18 @@ impl Cx<'_> {
                     stmts.push(Stmt::Expr(Expr::If(Box::new(Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(cmp))), crate::parse::Span::default())), fail, None), false));
                     let e: &Expr = self.keep_expr(Expr::Block(None, false, PBlock { stmts, spos: Default::default() }));
                     // The generated let no longer points at the argument tree inference solved.
-                    // Preserve the RHS of a heterogeneous numeric comparison for its temporary.
+                    // Preserve inferred array and numeric types for the generated temporaries.
                     if let Some(args) = self.macro_args_of(g) {
                         let inferred = |i: usize| args.get(i).and_then(|e| self.lets.get(&(*e as *const Expr as usize))).copied();
                         let (i0, i1) = (inferred(0), inferred(1));
+                        if let (Some(ty @ Ty::Array(_, 0)), Expr::Block(_, _, block)) = (i1, e)
+                            && matches!(strip_paren(b), Expr::Array(items) if items.is_empty())
+                            && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
+                        {
+                            let right = usize::from(!num_lit(a) || num_lit(b));
+                            let key = crate::ast_infer::stmt_key(&block.stmts[right]);
+                            self.lets.insert(key, Ty::Ref(false, intern(ty)));
+                        }
                         if let (Some(lhs), Some(rhs), Expr::Block(_, _, blk)) = (i0, i1, e)
                             && matches!(lhs, Ty::Dyn(_)) != matches!(rhs, Ty::Dyn(_))
                         {
@@ -3177,14 +3185,17 @@ impl Cx<'_> {
                     Some((self.prog.names[id as usize].clone(), types))
                 };
                 // The source and destination together determine the From implementation and its type arguments.
-                let conv = match rety {
-                    Ty::Struct(rs) => self.prog.method(rs, "from").and_then(|id| {
-                        let gname = &self.prog.names[id as usize];
-                        let group = self.prog.overloads.get(gname.split('#').next().unwrap_or(gname));
-                        std::iter::once(id).chain(group.into_iter().flatten().copied()).find_map(conversion)
-                    }),
+                let from = match rety {
+                    Ty::Struct(rs) => self.prog.method(rs, "from"),
+                    Ty::Unit | Ty::Bool | Ty::Char => self.prog.prim_method(rety, "from"),
+                    ty if ty.is_int() || ty.is_float() => self.prog.prim_method(ty, "from"),
                     _ => None,
                 };
+                let conv = from.and_then(|id| {
+                    let gname = &self.prog.names[id as usize];
+                    let group = self.prog.overloads.get(gname.split('#').next().unwrap_or(gname));
+                    std::iter::once(id).chain(group.into_iter().flatten().copied()).find_map(conversion)
+                });
                 // (into a `Box<dyn Error>`: std's `From<E: Error>` / `From<&str>` of it)
                 let dyn_err = match (conv.is_none(), ev) {
                     (true, Some(v)) => self.into_dyn_error(v, ety, rety, SP)?,

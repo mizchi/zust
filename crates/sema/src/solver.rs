@@ -315,6 +315,22 @@ impl<'p> Solver<'p> {
     /// `==` の両辺: Vec と配列 (`PartialEq<[U; N]> for Vec<T>`) なら要素の型どうし、それ以外は普通に単一化する
     pub fn seq_unify(&mut self, a: u32, b: u32) {
         let (fa, fb) = (self.find(a), self.find(b));
+        if let Some(Shape::Arr(element, 0)) = self.shape[fb as usize] {
+            let root = self.find(element);
+            if self.shape[root as usize].is_none() && !self.int_lit[root as usize] && !self.float_lit[root as usize] {
+                let slice = match self.shape[fa as usize] {
+                    Some(Shape::Ref(_, inner)) => self.find(inner),
+                    _ => fa,
+                };
+                if let Some(Shape::Slc(peer)) = self.shape[slice as usize]
+                    && let Some(ty) = self.resolve(peer)
+                    && self.prog.unique_scalar_eq_rhs(ty)
+                {
+                    self.unify(element, peer);
+                    return;
+                }
+            }
+        }
         // An integral or floating inference variable can flow through a generic call. Its
         // comparison with a user type constrains it through PartialEq<Rhs>.
         if !self.prog.peq.is_empty() && self.shape[fb as usize].is_none()
@@ -1960,7 +1976,8 @@ impl<'p> Solver<'p> {
                     // (one the body gives away by its name, moved for its type: held by value, as the lowering
                     // decides it (Program::moved_by_name))
                     // SAFETY: cexpr points into the body the inference runs over
-                    let by_value = moved.get(i).copied().unwrap_or(false) || self.prog.moved_by_name(t) && cd.captures.get(i).is_some_and(|n| crate::ast_closure::gives_away(unsafe { &*cexpr }, n, &|m| self.prog.method_takes_self(t, m)));
+                    let by_value = moved.get(i).copied().unwrap_or(false)
+                        || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(unsafe { &*cexpr }, n, t));
                     args.push(if by_value { t } else { Ty::Ptr(true, intern(t)) });
                 }
                 for i in free {
@@ -2954,6 +2971,37 @@ impl<'p> Solver<'p> {
         let r = self.find(v);
         let Some(Shape::Adt(base, ..)) = self.shape[r as usize] else { return false };
         let prog = self.prog;
+        let callable_impl = prog.tdb.nominal_callable_impl(tr, |ty| match ty {
+            Ty::Struct(sid) => prog.base_of(sid) == base && self.fits(r, ty, 0),
+            Ty::Param(_) | Ty::Assoc(_) => true,
+            _ => false,
+        });
+        let mut callable_hint = false;
+        if let Some((self_ty, generics, signatures)) = callable_impl {
+            let mut variables = vec![None; generics];
+            self.unify_pat(r, self_ty, &mut variables, 0);
+            // The output of one callable can provide the type of another callable in the same impl.
+            let mut pending = signatures.to_vec();
+            while !pending.is_empty() {
+                let before = pending.len();
+                pending.retain(|&(index, signature)| {
+                    let Some(Some(callback)) = variables.get(index as usize).copied() else { return true };
+                    let Some((params, result)) = self.callable(callback, signature.params.len()) else { return true };
+                    for (var, ty) in params.into_iter().zip(signature.params.iter().copied()).chain([(result, signature.ret)]) {
+                        let ty = self.known_g(ty, &mut variables);
+                        self.unify(var, ty);
+                    }
+                    false
+                });
+                if pending.len() == before {
+                    break;
+                }
+                callable_hint = true;
+            }
+            if callable_hint && self.known_in_full(r, 0) {
+                return true;
+            }
+        }
         // (the impls of tr for that type: their self types, each once, with the impl's generics and bounds)
         let mut cands: Vec<(Ty, usize)> = vec![];
         for (i, sig) in prog.sigs.iter().enumerate() {
@@ -2965,7 +3013,7 @@ impl<'p> Solver<'p> {
                 cands.push((st, i));
             }
         }
-        let [(st, i)] = cands[..] else { return false };
+        let [(st, i)] = cands[..] else { return callable_hint };
         let gs = &prog.sigs[i].generics;
         let mut pv: Vec<Option<u32>> = vec![None; gs.len()];
         self.unify_pat(r, st, &mut pv, 0);

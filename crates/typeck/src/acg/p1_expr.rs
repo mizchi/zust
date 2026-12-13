@@ -2230,12 +2230,18 @@ impl Cx<'_> {
             }
             // (of a future the program implements or gets: polled where it stands, `__exr_await(fut)`)
             Expr::Unary(op, future, _) if op == "await" && self.peek(future).is_some_and(|t| self.prog.future_output(t).is_some()) => {
-                let f = if matches!(self.peek(future), Some(Ty::Ref(..))) { "__exr_await_mut" } else { "__exr_await" };
+                let by_mut_ref = matches!(self.peek(future), Some(Ty::Ref(true, _)));
+                let f = if by_mut_ref { "__exr_await_mut" } else { "__exr_await" };
                 let call = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![(**future).clone()]));
                 if self.bk_on() {
                     self.bk.awaited.insert(e as *const Expr as usize, call);
                 }
-                self.expr(call, expected)
+                let value = self.expr(call, expected)?;
+                if by_mut_ref && let Some((place, _)) = self.bk_place(future) {
+                    // Polling the referent uses a borrow internally; the await operand still moves its reference.
+                    self.bk_acc_place(place, borrowck::Acc::Move, err_pos(future));
+                }
+                Ok(value)
             }
             Expr::Unary(op, future, span) if op == "await" => {
                 let want = match (self.peek(future), expected) {
@@ -2257,7 +2263,13 @@ impl Cx<'_> {
                     && self.prog.future_output(ty).is_some()
                 {
                     return match ty {
-                        Ty::Ref(true, inner) => self.call_named("__exr_await_mut", vec![*inner], &[(value, ty)], span.at),
+                        Ty::Ref(true, inner) => {
+                            let result = self.call_named("__exr_await_mut", vec![*inner], &[(value, ty)], span.at)?;
+                            if let Some((place, _)) = self.bk_place(future) {
+                                self.bk_acc_place(place, borrowck::Acc::Move, err_pos(future));
+                            }
+                            Ok(result)
+                        }
                         _ => self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at),
                     };
                 }
@@ -4405,6 +4417,13 @@ impl Cx<'_> {
             let Ty::Struct(s) = ty else { return None };
             (!self.prog.structs[s as usize].is_enum && self.prog.assoc_placeholder_of(s).is_none()).then_some(s)
         });
+        let record_alias = if found.is_none() && !to_projection {
+            self.prog.generic_record_alias(path, &self.env, self.edition()).transpose()
+                .map_err(|error| self.at(path.pos, error))?
+        } else {
+            None
+        };
+        let found = found.or_else(|| record_alias.as_ref().map(|(sid, _)| self.prog.base_of(*sid)));
         // (or an alias without parameters to an instance of a generic struct, moxcms' `Vector3f { v: [..] }` with
         // `type Vector3f = Vector3<f32>`: the struct, with the alias's arguments as written ones)
         let found = match found {
@@ -4442,7 +4461,7 @@ impl Cx<'_> {
             }
             return err(SP, "cannot find struct");
         };
-        if self_projection && self.prog.field_priv.is_some() {
+        if (self_projection || record_alias.is_some()) && self.prog.field_priv.is_some() {
             let record = &self.prog.structs[sid as usize];
             if let Some((field, ..)) = record.fields.iter().find(|(name, ..)| self.field_privacy(sid, name, path.pos).is_err()) {
                 return Err(self.at(path.pos, format!("field `{field}` of struct `{}` is private (E0451)", record.name)));
@@ -4609,7 +4628,11 @@ impl Cx<'_> {
         if written.is_some() {
             self.adt_targs = written;
         }
-        let r = self.adt_value(sid, None, &args, expected, SP, None)?;
+        let via_alias = record_alias.is_some();
+        let r = self.adt_value(sid, None, &args, expected, SP, None, record_alias)?;
+        if via_alias && let Some((a, tr)) = self.unmet_adt_bound(r.1, 0) {
+            return Err(self.at(path.pos, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(a))));
+        }
         // (a generic union's instance: its fields are `Copy` or `ManuallyDrop`, as the definition's bounds require
         // (`union U<T: Copy> { a: T }` with `U { a: Rc::new(0u32) }`, E0277))
         if let (true, Ty::Struct(inst)) = (union, r.1) {
@@ -6932,7 +6955,7 @@ impl Cx<'_> {
         let receiver_temps = if let Some(mark) = recv_mark.filter(|_| self.bk_on() && self.static_result(ds)) {
             // Receiver evaluation may have borrowed an owner to reach this
             // object. Keep those loans alive through dispatch only.
-            self.recv_apart_begin(decl, ds.params[0], mark, true, false)
+            self.recv_apart_begin(decl, ds.params[0], mark, true, None)
         } else {
             None
         };
@@ -8583,7 +8606,7 @@ impl Cx<'_> {
             if left == right {
                 return self.variant_value(sid, left, &args, expected);
             }
-            let result = self.adt_value(sid, Some(left), &args, expected, SP, None)?;
+            let result = self.adt_value(sid, Some(left), &args, expected, SP, None, None)?;
             if let (Some(value), ty) = result {
                 self.rg_variants(ty, &[left, right], &args);
                 let tag = clif_ty(tag).unwrap();
@@ -8865,12 +8888,25 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
-        // (`From::from(x)` where a `Box<dyn Error>` is expected: std's `From<E: Error>` / `From<&str>` of it)
-        if let (Expr::Path(None, p), [arg], Some(want @ Ty::Box(Ty::Dyn(tr)))) = (strip_paren(func), cargs.as_slice(), expected) {
-            if p.segs.len() == 2 && p.segs[0].name == "From" && p.segs[1].name == "from" && crate::types::dyn_autos(tr).0 == "Error" {
-                if let Some(r) = self.expr_into_dyn_error(arg, want)? {
-                    return Ok(r);
-                }
+        // The trait path can take its target from the result context. A
+        // type alias for Box<dyn Error> supplies that target directly.
+        if let (Expr::Path(None, p), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [owner, method] = p.segs.as_slice()
+            && method.name == "from"
+        {
+            let target = if owner.name == "From" {
+                expected
+            } else if method.args.is_empty() && self.prog.aliases.contains_key(&owner.name) && self.callee(func).is_none() {
+                let path = Path { segs: vec![owner.clone()], ..p.clone() };
+                self.parse_ty(&crate::parse::Ty::Path(None, path)).ok()
+            } else {
+                None
+            };
+            if let Some(want @ Ty::Box(Ty::Dyn(tr))) = target
+                && crate::types::dyn_autos(tr).0 == "Error"
+                && let Some(result) = self.expr_into_dyn_error(arg, want)?
+            {
+                return Ok(result);
             }
         }
         // (`From::from(x)` where a struct with `from`s of its own is expected (allocator-api2's `From::from(s.as_bytes())`
@@ -9483,6 +9519,16 @@ impl Cx<'_> {
             let lowered = self.keep_expr(lowered);
             return self.lower_borrow(lowered, c, expected);
         }
+        // A standard trait path uses the argument's referent as Self. In
+        // particular, a Clone wrapper owns another wrapper even if it derefs
+        // to a slice whose owned type is Vec.
+        if let (Expr::Path(None, path), [argument]) = (&**func, cargs.as_slice())
+            && self.prog.std_to_owned_path(path)
+            && let Some(&clone) = self.prog.index.get("__exr_to_owned_clone")
+            && self.peek(argument).and_then(|ty| self.prog.to_owned_clone_target(ty)).is_some()
+        {
+            return self.call_fn(clone, None, &[argument], None, expected, path.pos);
+        }
         if let Some(e) = self.prim_method_call(c) {
             // The written scalar type supplies the argument of a by-value byte conversion.
             if let (Expr::Path(None, path), Expr::MethodCall(_, method, ..)) = (&**func, &e)
@@ -9767,7 +9813,7 @@ impl Cx<'_> {
                         self.adt_targs = Some(ts);
                     }
                     let args: Vec<(usize, &Expr)> = cargs.iter().enumerate().collect();
-                    let r = self.adt_value(sid, None, &args, expected, SP, None);
+                    let r = self.adt_value(sid, None, &args, expected, SP, None, None);
                     if let Ok((_, t)) = &r {
                         self.rg_ctor(c, *t, &args);
                         self.rg_written_ctor(c, p);

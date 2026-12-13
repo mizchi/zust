@@ -217,8 +217,10 @@ pub struct Bk {
     pub loans: Vec<Loan>,
     /// Sources flowing into the value being computed (one frame per `let` initializer / assigned value)
     pub frames: Vec<Vec<Src>>,
-    /// Storage loans of copied items that an iterator collection does not retain, by call address.
-    pub collected_map_loans: HashMap<usize, Vec<u32>>,
+    /// Iterator loans that are live for a call but do not reach its items, by call address.
+    pub iterator_item_loans: HashMap<usize, Vec<u32>>,
+    /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
+    pub filter_map_callback_loans: HashMap<usize, Vec<u32>>,
     /// Nesting of `place()`: only the outermost records an access
     pub place_depth: u32,
     /// The next outermost `place()` is the left side of an assignment
@@ -434,6 +436,8 @@ pub struct Bk {
     /// `fut.await` lowered as `__exr_await(fut)` of a copy of fut: by the address of the `.await`, the future that
     /// was lowered (bk_direct follows its loans)
     pub awaited: HashMap<usize, &'static Expr>,
+    /// Source of a collected Map's items, when its callback lets us separate them from the iterator's loan.
+    pub mapped_collections: HashMap<usize, bool>,
     /// The capture loans of closures whose result holds no reference, by the loan: the closure's type (its instance).
     /// What such a closure borrows reaches no value but the closure and what holds it: a call's result of a type that
     /// cannot hold it does not hold them (`v.iter().filter(|i| i.starts_with(&prefix)).collect::<Vec<&str>>()`)
@@ -998,7 +1002,7 @@ const VIEWS: &[&str] = &[
 /// end of its `if`s, `match`es and blocks, or one that diverges (`panic!()`), and no `return` or `?` (Bk::confined:
 /// `v.map(|x| if x > threshold { "big" } else { "small" })` holds no loan of threshold, though its result is a `&str`)
 pub fn static_results(body: &Expr) -> bool {
-    static_tail(body, 0) && !may_exit(body, 0)
+    static_tail(body, 0) && !may_exit(body, 0, false)
 }
 
 fn static_tail(e: &Expr, depth: u32) -> bool {
@@ -1023,34 +1027,34 @@ fn static_tail(e: &Expr, depth: u32) -> bool {
 
 /// Whether e may leave the closure it is in other than by its value: a `return` or a `?` (not one of a closure inside
 /// it, which leaves that one), or a macro whose tokens may write them
-fn may_exit(e: &Expr, depth: u32) -> bool {
+fn may_exit(e: &Expr, depth: u32, opaque_macros: bool) -> bool {
     if depth > 64 {
         return true;
     }
-    let d = depth + 1;
+    let visit = |e: &Expr| may_exit(e, depth + 1, opaque_macros);
     let block = |b: &crate::parse::Block| {
         b.stmts.iter().any(|st| match st {
-            crate::parse::Stmt::Expr(x, _) => may_exit(x, d),
-            crate::parse::Stmt::Let(_, _, init, els, _) => init.as_ref().is_some_and(|x| may_exit(x, d)) || els.is_some(),
+            crate::parse::Stmt::Expr(x, _) => visit(x),
+            crate::parse::Stmt::Let(_, _, init, els, _) => init.as_ref().is_some_and(visit) || els.is_some(),
             crate::parse::Stmt::Item(_) => false,
         })
     };
     match e {
         Expr::Return(..) | Expr::Try(_) => true,
         Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) | Expr::StructRest(_) => false,
-        Expr::Macro(_, toks, _) => toks.contains("return") || toks.contains('?'),
-        Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, ..) | Expr::Cast(x, _) | Expr::Let(_, x) => may_exit(x, d),
-        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Assign(a, b, _) | Expr::AssignOp(_, a, b, _) | Expr::Repeat(a, b) => may_exit(a, d) || may_exit(b, d),
-        Expr::Call(f, args) => may_exit(f, d) || args.iter().any(|a| may_exit(a, d)),
-        Expr::MethodCall(r, _, _, args, _) => may_exit(r, d) || args.iter().any(|a| may_exit(a, d)),
-        Expr::Tuple(es) | Expr::Array(es) => es.iter().any(|a| may_exit(a, d)),
-        Expr::Struct(_, fs, base) => fs.iter().any(|f| may_exit(&f.1, d)) || base.as_deref().is_some_and(|b| may_exit(b, d)),
-        Expr::Range(a, b, _) => a.as_deref().is_some_and(|x| may_exit(x, d)) || b.as_deref().is_some_and(|x| may_exit(x, d)),
-        Expr::If(c, b, els) => may_exit(c, d) || block(b) || els.as_deref().is_some_and(|x| may_exit(x, d)),
-        Expr::Match(x, arms) => may_exit(x, d) || arms.iter().any(|a| a.guard.as_ref().is_some_and(|g| may_exit(g, d)) || may_exit(&a.body, d)),
+        Expr::Macro(_, toks, _) => opaque_macros || toks.contains("return") || toks.contains('?'),
+        Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, ..) | Expr::Cast(x, _) | Expr::Let(_, x) => visit(x),
+        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Assign(a, b, _) | Expr::AssignOp(_, a, b, _) | Expr::Repeat(a, b) => visit(a) || visit(b),
+        Expr::Call(f, args) => visit(f) || args.iter().any(visit),
+        Expr::MethodCall(r, _, _, args, _) => visit(r) || args.iter().any(visit),
+        Expr::Tuple(es) | Expr::Array(es) => es.iter().any(visit),
+        Expr::Struct(_, fs, base) => fs.iter().any(|f| visit(&f.1)) || base.as_deref().is_some_and(visit),
+        Expr::Range(a, b, _) => a.as_deref().is_some_and(visit) || b.as_deref().is_some_and(visit),
+        Expr::If(c, b, els) => visit(c) || block(b) || els.as_deref().is_some_and(visit),
+        Expr::Match(x, arms) => visit(x) || arms.iter().any(|a| a.guard.as_ref().is_some_and(visit) || visit(&a.body)),
         Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b),
-        Expr::While(_, c, b) | Expr::For(_, _, c, b) => may_exit(c, d) || block(b),
-        Expr::Break(_, v, _) => v.as_deref().is_some_and(|x| may_exit(x, d)),
+        Expr::While(_, c, b) | Expr::For(_, _, c, b) => visit(c) || block(b),
+        Expr::Break(_, v, _) => v.as_deref().is_some_and(visit),
     }
 }
 
@@ -6007,6 +6011,13 @@ impl Cx<'_> {
         // (a use that captures nothing (`match a { [_, ..] => .. }`) is marked by a place of no local)
         let seen = BPlace { local: u32::MAX, proj: vec![] };
         match e {
+            // Await consumes a named mutable reference. An explicit reborrow captures through it.
+            Expr::Unary(op, x, _) if op == "await" && matches!(strip_paren(x), Expr::Path(..)) => {
+                if let Some((p, t @ Some(Ty::Ref(true, _)))) = self.bk_rooted_at(x, n) {
+                    out.push((p, t, CapMode::ValMove, err_pos(x)));
+                    return;
+                }
+            }
             Expr::Match(x, arms) => {
                 if let Some((p, t)) = self.bk_rooted_at(x, n) {
                     out.push((seen, None, CapMode::Use, super::SP));
@@ -6892,6 +6903,98 @@ impl Cx<'_> {
         false
     }
 
+    /// A standard Map can replace the iterator's item entirely or copy its referent into its output.
+    /// Some(true) keeps the referent's sources. Some(false) needs no sources from the input items.
+    pub(crate) fn bk_mapped_items(&self, adapter: &Expr) -> Option<bool> {
+        let Expr::MethodCall(_, method, _, args, _) = strip_paren(adapter) else { return None };
+        let [callback] = args.as_slice() else { return None };
+        if method != "map" {
+            return None;
+        }
+        let Ty::Struct(map) = self.peek(adapter)? else { return None };
+        if self.std_struct_name(map) != "Map" {
+            return None;
+        }
+        let [_, callback_ty, output] = self.prog.structs[map as usize].args.as_slice() else { return None };
+        let Expr::Closure(_, params, _, body, _) = strip_paren(callback) else { return None };
+        if may_exit(body, 0, true) {
+            return None;
+        }
+        let copied = match params.as_slice() {
+            [(Pat::Ident(false, false, param, None), _)] if !crate::ast_closure::binds_name(body, param, 0) => {
+                self.closure_sig(*callback_ty).and_then(|(params, _)| match params.as_slice() {
+                    [Ty::Ref(_, inner @ Ty::Ref(false, _))] => Some((param.as_str(), **inner)),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        self.bk_map_output(value_tail(body), *output, copied, 0)
+    }
+
+    fn bk_map_output(&self, value: &Expr, output: Ty, copied: Option<(&str, Ty)>, depth: u8) -> Option<bool> {
+        use crate::program::PPath;
+
+        if depth >= 8 || self.prog.has_param(output) {
+            return None;
+        }
+        if !has_refs(self.prog, output, 0) {
+            return Some(false);
+        }
+        let tail = strip_paren(value);
+        if let Some((param, referent)) = copied && output == referent
+            && matches!(tail, Expr::Path(None, p) if ident_of(p) == Some(param))
+        {
+            return Some(true);
+        }
+
+        if let Expr::Call(callee, args) = tail
+            && let Expr::Path(None, path) = strip_paren(callee)
+            && let Ty::Struct(output) = output
+            && let Some((owner, variant)) = self.prog.variant_by_p(&PPath::of(path), self.self_sid)
+            && self.prog.base_of(owner) == self.prog.base_of(output)
+            && self.fn_item(callee).is_none()
+            && ident_of(path).is_none_or(|name| self.lookup(name).is_none())
+            && let Some(fields) = self.prog.structs[output as usize].variants.get(variant).map(|v| &v.fields)
+            && args.len() == fields.len()
+        {
+            let mut holds_referent = false;
+            for ((_, ty, _), arg) in fields.iter().zip(args) {
+                holds_referent |= self.bk_map_output(arg, *ty, copied, depth + 1)?;
+            }
+            return Some(holds_referent);
+        }
+
+        // A Result::map on a fresh returned value runs a stateless conversion on that value.
+        if let Expr::MethodCall(receiver, method, _, args, _) = tail
+            && method == "map"
+            && let [conversion] = args.as_slice()
+            && let Expr::Call(callee, _) = strip_paren(receiver)
+            && let Some(function) = self.fn_item(callee)
+            && let sig = &self.prog.sigs[function as usize]
+            && !sig.is_generic() && !sig.is_unsafe && !sig.is_extern && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && matches!(sig.ret, Ty::Struct(result) if self.std_struct_name(result) == "Result")
+            && !self.prog.overloads.contains_key(self.prog.names[function as usize].split('#').next()?)
+            && (self.fn_item(strip_paren(conversion)).is_some()
+                || matches!(strip_paren(conversion), c @ Expr::Closure(_, _, _, body, _)
+                    if crate::ast_closure::free_vars(c).is_empty() && !has_macro(body)))
+        {
+            if !has_refs(self.prog, sig.ret, 0) {
+                return Some(false);
+            }
+            let mut regions = super::regionck::RgSt::default();
+            let written = sig.regions.as_deref();
+            let named: Vec<_> = written.into_iter().flat_map(|r| r.lts.iter()).map(|_| regions.var()).collect();
+            let slots = written.and_then(|r| r.slots.get(sig.params.len())).map(Vec::as_slice);
+            if regions.instantiate(self.prog, sig.ret, slots, &named, &[], &mut super::regionck::RgSt::var)
+                .is_some_and(|result| result.iter().all(|&region| region == super::regionck::STATIC))
+            {
+                return Some(false);
+            }
+        }
+        None
+    }
+
     /// What the closures of an iterator chain whose results its items are capture by reference (bk_direct's `holds`)
     fn bk_chain_caps(&self, e: &Expr, out: &mut Vec<Src>) {
         let mut e = e;
@@ -7058,16 +7161,17 @@ impl Cx<'_> {
                         // iterator, the adapter holds the iterator, and so its borrow (`s.0.iter().copied()`); what
                         // is taken out of it (`.next()`, `.collect()`, through other adapters) is the copies)
                         let adapter = self.peek(e).zip(rt).is_some_and(|(t, r)| self.ty_holds(t, r, 0));
+                        let mapped = self.bk.mapped_collections.get(&(e as *const Expr as usize)).copied();
                         // (or a closure taking the items' referents by value makes the result: `.find_map(|&e| Some(e))`,
                         // `.map(|&e| (e, 1))`)
                         let copies = matches!(name.as_str(), "copied" | "cloned")
                             || (matches!(name.as_str(), "map" | "filter_map" | "find_map" | "map_while")
                                 && args.first().is_some_and(|a| Self::clo_copies_out(a) || self.bk_clo_referent_call(a)))
                             || name != "as_str" && self.bk_copies_items(recv);
-                        if adapter || !copies {
+                        if adapter || !copies && mapped.is_none() {
                             self.bk_direct(recv, out);
                         }
-                        if copies {
+                        if mapped.unwrap_or(copies) {
                             self.bk_held(recv, out);
                             // (the copies are the closures' results, which hold what they capture by reference:
                             // `v.iter().map(|&e| &v[e as usize]).collect()`, `v.iter().find_map(|&e| v.get(e as usize))`)
@@ -7109,7 +7213,7 @@ impl Cx<'_> {
                     let tail: Vec<Src> = out.drain(n0..).filter_map(|s| self.bk_unconfined(s)).collect();
                     out.extend(tail);
                 }
-                if let Some(loans) = self.bk.collected_map_loans.get(&(e as *const Expr as usize)) {
+                if let Some(loans) = self.bk.iterator_item_loans.get(&(e as *const Expr as usize)) {
                     let tail: Vec<Src> = out.drain(n0..).filter(|s| !matches!(s, Src::Loan(id) if loans.contains(id))).collect();
                     out.extend(tail);
                 }

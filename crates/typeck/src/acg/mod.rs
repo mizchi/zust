@@ -4837,12 +4837,17 @@ impl Cx<'_> {
                     self.bk.tuple_first_receiver = self.bk.tuple_call_receiver.take()
                         .filter(|(at, ..)| matches!(pat, Pat::Tuple(_)) && *at == strip_paren(init) as *const Expr as usize)
                         .map(|(_, loan, fields)| (loan, fields));
+                    let concrete_start = (!self.prog.ref_dispatch.is_empty() && self.is_concrete_pattern_input(init))
+                        .then(|| self.scopes.last().map_or(0, Vec::len));
                     let r = self.pat_bind(pat, place, BindMode::Move);
                     self.bk.tuple_first_receiver = None;
                     self.in_destructuring_assignment = assignment;
                     self.at_pat_at = ap0;
                     self.bk_bind_end();
                     r?;
+                    if let Some(start) = concrete_start {
+                        self.record_concrete_pattern(start);
+                    }
                     let binding_owners = self.owned.len() - owned_before_pattern;
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
                         self.deref_move_check(init)?;
@@ -6207,7 +6212,7 @@ impl Cx<'_> {
                         .or_else(|| self.prog.prim_method(t, m))
                         .or_else(|| self.ref_blanket_fn(t, m, None))
                         .or_else(|| self.prog.ref_impl_default(t, m))
-                        .or_else(|| self.prog.ref_self_default(t, m, None).ok().flatten())
+                        .or_else(|| self.prog.ref_self_default(t, m, None, |_| true).ok().flatten())
                 }
                 Ty::Struct(sid) => self.prog.method(sid, m).or_else(|| self.prog.default_method(sid, m)),
                 // (else a default fn of a trait t implements: a blanket `impl<T> Tr for T {}`)

@@ -815,6 +815,16 @@ impl Cx<'_> {
             _ => rhint,
         };
         let rhint = if lit_str && matches!(self.strip_refs(lt), Ty::Struct(_)) { None } else { rhint.or(Some(lt)) };
+        // Macro expansion can copy the operand away from its inference record.
+        let rhint = if matches!(op, "==" | "!=")
+            && matches!(strip_paren(right), Expr::Array(items) if items.is_empty())
+            && let Ty::Slice(element) = self.strip_refs(lt)
+            && self.prog.unique_scalar_eq_rhs(*element)
+        {
+            Some(Ty::Array(element, 0))
+        } else {
+            rhint
+        };
         let (r, rt) = self.operand(right, rhint, cmp).map_err(|m| self.int_float_op(e, right, m))?;
         let Some(r) = r else {
             // (`1 + x` with `x: ()`: not a value that diverges, one that no number adds (E0277), or compares with (E0308))
@@ -2103,7 +2113,7 @@ impl Cx<'_> {
                 self.prog.cow_variant_from_arg(sid, vi, expected, ty, infer_sized)
             })
             .unwrap_or(sid);
-        let r = self.adt_value(sid, Some(vi), args, expected, SP, None);
+        let r = self.adt_value(sid, Some(vi), args, expected, SP, None, None);
         if let Ok((_, t)) = &r {
             self.rg_variant(*t, vi, args);
         }
@@ -2115,6 +2125,7 @@ impl Cx<'_> {
     pub(crate) fn adt_value(
         &mut self, base: u32, vi: Option<usize>, args: &[(usize, &Expr)], expected: Option<Ty>, span: Sp,
         mut field_sources: Option<&mut Vec<Vec<borrowck::Src>>>,
+        record_alias: Option<(u32, usize)>,
     ) -> R<V> {
         if !self.rg.on && !self.prog.adt_regions.is_empty() {
             self.rg_adt_on(self.prog.base_of(base));
@@ -2138,7 +2149,17 @@ impl Cx<'_> {
         };
         let bdef = &self.prog.structs[base as usize];
         let n_gen = bdef.generics.len();
-        let gen_fields = fields_of(self, self.prog.base_of(base));
+        let mut gen_fields = fields_of(self, self.prog.base_of(base));
+        let alias_pattern = match record_alias {
+            Some((sid, _)) => {
+                let targs = &self.prog.structs[sid as usize].args;
+                for (_, ty, _) in &mut gen_fields {
+                    *ty = self.prog.subst(*ty, targs);
+                }
+                Some(Ty::Struct(sid))
+            }
+            None => None,
+        };
         let mut inst = if n_gen == 0 {
             Some(base)
         } else {
@@ -2169,9 +2190,13 @@ impl Cx<'_> {
                 _ => None,
             }
         };
-        let mut sol: Vec<Option<Ty>> = vec![None; n_gen];
-        if let Some(ta) = self.adt_targs.take().filter(|t| t.len() == n_gen) {
-            sol = ta;
+        let written = self.adt_targs.take().filter(|t| t.len() == n_gen);
+        let mut sol = written.unwrap_or_else(|| vec![None; record_alias.map_or(n_gen, |(_, arity)| arity)]);
+        if let (Some(pattern), Some(instance)) = (alias_pattern, inst) {
+            let mut inferred = sol.clone();
+            if !self.prog.match_ty_exact(pattern, Ty::Struct(instance), &mut inferred) {
+                inst = None;
+            }
         }
         let mut vals = vec![];
         // (the type arguments the fields before have given, where the expected type is only a hint)
@@ -2179,16 +2204,23 @@ impl Cx<'_> {
         // (an annotation with holes, `let o: (&mut u8, _) = (v, w);`: its written arguments are known, a hole is not.
         // Of another shape (an alias, a coercion), no hint)
         if let (Some(hs), Some(a)) = (&mut hint_sol, hint_ann) {
-            match a {
-                Ty::Struct(a) if self.prog.base_of(a) == self.prog.base_of(base) && self.prog.structs[a as usize].args.len() == n_gen => {
-                    for (h, &x) in hs.iter_mut().zip(&self.prog.structs[a as usize].args) {
-                        if x != Ty::Param(crate::program::HOLE) {
-                            h.get_or_insert(x);
+            if let Some(pattern) = alias_pattern {
+                let mut annotated = hs.clone();
+                if !has_hole(self.prog, a) && self.prog.match_ty_exact(pattern, a, &mut annotated) {
+                    *hs = annotated;
+                }
+            } else {
+                match a {
+                    Ty::Struct(a) if self.prog.base_of(a) == self.prog.base_of(base) && self.prog.structs[a as usize].args.len() == n_gen => {
+                        for (h, &x) in hs.iter_mut().zip(&self.prog.structs[a as usize].args) {
+                            if x != Ty::Param(crate::program::HOLE) {
+                                h.get_or_insert(x);
+                            }
                         }
                     }
+                    Ty::Param(crate::program::HOLE) => {}
+                    _ => hint_sol = None,
                 }
-                Ty::Param(crate::program::HOLE) => {}
-                _ => hint_sol = None,
             }
         }
         for &(fi, e) in args {
@@ -2251,6 +2283,13 @@ impl Cx<'_> {
         }
         let inst = match inst.take() {
             Some(i) => i,
+            None if let Some(pattern) = alias_pattern => {
+                let ty = self.prog.partial_subst(pattern, &sol);
+                match ty {
+                    Ty::Struct(sid) if !self.prog.has_param(ty) => sid,
+                    _ => return err(span, "type annotations needed for struct alias (E0282)"),
+                }
+            }
             None => match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
                 Some(targs) => self.prog.instantiate(self.prog.base_of(base), targs).or_else(|e| err(span, e))?,
                 // (the check again of a fn whose first stopped here: `!` for what nothing decides, see acg's compile)
@@ -2955,7 +2994,7 @@ impl Cx<'_> {
         let base = self.prog.tuple_base(elems.len());
         let args: Vec<(usize, &Expr)> = elems.iter().enumerate().collect();
         let mut sources = (self.bk.tuple_scrutinee == e as *const Expr as usize).then(Vec::new);
-        let result = self.adt_value(base, None, &args, expected, SP, sources.as_mut());
+        let result = self.adt_value(base, None, &args, expected, SP, sources.as_mut(), None);
         if sources.is_some() {
             self.bk.scrut_fields = sources;
         }

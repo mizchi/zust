@@ -2,6 +2,20 @@
 use zustc::{Options, Session};
 
 #[test]
+fn slice_equality_leaves_an_empty_array_ambiguous_with_two_element_impls() {
+    let source = r#"
+struct Other;
+impl PartialEq<Other> for u8 {
+    fn eq(&self, _: &Other) -> bool { false }
+}
+fn cmp(slice: &[u8]) -> bool { slice == [] }
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type annotations needed for an empty array")), "{diagnostics:?}");
+}
+
+#[test]
 fn ambiguous_static_trait_call_needs_an_owner_type() {
     let declarations = include_str!("acg/static_trait_owner_inference.rs").split("fn main()").next().unwrap();
     let source = format!("{declarations}fn main() {{ let _ = Count::from_bytes(3usize).unwrap(); }}");
@@ -9349,6 +9363,21 @@ fn await_requires_a_future_and_points_at_the_await_token() {
 }
 
 #[test]
+fn await_moves_a_named_mutable_reference() {
+    let check = |body| {
+        let source = format!("use std::future::Ready; async fn run(future: &mut Ready<()>) {{ {body} }} fn main() {{}}");
+        Session::new(Options::default()).check(&source)
+    };
+    for body in ["future.await; let _again = future;", "let next = async { future.await }; next.await; let _again = future;"] {
+        let errors = check(body);
+        assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+        assert!(errors[0].msg.contains("use of moved value: `future`"), "{body}: {errors:?}");
+    }
+    let errors = check("(&mut *future).await; let _again = future;");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn directly_recursive_async_impl_methods_need_boxing() {
     let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let src = "struct Value;\nimpl Value {\n    async fn count(&self, n: usize) {\n        if n > 0 { self.count(n - 1).await; }\n    }\n}\nfn main() {}\n";
@@ -9713,6 +9742,55 @@ fn main() {}
     let copy = source.replace("type Params;", "type Params: Copy;");
     let errors = Session::new(Options::default()).check(&copy);
     assert!(errors.iter().any(|error| error.msg.contains("E0373")), "{errors:?}");
+}
+
+#[test]
+fn dyn_coercion_infers_callable_outputs_from_a_unique_impl() {
+    let common = r#"
+trait Choose {}
+struct Wrapper<G, F, T> { callback: F, inner: Option<G>, value: Option<T> }
+impl<G, F, T> Wrapper<G, F, T> {
+    fn new(callback: F) -> Self { Self { callback, inner: None, value: None } }
+}
+fn choose() -> Box<dyn Choose> { Box::new(Wrapper::new(|| || 7)) }
+fn main() {}
+"#;
+    let check = |impls| Session::new(Options::default()).check(&format!("{common}{impls}"));
+    let errors = check("impl<G, F, T> Choose for Wrapper<G, F, T> where G: Fn() -> T, F: Fn() -> G {}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let errors = check(
+        "impl<G: Fn() -> u8, F: Fn() -> G> Choose for Wrapper<G, F, u8> {}\n\
+         impl<G: Fn() -> u16, F: Fn() -> G> Choose for Wrapper<G, F, u16> {}",
+    );
+    assert!(errors.iter().any(|error| error.msg.contains("cannot infer type parameter")), "{errors:?}");
+}
+
+#[test]
+fn collected_map_items_keep_borrows_from_the_iterator_when_used() {
+    let source = r#"
+enum Output<'a> { Owned(Vec<u8>), Borrowed(&'a [u8]) }
+fn view(data: &[u8]) -> Result<&[u8], ()> { Ok(data) }
+
+fn direct<'a>(input: Vec<Vec<u8>>) -> Vec<Output<'a>> {
+    input.iter().map(|data| Output::Borrowed(data.as_slice())).collect()
+}
+
+fn early<'a>(input: Vec<Vec<u8>>) -> Vec<Output<'a>> {
+    input.iter().map(|data| {
+        if data.is_empty() { return Output::Borrowed(data.as_slice()); }
+        Output::Owned(data.to_vec())
+    }).collect()
+}
+
+fn through_result<'a>(input: Vec<Vec<u8>>) -> Result<Vec<Output<'a>>, ()> {
+    input.iter().map(|data| view(data).map(Output::Borrowed)).collect()
+}
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(errors.iter().all(|error| error.msg.contains("E0515")), "{errors:?}");
 }
 
 #[test]
@@ -10497,6 +10575,25 @@ fn main() {}
     assert!(diagnostics[0].msg.contains("mismatched types"), "{diagnostics:?}");
 }
 
+#[test]
+fn generic_record_alias_requires_consistent_arguments() {
+    let declarations = r#"
+struct Pair<T, U> { left: T, right: U }
+type Same<T> = Pair<T, T>;
+type Left<T> = Pair<u8, T>;
+type Default<T, U = T> = Pair<U, T>;
+"#;
+    for body in [
+        "let _: Pair<u8, u16> = Same { left: 1u8, right: 2u16 };",
+        "let _: Pair<u16, u8> = Left { left: 1u16, right: 2u8 };",
+        "let _ = Default::<Option<_>> { left: Some(1u8), right: Some(2u16) };",
+    ] {
+        let source = format!("{declarations} fn main() {{ {body} }}");
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{body}: {diagnostics:?}");
+    }
+}
+
 /// A struct pattern through an alias to another instance of the struct is a mismatch, as rustc says (the literal and
 /// pattern through an alias to an instance: tests/acg/alias_instance_struct_literal.rs)
 #[test]
@@ -10755,4 +10852,25 @@ fn main() {}
         let mismatch = format!("expected `{expected}`, found `{actual}`");
         assert!(diagnostics.iter().any(|d| d.msg.contains(&mismatch)), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn filter_map_next_keeps_capture_loans_in_items() {
+    let source = r#"
+trait Algorithm {}
+struct Sample;
+impl Algorithm for Sample {}
+
+fn invalid(input: &[u8]) -> Option<&dyn Algorithm> {
+    let captured = Sample;
+    input.iter()
+        .filter_map(|data| if *data > 0 { Some(&captured as &dyn Algorithm) } else { None })
+        .next()
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("`captured`") && diagnostics[0].msg.contains("E0373"), "{diagnostics:?}");
 }
