@@ -8732,6 +8732,9 @@ impl Cx<'_> {
     #[cold]
     fn impl_args_for_bound(&self, tr: &str, st: Ty) -> Vec<Vec<Ty>> {
         let mut candidates = Vec::new();
+        if tr == "PartialEq" && !self.prog.tdb.user.contains(tr) && self.prog.unique_scalar_eq_rhs(st) {
+            candidates.push(vec![st]);
+        }
         if tr == "Borrow" && !self.prog.tdb.user.contains("Borrow")
             && !self.prog.has_param(st) && !self.prog.names_placeholder(st, 0)
         {
@@ -11248,6 +11251,21 @@ impl Cx<'_> {
                 unmarked_exp[i] = Some(um);
             }
             let mut exp = Some(um).filter(|&t| !defer_dyn && !self.prog.has_param(t));
+            if exp.is_none()
+                && let Ty::Ref(mutable, Ty::Param(parameter)) = pt
+                && sol.get(*parameter as usize).is_some_and(Option::is_none)
+                && let Expr::Ref(_, literal) = strip_paren(a)
+                && is_unsuffixed_int_lit(literal)
+                && sig0.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| bound.contains('<')))
+            {
+                // A trait bound on a known parameter can constrain the borrowed literal's type before integer fallback.
+                let mut inferred = sol.clone();
+                self.args_from_bounds(&sig0, &mut inferred);
+                if let Some(ty) = inferred[*parameter as usize].filter(|ty| ty.is_int()) {
+                    sol[*parameter as usize] = Some(ty);
+                    exp = Some(Ty::Ref(mutable, intern(ty)));
+                }
+            }
             if exp.is_none() && let Ty::Param(parameter) = pt
                 && let Some(ty) = self.unit_argument_type_from_bounds(a, &sig0, &sol, parameter, result_hint)
             {
