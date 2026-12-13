@@ -13866,3 +13866,23 @@ fn part148_fn_items_against_traits_of_fn_pointers() {
         ("trait Foo {}\nimpl Foo for fn() {}\nstruct W<T>(Option<T>);\nimpl<T: Foo> W<T> { fn m(&self, v: T) {} }\nfn d<T: Foo>(a: T, b: T) {}\nfn ex() {}\nfn main_() {\n    let w: W<fn()> = W(None);\n    w.m(ex);\n    let f: fn() = ex;\n    d(f, ex);\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part148_fn_items_decided_by_the_expected_result() {
+    // (a fn item for a parameter bounded by a trait of the program's that the type the call's result is expected to
+    // have decides, `let _: Option<fn()> = accept(ex)`, `-> Option<fn()>`'s `accept(ex)`, an argument's or a field's:
+    // coerced to that fn pointer type, accepted as in rustc 1.97 (a false E0277 before). The type inference found for
+    // a `let` with none written does not decide it (E0277 as rustc's); an uncalled generic fn's `&dyn Foo` of an item
+    // is E0277 too (missed before). `Ord::max` / `<i32 as Ord>::min` as fn pointers: by value, `&'a i32`'s for a
+    // `fn(&'a i32, &'a i32) -> &'a i32` (a false E0308 or "cannot find value" before))
+    part118_cases(&[
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn accept<F: Foo>(f: F) -> Option<F> { Some(f) }\nfn same<F: Foo>(f: F) -> F { f }\nfn main_() {\n    let a: Option<fn()> = accept(ex);\n    let b: fn() = same(ex);\n    let _ = (a, b);\n}\n", None, None),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn accept<F: Foo>(f: F) -> Option<F> { Some(f) }\nfn same<F: Foo>(f: F) -> F { f }\nfn main_() {\n    let _ = accept(ex);\n}\n", Some((7, "the trait bound `fn() {ex}: Foo` is not satisfied")), Some((7, "the trait bound `fn() {ex}: Foo` is not satisfied"))),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn accept<F: Foo>(f: F) -> Option<F> { Some(f) }\nfn same<F: Foo>(f: F) -> F { f }\nfn main_() {\n    let b = same(ex);\n    b();\n}\n", Some((7, "the trait bound `fn() {ex}: Foo` is not satisfied")), Some((7, "the trait bound `fn() {ex}: Foo` is not satisfied"))),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn accept<F: Foo>(f: F) -> Option<F> { Some(f) }\nfn same<F: Foo>(f: F) -> F { f }\nfn takes(_: Option<fn()>) {}\nfn g() -> Option<fn()> { accept(ex) }\nstruct S { f: Option<fn()> }\nfn main_() {\n    takes(accept(ex));\n    let s = S { f: accept(ex) };\n    let _ = (g(), s.f);\n}\n", None, None),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn unused<T>() {\n    let _: &dyn Foo = &ex;\n}\n", Some((5, "the trait bound `fn() {ex}: Foo` is not satisfied")), Some((5, "the trait bound `fn() {ex}: Foo` is not satisfied"))),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn ok<T>() {\n    let _: &dyn Foo = &(ex as fn());\n    let p: fn() = ex;\n    let _: &dyn Foo = &p;\n}\n", None, None),
+        ("fn pick<'a>(a: &'a i32, b: &'a i32) -> &'a i32 {\n    let f: fn(&'a i32, &'a i32) -> &'a i32 = Ord::max;\n    let g: fn(&'a i32, &'a i32) -> &'a i32 = Ord::min;\n    let _ = g(a, b);\n    f(a, b)\n}\n", None, None),
+        ("fn main_() {\n    let f: fn(i32, i32) -> i32 = <i32 as Ord>::max;\n    let g: fn(u8, u8) -> u8 = Ord::min;\n    let _ = (f(1, 2), g(3, 4));\n}\n", None, None),
+    ]);
+}

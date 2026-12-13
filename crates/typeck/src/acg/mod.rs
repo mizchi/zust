@@ -843,6 +843,7 @@ impl<'p> Cx<'p> {
             index_read: 0,
             scrut_mut: false,
             ann_init: 0,
+            hint_args: 0,
             part_vars: vec![],
             known_var: vec![],
             owned: vec![],
@@ -2143,6 +2144,10 @@ pub struct Cx<'p> {
     /// The initializer of the `let` with a type annotation being typed, by address (0 if none): the type it is
     /// expected to have is written, not what inference found
     pub ann_init: usize,
+    /// The first argument (by address) of the call that is the initializer of the `let` with no type annotation being
+    /// typed (0 if none): the type the call is expected to have is what inference found for the binding, which its
+    /// arguments decided, not an expectation
+    pub hint_args: usize,
     /// The variants (offset in the local, enum, variant) of the split under way (split_moved)
     pub part_vars: Vec<(i32, u32, usize)>,
     /// Locals (their drop flags) that a match left known to be one variant (enum, variant): every arm that went on
@@ -3701,7 +3706,8 @@ impl Cx<'_> {
         let ret = if sig.ret == Ty::Unit { String::new() } else { format!(" -> {}", self.prog.tn(sig.ret)) };
         let name = self.prog.names[item as usize].rsplit("::").next().unwrap_or("");
         let unsafety = if sig.is_unsafe { "unsafe " } else { "" };
-        Err(self.at(expr_start(init), format!("the trait bound `{unsafety}fn({}){ret} {{{name}}}: {tr}` is not satisfied (E0277)", params.join(", "))))
+        // (solved: no type parameter is in it, so an uncalled generic fn's placeholder instance reports it too)
+        Err(self.at(expr_start(init), format!("the trait bound `{unsafety}fn({}){ret} {{{name}}}: {tr}` is not satisfied {}", params.join(", "), crate::traits::SOLVED_NO)))
     }
 
     fn body(&mut self, f: &ItemFn, sig: &FnSig) -> R<()> {
@@ -5045,11 +5051,13 @@ impl Cx<'_> {
                             _ => full,
                         };
                         let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
+                        let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.is_none() { first_arg(init) } else { 0 });
                         let r = match strip_paren(init) {
                             repeat @ Expr::Repeat(..) => self.repeat_lit(repeat, exp, true).map_err(|m| self.at(err_pos(init), m)),
                             _ => self.expr(init, exp),
                         };
                         self.ann_init = ai0;
+                        self.hint_args = ha0;
                         let (mut v, mut t) = r?;
                         if t == Ty::Never {
                             diverged = true;
@@ -5255,9 +5263,11 @@ impl Cx<'_> {
                     let plain = if ann_ty.is_none() && self.bk_on() { borrowck::value_tail(init) as *const Expr as usize } else { 0 };
                     let plain0 = std::mem::replace(&mut self.bk.plain_init, plain);
                     let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
+                    let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.is_none() { first_arg(init) } else { 0 });
                     let args_start = self.mark_format_args_scopes(init);
                     let r = self.expr(init, ann.or(hint));
                     self.ann_init = ai0;
+                    self.hint_args = ha0;
                     self.bk.plain_init = plain0;
                     // (`let b: &mut T = a;` / `let b: &T = s.f;` with a place of a `&mut T`: a coercion site, b reborrows
                     // what it points to (rustc's `&mut *a` / `&*s.f`), not a copy or a move of it: a use of `*a` while b
@@ -7388,5 +7398,13 @@ fn ret_holds_data(t: &crate::parse::Ty, generics: &[(String, Vec<String>)], behi
                 && p.segs.iter().all(|s| s.args.iter().all(|a| matches!(a, GArg::Ty(t) if ret_holds_data(t, generics, behind))))
         }
         _ => false,
+    }
+}
+
+/// The first argument of a call or method call, by address (0 if it has none): `hint_args`'s
+fn first_arg(e: &Expr) -> usize {
+    match strip_paren(e) {
+        Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args.first().map_or(0, |a| a as *const Expr as usize),
+        _ => 0,
     }
 }

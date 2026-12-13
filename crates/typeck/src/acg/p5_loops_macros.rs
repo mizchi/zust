@@ -5227,12 +5227,13 @@ impl Cx<'_> {
                 }
             }
             // (`Ord::cmp` itself, where a fn of known types is expected, `let f: fn(&X, &X) -> Ordering = Ord::cmp`:
-            // the self type is the first parameter's, past its reference)
+            // the self type is the first parameter's, past its reference. Not past it for `max` and `min`, which take
+            // self by value: `fn(&'a i32, &'a i32) -> &'a i32` is `<&i32 as Ord>::max`'s)
             if owner.name == tr && owner.args.is_empty() && !self.prog.struct_index.contains_key(tr)
                 && let Some(Ty::Fn(f)) = _expected
                 && let Some(&first) = f.params.first()
             {
-                let st = match first { Ty::Ref(_, inner) => *inner, t => t };
+                let st = match first { Ty::Ref(_, inner) if !matches!(member.name.as_str(), "max" | "min") => *inner, t => t };
                 if !self.prog.has_param(st) && self.prog.implements(st, tr)
                     && let Ok(Expr::Path(Some(qt), qualified)) = crate::parse::parse_expr(&format!("<{} as {tr}>::{}", self.prog.tn(st), member.name))
                     && let Some(r) = self.qualified_ord_value(&qt, &qualified, _expected)

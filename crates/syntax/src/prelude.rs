@@ -4307,6 +4307,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || (iter_lib && (need.contains("max") || need.contains("min")))
         || (sc.has("Ord)") || sc.has("Ord,") || sc.has("Ord for"))
             && (need.contains("max") || need.contains("min") || need.contains("clamp"))
+        // (or `Ord::max` / `<i32 as Ord>::min` as a value, whose glue is __exr_max's)
+        || (need.contains("max") || need.contains("min"))
+            && (sc.has("Ord::max") || sc.has("Ord::min") || sc.has("Ord>::max") || sc.has("Ord>::min"))
     {
         need.insert("__exr_cmp");
         // (turns Ordering into i32 when the glue calls a hand-written impl)

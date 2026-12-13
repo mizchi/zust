@@ -9354,6 +9354,17 @@ impl Cx<'_> {
                 if sig.params[..index].iter().any(|&p| self.prog.partial_subst(p, &only) != p) {
                     continue;
                 }
+                // (nor where the type the result is expected to have decides it, as rustc's expectation does before the
+                // arguments: `let _: Option<fn()> = accept(ex)`, or `same(ex)` of a fn returning `fn()`, whose item
+                // coerces to the `fn()` it gives. Not the type inference found for a `let` with none written, `let _ =
+                // accept(ex)`, which the item's own type decides)
+                if let Some(hint) = ret_hint && !args.iter().any(|&a| a as *const Expr as usize == self.hint_args) {
+                    let mut by_ret = vec![None; sig.generics.len()];
+                    self.prog.match_ty(sig.ret, hint, &mut by_ret);
+                    if matches!(by_ret[k as usize], Some(Ty::Fn(_))) {
+                        continue;
+                    }
+                }
                 let name = self.prog.names[item as usize].rsplit("::").next().unwrap_or("");
                 return err(span, format!("the trait bound `{} {{{name}}}: {b}` is not satisfied (E0277)", self.prog.tn(at)));
             }
