@@ -10697,8 +10697,8 @@ struct LowerMark {
 /// tuples and arrays of them
 pub fn marker_surely_lacks(prog: &Program, t: Ty, tr: &str) -> bool {
     match tr {
-        "Send" => super::p2_call::not_send(prog, t),
-        "Sync" => super::p2_call::not_sync(prog, t),
+        "Send" => super::p2_call::surely_not_auto(prog, t, false),
+        "Sync" => super::p2_call::surely_not_auto(prog, t, true),
         "Copy" => surely_not_copy(prog, t, 0),
         "Unpin" => prog.not_unpin(t, 0).is_some(),
         _ => false,

@@ -4707,7 +4707,23 @@ impl Cx<'_> {
             // (not a method of a trait of the program's that the call's module surely does not have in scope, where no
             // inherent method of the name is: rustc's probe passes over it (E0599, coherence_inherent). Not of a
             // placeholder, whose bounds' methods are in scope wherever they are written)
-            let found = found.filter(|&id| explicit || !self.user_code || prog.own_src.is_empty() || !self.struct_trait_out_of_scope(id, sid, &name));
+            // (another trait's method of the name that the module has in scope, then: `s.foo()` where `a::A` and `b::B`
+            // both give S a `foo` and only B is imported is B's, whichever impl the lookup took first. Kept for the
+            // call, whose pick_overload would take the first of the impls' group again)
+            let found = match found {
+                Some(id) if !explicit && self.user_code && !prog.own_src.is_empty() && self.struct_trait_out_of_scope(id, sid, &name) => {
+                    let visible = |c: u32| c != id && fits_pin(c, sid) && !self.struct_trait_out_of_scope(c, sid, &name);
+                    let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
+                    let other = prog.overloads.get(&key).into_iter().flatten().copied()
+                        .find(|&c| prog.sigs[c as usize].has_self && prog.sigs[c as usize].impl_trait.is_some() && visible(c))
+                        .or_else(|| (!check_bound).then(|| prog.self_default_method_matching(sid, &name, visible)).flatten());
+                    if let Some(c) = other {
+                        self.keep_overload.set(Some(c));
+                    }
+                    other
+                }
+                found => found,
+            };
             let found = found.filter(|&id| {
                 if self.prog.blanket_method(&name).as_ref() != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;
@@ -14988,25 +15004,61 @@ pub fn auto_culprit(prog: &Program, t: Ty, sync: bool) -> Ty {
 }
 
 pub fn not_send(prog: &Program, t: Ty) -> bool {
-    auto_trait_fails(prog, t, false, &mut vec![], 0)
+    auto_trait_fails(prog, t, false, &mut AutoSeen::default(), 0)
 }
 
 /// A type whose values may not be shared between threads (not Sync): `Cell`, `RefCell`, `UnsafeCell`, `Rc`, a
 /// channel's receiver, a raw pointer, `Mutex<T>` of a T that is not Send, `RwLock<T>` / `Arc<T>` / `OnceLock<T>` of a
 /// T that is not Send and Sync, or a type holding one. A type of the program's with `unsafe impl Sync` is Sync
 pub fn not_sync(prog: &Program, t: Ty) -> bool {
-    auto_trait_fails(prog, t, true, &mut vec![], 0)
+    auto_trait_fails(prog, t, true, &mut AutoSeen::default(), 0)
+}
+
+/// not_send (sync = false) / not_sync (sync = true) where a failure is an error of the program's type as written
+/// (marker_surely_lacks): a nesting past the limit is no proof, the type is taken to hold
+pub fn surely_not_auto(prog: &Program, t: Ty, sync: bool) -> bool {
+    let mut seen = AutoSeen::default();
+    auto_trait_fails(prog, t, sync, &mut seen, 0) && !seen.overflow
+}
+
+/// auto_trait_fails's state for one query: the program's types being looked into, the answers for the structs it
+/// looked into (as std's `Arc<T>` asks Send and Sync of T, a nesting of them would be looked into once for each way
+/// down), and whether the nesting went past the limit
+#[derive(Default)]
+struct AutoSeen {
+    open: Vec<(u32, bool)>,
+    done: Vec<(u32, bool, bool)>,
+    overflow: bool,
 }
 
 /// not_send (sync = false) / not_sync (sync = true). `seen` holds the types of the program's being looked into: one
 /// met again is taken to hold (as rustc's auto traits do for recursive types), so a recursive type is looked into
-/// once. A nesting past the limit counts as failing, never as Send / Sync
-fn auto_trait_fails(prog: &Program, t: Ty, sync: bool, seen: &mut Vec<(u32, bool)>, d: u32) -> bool {
+/// once. A nesting past the limit counts as failing, never as Send / Sync (and sets `seen.overflow`, by which
+/// surely_not_auto takes it as holding)
+fn auto_trait_fails(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d: u32) -> bool {
     if d > 64 {
+        seen.overflow = true;
         return true;
     }
-    let send = |t: Ty, seen: &mut Vec<(u32, bool)>| auto_trait_fails(prog, t, false, seen, d + 1);
-    let sync_ = |t: Ty, seen: &mut Vec<(u32, bool)>| auto_trait_fails(prog, t, true, seen, d + 1);
+    // (a struct's answer once found. One found while a struct it contains is looked into, taken to hold, can be
+    // wrong only where that struct fails, and then every struct on the way up to the query fails too)
+    if let Ty::Struct(sid) = t {
+        if let Some(&(_, _, fails)) = seen.done.iter().find(|x| x.0 == sid && x.1 == sync) {
+            return fails;
+        }
+        if seen.open.contains(&(sid, sync)) {
+            return false;
+        }
+        let fails = auto_trait_fails_of(prog, t, sync, seen, d);
+        seen.done.push((sid, sync, fails));
+        return fails;
+    }
+    auto_trait_fails_of(prog, t, sync, seen, d)
+}
+
+fn auto_trait_fails_of(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d: u32) -> bool {
+    let send = |t: Ty, seen: &mut AutoSeen| auto_trait_fails(prog, t, false, seen, d + 1);
+    let sync_ = |t: Ty, seen: &mut AutoSeen| auto_trait_fails(prog, t, true, seen, d + 1);
     match t {
         Ty::Ptr(..) => true,
         // (a trait object: only by an auto trait it is written with (`dyn Tr + Send`) or its trait's supertraits)
@@ -15024,8 +15076,10 @@ fn auto_trait_fails(prog: &Program, t: Ty, sync: bool, seen: &mut Vec<(u32, bool
             if prelude {
                 let args = &sd.args;
                 return match (name, sync) {
-                    // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
+                    // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to, as `iter::Empty<T>` is
+                    // whatever its T)
                     (n, _) if n.starts_with("Atomic") => false,
+                    ("__IterEmpty", _) => false,
                     ("Rc" | "__RcWeak", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
                     // (a RefCell's guards share the cell's non-atomic borrow flag: neither Send nor Sync, as in std)
                     ("Ref" | "RefMut", _) => true,
@@ -15045,15 +15099,15 @@ fn auto_trait_fails(prog: &Program, t: Ty, sync: bool, seen: &mut Vec<(u32, bool
             if prog.impls.contains(&(base, if sync { "Sync" } else { "Send" }.to_string())) {
                 return false;
             }
-            if seen.contains(&(sid, sync)) {
+            if seen.open.contains(&(sid, sync)) {
                 return false;
             }
-            seen.push((sid, sync));
+            seen.open.push((sid, sync));
             // (a closure's capture held by reference is a raw pointer: the reference it stands for. Sync needs
             // `T: Sync`; Send of a `&mut T` (one the body mutates) `T: Send`, and of one that may be either kind both.
             // A closure is judged by its captures alone: its type arguments are the parent's parameters and the
             // captures' types, raw pointers among them)
-            let field = |i: usize, t: Ty, seen: &mut Vec<(u32, bool)>| match (t, prog.ref_capture(sid, i)) {
+            let field = |i: usize, t: Ty, seen: &mut AutoSeen| match (t, prog.ref_capture(sid, i)) {
                 (Ty::Ptr(_, inner), Some(true)) => auto_trait_fails(prog, *inner, sync, seen, d + 1),
                 (Ty::Ptr(_, inner), Some(false)) => sync_(*inner, seen) || (!sync && send(*inner, seen)),
                 _ => auto_trait_fails(prog, t, sync, seen, d + 1),

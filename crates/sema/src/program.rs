@@ -2203,7 +2203,8 @@ impl Insts {
                 }
                 // (Unpin, std's auto trait for being moved out of a Pin: of a type parameter by its bounds, else by what
                 // the type is made of, a placeholder's in it too (`Option<T>`) (`copy(r, w)` of an unbounded `r: T` for `fn copy<R: Unpin, W>`, typeck/issue-90164))
-                if tr.trim() == "Unpin" && let Some(c) = prog.not_unpin(t, 0) {
+                // (not a trait of the program's named so, `trait Unpin {} impl<T> Unpin for T {}`: the solver's below)
+                if tr.trim() == "Unpin" && !prog.tdb.user.contains("Unpin") && let Some(c) = prog.not_unpin(t, 0) {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, c), "Unpin"), crate::traits::SOLVED_NO));
                 }
                 // (zustc check's last round: a type with a placeholder in it (`&G#`) may meet the bound by a where clause
@@ -3011,7 +3012,7 @@ impl Program {
             };
             self.hidden_traits(&self.struct_trait_scopes, names, std::iter::once(tr)) != 0
         };
-        hidden && !self.own_src.contains(&format!("{short} as ")) && !macro_bodies_name(&self.own_src, short)
+        hidden && !renamed_in(&self.own_src, short) && !macro_bodies_name(&self.own_src, short)
     }
 
     /// Whether the item being compiled surely lacks a blanket extension trait for a dynamic receiver: by the lexical
@@ -4022,7 +4023,9 @@ impl Program {
                                             .filter(|(b, _)| sums[*b as usize].impl_self_ty.as_ref().is_some_and(|sb| {
                                                 sb == st || {
                                                     let gb = impl_unification_generics(&sums[*b as usize]);
-                                                    (!ga.is_empty() || !gb.is_empty()) && unbounded(a) && unbounded(*b) && syn_unify(st, &ga, sb, &gb, &mut vec![])
+                                                    (!ga.is_empty() || !gb.is_empty()) && unbounded(a) && unbounded(*b)
+                                                        && !names_fixed_len(st, &ga) && !names_fixed_len(sb, &gb)
+                                                        && syn_unify(st, &ga, sb, &gb, &mut vec![])
                                                 }
                                             }))
                                             .map(|(b, _)| *b)
@@ -21227,6 +21230,18 @@ fn never_a_closure(mut c: &TySyn, sums: &[Summary], user: usize, vars: &[String]
     }
 }
 
+/// Whether t has an array whose length is a const of the program's, not one of the impl's parameters gs: `[u8; N]`
+/// with `const N: usize = 2;`, which syn_unify takes as any length (`impl<T> A for W<([u8; N], T)>` is no impl for
+/// `W<([u8; 1], u8)>`)
+fn names_fixed_len(t: &TySyn, gs: &[String]) -> bool {
+    match t {
+        TySyn::Array(e, ArrLen::Const(n)) => !gs.iter().any(|g| g.strip_prefix('?').unwrap_or(g) == n) || names_fixed_len(e, gs),
+        TySyn::Array(e, _) | TySyn::Ref(_, e) | TySyn::Ptr(_, e) | TySyn::Slice(e) => names_fixed_len(e, gs),
+        TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs, _) => xs.iter().any(|x| names_fixed_len(x, gs)),
+        _ => false,
+    }
+}
+
 /// The self types of two impls can be the same type: a and b unify, with the names in ga / gb (the impls' parameters)
 /// as variables (bound in `sub`, keyed by side)
 fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<((bool, String), (bool, TySyn))>) -> bool {
@@ -23938,6 +23953,17 @@ mod subst_tests {
         assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
     }
 
+    /// renamed_in finds `A as Al` with any space around the `as`, and not a longer name or a word that only begins so
+    #[test]
+    fn renames_by_tokens() {
+        for src in ["pub use crate::a::A as Al;", "pub use crate::a::A  as Al;", "use a::{A\n    as Al};", "use a::A\tas\tAl;"] {
+            assert!(renamed_in(src, "A"), "{src:?}");
+        }
+        for src in ["use a::A;", "use a::AB as Al;", "use a::BA as Al;", "use a::Aas;", "use a::A asx;", "let x = A;"] {
+            assert!(!renamed_in(src, "A"), "{src:?}");
+        }
+    }
+
     /// trait_short_name_bytes gives trait_short_name's name for a path, a flattened name and arguments
     #[test]
     fn trait_short_names_by_bytes() {
@@ -24018,6 +24044,26 @@ mod subst_tests {
         }
         assert_eq!(p.const_usize("2usize.pow(3)"), Ok(8));
     }
+}
+
+/// Whether src renames word, `use a::A as Al;` (with any space around the `as`, a line break too): the module that
+/// imports Al has A in scope by another name
+fn renamed_in(src: &str, word: &str) -> bool {
+    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = src.as_bytes();
+    src.match_indices(word).any(|(i, _)| {
+        if i > 0 && id(b[i - 1]) {
+            return false;
+        }
+        let mut j = i + word.len();
+        if j < b.len() && id(b[j]) {
+            return false;
+        }
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j > i + word.len() && b[j..].starts_with(b"as") && b.get(j + 2).is_some_and(|c| c.is_ascii_whitespace())
+    })
 }
 
 /// Whether a `macro_rules!` body of src names word: what the macro expands to may bring it into scope where it is
