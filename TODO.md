@@ -17,32 +17,30 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-13 19:46 UTC on `1a77fb1`: 267 of 273 crates build (98.1% of their downloads); 23 errors in 7 packages.
+Survey of 2026-12-13 20:14 UTC on `ed16e8c`: 267 of 273 crates build (98.1% of their downloads); 20 errors in 7 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 0 |
-| 2 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.2% | 0 |
-| 3 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 0 |
-| 4 | cannot assign to `…` because it is borrowed (at N:N) | none yet | 0.2% | 0 |
-| 5 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 0 |
-| 6 | cannot infer the type of this closure parameter; add a type annotation | none yet | 0.2% | 0 |
-| 7 | passing this struct by value to an extern fn is not supported (only C structs of… | none yet | 0.2% | 0 |
-| 8 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
-| 9 | expected N arguments, found N | none yet | 0.1% | 0 |
-| 10 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
-| 11 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.0% | 0 |
-| 12 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.3% | 0 |
+| 2 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.3% | 0 |
+| 3 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.3% | 0 |
+| 4 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.3% | 0 |
+| 5 | passing this struct by value to an extern fn is not supported (only C structs of… | none yet | 0.2% | 0 |
+| 6 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
+| 7 | expected N arguments, found N | none yet | 0.1% | 0 |
+| 8 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
+| 9 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
+| 10 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 1 | mismatched types (to sort by cause) |
-| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.2% | 1 | E0277: std impls the prelude lacks, found as a bound |
+| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.3% | 1 | mismatched types (to sort by cause) |
+| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.3% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 
-No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.2%); cannot assign to `…` because it is borrowed (at N:N) (0.2%); cannot use `…` because it was mutably borrowed (at N:N) (0.2%); cannot infer the type of this closure parameter; add a type … (0.2%); passing this struct by value to an extern fn is not supporte… (0.2%).
+No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.3%); cannot use `…` because it was mutably borrowed (at N:N) (0.3%); passing this struct by value to an extern fn is not supporte… (0.2%); expected N arguments, found N (0.1%); cannot borrow `…` as mutable, as `…` is not declared as muta… (0.1%).
 
 <!-- /crate-priorities -->
 
