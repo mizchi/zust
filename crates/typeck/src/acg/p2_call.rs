@@ -12171,10 +12171,24 @@ impl Cx<'_> {
                         }
                     }
                 }
+                // (E0271: a fn named by its path whose result is another type than the bound's, `v.sort_by(myeq)` of
+                // a `fn myeq(&P, &P) -> bool` where the bound is `FnMut(&T, &T) -> Ordering`, or `v.sort_by(P::eq)`.
+                // Only plain types on both sides: a reference's, a parameter's or `!` may still coerce or be inferred)
+                if let (Some((_, bret)), Ty::Fn(ft), Expr::Path(_, fp)) = (&fb, t, strip_paren(a)) {
+                    let want = self.prog.partial_subst(*bret, &sol);
+                    let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit)
+                        || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].placeholder.is_none()
+                            && !self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid)));
+                    if want != ft.ret && plain(want) && plain(ft.ret) && !self.prog.has_param(want) && !self.prog.has_param(ft.ret)
+                        && let Some(name) = fp.segs.last()
+                    {
+                        return Err(self.at(super::borrowck::pos(a), format!("expected `{}` to return `{}`, but it returns `{}` (E0271)", name.name, self.prog.tn(want), self.prog.tn(ft.ret))));
+                    }
+                }
                 // (two closure-trait bounds on the parameter whose signatures take other kinds of references (`F:
                 // Fn(&char) -> bool + Fn(char) -> bool`): a closure has one signature, so it meets one of them at most
                 // (closures/multiple-fn-bounds.rs))
-                let is_closure = matches!(strip_paren(a), Expr::Closure(..)) || matches!(t, Ty::Struct(cs) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(cs)));
+                let is_closure =matches!(strip_paren(a), Expr::Closure(..)) || matches!(t, Ty::Struct(cs) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(cs)));
                 // (the bounds' text first: two closure-trait bounds are rare, and parsing each bound of every closure's
                 // parameter costs the traits KPI)
                 let fn_sugar = |b: &String| {
@@ -14638,15 +14652,17 @@ impl Cx<'_> {
     /// `{ let __q: &Q = a; __q.m(b..) }`, a's form (`&Q`, `&mut Q`, `Q`) as it is passed, so a coerces to Q's
     /// reference as rustc's call does (`&Bytes` derefs to `&[u8]`) and the method is Q's (#265)
     /// The module path before the trait of `<Q as a::Tr>::m` is one the program may have: none, std's, core's, the
-    /// crate's, one a `use` names, a module of the program's items, or one through which a `use` may re-export the
-    /// trait (`mod m { pub use std::clone::Clone; }`: a `use` names the trait). `<X as missing::Clone>::clone` names no
-    /// module (rustc's E0433), so it is not std's trait
+    /// crate's, one a `use` names, a module of the program's items, or, in a source with modules, one through which a
+    /// `use` may re-export the trait (`mod m { pub use std::clone::Clone; }`: a `use` names the trait or a later
+    /// segment). `<X as missing::Clone>::clone` names no module (rustc's E0433), so it is not std's trait, also beside
+    /// `use std::clone::Clone;` in a source without modules
     pub(crate) fn trait_prefix_known(&self, p: &Path) -> bool {
         let n = p.segs.len().saturating_sub(2);
         let Some(head) = p.segs[..n].first() else { return true };
         let name = head.name.as_str();
         matches!(name, "std" | "core" | "alloc" | "crate" | "self" | "super")
-            || p.segs[..=n].iter().any(|s| self.prog.use_names.contains(s.name.as_str()))
+            || self.prog.use_names.contains(name)
+            || self.prog.has_mods && p.segs[1..=n].iter().any(|s| self.prog.use_names.contains(s.name.as_str()))
             || self.prog.index.keys().any(|k| k.strip_prefix(name).is_some_and(|r| r.starts_with("::")))
     }
 
@@ -14713,7 +14729,14 @@ impl Cx<'_> {
                     | ("Hash", "hash", 1)
                     | ("Clone", "clone", 0)
             )
-            && self.prog.implements(qt, &tr.name);
+            // (or a comparison impl with trait arguments, `impl<T> PartialEq<T> for X`, whose method by the bare
+            // trait's path is X's with X: the operator)
+            && (self.prog.implements(qt, &tr.name)
+                || match tr.args.as_slice() {
+                    [] => self.prog.compares_with_self(qt, &tr.name),
+                    [crate::parse::GArg::Ty(r)] => self.parse_ty(r).is_ok_and(|r| self.prog.compares_with(qt, r, &tr.name)),
+                    _ => false,
+                });
         if !(builtin || derived) || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
             return None;
         }

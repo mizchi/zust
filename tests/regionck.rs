@@ -13714,3 +13714,108 @@ fn main() {}
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].1.contains("borrows `session`"), "{errors:?}");
 }
+
+#[test]
+fn part148_comparison_methods_of_derives_as_values() {
+    // (a derive's comparison methods as values: `v.sort_by(X::cmp)`, `Ord::cmp`, `fold(X(0), X::max)`, `X::eq` / `X::ne`
+    // and `<X as PartialEq>::eq` / `<X as PartialOrd>::lt` as fn pointers or bound to a name. Each the derive's method, as
+    // in rustc 1.97; "cannot find value" or a false E0308 before)
+    part118_cases(&[
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    v.sort_by(X::cmp);\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    v.sort_by(Ord::cmp);\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let m = v.iter().copied().fold(X(0), X::max);\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let m = v.iter().copied().fold(X(0), Ord::max);\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let f: fn(&X, &X) -> bool = X::eq;\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let f: fn(&X, &X) -> bool = PartialEq::eq;\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let f = X::ne; let _ = f(&v[0], &v[1]);\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let mx = v.iter().copied().max_by(X::cmp);\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let mut w = vec![2i32, 1];\n    let f: fn(&X, &X) -> std::cmp::Ordering = Ord::cmp; v.sort_by(f);\n    println!(\"{:?} {:?}\", v, w);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let mut w = vec![2i32, 1];\n    let f: fn(&X, &X) -> std::cmp::Ordering = X::cmp; v.sort_by(f);\n    println!(\"{:?} {:?}\", v, w);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let mut w = vec![2i32, 1];\n    let f = <X as PartialOrd>::lt; let _ = f(&v[0], &v[1]);\n    println!(\"{:?} {:?}\", v, w);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let mut w = vec![2i32, 1];\n    let f = <X as PartialEq>::eq; let _ = f(&v[0], &v[1]);\n    println!(\"{:?} {:?}\", v, w);\n}\n", None, None),
+        ("#[derive(PartialEq, Debug, Clone, Copy, PartialOrd, Ord, Eq, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let f = X::eq;\n    println!(\"{}\", f(&X(1), &X(1)));\n}\n", None, None),
+        ("#[derive(PartialEq, Debug)]\nstruct X(u8);\nfn main_() {\n    let f = <X as PartialEq>::eq;\n    println!(\"{}\", f(&X(1), &X(2)));\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part148_comparison_and_clone_methods_of_std_types_as_values() {
+    // (std's comparison methods of primitives and String as values, `v.sort_by(i32::cmp)`, `reduce(Ord::min)`,
+    // `String::cmp`, `i32::eq` as a fn pointer, and `<u8 as Clone>::clone` / `<i32 as Clone>::clone` in a map or bound to
+    // a name: accepted, as rustc 1.97; "cannot find value" or a false E0308 before)
+    part118_cases(&[
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    v.sort_by(i32::cmp);\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    v.sort_by(Ord::cmp);\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    let m = v.iter().copied().reduce(Ord::min);\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    let f: fn(&i32, &i32) -> bool = i32::eq; let _ = f(&1, &2);\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    let f: fn(&i32, &i32) -> bool = PartialEq::eq; let _ = f(&1, &2);\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    let mut s = vec![\"b\".to_string(), \"a\".to_string()]; s.sort_by(String::cmp);\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    let mx = v.iter().copied().max_by(i32::cmp);\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Hash, Default)]\nstruct X(u8);\nfn main_() {\n    let mut v = vec![X(2), X(1)];\n    let w: Vec<u8> = vec![1u8, 2].iter().map(<u8 as Clone>::clone).collect();\n    println!(\"{:?}\", v);\n}\n", None, None),
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    let w: Vec<i32> = v.iter().map(<i32 as Clone>::clone).collect();\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("fn main_() {\n    let f = <u8 as Clone>::clone;\n    let v: Vec<u8> = [1u8, 2].iter().map(f).collect();\n    println!(\"{:?}\", v);\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part148_total_cmp_of_floats() {
+    // (`f64::total_cmp` / `f32::total_cmp` as values in sort_by and max_by, and `1.0f32.total_cmp(&2.0)` whose argument
+    // is a literal: accepted, as rustc 1.97; "cannot find value" and a false E0308 before)
+    part118_cases(&[
+        ("fn main_() {\n    let mut v = vec![2i32, 1, 3];\n    let fl = vec![1.5f64, 0.5];\n    let mut g = fl.clone(); g.sort_by(f64::total_cmp);\n    println!(\"{:?} {:?}\", v, fl);\n}\n", None, None),
+        ("fn main_() {\n    let mut g = vec![1.5f64, -0.5, f64::NAN, 0.0];\n    g.sort_by(|a, b| a.total_cmp(b));\n    println!(\"{:?} {:?}\", g, 1.0f32.total_cmp(&2.0));\n}\n", None, None),
+        ("fn main_() {\n    let mut g = vec![1.5f32, -0.5, 0.0];\n    g.sort_by(f32::total_cmp);\n    let m = g.iter().copied().max_by(f32::total_cmp);\n    println!(\"{:?} {:?}\", g, m);\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part148_string_keys_through_type_aliases() {
+    // (`m.get("")` / `s.contains("")` of a map or set whose key is a `type` alias of String (`type K = String;`, `type
+    // Word = std::string::String;`): the prelude's String keys follow the alias, accepted as in rustc 1.97 (a false E0308
+    // "expected `&String`, found `&str`" before)
+    part118_cases(&[
+        ("use std::collections::HashMap;\ntype K = String;\nfn main_() {\n    let mut m: HashMap<K, i32> = HashMap::new();\n    m.insert(\"a\".to_string(), 1);\n    println!(\"{:?}\", m.get(\"a\"));\n}\n", None, None),
+        ("use std::collections::BTreeMap;\ntype Name = String;\nstruct Reg { m: BTreeMap<Name, u8> }\nfn main_() {\n    let mut r = Reg { m: BTreeMap::new() };\n    r.m.insert(\"x\".into(), 2);\n    println!(\"{:?} {}\", r.m.get(\"x\"), r.m.contains_key(\"y\"));\n}\n", None, None),
+        ("use std::collections::HashMap;\ntype K = String;\nfn main_() {\n    let mut m: HashMap<K, i32> = HashMap::new();\n    m.insert(String::new(), 1);\n    println!(\"{:?}\", m.get(\"\"));\n}\n", None, None),
+        ("use std::collections::HashSet;\ntype Word = std::string::String;\nfn main_() {\n    let mut s: HashSet<Word> = HashSet::new();\n    s.insert(String::new());\n    println!(\"{}\", s.contains(\"\"));\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part148_fn_paths_whose_result_is_not_the_bound_s() {
+    // (a fn by its path where a closure bound wants another result, `v.sort_by(myeq)` / `v.sort_by(P::eq)` with a
+    // `bool` for sort_by's `Ordering`: E0271 at the argument, in rustc 1.97's words; missed before)
+    part118_cases(&[
+        ("#[derive(PartialEq, Debug)]\nstruct P(u8);\nfn myeq(a: &P, b: &P) -> bool { a == b }\nfn main_() {\n    let mut v = vec![P(2), P(1)];\n    v.sort_by(myeq);\n    println!(\"{:?}\", v);\n}\n", Some((6, "expected `myeq` to return `Ordering`, but it returns `bool`")), Some((6, "expected `myeq` to return `Ordering`, but it returns `bool`"))),
+        ("#[derive(PartialEq, PartialOrd, Debug, Clone, Copy)]\nstruct P(u8);\nstruct N(u8);\nfn main_() {\n    let mut v = vec![P(2), P(1)];\n    v.sort_by(P::eq);\n    println!(\"{:?}\", v);\n}\n", Some((6, "expected `eq` to return `Ordering`, but it returns `bool`")), Some((6, "expected `eq` to return `Ordering`, but it returns `bool`"))),
+    ]);
+}
+
+#[test]
+fn part148_qualified_calls_of_comparison_impls_and_clone_literals() {
+    // (`<X as PartialEq>::eq(&X, &X)` / `<X as PartialOrd>::lt` of `impl<T> PartialEq<T> for X`, whose Rhs is X, and
+    // `<X as PartialEq<u8>>::eq` of it: the impl's method, accepted as rustc 1.97 ("cannot find value" before); without
+    // an impl for X on the right, E0277 "can't compare". `<u8 as Clone>::clone(&1)`'s literal is a u8 (a false E0308
+    // before), out of range at the literal, and a suffixed literal of another type still mismatched)
+    part118_cases(&[
+        ("struct X;\nimpl<T> PartialEq<T> for X {\n    fn eq(&self, _: &T) -> bool { true }\n}\nfn main_() {\n    let a = <X as PartialEq>::eq(&X, &X);\n    let b = <X as PartialEq<u8>>::eq(&X, &1);\n    let c = X == 5u8;\n    println!(\"{} {} {}\", a, b, c);\n}\n", None, None),
+        ("struct X(u8);\nimpl<T> PartialOrd<T> for X {\n    fn partial_cmp(&self, _: &T) -> Option<std::cmp::Ordering> { Some(std::cmp::Ordering::Less) }\n}\nimpl<T> PartialEq<T> for X {\n    fn eq(&self, _: &T) -> bool { false }\n}\nfn main_() {\n    let a = <X as PartialOrd>::lt(&X(1), &X(2));\n    let b = <X as PartialEq>::ne(&X(1), &X(2));\n    let c = <X as PartialOrd>::partial_cmp(&X(1), &X(2));\n    println!(\"{} {} {:?}\", a, b, c);\n}\n", None, None),
+        ("struct X(u8);\nimpl PartialEq<u8> for X {\n    fn eq(&self, o: &u8) -> bool { self.0 == *o }\n}\nfn main_() {\n    let b = <X as PartialEq>::eq(&X(1), &X(1));\n}\n", Some((6, "can't compare `X` with `X`")), Some((6, "can't compare `X` with `X`"))),
+        ("struct X(u8);\nstruct Y;\nimpl PartialEq<Y> for X {\n    fn eq(&self, _: &Y) -> bool { false }\n}\nfn main_() {\n    let a = <X as PartialEq>::eq(&X(1), &X(2));\n}\n", Some((7, "can't compare `X` with `X`")), Some((7, "can't compare `X` with `X`"))),
+        ("fn main_() {\n    let a = <u8 as Clone>::clone(&1);\n    let b = <f32 as Clone>::clone(&1.5);\n    let c = <i64 as std::clone::Clone>::clone(&300);\n    let d: u16 = <u16 as Clone>::clone(&7);\n    println!(\"{} {} {} {}\", a, b, c, d);\n}\n", None, None),
+        ("fn main_() {\n    let a = <u8 as Clone>::clone(&300);\n}\n", Some((2, "literal out of range for `u8`")), Some((2, "literal out of range for `u8`"))),
+        ("fn main_() {\n    let a = <u8 as Clone>::clone(&1u32);\n}\n", Some((2, "mismatched types: expected `&u8`, found `&u32`")), Some((2, "mismatched types: expected `&u8`, found `&u32`"))),
+    ]);
+}
+
+#[test]
+fn part148_trait_paths_beside_an_import_of_the_trait() {
+    // (`<X as missing::Clone>::clone` beside `use std::clone::Clone;`: the name the `use` writes is the trait's, not a
+    // module's, so the path names no module, rustc 1.97's E0433, as a value and as a call (CodeRabbit on #2001). A
+    // module's re-export of the trait beside the same import is accepted)
+    part118_cases(&[
+        ("use std::clone::Clone;\n#[derive(Clone)]\nstruct X;\nfn main_() {\n    let _f = <X as missing::Clone>::clone;\n}\n", Some((5, "cannot find")), Some((5, "cannot find"))),
+        ("use std::clone::Clone;\n#[derive(Clone)]\nstruct X;\nfn main_() {\n    let _y = <X as missing::Clone>::clone(&X);\n}\n", Some((5, "cannot find")), Some((5, "cannot find"))),
+        ("use std::clone::Clone;\n#[derive(Clone)]\nstruct X;\nmod m { pub use std::clone::Clone; }\nfn main_() {\n    let f = <X as m::Clone>::clone;\n    let _a = (f(&X), <X as Clone>::clone(&X), <X as m::Clone>::clone(&X));\n}\n", None, None),
+    ]);
+}

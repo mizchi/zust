@@ -7963,6 +7963,10 @@ fn __exr_f64_tan<G>(a: f64) -> f64 {
 fn __exr_f64_signum<G>(a: f64) -> f64 {
     a.signum()
 }
+// (`v.sort_by(f64::total_cmp)`)
+fn __exr_f64_total_cmp<G>(a: &f64, b: &f64) -> Ordering {
+    a.total_cmp(b)
+}
 fn __exr_f32_max<G>(a: f32, b: f32) -> f32 {
     a.max(b)
 }
@@ -8004,6 +8008,10 @@ fn __exr_f32_tan<G>(a: f32) -> f32 {
 }
 fn __exr_f32_signum<G>(a: f32) -> f32 {
     a.signum()
+}
+// (`v.sort_by(f32::total_cmp)`)
+fn __exr_f32_total_cmp<G>(a: &f32, b: &f32) -> Ordering {
+    a.total_cmp(b)
 }
 
 // powi: compiler-rt の __powidf2 と同じく 2 乗を繰り返す
@@ -21048,6 +21056,7 @@ fn __exr_cmp_m<T>(a: &T, b: &T) -> Ordering {
 // (the table entries of `i32: PartialEq<i32>` under `trait Foo: PartialEq<i32>` and of `&str: PartialOrd<String>`
 // under `trait Bar: PartialOrd<String>`, for an object of a type of std's)
 fn __exr_eq_dyn<T: ?Sized + PartialEq<R>, R: ?Sized>(a: &T, b: &R) -> bool { *a == *b }
+fn __exr_ne_dyn<T: ?Sized + PartialEq<R>, R: ?Sized>(a: &T, b: &R) -> bool { *a != *b }
 fn __exr_pcmp_dyn<T: ?Sized + PartialOrd<R>, R: ?Sized>(a: &T, b: &R) -> Option<Ordering> { a.partial_cmp(b) }
 fn __exr_lt_m<T: ?Sized + PartialOrd>(a: &T, b: &T) -> bool { *a < *b }
 fn __exr_le_m<T: ?Sized + PartialOrd>(a: &T, b: &T) -> bool { *a <= *b }
