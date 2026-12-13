@@ -155,6 +155,38 @@ pub struct MacroSpans {
     occurrences: Vec<(usize, u32, u32)>,
     /// Whether the expansion of `macro_rules!` macros records where their tokens are in the source (with_locations)
     track_locations: bool,
+    pub(crate) scope_offsets: Option<ScopeOffsets>,
+}
+
+/// Reverses the length changes made by successive preprocessing passes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScopeOffsets(Vec<Vec<(usize, isize)>>);
+
+impl ScopeOffsets {
+    fn record(&mut self, edits: &[(usize, usize, usize)]) {
+        let mut shift = 0isize;
+        let offsets: Vec<_> = edits.iter().filter_map(|&(start, end, length)| {
+            let delta = length as isize - (end - start) as isize;
+            if delta == 0 {
+                return None;
+            }
+            shift += delta;
+            Some((end.wrapping_add_signed(shift), shift))
+        }).collect();
+        if !offsets.is_empty() {
+            self.0.push(offsets);
+        }
+    }
+
+    pub(crate) fn original(&self, mut offset: usize) -> usize {
+        for edits in self.0.iter().rev() {
+            let at = edits.partition_point(|&(end, _)| end <= offset);
+            if at > 0 {
+                offset = offset.saturating_add_signed(-edits[at - 1].1);
+            }
+        }
+        offset
+    }
 }
 
 type Locations = Vec<(usize, u32, u32)>;
@@ -239,6 +271,7 @@ impl MacroSpans {
             proc_locations: Vec::new(),
             occurrences: Vec::new(),
             track_locations: false,
+            scope_offsets: None,
         }
     }
 
@@ -326,7 +359,7 @@ impl MacroSpans {
                 changes.push((at, origin(o)?));
             }
         }
-        Some(Self { root, changes, next_expansion, proc_locations, occurrences, track_locations: false })
+        Some(Self { root, changes, next_expansion, proc_locations, occurrences, track_locations: false, scope_offsets: None })
     }
 
     /// What the origins of the text in start..end say, as a fn's cache key holds it: the origin at start and each
@@ -509,7 +542,7 @@ impl MacroSpans {
         };
         for (start, end, len) in edits {
             debug_assert!(old <= start && start <= end);
-            if located {
+            if located || self.scope_offsets.is_some() {
                 seen.push((start, end, len));
             }
             while let Some(&(at, origin)) = self.changes.get(index).filter(|&&(at, _)| at < start) {
@@ -531,6 +564,9 @@ impl MacroSpans {
         self.changes = changes;
         rewrite_locations(&mut self.proc_locations, &seen);
         rewrite_locations(&mut self.occurrences, &seen);
+        if let Some(offsets) = &mut self.scope_offsets {
+            offsets.record(&seen);
+        }
     }
 
     /// Carry provenance through a replacement, retaining the context of all
@@ -543,6 +579,9 @@ impl MacroSpans {
         replacement: impl IntoIterator<Item = (usize, TokenOrigin)>,
     ) {
         let end = start + old_len;
+        if let Some(offsets) = &mut self.scope_offsets {
+            offsets.record(&[(start, end, new_len)]);
+        }
         replace_locations(&mut self.proc_locations, start, old_len, new_len);
         replace_locations(&mut self.occurrences, start, old_len, new_len);
         let restore = self.at(end);

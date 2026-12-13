@@ -1292,7 +1292,10 @@ pub struct Program {
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the program's traits implemented for its structs and enums (impls), for struct_trait_hidden
-    pub struct_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    pub struct_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
+    pub expanded_struct_trait_source: Option<String>,
+    /// Original source positions of items for aggregate trait method lookup.
+    pub struct_trait_item_positions: Vec<(u32, u32)>,
     /// The blanket extension traits a trait object receiver may use, by their own names, and their item scopes
     /// (lexer::trait_name_block_scopes) per 63 of them
     dyn_blanket_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<Vec<(u32, u32, u64)>>)>,
@@ -2988,7 +2991,8 @@ impl Program {
     /// with no other method of the name is E0599 (`s.the_fn()` in a module that names neither the trait nor a glob;
     /// coherence_inherent). Not where a `use` renames the trait (`use a::A as B;`): the module may name it so
     pub fn struct_trait_hidden(&self, tr: &str) -> bool {
-        if self.own_src.is_empty() {
+        let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
+        if source.is_empty() {
             return false;
         }
         let short = trait_short_name_bytes(tr);
@@ -3002,17 +3006,26 @@ impl Program {
                 && line <= self.own_last_line
                 && self.traits_at_item(ii).is_some_and(|names| !names.iter().any(|n| trait_short_name_bytes(n) == short))
         } else {
-            let names = || {
+            let Some(position) = SCOPE_ITEM.with(|item| item.get())
+                .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return false };
+            if position.0 == 0 || position.0 > self.own_last_line {
+                return false;
+            }
+            let (names, scopes) = self.struct_trait_scopes.get_or_init(|| {
                 let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
-                let mut out: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
+                let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
                     .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
-                out.sort();
-                out.dedup();
-                out
-            };
-            self.hidden_traits(&self.struct_trait_scopes, names, std::iter::once(tr)) != 0
+                names.sort_unstable();
+                names.dedup();
+                let refs: Vec<_> = names.iter().map(String::as_str).collect();
+                let scopes = if names.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
+                (names, scopes)
+            });
+            let Some(bit) = names.iter().take(63).position(|name| name == short) else { return false };
+            scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+                .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
-        hidden && !renamed_in(&self.own_src, short) && !macro_bodies_name(&self.own_src, short)
+        hidden && !renamed_in(source, short) && !macro_bodies_name(&self.own_src, short)
     }
 
     /// Whether the item being compiled surely lacks a blanket extension trait for a dynamic receiver: by the lexical
@@ -3550,6 +3563,8 @@ impl Program {
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             struct_trait_scopes: Default::default(),
+            expanded_struct_trait_source: None,
+            struct_trait_item_positions: vec![],
             dyn_blanket_trait_scopes: Default::default(),
             io_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),

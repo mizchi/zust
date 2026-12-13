@@ -3352,11 +3352,12 @@ impl Session {
             }
         }
         prog.disambiguate_numeric_from = disambiguate_numeric_from;
-        let own = if own_lines == 0 {
-            src0
-        } else {
-            src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(end, _)| &src0[..end])
+        let own_source = |source: &str| {
+            if own_lines == 0 { source.len() } else {
+                source.match_indices('\n').nth(own_lines - 1).map_or(source.len(), |(end, _)| end)
+            }
         };
+        let own = &src0[..own_source(src0)];
         // Reuse the tokens from the module scan when available.
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
@@ -3382,9 +3383,42 @@ impl Session {
             prog.trait_import_hoists.clone_from(&marks);
             prog.trait_import_item_cols.clone_from(&item_cols);
         }
+        let scope_source = self.sel.prep.module_scope_source.as_ref();
+        let expanded_scopes = scope_source.map(|scope| &scope.source[..own_source(&scope.source)]);
         if scoped_io_methods || (has_mod_word || own_lines != 0) && src0.contains("trait") {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
+        }
+        if !prog.user_traits.is_empty() && (!prog.own_src.is_empty() || expanded_scopes.is_some()) {
+            prog.expanded_struct_trait_source = expanded_scopes.filter(|source| *source != prog.own_src).map(str::to_owned);
+            prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
+            let source = expanded_scopes.unwrap_or(own);
+            let newlines: Vec<_> = expanded_scopes.into_iter()
+                .flat_map(|source| source.match_indices('\n').map(|(at, _)| at)).collect();
+            let mut previous = (0usize, 0usize, 0u32);
+            prog.struct_trait_item_positions = items[..user_src].iter().zip(&item_cols).map(|(item, &column)| {
+                if let Some(line) = crate::prep::hoisted_at(&marks, item.line) {
+                    return (line as u32, column);
+                }
+                if let Some(scope) = scope_source {
+                    let start = scope.original_offset(item.start);
+                    if start >= source.len() {
+                        return (0, 0);
+                    }
+                    let start = source.floor_char_boundary(start);
+                    let row = newlines.partition_point(|&at| at < start);
+                    let (base, column) = if previous.0 == row && previous.1 <= start {
+                        (previous.1, previous.2)
+                    } else {
+                        (row.checked_sub(1).map_or(0, |r| newlines[r] + 1), 0)
+                    };
+                    let column = column + source[base..start].chars().count() as u32;
+                    previous = (row, start, column);
+                    return (row as u32 + 1, column);
+                }
+                let line = item.line as u32;
+                (line, column)
+            }).collect();
         }
         // For a workspace crate, recover the visibility of competing inherent methods from the combined source.
         if !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
