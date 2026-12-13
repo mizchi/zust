@@ -425,6 +425,14 @@ struct Inf<'p> {
     vec_box_conversions: Vec<(u32, u32)>,
     /// Unsuffixed integer receivers and the result variables of their Into calls.
     int_into_conversions: Vec<(u32, u32)>,
+    /// The prelude's `sum` / `product` of an iterator over numbers or references to them: (S's variable, the
+    /// number's, the method call's position in the program's code) (sum_of_numbers, finish_sums, finish_open_sums)
+    sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
+    /// the first of those whose S nothing gives (E0283), reported after the body's type check (TextTypes::ambiguity)
+    ambiguous_sum: Option<(crate::parse::Pos, String)>,
+    /// the program's `let x = ..` / `let _ = ..` without a type, met once a sum was (the binding's variable, where
+    /// `let` is): rustc's E0283 is at the binding whose type is the S nothing gives ("consider giving `x` a type")
+    sum_lets: Vec<(u32, crate::parse::Pos)>,
     /// Receivers of a program's generic struct with parameters left open, and the result variables of their Into calls
     /// (finish_adt_into_conversions)
     adt_into_conversions: Vec<(u32, u32)>,
@@ -507,6 +515,9 @@ pub struct TextTypes {
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
+    /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
+    /// gives: Inf::finish_open_sums): reported once the body's check passes
+    pub ambiguity: Option<(crate::parse::Pos, String)>,
 }
 
 struct OpaqueReceiver {
@@ -695,6 +706,9 @@ fn infer_block(
         box_try_into: vec![],
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
+        sums: vec![],
+        ambiguous_sum: None,
+        sum_lets: vec![],
         adt_into_conversions: vec![],
         result_overloads: vec![],
         extend_map_items: vec![],
@@ -868,6 +882,7 @@ fn infer_block(
     s.s.finish_bound_hints(s.gen_root);
     s.finish_cow_collects();
     s.finish_collects();
+    s.finish_sums();
     s.finish_assocs();
     if s.deferred_opaque.is_some() {
         s.finish_deferred_opaque();
@@ -905,6 +920,7 @@ fn infer_block(
     }
     s.finish_try_errs();
     s.finish_gen_fns();
+    s.finish_open_sums();
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -963,6 +979,7 @@ fn infer_block(
         path_to_owned: s.path_to_owned_calls,
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
+        ambiguity: s.ambiguous_sum,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
@@ -1550,6 +1567,128 @@ impl Inf<'_> {
         result
     }
 
+    /// The prelude's `sum` / `product` of an iterator over numbers or references to them (`&N`), with no turbofish:
+    /// its S, a variable of its own. Its `Self: Iterator<Item = S>` would make S the item: `&N`, which no `Sum` impl
+    /// of std's is for (a closure's body `|c| c.iter().sum()` collected into a `Vec<i32>` would yield `&i32`), or N,
+    /// which rustc does not infer from the item either: std has `Sum<&N>` and `Sum<N>` for N, so only a later use
+    /// says what S is, and nothing saying it is E0283 (`let x = v.iter().sum();` printed). finish_sums gives an
+    /// untyped literal's N the S a later use gives where that is a number; finish_open_sums reports the S nothing
+    /// gives. (One the program's `impl Sum<&i32> for Total` gives stays apart from the literal's N, which the impl
+    /// does not say here.)
+    /// With a turbofish of a number (`v.iter().sum::<i64>()`), an untyped literal's N of its kind is that number, std's
+    /// one impl of `Sum<&X>` for it (`impl Sum<&i64> for i64`)
+    fn sum_of_numbers(&mut self, id: u32, recv: u32, pv: &[Option<u32>]) -> Option<(usize, u32)> {
+        let prog = self.prog;
+        let name = prog.names[id as usize].as_str();
+        if !matches!(name, "Iterator::sum" | "Iterator::product") || !prog.item_of[id as usize].is_some_and(|i| i >= prog.prelude_from) {
+            return None;
+        }
+        let g = prog.sigs[id as usize].generics.iter().position(|x| x.0 == "S")?;
+        let tr = if name == "Iterator::sum" { "Sum" } else { "Product" };
+        let own_impl = || prog.sigs.iter().zip(&prog.item_of).any(|(sig, item)| {
+            item.is_some_and(|i| i < prog.prelude_from)
+                && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
+        });
+        if let Some(sv) = pv.get(g).copied().flatten() {
+            let item = self.assoc_var(recv, "Item")?;
+            let root = self.find(item);
+            if let Some(Shape::Ref(false, n)) = self.shape[root as usize] {
+                let (nr, sr) = (self.find(n) as usize, self.find(sv) as usize);
+                if self.shape[nr].is_none()
+                    && matches!(self.shape[sr], Some(Shape::Known(t)) if self.int_lit[nr] && t.is_int() || self.float_lit[nr] && t.is_float())
+                    && !own_impl()
+                {
+                    self.unify(n, sv);
+                }
+            }
+            return None;
+        }
+        let item = self.assoc_var(recv, "Item")?;
+        let root = self.find(item) as usize;
+        let number = match self.shape[root] {
+            Some(Shape::Ref(false, n)) => n,
+            Some(Shape::Known(Ty::Ref(false, t))) if t.is_int() || t.is_float() => self.known(*t),
+            Some(Shape::Known(t)) if t.is_int() || t.is_float() => item,
+            None if self.int_lit[root] || self.float_lit[root] => item,
+            _ => return None,
+        };
+        let root = self.find(number) as usize;
+        let fits = match self.shape[root] {
+            Some(Shape::Known(t)) => t.is_int() || t.is_float(),
+            None => self.int_lit[root] || self.float_lit[root],
+            _ => false,
+        };
+        if !fits {
+            return None;
+        }
+        let s = self.var();
+        self.sums.push((s, number, None));
+        Some((g, s))
+    }
+
+    /// An untyped literal's N where the later use left S a number (`let s: i64 = v.iter().sum()`): that number. Not where
+    /// it is another type (`let s: String = v.iter().sum()`, E0277 at the call, not a literal of the Vec made a String).
+    /// The S nothing gave yet: finish_open_sums, after the other ends of the fn
+    fn finish_sums(&mut self) {
+        if self.sums.is_empty() {
+            return;
+        }
+        let mut open = vec![];
+        for (s, number, at) in std::mem::take(&mut self.sums) {
+            let root = self.find(s) as usize;
+            match self.shape[root] {
+                None => open.push((s, number, at)),
+                Some(Shape::Known(t)) if t.is_int() || t.is_float() => {
+                    let n = self.find(number) as usize;
+                    if self.shape[n].is_none() {
+                        self.unify(s, number);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.sums = open;
+    }
+
+    /// The S of a sum still not known at the end of the fn (`let x = v.iter().sum(); println!("{x}")`, or one compared
+    /// with a literal only, `s == 3`): rustc's E0283 "cannot infer type of the type parameter `S`", at the binding whose
+    /// type S is where one is, else at the call; E0282 where `as` casts the sum. Then the number's, for the rest of the
+    /// check
+    fn finish_open_sums(&mut self) {
+        if self.sums.is_empty() {
+            return;
+        }
+        let sums = std::mem::take(&mut self.sums);
+        let lets = std::mem::take(&mut self.sum_lets);
+        // (the binding of the S, where one is: before any S is given its number)
+        let sites: Vec<_> = sums.iter().map(|&(s, _, at)| {
+            let root = self.find(s);
+            at.map(|(at, method)| (lets.iter().find(|&&(v, _)| self.find(v) == root && !method.ends_with(" as")).map_or(at, |&(_, p)| p), method))
+        }).collect();
+        for ((s, number, _), at) in sums.into_iter().zip(sites) {
+            let root = self.find(s) as usize;
+            match self.shape[root] {
+                None => {
+                    if let Some((at, method)) = at
+                        && self.ambiguous_sum.as_ref().is_none_or(|(first, _)| (at.line, at.col) < (first.line, first.col))
+                    {
+                        let (method, code) = method.strip_suffix(" as").map_or((method, "E0283"), |m| (m, "E0282"));
+                        let message = format!("type annotations needed: cannot infer type of the type parameter `S` declared on the method `{method}` ({code})");
+                        self.ambiguous_sum = Some((at, message));
+                    }
+                    self.unify(s, number);
+                }
+                Some(Shape::Known(t)) if t.is_int() || t.is_float() => {
+                    let n = self.find(number) as usize;
+                    if self.shape[n].is_none() {
+                        self.unify(s, number);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
         let Some(id) = callee else { return self.var() };
         let sig = &self.prog.sigs[id as usize];
@@ -1583,12 +1722,27 @@ impl Inf<'_> {
         let prog = self.prog;
         self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
         self.int_lit_by_preds(id, &pv);
+        let sum = self.sum_of_numbers(id, recv, &pv);
+        // (the bound's S: a variable the item is, not the sum's S)
+        let apart = sum.map(|(g, _)| {
+            let v = self.var();
+            pv[g] = Some(v);
+            v
+        });
         self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        if let Some((g, s)) = sum {
+            pv[g] = Some(s);
+        }
         if ret == Ty::Param(crate::program::HOLE) && let Some(ty) = self.opaque_call_return(id, &pv) {
             self.late_bounds(id, pv);
             return self.known(ty);
         }
         let r = self.known_g(ret, &mut pv);
+        // (and from the late `Item = S` bound, which finish_late_bounds would unify before the later use gives S: the same
+        // variable, the item already)
+        if let (Some((g, _)), Some(v)) = (sum, apart) {
+            pv[g] = Some(v);
+        }
         self.record_path_result(id, r);
         if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 {
             self.queue_opaque_call(id, r, &mut pv);
@@ -2437,6 +2591,13 @@ impl Inf<'_> {
                     }
                     if self.no_record == 0 {
                         self.lets.push((stmt_key(st), v));
+                        if !self.sums.is_empty() && ann.is_none() && self.user
+                            && matches!(pat, Pat::Ident(false, _, _, None) | Pat::Wild)
+                            && let Stmt::Let(.., at) = st
+                        {
+                            // (the pattern's, after `let `)
+                            self.sum_lets.push((v, crate::parse::Pos { line: at.line, col: at.col + 4 }));
+                        }
                     }
                     // (#144: the binding's type as the generic body writes it, the code generator's gen_ann / gen_ty)
                     if self.gen_root.is_some() && self.clo_depth == 0 {
@@ -4098,10 +4259,36 @@ impl Inf<'_> {
                         self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
                     }
                 }
-                self.method_call(recv, name, tf, args, sp.at)
+                if !(matches!(name.as_str(), "sum" | "product") && tf.is_empty() && args.is_empty() && self.user && sp.at.line != 0) {
+                    return self.method_call(recv, name, tf, args, sp.at);
+                }
+                // (this call's S, kept apart from the items by sum_of_numbers: E0283 here where nothing gives it.
+                // The last inference of the call, as for the types recorded)
+                let mark = self.sums.len();
+                let result = self.method_call(recv, name, tf, args, sp.at);
+                let last = self.sums.len().wrapping_sub(1);
+                if self.sums.len() > mark && self.sums[last].2.is_none() && (self.no_record == 0 || self.pos_record > 0)
+                    && { let s = self.sums[last].0; self.find(s) == self.find(result) }
+                {
+                    let at = (sp.at, if name == "sum" { "sum" } else { "product" });
+                    for entry in &mut self.sums[..last] {
+                        if entry.2.is_some_and(|(p, _)| p == sp.at) {
+                            entry.2 = None;
+                        }
+                    }
+                    self.sums[last].2 = Some(at);
+                }
+                result
             }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);
+                // (a sum cast with `as`: the cast needs its type there, rustc's E0282 where nothing gave it)
+                if let Expr::MethodCall(_, m, _, _, sp) = crate::program::strip_parens(x)
+                    && matches!(m.as_str(), "sum" | "product")
+                    && let Some(entry) = self.sums.iter_mut().rev().find(|e| e.2.is_some_and(|(p, _)| p == sp.at))
+                {
+                    entry.2 = entry.2.map(|(p, m)| (p, if m == "sum" { "sum as" } else { "product as" }));
+                }
                 match self.parse_ty(t) {
                     Some(t) => {
                         // An inferred slice cast and its operand have the same element type.

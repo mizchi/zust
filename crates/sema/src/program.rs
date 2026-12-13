@@ -1256,6 +1256,8 @@ pub struct Program {
     /// from_32_cut_off_leading(..) }` beside `.. <__m128i>`, and its `impl From<__m256i> for SimdU8Value<__m256i>` beside
     /// `From<__m128i>`'s), by the first name: the self type a path names chooses (fn_for_self_ty), as no receiver does
     pub self_ty_groups: FxSet<String>,
+    /// The fns of those groups (each overload of a name in self_ty_groups): fn_of_path_self asks it before the name
+    pub self_ty_group_fns: FxSet<u32>,
     /// Of the overloads that are trait impls' fns, the trait's arguments of each one's impl, over the fn's generics
     /// (`impl ToInt<i16> for Z0 { fn to_int() }`: [i16]): a qualified path's `<Z0 as ToInt<i16>>::to_int` chooses by them
     pub fn_targs: FxMap<u32, Vec<Ty>>,
@@ -3534,6 +3536,7 @@ impl Program {
             early_generic_record_methods: Default::default(),
             overloads: Default::default(),
             self_ty_groups: FxSet::default(),
+            self_ty_group_fns: FxSet::default(),
             fn_targs: FxMap::default(),
             trait_scopes: vec![],
             hoisted_traits: FxMap::default(),
@@ -4986,6 +4989,9 @@ impl Program {
                         });
                         let k = p.overloads.entry(name.clone()).or_insert_with(|| vec![prev]);
                         k.push(p.names.len() as u32);
+                        if p.self_ty_groups.contains(name.as_str()) {
+                            p.self_ty_group_fns.extend(k.iter().copied());
+                        }
                         let n = format!("{name}#{}", k.len() - 1);
                         if clash {
                             sym_suffix = format!("#{}", k.len() - 1);
@@ -19674,7 +19680,8 @@ impl Program {
         if self.disambiguate_numeric_from && let Some(from) = self.std_from_of_number_path(id, p, env) {
             return from;
         }
-        if self.self_ty_groups.is_empty() {
+        // (a fn of no group: most, where a prelude type's methods make a group, as Option's `copied` of `&T` and `&mut T`)
+        if !self.self_ty_group_fns.contains(&id) {
             return id;
         }
         let name = &self.names[id as usize];

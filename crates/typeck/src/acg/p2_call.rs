@@ -4972,7 +4972,13 @@ impl Cx<'_> {
                 // method, `Take<I>`, whose Self is no `&mut I`; the receiver and the arguments give the adapter's)
                 let ret = sg.ret;
                 let expected = expected.filter(|&x| !matches!((x, ret), (Ty::Struct(a), Ty::Struct(b)) if self.prog.base_of(a) == self.prog.base_of(b)));
-                return self.call_fn(id, Some((recv_v, Ty::Ref(true, intern(st)))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                // (items of it, `it.by_ref().last()`: not the loan of it the reference is (iter_items_apart))
+                let apart = if self.bk_on() && !recv_is_place && self.items_of_iterated(id) { self.iter_items_apart(recv_mark, &[st]) } else { None };
+                let r = self.call_fn(id, Some((recv_v, Ty::Ref(true, intern(st)))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                if let Some(t0) = apart {
+                    self.bk_call_temps_end(t0);
+                }
+                return r;
             }
         }
         // (`r.take()` with `fn take(self)` and r: &S, S not Copy: moving out of what r points to (E0507))
@@ -5461,10 +5467,12 @@ impl Cx<'_> {
         // (also `(&mut x).m()` of a `&mut self` method whose result borrows nothing of the receiver, the method call a
         // path call `Tr::m(&mut x, ..)` is (ufcs_ref_recv): the new loan of x is held for the call only, and what x
         // holds still flows (serde's `MapAccess::next_value_seed(&mut __map, ..)` with `__map: &mut MapDeserializer`))
+        // (and `x.by_ref().next()`, a receiver a method made that returns the reference it took of x (`fn by_ref(&mut
+        // self) -> &mut Self`): the same `&mut x`)
         let ref_rvalue = !recv_is_place
             && matches!(recv_ty, Ty::Ref(..))
-            && matches!(strip_paren(recv), Expr::Ref(_, x) if is_place_expr(x))
             && self.bk_on()
+            && (matches!(strip_paren(recv), Expr::Ref(_, x) if is_place_expr(x)) || self.returns_own_receiver(recv))
             && !self.bk_ret_from(id, 0);
         // (`opt.map(|x| x.m())` of an Option / Result whose closure's call returns what x points to holds only
         // (bk_clo_referent_call): the result holds what the receiver's references point to, not their loans; object's
@@ -7794,14 +7802,115 @@ impl Cx<'_> {
         r
     }
 
+    /// The prelude's `sum` / `product` (name) of numbers or references to them (item) into a type that is no number
+    /// (s): std implements Sum and Product of them for numbers only (`let s: String = v.iter().sum()`, E0277). Not of a
+    /// type with a parameter, a placeholder or a hole, nor in a program that implements the trait itself
+    fn sum_of_numbers_into_other(&self, name: &str, s: Ty, item: Ty) -> bool {
+        let number = |t: Ty| t.is_int() || t.is_float();
+        if number(s) || !matches!(item, Ty::Ref(false, i) if number(*i)) && !number(item) {
+            return false;
+        }
+        let prog = self.prog;
+        if prog.has_param(s) || has_hole(prog, s) || prog.holds_placeholder(s, 0) || matches!(s, Ty::Dyn(_) | Ty::Never) {
+            return false;
+        }
+        let tr = if name == "Iterator::sum" { "Sum" } else { "Product" };
+        !prog.sigs.iter().zip(&prog.item_of).any(|(sig, item)| {
+            item.is_some_and(|i| i < prog.prelude_from)
+                && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
+        })
+    }
+
+    /// The receiver's sources (from recv_mark) of an iterator's items (items_of_iterated) when it iterates `&mut X` of
+    /// bases (iterated_mut_refs): the loans the `&mut` is of a local of type X are held until the call, not in the
+    /// items, as the regions of X outlive its local. Returns where the call's temporaries start (bk_call_temps_end)
+    fn iter_items_apart(&mut self, recv_mark: (usize, usize), bases: &[Ty]) -> Option<usize> {
+        if bases.is_empty() {
+            return None;
+        }
+        let at = recv_mark.0.checked_sub(1).filter(|&i| self.bk.frames.get(i).is_some_and(|f| f.len() > recv_mark.1))?;
+        let t0 = self.bk.call_temps.len();
+        let srcs: Vec<borrowck::Src> = self.bk.frames[at].drain(recv_mark.1..).collect();
+        self.bk_call_temp_all(&srcs);
+        let keep: Vec<borrowck::Src> = srcs.into_iter().filter(|s| match *s {
+            borrowck::Src::Loan(l) => {
+                let lo = &self.bk.loans[l as usize];
+                !(lo.mutable && lo.place.proj.is_empty() && bases.contains(&self.bk.locals[lo.place.local as usize].ty))
+            }
+            borrowck::Src::Local(_) => true,
+        }).collect();
+        self.bk.frames[at].extend(keep);
+        Some(t0)
+    }
+
+    /// A prelude Iterator method that takes self by value and gives what is made of its items only (`collect`, `sum`,
+    /// `last`, `max` ..)
+    fn items_of_iterated(&self, id: u32) -> bool {
+        let prog = self.prog;
+        prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= prog.prelude_from)
+            && prog.names.get(id as usize).and_then(|n| n.rsplit("::").next()).is_some_and(|m| {
+                matches!(m, "collect" | "sum" | "product" | "last" | "max" | "min" | "max_by" | "min_by" | "max_by_key"
+                    | "min_by_key" | "reduce" | "count" | "partition" | "unzip")
+            })
+    }
+
+    /// The iterators `&mut X` that a value of type t iterates, itself or through the prelude's adapters
+    /// (`Take<&mut Iter<T>>` of `it.by_ref().take(2)`): their X. Not what an adapter yields (Peekable's item, Once's)
+    fn iterated_mut_refs(&self, t: Ty, out: &mut Vec<Ty>, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        match t {
+            Ty::Ref(true, x @ Ty::Struct(_)) => out.push(*x),
+            Ty::Struct(s) => {
+                let base = self.prog.base_of(s);
+                if !self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
+                    return;
+                }
+                let n = match self.prog.structs[base as usize].name.as_str() {
+                    "Zip" | "Chain" => 2,
+                    "Map" | "Filter" | "FilterMap" | "Enumerate" | "Take" | "Fuse" | "Skip" | "TakeWhile" | "FlatMap" | "Flatten"
+                    | "FlattenRef" | "Rev" | "StepBy" | "Peekable" | "SkipWhile" | "Scan" | "Inspect" | "MapWhile" | "Copied"
+                    | "Cloned" | "Cycle" => 1,
+                    _ => return,
+                };
+                for &a in self.prog.structs[s as usize].args.iter().take(n) {
+                    self.iterated_mut_refs(a, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `x.by_ref()` of a place x: a call of a method that returns the reference it takes of its receiver (Iterator's
+    /// and Read's `fn by_ref(&mut self) -> &mut Self`, or the program's `fn me(&mut self) -> &mut Self`), the same
+    /// value as `&mut x`
+    fn returns_own_receiver(&self, e: &Expr) -> bool {
+        let Expr::MethodCall(x, m, gargs, args, _) = strip_paren(e) else { return false };
+        if !gargs.is_empty() || !args.is_empty() || !is_place_expr(strip_paren(x)) {
+            return false;
+        }
+        let Some(Ty::Ref(_, &t)) = self.peek(e) else { return false };
+        if self.peek(x).map(|xt| self.strip_refs(xt)) != Some(t) {
+            return false;
+        }
+        if m == "by_ref" {
+            return true;
+        }
+        let Ty::Struct(sid) = t else { return false };
+        self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.has_self && sig.params.len() == 1 && matches!(sig.params[0], Ty::Ref(..)) && sig.params[0] == sig.ret
+        })
+    }
+
     /// The loans of a `&place` receiver written as a value, for a result that borrows nothing of it: held until the
     /// call ends, not in the result; what the place itself holds (its local's sources) flows on
     fn ref_recv_apart_begin(&mut self, recv_mark: (usize, usize)) -> Option<usize> {
-        if self.bk.frames.len() != recv_mark.0 || !self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1) {
-            return None;
-        }
+        // (the frame the receiver's sources went to, as in recv_apart_begin: a later one may be open by now)
+        let at = recv_mark.0.checked_sub(1).filter(|&i| self.bk.frames.get(i).is_some_and(|f| f.len() > recv_mark.1))?;
         let apart_t0 = self.bk.call_temps.len();
-        let srcs: Vec<borrowck::Src> = self.bk.frames.last_mut().map(|f| f.drain(recv_mark.1..).collect()).unwrap_or_default();
+        let srcs: Vec<borrowck::Src> = self.bk.frames[at].drain(recv_mark.1..).collect();
         self.bk_call_temp_all(&srcs);
         let mut keep: Vec<borrowck::Src> = vec![];
         for s in &srcs {
@@ -7813,9 +7922,7 @@ impl Cx<'_> {
                 keep.push(borrowck::Src::Local(l));
             }
         }
-        if let Some(f) = self.bk.frames.last_mut() {
-            f.extend(keep);
-        }
+        self.bk.frames[at].extend(keep);
         Some(apart_t0)
     }
 
@@ -7860,6 +7967,16 @@ impl Cx<'_> {
             }
             self.bk.frames[at].extend(keep);
             return Some(apart_t0);
+        }
+        // (an iterator's items, collected or summed, of an iterator through `&mut X` (`it.by_ref().take(2).collect()`
+        // of `it: Iter<'a, T>`): X's items, which never hold the loan of X's local the `&mut` is (the regions of its
+        // type outlive it). That loan is held until the call; what the local holds flows on)
+        if at.is_some() && self.bk_on() && self.items_of_iterated(id) {
+            let mut bases = vec![];
+            self.iterated_mut_refs(recv_ty, &mut bases, 0);
+            if let Some(t0) = self.iter_items_apart(recv_mark, &bases) {
+                return Some(t0);
+            }
         }
         let kind = if self.bk_on()
             && self.bk.frames.len() == recv_mark.0
@@ -12328,11 +12445,17 @@ impl Cx<'_> {
             let at = if span.line == 0 { rg_sp } else { span };
             if name == "Iterator::collect" {
                 self.check_collect_item(sig.ret, item, at)?;
-            } else if (sig.ret.is_int() || sig.ret.is_float()) && scalar_iterator_item(item)
-                && item != sig.ret && !matches!(item, Ty::Ref(false, ty) if *ty == sig.ret)
+            } else if ((sig.ret.is_int() || sig.ret.is_float()) && scalar_iterator_item(item)
+                && item != sig.ret && !matches!(item, Ty::Ref(false, ty) if *ty == sig.ret))
+                || self.sum_of_numbers_into_other(name, sig.ret, item)
             {
-                let trait_name = if name == "Iterator::sum" { "Sum" } else { "Product" };
-                return err(at, format!("the trait bound `{}: {trait_name}<{}>` is not satisfied (E0277)", self.prog.tn(sig.ret), self.prog.tn(item)));
+                // (rustc's words for Sum and Product)
+                let (s, it) = (self.prog.tn(sig.ret), self.prog.tn(item));
+                return err(at, if name == "Iterator::sum" {
+                    format!("a value of type `{s}` cannot be made by summing an iterator over elements of type `{it}` (E0277)")
+                } else {
+                    format!("a value of type `{s}` cannot be made by multiplying all elements of type `{it}` from an iterator (E0277)")
+                });
             }
         }
         if once {

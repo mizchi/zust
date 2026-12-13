@@ -791,6 +791,7 @@ impl<'p> Cx<'p> {
             try_ok_fallback: false,
             non_exhaustive_match: None,
             pending_unsafe: None,
+            pending_ambiguity: None,
             peek_ret: None,
             option_map_hint: None,
             peek_m: 0,
@@ -1022,11 +1023,15 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let user_code = prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
     let distinguish_bound_receivers = needs_bound_receiver(prog, root);
     let gen_params = gen_params_of(prog, f, root, body_id, distinguish_bound_receivers);
-    let ((lets, _, _), margs, texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)));
+    let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)));
     if let Some((pos, message)) = ambiguous {
         let (line, col) = origin.diagnostic_pos(pos);
         return Err(format!("{line}:{col}: {message}"));
     }
+    let ambiguity = texts.ambiguity.take().map(|(pos, message)| {
+        let (line, col) = origin.diagnostic_pos(pos);
+        format!("{line}:{col}: {message}")
+    });
     let bk_level = if user_code { borrowck::level() } else { 0 };
     // (Inline::record: a user fn's own body, or the placeholder instance of a generic one, whose types name its
     // parameters; not a concrete instance)
@@ -1128,8 +1133,10 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     } else {
         cx.body(f, &sig)
     };
-    let r = match (r, cx.non_exhaustive_match.take(), cx.pending_unsafe.take()) {
-        (Ok(_), Some(e), _) | (Ok(_), None, Some(e)) => Err(e),
+    // (rustc's ambiguity errors come at the end of the type check, before the match and unsafety checks run)
+    let ambiguity = ambiguity.or_else(|| cx.pending_ambiguity.take());
+    let r = match (r, ambiguity, cx.non_exhaustive_match.take(), cx.pending_unsafe.take()) {
+        (Ok(_), Some(e), ..) | (Ok(_), None, Some(e), _) | (Ok(_), None, None, Some(e)) => Err(e),
         (r, ..) => r,
     };
     // (the types recorded, under the fn's name: lines from its line base, as its errors give them)
@@ -1175,6 +1182,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.ends_with("(E0512)")
                 // (drop-check rules that never end, whatever the parameters are)
                 || e.ends_with("(E0320)")
+                // (a sum's S nothing gives: the parameters give it nothing either)
+                || e.contains("cannot infer type of the type parameter `S` declared on the method")
         };
         let ok = r.is_ok();
         let mut e = match r {
@@ -1309,7 +1318,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.ends_with(RIGID_REPEAT_BOUND)
         || e.contains(RIGID_UFCS_BOUND);
-    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e)) {
+    // (nor a sum's S nothing gives: the parameters give it nothing either)
+    let sum_ambiguity = |e: &str| e.contains("cannot infer type of the type parameter `S` declared on the method");
+    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
@@ -1988,6 +1999,9 @@ pub struct Cx<'p> {
     /// The first read of a union field outside `unsafe` (E0133): reported once the body's type check is through, as
     /// rustc's unsafety check runs only on a body without type errors (`u.c` of a private field is E0616)
     pub pending_unsafe: Option<String>,
+    /// an ambiguity the type inference of a closure's body found where the closure's result was open (E0283 of a
+    /// sum's S: `sort_by_key(|v| v.iter().sum())` on an array), reported as the fn's own (TextTypes::ambiguity)
+    pub pending_ambiguity: Option<String>,
     /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
     /// hint for the parameters only its result names, when the call has no expected type
     pub peek_ret: Option<(u32, Ty)>,

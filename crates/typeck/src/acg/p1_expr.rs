@@ -4978,7 +4978,7 @@ impl Cx<'_> {
                 self_ty: self.env.self_ty,
             };
             let extra: Vec<(String, Ty)> = cd.captures.iter().zip(&caps).map(|(n, c)| (n.clone(), c.1)).collect();
-            let (_, r, ps) = crate::ast_infer::infer_ctx(
+            let ((_, r, ps), _, texts, _) = crate::ast_infer::infer_ctx_margs(
                 prog,
                 false,
                 &f.sig.params,
@@ -4988,9 +4988,18 @@ impl Cx<'_> {
                 &extra,
                 sol[ri].or(partial_ret),
                 Some((self.root, k + 1)),
+                &[],
+                None,
             );
             if sol[ri].is_none() {
                 sol[ri] = r;
+                // (a sum's S the open result leaves open, E0283)
+                if let Some((pos, message)) = texts.ambiguity
+                    && self.pending_ambiguity.is_none()
+                {
+                    let (line, col) = self.bk.origin.diagnostic_pos(pos);
+                    self.pending_ambiguity = Some(format!("{line}:{col}: {message}"));
+                }
             }
             for &(i, g) in &pslots {
                 if sol[g].is_none() {
