@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797151135516,
+  "lastUpdate": 1797151144200,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -475753,6 +475753,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/70e33e0dd6297d5113cae50228a29d6eba9b2495"
         },
         "date": 1797150280040,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1680,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6446,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0b64e420265d8f604520022016ac283ab7827d32",
+          "message": "Keep nonescaping vtable argument loans alive only through the call (#1943)",
+          "timestamp": "2026-12-13T17:17:43+09:00",
+          "tree_id": "83c237319caa3366bc482e50b60fad6c743476d8",
+          "url": "https://github.com/mizchi/zust/commit/0b64e420265d8f604520022016ac283ab7827d32"
+        },
+        "date": 1797151143184,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
