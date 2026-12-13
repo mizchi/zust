@@ -22931,6 +22931,93 @@ impl Program {
         None
     }
 
+    /// The record type an alias constructs, expressed in terms of the alias's own parameters.
+    /// A bare literal infers those parameters even when the alias has defaults.
+    pub fn generic_record_alias(&self, path: &crate::parse::Path, env: &TyEnv, edition: u16) -> Option<R<(u32, usize)>> {
+        use crate::parse::GArg;
+
+        let last = path.segs.last()?;
+        let name = if !path.global && path.segs.len() == 1 {
+            last.name.as_str()
+        } else {
+            let qualified = self.strip_mods_p(&PPath::of(path))?;
+            let [only] = qualified.segs.as_slice() else { return None };
+            debug_assert_eq!(only.name, last.name);
+            last.name.as_str()
+        };
+        let (params, rhs) = self.aliases.get(name)?;
+        if params.is_empty() || !matches!(rhs, TySyn::Named(_) | TySyn::App(..)) {
+            return None;
+        }
+        let names: Vec<&str> = params.iter().map(String::as_str).collect();
+        let alias_edition = self.alias_editions.get(name).copied().unwrap_or(edition);
+        let Ty::Struct(sid) = self.resolve_g_edition(rhs, &names, alias_edition).ok()? else { return None };
+        if self.structs[sid as usize].is_enum || self.assoc_placeholder_of(sid).is_some() {
+            return None;
+        }
+        fn bind_holes(syn: &mut TySyn, next: &mut u8) -> R<()> {
+            match syn {
+                TySyn::Infer => {
+                    if *next == HOLE {
+                        return Err("too many inferred arguments for struct alias".into());
+                    }
+                    *syn = TySyn::Prim(Ty::Param(*next));
+                    *next += 1;
+                }
+                TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
+                    for arg in args {
+                        bind_holes(arg, next)?;
+                    }
+                }
+                TySyn::Array(ty, _) | TySyn::Ref(_, ty) | TySyn::Ptr(_, ty)
+                | TySyn::Slice(ty) | TySyn::Assoc(ty, _) => bind_holes(ty, next)?,
+                _ => {}
+            }
+            Ok(())
+        }
+
+        let written = (|| {
+            let mut args = Vec::new();
+            let mut next = 0;
+            for arg in &last.args {
+                let mut syn = match arg {
+                    GArg::Ty(ty) => match crate::ast_types::bool_arg(ty) {
+                        Some(value) => value,
+                        None => crate::ast_types::tysyn(ty, Some(&TySyn::Named("Self".into())))?,
+                    },
+                    GArg::Const(expr) => crate::ast_types::const_arg_syn(expr)?,
+                    _ => continue,
+                };
+                if let Some((_, declared)) = self.alias_const_param_tys.get(name).into_iter().flatten()
+                    .find(|(index, _)| *index == args.len())
+                {
+                    self.check_named_const_argument(&syn, declared, &|n| env.params.iter().any(|(p, _)| p == n))?;
+                }
+                bind_holes(&mut syn, &mut next)?;
+                args.push(self.resolve_env_edition(&syn, env, edition)?);
+            }
+            if args.is_empty() {
+                return Ok((sid, params.len()));
+            }
+            if args.len() != params.len() {
+                if !self.alias_fills(name, args.len()) {
+                    return Err(format!("wrong number of generic arguments for `{name}` (E0107)"));
+                }
+                let _defaults = AliasExpansion::enter(name, AliasExpansionStage::DefaultArguments(args.len()))?;
+                self.fill_defaults(params, &self.alias_defaults[name], &mut args, alias_edition)?;
+            }
+            // Substitute after filling defaults so that a hole and a default referring to it share a variable.
+            let record = &self.structs[sid as usize];
+            if let Some(base) = record.base {
+                let targs = record.args.iter().map(|&arg| self.subst(arg, &args)).collect();
+                Ok((self.instantiate(base, targs)?, next as usize))
+            } else {
+                Ok((sid, next as usize))
+            }
+        })();
+        Some(written)
+    }
+
     /// The supertrait named dn of trait tr (through supertraits of supertraits) as written with its type arguments,
     /// tr's own type parameters in them replaced by the object's (args, written as text), and each deeper trait's by
     /// the arguments it is written with on the way: `Foo < u64 >` of `trait Bar<X, Y>: Foo<Y>` through `dyn Bar<u8,
