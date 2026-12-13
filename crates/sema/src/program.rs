@@ -15625,6 +15625,17 @@ impl Program {
         false
     }
 
+    /// The builtin scalar equality impl determines an unknown sequence element
+    /// on the right if no heterogeneous impl supplies another type.
+    #[cold]
+    pub fn unique_scalar_eq_rhs(&self, ty: Ty) -> bool {
+        (ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Char | Ty::Unit))
+            && !self.peq.iter().any(|&id| {
+                let [Ty::Ref(_, lhs), Ty::Ref(_, rhs)] = self.sigs[id as usize].params.as_slice() else { return false };
+                **rhs != ty && self.match_ty_exact(**lhs, ty, &mut [])
+            })
+    }
+
     /// A literal's numeric type when a single concrete PartialEq implementation accepts that
     /// family on the right. Multiple candidate widths leave integer/float fallback in place.
     pub fn numeric_eq_rhs(&self, lhs: Ty, float: bool) -> Option<Ty> {

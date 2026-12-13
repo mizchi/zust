@@ -815,6 +815,16 @@ impl Cx<'_> {
             _ => rhint,
         };
         let rhint = if lit_str && matches!(self.strip_refs(lt), Ty::Struct(_)) { None } else { rhint.or(Some(lt)) };
+        // Macro expansion can copy the operand away from its inference record.
+        let rhint = if matches!(op, "==" | "!=")
+            && matches!(strip_paren(right), Expr::Array(items) if items.is_empty())
+            && let Ty::Slice(element) = self.strip_refs(lt)
+            && self.prog.unique_scalar_eq_rhs(*element)
+        {
+            Some(Ty::Array(element, 0))
+        } else {
+            rhint
+        };
         let (r, rt) = self.operand(right, rhint, cmp).map_err(|m| self.int_float_op(e, right, m))?;
         let Some(r) = r else {
             // (`1 + x` with `x: ()`: not a value that diverges, one that no number adds (E0277), or compares with (E0308))
