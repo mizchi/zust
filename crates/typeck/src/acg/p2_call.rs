@@ -669,7 +669,7 @@ impl Cx<'_> {
                 }).collect();
                 srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
                 if !loans.is_empty() {
-                    self.bk.collected_map_loans.insert(e as *const Expr as usize, loans);
+                    self.bk.iterator_item_loans.insert(e as *const Expr as usize, loans);
                 }
             }
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
@@ -5450,6 +5450,36 @@ impl Cx<'_> {
             self.bk_call_temps_end(t0);
         }
         self.bk_push(bk_late);
+        if r.is_ok() && self.bk_on() && method == "filter_map"
+            && self.prog.names[id as usize] == "Iterator::filter_map"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && let [callback] = margs.as_slice()
+            && let Some(loans) = self.bk.cap_loans.get(&(strip_paren(callback) as *const Expr as usize))
+        {
+            let loans: Vec<u32> = loans.iter().copied()
+                .filter(|loan| self.bk.confined.contains_key(loan) && !self.bk.confined_as.contains_key(loan))
+                .collect();
+            if !loans.is_empty() {
+                self.bk.filter_map_callback_loans.insert(e as *const Expr as usize, loans);
+            }
+        }
+        if r.is_ok() && self.bk_on() && method == "next"
+            && self.std_struct_name(sid) == "FilterMap"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Iterator")
+            && let Some(loans) = self.bk.filter_map_callback_loans.remove(&(strip_paren(recv) as *const Expr as usize))
+        {
+            // These loans keep the callback alive through the call, then end before its item is used.
+            if let Some(frame) = recv_mark.0.checked_sub(1).and_then(|i| self.bk.frames.get_mut(i))
+                && frame.len() > recv_mark.1
+            {
+                let kept: Vec<_> = frame.drain(recv_mark.1..)
+                    .filter(|source| !matches!(source, borrowck::Src::Loan(loan) if loans.contains(loan)))
+                    .collect();
+                frame.extend(kept);
+            }
+            self.bk.iterator_item_loans.insert(e as *const Expr as usize, loans);
+        }
         r
     }
 
