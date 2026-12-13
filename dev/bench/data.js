@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797194935148,
+  "lastUpdate": 1797194942971,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -492819,6 +492819,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/15f18bdcc46af47f0c77cf096038927aac97258f"
         },
         "date": 1797193454892,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6462,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9438388d6105c5dc53737b2cd1ba5f4a7d9c6325",
+          "message": "Preserve aggregate shape for deferred trait method results (#2015)",
+          "timestamp": "2026-12-14T05:38:48+09:00",
+          "tree_id": "befc341c965bd31fbd030c7b892951ed0bddd08e",
+          "url": "https://github.com/mizchi/zust/commit/9438388d6105c5dc53737b2cd1ba5f4a7d9c6325"
+        },
+        "date": 1797194941894,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
