@@ -3185,14 +3185,17 @@ impl Cx<'_> {
                     Some((self.prog.names[id as usize].clone(), types))
                 };
                 // The source and destination together determine the From implementation and its type arguments.
-                let conv = match rety {
-                    Ty::Struct(rs) => self.prog.method(rs, "from").and_then(|id| {
-                        let gname = &self.prog.names[id as usize];
-                        let group = self.prog.overloads.get(gname.split('#').next().unwrap_or(gname));
-                        std::iter::once(id).chain(group.into_iter().flatten().copied()).find_map(conversion)
-                    }),
+                let from = match rety {
+                    Ty::Struct(rs) => self.prog.method(rs, "from"),
+                    Ty::Unit | Ty::Bool | Ty::Char => self.prog.prim_method(rety, "from"),
+                    ty if ty.is_int() || ty.is_float() => self.prog.prim_method(ty, "from"),
                     _ => None,
                 };
+                let conv = from.and_then(|id| {
+                    let gname = &self.prog.names[id as usize];
+                    let group = self.prog.overloads.get(gname.split('#').next().unwrap_or(gname));
+                    std::iter::once(id).chain(group.into_iter().flatten().copied()).find_map(conversion)
+                });
                 // (into a `Box<dyn Error>`: std's `From<E: Error>` / `From<&str>` of it)
                 let dyn_err = match (conv.is_none(), ev) {
                     (true, Some(v)) => self.into_dyn_error(v, ety, rety, SP)?,
