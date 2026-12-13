@@ -5134,17 +5134,23 @@ impl Cx<'_> {
                                 self.callable_param_independent_inputs_of(callee, *n).contains(i)
                             }))
                         {
-                            self.bk_confine_context(c as *const Expr as usize, Some(ln), local, sid);
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
                         }
                         // (the `Context` those polls are given, `poll(&mut cx)`: a poll result holds nothing of it)
                         if fs.is_empty() && matches!(lt, Ty::Struct(s) if self.std_struct_name(s) == "Context")
                             && crate::ast_closure::poll_context_uses_only(c, &name) && self.polls_keep_context_apart()
                         {
-                            self.bk_confine_context(c as *const Expr as usize, Some(ln), local, sid);
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
+                        if refs && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| {
+                            matches!(mode, crate::ast_closure::CaptureBorrow::Receiver) && self.bk_short_shared_receiver(call, lt)
+                        }) {
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
                         // Before edition 2021 the whole reference is captured even when
                         // the closure only copies scalar fields through it.
                         if self.edition() < 2021 && fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable
@@ -5216,7 +5222,7 @@ impl Cx<'_> {
                                 self.callable_param_independent_inputs_of(callee, *n).contains(i)
                             }))
                         {
-                            self.bk_confine_context(c as *const Expr as usize, None, local, sid);
+                            self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
                         }
                     }
                 }
