@@ -12840,7 +12840,7 @@ impl Program {
     }
 
     /// Check a scalar argument's literal before the evaluator truncates it to the parameter's width.
-    fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
+    pub(crate) fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
         use crate::parse::Expr;
         let exact_kind = kind == It::BOOL || kind == It::CHAR;
         let (literal, negative) = match strip_parens(expression) {
