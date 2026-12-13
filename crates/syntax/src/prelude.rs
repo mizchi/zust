@@ -3611,11 +3611,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if (need.contains("Box") || need.contains("Rc") || need.contains("Arc") || sc.has("&'")) && sc.has("PartialEq") {
         need.insert("__exr_eq");
     }
-    if need.contains("BTreeMap") && sc.has(".range(") {
-        need.extend(["range", "__bt_span", "Range", "RangeInclusive"]);
-        if sc.any_pre("open_range", &["..)"], &open_range) || sc.has("..))") {
-            need.insert("RangeFrom");
-        }
+    if need.contains("BTreeMap") && (sc.has(".range(") || sc.has(".range::<")) {
+        need.extend(["range", "RangeBounds", "Bound", "start_bound", "end_bound"]);
     }
     if need.contains("rotate_left") || need.contains("rotate_right") {
         need.extend(["rotate_left", "__rev_range", "swap"]);
