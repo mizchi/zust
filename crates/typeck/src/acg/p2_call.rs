@@ -4829,9 +4829,28 @@ impl Cx<'_> {
                     _ => return err(SP, "bad `deref` signature"),
                 };
                 let target = self.prog.partial_subst(target, &gens.iter().map(|&g| Some(g)).collect::<Vec<_>>());
-                let recv = self.addr_plus(a, o);
+                let addr = self.addr_plus(a, o);
                 let _ = base;
-                let (v, vt) = self.call_fn_vals(did, &[(recv, Ty::Ref(false, intern(Ty::Struct(sid))))], SP)?;
+                let (v, vt) = self.call_fn_vals(did, &[(addr, Ty::Ref(false, intern(Ty::Struct(sid))))], SP)?;
+                if matches!(method, "as_ptr" | "len" | "is_empty") && margs.is_empty() && gargs.is_empty()
+                    && self.explicit_trait.as_ref().is_none_or(|(member, _)| member != method)
+                    && let (Some(slice), Ty::Ref(_, Ty::Slice(element))) = (v, vt)
+                {
+                    // The completed Deref chain has already produced the slice pair.
+                    self.bk_acc(recv, borrowck::Acc::Read);
+                    let (value, ty) = match method {
+                        "as_ptr" => {
+                            let data = self.b.ins().load(PTR, mf(), slice, 0);
+                            (self.slice_non_null_data(data, **element), Ty::Ptr(false, *element))
+                        }
+                        "len" => (self.b.ins().load(PTR, mf(), slice, 8), Ty::Usize),
+                        _ => {
+                            let len = self.b.ins().load(PTR, mf(), slice, 8);
+                            (self.b.ins().icmp_imm_u(IntCC::Equal, len, 0), Ty::Bool)
+                        }
+                    };
+                    return Ok((Some(value), ty));
+                }
                 let inner_t = match vt {
                     Ty::Ref(_, t) => *t,
                     _ => target,
