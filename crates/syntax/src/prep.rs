@@ -24,7 +24,7 @@ pub struct Prep {
     /// When nested items were moved to the end: (start line in the input (0-based), number of newlines) of each moved item
     pub moved: Option<Vec<(usize, usize)>>,
     expanded_lint_source: Option<String>,
-    module_scope_source: Option<ModuleScopeSource>,
+    module_scope_source: Option<Box<ModuleScopeSource>>,
 }
 
 pub struct ModuleScopeSource {
@@ -88,12 +88,34 @@ fn has_raw_mod(src: &str) -> bool {
 
 /// Expansion can put a module or import on the invocation's line after the written source was scanned.
 fn expands_module_scope(written: &str, expanded: &str) -> bool {
+    // Most expansions leave the surrounding modules and imports byte-for-byte intact.
+    // Skip their complete lines, keeping the line pairing when the changed region adds lines.
+    let matching_head = written.as_bytes().as_chunks::<64>().0.iter()
+        .zip(expanded.as_bytes().as_chunks::<64>().0)
+        .take_while(|(before, after)| before == after).count() * 64;
+    let start = memchr::memrchr(b'\n', &written.as_bytes()[..matching_head]).map_or(0, |at| at + 1);
+    let (mut written, mut expanded) = (&written[start..], &expanded[start..]);
+    let matching_tail = written.as_bytes().as_rchunks::<64>().1.iter().rev()
+        .zip(expanded.as_bytes().as_rchunks::<64>().1.iter().rev())
+        .take_while(|(before, after)| before == after).count() * 64;
+    if let Some(line_end) = memchr::memchr(b'\n', &expanded.as_bytes()[expanded.len() - matching_tail..]) {
+        let written_end = written.len() - matching_tail + line_end + 1;
+        let expanded_end = expanded.len() - matching_tail + line_end + 1;
+        if memchr::memchr_iter(b'\n', &written.as_bytes()[..written_end]).count()
+            == memchr::memchr_iter(b'\n', &expanded.as_bytes()[..expanded_end]).count()
+        {
+            written = &written[..written_end];
+            expanded = &expanded[..expanded_end];
+        }
+    }
     let scope_keyword = |line: &str| {
-        ["mod", "use"].iter().any(|word| line.match_indices(word).any(|(at, _)| {
+        [b"mod", b"use"].iter().any(|word| {
             let b = line.as_bytes();
-            (at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_'))
-                && b.get(at + word.len()).is_some_and(u8::is_ascii_whitespace)
-        }))
+            memchr::memmem::find_iter(b, *word).any(|at| {
+                (at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_'))
+                    && b.get(at + word.len()).is_some_and(u8::is_ascii_whitespace)
+            })
+        })
     };
     written.lines().chain(std::iter::repeat("")).zip(expanded.lines())
         .any(|(before, after)| before != after && scope_keyword(after))
@@ -101,7 +123,7 @@ fn expands_module_scope(written: &str, expanded: &str) -> bool {
 
 /// A flattened module can share a line with its items and its siblings.
 fn has_compact_modules(src: &str) -> bool {
-    src.match_indices("mod").any(|(at, _)| {
+    memchr::memmem::find_iter(src.as_bytes(), b"mod").any(|at| {
         let rest = &src[at + 3..];
         if !rest.starts_with(char::is_whitespace)
             || at > 0 && src.as_bytes()[at - 1].is_ascii_alphanumeric()
@@ -254,7 +276,7 @@ fn prep_full_with_spans(
     let expanded_lint_source = expanded.filter(|source| crate::cfg::has_outer_crate_attr(source));
     let module_scope_source = scope_source.map(|source| {
         let offsets = spans.and_then(|spans| spans.scope_offsets.take()).unwrap_or_default();
-        ModuleScopeSource { source, offsets }
+        Box::new(ModuleScopeSource { source, offsets })
     });
     Ok(Prep { text, moved, expanded_lint_source, module_scope_source })
 }
@@ -560,7 +582,7 @@ pub struct PrepMemo {
     /// The expanded source before flattening, only for outer crate attributes lost in that step.
     pub expanded_lint_source: Option<String>,
     /// The source and offset map needed when module boundaries share a line.
-    pub module_scope_source: Option<ModuleScopeSource>,
+    pub module_scope_source: Option<Box<ModuleScopeSource>>,
     /// The dependency crates' prepared interfaces, whose chunks the source's lines from rmeta_from on (0-based) take
     /// as they are (prep_reusing)
     pub rmeta: Vec<std::sync::Arc<Rmeta>>,

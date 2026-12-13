@@ -3246,12 +3246,11 @@ impl Session {
         // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
         // (whether the source has modules: one search, for trait scopes and for has_mods below)
         // (the keyword, not `mode`: a `mod` not after an identifier's letter and followed by a space)
-        let has_mod_word = src0.contains("mod") && {
+        let has_mod_word = memchr::memmem::find_iter(src0.as_bytes(), b"mod").any(|i| {
             let b = src0.as_bytes();
-            src0.match_indices("mod").any(|(i, _)| {
-                (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
-            })
-        };
+            (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                && b.get(i + 3).is_some_and(u8::is_ascii_whitespace)
+        });
         if !has_mod_word && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() && externs.is_empty()
             && src0.contains("ops") && !src0.contains("no_std")
             && let Some(error) = invalid_builtin_operator_impl(&prog, &src, &items[..user], &sums, self.edition())
@@ -3392,15 +3391,14 @@ impl Session {
         if !prog.user_traits.is_empty() && (!prog.own_src.is_empty() || expanded_scopes.is_some()) {
             prog.expanded_struct_trait_source = expanded_scopes.filter(|source| *source != prog.own_src).map(str::to_owned);
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
-            let source = expanded_scopes.unwrap_or(own);
-            let newlines: Vec<_> = expanded_scopes.into_iter()
-                .flat_map(|source| source.match_indices('\n').map(|(at, _)| at)).collect();
-            let mut previous = (0usize, 0usize, 0u32);
-            prog.struct_trait_item_positions = items[..user_src].iter().zip(&item_cols).map(|(item, &column)| {
-                if let Some(line) = crate::prep::hoisted_at(&marks, item.line) {
-                    return (line as u32, column);
-                }
-                if let Some(scope) = scope_source {
+            let positions = items[..user_src].iter().zip(&item_cols);
+            prog.struct_trait_item_positions = if let Some((scope, source)) = scope_source.zip(expanded_scopes) {
+                let newlines: Vec<_> = memchr::memchr_iter(b'\n', source.as_bytes()).collect();
+                let mut previous = (0usize, 0usize, 0u32);
+                positions.map(|(item, &column)| {
+                    if let Some(line) = crate::prep::hoisted_at(&marks, item.line) {
+                        return (line as u32, column);
+                    }
                     let start = scope.original_offset(item.start);
                     if start >= source.len() {
                         return (0, 0);
@@ -3414,11 +3412,16 @@ impl Session {
                     };
                     let column = column + source[base..start].chars().count() as u32;
                     previous = (row, start, column);
-                    return (row as u32 + 1, column);
-                }
-                let line = item.line as u32;
-                (line, column)
-            }).collect();
+                    (row as u32 + 1, column)
+                }).collect()
+            } else if marks.is_empty() {
+                positions.map(|(item, &column)| (item.line as u32, column)).collect()
+            } else {
+                positions.map(|(item, &column)| {
+                    let line = crate::prep::hoisted_at(&marks, item.line).unwrap_or(item.line);
+                    (line as u32, column)
+                }).collect()
+            };
         }
         // For a workspace crate, recover the visibility of competing inherent methods from the combined source.
         if !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {

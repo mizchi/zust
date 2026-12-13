@@ -533,6 +533,7 @@ impl MacroSpans {
         let mut new = 0;
         let mut previous = self.root;
         let located = self.has_proc_locations();
+        let record_edits = located || self.scope_offsets.is_some();
         let mut seen = Vec::new();
         let mut push = |at, origin| {
             if previous != origin {
@@ -542,7 +543,7 @@ impl MacroSpans {
         };
         for (start, end, len) in edits {
             debug_assert!(old <= start && start <= end);
-            if located || self.scope_offsets.is_some() {
+            if record_edits {
                 seen.push((start, end, len));
             }
             while let Some(&(at, origin)) = self.changes.get(index).filter(|&&(at, _)| at < start) {
