@@ -3058,7 +3058,12 @@ impl Inf<'_> {
             Some((t, rest)) if !t.trim().contains(' ') && !t.trim().is_empty() => (t.trim(), rest.trim_end().strip_suffix('>').unwrap_or(rest)),
             _ => (obj.trim(), ""),
         };
-        let w = self.prog.super_written(trn, &crate::program::written_type_args(written), tr)?;
+        // (an object of std's trait itself, `dyn PartialEq<u8>`: its own argument)
+        let w = if trn.rsplit("::").next() == Some(tr) {
+            format!("{tr}<{written}>")
+        } else {
+            self.prog.super_written(trn, &crate::program::written_type_args(written), tr)?
+        };
         let (_, rest) = w.split_once('<')?;
         let Ok(Expr::Cast(_, pt)) = crate::parse::parse_expr(&format!("0 as {}", rest.trim_end().strip_suffix('>')?)) else { return None };
         self.parse_ty(&pt).filter(|&t| !self.prog.has_param(t))

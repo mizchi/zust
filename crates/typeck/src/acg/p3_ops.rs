@@ -454,6 +454,14 @@ impl Cx<'_> {
             }
         }
         let left_ty = self.peek(left);
+        // (a primitive against an object, `1u8 == *a` of an `a: &dyn PartialEq<u8>`: std's comparison impls of a
+        // primitive have the primitive on the right (E0308 at the object))
+        if !assign && self.prog.has_dyn && is_cmp(op) && self.user_code
+            && let Some(lp) = left_ty.filter(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char))
+            && let Some(rt @ Ty::Dyn(_)) = self.peek(right)
+        {
+            return Err(self.at(expr_start(right), format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(lp), self.prog.tn(rt))));
+        }
         // (`*a == Foo` of an `a: &dyn A` with `trait A: PartialEq<Foo>`, or `a == &Foo`: the object's `eq` through its
         // table, `(*a).eq(&Foo)`; `<` and the others by its `partial_cmp`)
         if !assign && is_cmp(op) && let Some(lt @ (Ty::Dyn(_) | Ty::Ref(_, Ty::Dyn(_)))) = left_ty

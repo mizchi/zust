@@ -4342,7 +4342,14 @@ impl Cx<'_> {
                 p = match p {
                     Place::Mem(a, o, Ty::Struct(sid)) => break (a, o, sid),
                     Place::Mem(a, o, rt @ (Ty::Ref(_, Ty::Dyn(tr)) | Ty::Box(Ty::Dyn(tr)))) => {
-                        let fat = self.addr_plus(a, o);
+                        let mut fat = self.addr_plus(a, o);
+                        // (a copy of a reference's pair, as `(*p).m()` takes: an argument that reassigns the reference,
+                        // `b.f({ b = c; 1 })`, must not give the call the new object's table)
+                        if matches!(rt, Ty::Ref(..)) && !margs.is_empty() {
+                            let tmp = self.temp(rt);
+                            self.copy(tmp, fat, rt);
+                            fat = tmp;
+                        }
                         return self.dyn_method_call_on(fat, tr, e, Some(rt), recv_temp, expected, Some(recv_mark));
                     }
                     // (a `dyn Tr` place (the tail of a struct, `x.inner.get()`): its place is its pair)

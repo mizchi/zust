@@ -12730,3 +12730,124 @@ fn part143_comparisons_of_objects_with_other_right_hand_sides() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part144_objects_of_std_comparison_traits_ambiguous_items_and_primitive_comparison_supertraits() {
+    // (an object of std's comparison trait itself compared with what it does not name: `*a == 1i32`, `1u8 == *a` and
+    // `*a == *b` of `&dyn PartialEq<u8>` E0308, `*a < 1u8` E0369 without PartialOrd, `a == &1u16` E0277; `1u8 == *a` of
+    // `dyn A` with `trait A: PartialEq<u8>` E0308. A method two traits of the object give, the object's trait's own and
+    // its supertrait's (std's `PartialEq<Foo>` beside a trait's `eq`, `trait T: S + U` with `m` in each, `trait T: S`
+    // with `m` in both, one of them `where Self: Sized`), E0034 at the call. An impl for a primitive of a trait whose
+    // comparison supertrait the primitive does not meet (`u8: PartialEq<i32>`, `i32: PartialOrd<f64>`, `u8:
+    // PartialEq<Q>` of a struct Q with no such impl, `bool: PartialEq<char>`, `u8: PartialEq<str>`) E0277 at the impl. An
+    // associated const two traits give a type, by a path that names neither (`<i32>::ID`, `S::ID`, also in a const's
+    // initializer and in an impl's const), E0034. A boxed object's receiver assigned in an argument (`m.f({ m =
+    // Box::new(c); 1 })`) E0506 at the assignment. Each as rustc 1.97)
+    const H: &str = "struct Foo;\ntrait A: PartialEq<Foo> { fn eq(&self, _: &Foo) -> bool { false } }\nstruct X;\nimpl PartialEq<Foo> for X { fn eq(&self, _: &Foo) -> bool { true } }\nimpl A for X {}\n";
+    const SU: &str = "trait S { fn m(&self) -> i32 { 1 } }\ntrait U { fn m(&self) -> i32 { 3 } }\ntrait T: S + U {}\nstruct X;\nimpl S for X {}\nimpl U for X {}\nimpl T for X {}\n";
+    const FB: &str = "trait Foo { const ID: i32; }\ntrait Bar { const ID: i32; }\nimpl Foo for i32 { const ID: i32 = 1; }\nimpl Bar for i32 { const ID: i32 = 3; }\nstruct S;\nimpl Foo for S { const ID: i32 = 5; }\nimpl Bar for S { const ID: i32 = 7; }\n";
+    const T2: &str = "trait T { fn f(&self, x: i32) -> i32; }\nstruct A(i32);\nimpl T for A { fn f(&self, x: i32) -> i32 { self.0 + x } }\n";
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
+        ("fn f(a: &dyn PartialEq<u8>) -> bool { *a == 1i32 }\n".to_string(), Some((1, "mismatched types")), Some((1, "mismatched types"))),
+        ("fn f(a: &dyn PartialEq<u8>) -> bool { *a < 1u8 }\n".to_string(), Some((1, "binary operation `<` cannot be applied to type `dyn PartialEq")), Some((1, "binary operation `<` cannot be applied to type `dyn PartialEq"))),
+        ("fn f(a: &dyn PartialEq<u8>) -> bool { a == &1u16 }\n".to_string(), Some((1, "can't compare `dyn PartialEq")), Some((1, "can't compare `dyn PartialEq"))),
+        ("fn f(a: &dyn PartialEq<u8>) -> bool { 1u8 == *a }\n".to_string(), Some((1, "mismatched types")), Some((1, "mismatched types"))),
+        ("fn f(a: &dyn PartialEq<u8>, b: &dyn PartialEq<u8>) -> bool { *a == *b }\n".to_string(), Some((1, "mismatched types")), Some((1, "mismatched types"))),
+        ("trait A: PartialEq<u8> {}\nfn f(a: &dyn A) -> bool { 1u8 == *a }\n".to_string(), Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        (H.to_string() + "fn f(a: &dyn A) -> bool { a.eq(&Foo) }\n", Some((6, "multiple applicable items in scope (E0034)")), Some((6, "multiple applicable items in scope (E0034)"))),
+        (SU.to_string() + "fn f(t: &dyn T) -> i32 { t.m() }\n", Some((8, "multiple applicable items in scope (E0034)")), Some((8, "multiple applicable items in scope (E0034)"))),
+        ("trait S { fn m(&self) -> i32 { 1 } }\ntrait T: S { fn m(&self) -> i32 { 2 } }\nstruct X;\nimpl S for X {}\nimpl T for X {}\nfn f(t: &dyn T) -> i32 { t.m() }\n".to_string(), Some((6, "multiple applicable items in scope (E0034)")), Some((6, "multiple applicable items in scope (E0034)"))),
+        ("trait S { fn n(&self) -> i32 where Self: Sized { 5 } }\ntrait T: S { fn n(&self) -> i32 { 6 } }\nfn f(t: &dyn T) -> i32 { t.n() }\n".to_string(), Some((3, "multiple applicable items in scope (E0034)")), Some((3, "multiple applicable items in scope (E0034)"))),
+        ("trait Foo: PartialEq<i32> {}\nimpl Foo for u8 {}\n".to_string(), Some((2, "can't compare `u8` with `i32`")), Some((2, "can't compare `u8` with `i32`"))),
+        ("trait Foo: PartialOrd<f64> + PartialEq<f64> {}\nimpl Foo for f64 {}\nimpl Foo for i32 {}\n".to_string(), Some((3, "can't compare `i32` with `f64`")), Some((3, "can't compare `i32` with `f64`"))),
+        ("struct Q;\ntrait Foo: PartialEq<Q> {}\nimpl Foo for u8 {}\n".to_string(), Some((3, "can't compare `u8` with `Q`")), Some((3, "can't compare `u8` with `Q`"))),
+        ("trait Foo: PartialEq<char> {}\nimpl Foo for char {}\nimpl Foo for bool {}\n".to_string(), Some((3, "can't compare `bool` with `char`")), Some((3, "can't compare `bool` with `char`"))),
+        ("trait Foo: PartialEq<str> {}\nimpl Foo for u8 {}\n".to_string(), Some((2, "can't compare `u8` with `str`")), Some((2, "can't compare `u8` with `str`"))),
+        (FB.to_string() + "fn f() -> i32 { <i32>::ID }\n", Some((8, "multiple applicable items in scope (E0034)")), Some((8, "multiple applicable items in scope (E0034)"))),
+        (FB.to_string() + "fn f() -> i32 { S::ID }\n", Some((8, "multiple applicable items in scope (E0034)")), Some((8, "multiple applicable items in scope (E0034)"))),
+        (FB.to_string() + "const X: i32 = <i32>::ID;\n", Some((8, "multiple applicable items in scope (E0034)")), Some((8, "multiple applicable items in scope (E0034)"))),
+        (FB.to_string() + "impl S { const Y: i32 = S::ID; }\n", Some((8, "multiple applicable items in scope (E0034)")), Some((8, "multiple applicable items in scope (E0034)"))),
+        (T2.to_string() + "fn f() -> i32 { let (a, c) = (A(2), A(3)); let mut m: Box<dyn T> = Box::new(a); m.f({ m = Box::new(c); 1 }) }\n", Some((4, "cannot assign to `m` because it is borrowed")), Some((4, "cannot assign to `m` because it is borrowed"))),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part144_objects_of_std_comparison_traits_and_qualified_items() {
+    // (the same where they fit: `*a == 1u8`, `!=`, `a == &1u8` and `a.eq(&3)` of `&dyn PartialEq<u8>`, `*a < 2u8`, `>=`
+    // and `partial_cmp` of `&dyn PartialOrd<u8>`, `&dyn PartialEq<&str>` and `Box<dyn PartialEq<i32>>` with a literal's
+    // variable; the trait's own `eq` and std's by their paths (`A::eq(a, &Foo)`, `PartialEq::eq(a, &Foo)`); impls for
+    // primitives whose comparison supertraits are met (`impl PartialEq<Q> for u8`, `f32: PartialEq<f32>`); associated
+    // consts of one trait each, an inherent one beside two traits', and qualified paths to each (`<i32 as Foo>::ID`,
+    // `<Self as Foo>::ID`); an object receiver assigned in an argument (`b.f({ b = &c; 1 })`); a parameter's path to its
+    // bound's const (`T::ID` with `T: Foo`, instantiated at a type both traits give one); and a program whose modules
+    // put one of the two traits out of scope, each accepted, as rustc 1.97)
+    const H: &str = "struct Foo;\ntrait A: PartialEq<Foo> { fn eq(&self, _: &Foo) -> bool { false } }\nstruct X;\nimpl PartialEq<Foo> for X { fn eq(&self, _: &Foo) -> bool { true } }\nimpl A for X {}\n";
+    const FB: &str = "trait Foo { const ID: i32; }\ntrait Bar { const ID: i32; }\nimpl Foo for i32 { const ID: i32 = 1; }\nimpl Bar for i32 { const ID: i32 = 3; }\nstruct S;\nimpl Foo for S { const ID: i32 = 5; }\nimpl Bar for S { const ID: i32 = 7; }\n";
+    const T2: &str = "trait T { fn f(&self, x: i32) -> i32; }\nstruct A(i32);\nimpl T for A { fn f(&self, x: i32) -> i32 { self.0 + x } }\n";
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
+        ("fn f(a: &dyn PartialEq<u8>) -> (bool, bool, bool, bool) { (*a == 1u8, *a != 2, a == &1u8, a.eq(&3)) }\nfn g(a: &dyn PartialOrd<u8>) -> (bool, bool, Option<std::cmp::Ordering>) { (*a < 2u8, *a >= 1, a.partial_cmp(&0)) }\n".to_string(), None, None),
+        ("fn f(n: &dyn PartialEq<&str>, b: Box<dyn PartialEq<i32>>) -> (bool, bool, bool) { let x = 1; (*n == \"b\", *b == 5, *b != x) }\nfn h<'a>(a: &'a (dyn PartialEq<&'a str> + 'a)) -> bool { *a == \"x\" }\n".to_string(), None, None),
+        (H.to_string() + "fn f(a: &dyn A) -> (bool, bool, bool) { (*a == Foo, A::eq(a, &Foo), PartialEq::eq(a, &Foo)) }\n", None, None),
+        ("struct Q;\nimpl PartialEq<Q> for u8 { fn eq(&self, _: &Q) -> bool { true } }\ntrait Foo: PartialEq<Q> + PartialEq<u8> {}\nimpl Foo for u8 {}\ntrait F2: PartialEq<f32> {}\nimpl F2 for f32 {}\n".to_string(), None, None),
+        ("trait Foo { const ID: i32; }\ntrait Bar { const ID: i32; }\nimpl Foo for i32 { const ID: i32 = 1; }\nimpl Bar for u8 { const ID: i32 = 3; }\nstruct S;\nimpl S { const ID: i32 = 9; }\nimpl Foo for S { const ID: i32 = 5; }\nimpl Bar for S { const ID: i32 = 7; }\nfn f() -> (i32, i32, i32) { (<i32>::ID, i32::ID, S::ID) }\n".to_string(), None, None),
+        (FB.to_string() + "fn f() -> (i32, i32, i32, i32) { (<i32 as Foo>::ID, <i32 as Bar>::ID, <S as Foo>::ID, <S as Bar>::ID) }\nimpl S { const Z: i32 = <Self as Foo>::ID; }\n", None, None),
+        (T2.to_string() + "struct B(i32);\nimpl T for B { fn f(&self, x: i32) -> i32 { self.0 * 100 + x } }\nfn f() -> i32 { let (a, c) = (A(2), B(3)); let mut b: &dyn T = &a; let r = b.f({ b = &c; 1 }); r + b.f(0) }\n", None, None),
+        (FB.to_string() + "fn g<T: Foo>() -> i32 { T::ID }\nfn h<T: Bar>() -> i32 { <T>::ID }\nfn f() -> i32 { g::<i32>() + g::<S>() + h::<S>() }\n", None, None),
+        ("mod a {\n    pub trait Foo { const ID: i32; }\n    impl Foo for i32 { const ID: i32 = 1; }\n}\nmod b {\n    pub trait Bar { const ID: i32; }\n    impl Bar for i32 { const ID: i32 = 3; }\n}\nuse a::Foo;\nconst X: i32 = <i32>::ID;\nfn f() -> i32 { X + i32::ID }\n".to_string(), None, None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part144_impls_of_std_operator_traits_with_other_signatures() {
+    // (an impl's method of std's operator traits against the trait's `fn mul(self, rhs: Rhs) -> Self::Output`, `fn
+    // neg(self) -> Self::Output` and `fn mul_assign(&mut self, rhs: Rhs)`: a parameter of another type (`s: &f64` for
+    // `Mul<f64>`, `o: &A` for `Add`), a receiver by reference (`&self`), a result other than the impl's `type Output`
+    // and a compound assignment with a result, E0053 at the impl's fn, as rustc 1.97; also of an impl for a reference
+    // (`impl BitOr<A> for &A`) and through a path (`ops::Mul<f64>`). The same where they fit, with `Self`, an alias,
+    // `Self::Output`, `<Self as Mul<F>>::Output`, a `mut self: Self` receiver, impls for references and a generic
+    // impl, each accepted)
+    part118_cases(&[
+        ("use std::ops::Add;\nstruct A(i32);\nimpl Add for A { type Output = A; fn add(self, o: &A) -> A { A(self.0 + o.0) } }\n", Some((3, "method `add` has an incompatible type for trait")), Some((3, "method `add` has an incompatible type for trait"))),
+        ("use std::ops::Add;\nstruct A(i32);\nimpl Add for A { type Output = A; fn add(&self, o: A) -> A { A(self.0 + o.0) } }\n", Some((3, "method `add` has an incompatible type for trait")), Some((3, "method `add` has an incompatible type for trait"))),
+        ("use std::ops::Neg;\nstruct A(i32);\nimpl Neg for A { type Output = i32; fn neg(self) -> A { A(-self.0) } }\n", Some((3, "method `neg` has an incompatible type for trait")), Some((3, "method `neg` has an incompatible type for trait"))),
+        ("use std::ops::AddAssign;\nstruct A(i32);\nimpl AddAssign for A { fn add_assign(&mut self, o: i32) { self.0 += o } }\n", Some((3, "method `add_assign` has an incompatible type for trait")), Some((3, "method `add_assign` has an incompatible type for trait"))),
+        ("use std::ops::AddAssign;\nstruct A(i32);\nimpl AddAssign<i32> for A { fn add_assign(&self, o: i32) {} }\n", Some((3, "method `add_assign` has an incompatible type for trait")), Some((3, "method `add_assign` has an incompatible type for trait"))),
+        ("use std::ops::Sub;\nstruct A(i32);\nimpl Sub<i32> for A { type Output = A; fn sub(self, o: i32) -> i32 { o } }\n", Some((3, "method `sub` has an incompatible type for trait")), Some((3, "method `sub` has an incompatible type for trait"))),
+        ("use std::ops::Not;\nstruct A(bool);\nimpl Not for A { type Output = A; fn not(self) -> bool { !self.0 } }\n", Some((3, "method `not` has an incompatible type for trait")), Some((3, "method `not` has an incompatible type for trait"))),
+        ("use std::ops::Shl;\nstruct A(u32);\nimpl Shl<u8> for A { type Output = A; fn shl(self, n: u32) -> A { A(self.0 << n) } }\n", Some((3, "method `shl` has an incompatible type for trait")), Some((3, "method `shl` has an incompatible type for trait"))),
+        ("use std::ops::MulAssign;\nstruct A(i32);\nimpl MulAssign<i32> for A { fn mul_assign(&mut self, o: i32) -> i32 { o } }\n", Some((3, "method `mul_assign` has an incompatible type for trait")), Some((3, "method `mul_assign` has an incompatible type for trait"))),
+        ("use std::ops::BitOr;\n#[derive(Clone, Copy)] struct A(u8);\nimpl BitOr<A> for &A { type Output = A; fn bitor(self, o: &A) -> A { A(self.0 | o.0) } }\n", Some((3, "method `bitor` has an incompatible type for trait")), Some((3, "method `bitor` has an incompatible type for trait"))),
+        ("use std::ops;\nstruct A(i32);\nimpl ops::Mul<f64> for A { type Output = A; fn mul(self, o: &f64) -> A { A(self.0 * *o as i32) } }\n", Some((3, "method `mul` has an incompatible type for trait")), Some((3, "method `mul` has an incompatible type for trait"))),
+        ("use std::ops::Add;\nstruct A(i32);\nimpl Add for A { type Output = A; fn add(self, o: A) -> A { A(self.0 + o.0) } }\nimpl Add<i32> for A { type Output = i32; fn add(self, o: i32) -> i32 { self.0 + o } }\nimpl<'a> Add<&'a A> for &'a A { type Output = A; fn add(self, o: &A) -> A { A(self.0 + o.0) } }\n", None, None),
+        ("use std::ops::{Neg, Not};\nstruct A(i32);\nimpl Neg for A { type Output = Self; fn neg(self) -> Self::Output { A(-self.0) } }\nimpl Not for &A { type Output = bool; fn not(self) -> bool { self.0 == 0 } }\n", None, None),
+        ("use std::ops::{AddAssign, SubAssign};\nstruct A(i32);\nimpl AddAssign for A { fn add_assign(&mut self, o: Self) { self.0 += o.0 } }\nimpl SubAssign<&i32> for A { fn sub_assign(&mut self, o: &i32) { self.0 -= *o } }\n", None, None),
+        ("use std::ops::Mul;\ntype F = f64;\nstruct A(f64);\nimpl Mul<F> for A { type Output = F; fn mul(self, o: f64) -> <Self as Mul<F>>::Output { self.0 * o } }\nimpl Mul<A> for f64 { type Output = A; fn mul(self, o: A) -> A { A(self * o.0) } }\n", None, None),
+        ("use std::ops::Rem;\nstruct A(i32);\nimpl Rem<i32> for A { type Output = A; fn rem(mut self: Self, o: i32) -> Self { self.0 %= o; self } }\n", None, None),
+        ("use std::ops::{Div, BitOr, Mul};\nstruct A<T>(T);\nimpl<T: Div<Output = T>> Div<T> for A<T> { type Output = A<T>; fn div(self, o: T) -> A<T> { A(self.0 / o) } }\n#[derive(Clone, Copy)] struct B(u8);\nimpl BitOr<B> for &B { type Output = B; fn bitor(self, o: B) -> B { B(self.0 | o.0) } }\nimpl BitOr<&B> for &B { type Output = u8; fn bitor(self, o: &B) -> u8 { self.0 | o.0 } }\nimpl Mul<&&B> for &&B { type Output = u8; fn mul(self, o: &&B) -> u8 { self.0 * o.0 } }\nfn t() { let b = B(1); let _: B = &b | b; let _: u8 = &b | &b; }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part144_arguments_of_trait_objects_well_formed() {
+    // (a trait object's type arguments are types that must be well-formed: `dyn Object<MustBeCopy<T>>` with `struct
+    // MustBeCopy<T: Copy>` needs `T: Copy`, E0277 in a struct's field, a fn's parameter and result, an impl's self type
+    // and a trait method's result (`MustBeCopy<Self>`), as rustc 1.97 (wf-in-obj-type-trait). With the bound, of a
+    // concrete Copy type, of an argument without a bound and in a type alias, each accepted)
+    part118_cases(&[
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nstruct Bar<T> { x: Box<dyn Object<MustBeCopy<T>>> }\n", Some((3, "the trait bound `T: Copy` is not satisfied")), Some((3, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nfn f<T>(x: &dyn Object<MustBeCopy<T>>) {}\n", Some((3, "the trait bound `T: Copy` is not satisfied")), Some((3, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nfn f<T>() -> Box<dyn Object<MustBeCopy<T>>> { todo!() }\n", Some((3, "the trait bound `T: Copy` is not satisfied")), Some((3, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nimpl<T> Object<u8> for Box<dyn Object<MustBeCopy<T>>> {}\n", Some((3, "the trait bound `T: Copy` is not satisfied")), Some((3, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\ntrait Tr { fn m(&self) -> Box<dyn Object<MustBeCopy<Self>>>; }\n", Some((3, "the trait bound `Self: Copy` is not satisfied")), Some((3, "the trait bound `Self: Copy` is not satisfied"))),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nstruct Bar<T: Copy> { x: Box<dyn Object<MustBeCopy<T>>> }\n", None, None),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nstruct Bar<T> where T: Copy { x: Box<dyn Object<MustBeCopy<T>>> }\n", None, None),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nfn f<T: Copy>(x: &dyn Object<MustBeCopy<T>>) {}\n", None, None),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nstruct Bar<T> { x: Box<dyn Object<T>> }\n", None, None),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\nstruct Bar { x: Box<dyn Object<MustBeCopy<u8>>> }\n", None, None),
+        ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\ntype A<T> = Box<dyn Object<MustBeCopy<T>>>;\n", None, None),
+    ]);
+}

@@ -6307,7 +6307,17 @@ impl Cx<'_> {
     #[cold]
     pub(crate) fn dyn_cmp_rhs(&mut self, d: &str, tr: &str) -> Vec<Ty> {
         let obj = crate::types::dyn_autos(d).0;
-        if self.prog.tdb.user.contains(tr) || !reaches_super_args(self.prog, dyn_base(obj)) {
+        if self.prog.tdb.user.contains(tr) {
+            return vec![];
+        }
+        // (an object of std's trait itself, `dyn PartialEq<u8>`: its own argument)
+        if dyn_base(obj) == tr {
+            return match self.dyn_trait_args(obj).1.as_slice() {
+                &[r] if !self.prog.has_param(r) => vec![r],
+                _ => vec![],
+            };
+        }
+        if !reaches_super_args(self.prog, dyn_base(obj)) {
             return vec![];
         }
         let texts: Vec<String> = self.vtable_supers(obj).into_iter().filter(|s| dyn_base(&s.text) == tr && s.text.contains('<')).map(|s| s.text).collect();
@@ -6702,6 +6712,22 @@ impl Cx<'_> {
             }
             return err(SP, format!("no method named `{name}` found for `dyn {tr}`"));
         };
+        // (a method of one name in two of the program's traits among the object's trait and its supertraits, `t.m()`
+        // of a `t: &dyn T` with `trait T: S` and `m` in both: E0034, as rustc's lookup finds both. One trait named
+        // twice with other arguments, `PartialEq<Foo> + PartialEq<Bar>`, is told apart by the argument. std's PartialEq
+        // and PartialOrd, in the prelude, count too: `a.eq(&Foo)` with `trait A: PartialEq<Foo> { fn eq(..) }`)
+        if self.user_code && named.is_none() {
+            let trait_of = |d: u32| self.prog.names[d as usize].rsplit_once("::").map(|(t, _)| t);
+            let first = trait_of(decls[idx]);
+            if first.is_some_and(|t| self.prog.user_traits.contains(t))
+                && decls[idx + 1..].iter().any(|&d| {
+                    self.prog.names[d as usize].rsplit("::").next() == Some(name.as_str())
+                        && trait_of(d).is_some_and(|t| Some(t) != first && (self.prog.user_traits.contains(t) || self.std_cmp_method(d)))
+                })
+            {
+                return err(span.at, "multiple applicable items in scope (E0034)");
+            }
+        }
         // The index alone cannot establish an inherent method's visibility across modules.
         if self.user_code && named.is_none() && !self.prog.has_mods && self.prog.item_crate.is_empty()
             && self.prog.user_traits.contains(tr)
@@ -6889,6 +6915,7 @@ impl Cx<'_> {
         // (a `&mut self` receiver whose arguments name it (`x.set(x.get())`): two-phase, as a method of a struct's. A
         // shared reservation while the arguments are evaluated, whose loans are held to the call; the `&mut` loan then)
         let mut two_phase = None;
+        let mut hold = None;
         if self.bk_on() && !by_box && rc.is_none() {
             if let (Expr::MethodCall(recv, ..), Some(&Ty::Ref(m, _))) = (mc, self.prog.sigs[decl as usize].params.first()) {
                 let flows = self.bk_ret_from(decl, 0);
@@ -6907,7 +6934,17 @@ impl Cx<'_> {
                     two_phase = Some((recv, flows, t0));
                 } else {
                     let ev = self.bk_recv_ev(recv, Ty::Ref(m, intern(Ty::Unit)), flows);
+                    // (the loan lives through the arguments to the call: an argument that assigns the place, `m.f({ m =
+                    // Box::new(B); 1 })` of an `m: Box<dyn T>`, is E0506)
+                    let held = match &ev {
+                        Some(borrowck::Ev::Acc(_, borrowck::Acc::Borrow(l), _)) if !margs.is_empty() => Some(*l),
+                        _ => None,
+                    };
                     self.bk_push(ev);
+                    if let Some(l) = held {
+                        hold = Some(self.bk.call_temps.len());
+                        self.bk_call_temp(&[borrowck::Src::Loan(l)], true);
+                    }
                 }
             }
         }
@@ -6919,6 +6956,9 @@ impl Cx<'_> {
             },
             &ps, ret, &args, SP,
         );
+        if let Some(t0) = hold {
+            self.bk_call_temps_end(t0);
+        }
         if let Some((recv, flows, t0)) = two_phase {
             // (the arguments' loans live to the call, where the `&mut` loan is taken; what they borrow may flow on)
             let srcs = self.bk_frame_end();
