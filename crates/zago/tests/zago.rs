@@ -511,6 +511,8 @@ use proc_macro::{token_stream, Delimiter, Group, Ident, Literal, Punct, Spacing,
 pub fn source(input: TokenStream) -> TokenStream {
     let mut token = input.into_iter().next().unwrap();
     let span = token.span();
+    assert_eq!(span.start().source_text().unwrap(), "");
+    assert_eq!(span.end().source_text().unwrap(), "");
     token.set_span(Span::mixed_site().located_at(span));
     let text = token.span().source_text().unwrap();
     TokenTree::from(Literal::string(&text)).into()
