@@ -2393,6 +2393,32 @@ impl Inf<'_> {
         }
     }
 
+    /// Preserve the written generic type of a binding after destructuring an owned tuple or array.
+    #[cold]
+    fn written_pattern_bindings(&mut self, pat: &Pat, ty: Ty, start: usize) {
+        match (pat, ty) {
+            (Pat::Ident(false, _, name, None), _) => {
+                if let Some(&(_, variable)) = self.scopes.last().and_then(|scope| scope[start..].iter().rev().find(|(n, _)| n == name)) {
+                    self.gen_vars.push((variable, ty));
+                }
+            }
+            (Pat::Tuple(patterns), Ty::Struct(id)) if self.prog.is_tuple(id) => {
+                let args = &self.prog.structs[id as usize].args;
+                if patterns.len() == args.len() && !patterns.iter().any(|p| matches!(p, Pat::Rest)) {
+                    for (pat, &arg) in patterns.iter().zip(args) {
+                        self.written_pattern_bindings(pat, arg, start);
+                    }
+                }
+            }
+            (Pat::Slice(patterns), Ty::Array(item, _)) => {
+                for pat in patterns {
+                    self.written_pattern_bindings(pat, *item, start);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn block(&mut self, b: &Block) -> u32 {
         self.block_expected(b, None)
     }
@@ -2462,18 +2488,14 @@ impl Inf<'_> {
                     if self.no_record == 0 {
                         self.lets.push((stmt_key(st), v));
                     }
-                    // (#144: the binding's type as the generic body writes it, the code generator's gen_ann / gen_ty)
-                    if self.gen_root.is_some() && self.clo_depth == 0 {
-                        if let Pat::Ident(false, _, _, None) = pat {
-                            let g = match ann_ty {
-                                Some(t) => self.gen_ann(t),
-                                None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
-                            };
-                            if let Some(g) = g {
-                                self.gen_vars.push((v, g));
-                            }
+                    let written = if self.gen_root.is_some() && self.clo_depth == 0 {
+                        match ann_ty {
+                            Some(t) => self.gen_ann(t),
+                            None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
                         }
-                    }
+                    } else {
+                        None
+                    };
                     // The else block sees the outer bindings and can constrain the function's return type.
                     if let Some(otherwise) = otherwise {
                         self.block(otherwise);
@@ -2491,6 +2513,7 @@ impl Inf<'_> {
                             self.path_values.insert(v, path);
                         }
                     }
+                    let bindings_start = self.scopes.last().unwrap().len();
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
                         Pat::Ident(false, _, n, None) => {
@@ -2500,6 +2523,9 @@ impl Inf<'_> {
                             self.scopes.last_mut().unwrap().push((n.clone(), v));
                         }
                         p => self.pat(p, v, None),
+                    }
+                    if let Some(written) = written {
+                        self.written_pattern_bindings(pat, written, bindings_start);
                     }
                 }
                 Stmt::Expr(e, semi) => {
@@ -4736,8 +4762,19 @@ impl Inf<'_> {
         } else {
             item
         };
+        let written_item = if adapters.is_empty() && self.gen_root.is_some() && self.clo_depth == 0
+            && let Some(Ty::Array(element, _)) = self.gen_ty(it, 0)
+            && self.prog.has_param(*element)
+        {
+            Some(*element)
+        } else {
+            None
+        };
         self.scopes.push(vec![]);
         self.pat(p, item, None);
+        if let Some(written) = written_item {
+            self.written_pattern_bindings(p, written, 0);
+        }
         // Only a by-value binding of the whole item carries the item's Into bound.
         if let Some(target) = into_target
             && let Pat::Ident(false, _, name, None) = p
