@@ -1806,6 +1806,12 @@ fn bound_projection_owner(
     owner
 }
 
+/// A conversion's error is selected by its other type, even when the
+/// only candidate is the standard blanket implementation.
+fn conversion_error_projection(trait_name: &str, member: &str) -> bool {
+    member == "Error" && matches!(trait_name, "TryFrom" | "TryInto")
+}
+
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
 fn qualify_bound_projections(
     p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>, depth: u32,
@@ -1826,7 +1832,7 @@ fn qualify_bound_projections(
                     }
                 }
                 if owners.len() == 1 && let Some((tr, args)) = owners.pop() {
-                    if !args.is_empty() && p.targ_traits.contains(&tr) {
+                    if !args.is_empty() && (p.targ_traits.contains(&tr) || conversion_error_projection(&tr, name)) {
                         let mut args = args;
                         // (an inherited argument's own projections keep their traits too: `C::Item` from
                         // `trait Child: ItemOwner + Consumer<Self::Item>`)
@@ -4539,7 +4545,7 @@ impl Program {
         // An impl's associated value and the methods that use that value
         // must see the same projection before layout or signature resolution.
         let associated_projection_names = p.assoc_bounds.keys()
-            .filter_map(|(tr, name)| p.targ_traits.contains(tr).then_some(name.clone()))
+            .filter_map(|(tr, name)| (p.targ_traits.contains(tr) || conversion_error_projection(tr, name)).then_some(name.clone()))
             .collect::<FxSet<_>>();
         if !associated_projection_names.is_empty() {
             let mut qualified = Vec::new();
@@ -4960,6 +4966,9 @@ impl Program {
         let bound_projection_names = {
             let mut owners = FxMap::default();
             let mut names = FxSet::default();
+            if associated_projection_names.contains("Error") {
+                names.insert("Error".to_string());
+            }
             for a in &p.assocs {
                 if !a.name.starts_with('#')
                     && (a.trait_args.as_ref().is_some_and(|args| !args.is_empty())
@@ -10849,7 +10858,7 @@ impl Program {
                 // (and a known type's with an argument that is not: among its several impls of the trait, `impl PA<A> for
                 // W<u8>` beside `impl<Y> PA<W<Y>> for W<u8>`, the argument chooses once it is known, not the first)
                 let trn = tr.rsplit("::").next().unwrap_or(tr);
-                let fallible_conversion = matches!(trn, "TryFrom" | "TryInto") && name == "Error" && args.len() == 1;
+                let fallible_conversion = conversion_error_projection(trn, name) && args.len() == 1;
                 if keep_projection(trn) {
                     let tup = r(&TySyn::Tuple(parts.clone()))?;
                     return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
