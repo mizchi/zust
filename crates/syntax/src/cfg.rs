@@ -215,8 +215,8 @@ pub(crate) fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
     let function = t(j) == b"fn";
     // (Things that run up to `;`: `const X: T = S { .. };`, `use a::{b, c};`, `let`, `type`, `static`)
     let semi_item = matches!(t(j), b"const" | b"static" | b"use" | b"let" | b"type");
-    // (an item with a keyword ends at its `;` or its block, not at a `,` of `<T, F>` or of its where clause)
-    let keyword_item = matches!(t(j), b"fn" | b"struct" | b"enum" | b"union" | b"impl" | b"trait" | b"mod" | b"const" | b"static" | b"type" | b"use");
+    // Commas in generic arguments, where clauses and a let initializer's closure are inside the declaration.
+    let keyword_item = semi_item || matches!(t(j), b"fn" | b"struct" | b"enum" | b"union" | b"impl" | b"trait" | b"mod");
     // (a `:` that is not half of a `::` was passed: the type of a field or a parameter follows, `a: Map<K, V>,`)
     let mut typed = false;
     let mut k = i;
@@ -1368,6 +1368,8 @@ mod tests {
             "S { enabled: 3 > 2, ..base }");
         assert_eq!(run("S { #[cfg(any())] f: |a, b| -> Result<A, B> { f::<A, B>(a, b) }, enabled: true }", &[]),
             "S { enabled: true }");
+        assert_eq!(run("fn f() { #[cfg(any())] let build = |resolver, tls, timeout: Option<u64>| { connect(resolver, tls, timeout) }; keep(); }", &[]),
+            "fn f() { keep(); }");
         // (an arm whose pattern has braces goes on to its body: serde_json, proc-macro2, der)
         assert_eq!(run("match x { #[cfg(test)] S::N { .. } => unreachable!(), _ => 2 }", &[]), "match x { _ => 2 }");
         assert_eq!(run("match x { #[cfg(test)] S { a, .. } => f(*a), _ => 2 }", &[]), "match x { _ => 2 }");

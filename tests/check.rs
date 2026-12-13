@@ -2,6 +2,67 @@
 use zustc::{Options, Session};
 
 #[test]
+fn let_chains_require_edition_2024() {
+    let source = r#"
+fn main() {
+    match Some(3u8) {
+        Some(_) if let _ = (if let Some(0) = None && true {}) && let Some(3u32) = None => {}
+        _ => {}
+    }
+}
+"#;
+    let check = |edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(2021);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 4, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("let chains are only allowed in Rust 2024 or later"));
+    assert!(check(2024).is_empty());
+}
+
+#[test]
+fn qualified_dyn_projection_checks_the_trait_arguments() {
+    let source = r#"
+trait Service<Request> { type Response; }
+trait CloneService<Request>: Service<Request> {}
+fn ok() -> <dyn CloneService<u8, Response = u16> as Service<u8>>::Response { 42 }
+fn main() {}
+"#;
+    assert!(Session::new(Options::default()).check(source).is_empty());
+    let wrong_argument = source.replace("as Service<u8>", "as Service<u32>");
+    let diagnostics = Session::new(Options::default()).check(&wrong_argument);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("Service<u32>` is not satisfied (E0277)"), "{diagnostics:?}");
+}
+
+#[test]
+fn higher_ranked_object_arguments_do_not_erase_borrows_during_inference() {
+    let source = r#"
+trait Output {}
+impl<T> Output for T {}
+trait Family<Arg: 'static>: 'static {
+    type Item: Output;
+}
+fn prove<T: ?Sized, A>(value: T::Item) -> Box<dyn Output>
+where T: Family<A> {
+    Box::new(value)
+}
+fn escape(value: &str) -> Box<dyn Output> {
+    type Obj = dyn for<'a> Family<&'a str, Item = &'a str>;
+    prove::<Obj, _>(value)
+}
+fn main() {}
+"#;
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    let call_line = source.lines().position(|line| line.contains("prove::<")).unwrap() + 1;
+    assert!(diagnostics.iter().any(|d| d.line == call_line), "{diagnostics:?}");
+
+    let static_object = source.replace("for<'a> ", "").replace("'a", "'static").replace("value: &str", "value: &'static str");
+    let diagnostics = check(&static_object);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn slice_equality_leaves_an_empty_array_ambiguous_with_two_element_impls() {
     let source = r#"
 struct Other;
@@ -9341,6 +9402,11 @@ fn impl_types_use_associated_equalities_to_constrain_parameters() {
     assert_eq!(projection.len(), 1, "{projection:?}");
     assert_eq!(projection[0].line, 3);
     assert!(projection[0].msg.contains("the type parameter `T` is not constrained"), "{projection:?}");
+
+    let missing = checked("trait Listener { type Addr; }\ntrait Connected<T> {}\nimpl<L: Listener> Connected<L> for L::Missing {}\nfn main() {}\n");
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].line, 3);
+    assert!(missing[0].msg.contains("associated type `Missing` not found"), "{missing:?}");
 
     let output = checked("trait Marker {}\nimpl<F, T> Marker for F where F: Fn() -> T {}\nfn main() {}\n");
     assert!(output.is_empty(), "{output:?}");

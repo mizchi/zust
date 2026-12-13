@@ -2584,6 +2584,32 @@ impl Inf<'_> {
         }
     }
 
+    /// Preserve the written generic type of a binding after destructuring an owned tuple or array.
+    #[cold]
+    fn written_pattern_bindings(&mut self, pat: &Pat, ty: Ty, start: usize) {
+        match (pat, ty) {
+            (Pat::Ident(false, _, name, None), _) => {
+                if let Some(&(_, variable)) = self.scopes.last().and_then(|scope| scope[start..].iter().rev().find(|(n, _)| n == name)) {
+                    self.gen_vars.push((variable, ty));
+                }
+            }
+            (Pat::Tuple(patterns), Ty::Struct(id)) if self.prog.is_tuple(id) => {
+                let args = &self.prog.structs[id as usize].args;
+                if patterns.len() == args.len() && !patterns.iter().any(|p| matches!(p, Pat::Rest)) {
+                    for (pat, &arg) in patterns.iter().zip(args) {
+                        self.written_pattern_bindings(pat, arg, start);
+                    }
+                }
+            }
+            (Pat::Slice(patterns), Ty::Array(item, _)) => {
+                for pat in patterns {
+                    self.written_pattern_bindings(pat, *item, start);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn block(&mut self, b: &Block) -> u32 {
         self.block_expected(b, None)
     }
@@ -2664,18 +2690,14 @@ impl Inf<'_> {
                             self.sum_lets.push((v, crate::parse::Pos { line: at.line, col: at.col + 4 }));
                         }
                     }
-                    // (#144: the binding's type as the generic body writes it, the code generator's gen_ann / gen_ty)
-                    if self.gen_root.is_some() && self.clo_depth == 0 {
-                        if let Pat::Ident(false, _, _, None) = pat {
-                            let g = match ann_ty {
-                                Some(t) => self.gen_ann(t),
-                                None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
-                            };
-                            if let Some(g) = g {
-                                self.gen_vars.push((v, g));
-                            }
+                    let written = if self.gen_root.is_some() && self.clo_depth == 0 {
+                        match ann_ty {
+                            Some(t) => self.gen_ann(t),
+                            None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
                         }
-                    }
+                    } else {
+                        None
+                    };
                     // The else block sees the outer bindings and can constrain the function's return type.
                     if let Some(otherwise) = otherwise {
                         self.block(otherwise);
@@ -2693,6 +2715,7 @@ impl Inf<'_> {
                             self.path_values.insert(v, path);
                         }
                     }
+                    let bindings_start = self.scopes.last().unwrap().len();
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
                         Pat::Ident(false, _, n, None) => {
@@ -2702,6 +2725,9 @@ impl Inf<'_> {
                             self.scopes.last_mut().unwrap().push((n.clone(), v));
                         }
                         p => self.pat(p, v, None),
+                    }
+                    if let Some(written) = written {
+                        self.written_pattern_bindings(pat, written, bindings_start);
                     }
                 }
                 Stmt::Expr(e, semi) => {
@@ -5129,8 +5155,19 @@ impl Inf<'_> {
         } else {
             item
         };
+        let written_item = if adapters.is_empty() && self.gen_root.is_some() && self.clo_depth == 0
+            && let Some(Ty::Array(element, _)) = self.gen_ty(it, 0)
+            && self.prog.has_param(*element)
+        {
+            Some(*element)
+        } else {
+            None
+        };
         self.scopes.push(vec![]);
         self.pat(p, item, None);
+        if let Some(written) = written_item {
+            self.written_pattern_bindings(p, written, 0);
+        }
         // Only a by-value binding of the whole item carries the item's Into bound.
         if let Some(target) = into_target
             && let Pat::Ident(false, _, name, None) = p
@@ -5820,6 +5857,11 @@ impl Inf<'_> {
         }
         let callee = match f {
             Expr::Path(None, p) if ident(p).is_some_and(|id| self.lookup(id).is_some()) => None,
+            // The inherent Box conversion takes precedence over traits with an into_raw method.
+            Expr::Path(None, p)
+                if matches!(p.segs.as_slice(), [.., owner, method] if owner.name == "Box" && method.name == "into_raw")
+                    && args.len() == 1
+                    && !self.prog.struct_index.contains_key("Box") => None,
             Expr::Path(None, p) => self.fn_by(p),
             _ => None,
         };
@@ -6638,6 +6680,13 @@ impl Inf<'_> {
         }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
+        if n == "try_into" && tf.is_empty() && args.is_empty()
+            && named.as_deref().is_none_or(|name| name == "TryInto")
+            && let Some(result) = self.try_into_bound_result(recv)
+        {
+            self.expr(recv);
+            return self.known(result);
+        }
         let io_position = if self.user && named.is_none() && at.line != 0 && self.prog.has_scoped_io_method(n) {
             self.source_origin.map(|(line_base, first_col)| {
                 let col = at.col + if at.line == 1 { first_col } else { 0 };
@@ -6770,6 +6819,40 @@ impl Inf<'_> {
             return r;
         }
         self.method_call_rest(recv, n, tf, args, expected, io_position)
+    }
+
+    /// The written conversion bound determines the result before primitive method inference.
+    #[cold]
+    fn try_into_bound_result(&self, receiver: &Expr) -> Option<Ty> {
+        use crate::types::TySyn;
+
+        let prog = self.prog;
+        if prog.user_traits.contains("TryInto") || prog.user_traits.contains("TryFrom")
+            || (self.edition < 2021 && !prog.use_names.contains("TryInto"))
+        {
+            return None;
+        }
+        let Ty::Param(parameter) = self.gen_ty(receiver, 0)? else { return None };
+        let sig = prog.sigs.get(self.gen_root? as usize)?;
+        let (name, bounds) = sig.generics.get(parameter as usize)?;
+        let mut target = None;
+        for (trait_name, arguments) in bounds.iter().filter_map(|bound| crate::ast_summary::bound_args(bound)) {
+            if trait_name.rsplit("::").next() != Some("TryInto") {
+                continue;
+            }
+            let [argument] = arguments.as_slice() else { continue };
+            if target.as_ref().is_some_and(|earlier| earlier != argument) {
+                return None;
+            }
+            target = Some(argument.clone());
+        }
+        let target = target?;
+        let projection = TySyn::Assoc(
+            Box::new(TySyn::Tuple(vec![TySyn::Named(name.clone()), target.clone()])),
+            format!("{}TryInto#Error", crate::ast_types::TARGS_PREFIX),
+        );
+        let result = TySyn::App("Result".to_string(), vec![target, projection]);
+        prog.resolve_env_edition(&result, self.env, self.edition).ok()
     }
 
     /// method_call's for a method in Program::ref_dispatch: the probe's walk (Program::ref_impl_walk) of the receiver's

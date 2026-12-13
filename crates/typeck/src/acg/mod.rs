@@ -5756,11 +5756,19 @@ impl Cx<'_> {
                 }
             }
         }
-        // Use the concrete local binding when generic inference left a different scalar hint.
         if let Some(&t) = self.lets.get(&(e as *const Expr as usize)) {
+            // A local binding can be more precise than the generic body's inference hint.
             if let Expr::Path(None, path) = e
                 && let Some((_, actual)) = ident_of(path).and_then(|name| self.lookup(name))
-                && (actual.is_int() || actual.is_float() || matches!(actual, Ty::Bool | Ty::Char))
+                && (actual.is_int() || actual.is_float() || matches!(actual, Ty::Bool | Ty::Char)
+                    || self.prog.has_param(t) && !self.prog.has_param(actual))
+            {
+                return Some(actual);
+            }
+            // Resolve a field on the instantiated receiver before a symbolic hint can hide its type arguments.
+            if matches!(e, Expr::Field(..)) && self.prog.has_param(t)
+                && let Some(actual) = self.peek_syn(e)
+                && !self.prog.has_param(actual)
             {
                 return Some(actual);
             }
@@ -5961,6 +5969,9 @@ impl Cx<'_> {
                         Ty::Array(e, _) => return Some(*e),
                         Ty::Ref(_, Ty::Slice(e)) => return Some(**e),
                         Ty::Ref(_, i) => t = *i,
+                        Ty::Struct(sid) if self.std_struct_name(sid) == "VecDeque" => {
+                            return self.prog.structs[sid as usize].args.first().copied();
+                        }
                         // (a type's own `Index`: what its `index` returns a reference to, so a field read through its
                         // `Deref` is found (`v[0].f` with `Output = MyPtr<Foo>`))
                         // (of the program's own types: the prelude's (`Vec`) are read where they are lowered)

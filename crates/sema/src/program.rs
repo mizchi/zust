@@ -5,6 +5,7 @@
 // (Fx hashing throughout: deterministic iteration and instruction counts, unlike the std maps' random seeds)
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 type HashSet<K> = crate::fxhash::FxSet<K>;
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::fxhash::{FxMap, FxSet};
@@ -319,9 +320,16 @@ impl Drop for AliasExpansion {
 }
 
 /// The struct / enum table. Instances such as `Option<i64>` can be added later (also during parallel codegen).
-/// Elements are boxed and never removed or moved, so a reference to an element can be returned from `&self`
+/// Elements are allocated one by one and never removed or moved, so a reference to an element can be returned from
+/// `&self`
 pub struct AdtTable {
-    v: Mutex<Vec<Box<StructDef>>>,
+    /// The elements, owned as the raw pointers Box::into_raw gave (freed in Drop). Every access, the lock-free reads
+    /// of `read` included, goes through these same pointers: no Box is ever mutably borrowed after an address of its
+    /// element is published
+    v: Mutex<Vec<AdtElem>>,
+    /// The elements' addresses, for reads without the lock (an index is the hot path: a lock per read was ~2% of a
+    /// check). Written under `v`'s lock as elements are pushed
+    read: AdtReadTable,
     inst: Mutex<HashMap<(u32, Vec<Ty>), u32>>,
     tuples: Mutex<HashMap<usize, u32>>,
     /// The placeholders made, by (fn, type parameter)
@@ -333,10 +341,99 @@ pub struct AdtTable {
     any_placeholder: std::sync::atomic::AtomicBool,
 }
 
+/// An append-only table of element addresses in segments that never move: segment s holds `ADT_SEG0 << s` slots, so
+/// ADT_SEGS segments hold more ids than a u32 has. A segment is allocated (under AdtTable's lock) before its first slot
+/// is published, and freed only with the table
+const ADT_SEG0: usize = 64;
+const ADT_SEGS: usize = 27;
+
+struct AdtReadTable {
+    segs: [std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicPtr<StructDef>>; ADT_SEGS],
+}
+
+impl AdtReadTable {
+    fn new() -> Self {
+        AdtReadTable { segs: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())) }
+    }
+
+    /// The segment of index i and its slot there
+    #[inline]
+    fn locate(i: usize) -> (usize, usize) {
+        let j = i / ADT_SEG0 + 1;
+        let s = (usize::BITS - 1 - j.leading_zeros()) as usize;
+        (s, i - ADT_SEG0 * ((1 << s) - 1))
+    }
+
+    /// Publishes element i's address (under AdtTable's lock: one writer at a time)
+    fn set(&self, i: usize, p: *const StructDef) {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        let (s, k) = Self::locate(i);
+        let mut seg = self.segs[s].load(Ordering::Acquire);
+        if seg.is_null() {
+            let slots: Box<[AtomicPtr<StructDef>]> = (0..ADT_SEG0 << s).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
+            seg = Box::into_raw(slots) as *mut AtomicPtr<StructDef>;
+            self.segs[s].store(seg, Ordering::Release);
+        }
+        // SAFETY: seg holds ADT_SEG0 << s slots and k is below that (locate)
+        unsafe { &*seg.add(k) }.store(p as *mut StructDef, Ordering::Release);
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> *const StructDef {
+        use std::sync::atomic::Ordering;
+        let (s, k) = Self::locate(i);
+        let seg = self.segs[s].load(Ordering::Acquire);
+        assert!(!seg.is_null(), "no struct {i}");
+        // SAFETY: as in set
+        let p = unsafe { &*seg.add(k) }.load(Ordering::Acquire);
+        assert!(!p.is_null(), "no struct {i}");
+        p
+    }
+}
+
+impl Drop for AdtReadTable {
+    fn drop(&mut self) {
+        for (s, seg) in self.segs.iter_mut().enumerate() {
+            let seg = *seg.get_mut();
+            if !seg.is_null() {
+                // SAFETY: allocated in set as a boxed slice of this length
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(seg, ADT_SEG0 << s)) });
+            }
+        }
+    }
+}
+
+/// An element of AdtTable: an allocation of Box::into_raw, owned by the table
+struct AdtElem(*mut StructDef);
+
+// SAFETY: AdtElem owns its StructDef as a Box would; StructDef is Send and Sync
+unsafe impl Send for AdtElem {}
+unsafe impl Sync for AdtElem {}
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<StructDef>()
+};
+
+impl Drop for AdtTable {
+    fn drop(&mut self) {
+        for e in self.v.get_mut().unwrap().drain(..) {
+            // SAFETY: allocated by Box::into_raw in push or clone, freed only here
+            drop(unsafe { Box::from_raw(e.0) });
+        }
+    }
+}
+
 impl Clone for AdtTable {
     fn clone(&self) -> Self {
+        // SAFETY: the elements are live until the table drops (see AdtElem)
+        let v: Vec<AdtElem> = self.v.lock().unwrap().iter().map(|e| AdtElem(Box::into_raw(Box::new(unsafe { &*e.0 }.clone())))).collect();
+        let read = AdtReadTable::new();
+        for (i, e) in v.iter().enumerate() {
+            read.set(i, e.0);
+        }
         AdtTable {
-            v: Mutex::new(self.v.lock().unwrap().iter().map(|b| Box::new((**b).clone())).collect()),
+            v: Mutex::new(v),
+            read,
             inst: Mutex::new(self.inst.lock().unwrap().clone()),
             tuples: Mutex::new(self.tuples.lock().unwrap().clone()),
             placeholders: Mutex::new(self.placeholders.lock().unwrap().clone()),
@@ -350,6 +447,7 @@ impl AdtTable {
     fn new() -> Self {
         AdtTable {
             v: Mutex::new(vec![]),
+            read: AdtReadTable::new(),
             inst: Mutex::new(HashMap::default()),
             tuples: Mutex::new(HashMap::default()),
             placeholders: Mutex::new(HashMap::default()),
@@ -365,27 +463,34 @@ impl AdtTable {
     }
     fn push(&self, d: StructDef) -> u32 {
         let mut g = self.v.lock().unwrap();
-        g.push(Box::new(d));
-        g.len() as u32 - 1
+        let p = Box::into_raw(Box::new(d));
+        g.push(AdtElem(p));
+        let i = g.len() - 1;
+        self.read.set(i, p);
+        i as u32
     }
     fn get_mut(&mut self, i: usize) -> &mut StructDef {
-        &mut self.v.get_mut().unwrap()[i & !(DST_TAG as usize)]
+        let p = self.v.get_mut().unwrap()[i & !(DST_TAG as usize)].0;
+        // SAFETY: a live element (AdtElem); &mut self excludes every other reference into the table
+        unsafe { &mut *p }
     }
     /// Fills in an instance whose id was reserved first (only for ids not yet handed out to anyone)
     fn replace(&self, i: u32, d: StructDef) {
-        let mut g = self.v.lock().unwrap();
-        *g[(i & !DST_TAG) as usize] = d;
+        let g = self.v.lock().unwrap();
+        // SAFETY: a live element (AdtElem), written under the lock; no reference to it is out yet (the id is not)
+        let p = g[(i & !DST_TAG) as usize].0;
+        unsafe { *p = d };
     }
 }
 
 impl std::ops::Index<usize> for AdtTable {
     type Output = StructDef;
+    #[inline]
     fn index(&self, i: usize) -> &StructDef {
-        let g = self.v.lock().unwrap();
-        let p: *const StructDef = &*g[i & !(DST_TAG as usize)];
-        drop(g);
-        // SAFETY: the elements are boxed and never removed (a reallocation of the Vec moves only the Box pointers).
-        // Only get_mut, which takes &mut self (during build), changes an element after it is published
+        let p = self.read.get(i & !(DST_TAG as usize));
+        // SAFETY: p is the element's own pointer from Box::into_raw (AdtElem), which every access goes through, and the
+        // element lives until the table drops. Only get_mut (&mut self, so no reference from here is alive) and replace
+        // (of an id no one has yet) write an element once it is published
         unsafe { &*p }
     }
 }
@@ -1401,6 +1506,9 @@ pub struct Program {
     pub impl_targ_bounds: FxMap<String, Vec<Vec<Vec<String>>>>,
     /// The impls, as (type, trait)
     pub impls: HashSet<(u32, String)>,
+    /// impls by type: each type's traits, in the order `impls` iterates them. Set once the build has inserted every
+    /// impl; until then a lookup scans `impls`
+    impls_by_type: Option<FxMap<u32, Vec<String>>>,
     /// the self types of the impls of a trait for a struct's instances (`impl A for W<u8>`), by (struct, trait), with
     /// the impl's parameters as `Param(i)` and their number
     pub impl_selfs: FxMap<(u32, String), Vec<(Ty, usize, Vec<(usize, String)>)>>,
@@ -1700,6 +1808,12 @@ fn bound_projection_owner(
     owner
 }
 
+/// A conversion's error is selected by its other type, even when the
+/// only candidate is the standard blanket implementation.
+fn conversion_error_projection(trait_name: &str, member: &str) -> bool {
+    member == "Error" && matches!(trait_name, "TryFrom" | "TryInto")
+}
+
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
 fn qualify_bound_projections(
     p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>, depth: u32,
@@ -1720,7 +1834,7 @@ fn qualify_bound_projections(
                     }
                 }
                 if owners.len() == 1 && let Some((tr, args)) = owners.pop() {
-                    if !args.is_empty() && p.targ_traits.contains(&tr) {
+                    if !args.is_empty() && (p.targ_traits.contains(&tr) || conversion_error_projection(&tr, name)) {
                         let mut args = args;
                         // (an inherited argument's own projections keep their traits too: `C::Item` from
                         // `trait Child: ItemOwner + Consumer<Self::Item>`)
@@ -3590,6 +3704,7 @@ impl Program {
             ref_groups: vec![],
             traits: FxMap::default(),
             impls: HashSet::default(),
+            impls_by_type: None,
             panic_handler: None,
             panic_source: None,
             consts: vec![],
@@ -4195,7 +4310,11 @@ impl Program {
             }
         }
         // 1. Register the struct / enum names
-        for summary in sums.iter() {
+        let mut projected_impls = Vec::new();
+        for (index, summary) in sums.iter().enumerate() {
+            if summary.impl_self.as_ref().is_some_and(|name| name.starts_with(crate::ast_summary::PROJECTED_IMPL_SELF)) {
+                projected_impls.push(index);
+            }
             let Some(trait_name) = &summary.trait_decl else { continue };
             p.trait_decls.insert(trait_name.clone());
             // (before the layouts: a field's `dyn Foo<N>` of `Holder<3>` is written `Foo<3>` when its fields are laid out)
@@ -4219,6 +4338,10 @@ impl Program {
                 p.trait_super_args.insert(trait_name.clone(), (parameters, supers.to_vec()));
             }
         }
+        if !projected_impls.is_empty() {
+            p.apply_projected_self_bounds(items, sums_mut, &projected_impls)?;
+        }
+        let sums: &[Summary] = &*sums_mut;
         p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
@@ -4425,7 +4548,7 @@ impl Program {
         // An impl's associated value and the methods that use that value
         // must see the same projection before layout or signature resolution.
         let associated_projection_names = p.assoc_bounds.keys()
-            .filter_map(|(tr, name)| p.targ_traits.contains(tr).then_some(name.clone()))
+            .filter_map(|(tr, name)| (p.targ_traits.contains(tr) || conversion_error_projection(tr, name)).then_some(name.clone()))
             .collect::<FxSet<_>>();
         if !associated_projection_names.is_empty() {
             let mut qualified = Vec::new();
@@ -4846,6 +4969,9 @@ impl Program {
         let bound_projection_names = {
             let mut owners = FxMap::default();
             let mut names = FxSet::default();
+            if associated_projection_names.contains("Error") {
+                names.insert("Error".to_string());
+            }
             for a in &p.assocs {
                 if !a.name.starts_with('#')
                     && (a.trait_args.as_ref().is_some_and(|args| !args.is_empty())
@@ -4861,12 +4987,12 @@ impl Program {
         // (each trait impl's own associated types, by its header: `Self::X` in its methods' signatures is its own X, with
         // the impl's parameters as they are, also when X names a parameter only the trait's arguments bind (`impl<E>
         // Structure<E> for Slice { type FfiPtr = (*const E::FfiUnit, usize); }`, which no lookup by Slice can fill))
-        let mut own_assocs: FxMap<usize, Vec<(&AssocSyn, Option<&[u8]>)>> = FxMap::default();
+        let mut own_assocs: FxMap<usize, Vec<(&AssocSyn, Option<Cow<'_, [u8]>>)>> = FxMap::default();
         for (ii, sm) in sums.iter().enumerate() {
             if let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) {
                 if sums.get(h as usize).is_some_and(|x| x.impl_trait.is_some()) {
                     for (i, a) in sm.assocs.iter().enumerate() {
-                        let regions = sm.assoc_regions.iter().find(|(k, _)| *k as usize == i).map(|(_, codes)| codes.as_slice());
+                        let regions = p.assoc_value_region_codes(sm, i);
                         own_assocs.entry(h as usize).or_default().push((a, regions));
                     }
                 }
@@ -5051,15 +5177,15 @@ impl Program {
                             let k = g.iter().position(|x| x == "#gat").unwrap_or(g.len());
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
-                                if k == g.len() && let Some(codes) = regions {
+                                if k == g.len() && let Some(codes) = regions.as_deref() {
                                     if matches!(&ss.ret, TySyn::Assoc(base, name) if &**base == self_ty && name == n) {
-                                        result_assoc_regions = Some(*codes);
+                                        result_assoc_regions = Some(codes);
                                     }
                                     for (i, ty) in ss.params.iter().chain([&ss.ret]).enumerate() {
                                         if matches!(ty, TySyn::Ref(_, inner)
                                             if matches!(&**inner, TySyn::Assoc(base, name) if &**base == self_ty && name == n))
                                         {
-                                            borrowed_assoc_regions.push((i, *codes));
+                                            borrowed_assoc_regions.push((i, codes));
                                         }
                                     }
                                 }
@@ -5152,7 +5278,7 @@ impl Program {
                 let mut params = vec![];
                 for t in &ss.params {
                     params.push(
-                        p.resolve_g(t, &gnames)
+                        p.resolve_impl_object_type(t, &gnames, items, ii)
                             .map_err(|e| format!("{}:1: {e}", it.line))?,
                     );
                 }
@@ -5171,7 +5297,7 @@ impl Program {
                     p.opaque.push(p.names.len() as u32);
                     Ty::Unit
                 } else {
-                    p.resolve_g(&ss.ret, &gnames)
+                    p.resolve_impl_object_type(&ss.ret, &gnames, items, ii)
                         .map_err(|e| format!("{}:1: {e}", it.line))?
                 };
                 // A written alias is resolved only here. Give it the same entry
@@ -5333,10 +5459,11 @@ impl Program {
                                 slots.extend_from_slice(codes);
                             }
                         }
-                        // The impl's associated value supplies the regions of a bare `Self::Assoc` result.
+                        // The impl's value supplies the regions of a bare `Self::Assoc` result.
+                        // It can contain a named lifetime even when the method elides every lifetime.
                         if let Some(codes) = result_assoc_regions
                             && let Some(slots) = r.slots.last_mut()
-                            && slots.as_slice() == [crate::types::R_UNKNOWN]
+                            && !codes.contains(&crate::types::R_UNKNOWN)
                         {
                             slots.clear();
                             slots.extend_from_slice(codes);
@@ -6747,6 +6874,11 @@ impl Program {
             }
         }
         p.track_path_values |= p.cow_path_base.is_some();
+        let mut by_type: FxMap<u32, Vec<String>> = FxMap::default();
+        for (sid, tr) in &p.impls {
+            by_type.entry(*sid).or_default().push(tr.clone());
+        }
+        p.impls_by_type = Some(by_type);
         Ok(p)
     }
 
@@ -8417,16 +8549,7 @@ impl Program {
     ) {
         // A repeated supertrait can be inherited with different arguments. Leave that projection
         // to ordinary resolution instead of choosing the first inheritance path.
-        let mut supertraits: FxMap<&str, bool> = FxMap::default();
-        let mut pending = vec![trait_name];
-        while let Some(name) = pending.pop() {
-            if supertraits.get(name) == Some(&true) {
-                continue;
-            }
-            let repeated = supertraits.contains_key(name);
-            supertraits.insert(name, repeated);
-            pending.extend(self.trait_supers.get(name).into_iter().flatten().map(String::as_str));
-        }
+        let supertraits = self.supertrait_repetitions(trait_name);
         let Some(arguments) = arguments.iter().map(|argument| self.inherited_arg_text(argument)).collect::<Option<Vec<_>>>() else { return };
         let Some(self_text) = self.inherited_arg_text(self_ty) else { return };
         let mut owners = FxMap::<&str, Option<&str>>::default();
@@ -8484,6 +8607,56 @@ impl Program {
             TySyn::Infer => "_".to_string(),
             TySyn::Assoc(..) => return None,
         })
+    }
+
+    /// The parameter introduced for a projected impl self type inherits the named
+    /// bounds on the associated type, just as the projection itself does.
+    fn apply_projected_self_bounds(&self, items: &[SrcItem], sums: &mut [Summary], projected_impls: &[usize]) -> R<()> {
+        let mut projected = FxMap::default();
+        for &index in projected_impls {
+            let summary = &mut sums[index];
+            let Some(name) = summary.impl_self.as_ref() else { continue };
+            let mut inherited = Vec::new();
+            for bound in summary.impl_generics.iter().flat_map(|(_, bounds)| bounds).filter(|b| b.contains('=')) {
+                let Some((owner, _)) = crate::ast_summary::bound_args(bound) else { continue };
+                for (member, ty) in crate::ast_summary::assoc_bindings(bound) {
+                    if !matches!(ty, TySyn::Named(candidate) if candidate == *name) {
+                        continue;
+                    }
+                    if let Some(bounds) = self.assoc_bounds_of(&owner, &member) {
+                        inherited.extend(bounds.iter().filter(|b| b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).cloned());
+                    } else if self.trait_decls.contains(&owner) {
+                        return Err(format!("{}:1: associated type `{member}` not found in trait `{owner}` (E0220)", items[index].line));
+                    }
+                }
+            }
+            if let Some((_, bounds)) = summary.impl_generics.iter_mut().find(|(n, _)| n == name) {
+                inherited.retain(|bound| !bounds.contains(bound));
+                inherited.sort_unstable();
+                inherited.dedup();
+                if !inherited.is_empty() {
+                    bounds.extend(inherited.iter().cloned());
+                    projected.insert(index, (name.clone(), inherited));
+                }
+            }
+        }
+        if projected.is_empty() { return Ok(()); }
+        for (item, summary) in items.iter().zip(sums) {
+            if let crate::lexer::ItemKind::ImplMember(header) = item.kind
+                && let Some((name, inherited)) = projected.get(&(header as usize))
+            {
+                for (_, sig) in &mut summary.fns {
+                    if let Some((_, bounds)) = sig.generics.iter_mut().find(|(n, _)| n == name) {
+                        for bound in inherited {
+                            if !bounds.contains(bound) {
+                                bounds.push(bound.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The bounds trait tr declares on its associated type name, or the supertrait that declares it (`trait X: Super
@@ -8570,6 +8743,20 @@ impl Program {
         false
     }
 
+    fn supertrait_repetitions<'a>(&'a self, trait_name: &'a str) -> FxMap<&'a str, bool> {
+        let mut supertraits = FxMap::default();
+        let mut pending = vec![trait_name];
+        while let Some(name) = pending.pop() {
+            if supertraits.get(name) == Some(&true) {
+                continue;
+            }
+            let repeated = supertraits.contains_key(name);
+            supertraits.insert(name, repeated);
+            pending.extend(self.trait_supers.get(name).into_iter().flatten().map(String::as_str));
+        }
+        supertraits
+    }
+
     /// The type a trait object binds its associated type name to (`dyn Y<F = u8>`'s F), of its trait's or a
     /// supertrait's; with tr, only when tr is the object's trait or one of its supertraits (an impl of another trait
     /// for the object, `impl Other for dyn Obj<A = u8> { type A = u16; }`, gives that trait's A)
@@ -8599,6 +8786,56 @@ impl Program {
             }
         }
         parts.into_iter().find(|(n, _)| n.as_deref() == Some(name)).map(|(_, v)| v)
+    }
+
+    /// Normalize the binding only for the trait reference supplied by the object.
+    #[cold]
+    fn dyn_binding_with_args(&self, object: Ty, text: &str, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        self.assoc_bounds.get(&(tr.to_string(), name.to_string()))?;
+        let (positional, parts) = self.object_trait_reference(object, text, tr).ok()??;
+        if positional != args {
+            return None;
+        }
+        parts.into_iter().find_map(|(binding, value)| (binding.as_deref() == Some(name)).then_some(value))
+    }
+
+    /// The trait reference supplied by a dyn object's principal or its unique supertrait.
+    /// An unreadable or ambiguous reference prevents inference from other candidates alone.
+    #[cold]
+    pub(crate) fn object_trait_reference(&self, object: Ty, text: &str, tr: &str) -> Result<Option<(Vec<Ty>, Vec<(Option<String>, Ty)>)>, ()> {
+        thread_local! {
+            static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        struct RestoreDepth(u8);
+        impl Drop for RestoreDepth {
+            fn drop(&mut self) { DEPTH.with(|depth| depth.set(self.0)); }
+        }
+        // The object's arguments and its supertrait's arguments can themselves contain projections.
+        let depth = DEPTH.with(|depth| depth.get());
+        if depth == 16 {
+            return Err(());
+        }
+        DEPTH.with(|cell| cell.set(depth + 1));
+        let _restore = RestoreDepth(depth);
+
+        let (principal, parts) = self.dyn_parts(text).ok_or(())?;
+        let mut positional: Vec<_> = parts.iter().filter_map(|(binding, ty)| binding.is_none().then_some(*ty)).collect();
+        self.fill_trait_type_defaults(&principal, object, &mut positional).map_err(|_| ())?;
+        if principal != tr {
+            match self.supertrait_repetitions(&principal).get(tr) {
+                None => return Ok(None),
+                Some(true) => return Err(()),
+                Some(false) => {}
+            }
+            let written = positional.iter().map(|&ty| self.dyn_src(ty, "")).collect::<Option<Vec<_>>>().ok_or(())?;
+            let super_args = self.super_args(&principal, &written, tr, 0).ok_or(())?;
+            positional = super_args.iter().map(|arg| {
+                let ty = crate::ast_summary::ty_of_text(arg, Some(&TySyn::Named("Self".into())))?;
+                self.resolve_with(&ty, &|name| (name == "Self").then_some(object)).ok()
+            }).collect::<Option<_>>().ok_or(())?;
+            self.fill_trait_type_defaults(tr, object, &mut positional).map_err(|_| ())?;
+        }
+        Ok(Some((positional, parts)))
     }
 
     /// A trait object's bindings against the bounds with bindings its trait declares on them: `dyn Obj<U = i32, V =
@@ -10439,10 +10676,16 @@ impl Program {
     fn default_method_inner(&self, sid: u32, name: &str, self_only: bool, mut allowed: impl FnMut(u32) -> bool) -> Option<u32> {
         let sid = self.base_of(sid);
         let mut found = None;
-        for (s, tr) in &self.impls {
-            if *s != sid {
-                continue;
+        // (the type's traits, in the order the scan of `impls` meets them: the last default method found wins)
+        let scanned;
+        let traits: &[String] = match &self.impls_by_type {
+            Some(by_type) => by_type.get(&sid).map_or(&[], |v| v.as_slice()),
+            None => {
+                scanned = self.impls.iter().filter(|(s, _)| *s == sid).map(|(_, tr)| tr.clone()).collect::<Vec<_>>();
+                &scanned
             }
+        };
+        for tr in traits {
             let Some(decls) = self.traits.get(tr) else {
                 continue;
             };
@@ -10519,6 +10762,31 @@ impl Program {
                 Ty::Dyn(intern_str(self.dyn_canon(s, names).as_deref().unwrap_or(s)))
             }
             TySyn::Infer => Ty::Param(HOLE),
+            // Only the trait that declares the member supplies the impl's trait arguments.
+            // An inherited member still follows the ordinary unqualified projection path.
+            TySyn::Assoc(base, name) if name.starts_with(crate::ast_types::IMPL_ASSOC_PREFIX) => {
+                let TySyn::Tuple(parts) = base.as_ref() else { return Err("invalid impl projection".into()) };
+                let Some((self_ty, args)) = parts.split_first() else { return Err("invalid impl projection".into()) };
+                let qualified = &name[crate::ast_types::IMPL_ASSOC_PREFIX.len()..];
+                let Some((tr, member)) = qualified.split_once('#') else { return Err("invalid impl projection".into()) };
+                let trait_name = tr.rsplit("::").next().unwrap_or(tr);
+                if !self.assoc_bounds.contains_key(&(trait_name.to_owned(), member.to_owned())) {
+                    return r(&TySyn::Assoc(Box::new(self_ty.clone()), member.to_owned()));
+                }
+                if self.trait_supers.get(trait_name).into_iter().flatten().any(|parent| {
+                    let parent = crate::traits::trait_name(parent);
+                    self.assoc_bounds_of(parent, member).is_some()
+                }) {
+                    return Err(format!("ambiguous associated type `{member}` in bounds of `Self` (E0221)"));
+                }
+                let bt = r(self_ty)?;
+                let args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
+                if let Some(value) = self.unique_assoc_of_targs(bt, tr, &args, member) {
+                    return Ok(value);
+                }
+                let tuple = r(base)?;
+                Ty::Assoc(intern_assoc(AssocTy { base: tuple, name: format!("{}{qualified}", crate::ast_types::TARGS_PREFIX) }))
+            }
             // (`M::S<u8>` of a module M reads as a generic associated type `#gat:S` of `(M, u8)`: when M is no type,
             // it is the type S<u8> as before)
             TySyn::Assoc(b, n) if n.starts_with(crate::ast_types::GAT_PREFIX) && matches!(&**b, TySyn::Tuple(p) if !p.is_empty() && r(&p[0]).is_err()) => {
@@ -10595,6 +10863,15 @@ impl Program {
                         return Ok(t);
                     }
                 }
+                if matches!(bt, Ty::Dyn(_)) {
+                    if (self.has_param(bt) || args.iter().any(|&arg| self.has_param(arg)))
+                        && let Ok(tup) = r(&TySyn::Tuple(parts.clone()))
+                    {
+                        return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
+                    }
+                    return Err(format!("the trait bound `{}: {tr}<{}>` is not satisfied (E0277)",
+                        self.tn(bt), args.iter().map(|&arg| self.tn(arg)).collect::<Vec<_>>().join(", ")));
+                }
                 // (a parameter bounded by std's SliceIndex, `<I as SliceIndex<[T]>>::Output`: the impls for one index type
                 // differ only in the argument (`usize` indexes any `[T]`), so the projection keeps it for subst)
                 if tr.rsplit("::").next() == Some("SliceIndex") && name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name) == "Output" && self.has_param(bt) && args.len() == 1 {
@@ -10605,7 +10882,7 @@ impl Program {
                 // (and a known type's with an argument that is not: among its several impls of the trait, `impl PA<A> for
                 // W<u8>` beside `impl<Y> PA<W<Y>> for W<u8>`, the argument chooses once it is known, not the first)
                 let trn = tr.rsplit("::").next().unwrap_or(tr);
-                let fallible_conversion = matches!(trn, "TryFrom" | "TryInto") && name == "Error" && args.len() == 1;
+                let fallible_conversion = conversion_error_projection(trn, name) && args.len() == 1;
                 if keep_projection(trn) {
                     let tup = r(&TySyn::Tuple(parts.clone()))?;
                     return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
@@ -15257,22 +15534,23 @@ impl Program {
         Some(codes.clone())
     }
 
+    fn names_region_alias(&self, t: &TySyn, depth: u32) -> bool {
+        depth < 16
+            && match t {
+                TySyn::Named(n) => self.alias_rcodes.contains_key(n),
+                TySyn::App(n, a) => self.alias_rcodes.contains_key(n) || a.iter().any(|x| self.names_region_alias(x, depth + 1)),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self.names_region_alias(i, depth + 1),
+                TySyn::Tuple(ts) | TySyn::FnPtr(ts, _) => ts.iter().any(|x| self.names_region_alias(x, depth + 1)),
+                _ => false,
+            }
+    }
+
     pub fn alias_spliced(&self, ss: &SigSyn) -> Option<RSigSyn> {
         if self.alias_rcodes.is_empty() {
             return None;
         }
-        fn names(p: &Program, t: &TySyn, depth: u32) -> bool {
-            depth < 16
-                && match t {
-                    TySyn::Named(n) => p.alias_rcodes.contains_key(n),
-                    TySyn::App(n, a) => p.alias_rcodes.contains_key(n) || a.iter().any(|x| names(p, x, depth + 1)),
-                    TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(p, i, depth + 1),
-                    TySyn::Tuple(ts) | TySyn::FnPtr(ts, _) => ts.iter().any(|x| names(p, x, depth + 1)),
-                    _ => false,
-                }
-        }
         let tys: Vec<&TySyn> = ss.params.iter().chain([&ss.ret]).collect();
-        if !tys.iter().any(|t| names(self, t, 0)) {
+        if !tys.iter().any(|t| self.names_region_alias(t, 0)) {
             return None;
         }
         let tps: Vec<&str> = ss.generics.iter().map(|g| g.0.as_str()).collect();
@@ -16272,7 +16550,29 @@ impl Program {
             && let crate::lexer::ItemKind::ImplMember(header) = items[item].kind
             && let Some(length) = self.impl_array_length(length, items, header)
         {
-            return self.resolve_g(&TySyn::Array(element.clone(), ArrLen::Lit(length?)), generics);
+            return self.resolve_impl_object_type(&TySyn::Array(element.clone(), ArrLen::Lit(length?)), generics, items, item);
+        }
+        self.resolve_impl_object_type(value, generics, items, item)
+    }
+
+    fn resolve_impl_object_type(&self, value: &TySyn, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
+        if let crate::lexer::ItemKind::ImplMember(header) = items[item].kind
+            && names_impl_object_assoc(value)
+        {
+            return self.resolve_with(value, &|name| {
+                if let Some(member) = name.strip_prefix(crate::ast_types::IMPL_OBJECT_ASSOC) {
+                    let (definition, _) = self.assocs.iter().zip(&self.assoc_items).find(|(def, index)| {
+                        def.name == member && def.ngat == 0 && items[**index as usize].kind == crate::lexer::ItemKind::ImplMember(header)
+                    })?;
+                    if self.trait_supers.get(&definition.trait_name).into_iter().flatten().any(|parent| {
+                        self.assoc_bounds_of(crate::traits::trait_name(parent), member).is_some()
+                    }) {
+                        return None;
+                    }
+                    return Some(definition.value);
+                }
+                generics.iter().position(|g| *g == name).map(|index| Ty::Param(index as u8))
+            });
         }
         self.resolve_g(value, generics)
     }
@@ -17402,6 +17702,12 @@ impl Program {
 
     fn assoc_of_targs_matching(&self, t: Ty, tr: &str, args: &[Ty], name: &str, unique: bool) -> Option<Ty> {
         let tr = tr.rsplit("::").next().unwrap_or(tr);
+        if let Ty::Dyn(text) = t
+            && text.contains('=')
+            && let Some(value) = self.dyn_binding_with_args(t, text, tr, args, name)
+        {
+            return Some(value);
+        }
         if name == "Error" && let Some(error) = self.std_reflexive_try_error(t, tr, args) {
             return Some(error);
         }
@@ -17531,11 +17837,27 @@ impl Program {
     /// The region codes of the associated type just pushed (the k-th of item ii's summary), if its value names a
     /// lifetime (Summary::assoc_regions), with its impl's self type's
     fn note_assoc_regions(&mut self, items: &[SrcItem], sums: &[Summary], ii: usize, k: usize) {
-        let Some((_, codes)) = sums[ii].assoc_regions.iter().find(|x| x.0 as usize == k) else { return };
         let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { return };
+        let Some(codes) = self.assoc_value_region_codes(&sums[ii], k) else { return };
         // (an impl that names no lifetime has no header regions: no self slots)
         let (self_slots, outlives, trait_lts) = sums[h as usize].hdr_regions.as_ref().map(|r| (r.self_slots.clone(), r.outlives.clone(), r.trait_lts.clone())).unwrap_or_default();
-        self.assoc_regions.insert(self.assocs.len() as u32 - 1, (codes.clone(), self_slots, outlives, trait_lts));
+        self.assoc_regions.insert(self.assocs.len() as u32 - 1, (codes.into_owned(), self_slots, outlives, trait_lts));
+    }
+
+    /// Expand the region slots of an alias used as an associated type value.
+    fn assoc_value_region_codes<'a>(&self, sm: &'a Summary, k: usize) -> Option<Cow<'a, [u8]>> {
+        let codes = sm.assoc_regions.iter().find(|(index, _)| *index as usize == k).map(|(_, codes)| codes.as_slice());
+        let assoc = &sm.assocs[k];
+        if !self.alias_rcodes.is_empty() && self.names_region_alias(&assoc.value, 0) {
+            let generics = assoc.generics.iter().map(String::as_str).collect::<Vec<_>>();
+            let (mut consumed, mut expanded) = (0, Vec::new());
+            if self.splice_alias_codes(&assoc.value, codes, &mut consumed, &mut expanded, &generics, false, 0)
+                && codes.is_none_or(|written| consumed == written.len())
+            {
+                return Some(Cow::Owned(expanded));
+            }
+        }
+        codes.map(Cow::Borrowed)
     }
 
     pub fn assoc_of(&self, t: Ty, name: &str) -> Option<Ty> {
@@ -21641,9 +21963,19 @@ fn syn_names(t: &TySyn, n: &str) -> bool {
     }
 }
 
+fn names_impl_object_assoc(t: &TySyn) -> bool {
+    match t {
+        TySyn::Dyn(bounds) => bounds.contains(crate::ast_types::IMPL_OBJECT_ASSOC),
+        TySyn::Assoc(i, _) | TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names_impl_object_assoc(i),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().any(names_impl_object_assoc),
+        _ => false,
+    }
+}
+
 pub(crate) fn syn_has_assoc(t: &TySyn) -> bool {
     match t {
         TySyn::Assoc(..) => true,
+        TySyn::Dyn(bounds) => bounds.contains(crate::ast_types::IMPL_OBJECT_ASSOC),
         TySyn::App(n, a) => n.contains("::") || a.iter().any(syn_has_assoc),
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => syn_has_assoc(i),
         TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(syn_has_assoc),

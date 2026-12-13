@@ -5216,7 +5216,13 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
             }
         }
     }
-    let mut value = tysyn(t, Some(&ow.self_ty))?;
+    let mut value = if let Some(trait_name) = ow.impl_trait.as_deref()
+        && names_self(t, 0)
+    {
+        crate::ast_types::impl_assoc_value(t, ow, trait_name)?
+    } else {
+        tysyn(t, Some(&ow.self_ty))?
+    };
     qualify_callable_output(&mut value, &ow.generics);
     sm.assocs.push(AssocSyn {
         name: n.clone(),
@@ -5737,8 +5743,82 @@ fn unconstrained_impl_type_param<'a>(g: &'a Generics, own: Option<&Path>, self_t
     }
 }
 
+pub const PROJECTED_IMPL_SELF: &str = "__ZustImplSelf";
+
+/// Name a projected self type once the impl's trait arguments determine the projection's input.
+/// `impl<L: Listener> Connected<Incoming<L>> for L::Addr` introduces a type parameter for
+/// `Self` and binds `L: Listener<Addr = SelfType>` so normal impl matching can use the equality.
+#[cold]
+fn projected_impl_self(generics: &Generics, ty: &PTy) -> Option<(Generics, PTy)> {
+    let PTy::Path(base, path) = ty else { return None };
+    let (parameter, owner, member) = match base.as_deref() {
+        None if !path.global => {
+            let [parameter, member] = path.segs.as_slice() else { return None };
+            (parameter, None, member)
+        }
+        Some(PTy::Path(None, base)) if !base.global => {
+            let [parameter] = base.segs.as_slice() else { return None };
+            let mut owner = path.clone();
+            let member = path.segs.last()?;
+            owner.segs.pop();
+            (parameter, Some(owner), member)
+        }
+        _ => return None,
+    };
+    if !parameter.args.is_empty() || parameter.fn_args.is_some() || !member.args.is_empty() || member.fn_args.is_some() {
+        return None;
+    }
+    let index = generics.params.iter().position(|param| matches!(param, GParam::Ty(name, ..) if *name == parameter.name))?;
+    let identifies_parameter = |ty: &PTy| matches!(ty, PTy::Path(None, p) if !p.global
+        && matches!(p.segs.as_slice(), [seg] if seg.name == parameter.name && seg.args.is_empty() && seg.fn_args.is_none()));
+    let mut rewritten = generics.clone();
+    let GParam::Ty(_, bounds, _) = &mut rewritten.params[index] else { return None };
+    let mut owners = std::iter::once(bounds).chain(rewritten.preds.iter_mut().filter_map(|(ty, bounds)| {
+        identifies_parameter(ty).then_some(bounds)
+    })).flatten().filter_map(|bound| match bound {
+        Bound::Trait(false, path) if path.segs.last().is_some_and(|seg| seg.fn_args.is_none())
+            && owner.as_ref().is_none_or(|owner| path.global == owner.global
+                && path.segs.iter().map(|seg| &seg.text).eq(owner.segs.iter().map(|seg| &seg.text))) => Some(path),
+        _ => None,
+    });
+    let binding = owners.next()?.segs.last_mut()?;
+    if owners.next().is_some() || binding.args.iter().any(|arg| matches!(arg, crate::parse::GArg::Bind(name, _) if *name == member.name)) {
+        return None;
+    }
+    let mut fresh = PROJECTED_IMPL_SELF.to_string();
+    while generics.params.iter().any(|p| matches!(p, GParam::Ty(n, ..) | GParam::Const(n, ..) if n == &fresh)) {
+        fresh.push('_');
+    }
+    let new_self = PTy::Path(None, Path {
+        global: false,
+        call_origin: None,
+        pos: path.pos,
+        segs: vec![crate::parse::Seg { name: fresh.clone(), text: fresh.clone(), args: vec![], fn_args: None }],
+    });
+    let text = binding.text.trim_end();
+    binding.text = match text.strip_suffix('>') {
+        Some(prefix) => format!("{prefix}, {} = {fresh}>", member.name),
+        None if binding.args.is_empty() => format!("{text}<{} = {fresh}>", member.name),
+        None => return None,
+    };
+    binding.args.push(crate::parse::GArg::Bind(member.name.clone(), new_self.clone()));
+    let written_self = ty_compact(ty);
+    for (subject, _) in &mut rewritten.preds {
+        if ty_compact(subject) == written_self {
+            *subject = new_self.clone();
+        }
+    }
+    rewritten.params.push(GParam::Ty(fresh, vec![], None));
+    Some((rewritten, new_self))
+}
+
 /// [`summarize`] of an impl: inherent or of a trait, with the checks its header needs (E0207, coherence's inputs)
 fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy) -> R<()> {
+    if tr.is_some() && (matches!(self_ty, PTy::Path(Some(_), _)) || matches!(self_ty, PTy::Path(None, path) if path.segs.len() == 2))
+        && let Some((generics, self_ty)) = projected_impl_self(g, self_ty)
+    {
+        return summarize_impl(sm, &generics, tr, &self_ty);
+    }
     sm.hdr_regions = crate::regions::hdr_regions(g, Some(self_ty));
     // (the lifetimes the trait path writes as its arguments, as codes of the header's)
     if let (Some(r), Some((_, p))) = (sm.hdr_regions.as_mut(), tr.as_ref()) {

@@ -192,6 +192,14 @@ impl Span {
     pub fn located_at(&self, other: Span) -> Span { other }
     pub fn resolved_at(&self, _: Span) -> Span { *self }
 
+    pub fn start(&self) -> Span {
+        Span { end: self.start, ..*self }
+    }
+
+    pub fn end(&self) -> Span {
+        Span { start: self.end, ..*self }
+    }
+
     pub fn source_text(&self) -> Option<String> {
         let source = SOURCE.lock().unwrap();
         if self.request == 0 || self.request != source.request {
@@ -220,6 +228,17 @@ impl TokenTree {
             Self::Ident(value) => value.set_span(span),
             Self::Punct(value) => value.set_span(span),
             Self::Literal(value) => value.set_span(span),
+        }
+    }
+}
+
+impl std::fmt::Display for TokenTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Group(value) => std::fmt::Display::fmt(value, f),
+            Self::Ident(value) => std::fmt::Display::fmt(value, f),
+            Self::Punct(value) => std::fmt::Display::fmt(value, f),
+            Self::Literal(value) => std::fmt::Display::fmt(value, f),
         }
     }
 }
@@ -347,6 +366,24 @@ impl Punct {
     pub fn spacing(&self) -> Spacing { self.1 }
     pub fn span(&self) -> Span { self.2 }
     pub fn set_span(&mut self, span: Span) { self.2 = span; }
+}
+
+impl PartialEq<char> for Punct {
+    fn eq(&self, other: &char) -> bool {
+        self.as_char() == *other
+    }
+}
+
+impl PartialEq<Punct> for char {
+    fn eq(&self, other: &Punct) -> bool {
+        *self == other.as_char()
+    }
+}
+
+impl std::fmt::Display for Punct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
 }
 
 #[derive(Clone, Debug)]

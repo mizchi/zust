@@ -511,6 +511,8 @@ use proc_macro::{token_stream, Delimiter, Group, Ident, Literal, Punct, Spacing,
 pub fn source(input: TokenStream) -> TokenStream {
     let mut token = input.into_iter().next().unwrap();
     let span = token.span();
+    assert_eq!(span.start().source_text().unwrap(), "");
+    assert_eq!(span.end().source_text().unwrap(), "");
     token.set_span(Span::mixed_site().located_at(span));
     let text = token.span().source_text().unwrap();
     TokenTree::from(Literal::string(&text)).into()
@@ -543,6 +545,13 @@ pub fn constant(input: TokenStream) -> TokenStream {
     let span = Span::call_site();
     assert_eq!(Ident::new("base", span).to_string(), "base");
     let mut plus = Punct::new('+', Spacing::Alone);
+    assert!(plus == '+');
+    assert!('+' == plus);
+    assert!(plus != '-');
+    assert_eq!(TokenTree::from(plus.clone()).to_string(), "+");
+    assert_eq!(TokenTree::from(Ident::new("base", span)).to_string(), "base");
+    let group = "(value)".parse::<TokenStream>().unwrap().into_iter().next().unwrap();
+    assert_eq!(group.to_string(), "(value)");
     plus.set_span(span);
     let mut tokens = TokenStream::new();
     tokens.extend([

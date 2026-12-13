@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io::Read;
 
 fn show(deque: &VecDeque<i32>) {
     let (front, back) = deque.as_slices();
@@ -33,4 +34,10 @@ fn main() {
     units.push_front(());
     let (front, back) = units.as_slices();
     println!("units {}", front.len() + back.len());
+
+    let mut chunks = VecDeque::new();
+    chunks.push_back(vec![1u8, 2, 3]);
+    let mut buffer = [0u8; 4];
+    assert_eq!((&chunks[0][1..]).read(&mut buffer[2..]).unwrap(), 2);
+    assert_eq!(buffer, [0, 0, 2, 3]);
 }

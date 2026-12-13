@@ -17,7 +17,35 @@ fn h<S2, T: std::fmt::Debug>(s: S2) -> String where for<'a> &'a S2: Sized, S2: C
 struct C2;
 impl<'a> Convert<u16> for &'a C2 { type Item = u8; fn conv(&self) -> u16 { 301 } }
 fn h2<S2, T: std::fmt::Debug>(s: S2) -> String where for<'a> &'a S2: Convert<T, Item = u8> { format!("{:?}", (&s).conv()) }
+trait Listener {
+    type Addr: Clone;
+    fn address(&self) -> &Self::Addr;
+}
+struct Incoming<L>(L);
+trait Connected<T> { fn connect_info(stream: T) -> Self; }
+impl<L> Connected<Incoming<L>> for L::Addr where L: Listener {
+    fn connect_info(stream: Incoming<L>) -> Self { stream.0.address().clone() }
+}
+trait Qualified<T> { fn connect(stream: T) -> Self; }
+impl<L: Listener> Qualified<Incoming<L>> for <L as Listener>::Addr {
+    fn connect(stream: Incoming<L>) -> Self { stream.0.address().clone() }
+}
+struct Local(u16);
+impl Listener for Local {
+    type Addr = u16;
+    fn address(&self) -> &u16 { &self.0 }
+}
+struct Remote(String);
+impl Listener for Remote {
+    type Addr = String;
+    fn address(&self) -> &String { &self.0 }
+}
+fn require_connected<T, C: Connected<T>>(stream: T) -> C { C::connect_info(stream) }
 fn main() {
+    let local: u16 = require_connected(Incoming(Local(42)));
+    let remote: String = Qualified::connect(Incoming(Remote(String::from("local"))));
+    assert_eq!(local, 42);
+    assert_eq!(remote, "local");
     println!("{} {} {}", take([1, 2]), take(vec![3, 4]), first([1, 2, 3]));
     println!("{}", g(R(9u8)));
     println!("{}", h(C));

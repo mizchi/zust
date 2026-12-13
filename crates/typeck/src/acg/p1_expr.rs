@@ -6934,13 +6934,35 @@ impl Cx<'_> {
         let ps: Vec<Ty> = ds.params[1..].iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
         let ret = self.prog.partial_subst(ds.ret, &sol);
         // (`Self::Out` of `dyn Tr<Out = u32>`: the type bound in the dyn type, also inside another, `Option<Self::Item>`)
-        fn bound_in(p: &crate::program::Program, binds: &[(String, Ty)], t: Ty, depth: u32) -> Ty {
+        fn bound_in(p: &crate::program::Program, object: &str, binds: &[(String, Ty)], t: Ty, depth: u32) -> Ty {
+            let inner = |ty| bound_in(p, object, binds, ty, depth + 1);
             match t {
                 Ty::Assoc(a) if a.base == Ty::Param(0) => binds.iter().find(|b| b.0 == a.name).map(|b| b.1).unwrap_or(t),
                 _ if depth > 8 || binds.is_empty() => t,
-                Ty::Ref(m, i) => Ty::Ref(m, intern(bound_in(p, binds, *i, depth + 1))),
+                Ty::Ref(m, i) => Ty::Ref(m, intern(inner(*i))),
+                Ty::Ptr(m, i) => Ty::Ptr(m, intern(inner(*i))),
+                Ty::Box(i) => Ty::Box(intern(inner(*i))),
+                Ty::Slice(i) => Ty::Slice(intern(inner(*i))),
+                Ty::Array(i, n) => Ty::Array(intern(inner(*i)), n),
+                Ty::Dyn(text) if text.contains("Self") && text.contains("::") => {
+                    // Keep the source's aliases and lifetime arguments in the returned object.
+                    let written = super::dyn_type_arguments(crate::types::dyn_autos(object).0)
+                        .map(|(_, args)| args).unwrap_or_default();
+                    let resolved = crate::ast_types::rewrite_object_self_projections(text, |member| {
+                        let (_, ty) = binds.iter().find(|(name, _)| name == member)?;
+                        let source = written.iter().filter_map(|arg| arg.split_once('='))
+                            .find_map(|(name, value)| (name.trim() == member).then(|| value.trim().to_string()))
+                            .or_else(|| p.dyn_src(*ty, ""))?;
+                        // A lifetime from the receiver must stay free of a binder in the result.
+                        (!text.contains("for <") || !source.contains('\'')).then_some(source)
+                    });
+                    resolved.as_deref().and_then(crate::parse::norm_tokens).map_or(t, |text| {
+                        let text = if same_object_tokens(&text, object) { object } else { &text };
+                        Ty::Dyn(crate::types::intern_str(text))
+                    })
+                }
                 Ty::Struct(sid) if p.structs[sid as usize].base.is_some() => {
-                    let args: Vec<Ty> = p.structs[sid as usize].args.iter().map(|&a| bound_in(p, binds, a, depth + 1)).collect();
+                    let args: Vec<Ty> = p.structs[sid as usize].args.iter().map(|&a| inner(a)).collect();
                     if args == p.structs[sid as usize].args {
                         return t;
                     }
@@ -6949,7 +6971,23 @@ impl Cx<'_> {
                 t => t,
             }
         }
-        let bound = |t: Ty| bound_in(self.prog, &binds, t, 0);
+        // The two closing angle brackets in `Assoc = Alias<T>>` can be
+        // adjacent in the receiver and separated after replacing `Self::Assoc`.
+        fn same_object_tokens(left: &str, right: &str) -> bool {
+            if left == right {
+                return true;
+            }
+            // A braced const argument can contain a shift operator.
+            if left.contains('{') || right.contains('{') {
+                return false;
+            }
+            let (Ok(left), Ok(right)) = (crate::parse::tokenize(left), crate::parse::tokenize(right)) else { return false };
+            left.len() == right.len() && left.iter().zip(&right).enumerate().all(|(i, (a, b))| {
+                a.text == b.text && a.kind == b.kind && a.is_raw() == b.is_raw()
+                    && (a.joint == b.joint || a.text == ">" && left.get(i + 1).is_some_and(|next| next.text == ">"))
+            })
+        }
+        let bound = |t: Ty| bound_in(self.prog, tr_full, &binds, t, 0);
         let ps: Vec<Ty> = ps.into_iter().map(bound).collect();
         let ret = bound(ret);
         if ps.iter().chain([&ret]).any(|&t| self.prog.has_param(t)) {

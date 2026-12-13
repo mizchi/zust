@@ -9539,7 +9539,7 @@ impl Cx<'_> {
             // (impls of the trait with other arguments for the same type (`impl Conv<u64> for u8` and `impl Conv<bool>
             // for u8`): the one whose method has the trait's signature under the trait's arguments the call has (Self,
             // then the trait's own: `T = bool`), as the solver selects the impl whose head matches the goal)
-                let imp = imp.map(|imp| {
+            let imp = imp.map(|imp| {
                 let Some(group) = self.prog.overloads.get(self.prog.names[imp as usize].split('#').next().unwrap_or("")) else { return imp };
                 let want_ret = self.prog.subst(sig.ret, &args);
                 let want_params: Vec<Ty> = sig.params.iter().map(|&t| self.prog.subst(t, &args)).collect();
@@ -9548,8 +9548,9 @@ impl Cx<'_> {
                 }
                 let fit: Vec<u32> = group.iter().copied().filter(|&c| {
                     let cs = &self.prog.sigs[c as usize];
-                    // (an impl for the call's Self itself: `impl Conv<u8> for W<u16>` is not one for `W<u8>`)
+                    // A return type alone cannot distinguish two impls with different trait arguments.
                     !cs.is_generic() && cs.self_ty == args.first().copied() && cs.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim()) == tr0 && cs.ret == want_ret && cs.params.len() == want_params.len()
+                        && !self.impl_targs_differ(c, &args)
                         && cs.params.iter().zip(&want_params).skip(1).all(|(a, b)| a == b)
                 }).collect();
                 if fit.len() == 1 { fit[0] } else { imp }
@@ -15711,20 +15712,23 @@ impl Cx<'_> {
                 .is_some_and(|slots| slots.iter().all(|r| *r == regionck::STATIC || named.contains(r)))
     }
 
-    /// A concrete result whose written references are all independent of local loans.
+    /// A result whose written references are all independent of local loans.
     pub(crate) fn static_result(&self, sig: &crate::program::FnSig) -> bool {
         let Some(regions) = &sig.regions else { return false };
         let Some(slots) = regions.slots.get(sig.params.len()) else { return false };
         let default_object = slots.contains(&crate::types::R_DYN_DEFAULT);
         if !slots.contains(&crate::types::R_STATIC) && !default_object
-            || sig.ret_from & crate::types::OPAQUE_FROM != 0 || self.prog.has_param(sig.ret)
+            || sig.ret_from & crate::types::OPAQUE_FROM != 0
             || default_object && (slots.contains(&crate::types::R_DYN_ARGS) || !self.has_plain_object_defaults(sig.ret, 0))
         {
             return false;
         }
         let mut state = regionck::RgSt::default();
         let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
-        state.instantiate(self.prog, sig.ret, Some(slots), &named, &[], &mut regionck::RgSt::var)
+        // Unknown type arguments can carry borrows. Arguments mentioned only
+        // inside a dyn trait reference do not occupy regions of the object.
+        let type_args = if self.prog.has_param(sig.ret) { vec![None; sig.generics.len()] } else { Vec::new() };
+        state.instantiate(self.prog, sig.ret, Some(slots), &named, &type_args, &mut regionck::RgSt::var)
             .is_some_and(|result| !result.is_empty() && result.iter().all(|&region| region == regionck::STATIC))
     }
 
