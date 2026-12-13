@@ -5936,6 +5936,9 @@ impl Cx<'_> {
                         Ty::Array(e, _) => return Some(*e),
                         Ty::Ref(_, Ty::Slice(e)) => return Some(**e),
                         Ty::Ref(_, i) => t = *i,
+                        Ty::Struct(sid) if self.std_struct_name(sid) == "VecDeque" => {
+                            return self.prog.structs[sid as usize].args.first().copied();
+                        }
                         // (a type's own `Index`: what its `index` returns a reference to, so a field read through its
                         // `Deref` is found (`v[0].f` with `Output = MyPtr<Foo>`))
                         // (of the program's own types: the prelude's (`Vec`) are read where they are lowered)
