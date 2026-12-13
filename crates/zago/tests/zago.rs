@@ -546,6 +546,10 @@ pub fn constant(input: TokenStream) -> TokenStream {
     assert!(plus == '+');
     assert!('+' == plus);
     assert!(plus != '-');
+    assert_eq!(TokenTree::from(plus.clone()).to_string(), "+");
+    assert_eq!(TokenTree::from(Ident::new("base", span)).to_string(), "base");
+    let group = "(value)".parse::<TokenStream>().unwrap().into_iter().next().unwrap();
+    assert_eq!(group.to_string(), "(value)");
     plus.set_span(span);
     let mut tokens = TokenStream::new();
     tokens.extend([

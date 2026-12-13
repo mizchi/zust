@@ -224,6 +224,17 @@ impl TokenTree {
     }
 }
 
+impl std::fmt::Display for TokenTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Group(value) => std::fmt::Display::fmt(value, f),
+            Self::Ident(value) => std::fmt::Display::fmt(value, f),
+            Self::Punct(value) => std::fmt::Display::fmt(value, f),
+            Self::Literal(value) => std::fmt::Display::fmt(value, f),
+        }
+    }
+}
+
 impl From<Group> for TokenTree {
     fn from(group: Group) -> Self { Self::Group(group) }
 }
@@ -358,6 +369,12 @@ impl PartialEq<char> for Punct {
 impl PartialEq<Punct> for char {
     fn eq(&self, other: &Punct) -> bool {
         *self == other.as_char()
+    }
+}
+
+impl std::fmt::Display for Punct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
     }
 }
 
