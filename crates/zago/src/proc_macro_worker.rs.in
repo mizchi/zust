@@ -349,6 +349,18 @@ impl Punct {
     pub fn set_span(&mut self, span: Span) { self.2 = span; }
 }
 
+impl PartialEq<char> for Punct {
+    fn eq(&self, other: &char) -> bool {
+        self.as_char() == *other
+    }
+}
+
+impl PartialEq<Punct> for char {
+    fn eq(&self, other: &Punct) -> bool {
+        *self == other.as_char()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Group(pub(crate) Delimiter, pub(crate) TokenStream, Span, bool);
 

@@ -543,6 +543,9 @@ pub fn constant(input: TokenStream) -> TokenStream {
     let span = Span::call_site();
     assert_eq!(Ident::new("base", span).to_string(), "base");
     let mut plus = Punct::new('+', Spacing::Alone);
+    assert!(plus == '+');
+    assert!('+' == plus);
+    assert!(plus != '-');
     plus.set_span(span);
     let mut tokens = TokenStream::new();
     tokens.extend([
