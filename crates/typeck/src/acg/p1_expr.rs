@@ -9455,6 +9455,26 @@ impl Cx<'_> {
             return self.lower_borrow(lowered, c, expected);
         }
         if let Some(e) = self.prim_method_call(c) {
+            // The written scalar type supplies the argument of a by-value byte conversion.
+            if let (Expr::Path(None, path), Expr::MethodCall(_, method, ..)) = (&**func, &e)
+                && matches!(method.as_str(), "to_le_bytes" | "to_be_bytes" | "to_ne_bytes")
+                && let [owner, member] = path.segs.as_slice()
+                && let Some(ty) = if owner.name == "Self" { self.env.self_ty } else { Ty::prim(&owner.name) }
+                && (ty.is_int() || ty.is_float())
+            {
+                if !member.args.is_empty() {
+                    return err(path.pos, "byte conversion takes no generic arguments (E0107)");
+                }
+                let [arg] = cargs.as_slice() else {
+                    return err(path.pos, format!("expected 1 argument, found {} (E0061)", cargs.len()));
+                };
+                let (value, actual) = self.expr_with_fixed_type(arg, ty)?;
+                self.same(expr_start(arg), actual, ty)?;
+                return Ok(match value {
+                    Some(value) => self.scalar_to_bytes(value, ty, method == "to_be_bytes"),
+                    None => (None, Ty::Never),
+                });
+            }
             let e = self.keep_expr(e);
             // (`crate::a::M::m(&x)`: the trait the path names, which a trait in scope must not replace)
             if let (Expr::Path(None, p), Expr::MethodCall(..)) = (&**func, e) {

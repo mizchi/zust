@@ -1,5 +1,4 @@
 use super::*;
-use crate::acg::clif::MemFlagsData;
 use crate::parse::GArg;
 
 
@@ -2627,17 +2626,7 @@ impl Cx<'_> {
                 let c = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, a, 0x80);
                 ins_bool(self, c)
             }
-            // (x86-64 is little-endian: writing as is gives le / ne; be reverses the bytes first)
-            "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => {
-                let n = t.bits() / 8;
-                let at = Ty::Array(intern(Ty::U8), n);
-                let out = self.temp(at);
-                let v = if name == "to_be_bytes" && n > 1 { self.b.ins().bswap(a) } else { a };
-                let mut fl = MemFlagsData::new();
-                fl.set_notrap();
-                self.b.ins().store(fl, v, out, 0);
-                (Some(out), at)
-            }
+            "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => self.scalar_to_bytes(a, t, name == "to_be_bytes"),
             "is_ascii_whitespace" => {
                 let mut acc = self.b.ins().iconst(types::I8, 0);
                 for ch in [b' ', b'\t', b'\n', 0x0c, b'\r'] {
