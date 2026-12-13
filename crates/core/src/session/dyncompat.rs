@@ -3,7 +3,7 @@
 //! - it requires `Self: Sized` (a supertrait `Sized`, or one of std's that does: `Clone`, `Copy`, `Default`, ..), or a
 //!   supertrait of its own that is not dyn compatible;
 //! - a supertrait names `Self` in its arguments (`trait Baz: Bar<Self>`), as `PartialEq` / `Eq` / `PartialOrd` / `Ord`
-//!   do by default, or a where clause does (`where u32: Q<Self>`);
+//!   do by default (not `PartialEq<Foo>`), or a where clause does (`where u32: Q<Self>`);
 //! - it has an associated const, a generic associated type, or an associated type whose bounds name `Self`;
 //! - it has a method (not exempted by `where Self: Sized`) without a receiver, with type or const parameters, with
 //!   `Self` in a parameter or the result, or that is `async` / returns `impl Trait`.
@@ -67,7 +67,9 @@ fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], si
     for b in supers {
         let Bound::Trait(_, p) = b else { continue };
         let n = last(p);
-        if STD_INCOMPATIBLE.contains(&n) || path_names_self(p) {
+        // (std's comparison traits name `Self` only by default: `PartialEq<Foo>` is dyn compatible, traits/issue-26339.rs)
+        let rhs = matches!(n, "PartialEq" | "PartialOrd") && p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(_))));
+        if STD_INCOMPATIBLE.contains(&n) && !rhs || path_names_self(p) {
             return (true, named);
         }
         named.push(n.to_string());

@@ -2294,7 +2294,18 @@ impl Cx<'_> {
                     // Preserve the RHS of a heterogeneous numeric comparison for its temporary.
                     if let Some(args) = self.macro_args_of(g) {
                         let inferred = |i: usize| args.get(i).and_then(|e| self.lets.get(&(*e as *const Expr as usize))).copied();
-                        if let (Some(lhs), Some(rhs), Expr::Block(_, _, blk)) = (inferred(0), inferred(1), e) {
+                        let (i0, i1) = (inferred(0), inferred(1));
+                        if let (Some(lhs), Some(rhs), Expr::Block(_, _, blk)) = (i0, i1, e)
+                            && matches!(lhs, Ty::Dyn(_)) != matches!(rhs, Ty::Dyn(_))
+                        {
+                            // (an object against a value of another type, `assert_eq!(*f, 1)` of an `f: &dyn Foo` with
+                            // `trait Foo: PartialEq<i32>`: the other side keeps its own type, as `==` takes it. The
+                            // object's is its place's, which the code generator reads itself)
+                            let l = if num_lit(a) && !num_lit(b) { 1 } else { 0 };
+                            let (at, t) = if matches!(lhs, Ty::Dyn(_)) { (1 - l, rhs) } else { (l, lhs) };
+                            self.lets.insert(crate::ast_infer::stmt_key(&blk.stmts[at]), Ty::Ref(false, intern(t)));
+                        }
+                        if let (Some(lhs), Some(rhs), Expr::Block(_, _, blk)) = (i0, i1, e) {
                             if (rhs.is_int() || rhs.is_float()) && self.prog.numeric_eq_rhs(lhs, rhs.is_float()) == Some(rhs) {
                                 let r = if num_lit(a) && !num_lit(b) { 0 } else { 1 };
                                 self.lets.insert(crate::ast_infer::stmt_key(&blk.stmts[r]), Ty::Ref(false, intern(rhs)));

@@ -4143,6 +4143,10 @@ impl Session {
         // impl's parameters as placeholders whose bounds are all the impl assumes (`impl<T> Complete for T` with `trait
         // Complete: Partial` and `trait Partial: Copy` needs `T: Copy`))
         if !prog.tdb.user.is_empty() {
+            // (the program's trait declarations, for the supertraits written with arguments below: a scan of all the
+            // items for each impl and supertrait is dear in a program of many impls)
+            let trait_decls: Vec<(usize, &str)> = sums.iter().enumerate().take(user.min(items.len()))
+                .filter_map(|(ti, ts)| ts.trait_decl.as_deref().map(|d| (ti, d))).collect();
             for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
                 let (Some(tr), Some(st)) = (sm.impl_trait.as_deref(), sm.impl_self_ty.as_ref()) else { continue };
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
@@ -4259,31 +4263,99 @@ impl Session {
                     }
                     // (a supertrait written with arguments, `trait UInt: From<u8>`: the recorded name has lost them,
                     // and `u16: From` of any argument is not the goal (the prelude's `From` holds only String's impls))
-                    let with_args = sums.iter().enumerate().take(user.min(items.len())).find_map(|(ti, ts)| {
-                        if !ts.trait_decl.as_deref().is_some_and(|d| d == tr || supers.iter().any(|x| x == d)) {
-                            return None;
-                        }
+                    let with_args: Vec<(String, bool)> = trait_decls.iter().filter(|&&(_, d)| d == tr || supers.iter().any(|x| x == d)).flat_map(|&(ti, decl)| {
+                        let mut found = vec![];
+                        let params = prog.trait_parameters(decl);
                         let h = blank_comments(src.get(items[ti].start..items[ti].end).unwrap_or(""));
-                        let h = h.split('{').next().unwrap_or("");
-                        let i = h.find(&format!("{sup}<"))? + sup.len() + 1;
-                        let mut depth = 1;
-                        let end = h[i..].char_indices().find(|&(_, c)| {
-                            depth += match c { '<' => 1, '>' => -1, _ => 0 };
-                            depth == 0
-                        })?.0;
-                        Some(h[i..i + end].trim().to_string())
-                    });
-                    if let Some(args) = with_args {
-                        // (of a type of the program's own, with no impl of that trait at all for any argument, the
-                        // obligation fails whatever the argument (`impl UInt for X` with no `impl From<..> for X`); one
-                        // with an impl of another argument is not told apart. A primitive's, `u16: From<u8>`, is std's)
+                        // (the bounds on `Self` alone: `trait A<T: From<u8>>: From<u16>` writes `From<u16>`, and
+                        // `T: From<u8>` is the parameter's)
+                        let h = header_self_bounds(h.split('{').next().unwrap_or(""));
+                        let h = h.as_str();
+                        let open = format!("{sup}<");
+                        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                        // (the depth of `<` at a place: one nested in another bound's arguments, `PartialEq<u16>` in
+                        // `PartialEq<Box<dyn PartialEq<u16>>>`, is not a supertrait. An `->` closes nothing)
+                        let nested = |at: usize| {
+                            let b = h.as_bytes();
+                            (0..at).fold(0i32, |d, k| match b[k] {
+                                b'<' => d + 1,
+                                b'>' if k == 0 || b[k - 1] != b'-' => d - 1,
+                                _ => d,
+                            }) != 0
+                        };
+                        for (at, _) in h.match_indices(&open) {
+                            if word(h[..at].chars().next_back()) || nested(at) {
+                                continue;
+                            }
+                            let i = at + open.len();
+                            let mut depth = 1;
+                            let Some((end, _)) = h[i..].char_indices().find(|&(_, c)| {
+                                depth += match c { '<' => 1, '>' => -1, _ => 0 };
+                                depth == 0
+                            }) else { continue };
+                            let args = h[i..i + end].trim();
+                            let generic = args.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| params.iter().any(|p| p == w));
+                            found.push((args.to_string(), generic));
+                        }
+                        found
+                    }).collect();
+                    if !with_args.is_empty() {
+                        // (of a type of the program's own, each argument the supertrait is written with: `trait A:
+                        // PartialEq<Foo> + PartialEq<Bar>` needs both impls, and the bare name would be the default's,
+                        // `PartialEq<Self>`. Where the argument is not a type the check can name (a parameter of the
+                        // trait's), the obligation fails only with no impl of that trait at all for any argument
+                        // (`impl UInt for X` with no `impl From<..> for X`). A primitive's, `u16: From<u8>`, is std's)
                         let own = match t {
                             Ty::Struct(sid) => prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&si| (si as usize) < user),
                             _ => false,
                         };
-                        if own && args != "Self" && prog.tdb.holds_rigid(&prog, t, sup) == crate::traits::Ans::No {
-                            let n = crate::traits::display_ty(&prog, t);
-                            return Err(format!("{}:1: {} (E0277)", items[ii].line, crate::traits::not_held(&n, &format!("{sup}<{args}>"))));
+                        for (args, generic) in with_args.iter().filter(|a| own && a.0 != "Self") {
+                            let goal = format!("{sup}<{args}>");
+                            let mut full = if *generic { crate::traits::Ans::Overflow } else { prog.tdb.holds_rigid(&prog, t, &goal) };
+                            // (std's comparison and operator traits have no impls of its own for a type of the
+                            // program's: the program's impls of that trait for it, told apart by their arguments. The
+                            // solver answers `X: From<u8>` by any impl of From for X; std's own, `From<X> for X`, aside)
+                            const OPERATORS: &[&str] = &["PartialEq", "PartialOrd", "From", "Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor", "Shl", "Shr",
+                                "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"];
+                            if (full == crate::traits::Ans::Overflow || sup == "From" && full == crate::traits::Ans::Yes) && !*generic && OPERATORS.contains(&sup.as_str())
+                                && let [pr] = crate::traits::preds_of(&prog, t, &[goal.as_str()], &[]).as_slice()
+                                && let Some(want) = pr.args.as_deref()
+                                && want != [t]
+                                && let Ty::Struct(sid) = t
+                            {
+                                let base = prog.base_of(sid);
+                                let fits = sums.iter().take(user.min(items.len())).any(|ism| {
+                                    let ign: Vec<&str> = ism.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                                    ism.impl_trait.as_deref().is_some_and(|x| x.split('<').next().unwrap_or(x).trim() == sup)
+                                        && ism.impl_self_ty.as_ref().is_some_and(|ist| matches!(prog.resolve_g(ist, &ign), Ok(Ty::Struct(x)) if prog.base_of(x) == base))
+                                        && (!ign.is_empty() || ism.impl_trait_args.len() != want.len()
+                                            || ism.impl_trait_args.iter().zip(want).all(|(a, &w)| prog.resolve_g(a, &[]).ok().is_none_or(|a| a == w)))
+                                });
+                                if !fits {
+                                    full = crate::traits::Ans::No;
+                                }
+                            }
+                            let held = match full {
+                                crate::traits::Ans::Overflow => {
+                                    let base = match t { Ty::Struct(sid) => prog.base_of(sid), _ => u32::MAX };
+                                    // (std's operator and comparison traits' impls are not among prog.impls: the impls' own
+                                    // summaries)
+                                    let any = prog.impls.iter().any(|(s, x)| *s == base && x.split('<').next().unwrap_or(x).trim() == sup)
+                                        || sums.iter().take(user.min(items.len())).any(|ism| {
+                                            ism.impl_trait.as_deref().is_some_and(|x| x.split('<').next().unwrap_or(x).trim() == sup)
+                                                && ism.impl_self_ty.as_ref().is_some_and(|ist| {
+                                                    let ign: Vec<&str> = ism.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                                                    matches!(prog.resolve_g(ist, &ign), Ok(Ty::Struct(x)) if prog.base_of(x) == base)
+                                                })
+                                        });
+                                    if any { crate::traits::Ans::Overflow } else { prog.tdb.holds_rigid(&prog, t, sup) }
+                                }
+                                held => held,
+                            };
+                            if held == crate::traits::Ans::No {
+                                let n = crate::traits::display_ty(&prog, t);
+                                return Err(format!("{}:1: {} (E0277)", items[ii].line, crate::traits::not_held(&n, &goal)));
+                            }
                         }
                         continue;
                     }
@@ -21098,6 +21170,92 @@ fn gat_projection_under_binder(subj: &str) -> Option<(Vec<String>, String, Optio
     let args = args.strip_suffix('>')?;
     let lts: Vec<String> = args.split(',').map(|a| a.trim().to_string()).filter(|a| a.starts_with('\'')).collect();
     Some((binder, p, tr, g.trim().to_string(), lts))
+}
+
+/// The bounds a trait's header puts on `Self`: its supertrait list and the predicates of its where clause on `Self`,
+/// joined by `+` (`trait A<T: From<u8>>: From<u16> where Self: Into<u32>, T: Copy`: `From<u16> + Into<u32>`). The
+/// bounds of the trait's parameters are not among them
+fn header_self_bounds(head: &str) -> String {
+    let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+    let word = |s: &str, w: &str| s.match_indices(w).find(|(i, _)| ok(s[..*i].chars().next_back()) && ok(s[i + w.len()..].chars().next())).map(|(i, _)| i);
+    // (the keyword outside the strings of the attributes before it, `#[doc = "trait A"] trait A: From<u8>`)
+    let b = head.as_bytes();
+    let (mut i, mut t) = (0, None);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b't' if head[i..].starts_with("trait") && ok(head[..i].chars().next_back()) && ok(head[i + 5..].chars().next()) => {
+                t = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(t) = t else { return String::new() };
+    let rest = head[t + 5..].trim_start();
+    // (a raw name, `trait r#A`, is the name A)
+    let rest = rest.strip_prefix("r#").unwrap_or(rest);
+    let rest = rest[rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len())..].trim_start();
+    // (past the trait's generics, `<T: From<u8>, F: Fn() -> u8>`: the `>` of `->` closes nothing, nor one of a
+    // character literal, `<const C: char = '>'>`, where a lifetime's `'a` is not a literal)
+    let rest = match rest.strip_prefix('<') {
+        Some(_) => {
+            let mut depth = 0i32;
+            let mut end = None;
+            let mut cs = rest.char_indices().peekable();
+            let mut prev = ' ';
+            while let Some((i, c)) = cs.next() {
+                match c {
+                    '>' if prev == '-' => {}
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    '\'' => {
+                        let mut look = rest[i + 1..].chars();
+                        match (look.next(), look.next()) {
+                            (Some('\\'), _) => {
+                                cs.next();
+                                cs.next();
+                                while cs.next_if(|&(_, x)| x != '\'').is_some() {}
+                                cs.next();
+                            }
+                            (Some(_), Some('\'')) => {
+                                cs.next();
+                                cs.next();
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                prev = c;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            rest[end.map_or(rest.len(), |e| e + 1)..].trim_start()
+        }
+        None => rest,
+    };
+    let mut out = String::new();
+    if let Some(list) = rest.strip_prefix(':') {
+        out.push_str(&list[..word(list, "where").unwrap_or(list.len())]);
+    }
+    for (subj, bounds) in where_preds(rest).unwrap_or_default() {
+        if subj.trim() == "Self" {
+            for b in bounds {
+                out.push_str(" + ");
+                out.push_str(&b);
+            }
+        }
+    }
+    out
 }
 
 fn where_preds(head: &str) -> Option<Vec<(String, Vec<String>)>> {

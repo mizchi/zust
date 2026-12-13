@@ -1929,6 +1929,10 @@ impl Cx<'_> {
             while let Ty::Ref(_, i) = t {
                 t = *i;
             }
+            // (an object's, `b.partial_cmp(&Foo)` of a `b: &dyn B` with `trait B: PartialOrd<Foo>`: through its table)
+            if let Ty::Dyn(_) = t {
+                return Ok(None);
+            }
             if let Ty::Struct(sid) = t {
                 if self.prog.self_method(sid, &name).is_some() {
                     return Ok(None);
