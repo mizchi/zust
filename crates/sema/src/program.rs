@@ -5017,8 +5017,14 @@ impl Program {
                         });
                         let k = p.overloads.entry(name.clone()).or_insert_with(|| vec![prev]);
                         k.push(p.names.len() as u32);
+                        // (the group's earlier fns once it is one, then each new one: not the whole group at every
+                        // fn, which made a group of many impls, as `fmt` or `new` of many types, a cost of its size squared)
                         if p.self_ty_groups.contains(name.as_str()) {
-                            p.self_ty_group_fns.extend(k.iter().copied());
+                            if p.self_ty_group_fns.contains(&k[0]) {
+                                p.self_ty_group_fns.insert(p.names.len() as u32);
+                            } else {
+                                p.self_ty_group_fns.extend(k.iter().copied());
+                            }
                         }
                         let n = format!("{name}#{}", k.len() - 1);
                         if clash {

@@ -3417,6 +3417,8 @@ impl Inf<'_> {
         }
     }
 
+    /// (binary's own, inlined into it: a call of its own cost every operator of every program 0.05% of the check)
+    #[inline(always)]
     fn binary_vars(&mut self, op: &str, l: u32, r: u32) -> u32 {
         let is_adt = |this: &mut Self, v: u32| {
             let mut t = this.resolve(v);

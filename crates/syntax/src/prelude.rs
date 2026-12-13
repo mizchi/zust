@@ -2670,9 +2670,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["String", "from"]);
     }
     // (`m.get("k")` of a map or set keyed by String: std's `String: Borrow<str>`, the text as a String to look up with,
-    // which String::from makes (acg's argument coercion), whether or not the program names a conversion)
+    // which String::from makes (acg's argument coercion), whether or not the program names a conversion. Where the
+    // program writes a map or set of String keys: one that names String and a map of other keys apart (cratebench's
+    // fnv app, a map of u64 and a `{:?}`) does not pay for the prelude's conversions)
     if need.contains("String")
         && ["HashMap", "HashSet", "BTreeMap", "BTreeSet"].iter().any(|n| need.contains(n))
+        && ["Map<String", "Set<String", "Map::<String", "Set::<String"].iter().any(|n| sc.has(n))
         && ["get", "get_mut", "contains_key", "contains", "remove", "remove_entry", "get_key_value", "take"].iter().any(|n| sc.has(n))
     {
         need.insert("from");
