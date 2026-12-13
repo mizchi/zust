@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797177006571,
+  "lastUpdate": 1797177013745,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -486512,6 +486512,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/09f8c6db6e67815ce11165b02c17e86e425d033d"
         },
         "date": 1797175552464,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1681,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6454,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "59cc8cab99c72eebc042e4f63c70921b497072c9",
+          "message": "Use instantiated field types for generic trait receivers (#1990)",
+          "timestamp": "2026-12-14T00:37:21+09:00",
+          "tree_id": "ea1d302209f539a45b01154e3046dee93e20891d",
+          "url": "https://github.com/mizchi/zust/commit/59cc8cab99c72eebc042e4f63c70921b497072c9"
+        },
+        "date": 1797177012917,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
