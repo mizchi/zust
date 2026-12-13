@@ -2092,20 +2092,23 @@ fn string_keyed(sc: &mut PreludeScan) -> bool {
         let r = path(r).map_or(r, |n| &r[n..]);
         r.strip_prefix("String").filter(|x| !x.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
     }
-    // (the names of the aliases of String: `type K = String;`, `pub type Name = std::string::String;`)
+    // (the names of the aliases of String: `type K = String;`, `pub type Name = std::string::String;`. Where the text
+    // has both, through the byte index: a source of traits has a `type` in every impl)
     let mut aliases: Vec<&str> = Vec::new();
-    if sc.has("type ") {
-        for (at, _) in src.match_indices("type ") {
-            if src[..at].ends_with(word) {
-                continue;
+    if sc.has("String;") && sc.has("type ") {
+        sc.any_text_match("type ", |at| {
+            if !src[..at].ends_with(word) {
+                let r = src[at + 5..].trim_start();
+                let n = r.find(|c: char| !word(c)).unwrap_or(r.len());
+                if let Some(rhs) = r[n..].trim_start().strip_prefix('=')
+                    && n > 0
+                    && string(rhs.trim_start(), path).is_some_and(|x| x.trim_start().starts_with(';'))
+                {
+                    aliases.push(&r[..n]);
+                }
             }
-            let r = src[at + 5..].trim_start();
-            let n = r.find(|c: char| !word(c)).unwrap_or(r.len());
-            let Some(rhs) = r[n..].trim_start().strip_prefix('=') else { continue };
-            if n > 0 && string(rhs.trim_start(), path).is_some_and(|x| x.trim_start().starts_with(';')) {
-                aliases.push(&r[..n]);
-            }
-        }
+            false
+        });
     }
     let keyed = |at: usize| {
         let mut r = src[at + 3..].trim_start();

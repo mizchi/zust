@@ -9405,8 +9405,10 @@ compile-fail	traits/explicit-reference-cast-hrtb.rs
 compile-fail	traits/explicit-reference-cast-unrelated-leaf.rs
 compile-fail	traits/explicit-reference-cast.rs
 run-pass	traits/false-ambiguity-where-clause-builtin-bound.rs
+compile-fail	traits/fn-pointer/fn-trait-cast-diagnostic.rs
 check-pass	traits/fn-pointer/hrtb-assoc-fn-traits-28994.rs
 compile-fail	traits/fn-pointer/suggest-wrap-parens-method.rs
+compile-fail	traits/fn-pointer/suggest-wrap-parens.rs
 run-pass	traits/fn-type-trait-impl-15444.rs
 run-pass	traits/fnonce-repro-trait-impl-13434.rs
 compile-fail	traits/fully-qualified-syntax-cast.rs

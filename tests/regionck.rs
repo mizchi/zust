@@ -13849,8 +13849,8 @@ fn part148_fn_items_against_traits_of_fn_pointers() {
     // (a fn item for a parameter bounded by a trait of the program's, or made a `&dyn` of one: the item's own type, which
     // no impl names, not the fn pointer type `impl Foo for fn() -> bool` is for. rustc 1.97's E0277 "the trait bound
     // `fn() -> bool {example}: Foo` is not satisfied" (traits/fn-pointer); accepted before. A fn pointer value, a cast,
-    // a blanket impl and a closure cast stay accepted, and a `&dyn Foo` of a fn pointer calls the impl's method
-    // ("`Foo::go` has no implementation" before))
+    // a turbofish's or a receiver's fn pointer type, a blanket impl and a closure cast stay accepted, and a `&dyn Foo`
+    // of a fn pointer calls the impl's method ("`Foo::go` has no implementation" before))
     part118_cases(&[
         ("trait Foo {}\nimpl Foo for fn() -> bool {}\nfn example() -> bool { true }\nfn do_on_foo(v: impl Foo) {}\nfn main_() {\n    do_on_foo(example);\n}\n", Some((6, "the trait bound `fn() -> bool {example}: Foo` is not satisfied")), Some((6, "the trait bound `fn() -> bool {example}: Foo` is not satisfied"))),
         ("trait Foo {}\nimpl Foo for fn() {}\nstruct S;\nimpl S { fn d<T: Foo>(&self, v: T) {} }\nfn ex() {}\nfn main_() { S.d(ex); }\n", Some((6, "the trait bound `fn() {ex}: Foo` is not satisfied")), Some((6, "the trait bound `fn() {ex}: Foo` is not satisfied"))),
@@ -13862,5 +13862,7 @@ fn part148_fn_items_against_traits_of_fn_pointers() {
         ("trait Foo {}\nimpl Foo for fn() {}\nfn d<T: Foo>(v: T) {}\nfn ex() {}\nfn main_() {\n    let ex: fn() = ex;\n    d(ex);\n    let _x: &dyn Foo = &ex;\n}\n", None, None),
         ("trait Foo {}\nimpl Foo for fn(u8) -> u8 {}\nfn d<T: Foo>(v: T) {}\nfn main_() { d((|x: u8| x) as fn(u8) -> u8); }\n", None, None),
         ("trait Foo { fn go(&self) -> u8; }\nimpl Foo for fn() -> u8 { fn go(&self) -> u8 { self() } }\nfn ex() -> u8 { 7 }\nfn main_() {\n    let p: fn() -> u8 = ex;\n    let x: &dyn Foo = &p;\n    let y: &dyn Foo = &(ex as fn() -> u8);\n    let _ = (x.go(), y.go());\n}\n", None, None),
+        ("trait Foo { fn go(&self) -> u8 { 1 } }\nimpl Foo for fn() {}\nfn d<T: Foo>(v: T) -> u8 { v.go() }\nstruct S;\nimpl S { fn m<T: Foo>(&self, v: T) -> u8 { v.go() } }\nfn ex() {}\nfn main_() {\n    println!(\"{} {}\", d::<fn()>(ex), S.m::<fn()>(ex));\n}\n", None, None),
+        ("trait Foo {}\nimpl Foo for fn() {}\nstruct W<T>(Option<T>);\nimpl<T: Foo> W<T> { fn m(&self, v: T) {} }\nfn d<T: Foo>(a: T, b: T) {}\nfn ex() {}\nfn main_() {\n    let w: W<fn()> = W(None);\n    w.m(ex);\n    let f: fn() = ex;\n    d(f, ex);\n}\n", None, None),
     ]);
 }
