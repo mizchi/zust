@@ -103,25 +103,29 @@ fn layout_reprs(attrs: &[String]) -> R<Vec<String>> {
 
 /// The name in `#[link_name = "malloc"]`
 fn link_name(attrs: &[String]) -> Option<String> {
-    for a in attrs {
-        let c = compact(a);
-        if let Some(v) = c.strip_prefix("#[link_name=\"").and_then(|x| x.strip_suffix("\"]")) {
-            return Some(v.to_string());
-        }
-    }
-    None
+    symbol_name(attrs, "link_name")
 }
 
 fn export_name(attrs: &[String]) -> Option<String> {
-    for attr in attrs.iter().filter(|a| a.contains("export_name")) {
+    symbol_name(attrs, "export_name")
+}
+
+fn symbol_name(attrs: &[String], key: &str) -> Option<String> {
+    use crate::parse::Expr;
+
+    for attr in attrs.iter().filter(|a| a.contains(key)) {
         let attr = crate::cfg::blank_comments(attr);
-        let Some(inner) = attr.strip_prefix("#[").and_then(|a| a.strip_suffix(']')) else { continue };
+        let Some(inner) = attr.strip_prefix('#').and_then(|a| a.trim_start().strip_prefix('['))
+            .and_then(|a| a.strip_suffix(']')) else { continue };
         let inner = inner.trim();
         let inner = inner.strip_prefix("unsafe").and_then(|a| a.trim_start().strip_prefix('('))
             .and_then(|a| a.strip_suffix(')')).unwrap_or(inner);
         let Some((name, value)) = inner.split_once('=') else { continue };
-        if name.trim() == "export_name" {
-            return crate::cfg::str_value(value);
+        if name.trim() == key {
+            return crate::cfg::str_value(value).or_else(|| {
+                let Expr::Macro(path, group, _) = crate::parse::parse_expr(value.trim()).ok()? else { return None };
+                crate::macro_text::lit_macro_text(path.literal_macro_name()?, &group).ok()
+            });
         }
     }
     None
