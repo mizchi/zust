@@ -4068,7 +4068,7 @@ impl Cx<'_> {
                 let recv = self.keep_expr(Expr::Ref(m, recv));
                 self.lets.insert(&**ix as *const Expr as usize, key);
                 let previous = self.keep_overload.replace(Some(method));
-                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None, None);
+                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None, None, None);
                 self.keep_overload.set(previous);
                 return result;
             }
@@ -8021,7 +8021,7 @@ impl Cx<'_> {
                 // maybe inside `AssertUnwindSafe`, whose one field is at its start. Through two Boxes it does not)
                 let boxed_env = callee_boxes == 1 && !callee_refs;
                 let owns_env = owner.is_some() && !callee_refs && callee_boxes <= 1;
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None, None);
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None, None, None);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env {
                         self.clear_flag(o.flag);
@@ -9049,7 +9049,8 @@ impl Cx<'_> {
         if let Expr::Path(Some(q), p) = strip_paren(func) {
             if let (crate::parse::Ty::Path(None, tp), [m]) = (&**q, p.segs.as_slice()) {
                 let n = tp.segs.len();
-                if n >= 2 && !tp.global && tp.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
+                if n != 0 && !tp.global && tp.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
+                    && (n >= 2 || self.prog.aliases.contains_key(&tp.segs[0].name))
                     && tp.segs[..n - 1].iter().all(|s| matches!(s.name.as_str(), "crate" | "self" | "super") || s.name.starts_with(|c: char| c.is_ascii_lowercase()) && !self.prog.struct_index.contains_key(s.name.as_str()))
                     && Ty::prim(&tp.segs[n - 1].name).is_none()
                 {
@@ -9309,7 +9310,7 @@ impl Cx<'_> {
                                     && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
                             });
                             if let Some(id) = selected {
-                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None, None);
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None, None, None);
                             }
                             if Self::slice_to_array_ref(source, *target)
                                 && self.result_of(*target, "TryFromSliceError") == Some(result)
@@ -9852,6 +9853,10 @@ impl Cx<'_> {
             },
             _ => None,
         };
+        let alias_owner = match &**func {
+            Expr::Path(None, path) => self.prog.inferred_alias_self(path, &self.env, self.edition()),
+            _ => None,
+        };
         let mut explicit_impl = if !self.prog.self_ty_groups.is_empty()
             && !self.prog.sigs[id as usize].has_self && self.prog.sigs[id as usize].impl_trait.is_some()
             && let Expr::Path(None, path) = &**func
@@ -9861,7 +9866,11 @@ impl Cx<'_> {
         } else {
             None
         };
-        if let Some(candidate) = explicit_impl {
+        let alias_inherent = match alias_owner {
+            Some((pattern, _)) => self.prog.alias_inherent_fn(id, pattern).map_err(|e| self.at(expr_start(func), e))?,
+            None => None,
+        };
+        if let Some(candidate) = alias_inherent.or(explicit_impl) {
             id = candidate;
         }
         let mut fixed_trait_args = false;
@@ -9964,6 +9973,19 @@ impl Cx<'_> {
                         self.seg_targs = Some(wa);
                     }
                 }
+            } else if let Some((pattern, arity)) = alias_owner {
+                // A result of the owner type can identify an impl without using
+                // the alias's type-position defaults to select an overload.
+                let sig = &self.prog.sigs[id as usize];
+                if alias_inherent.is_none()
+                    && (sig.self_ty == Some(sig.ret) || sig.trait_of.is_some() && sig.ret == Ty::Param(0))
+                {
+                    if let Some(owner) = expected.or_else(|| self.peek(c)).filter(|&owner| {
+                        !self.prog.has_param(owner) && self.prog.match_ty_exact(pattern, owner, &mut vec![None; arity])
+                    }) {
+                        id = self.prog.fn_for_self_ty(id, owner);
+                    }
+                }
             } else if n >= 2 && !p.segs[n - 2].args.is_empty() {
                 let seg = p.segs[n - 2].clone();
                 let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
@@ -10003,7 +10025,7 @@ impl Cx<'_> {
             }
         }
         // (a trait's default fn called through a type (`S::f()` / `<S as Tr>::f()`): Self is that type)
-        if self.seg_self.is_none() && self.prog.sigs[id as usize].trait_of.is_some() && matches!(self.prog.sigs[id as usize].self_ty, None | Some(Ty::Param(0))) && !self.prog.sigs[id as usize].generics.is_empty() {
+        if alias_owner.is_none() && self.seg_self.is_none() && self.prog.sigs[id as usize].trait_of.is_some() && matches!(self.prog.sigs[id as usize].self_ty, None | Some(Ty::Param(0))) && !self.prog.sigs[id as usize].generics.is_empty() {
             if let Expr::Path(q, p) = &**func {
                 // (a struct's defaults only without an expected type: `let b: Buf<5> = Buf::default();` is a Buf<5>)
                 let by_defaults = || expected.is_some() && p.segs.len() == 2 && p.segs[0].args.is_empty() && self.prog.bare_default_base(&p.segs[0].name).is_some();
@@ -10031,7 +10053,7 @@ impl Cx<'_> {
         // (with no expected type, from the type inference record: the Self of `x = Tr::dec(r)?`)
         let expected = expected.or_else(|| {
             let sig = &self.prog.sigs[id as usize];
-            if sig.trait_of.is_some() && !sig.has_self {
+            if alias_owner.is_some() || sig.trait_of.is_some() && !sig.has_self {
                 self.lets.get(&(c as *const Expr as usize)).copied().filter(|&t| !self.prog.has_param(t))
             } else {
                 None
@@ -10141,8 +10163,8 @@ impl Cx<'_> {
                 }
             }
         }
-        if let Some(one) = explicit_impl {
-            // The written trait arguments or inferred result fix the impl before literals are lowered.
+        if let Some(one) = alias_inherent.or(explicit_impl) {
+            // Resolve the selected impl before literals are lowered.
             chosen = one;
             self.keep_overload.set(Some(one));
             kept = true;
@@ -10153,7 +10175,7 @@ impl Cx<'_> {
         let inferred = self.texts.opaque_call_types.as_deref()
             .and_then(|calls| calls.iter().rev().find(|types| types.site == &**func as *const Expr as usize && types.callee == id))
             .cloned().map(Box::new);
-        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None, inferred);
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None, inferred, alias_owner);
         if kept {
             self.keep_overload.set(None);
         }

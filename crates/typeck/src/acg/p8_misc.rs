@@ -912,6 +912,9 @@ impl Cx<'_> {
             } else {
                 self.parse_ty(q).ok()
             }
+        } else if let Some((pattern, arity)) = self.prog.inferred_alias_self(path, &self.env, self.edition()) {
+            exp.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty)
+                && self.prog.match_ty_exact(pattern, ty, &mut vec![None; arity]))
         } else {
             let segs: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
             match segs.as_slice() {

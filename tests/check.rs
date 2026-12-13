@@ -10737,6 +10737,31 @@ fn main() {}
 /// A type with a default parameter written bare where its instance is expected: `St::DEFAULT` of `struct St<S =
 /// String>` in `impl<S> Default for St<S>` is `St<S>`'s, inferred as rustc does, not `St<String>`'s (taffy's Style)
 #[test]
+fn associated_alias_owner_constraints() {
+    let definitions = r#"
+struct Pair<A, B>(A, B);
+impl<A: Default, B: Default> Pair<A, B> {
+    fn empty() -> Self { Self(A::default(), B::default()) }
+}
+impl Pair<u32, u8> { fn specific() -> Self { Self(1, 2) } }
+impl Pair<u32, u16> { fn specific() -> Self { Self(3, 4) } }
+type Same<T = u8> = Pair<T, T>;
+type Fixed<T = u8> = Pair<u32, T>;
+"#;
+    for (body, message) in [
+        ("let _: Pair<u8, u16> = Same::empty();", "mismatched types"),
+        ("let _: Pair<u8, u16> = Same::<_>::empty();", "mismatched types"),
+        ("let _: Pair<u32, u16> = <Fixed>::empty();", "mismatched types"),
+        ("let _: Pair<u32, u16> = Fixed::specific();", "multiple applicable items"),
+        ("let _ = Fixed::empty();", "cannot infer"),
+    ] {
+        let source = format!("{definitions} fn main() {{ {body} }}");
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+        assert!(errors.iter().any(|error| error.msg.contains(message)), "{body}: {errors:?}");
+    }
+}
+
+#[test]
 fn bare_defaulted_type_in_generic_const_use() {
     let source = r#"
 pub trait Cs: AsRef<str> + Clone + Default + 'static {}
