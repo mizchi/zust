@@ -4186,7 +4186,7 @@ impl Cx<'_> {
                     self.bk_acc(recv, borrowck::Acc::Move);
                 }
                 let args = margs.iter().collect::<Vec<_>>();
-                let apart = self.recv_apart_begin(id, receiver, recv_mark, false, false);
+                let apart = self.recv_apart_begin(id, receiver, recv_mark, false, None);
                 let result = self.call_fn(id, Some((value, receiver)), &args, tf, expected, SP);
                 if let Some(temporaries) = apart {
                     self.bk_call_temps_end(temporaries);
@@ -5018,7 +5018,7 @@ impl Cx<'_> {
                     if !(self.unsafe_ok == 0 && self.prog.sigs[id as usize].is_unsafe && self.mixed_safety(id)) {
                         self.check_unsafe_call(id, msp.start)?;
                     }
-                    let apart = self.recv_apart_begin(id, p0t, recv_mark, false, false);
+                    let apart = self.recv_apart_begin(id, p0t, recv_mark, false, None);
                     // (the method the Pin receiver step chose, by the traits in scope: not another trait's of the same
                     // receiver that the overload choice would take first)
                     let keep = pin_target_method == Some((sid, Ok(id)));
@@ -5395,7 +5395,21 @@ impl Cx<'_> {
         let referent = matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
             && a.first().is_some_and(|c| self.bk_clo_referent_call(c)))
             && matches!(recv_ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "Option" | "Result"));
-        let apart = if ref_rvalue { self.ref_recv_apart_begin(recv_mark) } else { self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, referent) };
+        let detached_collect = if self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && let Some(copies_referent) = self.bk_mapped_items(recv)
+        {
+            self.bk.mapped_collections.insert(e as *const Expr as usize, copies_referent);
+            !copies_referent
+        } else {
+            false
+        };
+        let apart = if ref_rvalue {
+            self.ref_recv_apart_begin(recv_mark)
+        } else {
+            let split = detached_collect.then_some(true).or_else(|| referent.then_some(false));
+            self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split)
+        };
         let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None);
         if let Some(t0) = apart {
             self.bk_call_temps_end(t0);
@@ -7664,7 +7678,7 @@ impl Cx<'_> {
             }
             _ => (v, t),
         };
-        let apart = if recv_is_ref { None } else { self.recv_apart_begin(id, recv_ty, recv_mark, false, false) };
+        let apart = if recv_is_ref { None } else { self.recv_apart_begin(id, recv_ty, recv_mark, false, None) };
         let args: Vec<&Expr> = margs.iter().collect();
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP).map(Some);
         if let Some(t0) = apart {
@@ -7700,7 +7714,7 @@ impl Cx<'_> {
 
     /// A receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until the
     /// call (bk_call_temps_end of the result), not in the result
-    pub(crate) fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, referent: bool) -> Option<usize> {
+    pub(crate) fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool, split: Option<bool>) -> Option<usize> {
         let apart_t0 = self.bk.call_temps.len();
         // (a `&self` / `&mut self` method whose result names no lifetime, tokio oneshot's `inner.poll_recv(cx)` of
         // `fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>>`: the receiver's loans are held
@@ -7744,8 +7758,8 @@ impl Cx<'_> {
             && self.bk.frames.len() == recv_mark.0
             && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
         {
-            if referent {
-                Some(false)
+            if split.is_some() {
+                split
             } else if self.static_result(&self.prog.sigs[id as usize]) && !self.bk_ret_from(id, 0) {
                 Some(true)
             } else if !via_deref && !matches!(recv_ty, Ty::Ref(..)) {
