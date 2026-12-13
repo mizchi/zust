@@ -3875,6 +3875,18 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     if dup.is_empty() {
         return None;
     }
+    // A forwarded identifier can become a macro call after the original calls have been rewritten.
+    // Keep the names and regions of the definitions renamed in separate scopes too.
+    for (name, definitions) in &dup {
+        if builtin(name).is_some() || textual.contains(name) {
+            continue;
+        }
+        let name = std::str::from_utf8(name).expect("macro names are UTF-8");
+        for (index, &definition) in definitions.iter().enumerate().filter(|(_, definition)| !in_body[**definition]) {
+            let end = toks.get(ends[&definition]).map_or(text.len(), |token| token.1);
+            origins.scoped_bindings.push((origins.edits.len(), toks[definition].1, end, name.to_owned(), format!("{name}__zm{index}")));
+        }
+    }
     let mut out = String::with_capacity(text.len() + 64);
     let mut last = 0;
     for k in 0..toks.len() {
@@ -7838,6 +7850,25 @@ fn main() { println!("{}", <(u8,) as Field<fn() -> u32, 0, 3>>::get()); }
         for call in ["re::stringify!(m!())", "re::std::stringify!(m!())", "::re::core::stringify!(m!())"] {
             assert!(!both(call).contains("m!()"), "{call}");
         }
+    }
+
+    #[test]
+    fn forwarded_macros_resolve_in_sibling_modules() {
+        let source = r#"
+macro_rules! invoke { ($macro:ident) => { $macro!(); }; }
+mod first {
+    macro_rules! callback { () => { const VALUE: u8 = 31; }; }
+    invoke!(callback);
+}
+mod second {
+    macro_rules! callback { () => { const VALUE: u8 = 41; }; }
+    invoke!(callback);
+}
+"#;
+        let expanded = expand_cfg(source, None).unwrap().unwrap();
+        let compact: String = expanded.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains("modfirst{constVALUE:u8=31;}"), "{expanded}");
+        assert!(compact.contains("modsecond{constVALUE:u8=41;}"), "{expanded}");
     }
 
     #[test]
