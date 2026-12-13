@@ -726,7 +726,7 @@ impl Cx<'_> {
                 }).collect();
                 srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
                 if !loans.is_empty() {
-                    self.bk.iterator_item_loans.insert(e as *const Expr as usize, loans);
+                    self.bk.call_result_excluded_loans.insert(e as *const Expr as usize, loans);
                 }
             }
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
@@ -5654,15 +5654,18 @@ impl Cx<'_> {
             && let Some(loans) = self.bk.filter_map_callback_loans.remove(&(strip_paren(recv) as *const Expr as usize))
         {
             // These loans keep the callback alive through the call, then end before its item is used.
-            if let Some(frame) = recv_mark.0.checked_sub(1).and_then(|i| self.bk.frames.get_mut(i))
-                && frame.len() > recv_mark.1
+            self.bk_exclude_call_result_loans(e, recv_mark, loans);
+        } else if r.is_ok() && self.rg.on && !recv_is_place && !via_deref && margs.is_empty()
+            && let Some(loan) = self.bk_unused_temporary_receiver_loan(recv, e, id)
+        {
+            self.bk_exclude_call_result_loans(e, recv_mark, vec![loan]);
+            // An initializer that holds references can otherwise extend this temporary
+            // to the end of the block. Its destructor belongs at the end of the statement.
+            if let Some(flag) = recv_temp
+                && let Some(owner) = self.temps.iter_mut().rev().find(|owner| owner.flag == flag)
             {
-                let kept: Vec<_> = frame.drain(recv_mark.1..)
-                    .filter(|source| !matches!(source, borrowck::Src::Loan(loan) if loans.contains(loan)))
-                    .collect();
-                frame.extend(kept);
+                owner.extendable = false;
             }
-            self.bk.iterator_item_loans.insert(e as *const Expr as usize, loans);
         }
         r
     }
