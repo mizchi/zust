@@ -16212,7 +16212,8 @@ fn param_in(prog: &crate::program::Program, t: Ty, g: u8) -> bool {
     }
 }
 
-/// Every X of a `&mut X` in t, through references, boxes, arrays, slices and the arguments of a struct, an enum or a tuple
+/// Every X of a `&mut X` in t, through references, boxes, arrays, slices, the fields of a struct or an enum of the program's
+/// (its variants'), and the arguments of std's types and of a tuple
 fn mut_refs_in(prog: &Program, t: Ty, out: &mut Vec<Ty>, depth: u32) {
     if depth > 8 {
         return;
@@ -16225,9 +16226,19 @@ fn mut_refs_in(prog: &Program, t: Ty, out: &mut Vec<Ty>, depth: u32) {
             mut_refs_in(prog, *x, out, depth + 1);
         }
         Ty::Box(x) | Ty::Array(x, _) | Ty::Slice(x) => mut_refs_in(prog, *x, out, depth + 1),
+        // (a struct of the program's by its fields, which hold what its arguments give and the references its lifetimes
+        // are of, `Wrap<'a>(&'a mut Range<i32>)`; std's and a tuple by their arguments)
         Ty::Struct(s) => {
-            for &a in &prog.structs[s as usize].args {
-                mut_refs_in(prog, a, out, depth + 1);
+            let sd = &prog.structs[s as usize];
+            let b = prog.base_of(s);
+            if !prog.is_tuple(b) && prog.struct_item.get(b as usize).is_some_and(|&i| i < prog.prelude_from) {
+                for &(_, f, _) in sd.fields.iter().chain(sd.variants.iter().flat_map(|v| &v.fields)) {
+                    mut_refs_in(prog, f, out, depth + 1);
+                }
+            } else {
+                for &a in &sd.args {
+                    mut_refs_in(prog, a, out, depth + 1);
+                }
             }
         }
         _ => {}

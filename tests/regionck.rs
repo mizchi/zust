@@ -13229,7 +13229,8 @@ fn part146_sums_whose_result_type_nothing_gives() {
     // `0`). An operator does not unify its operands with S: one never given is E0283 there too, E0284 at the call
     // as the right operand of a number's arithmetic (`1 + v.iter().sum()`), E0282 under `-` / `!`; only a number on
     // the left of a comparison gives it (`3 == v.iter().sum()`), or a type of the program's with one impl of the trait
-    // (`k == s` of an `impl PartialEq<i32> for Key`; E0283 with two). An operator linked may give the S of one before
+    // (`k == s` of an `impl PartialEq<i32> for Key`, beside an inherent `Key::eq` or an impl for another instance of a
+    // generic Key; E0283 with two). An operator linked may give the S of one before
     // it (`s3 = s2 + 1` that of `s4 = s3 * 2`). Each as rustc 1.97)
     part118_cases(&[
         ("fn main_() {\n    let v = vec![1i32, 2];\n    let x = v.iter().sum();\n    println!(\"{}\", x);\n}\n", Some((3, "type annotations needed: cannot infer type of the type parameter `S` declared on the method `sum`")), Some((3, "type annotations needed: cannot infer type of the type parameter `S` declared on the method `sum`"))),
@@ -13300,6 +13301,10 @@ fn part146_sums_whose_result_type_nothing_gives() {
         ("#[derive(Debug)]\nstruct Key(i32);\nimpl PartialEq<i32> for Key { fn eq(&self, o: &i32) -> bool { self.0 == *o } }\nfn main_() {\n    let v = vec![1, 2];\n    let s = v.iter().sum();\n    let k = Key(3);\n    if k == s { println!(\"eq\"); }\n    println!(\"{:?}\", k);\n}\n", None, None),
         ("#[derive(Debug)]\nstruct Key(i32);\nimpl PartialEq<i32> for Key { fn eq(&self, o: &i32) -> bool { self.0 == *o } }\nimpl PartialEq<i64> for Key { fn eq(&self, o: &i64) -> bool { self.0 as i64 == *o } }\nfn main_() {\n    let v = vec![1, 2];\n    let s = v.iter().sum();\n    let k = Key(3);\n    if k == s { println!(\"eq\"); }\n    let t: i32 = s;\n    println!(\"{:?} {}\", k, t);\n}\n", None, None),
         ("#[derive(Debug)]\nstruct Key(i32);\nimpl PartialEq<i32> for Key { fn eq(&self, o: &i32) -> bool { self.0 == *o } }\nimpl PartialEq<i64> for Key { fn eq(&self, o: &i64) -> bool { self.0 as i64 == *o } }\nfn main_() {\n    let v = vec![1, 2];\n    let s = v.iter().sum();\n    let k = Key(3);\n    if k == s { println!(\"eq\"); }\n    println!(\"{:?}\", k);\n}\n", Some((7, "type annotations needed: cannot infer type of the type parameter `S` declared on the method `sum`")), Some((7, "type annotations needed: cannot infer type of the type parameter `S` declared on the method `sum`"))),
+        ("struct Key(i32);\nimpl Key {\n    #[allow(dead_code)]\n    fn eq(&self, _: &i64) -> bool { false }\n}\nimpl PartialEq<i32> for Key { fn eq(&self, o: &i32) -> bool { self.0 == *o } }\nfn main_() {\n    let v = vec![1, 2];\n    let s = v.iter().sum();\n    let k = Key(3);\n    if k == s { println!(\"y\"); }\n}\n", None, None),
+        ("struct Key(i32);\nimpl Key {\n    #[allow(dead_code)]\n    fn eq(&self, _: &i64) -> bool { false }\n}\nimpl PartialEq<i32> for Key { fn eq(&self, o: &i32) -> bool { self.0 == *o } }\nimpl PartialEq<i64> for Key { fn eq(&self, o: &i64) -> bool { self.0 as i64 == *o } }\nfn main_() {\n    let v = vec![1, 2];\n    let s = v.iter().sum();\n    if Key(3) == s { println!(\"y\"); }\n}\n", Some((10, "type annotations needed: cannot infer type of the type parameter `S` declared on the method `sum`")), Some((10, "type annotations needed: cannot infer type of the type parameter `S` declared on the method `sum`"))),
+        ("struct Key<T>(T);\nimpl PartialEq<i32> for Key<u8> { fn eq(&self, o: &i32) -> bool { self.0 as i32 == *o } }\nimpl PartialEq<i64> for Key<u16> { fn eq(&self, o: &i64) -> bool { self.0 as i64 == *o } }\nfn main_() {\n    let s = [1i32].into_iter().sum();\n    let r = Key(0u8) == s;\n    println!(\"{}\", r);\n}\n", None, None),
+        ("struct Key<T>(T);\nimpl PartialEq<i32> for Key<u8> { fn eq(&self, o: &i32) -> bool { self.0 as i32 == *o } }\nimpl PartialEq<i64> for Key<u8> { fn eq(&self, o: &i64) -> bool { self.0 as i64 == *o } }\nfn main_() {\n    let s = [1i32].into_iter().sum();\n    let r = Key(0u8) == s;\n    println!(\"{}\", r);\n}\n", Some((5, "type annotations needed: cannot infer type of the type parameter `S` declared on the method `sum`")), Some((5, "type annotations needed: cannot infer type of the type parameter `S` declared on the method `sum`"))),
     ]);
 }
 
@@ -13311,7 +13316,7 @@ fn part146_items_of_iterators_through_by_ref_and_mutable_references() {
     // (false E0499 / E0505 before). The `&mut it` itself is held while what holds it lives (`let t =
     // it.by_ref().take(2); it.next(); t.next()`, E0499), and what the items borrow stays borrowed (`v.push(4)` while one
     // is live, E0502), as does what an item holds of a local of the iterator's type (`once(&mut b)` zipped beside `&mut
-    // a`, E0506). Each as rustc 1.97)
+    // a`, E0506, and in a struct's or an enum's field, `once(Wrap(&mut b))`). Each as rustc 1.97)
     part118_cases(&[
         ("fn main_() {\n    let v = vec![1, 2, 3, 4, 5];\n    let mut it2 = v.iter();\n    let firsts: Vec<_> = it2.by_ref().take(2).collect();\n    let rest: Vec<_> = it2.collect();\n    println!(\"{:?} {:?}\", firsts, rest);\n}\n", None, None),
         ("fn main_() {\n    let v = vec![1, 2, 3, 4, 5];\n    let mut it2 = v.iter();\n    let firsts: Vec<&i32> = it2.by_ref().take(2).collect();\n    let rest: Vec<_> = it2.collect();\n    println!(\"{:?} {:?}\", firsts, rest);\n}\n", None, None),
@@ -13356,6 +13361,8 @@ fn part146_items_of_iterators_through_by_ref_and_mutable_references() {
         ("fn main_() {\n    let mut v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let a = it.by_ref().max();\n    v.clear();\n    println!(\"{:?}\", a);\n}\n", Some((5, "cannot borrow `v` as mutable because it is also borrowed as immutable")), Some((5, "cannot borrow `v` as mutable because it is also borrowed as immutable"))),
         ("fn main_() {\n    let mut a = 0..1;\n    let mut b = 2..3;\n    let out: Vec<_> = (&mut a)\n        .zip(std::iter::once(&mut b))\n        .collect();\n    b = 5..6;\n    println!(\"{:?} {:?}\", out, b);\n}\n", Some((7, "cannot assign to `b` because it is borrowed")), Some((7, "cannot assign to `b` because it is borrowed"))),
         ("fn main_() {\n    let mut a = 0..3;\n    let mut b = 5..8;\n    let out: Vec<_> = (&mut a).zip(&mut b).collect();\n    a.next();\n    b.next();\n    let out2: Vec<_> = a.by_ref().chain(b.by_ref()).collect();\n    a = 0..1;\n    println!(\"{:?} {:?} {:?}\", out, out2, a);\n}\n", None, None),
+        ("struct Wrap<'a>(&'a mut std::ops::Range<i32>);\nfn main_() {\n    let mut a = 0..1;\n    let mut b = 2..3;\n    let out: Vec<_> = (&mut a).zip(std::iter::once(Wrap(&mut b))).collect();\n    b = 5..6;\n    println!(\"{} {:?}\", out.len(), b);\n}\n", Some((6, "cannot assign to `b` because it is borrowed")), Some((6, "cannot assign to `b` because it is borrowed"))),
+        ("enum E<'a> { A(&'a mut std::ops::Range<i32>) }\nfn main_() {\n    let mut a = 0..1;\n    let mut b = 2..3;\n    let out: Vec<_> = (&mut a).zip(std::iter::once(E::A(&mut b))).collect();\n    b = 5..6;\n    println!(\"{} {:?}\", out.len(), b);\n}\n", Some((6, "cannot assign to `b` because it is borrowed")), Some((6, "cannot assign to `b` because it is borrowed"))),
     ]);
 }
 

@@ -3401,10 +3401,14 @@ impl Inf<'_> {
         let b = p.base_of(sid);
         // (the impl for the type itself, `S::eq`, and those of the trait with an argument, `S::<PartialEq<i32>>::eq`)
         let prefix = format!("{}::<{tr}<", p.structs[b as usize].name);
-        let fns = p.method(sid, m).into_iter().chain(args.iter().copied().filter(|&f| {
+        // (an impl whose self type is the left side's, or may be: not the impl for another instance, `PartialEq<i64>
+        // for Key<u16>` of a `Key<u8>`; and of the trait, not an inherent `eq` of the type, `Key::eq(&self, &i64)`)
+        let applies = |f: u32| p.sigs[f as usize].self_ty.is_none_or(|s| s == t || p.has_param(s));
+        let of_trait = |f: u32| p.sigs[f as usize].impl_trait.as_deref().is_some_and(|x| x.split('<').next().map(str::trim) == Some(tr));
+        let fns = p.method(sid, m).filter(|&f| of_trait(f)).into_iter().chain(args.iter().copied().filter(|&f| {
             let n = &p.names[f as usize];
             n.starts_with(&prefix) && n.rsplit("::").next() == Some(m)
-        }));
+        })).filter(|&f| applies(f));
         let mut rhs: Vec<Option<Ty>> = fns.map(|f| match p.sigs[f as usize].params.get(1) {
             Some(Ty::Ref(false, r)) if !p.has_param(**r) => Some(**r),
             _ => None,
