@@ -29,17 +29,9 @@ impl Cx<'_> {
         (Some(out), array)
     }
 
-    /// Whether type t is an iterator (a struct with next)
+    /// Check Iterator membership before deciding whether to call IntoIterator.
     pub(crate) fn is_iterator_ty(&self, t: Ty) -> bool {
-        match t {
-            // (a trait's default `next` only with `&mut self`, as Iterator's: not quote's `RepToTokensExt::next(&self)`,
-            // which its blanket impl gives every ToTokens, a Vec too)
-            Ty::Struct(sid) => {
-                self.prog.method(sid, "next").is_some()
-                    || self.prog.default_method(sid, "next").is_some_and(|d| matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(true, _))))
-            }
-            _ => false,
-        }
+        matches!(t, Ty::Struct(_)) && self.prog.implements(t, "Iterator")
     }
 
     /// `v.extend(arg)` (Vec / BinaryHeap): instead of IntoIterator, turns an arg that is not an iterator into
