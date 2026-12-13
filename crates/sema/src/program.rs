@@ -17396,6 +17396,20 @@ impl Program {
         (source != iter).then_some(iter)
     }
 
+    pub fn std_to_owned_path(&self, path: &crate::parse::Path) -> bool {
+        matches!(path.segs.as_slice(), [owner, method]
+            if !path.global && owner.name == "ToOwned" && method.name == "to_owned"
+                && owner.args.is_empty() && method.args.is_empty())
+            && !self.user_traits.contains("ToOwned")
+            && !self.struct_index.contains_key("ToOwned")
+    }
+
+    /// The Self selected by std's blanket ToOwned impl at a shared-borrow argument.
+    pub fn to_owned_clone_target(&self, argument: Ty) -> Option<Ty> {
+        let Ty::Ref(_, target) = argument else { return None };
+        (self.evaluate(*target, "Clone") == Certainty::Yes).then_some(*target)
+    }
+
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
     /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
