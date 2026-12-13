@@ -1697,7 +1697,9 @@ impl Inf<'_> {
                         && self.ambiguous_sum.as_ref().is_none_or(|(first, _)| (at.line, at.col) < (first.line, first.col))
                     {
                         let (method, code) = method.strip_suffix(" as").map_or((method, "E0283"), |m| (m, "E0282"));
-                        let message = format!("type annotations needed: cannot infer type of the type parameter `S` declared on the method `{method}` ({code})");
+                        // (std's `fn sum<S>` and `fn product<P>`)
+                        let param = if method == "product" { "P" } else { "S" };
+                        let message = format!("type annotations needed: cannot infer type of the type parameter `{param}` declared on the method `{method}` ({code})");
                         self.ambiguous_sum = Some((at, message));
                     }
                     self.unify(s, number);
