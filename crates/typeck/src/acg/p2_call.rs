@@ -5551,6 +5551,20 @@ impl Cx<'_> {
         if expected.is_none() && self.prog.sigs[id as usize].is_generic() {
             self.peek_ret = self.peek(e).filter(|&t| !self.prog.has_param(t)).map(|t| (id, t));
         }
+        let expected = expected.or_else(|| {
+            let sig = &self.prog.sigs[id as usize];
+            let Ty::Struct(ret) = sig.ret else { return None };
+            let base = self.prog.structs[ret as usize].base?;
+            if sig.is_generic() || sig.impl_trait.is_none() {
+                return None;
+            }
+            let &hint @ Ty::Struct(inferred) = self.lets.get(&(e as *const Expr as usize))? else { return None };
+            if inferred == ret || self.prog.structs[inferred as usize].base != Some(base) || self.prog.has_param(hint) {
+                return None;
+            }
+            let name = &self.prog.names[id as usize];
+            self.prog.overloads.get(name.split('#').next().unwrap_or(name)).map(|_| hint)
+        });
         let call_pos = if defer_unsafe { msp.start } else { SP };
         // (a receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until
         // the call, not in the result)
