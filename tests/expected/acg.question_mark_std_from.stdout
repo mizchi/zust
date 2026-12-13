@@ -1,0 +1,5 @@
+Err(200) Err(-5) Err(65535) Err(1) Err(122)
+Err('A') Err(9) Err(-300) Err(18446744073709551615) Err(-9223372036854775808)
+Err(-3) Err(200) Err(-7) Err(1.5) Ok(1)
+Err(1.5) Err(65535.0) Err(-70000.0) Err(1.0) Err(-128.0)
+Err("none") Err("e") Ok(4)

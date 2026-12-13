@@ -19821,7 +19821,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             // what a borrow of its body may be returned as, which is what it is checked for. Checking each other
             // generic fn bounded so costs its typeck (+0.78% of the patterns check KPI; the methods that return a
             // reference, +0.17%))
-            if decls.is_none() && (names_regions || free_ret_ref) {
+            // (and one of which no instance is made, whatever its body calls of the bound's methods: no instance
+            // checks its body either. rustc's E0599 for `t.len()` of a `T: Ord + Debug` in a fn nothing calls)
+            if decls.is_none() && (names_regions || free_ret_ref || !made.contains_key(&(id as u32))) {
                 let short = tr.rsplit("::").next().unwrap_or(tr);
                 let (ms, ops): (&[&str], bool) = match short {
                     "Clone" => (&["clone", "clone_from"], false),
@@ -19838,7 +19840,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 if !ms.is_empty() {
                     let called = ms.iter().any(|m| body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")) || body.contains(&format!("{m}::<")));
                     let compares = ops && ["==", "!=", "<=", ">=", " < ", " > ", "sort", "max_by", "min_by", "contains", "dedup", "binary_search"].iter().any(|o| body.contains(o));
-                    return called || compares;
+                    return (called || compares) && made.contains_key(&(id as u32));
                 }
             }
             // (a trait not known: as calling)

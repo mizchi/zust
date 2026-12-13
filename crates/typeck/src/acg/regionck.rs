@@ -3084,14 +3084,7 @@ impl Cx<'_> {
                 let (Ty::Struct(sid), Some(Some(tr))) = (t, targs.get(k)) else { continue };
                 let (Some(&v), true) = (tr.first(), prog.is_placeholder(sid)) else { continue };
                 // (an `impl Trait` argument's parameter shown as written: `impl Debug`, not `__impl0`)
-                let sd = &prog.structs[sid as usize];
-                let shown = match (sd.name.strip_suffix('#'), &sd.placeholder) {
-                    (Some(b), Some(bs)) if super::p2_call::hidden_param(b) => {
-                        let bs: Vec<String> = bs.iter().map(|b| b.replace(" <", "<").replace("< ", "<").replace(" >", ">").replace(" ,", ",")).collect();
-                        format!("impl {}#", bs.join(" + "))
-                    }
-                    _ => sd.name.clone(),
-                };
+                let shown = format!("{}#", super::p2_call::placeholder_shown(prog, sid));
                 rg.univ.push((v, shown));
                 rg.ph.push((sid, v));
                 let pname = gsig.generics.get(k).map(|g| g.0.as_str()).unwrap_or("");

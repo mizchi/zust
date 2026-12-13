@@ -4451,7 +4451,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // converts into a String by From / into, or from a Cow; in the loop, as String can enter `need` late)
         if !need.contains("__string_from")
             && need.contains("String")
-            && (need.contains("into") || need.contains("Cow") || need.contains("__CowStr") || sc.has("From"))
+            && (need.contains("into") || need.contains("Cow") || need.contains("__CowStr") || sc.has("From")
+                // (or by `?`, `o.ok_or("none")?` in a fn of `Result<_, String>`; not the `?` of a `{:?}`)
+                || ["?;", "?)", ")?", "?."].into_iter().any(|q| sc.has(q)) && sc.has("String>"))
         {
             if !include_from {
                 include_from = true;

@@ -1660,6 +1660,16 @@ impl Cx<'_> {
     /// In a generic fn's instance, the U of its bound `T: Into<U>` whose T is t there (foldhash's `x.into() << n` with
     /// `T: Into<u128>`): what `x.into()` of a `x: T` converts to when nothing is expected of it (#256). None without
     /// such a bound, or with two that disagree
+    /// `x.into()` of a placeholder (a type parameter of a generic fn checked with nothing calling it) into what its
+    /// `T: Into<U>` bound gives: a U, by the bound, whatever impls of `From` the program or std has for U
+    fn into_by_bound(&mut self, recv: &Expr, rt: Option<Ty>, target: Ty) -> Option<R<V>> {
+        let r = rt.filter(|&r| self.prog.holds_placeholder(r, 0))?;
+        if self.conversion_bound_target(recv, r, "Into") != Some(target) || !self.insts.lock().unwrap().lenient {
+            return None;
+        }
+        Some(self.expr(recv, Some(r)).map(|(_, ty)| self.zero_of(if ty == Ty::Never { ty } else { target })))
+    }
+
     fn conversion_bound_target(&self, recv: &Expr, t: Ty, trait_name: &str) -> Option<Ty> {
         if self.env.params.is_empty() {
             return None;
@@ -2841,6 +2851,10 @@ impl Cx<'_> {
             if std_into && rt == Some(target) {
                 return self.expr(recv, Some(target));
             }
+            // (a placeholder into what its `T: Into<Box<str>>` bound gives, not std's `From<T> for Box<T>`)
+            if std_into && let Some(v) = self.into_by_bound(recv, rt, target) {
+                return v;
+            }
             // (a borrowed slice into a `Box<[T]>`, std's `From<&[T]> for Box<[T]>` (T: Clone): its elements cloned)
             if std_into && matches!((target, rt), (Ty::Box(Ty::Slice(a)), Some(Ty::Ref(_, Ty::Slice(b)))) if a == b) {
                 let c = self.keep_expr(mcall(mcall((**recv).clone(), "to_vec", vec![]), "into_boxed_slice", vec![]));
@@ -3605,6 +3619,10 @@ impl Cx<'_> {
             if let (None, Some(r @ Ty::Fn(_))) = (target, rt) {
                 return self.expr(recv, Some(r));
             }
+            // (a placeholder into what its `T: Into<u32>` bound gives, not a user's `impl From<Cp> for u32`)
+            if !recv_own && let Some(t) = target && let Some(v) = self.into_by_bound(recv, rt, t) {
+                return v;
+            }
             if !recv_own {
                 match target {
                     // `"msg".into()` / `e.into()` → Box<dyn Error> (std's `From<&str>` / `From<E: Error>` of it)
@@ -3628,6 +3646,16 @@ impl Cx<'_> {
                         {
                             let (_, ty) = self.expr(recv, Some(source))?;
                             return Ok(self.zero_of(if ty == Ty::Never { ty } else { converted }));
+                        }
+                        // (a type parameter none of whose bounds converts it, into std's String: none of String's
+                        // `From` impls is for it. rustc's E0277 for `bar.into()` of a `bar: impl ToString`)
+                        if let Some(Ty::Struct(ps)) = rt
+                            && self.prog.is_placeholder(ps)
+                            && self.prog.struct_item.get(sid as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+                            && self.prog.structs[sid as usize].name == "String"
+                        {
+                            let shown = placeholder_shown(self.prog, ps);
+                            return err(SP, format!("the trait bound `String: From<{shown}>` is not satisfied {}", crate::traits::SOLVED_NO));
                         }
                         let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
                         // (a receiver inference has no type of: `T::from(x)` is a T, `std::ffi::OsString::from(name)`)
@@ -15699,6 +15727,20 @@ pub fn static_not_sync(prog: &Program) -> Option<(usize, String)> {
 /// `__implT`
 pub(crate) fn hidden_param(n: &str) -> bool {
     n.starts_with("__impl") && n.len() > 6 && n.as_bytes()[6..].iter().all(|c| c.is_ascii_digit())
+}
+
+/// A placeholder (`T#`) as rustc names it: its parameter's name, an `impl Trait` argument's as written
+/// (`impl ToString`, not `__impl0`)
+pub(crate) fn placeholder_shown(prog: &Program, sid: u32) -> String {
+    let sd = &prog.structs[sid as usize];
+    let name = sd.name.strip_suffix('#').unwrap_or(&sd.name);
+    match &sd.placeholder {
+        Some(bs) if hidden_param(name) => {
+            let bs: Vec<String> = bs.iter().map(|b| b.replace(" <", "<").replace("< ", "<").replace(" >", ">").replace(" ,", ",")).collect();
+            format!("impl {}", bs.join(" + "))
+        }
+        _ => name.to_string(),
+    }
 }
 
 impl Cx<'_> {

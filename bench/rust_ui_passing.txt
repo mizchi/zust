@@ -5775,7 +5775,9 @@ run-pass	methods/method-two-trait-defer-resolution-2.rs
 run-pass	methods/method-two-traits-distinguished-via-where-clause.rs
 compile-fail	methods/method-value-without-call.rs
 run-pass	methods/method-where-clause.rs
+compile-fail	methods/missing-method-on-type-parameter.rs
 check-pass	methods/nested-fn-call-shadowed-assoc-fn-variable.rs
+compile-fail	methods/option-cloned-copied-non-ref-excluded.rs
 compile-fail	methods/option-cloned-copied-non-ref.rs
 check-pass	methods/overflow-if-subtyping.rs
 compile-fail	methods/probe-for-diagnostic-doesnt-do-extra-work.rs
@@ -6019,6 +6021,7 @@ compile-fail	moves/no-reuse-move-arc.rs
 compile-fail	moves/pin-mut-reborrow-infer-var-issue-107419.rs
 compile-fail	moves/pin-mut-reborrow.rs
 compile-fail	moves/recreating-value-in-loop-condition.rs
+compile-fail	moves/suggest-clone-when-some-obligation-is-unmet.rs
 compile-fail	moves/suggest-clone.rs
 compile-fail	moves/unconstrained-impl-param-clone-suggestion.rs
 compile-fail	moves/use_of_moved_value_clone_suggestions.rs
@@ -9385,6 +9388,7 @@ run-pass	traits/default_method_simple.rs
 compile-fail	traits/derive-implicit-bound-on-clone.rs
 compile-fail	traits/derive-implicit-bound.rs
 compile-fail	traits/dont-autoderef-ty-with-escaping-var.rs
+compile-fail	traits/dont-match-error-ty-with-calller-supplied-obligation-issue-121941.rs
 compile-fail	traits/dont-suggest-impl-as-closure-arg.rs
 compile-fail	traits/duplicate-generic-parameter-error-86756.rs
 compile-fail	traits/duplicate-methods.rs
@@ -9527,6 +9531,7 @@ check-pass	traits/issue-92292.rs
 run-pass	traits/issue-9394-inherited-calls.rs
 compile-fail	traits/issue-95898.rs
 check-pass	traits/issue-96665.rs
+compile-fail	traits/issue-97576.rs
 run-pass	traits/item-inside-macro.rs
 compile-fail	traits/lifetime-mismatch-trait-impl-16048.rs
 check-pass	traits/make-sure-to-filter-projections-by-def-id.rs
