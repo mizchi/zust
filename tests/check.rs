@@ -20,6 +20,21 @@ fn main() {
 }
 
 #[test]
+fn qualified_dyn_projection_checks_the_trait_arguments() {
+    let source = r#"
+trait Service<Request> { type Response; }
+trait CloneService<Request>: Service<Request> {}
+fn ok() -> <dyn CloneService<u8, Response = u16> as Service<u8>>::Response { 42 }
+fn main() {}
+"#;
+    assert!(Session::new(Options::default()).check(source).is_empty());
+    let wrong_argument = source.replace("as Service<u8>", "as Service<u32>");
+    let diagnostics = Session::new(Options::default()).check(&wrong_argument);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("Service<u32>` is not satisfied (E0277)"), "{diagnostics:?}");
+}
+
+#[test]
 fn slice_equality_leaves_an_empty_array_ambiguous_with_two_element_impls() {
     let source = r#"
 struct Other;

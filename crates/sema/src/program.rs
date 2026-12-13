@@ -8528,16 +8528,7 @@ impl Program {
     ) {
         // A repeated supertrait can be inherited with different arguments. Leave that projection
         // to ordinary resolution instead of choosing the first inheritance path.
-        let mut supertraits: FxMap<&str, bool> = FxMap::default();
-        let mut pending = vec![trait_name];
-        while let Some(name) = pending.pop() {
-            if supertraits.get(name) == Some(&true) {
-                continue;
-            }
-            let repeated = supertraits.contains_key(name);
-            supertraits.insert(name, repeated);
-            pending.extend(self.trait_supers.get(name).into_iter().flatten().map(String::as_str));
-        }
+        let supertraits = self.supertrait_repetitions(trait_name);
         let Some(arguments) = arguments.iter().map(|argument| self.inherited_arg_text(argument)).collect::<Option<Vec<_>>>() else { return };
         let Some(self_text) = self.inherited_arg_text(self_ty) else { return };
         let mut owners = FxMap::<&str, Option<&str>>::default();
@@ -8731,6 +8722,20 @@ impl Program {
         false
     }
 
+    fn supertrait_repetitions<'a>(&'a self, trait_name: &'a str) -> FxMap<&'a str, bool> {
+        let mut supertraits = FxMap::default();
+        let mut pending = vec![trait_name];
+        while let Some(name) = pending.pop() {
+            if supertraits.get(name) == Some(&true) {
+                continue;
+            }
+            let repeated = supertraits.contains_key(name);
+            supertraits.insert(name, repeated);
+            pending.extend(self.trait_supers.get(name).into_iter().flatten().map(String::as_str));
+        }
+        supertraits
+    }
+
     /// The type a trait object binds its associated type name to (`dyn Y<F = u8>`'s F), of its trait's or a
     /// supertrait's; with tr, only when tr is the object's trait or one of its supertraits (an impl of another trait
     /// for the object, `impl Other for dyn Obj<A = u8> { type A = u16; }`, gives that trait's A)
@@ -8760,6 +8765,44 @@ impl Program {
             }
         }
         parts.into_iter().find(|(n, _)| n.as_deref() == Some(name)).map(|(_, v)| v)
+    }
+
+    /// Normalize the binding only for the trait reference supplied by the object.
+    #[cold]
+    fn dyn_binding_with_args(&self, object: Ty, text: &str, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        self.assoc_bounds.get(&(tr.to_string(), name.to_string()))?;
+        thread_local! {
+            static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        struct RestoreDepth(u8);
+        impl Drop for RestoreDepth {
+            fn drop(&mut self) { DEPTH.with(|depth| depth.set(self.0)); }
+        }
+        // The object's arguments and its supertrait's arguments can themselves contain projections.
+        let depth = DEPTH.with(|depth| depth.get());
+        if depth == 16 {
+            return None;
+        }
+        DEPTH.with(|cell| cell.set(depth + 1));
+        let _restore = RestoreDepth(depth);
+
+        let (principal, parts) = self.dyn_parts(text)?;
+        let value = parts.iter().find_map(|(binding, value)| (binding.as_deref() == Some(name)).then_some(*value))?;
+        let mut positional: Vec<_> = parts.into_iter().filter_map(|(binding, ty)| binding.is_none().then_some(ty)).collect();
+        self.fill_trait_type_defaults(&principal, object, &mut positional).ok()?;
+        if principal != tr {
+            if self.supertrait_repetitions(&principal).get(tr) != Some(&false) {
+                return None;
+            }
+            let written = positional.iter().map(|&ty| self.dyn_src(ty, "")).collect::<Option<Vec<_>>>()?;
+            let super_args = self.super_args(&principal, &written, tr, 0)?;
+            positional = super_args.iter().map(|arg| {
+                let ty = crate::ast_summary::ty_of_text(arg, Some(&TySyn::Named("Self".into())))?;
+                self.resolve_with(&ty, &|name| (name == "Self").then_some(object)).ok()
+            }).collect::<Option<_>>()?;
+            self.fill_trait_type_defaults(tr, object, &mut positional).ok()?;
+        }
+        (positional == args).then_some(value)
     }
 
     /// A trait object's bindings against the bounds with bindings its trait declares on them: `dyn Obj<U = i32, V =
@@ -10786,6 +10829,15 @@ impl Program {
                     if let Some(t) = self.assoc_of_targs(bt, tr, &args, name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name)) {
                         return Ok(t);
                     }
+                }
+                if matches!(bt, Ty::Dyn(_)) {
+                    if (self.has_param(bt) || args.iter().any(|&arg| self.has_param(arg)))
+                        && let Ok(tup) = r(&TySyn::Tuple(parts.clone()))
+                    {
+                        return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
+                    }
+                    return Err(format!("the trait bound `{}: {tr}<{}>` is not satisfied (E0277)",
+                        self.tn(bt), args.iter().map(|&arg| self.tn(arg)).collect::<Vec<_>>().join(", ")));
                 }
                 // (a parameter bounded by std's SliceIndex, `<I as SliceIndex<[T]>>::Output`: the impls for one index type
                 // differ only in the argument (`usize` indexes any `[T]`), so the projection keeps it for subst)
@@ -17617,6 +17669,12 @@ impl Program {
 
     fn assoc_of_targs_matching(&self, t: Ty, tr: &str, args: &[Ty], name: &str, unique: bool) -> Option<Ty> {
         let tr = tr.rsplit("::").next().unwrap_or(tr);
+        if let Ty::Dyn(text) = t
+            && text.contains('=')
+            && let Some(value) = self.dyn_binding_with_args(t, text, tr, args, name)
+        {
+            return Some(value);
+        }
         if name == "Error" && let Some(error) = self.std_reflexive_try_error(t, tr, args) {
             return Some(error);
         }
