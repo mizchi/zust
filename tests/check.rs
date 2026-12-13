@@ -20,6 +20,24 @@ fn main() {
 }
 
 #[test]
+fn forwarded_receiver_inference_requires_a_unique_applicable_impl() {
+    let source = include_str!("acg/forwarded_nominal_receiver.rs");
+    let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("Request<bool>", "Request<u8>")
+            .replace("if request.0 { 9 } else { 0 }", "request.0")
+            .replace("Request(true)", "Request(9u8)"),
+        source.replace("impl<S: Service<R>, R> ServiceExt<R> for S {}", "trait Additional {}\nimpl<S: Service<R> + Additional, R> ServiceExt<R> for S {}"),
+    ] {
+        let line = invalid.lines().position(|line| line.contains("let router = Router::new()")).unwrap() + 1;
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.line == line), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn qualified_dyn_projection_checks_the_trait_arguments() {
     let source = r#"
 trait Service<Request> { type Response; }

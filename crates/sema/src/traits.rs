@@ -2095,57 +2095,8 @@ impl TraitDb {
     /// Recover the arguments of a nominal self type from a trait goal with known arguments.
     #[cold]
     pub fn infer_nominal_bound_subject(&self, p: &Program, base: u32, name: &str, args: &[Ty]) -> Option<Ty> {
-        if args.iter().any(|&ty| !ground(p, ty, 0) || p.names_placeholder(ty, 0)) {
-            return None;
-        }
-        let clauses = self.clauses.get(name)?;
-        let (linear, nominal, open) = if clauses.len() > INDEX_IMPLS_AFTER
-            && let Some(index) = self.nominal_impl_indexes(p).get(name)
-        {
-            (&[][..], index.by_base.get(&base).map_or(&[][..], Vec::as_slice), index.open.as_slice())
-        } else {
-            (clauses.as_slice(), &[][..], &[][..])
-        };
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
-        let mut found = None;
-        for clause in linear.iter().chain(merge_sorted(nominal, open).map(|index| &clauses[index])) {
-            if let Some(head) = clause.self_ty.and_then(|ty| head(p, ty)) && head != Head::Struct(base) {
-                continue;
-            }
-            let written = clause.args.as_deref()?;
-            // (an impl that leaves defaulted trait arguments out, `impl Tr<u32> for S` of
-            // `trait Tr<A, B = u8>`, is compared with them filled in)
-            let defaulted = clause.self_ty.and_then(|subject| cx.defaulted_impl_args(name, subject, written, args.len()));
-            let arguments = defaulted.as_deref().unwrap_or(written);
-            if args.len() != arguments.len() {
-                return None;
-            }
-            let mut substitutions = vec![None; clause.n];
-            if !arguments.iter().zip(args).all(|(&formal, &actual)| mtch(p, formal, actual, &mut substitutions, false, 0)) {
-                continue;
-            }
-            if !clause.exact || !clause.where_ok {
-                return None;
-            }
-            let subject = cx.isubst(clause.self_ty?, &substitutions, 0)?;
-            let Ty::Struct(id) = subject else { continue };
-            if p.base_of(id) != base {
-                continue;
-            }
-            if !ground(p, subject, 0) || p.structs[id as usize].base.is_none() {
-                return None;
-            }
-            match cx.body(FUEL, clause, &substitutions) {
-                Ans::No => continue,
-                Ans::Overflow => return None,
-                Ans::Yes => {}
-            }
-            if found.is_some_and(|ty| ty != subject) {
-                return None;
-            }
-            found = Some(subject);
-        }
-        found
+        cx.infer_nominal_bound_subject(base, name, args, 8)
     }
 
     pub fn holds_in(&self, p: &Program, t: Ty, b: &str, gn: &[&str], inst: &[Ty]) -> Ans {
@@ -3010,6 +2961,75 @@ impl BindingOwner<'_> {
 }
 
 impl Cx<'_> {
+    fn infer_nominal_bound_subject(&mut self, base: u32, name: &str, args: &[Ty], depth: u32) -> Option<Ty> {
+        let p = self.p;
+        if depth == 0 || self.steps >= 128 || args.iter().any(|&ty| !ground(p, ty, 0) || p.names_placeholder(ty, 0)) {
+            return None;
+        }
+        self.steps += 1;
+        let clauses = self.db.clauses.get(name)?;
+        let (linear, nominal, open) = if clauses.len() > INDEX_IMPLS_AFTER
+            && let Some(index) = self.db.nominal_impl_indexes(p).get(name)
+        {
+            (&[][..], index.by_base.get(&base).map_or(&[][..], Vec::as_slice), index.open.as_slice())
+        } else {
+            (clauses.as_slice(), &[][..], &[][..])
+        };
+        let mut found = None;
+        for clause in linear.iter().chain(merge_sorted(nominal, open).map(|index| &clauses[index])) {
+            if let Some(head) = clause.self_ty.and_then(|ty| head(p, ty)) && head != Head::Struct(base) {
+                continue;
+            }
+            let written = clause.args.as_deref()?;
+            // (an impl that leaves defaulted trait arguments out, `impl Tr<u32> for S` of
+            // `trait Tr<A, B = u8>`, is compared with them filled in)
+            let defaulted = clause.self_ty.and_then(|subject| self.defaulted_impl_args(name, subject, written, args.len()));
+            let arguments = defaulted.as_deref().unwrap_or(written);
+            if args.len() != arguments.len() {
+                return None;
+            }
+            let mut substitutions = vec![None; clause.n];
+            if !arguments.iter().zip(args).all(|(&formal, &actual)| mtch(p, formal, actual, &mut substitutions, false, 0)) {
+                continue;
+            }
+            if !clause.exact || !clause.where_ok {
+                return None;
+            }
+            let this = clause.self_ty?;
+            if let Ty::Param(param) = this
+                && substitutions.get(param as usize).is_some_and(Option::is_none)
+            {
+                let mut predicates = clause.body.iter().filter(|pred| {
+                    pred.ty == this && pred.hr.is_none() && !pred.raw.contains('\'')
+                        && pred.eqs_read && pred.eqs.is_empty() && self.db.user.contains(&pred.tr)
+                });
+                // An exact forwarding predicate can pick the instance of the same nominal receiver.
+                // Confirm the whole clause after binding it, including any remaining predicates.
+                let (Some(pred), None) = (predicates.next(), predicates.next()) else { return None };
+                let args = pred.args.as_ref()?.iter().map(|&ty| self.isubst(ty, &substitutions, 0)).collect::<Option<Vec<_>>>()?;
+                substitutions[param as usize] = Some(self.infer_nominal_bound_subject(base, &pred.tr, &args, depth - 1)?);
+            }
+            let subject = self.isubst(this, &substitutions, 0)?;
+            let Ty::Struct(id) = subject else { continue };
+            if p.base_of(id) != base {
+                continue;
+            }
+            if !ground(p, subject, 0) || p.structs[id as usize].base.is_none() {
+                return None;
+            }
+            match self.body(FUEL, clause, &substitutions) {
+                Ans::No => continue,
+                Ans::Overflow => return None,
+                Ans::Yes => {}
+            }
+            if found.is_some_and(|ty| ty != subject) {
+                return None;
+            }
+            found = Some(subject);
+        }
+        found
+    }
+
     /// A concrete closure's signature determines arguments of a forwarded
     /// callable impl. Prove the impl's other predicates with those arguments.
     /// Capture checks stay conservative because inference does not lower the body.

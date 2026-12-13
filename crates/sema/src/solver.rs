@@ -2677,13 +2677,22 @@ impl<'p> Solver<'p> {
             self.dyn_hint_bounds(&mut pending);
         }
         for (id, mut pv) in std::mem::take(&mut self.bound_hints) {
-            let generics = &prog.sigs[id as usize].generics;
+            let signature = &prog.sigs[id as usize];
+            let generics = &signature.generics;
             for (g, (_, bounds)) in generics.iter().enumerate() {
                 let Some(Some(v)) = pv.get(g).copied() else { continue };
                 for b in bounds {
                     if !self.hint_as_ref_slice(v, b) {
                         let tr = b.split('<').next().unwrap_or(b).trim();
-                        let args = if b.contains('<') && prog.user_traits.contains(tr) && prog.impl_targs.contains_key(tr)
+                        let args = if g == 0 && b == tr && signature.trait_of.as_deref() == Some(tr)
+                            && let Some(&count) = prog.trait_ngen.get(tr)
+                            && count > 1 && prog.impl_targs.contains_key(tr)
+                            && let root = self.find(v)
+                            && matches!(self.shape[root as usize], Some(Shape::Adt(..))) && !self.known_in_full(root, 0)
+                        {
+                            // The declaration's synthetic `Self: Trait` uses the call's own trait arguments.
+                            pv.get(1..count).and_then(|args| args.iter().copied().collect::<Option<Vec<_>>>())
+                        } else if b.contains('<') && prog.user_traits.contains(tr) && prog.impl_targs.contains_key(tr)
                             && let Some((_, args)) = crate::ast_summary::bound_args(b)
                             && !args.is_empty()
                             && prog.trait_ngen.get(tr) == Some(&(args.len() + 1))
@@ -2909,7 +2918,16 @@ impl<'p> Solver<'p> {
             // (no `Into` bound to read: a literal is still the impl's Self, `Uniform::new(42)` of `impl<X: Sample>
             // SampleBorrow<X> for X`)
             if !literal {
-                return false;
+                let Some(Shape::Adt(base, ..)) = self.shape[root as usize] else { return false };
+                let actual = args.iter().map(|&arg| self.known_in_full(arg, 0).then(|| self.resolve(arg)).flatten())
+                    .collect::<Option<Vec<_>>>();
+                let Some(ty) = actual.and_then(|args| prog.tdb.infer_nominal_bound_subject(prog, base, tr, &args)) else { return false };
+                if !self.fits_in(root, ty, 0, &mut ImplFit::default()) {
+                    return false;
+                }
+                let known = self.known(ty);
+                self.unify(root, known);
+                return true;
             }
         }
         if !literal && !matches!(st, Ty::Struct(_) | Ty::Ptr(..)) {
