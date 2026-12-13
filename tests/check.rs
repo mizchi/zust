@@ -35,6 +35,34 @@ fn main() {}
 }
 
 #[test]
+fn higher_ranked_object_arguments_do_not_erase_borrows_during_inference() {
+    let source = r#"
+trait Output {}
+impl<T> Output for T {}
+trait Family<Arg: 'static>: 'static {
+    type Item: Output;
+}
+fn prove<T: ?Sized, A>(value: T::Item) -> Box<dyn Output>
+where T: Family<A> {
+    Box::new(value)
+}
+fn escape(value: &str) -> Box<dyn Output> {
+    type Obj = dyn for<'a> Family<&'a str, Item = &'a str>;
+    prove::<Obj, _>(value)
+}
+fn main() {}
+"#;
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    let call_line = source.lines().position(|line| line.contains("prove::<")).unwrap() + 1;
+    assert!(diagnostics.iter().any(|d| d.line == call_line), "{diagnostics:?}");
+
+    let static_object = source.replace("for<'a> ", "").replace("'a", "'static").replace("value: &str", "value: &'static str");
+    let diagnostics = check(&static_object);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn slice_equality_leaves_an_empty_array_ambiguous_with_two_element_impls() {
     let source = r#"
 struct Other;

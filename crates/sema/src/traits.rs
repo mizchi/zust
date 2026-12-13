@@ -3078,7 +3078,13 @@ impl Cx<'_> {
             // when no impl clause can provide an argument for it.
             return Err(());
         }
-        let mut found = if let Ty::Dyn(text) = subject {
+        let mut found = if let Ty::Dyn(text) = subject
+            // The object text can retain a lifetime after losing its binder. Only
+            // infer from it when its written regions cannot require instantiation.
+            && (!text.contains('\'') || crate::parse::tokenize(text).is_ok_and(|tokens| {
+                !tokens.iter().any(|token| token.kind == crate::parse::TokKind::Lifetime && token.text != "'static")
+            }))
+        {
             self.p.object_trait_reference(subject, text, name)?.map(|(arguments, _)| arguments).filter(|arguments| {
                 arguments.len() == args.len() && args.iter().zip(arguments).all(|(&given, &actual)| {
                     given == actual || self.p.fits_holes(given, actual, 0)
