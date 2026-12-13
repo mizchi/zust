@@ -5753,6 +5753,17 @@ impl Cx<'_> {
         self.peek(tail)
     }
 
+    /// A bare trait-associated call can still have an unresolved owner.
+    fn syntactic_call_result(&self, function: &Expr, id: u32, sig: &FnSig) -> Option<Ty> {
+        if !self.prog.self_ty_groups.is_empty() && !sig.has_self && sig.impl_trait.is_some()
+            && let Expr::Path(None, path) = function
+            && self.prog.static_trait_overloads(id, path).is_some()
+        {
+            return None;
+        }
+        Some(sig.ret)
+    }
+
     pub fn peek_syn(&self, e: &Expr) -> Option<Ty> {
         // The array iterator's Item can select an overload of FromIterator
         // before the trait-path call itself is lowered.
@@ -5857,7 +5868,7 @@ impl Cx<'_> {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 match self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
                     Some((sid, _)) => Some(Ty::Struct(sid)),
-                    None => self.callee(f).map(|(_, s)| s.ret),
+                    None => self.callee(f).and_then(|(id, sig)| self.syntactic_call_result(f, id, sig)),
                 }
             }
             Expr::Path(None, p) => ident_of(p).and_then(|n| {
@@ -5867,7 +5878,7 @@ impl Cx<'_> {
             }).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
             Expr::Call(..) if self.prim_method_call(e).is_some() => self.peek(&self.prim_method_call(e)?),
             Expr::Call(f, _) => match self.callee(f) {
-                Some((_, s)) => Some(s.ret).filter(|&t| !self.prog.has_param(t)),
+                Some((id, sig)) => self.syntactic_call_result(f, id, sig).filter(|&t| !self.prog.has_param(t)),
                 None => {
                     let mut t = self.peek(f)?;
                     while let Ty::Ref(_, i) = t {
