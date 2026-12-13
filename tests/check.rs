@@ -9966,6 +9966,30 @@ fn main() {}
 }
 
 #[test]
+fn expected_future_output_resolves_a_pinned_argument() {
+    let source = r#"use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+struct Value<T>(T);
+impl<T> Future for Value<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<T> { Poll::Pending }
+}
+struct Reply;
+fn accepts<F: Future<Output = Result<Reply, ()>>>(_: F) {}
+fn error<T>(value: ()) -> Value<Result<T, ()>> { Value(Err(value)) }
+fn main() { accepts(Box::pin(error(()))); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let errors = s.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let mismatched = source.replace("Box::pin(error(()))", "Box::pin(error::<u8>(()))");
+    let errors = s.check(&mismatched);
+    assert!(errors.iter().any(|error| error.msg.contains("type mismatch resolving")), "{errors:?}");
+}
+
+#[test]
 fn boxed_futures_keep_borrows_from_async_captures() {
     let source = r#"
 use std::future::Future;

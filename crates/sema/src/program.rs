@@ -17317,6 +17317,14 @@ impl Program {
         {
             return Some(*target);
         }
+        if name == "Output" && tr.rsplit("::").next() == Some("Future")
+            && !self.user_traits.contains("Future")
+            && let Ty::Struct(pin) = t
+            && self.is_prelude_pin(pin)
+            && let [Ty::Box(future) | Ty::Ref(true, future)] = self.structs[pin as usize].args.as_slice()
+        {
+            return self.normalize(**future, tr, name);
+        }
         // (a trait object's binding, of its trait or a supertrait's associated type)
         if let Some(v) = self.dyn_binding(t, Some(tr), name) {
             return Some(v);
