@@ -4177,7 +4177,11 @@ impl Program {
             }
         }
         // 1. Register the struct / enum names
-        for summary in sums.iter() {
+        let mut projected_impls = Vec::new();
+        for (index, summary) in sums.iter().enumerate() {
+            if summary.impl_self.as_ref().is_some_and(|name| name.starts_with(crate::ast_summary::PROJECTED_IMPL_SELF)) {
+                projected_impls.push(index);
+            }
             let Some(trait_name) = &summary.trait_decl else { continue };
             p.trait_decls.insert(trait_name.clone());
             // (before the layouts: a field's `dyn Foo<N>` of `Holder<3>` is written `Foo<3>` when its fields are laid out)
@@ -4201,6 +4205,10 @@ impl Program {
                 p.trait_super_args.insert(trait_name.clone(), (parameters, supers.to_vec()));
             }
         }
+        if !projected_impls.is_empty() {
+            p.apply_projected_self_bounds(items, sums_mut, &projected_impls)?;
+        }
+        let sums: &[Summary] = &*sums_mut;
         p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
@@ -8457,6 +8465,56 @@ impl Program {
             TySyn::Infer => "_".to_string(),
             TySyn::Assoc(..) => return None,
         })
+    }
+
+    /// The parameter introduced for a projected impl self type inherits the named
+    /// bounds on the associated type, just as the projection itself does.
+    fn apply_projected_self_bounds(&self, items: &[SrcItem], sums: &mut [Summary], projected_impls: &[usize]) -> R<()> {
+        let mut projected = FxMap::default();
+        for &index in projected_impls {
+            let summary = &mut sums[index];
+            let Some(name) = summary.impl_self.as_ref() else { continue };
+            let mut inherited = Vec::new();
+            for bound in summary.impl_generics.iter().flat_map(|(_, bounds)| bounds).filter(|b| b.contains('=')) {
+                let Some((owner, _)) = crate::ast_summary::bound_args(bound) else { continue };
+                for (member, ty) in crate::ast_summary::assoc_bindings(bound) {
+                    if !matches!(ty, TySyn::Named(candidate) if candidate == *name) {
+                        continue;
+                    }
+                    if let Some(bounds) = self.assoc_bounds_of(&owner, &member) {
+                        inherited.extend(bounds.iter().filter(|b| b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).cloned());
+                    } else if self.trait_decls.contains(&owner) {
+                        return Err(format!("{}:1: associated type `{member}` not found in trait `{owner}` (E0220)", items[index].line));
+                    }
+                }
+            }
+            if let Some((_, bounds)) = summary.impl_generics.iter_mut().find(|(n, _)| n == name) {
+                inherited.retain(|bound| !bounds.contains(bound));
+                inherited.sort_unstable();
+                inherited.dedup();
+                if !inherited.is_empty() {
+                    bounds.extend(inherited.iter().cloned());
+                    projected.insert(index, (name.clone(), inherited));
+                }
+            }
+        }
+        if projected.is_empty() { return Ok(()); }
+        for (item, summary) in items.iter().zip(sums) {
+            if let crate::lexer::ItemKind::ImplMember(header) = item.kind
+                && let Some((name, inherited)) = projected.get(&(header as usize))
+            {
+                for (_, sig) in &mut summary.fns {
+                    if let Some((_, bounds)) = sig.generics.iter_mut().find(|(n, _)| n == name) {
+                        for bound in inherited {
+                            if !bounds.contains(bound) {
+                                bounds.push(bound.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The bounds trait tr declares on its associated type name, or the supertrait that declares it (`trait X: Super

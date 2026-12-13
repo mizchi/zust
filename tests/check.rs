@@ -9341,6 +9341,11 @@ fn impl_types_use_associated_equalities_to_constrain_parameters() {
     assert_eq!(projection[0].line, 3);
     assert!(projection[0].msg.contains("the type parameter `T` is not constrained"), "{projection:?}");
 
+    let missing = checked("trait Listener { type Addr; }\ntrait Connected<T> {}\nimpl<L: Listener> Connected<L> for L::Missing {}\nfn main() {}\n");
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].line, 3);
+    assert!(missing[0].msg.contains("associated type `Missing` not found"), "{missing:?}");
+
     let output = checked("trait Marker {}\nimpl<F, T> Marker for F where F: Fn() -> T {}\nfn main() {}\n");
     assert!(output.is_empty(), "{output:?}");
     let chain = checked("trait Assoc { type Output; }\ntrait Marker {}\nimpl<I, T, U> Marker for I where U: Assoc<Output = T>, I: Assoc<Output = U> {}\nfn main() {}\n");
