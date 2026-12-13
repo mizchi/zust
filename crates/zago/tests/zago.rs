@@ -154,6 +154,55 @@ fn build_scripts_match_cargo() {
     assert!(!ok && err.contains("failed to run the build script of `gen v1.0.0`") && err.contains("gen says no"), "{err}");
 }
 
+#[test]
+fn build_script_archives_link_through_a_library_and_trigger_relink() {
+    let sc = Scratch::new("native-archives");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nnative = { path = \"native\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() { println!(\"{}\", native::value()); }\n"),
+        ("native/Cargo.toml", "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("native/src/lib.rs", "unsafe extern \"C\" { fn native_value() -> i32; }\npub fn value() -> i32 { unsafe { native_value() } }\n"),
+        ("native/outer.c", "extern int native_add(int);\nint native_value(void) { return native_add(40); }\n"),
+        ("native/inner.c", "int native_add(int value) { return value + 2; }\n"),
+        ("native/build.rs", r#"
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn main() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("native archives");
+    fs::create_dir_all(&dir).unwrap();
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    for name in ["outer", "inner"] {
+        let source = format!("{name}.c");
+        let object = dir.join(format!("{name}.o"));
+        let archive = dir.join(format!("lib{name}.a"));
+        println!("cargo:rerun-if-changed={source}");
+        assert!(Command::new("cc").args(["-c", &source, "-o"]).arg(&object).status().unwrap().success());
+        assert!(Command::new("ar").arg("crs").arg(&archive).arg(&object).status().unwrap().success());
+        println!("cargo:rustc-link-lib=static={name}");
+    }
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo-target"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "42\n");
+    let target = sc.0.join("target");
+    let args = ["run", "--offline", "--time", "--build-script-compiler", "rustc"];
+    let (ok, out, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(out, "42\n");
+
+    let (ok, out, err) = zago(&args, &manifest, &target);
+    assert!(ok && !err.contains("link app"), "{err}");
+    assert_eq!(out, "42\n");
+
+    std::fs::write(sc.0.join("native/inner.c"), "int native_add(int value) { return value + 7; }\n").unwrap();
+    let (ok, out, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(out, "47\n");
+}
+
 /// The same programs built for wasm32 and run under the repository's sandbox host print what their native builds print:
 /// the build scripts run on the host, the crates are one module
 #[test]

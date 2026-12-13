@@ -55,8 +55,33 @@ pub struct Output {
     pub env: Vec<(String, String)>,
     /// `metadata` (`DEP_<links>_<key>` for the dependents' scripts)
     pub metadata: Vec<(String, String)>,
-    /// `rustc-link-lib`, `rustc-link-search`, `rustc-link-arg`, `rustc-flags`: not applied yet
+    /// Link instructions emitted by the build script.
     pub link: Vec<String>,
+}
+
+fn static_archive_name(instruction: &str) -> Option<String> {
+    let name = instruction.strip_prefix("rustc-link-lib=static=")?;
+    (!name.is_empty() && !name.contains([':', '/', '\\'])).then(|| format!("lib{name}.a"))
+}
+
+fn native_search(instruction: &str) -> Option<&str> {
+    let value = instruction.strip_prefix("rustc-link-search=")?;
+    match value.split_once('=') {
+        Some(("native" | "all", path)) => Some(path),
+        Some(_) => None,
+        None => Some(value),
+    }
+}
+
+impl Output {
+    pub fn native_archives(&self, package_dir: &Path) -> Vec<PathBuf> {
+        let dirs: Vec<_> = self.link.iter().filter_map(|directive| native_search(directive))
+            .map(|path| package_dir.join(path)).collect();
+        self.link.iter().filter_map(|directive| static_archive_name(directive)).map(|name| {
+            dirs.iter().map(|dir| dir.join(&name)).find(|path| path.is_file())
+                .unwrap_or_else(|| format!("-l:{name}").into())
+        }).collect()
+    }
 }
 
 pub struct Runner<'a> {
@@ -327,6 +352,7 @@ impl<'a> Runner<'a> {
             exe: None,
             cfgs,
             env,
+            native_archives: vec![],
             proc_macro: None,
             proc_macro_key: None,
             shared: false,
@@ -364,6 +390,7 @@ impl<'a> Runner<'a> {
             exe: Some("build-script-build".into()),
             cfgs,
             env,
+            native_archives: vec![],
             proc_macro: None,
             proc_macro_key: None,
             shared: false,
@@ -797,8 +824,13 @@ fn parse(text: &str, pk: &Package, out_dir: &Path, fresh: bool) -> R<Output> {
     if !errors.is_empty() {
         return Err(format!("the build script of `{} v{}` failed:\n{}", pk.name, pk.version, errors.join("\n")));
     }
-    if fresh && !o.link.is_empty() {
-        eprintln!("warning: {}@{}: link instructions of its build script are not applied yet: {}", pk.name, pk.version, o.link.join(", "));
+    if fresh {
+        let unapplied: Vec<_> = o.link.iter().filter(|directive| {
+            static_archive_name(directive).is_none() && native_search(directive).is_none()
+        }).map(String::as_str).collect();
+        if !unapplied.is_empty() {
+            eprintln!("warning: {}@{}: link instructions of its build script are not applied yet: {}", pk.name, pk.version, unapplied.join(", "));
+        }
     }
     Ok(o)
 }
