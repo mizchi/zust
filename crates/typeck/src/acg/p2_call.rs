@@ -2845,7 +2845,20 @@ impl Cx<'_> {
                         Some(Ty::Slice(e)) | Some(Ty::Array(e, _)) => Ty::Slice(e),
                         _ => return false,
                     };
-                    self.prog.prim_self_method(st, method).is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, _))))
+                    let prog = self.prog;
+                    let Some(id) = prog.prim_self_method(st, method) else { return false };
+                    let sig = &prog.sigs[id as usize];
+                    if !matches!(sig.params.first(), Some(Ty::Ref(false, _))) {
+                        return false;
+                    }
+                    // The name lookup can return a blanket method before checking its
+                    // impl. It only wins the shared autoref if the slice implements it.
+                    if matches!(sig.self_ty, Some(Ty::Param(_))) || prog.blanket_method(method) == Some(id) {
+                        return sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
+                            .and_then(|name| prog.tdb.select_by_self(prog, st, name.split('<').next()?.trim()))
+                            .is_some();
+                    }
+                    true
                 };
                 let m = crate::program::Program::slice_mut_self(method) && !shared_trait();
                 let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(strip_paren(recv).clone()))), method.clone(), gargs.clone(), margs.clone(), crate::parse::Span::default());
