@@ -74,6 +74,8 @@ pub struct FnSig {
     pub foreign_abi: bool,
     /// One-based index into the program's target feature lists.
     pub target_features: Option<NonZeroU32>,
+    /// SigSyn::async_no_suspend.
+    pub async_no_suspend: bool,
     /// SigSyn::variadic
     pub variadic: bool,
     pub is_main: bool,
@@ -2618,6 +2620,7 @@ impl Insts {
             extern_rust: false,
             foreign_abi: b.foreign_abi,
             target_features: b.target_features,
+            async_no_suspend: b.async_no_suspend,
             variadic: false,
             is_main: false,
             impl_of,
@@ -5457,6 +5460,7 @@ impl Program {
                     extern_rust: ss.extern_rust,
                     foreign_abi: ss.foreign_abi || ss.is_extern && !ss.extern_rust,
                     target_features,
+                    async_no_suspend: ss.async_no_suspend,
                     variadic: ss.variadic,
                     is_main: ss.is_main || resolved_entry,
                     impl_of,

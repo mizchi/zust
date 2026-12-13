@@ -207,6 +207,23 @@ fn invoke(f: UnsafeCallback) -> u8 { unsafe { f() } }
 }
 
 #[test]
+fn callable_impl_inference_requires_the_future_bounds() {
+    let source = include_str!("acg/callable_impl_arguments.rs");
+    let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for body in [
+        "async fn zero() -> u16 { 7 }",
+        "async fn zero() -> u8 { let value = std::rc::Rc::new(7u8); async {}.await; *value }",
+    ] {
+        let invalid = source.replace("async fn zero() -> u8 { 7 }", body);
+        let call_line = invalid.lines().position(|line| line.contains("dispatch(zero")).unwrap() + 1;
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.line == call_line), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn calls_through_type_parameters_require_callable_bounds() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "fn invoke<F CALLABLE>(f: F) { f(); }\nfn main() { invoke(|| {}); }";

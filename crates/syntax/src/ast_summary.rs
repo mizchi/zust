@@ -1335,6 +1335,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         extern_rust: false,
         foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
         target_features: None,
+        async_no_suspend: false,
         variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
@@ -5289,6 +5290,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
     }
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
     sig.target_features = target_features(&item.attrs);
+    sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
     check_exported_generics(item, &sig)?;
     // (E0106: a method with no receiver elides as a free fn; the program's, not the prelude's, which writes no
     // lifetimes: the driver reports it of the program's items)
@@ -6138,6 +6140,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
     sig.target_features = target_features(&item.attrs);
+    sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
     let const_array = sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty();
     if const_array && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC]) {
         note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
@@ -6780,6 +6783,8 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
             ItemKind::Fn(fs, body) => {
                 let mut sig = parse_sig(fs, false, false, Some(ow))?;
                 sig.target_features = target_features(&item.attrs);
+                sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async")
+                    && body.as_ref().is_some_and(|body| !crate::ast_closure::may_suspend(body));
                 sig.has_body = body.is_some();
                 // (`fn f(&self) -> impl Tr;` in a trait: each impl's method has its own type from its body; the
                 // declaration's type is a placeholder (calls through a type parameter do not know it))
