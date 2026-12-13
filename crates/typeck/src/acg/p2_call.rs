@@ -8538,18 +8538,27 @@ impl Cx<'_> {
                 {
                     continue;
                 }
-                let cands = self.impl_args_for_bound(&tr, st);
-                if let [a] = cands.as_slice() {
-                    if a.len() == want.len() {
-                        let mut s2 = sol.to_vec();
-                        // A projection with a known base constrains the impl's argument.
-                        if want.iter().zip(a).all(|(&w, &x)| {
-                            let formal = self.prog.partial_subst(w, sol);
-                            self.prog.match_ty_exact(formal, x, &mut s2)
-                        }) {
-                            sol.copy_from_slice(&s2);
-                        }
+                let candidates = self.impl_args_for_bound(&tr, st);
+                let array_conversion = tr == "From" && matches!(want.as_slice(), [Ty::Array(..)])
+                    && !self.prog.tdb.user.contains(&tr);
+                if !array_conversion && candidates.len() != 1 {
+                    continue;
+                }
+                // The standard identity conversion can supply the array length.
+                // Other conversions for the result type have to match the written source type.
+                let identity = (array_conversion && matches!(st, Ty::Array(..))).then(|| vec![st]);
+                let mut inferred = candidates.into_iter().chain(identity).filter_map(|args| {
+                    if args.len() != want.len() {
+                        return None;
                     }
+                    let mut solution = sol.to_vec();
+                    want.iter().zip(args).all(|(&formal, actual)| {
+                        let formal = self.prog.partial_subst(formal, sol);
+                        self.prog.match_ty_exact(formal, actual, &mut solution)
+                    }).then_some(solution)
+                });
+                if let Some(candidate) = inferred.next() && inferred.all(|other| other == candidate) {
+                    sol.copy_from_slice(&candidate);
                 }
             }
         }
