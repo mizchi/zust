@@ -17865,16 +17865,33 @@ impl Program {
         let &result = self.struct_index.get("Result")?;
         // (an impl for a reference, `impl<'a> TryFrom<&'a mut Value> for &'a mut Schema`, names its fn `__ref_try_from`)
         let named = |n: &str| self.fns_named(n).unwrap_or(&[]).iter().copied();
+        let mut generic_impl = None;
         let mut matches = named("try_from").chain(if matches!(target, Ty::Ref(..)) { Some(named("__ref_try_from")) } else { None }.into_iter().flatten()).filter_map(|id| {
             let sig = &self.sigs[id as usize];
-            if sig.is_generic() || sig.self_ty != Some(target) || sig.params != [source]
-                || sig.impl_trait.as_deref().is_none_or(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() != Some("TryFrom"))
-            {
+            if sig.impl_trait.as_deref().is_none_or(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() != Some("TryFrom")) {
                 return None;
             }
-            let Ty::Struct(sid) = sig.ret else { return None };
+            let ret = if sig.is_generic() {
+                let [param] = sig.params.as_slice() else { return None };
+                let mut matched = vec![None; sig.generics.len()];
+                if !self.match_ty_exact(sig.self_ty?, target, &mut matched) || !self.match_ty_exact(*param, source, &mut matched) {
+                    return None;
+                }
+                let (clause, slots) = generic_impl.get_or_insert_with(|| self.tdb.select_standard_try_from(self, source, target)).as_ref()?;
+                if clause.self_ty != sig.self_ty || clause.args.as_deref() != Some(sig.params.as_slice()) || slots.len() != sig.generics.len() {
+                    return None;
+                }
+                let slots = slots.iter().copied().collect::<Option<Vec<_>>>()?;
+                self.subst(sig.ret, &slots)
+            } else {
+                if sig.self_ty != Some(target) || sig.params != [source] {
+                    return None;
+                }
+                sig.ret
+            };
+            let Ty::Struct(sid) = ret else { return None };
             let [value, error] = self.structs[sid as usize].args.as_slice() else { return None };
-            (self.base_of(sid) == result && *value == target).then_some((id, sig.ret, *error))
+            (self.base_of(sid) == result && *value == target && !self.has_param(*error)).then_some((id, ret, *error))
         });
         let selected = matches.next()?;
         matches.next().is_none().then_some(selected)

@@ -11228,3 +11228,16 @@ fn main() {}
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(diagnostics[0].msg.contains("`captured`") && diagnostics[0].msg.contains("E0373"), "{diagnostics:?}");
 }
+
+#[test]
+fn generic_try_into_requires_the_try_from_impls_bounds() {
+    let src = include_str!("acg/generic_try_into_from_try_from.rs");
+    for bad in [
+        src.replace("let bytes: &[u8] = &[7u8];", "let bytes: &[u16] = &[7u16];"),
+        src.replace("B: TryInto<Decoded>", "B: TryInto<Decoded, Error = ()>"),
+    ] {
+        let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+        let diagnostics = session.check(&bad);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("TryInto<Decoded") && d.msg.contains("not satisfied")), "{diagnostics:?}");
+    }
+}
