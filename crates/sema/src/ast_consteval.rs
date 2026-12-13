@@ -544,11 +544,17 @@ fn const_slice_from_byte_parts(prog: &Program, e: &Expr, element: Ty, depth: u32
     let [pointer, length] = args.as_slice() else { return None };
     let (pointer, pointee) = match strip_parens(pointer) {
         Expr::Cast(pointer, target) => {
-            let crate::parse::Ty::Ptr(false, pointee) = target.as_ref() else { return None };
-            (strip_parens(pointer), Some(pointee.as_ref()))
+            let pointee = match target.as_ref() {
+                crate::parse::Ty::Ptr(false, pointee) => Some(pointee.as_ref()),
+                _ => None,
+            };
+            (strip_parens(pointer), pointee)
         }
         Expr::MethodCall(pointer, method, types, args, _) if method == "cast" && args.is_empty() => {
             let [crate::parse::GArg::Ty(pointee)] = types.as_slice() else { return None };
+            if prog.resolve(&crate::ast_types::tysyn(pointee, None).ok()?).ok()? != element {
+                return None;
+            }
             (strip_parens(pointer), Some(pointee))
         }
         pointer => (pointer, None),
@@ -575,11 +581,6 @@ fn const_slice_from_byte_parts(prog: &Program, e: &Expr, element: Ty, depth: u32
         _ => false,
     };
     Some((|| {
-        if let Some(pointee) = pointee
-            && prog.resolve(&crate::ast_types::tysyn(pointee, None)?)? != element
-        {
-            return Err("mismatched constant slice pointer type".into());
-        }
         if alignment != 1 || width == 0 || !plain_bytes {
             return Err("unsupported element layout for a slice of constant bytes".into());
         }
