@@ -5244,7 +5244,7 @@ impl Cx<'_> {
     /// If a one-segment path is a const (not a local variable), its index
     /// The value of `N` (const generics). A local variable of the same name is the variable
     pub(crate) fn const_generic(&self, e: &Expr) -> Option<u128> {
-        let Expr::Path(_, p) = e else { return None };
+        let Expr::Path(None, p) = e else { return None };
         let id = ident_of(p)?;
         if self.lookup(id).is_some() {
             return None;
@@ -5254,7 +5254,7 @@ impl Cx<'_> {
 
     /// the declared type of the const generic parameter `e` names, when it is not usize (`const B: bool`)
     pub(crate) fn const_generic_ty(&self, e: &Expr) -> Option<Ty> {
-        let Expr::Path(_, p) = e else { return None };
+        let Expr::Path(None, p) = e else { return None };
         let id = ident_of(p)?;
         let sig = self.prog.sigs.get(self.root as usize)?;
         let (_, bs) = sig.generics.iter().find(|(n, _)| n == id)?;

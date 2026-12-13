@@ -1975,6 +1975,18 @@ impl Cx<'_> {
                 let target = self.fn_aliases.iter().rev().find(|a| a.0 == n).unwrap().1;
                 self.expr(target, expected)
             }
+            // An unqualified const parameter is a local value, before a variant of the same name.
+            Expr::Path(..) if self.const_generic(e).is_some() => {
+                let n = self.const_generic(e).unwrap();
+                // (`const B: bool` / `const N: u8`: the parameter's declared type; a usize one takes an expected integer
+                // type)
+                let t = match (self.const_generic_ty(e), expected) {
+                    (Some(t), _) => t,
+                    (None, Some(t)) if t.is_int() => t,
+                    _ => Ty::Usize,
+                };
+                Ok((Some(self.int_const(t, n as i128)), t))
+            }
             Expr::Path(_, p) if self.is_variant_path(p) || p.segs.len() >= 2 => {
                 let Some((sid, vi)) = self.prog.variant_by_p(&PPath::of(p), self.self_sid) else {
                     return self.path_value(e, expected);
@@ -2009,18 +2021,6 @@ impl Cx<'_> {
                 r
             }
             Expr::Match(..) => self.match_(e, expected),
-            // N of const generics: the length in the instance's type argument
-            Expr::Path(..) if self.const_generic(e).is_some() => {
-                let n = self.const_generic(e).unwrap();
-                // (`const B: bool` / `const N: u8`: the parameter's declared type; a usize one takes an expected integer
-                // type)
-                let t = match (self.const_generic_ty(e), expected) {
-                    (Some(t), _) => t,
-                    (None, Some(t)) if t.is_int() => t,
-                    _ => Ty::Usize,
-                };
-                Ok((Some(self.int_const(t, n as i128)), t))
-            }
             // A const embeds the expression itself
             Expr::Path(..) if self.const_of(e).is_some() => {
                 let ci = self.const_of(e).unwrap();
