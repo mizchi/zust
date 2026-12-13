@@ -3236,6 +3236,12 @@ impl Cx<'_> {
             return Ans::Yes;
         }
         if borrow_query.is_none() && !self.db.user.contains(tr) {
+            if self.strict && matches!(tr, "From" | "Into") && let Some([other]) = args {
+                let (source, target) = if tr == "Into" { (t, *other) } else { (*other, t) };
+                if !self.db.user.contains("From") && self.standard_from(fuel - 1, source, target) {
+                    return Ans::Yes;
+                }
+            }
             if let Some(bs) = self.rigid_bounds(t) {
                 // (an impl's parameter: a std trait only by its bounds)
                 let iterator_trait = iterator_supertraits(tr).is_some();
@@ -4120,6 +4126,36 @@ impl Cx<'_> {
             })
     }
 
+    /// Standard `Into` reverses the same `From` obligation. Use only conversions
+    /// we can prove from resolved types, since this can select a blanket impl.
+    #[cold]
+    fn standard_from(&mut self, fuel: u32, source: Ty, target: Ty) -> bool {
+        if self.p.maybe_unsized(source) || self.p.maybe_unsized(target) {
+            return false;
+        }
+        if source == target {
+            // Equal erased references need not be the same Rust type. A rigid
+            // parameter, in contrast, denotes the same type at both positions.
+            return self.p.is_placeholder_ty(source) || self.p.types_without_lifetimes(source, 0);
+        }
+        let Ty::Box(Ty::Dyn(object)) = target else { return false };
+        let (error, send, sync) = crate::types::dyn_autos(object);
+        if !matches!(error, "Error" | "std::error::Error" | "core::error::Error")
+            || self.db.user.contains("Error") || send != sync
+        {
+            return false;
+        }
+        // The string conversions own a copy. `From<E: Error>` stores E and
+        // requires it to outlive the object (which may default to 'static).
+        if matches!(source, Ty::Ref(false, Ty::Str))
+            || matches!(source, Ty::Struct(id) if matches!(prelude_struct_name(self.p, id), "String" | "__CowStr"))
+        {
+            return true;
+        }
+        self.p.types_without_lifetimes(source, 0) && self.solve(fuel, source, "Error", "Error", Some(&[])) == Ans::Yes
+            && (!send || self.auto_goal(source, "Send", &[]) == Ans::Yes && self.auto_goal(source, "Sync", &[]) == Ans::Yes)
+    }
+
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
@@ -4367,13 +4403,17 @@ mod tests {
     use super::{Ans, Cx, FUEL, MEMOIZE_AFTER, Program, Search, Ty, pred_of};
 
     fn program(source: &str) -> Program {
+        program_with_prelude(source, usize::MAX)
+    }
+
+    fn program_with_prelude(source: &str, user_items: usize) -> Program {
         let items = crate::lexer::split(source).unwrap();
         let mut summaries = Vec::new();
         for item in &items {
             let owner = crate::ast_summary::owner_of(item, &summaries);
             summaries.push(crate::ast_summary::parse_and_summarize(source, item, owner.as_ref()).unwrap());
         }
-        Program::build_with(&items, &mut summaries, false, items.len()).unwrap()
+        Program::build_with(&items, &mut summaries, false, user_items.min(items.len())).unwrap()
     }
 
     #[test]
@@ -4398,6 +4438,50 @@ mod tests {
         let mut cx = Cx { db: &p.tdb, p: &p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         assert_eq!(cx.solve_pred(FUEL, &pred_of(&p, ty, "A", &[]).unwrap()), Ans::Yes);
         assert!(cx.steps < 256, "visited {} goals", cx.steps);
+    }
+
+    #[test]
+    fn reflexive_conversion_proofs_require_a_sized_type_without_erased_lifetimes() {
+        let p = program("trait Object {} struct Tag; struct Owned(Box<dyn Object>); struct Borrowed<'a>(&'a str);
+            fn placeholders<T, U: ?Sized>() {}");
+        let resolve = |name: &str| p.resolve_g(&super::TySyn::Named(name.into()), &[]).unwrap();
+        let tag = resolve("Tag");
+        let owned = resolve("Owned");
+        let borrowed = resolve("Borrowed");
+        let function = p.index["placeholders"];
+        let rigid = Ty::Struct(p.placeholder(function, 0, "T", &[]));
+        let maybe_unsized = Ty::Struct(p.placeholder(function, 1, "U", &["?Sized".to_string()]));
+        let slice = Ty::Ref(false, crate::types::intern(Ty::Str));
+        let mut cx = Cx { db: &p.tdb, p: &p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        for trait_name in ["From", "Into"] {
+            for ty in [Ty::Unit, tag, owned, rigid] {
+                assert_eq!(cx.solve(FUEL, ty, trait_name, trait_name, Some(&[ty])), Ans::Yes);
+            }
+            for ty in [Ty::Str, slice, borrowed, maybe_unsized] {
+                assert_ne!(cx.solve(FUEL, ty, trait_name, trait_name, Some(&[ty])), Ans::Yes);
+            }
+        }
+    }
+
+    #[test]
+    fn boxed_error_conversion_proofs_require_the_objects_bounds() {
+        let source = "struct Owned(Box<dyn Error + Send + Sync>); impl Error for Owned {}
+            struct Borrowed<'a>(&'a str); impl Error for Borrowed<'_> {}
+            struct ThreadLocal(*mut u8); impl Error for ThreadLocal {}
+            struct Missing;";
+        let user_items = crate::lexer::split(source).unwrap().len();
+        let p = program_with_prelude(&format!("{source} trait Error {{}}"), user_items);
+        let holds = |name: &str, bound| {
+            let ty = p.resolve_g(&super::TySyn::Named(name.into()), &[]).unwrap();
+            p.tdb.holds_exact(&p, ty, bound)
+        };
+        let thread_safe = "Into<Box<dyn Error + Send + Sync>>";
+        assert_eq!(holds("Owned", thread_safe), Ans::Yes);
+        assert_eq!(holds("ThreadLocal", "Into<Box<dyn Error>>"), Ans::Yes);
+        for name in ["Borrowed", "ThreadLocal", "Missing"] {
+            assert_ne!(holds(name, thread_safe), Ans::Yes);
+        }
+        assert_ne!(holds("Owned", "Into<Box<dyn Error + Send>>"), Ans::Yes);
     }
 
     #[test]
