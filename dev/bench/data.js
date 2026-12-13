@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797162487783,
+  "lastUpdate": 1797162495759,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -398355,6 +398355,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/574bb2edb82668f245ff2827f51d5d46a36e05c1"
         },
         "date": 1797161443884,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75.758,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 71.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.583,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6bf0773cbf8bfd59fcfa1f521ccae740f34b07e7",
+          "message": "Evaluate array and slice arguments in const array functions (#1963)\n\n* Evaluate array and slice arguments in const array functions\n\n* Preserve generic pointer casts in constant slices",
+          "timestamp": "2026-12-13T20:33:47+09:00",
+          "tree_id": "52835c719fdf2f3cd961862d4a090e6058989227",
+          "url": "https://github.com/mizchi/zust/commit/6bf0773cbf8bfd59fcfa1f521ccae740f34b07e7"
+        },
+        "date": 1797162494708,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
