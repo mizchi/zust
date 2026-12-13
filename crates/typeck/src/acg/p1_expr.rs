@@ -8857,12 +8857,25 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
-        // (`From::from(x)` where a `Box<dyn Error>` is expected: std's `From<E: Error>` / `From<&str>` of it)
-        if let (Expr::Path(None, p), [arg], Some(want @ Ty::Box(Ty::Dyn(tr)))) = (strip_paren(func), cargs.as_slice(), expected) {
-            if p.segs.len() == 2 && p.segs[0].name == "From" && p.segs[1].name == "from" && crate::types::dyn_autos(tr).0 == "Error" {
-                if let Some(r) = self.expr_into_dyn_error(arg, want)? {
-                    return Ok(r);
-                }
+        // The trait path can take its target from the result context. A
+        // type alias for Box<dyn Error> supplies that target directly.
+        if let (Expr::Path(None, p), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [owner, method] = p.segs.as_slice()
+            && method.name == "from"
+        {
+            let target = if owner.name == "From" {
+                expected
+            } else if method.args.is_empty() && self.prog.aliases.contains_key(&owner.name) && self.callee(func).is_none() {
+                let path = Path { segs: vec![owner.clone()], ..p.clone() };
+                self.parse_ty(&crate::parse::Ty::Path(None, path)).ok()
+            } else {
+                None
+            };
+            if let Some(want @ Ty::Box(Ty::Dyn(tr))) = target
+                && crate::types::dyn_autos(tr).0 == "Error"
+                && let Some(result) = self.expr_into_dyn_error(arg, want)?
+            {
+                return Ok(result);
             }
         }
         // (`From::from(x)` where a struct with `from`s of its own is expected (allocator-api2's `From::from(s.as_bytes())`
