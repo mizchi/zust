@@ -2756,6 +2756,46 @@ fn move_closure_holds_what_its_value_captures_hold() {
     assert_eq!(check("fn f<'a>(s: &'a str) -> impl Fn() -> usize + 'a {\n    move || s.len()\n}\nfn main() {\n    let v = vec![1u32, 2];\n    let r = &v;\n    let g = move || r.len();\n    println!(\"{} {}\", f(\"ab\")(), g());\n}\n"), vec![]);
 }
 
+#[test]
+fn owned_clone_preserves_references_in_the_pointee() {
+    let source = r#"use std::ops::Deref;
+#[derive(Clone)]
+struct Chain<'a>(Vec<&'a [u8]>);
+struct Session<'a> { chain: Chain<'a> }
+impl<'a> Session<'a> {
+    fn chain(&self) -> &Chain<'a> { &self.chain }
+}
+struct Wrapper<T>(T);
+impl<T> Deref for Wrapper<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+fn save<'a>(session: Option<Wrapper<Session<'a>>>, target: &mut Option<Chain<'a>>) {
+    if let Some(session) = session {
+        *target = Some(session.chain().clone());
+    }
+}
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let local_reference = r#"#[derive(Clone)]
+struct Chain<'a>(Vec<&'a u8>);
+struct Session<'a> { chain: Chain<'a> }
+impl<'a> Session<'a> {
+    fn chain(&self) -> &Chain<'a> { &self.chain }
+}
+fn save<'a>(target: &mut Option<Chain<'a>>) {
+    let local = 5;
+    let session = Session { chain: Chain(vec![&local]) };
+    *target = Some(session.chain().clone());
+}
+fn main() {}
+"#;
+    errors_at(local_reference, &[(9, "`local` does not live long enough")], "borrow held by the cloned value");
+}
+
 /// `(&x).clone()` with x: T and no `Clone` bound is the reference's copy: it borrows x (borrowck/
 /// borrowck-return-variable-on-stack-via-clone.rs, E0515)
 #[test]
