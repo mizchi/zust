@@ -10,6 +10,14 @@ fn ambiguous_static_trait_call_needs_an_owner_type() {
 }
 
 #[test]
+fn ambiguous_static_trait_function_item_needs_a_signature() {
+    let declarations = include_str!("acg/static_trait_function_item_owner.rs").split("fn main()").next().unwrap();
+    let source = format!("{declarations}fn main() {{ let _ = Count::from_count; }}");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Count<..>") && d.msg.contains("E0283")), "{diagnostics:?}");
+}
+
+#[test]
 fn format_arguments_cannot_outlive_their_temporary() {
     let cases = [
         (r#"
