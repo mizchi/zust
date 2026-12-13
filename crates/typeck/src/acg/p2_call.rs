@@ -9319,6 +9319,29 @@ impl Cx<'_> {
                 return err(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(pt), self.prog.tn(at)));
             }
         }
+        // (a fn item given for a parameter bounded by a trait of the program's: the item's own type, which no impl can
+        // name, not the fn pointer type it coerces to (`impl Foo for fn() -> bool`). Only a blanket impl could give it
+        // the trait (`impl<F: Fn() -> bool> Foo for F`). rustc's E0277 "the trait bound `fn() -> bool {example}: Foo`
+        // is not satisfied", traits/fn-pointer/fn-trait-cast-diagnostic)
+        if let Some((args, skip)) = expressions {
+            for (index, (&pt, &at)) in sig.params.iter().zip(arg_tys).enumerate() {
+                let (Ty::Param(k), Ty::Fn(_)) = (pt, at) else { continue };
+                let Some(arg) = index.checked_sub(skip).and_then(|i| args.get(i)) else { continue };
+                let Some(item) = self.fn_item(strip_paren(arg)) else { continue };
+                if self.prog.sigs[item as usize].is_generic() {
+                    continue;
+                }
+                let Some((_, bounds)) = sig.generics.get(k as usize) else { continue };
+                let unmet = bounds.iter().find(|b| {
+                    let tr = b.split('<').next().unwrap_or(b).trim();
+                    self.prog.tdb.user.contains(tr) && !self.prog.blanket_traits.contains(tr) && !self.prog.blanket_bounds.contains_key(tr)
+                });
+                if let Some(b) = unmet {
+                    let name = self.prog.names[item as usize].rsplit("::").next().unwrap_or("");
+                    return err(span, format!("the trait bound `{} {{{name}}}: {b}` is not satisfied (E0277)", self.prog.tn(at)));
+                }
+            }
+        }
         // 引数から決まらない型パラメータは期待される戻り値型から (`let s: S<i64> = S::new()`)
         // (or, of a method call nothing expects a type of, the type inference's: peek_ret)
         let ret_hint = ret_hint.or_else(|| match self.peek_ret {
@@ -9500,6 +9523,9 @@ impl Cx<'_> {
                 }
                 // Unit impls are indexed with the name of the empty tuple.
                 Ty::Unit => self.trait_candidate_where(&format!("#tuple0::{m}"), tr0.unwrap_or(""), |i| self.self_fits(i, Ty::Unit)),
+                // (an impl for a fn pointer type, `impl Foo for fn() -> u8`: `__fnptr::m` of the one for this type, as
+                // for a `dyn Foo` made of a `&fn() -> u8`; "`Foo::go` has no implementation" before)
+                t @ Ty::Fn(_) => self.trait_candidate_where(&format!("__fnptr::{m}"), tr0.unwrap_or(""), |i| self.self_fits(i, t)),
                 // (an impl of the trait for a reference type (`impl<'a> Foo for &'a isize`): its method, as for a
                 // `dyn Foo` made of a `&isize`)
                 // (named `__ref_m` of the referent's type: the impl of the trait the call names among them, for this

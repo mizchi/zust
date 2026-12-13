@@ -13819,3 +13819,48 @@ fn part148_trait_paths_beside_an_import_of_the_trait() {
         ("use std::clone::Clone;\n#[derive(Clone)]\nstruct X;\nmod m { pub use std::clone::Clone; }\nfn main_() {\n    let f = <X as m::Clone>::clone;\n    let _a = (f(&X), <X as Clone>::clone(&X), <X as m::Clone>::clone(&X));\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part148_methods_no_bound_gives() {
+    // (a method called on a placeholder bounded only by traits of the program's without supertraits (`X: Tr`, `Self` in a
+    // default method), that no fn of the program's or std's takes self by, and no blanket impl gives: rustc 1.97's E0599
+    // "no method named `b` found" (traits/issue-117794's form without its `impl Foo` result). Accepted before. Methods a
+    // bound, a supertrait, a blanket impl or an impl for `&T` gives, and std's methods of every type, stay accepted)
+    part118_cases(&[
+        ("trait T {\n    fn a(&self) -> u8 {\n        self.b()\n    }\n}\nfn main_() {}\n", Some((3, "no method named `b` found")), Some((3, "no method named `b` found"))),
+        ("trait Foo {}\ntrait T {\n    fn a(&self) -> u8 {\n        self.b(|| 0)\n    }\n}\nfn main_() {}\n", Some((4, "no method named `b` found")), Some((4, "no method named `b` found"))),
+        ("trait Tr { fn c(&self) -> u8; }\nfn f<X: Tr>(x: &X) -> u8 {\n    x.b()\n}\nfn main_() {}\n", Some((3, "no method named `b` found")), Some((3, "no method named `b` found"))),
+        ("trait Tr<A> { fn c(&self) -> A; }\nfn f<X: Tr<u8>>(x: &X) -> u8 {\n    x.zop(1)\n}\nfn main_() {}\n", Some((3, "no method named `zop` found")), Some((3, "no method named `zop` found"))),
+        ("trait Tr { fn c(&self) -> u8; }\nstruct W;\nimpl W { fn zap(&self) -> u8 { 3 } }\nfn f<X: Tr>(x: &X) -> u8 {\n    x.zap()\n}\nfn main_() {}\n", Some((5, "no method named `zap` found")), Some((5, "no method named `zap` found"))),
+        ("trait T {\n    fn b(&self) -> u8;\n    fn a(&self) -> u8 { self.b() }\n}\nfn main_() {}\n", None, None),
+        ("trait U { fn b(&self) -> u8 { 1 } }\nimpl<X: ?Sized> U for X {}\ntrait T {\n    fn a(&self) -> u8 { self.b() }\n}\nfn main_() {}\n", None, None),
+        ("trait Tr {}\ntrait U { fn b(&self) -> u8 { 1 } }\nimpl<X: Tr> U for X {}\nfn f<X: Tr>(x: &X) -> u8 { x.b() }\nfn main_() {}\n", None, None),
+        ("trait T {\n    fn a(&self) -> u8 { let _c = self.clone(); 1 }\n}\nfn main_() {}\n", None, None),
+        ("trait Tr {}\ntrait Ext { fn b(&self) -> u8; }\nimpl<'a, T: Tr> Ext for &'a T { fn b(&self) -> u8 { 2 } }\nfn f<X: Tr>(x: &X) -> u8 { x.b() }\nfn main_() {}\n", None, None),
+        ("trait S { fn b(&self) -> u8; }\ntrait T: S {\n    fn a(&self) -> u8 { self.b() }\n}\nfn main_() {}\n", None, None),
+        ("trait T {\n    fn a(&self) -> String { format!(\"{}\", self.b()) }\n    fn b(&self) -> u8 { 1 }\n}\nfn f<X: T>(x: &X) -> String { x.a() }\nfn main_() {}\n", None, None),
+        ("trait Tr { fn c(&self) -> u8; }\nfn f<X: Tr>(x: &X) -> u8 {\n    let v = vec![1u8];\n    v.len() as u8 + x.c()\n}\nfn main_() {}\n", None, None),
+        ("trait Tr { fn c(&self) -> u8; }\nfn f<X: Tr>(x: &X) -> u8 {\n    let y: u32 = x.c().into();\n    y as u8\n}\nfn main_() {}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part148_fn_items_against_traits_of_fn_pointers() {
+    // (a fn item for a parameter bounded by a trait of the program's, or made a `&dyn` of one: the item's own type, which
+    // no impl names, not the fn pointer type `impl Foo for fn() -> bool` is for. rustc 1.97's E0277 "the trait bound
+    // `fn() -> bool {example}: Foo` is not satisfied" (traits/fn-pointer); accepted before. A fn pointer value, a cast,
+    // a blanket impl and a closure cast stay accepted, and a `&dyn Foo` of a fn pointer calls the impl's method
+    // ("`Foo::go` has no implementation" before))
+    part118_cases(&[
+        ("trait Foo {}\nimpl Foo for fn() -> bool {}\nfn example() -> bool { true }\nfn do_on_foo(v: impl Foo) {}\nfn main_() {\n    do_on_foo(example);\n}\n", Some((6, "the trait bound `fn() -> bool {example}: Foo` is not satisfied")), Some((6, "the trait bound `fn() -> bool {example}: Foo` is not satisfied"))),
+        ("trait Foo {}\nimpl Foo for fn() {}\nstruct S;\nimpl S { fn d<T: Foo>(&self, v: T) {} }\nfn ex() {}\nfn main_() { S.d(ex); }\n", Some((6, "the trait bound `fn() {ex}: Foo` is not satisfied")), Some((6, "the trait bound `fn() {ex}: Foo` is not satisfied"))),
+        ("trait Foo {}\nimpl Foo for fn(u8) -> u8 {}\nfn ex(x: u8) -> u8 { x }\nfn main_() {\n    let _x: &dyn Foo = &ex;\n}\n", Some((5, "the trait bound `fn(u8) -> u8 {ex}: Foo` is not satisfied")), Some((5, "the trait bound `fn(u8) -> u8 {ex}: Foo` is not satisfied"))),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn main_() {\n    let _x: &dyn Foo = &ex;\n}\n", Some((5, "the trait bound `fn() {ex}: Foo` is not satisfied")), Some((5, "the trait bound `fn() {ex}: Foo` is not satisfied"))),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn d<T: Foo>(v: T) {}\nfn ex() {}\nfn main_() { let p: fn() = ex; d(p); d(ex as fn()); }\n", None, None),
+        ("trait Foo {}\nimpl<F: Fn()> Foo for F {}\nfn d<T: Foo>(v: T) {}\nfn ex() {}\nfn main_() { d(ex); let _x: &dyn Foo = &ex; }\n", None, None),
+        ("trait Foo {}\nimpl<T: Copy> Foo for T {}\nfn d<T: Foo>(v: T) {}\nfn ex() {}\nfn main_() { d(ex); }\n", None, None),
+        ("trait Foo {}\nimpl Foo for fn() {}\nfn d<T: Foo>(v: T) {}\nfn ex() {}\nfn main_() {\n    let ex: fn() = ex;\n    d(ex);\n    let _x: &dyn Foo = &ex;\n}\n", None, None),
+        ("trait Foo {}\nimpl Foo for fn(u8) -> u8 {}\nfn d<T: Foo>(v: T) {}\nfn main_() { d((|x: u8| x) as fn(u8) -> u8); }\n", None, None),
+        ("trait Foo { fn go(&self) -> u8; }\nimpl Foo for fn() -> u8 { fn go(&self) -> u8 { self() } }\nfn ex() -> u8 { 7 }\nfn main_() {\n    let p: fn() -> u8 = ex;\n    let x: &dyn Foo = &p;\n    let y: &dyn Foo = &(ex as fn() -> u8);\n    let _ = (x.go(), y.go());\n}\n", None, None),
+    ]);
+}
