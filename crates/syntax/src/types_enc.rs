@@ -67,8 +67,13 @@ impl Enc for TySyn {
                 out.push(31);
                 n.enc(out);
             }
-            TySyn::FnPtr(v, foreign_abi) => {
-                out.push(if *foreign_abi { 39 } else { 32 });
+            TySyn::FnPtr(v, qualifiers) => {
+                out.push(match (qualifiers.foreign_abi, qualifiers.is_unsafe) {
+                    (false, false) => 32,
+                    (true, false) => 39,
+                    (false, true) => 40,
+                    (true, true) => 41,
+                });
                 v.enc(out);
             }
             TySyn::Assoc(b, n) => {
@@ -92,7 +97,9 @@ impl Enc for TySyn {
             28 => TySyn::Str,
             c @ (29 | 30) => TySyn::Ptr(c == 30, Box::new(TySyn::dec(r)?)),
             31 => TySyn::Dyn(String::dec(r)?),
-            tag @ (32 | 39) => TySyn::FnPtr(Vec::dec(r)?, tag == 39),
+            tag @ (32 | 39..=41) => TySyn::FnPtr(Vec::dec(r)?, FnQualifiers {
+                foreign_abi: matches!(tag, 39 | 41), is_unsafe: tag >= 40,
+            }),
             33 => TySyn::Assoc(Box::new(TySyn::dec(r)?), String::dec(r)?),
             34 => TySyn::Infer,
             35 => TySyn::Prim(Ty::Vec(u16::try_from(u64::dec(r)?).ok()?)),
@@ -133,6 +140,7 @@ crate::enc_struct!(SigSyn {
     is_extern,
     extern_rust,
     foreign_abi,
+    target_features,
     variadic,
     is_main,
     impl_of,

@@ -610,7 +610,7 @@ pub enum Ty {
     Slice(Box<Ty>),
     Array(Box<Ty>, Box<Expr>),
     Tuple(Vec<Ty>),
-    Fn(Vec<Ty>, Box<Ty>, bool),
+    Fn(Vec<Ty>, Box<Ty>, crate::types::FnQualifiers),
     Impl(Vec<Bound>),
     Dyn(Vec<Bound>),
     Never,
@@ -1188,7 +1188,7 @@ pub struct Generics {
     pub params: Vec<GParam>,
     pub preds: Vec<(Ty, Vec<Bound>)>,
     /// Original subject tokens of compound predicates. Ty discards array lengths in
-    /// its display and erases a function pointer's qualifiers during parsing.
+    /// its display and collapses distinct foreign calling conventions during parsing.
     pub predicate_subjects: Vec<(usize, String, bool)>,
 }
 
@@ -2510,7 +2510,7 @@ impl Parser<'_> {
         let safe_fn = self.fragment && self.is_ident("safe") && self.peek_ident(1, "fn");
         if self.is_ident("fn") || self.is_ident("unsafe") || self.is_ident("extern") || safe_fn {
             self.i += usize::from(safe_fn);
-            self.eat_ident("unsafe");
+            let is_unsafe = self.eat_ident("unsafe");
             let mut foreign_abi = self.eat_ident("extern");
             if foreign_abi && let Some(abi) = self.tok(0).filter(|t| t.kind == TokKind::Lit) {
                 foreign_abi = crate::cfg::str_value(&abi.text).as_deref() != Some("Rust");
@@ -2547,7 +2547,7 @@ impl Parser<'_> {
             }
             self.expect_close(")")?;
             let ret = if self.eat_punct("->") { self.ty_no_bounds()? } else { Ty::Tuple(Vec::new()) };
-            return Ok(Ty::Fn(ps, Box::new(ret), foreign_abi));
+            return Ok(Ty::Fn(ps, Box::new(ret), crate::types::FnQualifiers { foreign_abi, is_unsafe }));
         }
         if self.is_punct("<") {
             // `<T as Trait>::Name`
@@ -5677,10 +5677,10 @@ pub fn ty_text(t: &Ty) -> String {
             let v: Vec<String> = v.iter().map(ty_text).collect();
             format!("({})", v.join(", "))
         }
-        Ty::Fn(ps, r, foreign_abi) => {
+        Ty::Fn(ps, r, qualifiers) => {
             let v: Vec<String> = ps.iter().map(ty_text).collect();
-            let abi = if *foreign_abi { "extern \"C\" " } else { "" };
-            format!("{abi}fn({}) -> {}", v.join(", "), ty_text(r))
+            let prefix = qualifiers.prefix();
+            format!("{prefix}fn({}) -> {}", v.join(", "), ty_text(r))
         }
         Ty::Impl(bs) => format!("impl {}", bounds_text(bs)),
         Ty::Dyn(bs) => format!("dyn {}", bounds_text(bs)),

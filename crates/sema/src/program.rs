@@ -6,6 +6,7 @@
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 type HashSet<K> = crate::fxhash::FxSet<K>;
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::fxhash::{FxMap, FxSet};
@@ -71,6 +72,8 @@ pub struct FnSig {
     pub extern_rust: bool,
     /// A non-Rust ABI, including on functions defined in the program.
     pub foreign_abi: bool,
+    /// One-based index into the program's target feature lists.
+    pub target_features: Option<NonZeroU32>,
     /// SigSyn::variadic
     pub variadic: bool,
     pub is_main: bool,
@@ -95,6 +98,10 @@ pub struct FnSig {
 }
 
 impl FnSig {
+    pub fn pointer_is_unsafe(&self) -> bool {
+        self.is_unsafe || self.target_features.is_some()
+    }
+
     /// Whether it needs monomorphization (it is not compiled directly)
     pub fn is_generic(&self) -> bool {
         !self.generics.is_empty()
@@ -1055,6 +1062,7 @@ pub struct Program {
     std_os_string_alias: bool,
     std_os_str_alias: bool,
     pub sigs: Vec<FnSig>,
+    target_feature_lists: Vec<Vec<String>>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
     /// Impl headers for trait methods whose borrowed string-like Self may share the str representation.
@@ -2609,6 +2617,7 @@ impl Insts {
             is_extern: false,
             extern_rust: false,
             foreign_abi: b.foreign_abi,
+            target_features: b.target_features,
             variadic: false,
             is_main: false,
             impl_of,
@@ -2898,6 +2907,15 @@ impl Drop for ScopeGuard {
 }
 
 impl Program {
+    pub fn pointer_is_unsafe_in(&self, callee: &FnSig, caller: u32) -> bool {
+        callee.is_unsafe || callee.target_features.is_some_and(|required| {
+            self.sigs[caller as usize].target_features.is_none_or(|enabled| {
+                let enabled = &self.target_feature_lists[enabled.get() as usize - 1];
+                self.target_feature_lists[required.get() as usize - 1].iter().any(|feature| !enabled.contains(feature))
+            })
+        })
+    }
+
     /// A blanket impl's method of this name: the first stays `blanket`'s; a second one puts both in blanket_all
     fn add_blanket(&mut self, m: String, id: u32) {
         match self.blanket.get(&m) {
@@ -3530,6 +3548,7 @@ impl Program {
             std_os_string_alias: false,
             std_os_str_alias: false,
             sigs: vec![],
+            target_feature_lists: vec![],
             item_of: vec![],
             str_ref_impl_headers: FxMap::default(),
             structs: AdtTable::new(),
@@ -5426,6 +5445,10 @@ impl Program {
                 {
                     p.str_ref_impl_headers.insert(p.sigs.len() as u32, header);
                 }
+                let target_features = ss.target_features.as_deref().and_then(|features| {
+                    p.target_feature_lists.push(features.clone());
+                    NonZeroU32::new(p.target_feature_lists.len() as u32)
+                });
                 p.sigs.push(FnSig {
                     params,
                     ret,
@@ -5433,6 +5456,7 @@ impl Program {
                     is_extern: ss.is_extern,
                     extern_rust: ss.extern_rust,
                     foreign_abi: ss.foreign_abi || ss.is_extern && !ss.extern_rust,
+                    target_features,
                     variadic: ss.variadic,
                     is_main: ss.is_main || resolved_entry,
                     impl_of,
@@ -7046,7 +7070,7 @@ impl Program {
             // (a reference, a pointer, a fn pointer: no rules of what it holds, but a type of its own, which an
             // argument nesting deeper each time (`S<fn(T)>` in S<T>'s fields) tells apart)
             Ty::Ref(m, i) | Ty::Ptr(m, i) if self.has_param(*i) => DTerm::Opaque(m as u32, vec![self.dterm(*i, env)]),
-            Ty::Fn(f) if self.has_param(t) => DTerm::Opaque(2 + u32::from(f.foreign_abi), f.params.iter().chain(std::iter::once(&f.ret)).map(|&a| self.dterm(a, env)).collect()),
+            Ty::Fn(f) if self.has_param(t) => DTerm::Opaque(2 + u32::from(f.foreign_abi) + 2 * u32::from(f.is_unsafe), f.params.iter().chain(std::iter::once(&f.ret)).map(|&a| self.dterm(a, env)).collect()),
             _ => DTerm::Inert,
         }
     }
@@ -7931,7 +7955,7 @@ impl Program {
             (Ty::Ptr(..), Ty::Ref(..)) | (Ty::Ref(..), Ty::Ptr(..)) => false,
             (Ty::Array(x, _), Ty::Array(y, _)) | (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) => self.refs_agree(*x, *y, depth + 1),
             (Ty::Fn(f), Ty::Fn(g)) if f != g && depth < 16 => {
-                f.foreign_abi == g.foreign_abi && f.params.len() == g.params.len() && f.params.iter().zip(&g.params).chain([(&f.ret, &g.ret)]).all(|(&p, &q)| self.refs_agree(p, q, depth + 1))
+                f.qualifiers() == g.qualifiers() && f.params.len() == g.params.len() && f.params.iter().zip(&g.params).chain([(&f.ret, &g.ret)]).all(|(&p, &q)| self.refs_agree(p, q, depth + 1))
             }
             (Ty::Struct(x), Ty::Struct(y)) if x != y && depth < 16 => {
                 self.structs[x as usize].args.iter().zip(&self.structs[y as usize].args).all(|(&p, &q)| self.refs_agree(p, q, depth + 1))
@@ -8496,8 +8520,8 @@ impl Program {
                 true
             }
             Ty::Fn(f) => match parse_fn_bound(tr) {
-                Some((_, ps, _)) => !f.foreign_abi && ps.len() == f.params.len(),
-                None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => !f.foreign_abi,
+                Some((_, ps, _)) => f.implements_call_traits() && ps.len() == f.params.len(),
+                None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => f.implements_call_traits(),
                 None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
             },
             Ty::Ref(_, Ty::Slice(_)) if tr == "Default" => true,
@@ -8599,10 +8623,10 @@ impl Program {
             TySyn::Slice(ty) => format!("[{}]", inner(ty)?),
             TySyn::Str => "str".to_string(),
             TySyn::Dyn(bounds) => format!("dyn {bounds}"),
-            TySyn::FnPtr(types, foreign_abi) => {
+            TySyn::FnPtr(types, qualifiers) => {
                 let (result, parameters) = types.split_last()?;
-                let abi = if *foreign_abi { "extern \"C\" " } else { "" };
-                format!("{abi}fn({}) -> {}", list(parameters)?, inner(result)?)
+                let prefix = qualifiers.prefix();
+                format!("{prefix}fn({}) -> {}", list(parameters)?, inner(result)?)
             }
             TySyn::Infer => "_".to_string(),
             TySyn::Assoc(..) => return None,
@@ -10958,7 +10982,7 @@ impl Program {
             TySyn::FnPtr(v, abi) => {
                 let mut ts = v.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 let ret = ts.pop().unwrap_or(Ty::Unit);
-                Ty::Fn(intern_fn(FnTy { foreign_abi: *abi, params: ts, ret }))
+                Ty::Fn(intern_fn(FnTy { foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
             }
             TySyn::Array(inner, len) => {
                 let n = match len {
@@ -13747,7 +13771,7 @@ impl Program {
         if item.regions.is_some() && static_return.is_none() {
             return None;
         }
-        let callback = Ty::Fn(intern_fn(FnTy { foreign_abi: false, params, ret }));
+        let callback = Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
         if self.has_param(callback) || ret.is_unsized() {
             return None;
         }
@@ -13999,7 +14023,7 @@ impl Program {
         let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;
         let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
         let ret = self.resolve(&item.ret).ok()?;
-        let actual = Ty::Fn(intern_fn(FnTy { foreign_abi: item.foreign_abi, params, ret }));
+        let actual = Ty::Fn(intern_fn(FnTy { foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
         let mut solved = [None; 2];
         solved[layout.count] = Some(Ty::Array(intern(Ty::Unit), count));
         if self.has_param(actual) || ret.is_unsized() || !self.match_ty_exact(expected, actual, &mut solved) {
@@ -18482,7 +18506,7 @@ impl Program {
             if params.iter().chain([&ret]).any(|&ty| self.has_param(ty)) {
                 continue;
             }
-            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret }));
+            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
             if inferred.is_some_and(|previous| previous != candidate) {
                 return None;
             }
@@ -18584,7 +18608,7 @@ impl Program {
         let syn = crate::ast_types::tysyn(&written, None).ok()?;
         let Ty::Fn(expected) = self.resolve_env(&syn, env).ok()? else { return None };
         if params != expected.params {
-            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret: output }));
+            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret: output }));
             return Some(format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", self.tn(Ty::Fn(expected)), self.tn(got)));
         }
         (output != expected.ret).then(|| format!(
@@ -18863,6 +18887,7 @@ impl Program {
             }
             Ty::Fn(f) if self.has_param(t) => Ty::Fn(intern_fn(FnTy {
                 foreign_abi: f.foreign_abi,
+                is_unsafe: f.is_unsafe,
                 params: f.params.iter().map(|&p| self.subst(p, args)).collect(),
                 ret: self.subst(f.ret, args),
             })),
@@ -18929,7 +18954,7 @@ impl Program {
                 let (sx, sy) = (&self.structs[x as usize], &self.structs[y as usize]);
                 sx.base.is_some() && sx.base == sy.base && sx.args.len() == sy.args.len() && sx.args.iter().zip(&sy.args).all(|(&a, &b)| go(a, b))
             }
-            (Ty::Fn(a), Ty::Fn(b)) => a.foreign_abi == b.foreign_abi && a.params.len() == b.params.len() && a.params.iter().zip(&b.params).chain([(&a.ret, &b.ret)]).all(|(&p, &q)| go(p, q)),
+            (Ty::Fn(a), Ty::Fn(b)) => a.qualifiers() == b.qualifiers() && a.params.len() == b.params.len() && a.params.iter().zip(&b.params).chain([(&a.ret, &b.ret)]).all(|(&p, &q)| go(p, q)),
             _ => false,
         }
     }
@@ -18949,16 +18974,16 @@ impl Program {
 
     /// Solves type parameters by matching parameter type pt (with type parameters) against argument type at
     pub fn match_ty(&self, pt: Ty, at: Ty, sol: &mut [Option<Ty>]) -> bool {
-        self.match_ty_in(pt, at, sol, false)
+        self.match_ty_in::<true>(pt, at, sol, false)
     }
 
     /// match_ty with no coercion: a `&` is no `&mut`, a reference no raw pointer. For the inherent methods of one name
     /// in impls for disjoint instances (`W<&T>::copied` / `W<&mut T>::copied`): the receiver's own
     pub fn match_ty_exact(&self, pt: Ty, at: Ty, sol: &mut [Option<Ty>]) -> bool {
-        self.match_ty_in(pt, at, sol, true)
+        self.match_ty_in::<false>(pt, at, sol, true)
     }
 
-    fn match_ty_in(&self, pt: Ty, at: Ty, sol: &mut [Option<Ty>], exact: bool) -> bool {
+    fn match_ty_in<const COERCE_FN: bool>(&self, pt: Ty, at: Ty, sol: &mut [Option<Ty>], exact: bool) -> bool {
         if exact {
             match (pt, at) {
                 (Ty::Ref(m1, _), Ty::Ref(m2, _)) | (Ty::Ptr(m1, _), Ty::Ptr(m2, _)) if m1 != m2 => return false,
@@ -18989,20 +19014,19 @@ impl Program {
             // (`&mut x` passed for a `*mut T` coerces)
             | (Ty::Ptr(_, a), Ty::Ref(_, b))
             | (Ty::Slice(a), Ty::Slice(b))
-            | (Ty::Box(a), Ty::Box(b)) => self.match_ty_in(*a, *b, sol, exact),
+            | (Ty::Box(a), Ty::Box(b)) => self.match_ty_in::<false>(*a, *b, sol, exact),
             // Bind an impl's const parameter to the argument's length, including
             // a symbolic length from a different generic parameter list.
             (Ty::Array(a, n), Ty::Array(b, m)) if n >= CONST_LEN_BASE => {
-                self.match_ty_in(Ty::Param((n - CONST_LEN_BASE) as u8), Ty::Array(intern(Ty::Unit), m), sol, exact) && self.match_ty_in(*a, *b, sol, exact)
+                self.match_ty_in::<false>(Ty::Param((n - CONST_LEN_BASE) as u8), Ty::Array(intern(Ty::Unit), m), sol, exact) && self.match_ty_in::<false>(*a, *b, sol, exact)
             }
-            (Ty::Array(a, n), Ty::Array(b, m)) => n == m && self.match_ty_in(*a, *b, sol, exact),
+            (Ty::Array(a, n), Ty::Array(b, m)) => n == m && self.match_ty_in::<false>(*a, *b, sol, exact),
             (Ty::Fn(a), Ty::Fn(b)) if a != b => {
+                let changes_safety = a.is_unsafe != b.is_unsafe;
                 a.foreign_abi == b.foreign_abi && a.params.len() == b.params.len()
-                    && a.params
-                        .iter()
-                        .zip(&b.params)
-                        .chain([(&a.ret, &b.ret)])
-                        .all(|(&p, &q)| self.match_ty_in(p, q, sol, exact))
+                    && (!changes_safety || COERCE_FN && a.is_unsafe)
+                    && a.params.iter().zip(&b.params).chain([(&a.ret, &b.ret)])
+                        .all(|(&p, &q)| self.match_ty_in::<false>(p, q, sol, exact || changes_safety))
             }
             (Ty::Struct(a), Ty::Struct(b)) if a != b => {
                 let (sa, sb) = (&self.structs[a as usize], &self.structs[b as usize]);
@@ -19020,10 +19044,10 @@ impl Program {
                         .args
                         .iter()
                         .zip(&sb.args)
-                        .all(|(&p, &q)| self.match_ty_in(p, q, sol, exact)),
+                        .all(|(&p, &q)| self.match_ty_in::<false>(p, q, sol, exact)),
                     (Some(base), _) if self.cow_sized_base == Some(base) => self
                         .cow_match_args(sa, b)
-                        .is_some_and(|(pattern, value)| self.match_ty_in(pattern, value, sol, exact)),
+                        .is_some_and(|(pattern, value)| self.match_ty_in::<false>(pattern, value, sol, exact)),
                     _ => false,
                 }
             }
@@ -19079,7 +19103,7 @@ impl Program {
             Ty::Box(i) => Ty::Box(intern(self.dyn_unmarked(*i))),
             Ty::Slice(i) => Ty::Slice(intern(self.dyn_unmarked(*i))),
             Ty::Array(i, n) => Ty::Array(intern(self.dyn_unmarked(*i)), n),
-            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { foreign_abi: f.foreign_abi, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
+            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
             Ty::Struct(sid) => match self.structs[sid as usize].base {
                 Some(b) => {
                     let args: Vec<Ty> = self.structs[sid as usize].args.iter().map(|&a| self.dyn_unmarked(a)).collect();
@@ -19382,10 +19406,10 @@ impl Program {
             Ty::Dyn(s) => format!("dyn {s}"),
             Ty::Fn(f) => {
                 let ps: Vec<String> = f.params.iter().map(|&p| r(p)).collect::<Option<_>>()?;
-                let abi = if f.foreign_abi { "extern \"C\" " } else { "" };
+                let prefix = f.qualifiers().prefix();
                 match f.ret {
-                    Ty::Unit => format!("{abi}fn({})", ps.join(", ")),
-                    rt => format!("{abi}fn({}) -> {}", ps.join(", "), r(rt)?),
+                    Ty::Unit => format!("{prefix}fn({})", ps.join(", ")),
+                    rt => format!("{prefix}fn({}) -> {}", ps.join(", "), r(rt)?),
                 }
             }
             Ty::Struct(sid) => {
@@ -19426,7 +19450,7 @@ impl Program {
             Ty::Assoc(a) => TySyn::Assoc(Box::new(self.ty_syn(a.base)), a.name.clone()),
             Ty::Fn(f) => TySyn::FnPtr(
                 f.params.iter().chain([&f.ret]).map(|&t| self.ty_syn(t)).collect(),
-                f.foreign_abi,
+                f.qualifiers(),
             ),
             Ty::Struct(id) => {
                 let sd = &self.structs[id as usize];
@@ -19815,7 +19839,7 @@ impl Program {
                         lens && self.ty(sa, *x, sb, *y, depth + 1)
                     }
                     (Ty::Fn(f), Ty::Fn(g)) => {
-                        f.foreign_abi == g.foreign_abi && f.params.len() == g.params.len()
+                        f.qualifiers() == g.qualifiers() && f.params.len() == g.params.len()
                             && f.params.iter().zip(&g.params).all(|(&u, &v)| self.ty(sa, u, sb, v, depth + 1))
                             && self.ty(sa, f.ret, sb, g.ret, depth + 1)
                     }
@@ -20355,7 +20379,7 @@ impl Program {
                 (Ty::Array(x, _), Ty::Array(y, _)) | (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) => deep(p, *x, *y, depth + 1),
                 // (and in a function pointer's parameters and result: `W<fn(&i32)>` is not `W<fn(&mut i32)>`)
                 (Ty::Fn(f), Ty::Fn(g)) => {
-                    f.foreign_abi == g.foreign_abi && f.params.len() == g.params.len()
+                    f.qualifiers() == g.qualifiers() && f.params.len() == g.params.len()
                         && f.params.iter().zip(&g.params).all(|(&u, &v)| deep(p, u, v, depth + 1))
                         && deep(p, f.ret, g.ret, depth + 1)
                 }
@@ -20961,10 +20985,10 @@ impl Program {
             Ty::Assoc(a) => format!("<{}>::{}", self.tn(a.base), crate::ast_types::split_trait_assoc(&a.name).0),
             Ty::Fn(f) => {
                 let ps: Vec<String> = f.params.iter().map(|&p| self.tn(p)).collect();
-                let abi = if f.foreign_abi { "extern \"C\" " } else { "" };
+                let prefix = f.qualifiers().prefix();
                 match f.ret {
-                    Ty::Unit => format!("{abi}fn({})", ps.join(", ")),
-                    r => format!("{abi}fn({}) -> {}", ps.join(", "), self.tn(r)),
+                    Ty::Unit => format!("{prefix}fn({})", ps.join(", ")),
+                    r => format!("{prefix}fn({}) -> {}", ps.join(", "), self.tn(r)),
                 }
             }
             t => format!("{t:?}").to_lowercase(),
@@ -22474,7 +22498,7 @@ fn visit_method_regions(
             }
         }
         (Ty::Dyn(_), Ty::Dyn(_)) => { skip_dyn(&mut slots.0)?; skip_dyn(&mut slots.1)?; }
-        (Ty::Fn(df), Ty::Fn(mf)) if df.foreign_abi == mf.foreign_abi && df.params.len() == mf.params.len() => {
+        (Ty::Fn(df), Ty::Fn(mf)) if df.qualifiers() == mf.qualifiers() && df.params.len() == mf.params.len() => {
             if next(&mut slots.0)? != R_FN || next(&mut slots.1)? != R_FN { return None; }
             for (&dp, &mp) in df.params.iter().zip(&mf.params) {
                 visit_method_regions(walk, (dp, mp), slots, variance.then(Var::Contra), depth + 1, (outer, true), regions)?;

@@ -2297,7 +2297,7 @@ pub fn hole_fits(prog: &Program, pat: Ty, t: Ty) -> bool {
         (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) => m == n && hole_fits(prog, *a, *b),
         (Ty::Array(a, n), Ty::Array(b, k)) => n == k && hole_fits(prog, *a, *b),
         (Ty::Slice(a), Ty::Slice(b)) | (Ty::Box(a), Ty::Box(b)) => hole_fits(prog, *a, *b),
-        (Ty::Fn(f), Ty::Fn(g)) => f.foreign_abi == g.foreign_abi && f.params.len() == g.params.len() && f.params.iter().zip(&g.params).all(|(&a, &b)| hole_fits(prog, a, b)) && hole_fits(prog, f.ret, g.ret),
+        (Ty::Fn(f), Ty::Fn(g)) => f.qualifiers() == g.qualifiers() && f.params.len() == g.params.len() && f.params.iter().zip(&g.params).all(|(&a, &b)| hole_fits(prog, a, b)) && hole_fits(prog, f.ret, g.ret),
         (Ty::Struct(a), Ty::Struct(b)) => {
             let (sa, sb) = (&prog.structs[a as usize], &prog.structs[b as usize]);
             prog.base_of(a) == prog.base_of(b) && sa.args.len() == sb.args.len() && sa.args.iter().zip(&sb.args).all(|(&x, &y)| hole_fits(prog, x, y))
@@ -2502,7 +2502,9 @@ impl Cx<'_> {
     }
 
     pub fn same(&self, span: Sp, got: Ty, want: Ty) -> R<()> {
-        if got == want || got == Ty::Never || self.hr_dyn_subtype(got, want) {
+        if got == want || got == Ty::Never || self.hr_dyn_subtype(got, want)
+            || matches!((got, want), (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected))
+        {
             Ok(())
         } else {
             if panic_err() {
@@ -4440,6 +4442,9 @@ impl Cx<'_> {
 
     /// `&&T` (`&&&T` ..) を `&T` の場所に渡すときの deref の強制変換
     pub fn deref_coerce(&mut self, v: Option<Value>, t: Ty, want: Ty) -> (Option<Value>, Ty) {
+        if matches!((t, want), (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected)) {
+            return (v, want);
+        }
         // (`*mut T` where a `*const T` is wanted: the same pointer, thin or fat)
         if let (Ty::Ptr(false, w), Ty::Ptr(true, a)) = (want, t) {
             if w == a {
@@ -5270,6 +5275,9 @@ impl Cx<'_> {
                         }
                     }
                     let mut ann = ann.map(|a| fill_let_holes(self.prog, a, t)).filter(|&a| !has_hole(self.prog, a));
+                    if ann_ty.is_none() && matches!((t, ann), (Ty::Fn(actual), Some(Ty::Fn(inferred))) if actual.coerces_to(inferred)) {
+                        ann = None;
+                    }
                     // (型推論の結果 (注釈なし) と違う: `&&str` → `&str` は deref の強制変換、それでも違えば実際の型)
                     if let Some(a) = ann.filter(|&a| a != t) {
                         if self.bk_on() && mut_through_shared(t, a) {
@@ -6866,9 +6874,9 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
             let args = wargs.iter().zip(iargs).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
             prog.instantiate(base, args).map(Ty::Struct).unwrap_or(written)
         }
-        (Ty::Fn(w), Ty::Fn(i)) if w.foreign_abi == i.foreign_abi && w.params.len() == i.params.len() => {
+        (Ty::Fn(w), Ty::Fn(i)) if w.qualifiers() == i.qualifiers() && w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: w.foreign_abi, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
+            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: w.foreign_abi, is_unsafe: w.is_unsafe, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
         }
         _ => written,
     }
