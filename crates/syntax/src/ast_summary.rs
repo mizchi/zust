@@ -111,8 +111,6 @@ fn export_name(attrs: &[String]) -> Option<String> {
 }
 
 fn symbol_name(attrs: &[String], key: &str) -> Option<String> {
-    use crate::parse::Expr;
-
     for attr in attrs.iter().filter(|a| a.contains(key)) {
         let attr = crate::cfg::blank_comments(attr);
         let Some(inner) = attr.strip_prefix('#').and_then(|a| a.trim_start().strip_prefix('['))
@@ -122,10 +120,7 @@ fn symbol_name(attrs: &[String], key: &str) -> Option<String> {
             .and_then(|a| a.strip_suffix(')')).unwrap_or(inner);
         let Some((name, value)) = inner.split_once('=') else { continue };
         if name.trim() == key {
-            return crate::cfg::str_value(value).or_else(|| {
-                let Expr::Macro(path, group, _) = crate::parse::parse_expr(value.trim()).ok()? else { return None };
-                crate::macro_text::lit_macro_text(path.literal_macro_name()?, &group).ok()
-            });
+            return crate::macro_text::literal_string(value);
         }
     }
     None
