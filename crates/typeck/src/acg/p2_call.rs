@@ -15514,20 +15514,23 @@ impl Cx<'_> {
                 .is_some_and(|slots| slots.iter().all(|r| *r == regionck::STATIC || named.contains(r)))
     }
 
-    /// A concrete result whose written references are all independent of local loans.
+    /// A result whose written references are all independent of local loans.
     pub(crate) fn static_result(&self, sig: &crate::program::FnSig) -> bool {
         let Some(regions) = &sig.regions else { return false };
         let Some(slots) = regions.slots.get(sig.params.len()) else { return false };
         let default_object = slots.contains(&crate::types::R_DYN_DEFAULT);
         if !slots.contains(&crate::types::R_STATIC) && !default_object
-            || sig.ret_from & crate::types::OPAQUE_FROM != 0 || self.prog.has_param(sig.ret)
+            || sig.ret_from & crate::types::OPAQUE_FROM != 0
             || default_object && (slots.contains(&crate::types::R_DYN_ARGS) || !self.has_plain_object_defaults(sig.ret, 0))
         {
             return false;
         }
         let mut state = regionck::RgSt::default();
         let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
-        state.instantiate(self.prog, sig.ret, Some(slots), &named, &[], &mut regionck::RgSt::var)
+        // Unknown type arguments can carry borrows. Arguments mentioned only
+        // inside a dyn trait reference do not occupy regions of the object.
+        let type_args = if self.prog.has_param(sig.ret) { vec![None; sig.generics.len()] } else { Vec::new() };
+        state.instantiate(self.prog, sig.ret, Some(slots), &named, &type_args, &mut regionck::RgSt::var)
             .is_some_and(|result| !result.is_empty() && result.iter().all(|&region| region == regionck::STATIC))
     }
 
