@@ -319,9 +319,16 @@ impl Drop for AliasExpansion {
 }
 
 /// The struct / enum table. Instances such as `Option<i64>` can be added later (also during parallel codegen).
-/// Elements are boxed and never removed or moved, so a reference to an element can be returned from `&self`
+/// Elements are allocated one by one and never removed or moved, so a reference to an element can be returned from
+/// `&self`
 pub struct AdtTable {
-    v: Mutex<Vec<Box<StructDef>>>,
+    /// The elements, owned as the raw pointers Box::into_raw gave (freed in Drop). Every access, the lock-free reads
+    /// of `read` included, goes through these same pointers: no Box is ever mutably borrowed after an address of its
+    /// element is published
+    v: Mutex<Vec<AdtElem>>,
+    /// The elements' addresses, for reads without the lock (an index is the hot path: a lock per read was ~2% of a
+    /// check). Written under `v`'s lock as elements are pushed
+    read: AdtReadTable,
     inst: Mutex<HashMap<(u32, Vec<Ty>), u32>>,
     tuples: Mutex<HashMap<usize, u32>>,
     /// The placeholders made, by (fn, type parameter)
@@ -333,10 +340,99 @@ pub struct AdtTable {
     any_placeholder: std::sync::atomic::AtomicBool,
 }
 
+/// An append-only table of element addresses in segments that never move: segment s holds `ADT_SEG0 << s` slots, so
+/// ADT_SEGS segments hold more ids than a u32 has. A segment is allocated (under AdtTable's lock) before its first slot
+/// is published, and freed only with the table
+const ADT_SEG0: usize = 64;
+const ADT_SEGS: usize = 27;
+
+struct AdtReadTable {
+    segs: [std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicPtr<StructDef>>; ADT_SEGS],
+}
+
+impl AdtReadTable {
+    fn new() -> Self {
+        AdtReadTable { segs: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())) }
+    }
+
+    /// The segment of index i and its slot there
+    #[inline]
+    fn locate(i: usize) -> (usize, usize) {
+        let j = i / ADT_SEG0 + 1;
+        let s = (usize::BITS - 1 - j.leading_zeros()) as usize;
+        (s, i - ADT_SEG0 * ((1 << s) - 1))
+    }
+
+    /// Publishes element i's address (under AdtTable's lock: one writer at a time)
+    fn set(&self, i: usize, p: *const StructDef) {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        let (s, k) = Self::locate(i);
+        let mut seg = self.segs[s].load(Ordering::Acquire);
+        if seg.is_null() {
+            let slots: Box<[AtomicPtr<StructDef>]> = (0..ADT_SEG0 << s).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
+            seg = Box::into_raw(slots) as *mut AtomicPtr<StructDef>;
+            self.segs[s].store(seg, Ordering::Release);
+        }
+        // SAFETY: seg holds ADT_SEG0 << s slots and k is below that (locate)
+        unsafe { &*seg.add(k) }.store(p as *mut StructDef, Ordering::Release);
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> *const StructDef {
+        use std::sync::atomic::Ordering;
+        let (s, k) = Self::locate(i);
+        let seg = self.segs[s].load(Ordering::Acquire);
+        assert!(!seg.is_null(), "no struct {i}");
+        // SAFETY: as in set
+        let p = unsafe { &*seg.add(k) }.load(Ordering::Acquire);
+        assert!(!p.is_null(), "no struct {i}");
+        p
+    }
+}
+
+impl Drop for AdtReadTable {
+    fn drop(&mut self) {
+        for (s, seg) in self.segs.iter_mut().enumerate() {
+            let seg = *seg.get_mut();
+            if !seg.is_null() {
+                // SAFETY: allocated in set as a boxed slice of this length
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(seg, ADT_SEG0 << s)) });
+            }
+        }
+    }
+}
+
+/// An element of AdtTable: an allocation of Box::into_raw, owned by the table
+struct AdtElem(*mut StructDef);
+
+// SAFETY: AdtElem owns its StructDef as a Box would; StructDef is Send and Sync
+unsafe impl Send for AdtElem {}
+unsafe impl Sync for AdtElem {}
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<StructDef>()
+};
+
+impl Drop for AdtTable {
+    fn drop(&mut self) {
+        for e in self.v.get_mut().unwrap().drain(..) {
+            // SAFETY: allocated by Box::into_raw in push or clone, freed only here
+            drop(unsafe { Box::from_raw(e.0) });
+        }
+    }
+}
+
 impl Clone for AdtTable {
     fn clone(&self) -> Self {
+        // SAFETY: the elements are live until the table drops (see AdtElem)
+        let v: Vec<AdtElem> = self.v.lock().unwrap().iter().map(|e| AdtElem(Box::into_raw(Box::new(unsafe { &*e.0 }.clone())))).collect();
+        let read = AdtReadTable::new();
+        for (i, e) in v.iter().enumerate() {
+            read.set(i, e.0);
+        }
         AdtTable {
-            v: Mutex::new(self.v.lock().unwrap().iter().map(|b| Box::new((**b).clone())).collect()),
+            v: Mutex::new(v),
+            read,
             inst: Mutex::new(self.inst.lock().unwrap().clone()),
             tuples: Mutex::new(self.tuples.lock().unwrap().clone()),
             placeholders: Mutex::new(self.placeholders.lock().unwrap().clone()),
@@ -350,6 +446,7 @@ impl AdtTable {
     fn new() -> Self {
         AdtTable {
             v: Mutex::new(vec![]),
+            read: AdtReadTable::new(),
             inst: Mutex::new(HashMap::default()),
             tuples: Mutex::new(HashMap::default()),
             placeholders: Mutex::new(HashMap::default()),
@@ -365,27 +462,34 @@ impl AdtTable {
     }
     fn push(&self, d: StructDef) -> u32 {
         let mut g = self.v.lock().unwrap();
-        g.push(Box::new(d));
-        g.len() as u32 - 1
+        let p = Box::into_raw(Box::new(d));
+        g.push(AdtElem(p));
+        let i = g.len() - 1;
+        self.read.set(i, p);
+        i as u32
     }
     fn get_mut(&mut self, i: usize) -> &mut StructDef {
-        &mut self.v.get_mut().unwrap()[i & !(DST_TAG as usize)]
+        let p = self.v.get_mut().unwrap()[i & !(DST_TAG as usize)].0;
+        // SAFETY: a live element (AdtElem); &mut self excludes every other reference into the table
+        unsafe { &mut *p }
     }
     /// Fills in an instance whose id was reserved first (only for ids not yet handed out to anyone)
     fn replace(&self, i: u32, d: StructDef) {
-        let mut g = self.v.lock().unwrap();
-        *g[(i & !DST_TAG) as usize] = d;
+        let g = self.v.lock().unwrap();
+        // SAFETY: a live element (AdtElem), written under the lock; no reference to it is out yet (the id is not)
+        let p = g[(i & !DST_TAG) as usize].0;
+        unsafe { *p = d };
     }
 }
 
 impl std::ops::Index<usize> for AdtTable {
     type Output = StructDef;
+    #[inline]
     fn index(&self, i: usize) -> &StructDef {
-        let g = self.v.lock().unwrap();
-        let p: *const StructDef = &*g[i & !(DST_TAG as usize)];
-        drop(g);
-        // SAFETY: the elements are boxed and never removed (a reallocation of the Vec moves only the Box pointers).
-        // Only get_mut, which takes &mut self (during build), changes an element after it is published
+        let p = self.read.get(i & !(DST_TAG as usize));
+        // SAFETY: p is the element's own pointer from Box::into_raw (AdtElem), which every access goes through, and the
+        // element lives until the table drops. Only get_mut (&mut self, so no reference from here is alive) and replace
+        // (of an id no one has yet) write an element once it is published
         unsafe { &*p }
     }
 }
@@ -1399,6 +1503,9 @@ pub struct Program {
     pub impl_targ_bounds: FxMap<String, Vec<Vec<Vec<String>>>>,
     /// The impls, as (type, trait)
     pub impls: HashSet<(u32, String)>,
+    /// impls by type: each type's traits, in the order `impls` iterates them. Set once the build has inserted every
+    /// impl; until then a lookup scans `impls`
+    impls_by_type: Option<FxMap<u32, Vec<String>>>,
     /// the self types of the impls of a trait for a struct's instances (`impl A for W<u8>`), by (struct, trait), with
     /// the impl's parameters as `Param(i)` and their number
     pub impl_selfs: FxMap<(u32, String), Vec<(Ty, usize, Vec<(usize, String)>)>>,
@@ -3587,6 +3694,7 @@ impl Program {
             ref_groups: vec![],
             traits: FxMap::default(),
             impls: HashSet::default(),
+            impls_by_type: None,
             panic_handler: None,
             panic_source: None,
             consts: vec![],
@@ -6743,6 +6851,11 @@ impl Program {
             }
         }
         p.track_path_values |= p.cow_path_base.is_some();
+        let mut by_type: FxMap<u32, Vec<String>> = FxMap::default();
+        for (sid, tr) in &p.impls {
+            by_type.entry(*sid).or_default().push(tr.clone());
+        }
+        p.impls_by_type = Some(by_type);
         Ok(p)
     }
 
@@ -10485,10 +10598,16 @@ impl Program {
     fn default_method_inner(&self, sid: u32, name: &str, self_only: bool, mut allowed: impl FnMut(u32) -> bool) -> Option<u32> {
         let sid = self.base_of(sid);
         let mut found = None;
-        for (s, tr) in &self.impls {
-            if *s != sid {
-                continue;
+        // (the type's traits, in the order the scan of `impls` meets them: the last default method found wins)
+        let scanned;
+        let traits: &[String] = match &self.impls_by_type {
+            Some(by_type) => by_type.get(&sid).map_or(&[], |v| v.as_slice()),
+            None => {
+                scanned = self.impls.iter().filter(|(s, _)| *s == sid).map(|(_, tr)| tr.clone()).collect::<Vec<_>>();
+                &scanned
             }
+        };
+        for tr in traits {
             let Some(decls) = self.traits.get(tr) else {
                 continue;
             };
