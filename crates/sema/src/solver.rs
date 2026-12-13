@@ -1498,26 +1498,7 @@ impl<'p> Solver<'p> {
 
     /// 型パラメータに `Fn(A) -> B` の境界があり、渡したのがクロージャなら A / B と単一化する
     pub fn unify_fn_bounds(&mut self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, pv: &mut Vec<Option<u32>>) {
-        // (`R: RangeBounds<usize>` given a range: its ends are of that type (proc-macro2's `lit.subspan(1..2)`), not
-        // the literals' i32)
-        for (g, (_, bounds)) in generics.iter().enumerate() {
-            let Some(t) = bounds.iter().find_map(|b| {
-                let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
-                b.strip_prefix("RangeBounds<").and_then(|r| r.strip_suffix('>')).and_then(Ty::prim)
-            }) else {
-                continue;
-            };
-            let Some(v) = pv.get(g).copied().flatten() else { continue };
-            let r = self.find(v);
-            if let Some(Shape::Adt(b, st, 1)) = self.shape[r as usize] {
-                let range = matches!(self.prog.structs[b as usize].name.as_str(), "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive");
-                if range {
-                    let e = self.adt_args[st as usize];
-                    let k = self.known(t);
-                    self.unify(e, k);
-                }
-            }
-        }
+        self.unify_range_bound_endpoints(generics, pv);
         self.int_lit_by_bounds(generics, pv);
         self.int_lit_by_borrow(generics, pv);
         for (g, (_, bounds)) in generics.iter().enumerate() {
@@ -1542,6 +1523,79 @@ impl<'p> Solver<'p> {
             }
         }
     }
+    /// A range's endpoints meet its bound before integer fallback.
+    fn unify_range_bound_endpoints(&mut self, generics: &[(String, Vec<String>)], pv: &mut [Option<u32>]) {
+        use crate::types::TySyn;
+        let trait_arg = |bound: &str, trait_name: &str| {
+            let (name, _) = bound.split_once('<')?;
+            let name = name.trim().rsplit("::").next()?;
+            if name.strip_prefix("__p_").unwrap_or(name) != trait_name {
+                return None;
+            }
+            let (_, mut args) = crate::ast_summary::bound_args(bound)?;
+            (args.len() == 1).then(|| args.pop()).flatten()
+        };
+        for (index, (_, bounds)) in generics.iter().enumerate() {
+            let Some(range) = pv.get(index).copied().flatten() else { continue };
+            let root = self.find(range);
+            let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { continue };
+            let range_name = self.prog.structs[base as usize].name.as_str();
+            let endpoint = match (range_name.strip_prefix("__p_").unwrap_or(range_name), len) {
+                ("Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive", 1) => self.adt_args[start as usize],
+                ("#tuple2", 2) => {
+                    if !bounds.iter().any(|bound| trait_arg(bound, "RangeBounds").is_some()) {
+                        continue;
+                    }
+                    let Some(payloads) = self.range_bound_pair_payloads(start) else { continue };
+                    self.unify(payloads[0], payloads[1]);
+                    payloads[0]
+                }
+                _ => continue,
+            };
+            let query = match bounds.iter().find_map(|bound| trait_arg(bound, "RangeBounds")) {
+                Some(TySyn::Prim(ty)) => Some(self.known(ty)),
+                Some(TySyn::Named(name)) => {
+                    let Some(query) = generics.iter().take(pv.len()).position(|(param, _)| param == &name) else { continue };
+                    if pv[query].is_none() {
+                        pv[query] = generics.iter().zip(&*pv).find_map(|((_, bounds), &key)| {
+                            let key = key?;
+                            let tied = bounds.iter().any(|bound| {
+                                matches!(trait_arg(bound, "Borrow"), Some(TySyn::Named(arg)) if arg == name)
+                            });
+                            (tied && self.resolve(key).is_some_and(|ty| crate::traits::unique_reflexive_borrow(self.prog, ty))).then_some(key)
+                        });
+                    }
+                    pv[query]
+                }
+                _ => None,
+            };
+            if let Some(query) = query {
+                let root = self.find(endpoint);
+                let endpoint = match self.shape[root as usize] {
+                    Some(Shape::Ref(_, referent)) => referent,
+                    _ => endpoint,
+                };
+                let root = self.find(endpoint);
+                if self.shape[root as usize].is_none() && self.int_lit[root as usize] {
+                    self.unify(endpoint, query);
+                }
+            }
+        }
+    }
+
+    fn range_bound_pair_payloads(&mut self, start: u32) -> Option<[u32; 2]> {
+        let mut payloads = [0; 2];
+        for (index, payload) in payloads.iter_mut().enumerate() {
+            let bound = self.find(self.adt_args[start as usize + index]);
+            let Some(Shape::Adt(base, argument, 1)) = self.shape[bound as usize] else { return None };
+            if !self.prog.is_std_bound(base) {
+                return None;
+            }
+            *payload = self.adt_args[argument as usize];
+        }
+        Some(payloads)
+    }
+
     /// `K: Borrow<Q>` with K an integer and Q an integer literal's variable: Q is K, an integer's one Borrow impl being
     /// its own (hashbrown's `map.get(&49)` of a `HashMap<u64, _>`, `fn get<Q: ?Sized + Hash + Equivalent<K>>(&self, k:
     /// &Q)` with `K: Borrow<Q>` through Equivalent's blanket impl), as rustc selects it, not the i32 default

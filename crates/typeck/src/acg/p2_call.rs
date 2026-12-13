@@ -8503,6 +8503,14 @@ impl Cx<'_> {
     #[cold]
     fn impl_args_for_bound(&self, tr: &str, st: Ty) -> Vec<Vec<Ty>> {
         let mut candidates = Vec::new();
+        if tr == "Borrow" && !self.prog.tdb.user.contains("Borrow")
+            && !self.prog.has_param(st) && !self.prog.names_placeholder(st, 0)
+        {
+            candidates.push(vec![st]);
+            if let Some(view) = crate::traits::standard_borrow_view(self.prog, st) && view != st {
+                candidates.push(vec![view]);
+            }
+        }
         for (receiver, args, generics) in self.prog.impl_targs.get(tr).into_iter().flatten() {
             let mut solution = vec![None; *generics];
             if !self.prog.match_ty(*receiver, st, &mut solution) {

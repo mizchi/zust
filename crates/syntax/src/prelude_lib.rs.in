@@ -22218,8 +22218,8 @@ impl<K, V> BTreeMap<K, V> {
         if len == 0 {
             return self.iter();
         }
-        let start = range.start_bound();
-        let end = range.end_bound();
+        let start = <R as RangeBounds<Q>>::start_bound(&range);
+        let end = <R as RangeBounds<Q>>::end_bound(&range);
         match (start, end) {
             (Bound::Excluded(start), Bound::Excluded(end)) => {
                 if __exr_cmp::<&Q>(&start, &end) >= 0 {
