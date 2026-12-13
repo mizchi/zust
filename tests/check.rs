@@ -2,6 +2,24 @@
 use zustc::{Options, Session};
 
 #[test]
+fn let_chains_require_edition_2024() {
+    let source = r#"
+fn main() {
+    match Some(3u8) {
+        Some(_) if let _ = (if let Some(0) = None && true {}) && let Some(3u32) = None => {}
+        _ => {}
+    }
+}
+"#;
+    let check = |edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(2021);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].line, 4, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("let chains are only allowed in Rust 2024 or later"));
+    assert!(check(2024).is_empty());
+}
+
+#[test]
 fn slice_equality_leaves_an_empty_array_ambiguous_with_two_element_impls() {
     let source = r#"
 struct Other;

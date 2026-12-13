@@ -8,6 +8,56 @@ fn paren(e: &Expr) -> Expr {
     Expr::Paren(Box::new(e.clone()))
 }
 
+fn block_type_keys(block: &crate::parse::Block, keys: &mut Vec<usize>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let(_, _, init, otherwise, _) => {
+                keys.push(crate::ast_infer::stmt_key(stmt));
+                if let Some(init) = init {
+                    expr_type_keys(init, keys);
+                }
+                if let Some(otherwise) = otherwise {
+                    block_type_keys(otherwise, keys);
+                }
+            }
+            Stmt::Expr(expr, _) => expr_type_keys(expr, keys),
+            Stmt::Item(_) => {}
+        }
+    }
+}
+
+fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
+    keys.push(expr as *const Expr as usize);
+    match expr {
+        Expr::Block(_, _, block) | Expr::Const(block) | Expr::Loop(_, block) => block_type_keys(block, keys),
+        Expr::If(cond, then_branch, else_branch) => {
+            expr_type_keys(cond, keys);
+            block_type_keys(then_branch, keys);
+            if let Some(else_branch) = else_branch {
+                expr_type_keys(else_branch, keys);
+            }
+        }
+        Expr::While(_, head, body) | Expr::For(_, _, head, body) => {
+            expr_type_keys(head, keys);
+            block_type_keys(body, keys);
+        }
+        Expr::Closure(_, params, _, body, _) => {
+            keys.extend(params.iter().map(|(pattern, _)| pattern as *const Pat as usize));
+            expr_type_keys(body, keys);
+        }
+        _ => crate::ast_closure::each_child_pub(expr, &mut |child| expr_type_keys(child, keys)),
+    }
+}
+
+fn copy_types(types: &mut crate::ast_infer::LetTypes, original: Vec<usize>, copied: Vec<usize>) {
+    debug_assert_eq!(original.len(), copied.len());
+    for (from, to) in original.into_iter().zip(copied) {
+        if let Some(&ty) = types.get(&from) {
+            types.insert(to, ty);
+        }
+    }
+}
+
 /// An integer expression whose result can take its type from the surrounding context.
 fn unsuffixed_integer_expression(expression: &Expr, depth: u8) -> bool {
     if depth == 0 {
@@ -1934,10 +1984,34 @@ impl Cx<'_> {
                 }
                 let mut cs = vec![];
                 chain(cond, &mut cs);
-                if cs.iter().any(|c| matches!(c, Expr::Let(..))) {
+                if let Some((pat, scrutinee)) = cs.iter().find_map(|c| match c {
+                    Expr::Let(pat, scrutinee) => Some((pat, scrutinee)),
+                    _ => None,
+                }) {
+                    if self.user_code && then_branch.spos.edition().unwrap_or(self.edition()) < 2024 {
+                        let pos = crate::parse::pat_pos(pat);
+                        let pos = if pos.line == 0 { expr_start(scrutinee) } else { pos };
+                        return err(pos, "let chains are only allowed in Rust 2024 or later");
+                    }
+                    // Inference keys are AST addresses. The boxed conditions and statements in the cloned
+                    // branches keep their new addresses as the nested ifs are assembled.
                     let mut body = then_branch.clone();
+                    let (mut original, mut copied) = (vec![], vec![]);
+                    block_type_keys(then_branch, &mut original);
+                    block_type_keys(&body, &mut copied);
+                    copy_types(&mut self.lets, original, copied);
                     for (i, c) in cs.iter().enumerate().rev() {
-                        let nested = Expr::If(Box::new((*c).clone()), body, else_branch.clone());
+                        let condition = Box::new((*c).clone());
+                        let otherwise = else_branch.clone();
+                        let (mut original, mut copied) = (vec![], vec![]);
+                        expr_type_keys(c, &mut original);
+                        expr_type_keys(&condition, &mut copied);
+                        if let Some((before, after)) = else_branch.as_deref().zip(otherwise.as_deref()) {
+                            expr_type_keys(before, &mut original);
+                            expr_type_keys(after, &mut copied);
+                        }
+                        copy_types(&mut self.lets, original, copied);
+                        let nested = Expr::If(condition, body, otherwise);
                         if i == 0 {
                             let at = cs
                                 .iter()
