@@ -7980,6 +7980,15 @@ impl Cx<'_> {
         if at.is_some() && self.bk_on() && self.items_of_iterated(id) {
             let mut bases = vec![];
             self.iterated_mut_refs(recv_ty, &mut bases, 0);
+            // (not an X whose `&mut` is in the receiver's type elsewhere too, as an item: `(&mut a).zip(once(&mut b))`
+            // of two ranges gives `&mut b` in its items, whose loan is of a local of type X as the one of `a` is)
+            if !bases.is_empty() {
+                let mut all = vec![];
+                mut_refs_in(self.prog, recv_ty, &mut all, 0);
+                let count = |v: &[Ty], x: Ty| v.iter().filter(|&&y| y == x).count();
+                let given = bases.clone();
+                bases.retain(|&x| count(&all, x) == count(&given, x));
+            }
             if let Some(t0) = self.iter_items_apart(recv_mark, &bases) {
                 return Some(t0);
             }
@@ -16200,5 +16209,27 @@ fn param_in(prog: &crate::program::Program, t: Ty, g: u8) -> bool {
         Ty::Struct(sid) => prog.structs[sid as usize].symbolic && prog.structs[sid as usize].args.iter().any(|&a| param_in(prog, a, g)),
         Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| param_in(prog, a, g)),
         _ => false,
+    }
+}
+
+/// Every X of a `&mut X` in t, through references, boxes, arrays, slices and the arguments of a struct, an enum or a tuple
+fn mut_refs_in(prog: &Program, t: Ty, out: &mut Vec<Ty>, depth: u32) {
+    if depth > 8 {
+        return;
+    }
+    match t {
+        Ty::Ref(m, x) => {
+            if m {
+                out.push(*x);
+            }
+            mut_refs_in(prog, *x, out, depth + 1);
+        }
+        Ty::Box(x) | Ty::Array(x, _) | Ty::Slice(x) => mut_refs_in(prog, *x, out, depth + 1),
+        Ty::Struct(s) => {
+            for &a in &prog.structs[s as usize].args {
+                mut_refs_in(prog, a, out, depth + 1);
+            }
+        }
+        _ => {}
     }
 }

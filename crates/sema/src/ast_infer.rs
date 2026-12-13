@@ -3343,7 +3343,8 @@ impl Inf<'_> {
 
     /// An operator with a sum's S nothing gave yet as an operand: rustc's `?S: Add<R>` / `L: Add<?S>` obligations,
     /// which do not unify the operands while S is not known (only a number on the left of a comparison picks its one
-    /// impl's right-hand side, `3 == v.iter().sum()`). They are linked once a later use gives S (link_sum_ops); one
+    /// impl's right-hand side, `3 == v.iter().sum()`, as does a type of the program's with one impl, cmp_rhs; one with
+    /// several waits as the others). They are linked once a later use gives S (link_sum_ops); one
     /// never given is E0283 at the binding or the call (finish_open_sums), E0284 at the call where it is the right
     /// operand of a number's arithmetic (`1 + v.iter().sum()`, "cannot satisfy `<i32 as Add<_>>::Output == _`")
     #[cold]
@@ -3351,12 +3352,23 @@ impl Inf<'_> {
     fn sum_operands(&mut self, op: &str, l: u32, r: u32, re: &Expr) -> Option<u32> {
         let cmp = matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=");
         let left = self.open_sum(l);
-        let right = !cmp && !left && self.open_sum(r);
+        let mut right = !left && self.open_sum(r);
+        if right && cmp {
+            match self.cmp_rhs(op, l) {
+                Some(Some(t)) => {
+                    let k = self.known(t);
+                    self.unify(r, k);
+                    right = false;
+                }
+                Some(None) => {}
+                None => right = false,
+            }
+        }
         if !left && !right {
             return None;
         }
         let assign = !cmp && op.ends_with('=');
-        if right && !assign
+        if right && !assign && !cmp
             && let Expr::MethodCall(_, m, _, _, sp) = crate::program::strip_parens(re)
             && matches!(m.as_str(), "sum" | "product")
             && let Some(entry) = self.sums.iter_mut().rev().find(|e| e.2.is_some_and(|(p, _)| p == sp.at))
@@ -3372,6 +3384,41 @@ impl Inf<'_> {
         };
         self.sum_ops.push((op.into(), l, r, out));
         Some(out)
+    }
+
+    /// The comparison `l == s` (`l < s` ..) of an l of a type of the program's, a sum's S on the right: the right-hand
+    /// side of the type's one PartialEq (PartialOrd) impl, Some(Some(R)), which rustc takes for S (`k == s` of an `impl
+    /// PartialEq<i32> for Key`); Some(None) where it has several, or one of a parameter. None where l is no such type, or
+    /// is compared with itself only (a derive's), as any operands are
+    fn cmp_rhs(&mut self, op: &str, l: u32) -> Option<Option<Ty>> {
+        let mut t = self.resolve(l)?;
+        while let Ty::Ref(_, i) = t {
+            t = *i;
+        }
+        let Ty::Struct(sid) = t else { return None };
+        let p = self.prog;
+        let (m, tr, args) = if matches!(op, "==" | "!=") { ("eq", "PartialEq", &p.peq) } else { ("partial_cmp", "PartialOrd", &p.pord) };
+        let b = p.base_of(sid);
+        // (the impl for the type itself, `S::eq`, and those of the trait with an argument, `S::<PartialEq<i32>>::eq`)
+        let prefix = format!("{}::<{tr}<", p.structs[b as usize].name);
+        let fns = p.method(sid, m).into_iter().chain(args.iter().copied().filter(|&f| {
+            let n = &p.names[f as usize];
+            n.starts_with(&prefix) && n.rsplit("::").next() == Some(m)
+        }));
+        let mut rhs: Vec<Option<Ty>> = fns.map(|f| match p.sigs[f as usize].params.get(1) {
+            Some(Ty::Ref(false, r)) if !p.has_param(**r) => Some(**r),
+            _ => None,
+        }).collect();
+        let own = |r: &Option<Ty>| matches!(r, Some(Ty::Struct(x)) if p.base_of(*x) == b);
+        if p.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == tr)) && !rhs.iter().any(own) {
+            rhs.push(Some(t));
+        }
+        match rhs.as_slice() {
+            [] => None,
+            [r] if own(r) => None,
+            [r] => Some(*r),
+            _ => Some(None),
+        }
     }
 
     /// `-` / `!` of a sum's S nothing gave yet (`-v.iter().sum()`, `-s` of a `let s = v.iter().sum();`): rustc's E0282,
@@ -3407,13 +3454,20 @@ impl Inf<'_> {
     #[cold]
     #[inline(never)]
     fn link_sum_ops(&mut self, all: bool) {
-        for (op, l, r, out) in std::mem::take(&mut self.sum_ops) {
-            if !all && (self.open_sum(l) || self.open_sum(r)) {
-                self.sum_ops.push((op, l, r, out));
-                continue;
+        loop {
+            let waiting = self.sum_ops.len();
+            for (op, l, r, out) in std::mem::take(&mut self.sum_ops) {
+                if !all && (self.open_sum(l) || self.open_sum(r)) {
+                    self.sum_ops.push((op, l, r, out));
+                    continue;
+                }
+                let v = self.binary_vars(&op, l, r);
+                self.unify(v, out);
             }
-            let v = self.binary_vars(&op, l, r);
-            self.unify(v, out);
+            // (one linked may give the S of one before it, `s3 = s2 + 1` that of `s4 = s3 * 2`: again, until none is)
+            if self.sum_ops.is_empty() || self.sum_ops.len() == waiting {
+                break;
+            }
         }
     }
 
