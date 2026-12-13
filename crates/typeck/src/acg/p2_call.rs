@@ -1010,12 +1010,48 @@ impl Cx<'_> {
             return false;
         }
         // (the trait's scope first: it is in scope at most calls, and the inherent methods are looked up only then)
-        if !prog.struct_trait_hidden(tr) {
+        if !prog.struct_trait_hidden(tr) || self.bound_names_trait(tr, sid) {
             return false;
         }
         let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
         !prog.index.get(&key).copied().into_iter().chain(prog.overloads.get(&key).into_iter().flatten().copied())
             .any(|c| prog.sigs[c as usize].impl_trait.is_none() && prog.sigs[c as usize].trait_of.is_none())
+    }
+
+    /// Whether the struct sid is what the instance gives a type parameter of the fn (its impl's too) that a bound names
+    /// the trait tr of, or a trait whose supertraits do: the method is the bound's, in scope wherever the bound is
+    /// written (`d.text()` of `d: X` with `X: de::Deserializer` in a module that does not import the trait), as for the
+    /// placeholder. Not a struct the body names itself (`D.text()` there is E0599)
+    #[cold]
+    fn bound_names_trait(&self, tr: &str, sid: u32) -> bool {
+        use crate::program::trait_short_name;
+        let prog = self.prog;
+        let Some(sig) = prog.sigs.get(self.root as usize) else { return false };
+        let base = prog.base_of(sid);
+        let short = trait_short_name(tr);
+        sig.generics.iter().any(|(param, bounds)| {
+            let given = self.env.params.iter().find(|(name, _)| name == param).map(|&(_, t)| self.strip_refs(t));
+            if !matches!(given, Some(Ty::Struct(s)) if prog.base_of(s) == base) {
+                return false;
+            }
+            let mut todo: Vec<&str> = bounds.iter().map(|b| trait_short_name(b)).collect();
+            let mut seen: Vec<&str> = vec![];
+            while let Some(bound) = todo.pop() {
+                if bound == short {
+                    return true;
+                }
+                if seen.contains(&bound) || seen.len() > 32 {
+                    continue;
+                }
+                seen.push(bound);
+                for (name, supers) in &prog.trait_supers {
+                    if trait_short_name(name) == bound {
+                        todo.extend(supers.iter().map(|s| trait_short_name(s)));
+                    }
+                }
+            }
+            false
+        })
     }
 
     pub(crate) fn self_fits(&self, i: u32, t: Ty) -> bool {

@@ -23941,9 +23941,12 @@ mod subst_tests {
     /// trait_short_name_bytes gives trait_short_name's name for a path, a flattened name and arguments
     #[test]
     fn trait_short_names_by_bytes() {
-        for tr in ["Handler", "a::Handler", "metrics1__Measure", "a::b__C", "a__b::C", "A__", "a___b", "Tr<u8>", "x::Tr <T, U>", "std::ops::Add<i32>", "", "_", "::"] {
+        for tr in ["Handler", "a::Handler", "metrics1__Measure", "a::b__C", "a__b::C", "A__", "a___b", "Tr<u8>", "x::Tr <T, U>", "std::ops::Add<i32>", "", "_", "::", "__u_Read", "m__u_Read", "a::__u_Read<T>", "__u_", "u_Read", "x__u_", "::__u_Write"] {
             assert_eq!(trait_short_name_bytes(tr), trait_short_name(tr), "{tr}");
         }
+        assert_eq!(trait_short_name("__u_Read"), "Read");
+        assert_eq!(trait_short_name("m__u_Read<T>"), "Read");
+        assert_eq!(trait_short_name("u_Read"), "u_Read");
     }
 
     #[test]
@@ -24049,18 +24052,29 @@ fn macro_bodies_name(src: &str, word: &str) -> bool {
 
 /// A trait's own name, without its path, its crate's flattening prefix or its arguments (`num_traits__pow__Pow<u8>` is
 /// `Pow`)
-fn trait_short_name(tr: &str) -> &str {
+/// A trait's own name, as its source writes it: after the path's last `::` or `__` (a module the build flattened),
+/// before any `<`
+pub fn trait_short_name(tr: &str) -> &str {
     let tr = tr.split('<').next().unwrap_or(tr).trim();
     let tr = tr.rsplit("::").next().unwrap_or(tr);
-    tr.rsplit("__").next().unwrap_or(tr)
+    let short = tr.rsplit("__").next().unwrap_or(tr);
+    // (a trait of the program's named as one of std's, `trait Read`, is renamed `__u_Read`: the name its source writes,
+    // which the scopes of the source are looked up by)
+    match short.strip_prefix("u_") {
+        Some(rest) if tr.len() > short.len() && !rest.is_empty() => rest,
+        _ => short,
+    }
 }
 
 /// trait_short_name by bytes, for what a method call asks (Program::struct_trait_hidden): the name after the last `::`
-/// or `__` of the path before any `<`
+/// or `__` of the path before any `<`, and after the `u_` of a `__u_` rename
 fn trait_short_name_bytes(tr: &str) -> &str {
     let tr = tr.find('<').map_or(tr, |i| tr[..i].trim_end());
     let b = tr.as_bytes();
-    let start = (1..b.len()).rev().find(|&i| b[i] == b[i - 1] && (b[i] == b':' || b[i] == b'_')).map_or(0, |i| i + 1);
+    let mut start = (1..b.len()).rev().find(|&i| b[i] == b[i - 1] && (b[i] == b':' || b[i] == b'_')).map_or(0, |i| i + 1);
+    if start > 0 && b[start - 1] == b'_' && b.len() > start + 2 && b[start..].starts_with(b"u_") {
+        start += 2;
+    }
     &tr[start..]
 }
 
