@@ -2366,13 +2366,24 @@ impl<'p> Solver<'p> {
 
     /// `<v as Future>::Output`: of Future's impl only, not another trait's `Output` the type has too
     fn future_output_var(&mut self, v: u32) -> Option<u32> {
-        let r = self.find(v);
-        match self.shape[r as usize] {
+        let mut future = self.find(v);
+        for _ in 0..8 {
+            let Some(Shape::Adt(base, start, 1)) = self.shape[future as usize] else { break };
+            if !self.prog.is_prelude_pin(base) {
+                break;
+            }
+            // Pin<Box<F>> and Pin<&mut F> forward F's Future::Output.
+            // Follow the variables so the output can constrain an open F.
+            let pointer = self.find(self.adt_args[start as usize]);
+            let Some(Shape::Bx(pointee) | Shape::Ref(true, pointee)) = self.shape[pointer as usize] else { break };
+            future = self.find(pointee);
+        }
+        match self.shape[future as usize] {
             Some(Shape::Known(t)) => {
                 let o = self.prog.future_output(t)?;
                 Some(self.known(o))
             }
-            _ => self.assoc_var(v, &format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC)),
+            _ => self.assoc_var(future, &format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC)),
         }
     }
 
