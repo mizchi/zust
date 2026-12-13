@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797150273619,
+  "lastUpdate": 1797150281119,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -475382,6 +475382,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/dcfa72a9f247448f536aa762b3eb25cf4c575b19"
         },
         "date": 1797149508617,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1680,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6446,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "70e33e0dd6297d5113cae50228a29d6eba9b2495",
+          "message": "Keep std and core formatting imports out of I/O method scopes (#1942)",
+          "timestamp": "2026-12-13T17:10:11+09:00",
+          "tree_id": "20907007af8f1aee05cb1f9a24707b9b4e1265f9",
+          "url": "https://github.com/mizchi/zust/commit/70e33e0dd6297d5113cae50228a29d6eba9b2495"
+        },
+        "date": 1797150280040,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
