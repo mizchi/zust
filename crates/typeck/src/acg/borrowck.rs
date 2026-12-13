@@ -217,8 +217,10 @@ pub struct Bk {
     pub loans: Vec<Loan>,
     /// Sources flowing into the value being computed (one frame per `let` initializer / assigned value)
     pub frames: Vec<Vec<Src>>,
-    /// Iterator loans that are live for a call but do not reach its items, by call address.
-    pub iterator_item_loans: HashMap<usize, Vec<u32>>,
+    /// Loans that are live for a call but do not reach its result, by call address.
+    pub call_result_excluded_loans: HashMap<usize, Vec<u32>>,
+    /// Closure captures evaluated by Result::map_err, which can flow only into Err.
+    pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
     pub filter_map_callback_loans: HashMap<usize, Vec<u32>>,
     /// Nesting of `place()`: only the outermost records an access
@@ -4785,6 +4787,74 @@ impl Cx<'_> {
         }
     }
 
+    /// The borrow that built a temporary receiver can end with the call when it reaches
+    /// a region of that receiver but no region of the result.
+    pub(crate) fn bk_unused_temporary_receiver_loan(&self, recv: &Expr, call: &Expr, id: u32) -> Option<u32> {
+        if !self.rg.on || self.rg.rerun || self.rg.closure.is_some() {
+            return None;
+        }
+        let recv = strip_paren(recv);
+        if !matches!(recv, Expr::MethodCall(..)) {
+            return None;
+        }
+        let key = recv as *const Expr as usize;
+        let &loan = self.bk.recv_loans.get(&key)?;
+        let receiver = &self.rg.calls.get(&key)?.1;
+        let result = &self.rg.calls.get(&(call as *const Expr as usize))?.1;
+        let sig = &self.prog.sigs[id as usize];
+        if receiver.is_empty() || result.is_empty() || sig.is_generic()
+            || !matches!(sig.params.as_slice(), [Ty::Ref(..)])
+            || !self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+            || sig.regions.as_ref()?.slots.last()?.iter().any(|&code| code > crate::types::R_ELIDED_ADT)
+        {
+            return None;
+        }
+        let reborrow = |key: usize| {
+            let key = key | super::regionck::RECV_KEY;
+            self.rg.reborrows.iter().rev().find(|&&(k, _)| k == key).map(|&(_, region)| region)
+        };
+        let flow_without_result = |region: u32| {
+            let mut reached = vec![region];
+            let mut i = 0;
+            while let Some(&r) = reached.get(i) {
+                if r == super::regionck::STATIC || result.contains(&r) {
+                    return None;
+                }
+                for next in self.rg.edges.iter().filter(|edge| edge.0 == r).map(|edge| edge.1)
+                    .chain(self.rg.known.iter().filter(|edge| edge.0 == r).map(|edge| edge.1))
+                {
+                    if !reached.contains(&next) {
+                        if reached.len() == 64 {
+                            return None;
+                        }
+                        reached.push(next);
+                    }
+                }
+                i += 1;
+            }
+            Some(reached)
+        };
+        let reached = flow_without_result(reborrow(key)?)?;
+        // Dropping the temporary at the statement also requires that the result
+        // cannot refer to the temporary itself through the outer call's autoref.
+        flow_without_result(reborrow(call as *const Expr as usize)?)?;
+        receiver.iter().any(|r| reached.contains(r)).then_some(loan)
+    }
+
+    pub(crate) fn bk_exclude_call_result_loans(&mut self, e: &Expr, recv_mark: (usize, usize), loans: Vec<u32>) {
+        if let Some(frame) = recv_mark.0.checked_sub(1).and_then(|i| self.bk.frames.get_mut(i))
+            && frame.len() > recv_mark.1
+        {
+            let mut index = 0;
+            frame.retain(|source| {
+                let keep = index < recv_mark.1 || !matches!(source, Src::Loan(loan) if loans.contains(loan));
+                index += 1;
+                keep
+            });
+        }
+        self.bk.call_result_excluded_loans.insert(e as *const Expr as usize, loans);
+    }
+
     /// A `&self` / `&mut self` method whose result's type names no lifetime (`fn poll_recv(&self, cx: &mut
     /// Context<'_>) -> Poll<Result<T, RecvError>>`): the result can hold what the receiver points to (of the type
     /// parameters both name), never the receiver's own borrow
@@ -7251,7 +7321,7 @@ impl Cx<'_> {
                     let tail: Vec<Src> = out.drain(n0..).filter_map(|s| self.bk_unconfined(s)).collect();
                     out.extend(tail);
                 }
-                if let Some(loans) = self.bk.iterator_item_loans.get(&(e as *const Expr as usize)) {
+                if let Some(loans) = self.bk.call_result_excluded_loans.get(&(e as *const Expr as usize)) {
                     let tail: Vec<Src> = out.drain(n0..).filter(|s| !matches!(s, Src::Loan(id) if loans.contains(id))).collect();
                     out.extend(tail);
                 }

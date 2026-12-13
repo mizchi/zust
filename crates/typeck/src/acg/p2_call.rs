@@ -726,7 +726,7 @@ impl Cx<'_> {
                 }).collect();
                 srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
                 if !loans.is_empty() {
-                    self.bk.iterator_item_loans.insert(e as *const Expr as usize, loans);
+                    self.bk.call_result_excluded_loans.insert(e as *const Expr as usize, loans);
                 }
             }
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
@@ -5579,6 +5579,20 @@ impl Cx<'_> {
         if expected.is_none() && self.prog.sigs[id as usize].is_generic() {
             self.peek_ret = self.peek(e).filter(|&t| !self.prog.has_param(t)).map(|t| (id, t));
         }
+        let expected = expected.or_else(|| {
+            let sig = &self.prog.sigs[id as usize];
+            let Ty::Struct(ret) = sig.ret else { return None };
+            let base = self.prog.structs[ret as usize].base?;
+            if sig.is_generic() || sig.impl_trait.is_none() {
+                return None;
+            }
+            let &hint @ Ty::Struct(inferred) = self.lets.get(&(e as *const Expr as usize))? else { return None };
+            if inferred == ret || self.prog.structs[inferred as usize].base != Some(base) || self.prog.has_param(hint) {
+                return None;
+            }
+            let name = &self.prog.names[id as usize];
+            self.prog.overloads.get(name.split('#').next().unwrap_or(name)).map(|_| hint)
+        });
         let call_pos = if defer_unsafe { msp.start } else { SP };
         // (a receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until
         // the call, not in the result)
@@ -5653,6 +5667,15 @@ impl Cx<'_> {
             self.bk_call_temps_end(t0);
         }
         self.bk_push(bk_late);
+        if method == "map_err" && r.is_ok() && self.bk_on()
+            && self.std_struct_name(sid) == "Result"
+            && self.prog.sigs[id as usize].impl_trait.is_none()
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && let [callback] = margs.as_slice()
+            && let Some(captures) = self.bk.cap_loans.get(&(strip_paren(callback) as *const Expr as usize))
+        {
+            self.bk.result_error_captures.insert(e as *const Expr as usize, captures.clone());
+        }
         if r.is_ok() && self.bk_on() && method == "filter_map"
             && self.prog.names[id as usize] == "Iterator::filter_map"
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
@@ -5673,15 +5696,18 @@ impl Cx<'_> {
             && let Some(loans) = self.bk.filter_map_callback_loans.remove(&(strip_paren(recv) as *const Expr as usize))
         {
             // These loans keep the callback alive through the call, then end before its item is used.
-            if let Some(frame) = recv_mark.0.checked_sub(1).and_then(|i| self.bk.frames.get_mut(i))
-                && frame.len() > recv_mark.1
+            self.bk_exclude_call_result_loans(e, recv_mark, loans);
+        } else if r.is_ok() && self.rg.on && !recv_is_place && !via_deref && margs.is_empty()
+            && let Some(loan) = self.bk_unused_temporary_receiver_loan(recv, e, id)
+        {
+            self.bk_exclude_call_result_loans(e, recv_mark, vec![loan]);
+            // An initializer that holds references can otherwise extend this temporary
+            // to the end of the block. Its destructor belongs at the end of the statement.
+            if let Some(flag) = recv_temp
+                && let Some(owner) = self.temps.iter_mut().rev().find(|owner| owner.flag == flag)
             {
-                let kept: Vec<_> = frame.drain(recv_mark.1..)
-                    .filter(|source| !matches!(source, borrowck::Src::Loan(loan) if loans.contains(loan)))
-                    .collect();
-                frame.extend(kept);
+                owner.extendable = false;
             }
-            self.bk.iterator_item_loans.insert(e as *const Expr as usize, loans);
         }
         r
     }
@@ -13104,15 +13130,32 @@ impl Cx<'_> {
         if self.prog.target.is_aarch64() && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
     }
 
+    /// A fieldless enum with an explicit integer representation has that integer's C ABI.
+    fn c_enum_tag(&self, ty: Ty) -> Option<Type> {
+        let Ty::Struct(id) = ty else { return None };
+        let sd = &self.prog.structs[id as usize];
+        let base = &self.prog.structs[self.prog.base_of(id) as usize];
+        if !sd.is_enum || !self.prog.reprs.contains_key(&base.name) || sd.variants.is_empty()
+            || sd.variants.iter().any(|variant| !variant.fields.is_empty())
+            || self.prog.size_align(sd.tag) != (sd.size, sd.align)
+        {
+            return None;
+        }
+        clif_ty(sd.tag)
+    }
+
     /// Lowers aggregate values at a foreign call. Rust fat pointers use a pair of scalar registers and zero-sized
     /// values are ignored. C aggregates use the target's aggregate classification and may return through sret.
     pub(crate) fn c_call(&mut self, target: CCall, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
         let mut it = cv.into_iter();
         let mut args = vec![];
+        let imported_c = matches!(target, CCall::Symbol(_)) && !sig.extern_rust;
         let ret_regs = match sret {
             Some(_) => {
                 let p = it.next().unwrap();
-                let classes = if sig.extern_rust && sig.ret.is_fat() {
+                let classes = if imported_c && let Some(tag) = self.c_enum_tag(sig.ret) {
+                    Some(vec![tag])
+                } else if sig.extern_rust && sig.ret.is_fat() {
                     Some(vec![PTR, PTR])
                 } else if sig.extern_rust && self.prog.size_align(sig.ret).0 == 0 {
                     Some(vec![])
@@ -13144,8 +13187,10 @@ impl Cx<'_> {
                 continue;
             }
             let v = it.next().unwrap();
-            if !pt.is_agg() {
-                match clif_ty(pt) {
+            let tag = if imported_c { self.c_enum_tag(pt) } else { None };
+            if !pt.is_agg() || tag.is_some() {
+                let v = if let Some(tag) = tag { self.b.ins().load(tag, mf(), v, 0) } else { v };
+                match tag.or_else(|| clif_ty(pt)) {
                     Some(t) if t.is_float() => nsrn += 1,
                     // (AAPCS64 starts an i128 at an even register)
                     Some(types::I128) => ngrn = if self.prog.target.is_aarch64() { ngrn.next_multiple_of(2) } else { ngrn } + 2,

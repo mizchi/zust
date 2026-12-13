@@ -2133,10 +2133,18 @@ impl Inf<'_> {
         // read once)
         type Bound = (Ty, String, Vec<Option<Ty>>, Vec<(String, Option<Ty>)>);
         let mut bounds: Option<Vec<Bound>> = None;
-        for (cands, result) in std::mem::take(&mut self.result_overloads) {
+        for (mut cands, result) in std::mem::take(&mut self.result_overloads) {
             let root = self.find(result) as usize;
-            if self.shape[root].is_some() {
-                continue;
+            let shape = self.shape[root];
+            match shape {
+                None => {}
+                Some(Shape::Adt(..)) if self.resolve(result).is_none() => {
+                    cands.retain(|&candidate| self.fits(result, prog.sigs[candidate as usize].ret, 0));
+                    if cands.is_empty() {
+                        continue;
+                    }
+                }
+                _ => continue,
             }
             let env = self.env;
             let bounds = bounds.get_or_insert_with(|| {
@@ -6390,9 +6398,35 @@ impl Inf<'_> {
         };
         // (the receiver and the arguments, which are the same for each)
         self.apply_recv(Some(id), avs, rv);
-        let result = self.var();
+        // Keep the constructor shared by the candidates so that consumers such
+        // as `?` can constrain the result's arguments before picking an impl.
+        let result = self.overloaded_result_shape(&cands).unwrap_or_else(|| self.var());
         self.result_overloads.push((cands, result));
         result
+    }
+
+    fn overloaded_result_shape(&mut self, candidates: &[u32]) -> Option<u32> {
+        let prog = self.prog;
+        let result_struct = |id| match prog.sigs[id as usize].ret {
+            Ty::Struct(sid) => Some(sid),
+            _ => None,
+        };
+        let first = result_struct(*candidates.first()?)?;
+        let base = prog.base_of(first);
+        let args = &prog.structs[first as usize].args;
+        if args.is_empty() || !candidates[1..].iter().all(|&id| {
+            result_struct(id).is_some_and(|sid| prog.base_of(sid) == base && prog.structs[sid as usize].args.len() == args.len())
+        }) {
+            return None;
+        }
+        let vars = args.iter().enumerate().map(|(i, &arg)| {
+            if candidates[1..].iter().all(|&id| prog.structs[result_struct(id).unwrap() as usize].args[i] == arg) {
+                self.known(arg)
+            } else {
+                self.var()
+            }
+        }).collect();
+        Some(self.adt(base, vars))
     }
 
     /// The impls of id's trait for id's Self whose methods of id's name differ only in the trait's arguments and the

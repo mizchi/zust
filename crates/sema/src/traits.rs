@@ -543,9 +543,9 @@ impl TraitDb {
     /// `header`: an item's impl header when the item is an impl's members (their associated types are the impl's)
     pub fn build(p: &Program, sums: &[Summary], user: usize, header: &dyn Fn(usize) -> Option<usize>) -> TraitDb {
         let mut db = TraitDb::default();
-        let mut borrow_impls = false;
+        let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
-            borrow_impls |= s.impl_trait.as_deref().is_some_and(|name| trait_name(name) == "Borrow");
+            standard_impls |= s.impl_trait.as_deref().is_some_and(|name| matches!(trait_name(name), "AsRef" | "Borrow" | "TryFrom"));
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
             }
@@ -584,7 +584,7 @@ impl TraitDb {
                 }
             }
         }
-        if db.user.is_empty() && !borrow_impls {
+        if db.user.is_empty() && !standard_impls {
             return db;
         }
         // (the program's own aliases, for the heads written through them: aliased_head)
@@ -594,7 +594,7 @@ impl TraitDb {
             // (`impl a::Tr<u8> for S`: the trait's own name)
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.rsplit("::").next().unwrap_or(tr).to_string();
-            if tr != "Borrow" && !db.user.contains(&tr) {
+            if !matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom") && !db.user.contains(&tr) {
                 continue;
             }
             // (nor one for a type of a length zustc cannot hold, which would wrap onto another's: syn_long_len)
@@ -1734,6 +1734,29 @@ impl TraitDb {
             found = Some((c, sol));
         }
         found
+    }
+
+    /// A written TryFrom impl, used by the standard TryInto blanket impl.
+    pub(crate) fn select_standard_try_from(&self, p: &Program, source: Ty, target: Ty) -> Option<(&Clause, Vec<Option<Ty>>)> {
+        thread_local! {
+            static CONVERSIONS: std::cell::RefCell<Vec<(Ty, Ty)>> = const { std::cell::RefCell::new(vec![]) };
+        }
+        // A nested std goal may return through Program::implements. Keep its
+        // conversion proof within the same depth and cycle limits.
+        CONVERSIONS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.len() >= FUEL as usize || stack.contains(&(source, target)) {
+                return None;
+            }
+            stack.push((source, target));
+            Some(())
+        })?;
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) { CONVERSIONS.with(|stack| stack.borrow_mut().pop()); }
+        }
+        let _leave = Leave;
+        self.select_rigid(p, target, "TryFrom", &[source])
     }
 
     /// The impl a goal `t: tr<..>` selects by its self type alone, where the goal's trait arguments are not known
@@ -3343,6 +3366,35 @@ impl Cx<'_> {
         if matches!(tr, "Send" | "Sync") && raw.trim() == tr {
             return self.auto_goal(t, tr, &[]);
         }
+        let standard_as_ref = tr == "AsRef" && !self.db.user.contains(tr);
+        if standard_as_ref && let Some([want]) = args {
+            let mut source = t;
+            while let Ty::Ref(_, inner) = source {
+                source = *inner;
+            }
+            if matches!(source, Ty::Box(inner) if inner == want) {
+                return Ans::Yes;
+            }
+            let element = match source {
+                Ty::Slice(item) | Ty::Array(item, _) => Some(*item),
+                Ty::Str => Some(Ty::U8),
+                Ty::Struct(s) => match prelude_struct_name(self.p, s) {
+                    "String" => Some(Ty::U8),
+                    "Vec" | "Cow" => self.p.structs[s as usize].args.first().copied(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Ty::Slice(want), Some(element)) = (want, element) {
+                return if element == **want { Ans::Yes } else { Ans::No };
+            }
+            if *want == Ty::Str && (source == Ty::Str || matches!(source, Ty::Struct(s)
+                if matches!(prelude_struct_name(self.p, s), "String" | "__CowStr")))
+            {
+                return Ans::Yes;
+            }
+        }
+        let explicit_as_ref = standard_as_ref && self.db.clauses.contains_key(tr);
         let borrow_query = match args {
             Some([query]) if tr == "Borrow" && !self.db.user.contains(tr) => Some(*query),
             _ => None,
@@ -3350,7 +3402,7 @@ impl Cx<'_> {
         if let Some(query) = borrow_query && (t == query || standard_borrows(self.p, t, query)) {
             return Ans::Yes;
         }
-        if borrow_query.is_none() && !self.db.user.contains(tr) {
+        if borrow_query.is_none() && !explicit_as_ref && !self.db.user.contains(tr) {
             if self.strict && matches!(tr, "From" | "Into") && let Some([other]) = args {
                 let (source, target) = if tr == "Into" { (t, *other) } else { (*other, t) };
                 if !self.db.user.contains("From") && self.standard_from(fuel - 1, source, target) {
@@ -3481,6 +3533,14 @@ impl Cx<'_> {
             r = r.or(self.candidate(fuel, c, t, tr, args));
             if r == Ans::Yes {
                 break;
+            }
+        }
+        if explicit_as_ref && r != Ans::Yes {
+            if let Ty::Ref(_, inner) = t {
+                r = r.or(self.solve(fuel - 1, *inner, tr, raw, args));
+            }
+            if r != Ans::Yes {
+                r = r.or(self.std_goal(t, tr, raw));
             }
         }
         // (a placeholder or a trait object may hold the trait through bounds zustc does not read: a where clause on

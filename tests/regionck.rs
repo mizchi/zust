@@ -8598,6 +8598,80 @@ fn part96_self_assoc_types_of_trait_impl_methods() {
 }
 
 #[test]
+fn temporary_iterator_result_keeps_the_items_own_borrows() {
+    let src = include_str!("acg/iterator_temporary_drop_independent_item.rs");
+    errors_at(src, &[], "the iterator drops before the decoder is used again");
+    let while_live = src.replace("*discard += n;", "assert!(self.decoder.done()); *discard += n;");
+    errors_at(&while_live, &[(24, "cannot borrow `self.decoder`")], "the iterator is alive inside the callback");
+    let borrowed_bytes = src.replace("assert!(core.aligned);", "bytes[0] = 40; assert!(core.aligned);");
+    errors_at(&borrowed_bytes, &[(37, "cannot assign to `bytes[..]`")], "the returned packet still borrows the buffer");
+    errors_at(r#"struct Decoder { remaining: usize }
+struct Messages<'a, 'b> { decoder: &'a Decoder, bytes: &'b [u8] }
+impl Decoder {
+    fn messages<'a, 'b>(&'a self, bytes: &'b [u8]) -> Messages<'a, 'b> {
+        Messages { decoder: self, bytes }
+    }
+}
+impl<'a> Iterator for Messages<'a, '_> {
+    type Item = (&'a usize, usize);
+    fn next(&mut self) -> Option<Self::Item> {
+        Some((&self.decoder.remaining, self.bytes.len()))
+    }
+}
+fn main() {
+    let mut decoder = Decoder { remaining: 2 };
+    let bytes = [20u8];
+    let packet = decoder.messages(&bytes).next().unwrap();
+    decoder.remaining = 0;
+    assert_eq!(*packet.0, 2);
+}
+"#, &[(18, "cannot assign to `decoder.remaining`")], "an item actually borrowing the decoder");
+}
+
+#[test]
+fn borrowed_temporary_receiver_cannot_outlive_the_statement() {
+    errors_at(r#"struct Root(u8);
+struct Owner<'a>(&'a mut u8, u8);
+impl Root {
+    fn owner(&mut self) -> Owner<'_> { Owner(&mut self.0, 5) }
+}
+impl Owner<'_> {
+    fn stored(&self) -> Option<&u8> { Some(&self.1) }
+}
+impl Drop for Owner<'_> {
+    fn drop(&mut self) { *self.0 += 1; }
+}
+fn main() {
+    let mut root = Root(0);
+    let stored = root.owner().stored();
+    assert_eq!(*stored.unwrap(), 5);
+}
+"#, &[(14, "temporary value dropped while borrowed")], "the result refers to storage owned by the temporary");
+}
+
+#[test]
+fn nested_associated_result_keeps_projection_order() {
+    errors_at(r#"struct Split<'a, 'b>(&'a u8, &'b u8);
+trait Parts {
+    type Left;
+    type Right;
+    fn parts(&self) -> Option<(Self::Right, Self::Left)>;
+}
+impl<'a, 'b> Parts for Split<'a, 'b> {
+    type Left = &'a u8;
+    type Right = &'b u8;
+    fn parts(&self) -> Option<(Self::Right, Self::Left)> {
+        Some((self.1, self.0))
+    }
+}
+fn projected<'a>(p: Split<'a, 'static>) -> Option<(&'a u8, &'static u8)> {
+    p.parts()
+}
+fn main() {}
+"#, &[(15, "lifetime may not live long enough")], "the two projections borrow different inputs");
+}
+
+#[test]
 fn part96_fn_once_parameters_called_in_a_closure_are_held_by_value() {
     // (`|| Ok(f())` of `f: F` with `F: FnOnce() -> T` takes f by value, so the closure holds it and borrows nothing of
     // the fn's (once_cell's get_or_init, rustc 1.97 accepts it); of `F: Fn() -> T` the closure borrows f, which a
@@ -11710,6 +11784,80 @@ fn part129_try_operands_without_an_output_type_and_borrows_returned_through_them
         ("fn f<'a>(r: Result<u8, &'a str>) -> Result<u8, &'a str> {\n    let v = r?;\n    Ok(v)\n}\n", None, None),
         ("fn f() -> Result<(), &'static String> {\n    let s = String::new();\n    Err(&s)?;\n    Ok(())\n}\n", Some((3, "(E0515)")), Some((3, "(E0515)"))),
     ]);
+}
+
+#[test]
+fn map_err_captures_stay_on_the_error_path_of_question_mark() {
+    errors_at(r#"trait Group: Sync { fn value(&self) -> u8; }
+struct Number(u8);
+impl Group for Number { fn value(&self) -> u8 { self.0 } }
+static NUM: Number = Number(4);
+static TEXT: &str = "report";
+#[derive(Clone, Copy)]
+enum Suite { Case(&'static Number) }
+enum Fault { Message(&'static str) }
+impl From<u8> for Fault {
+    fn from(_: u8) -> Self { Self::Message(TEXT) }
+}
+enum State { Start(&'static dyn Group), Idle }
+struct Shared { suite: Option<Suite>, error: u8, state: State }
+impl Shared {
+    fn mark(&mut self, value: impl Into<Fault>) -> Fault {
+        self.error = 1;
+        value.into()
+    }
+}
+struct Context<'a> { common: &'a mut Shared }
+struct Server;
+impl Server {
+    fn choose(&self, pass: bool, n: u8, _: &[u16]) -> Result<(Suite, &'static dyn Group), u8> {
+        if pass && n == 0 { Ok((Suite::Case(&NUM), &NUM)) } else { Err(1) }
+    }
+    fn run(&self, context: &mut Context<'_>, pass: bool, inputs: &[u16]) -> Result<(), Fault> {
+        let (suite, group) = self.choose(pass, context.common.error, inputs)
+            .map_err(|value| context.common.mark(value))?;
+        context.common.suite = Some(suite);
+        context.common.state = State::Start(group);
+        Ok(())
+    }
+}
+fn main() {
+    let mut state = Shared { suite: None, error: 0, state: State::Idle };
+    assert!(Server.run(&mut Context { common: &mut state }, true, &[]).is_ok());
+    assert!(matches!(state.suite, Some(Suite::Case(_))));
+    assert!(Server.run(&mut Context { common: &mut state }, false, &[]).is_err());
+    assert_eq!(state.error, 1);
+}"#, &[], "the success tuple keeps no callback borrow");
+    errors_at(r#"fn invalid<'a>(input: &'a str) -> Result<&'a str, &'a str> {
+    let owned = String::from("local");
+    let out = Ok::<_, ()>(input).map_err(|_| owned.as_str())?;
+    Ok(out)
+}
+fn main() {}"#, &[(3, "closure may outlive the current function")], "the error cannot borrow a local");
+    errors_at(r#"fn invalid() -> Result<(), ()> {
+    let mut owned = String::from("local");
+    let mut errors = 0;
+    let out = Ok::<_, ()>(owned.as_str()).map_err(|_| { errors += 1; })?;
+    owned.push('x');
+    assert_eq!(out, "local");
+    Ok(())
+}
+fn main() {}"#, &[(5, "cannot borrow `owned` as mutable")], "the success value still borrows its input");
+    errors_at(r#"fn invalid() {
+    let mut owned = String::from("local");
+    let out: Result<&str, &str> = Err(()).map_err(|_| owned.as_str());
+    owned.push('x');
+    assert_eq!(out.unwrap_err(), "local");
+}
+fn main() {}"#, &[(4, "cannot borrow `owned` as mutable")], "the mapped error still borrows its input");
+    errors_at(r#"fn valid<'a>(input: &'a str) -> Result<&'a str, &'a str> {
+    let out = Err::<&'a str, _>(()).map_err(|_| input)?;
+    Ok(out)
+}
+fn main() {
+    let owned = String::from("caller");
+    assert_eq!(valid(&owned).unwrap_err(), "caller");
+}"#, &[], "the returned error can borrow from the caller");
 }
 
 #[test]

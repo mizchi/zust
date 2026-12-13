@@ -2749,7 +2749,7 @@ impl<'p> Solver<'p> {
         loop {
             let before = pending.len();
             pending.retain(|(v, tr, args)| match args {
-                Some(args) => !self.hint_impl_args(*v, tr, args),
+                Some(args) => !self.hint_impl_args(*v, tr, args, root),
                 None => !self.hint_impl(*v, tr, 0),
             });
             if pending.len() == before {
@@ -2892,8 +2892,35 @@ impl<'p> Solver<'p> {
         }
     }
 
-    /// Infer a partially known type from the only impl that can satisfy a bound with type arguments.
-    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32]) -> bool {
+    /// A known subject can determine other parameters of a bound, such as `V: IntoPointer<P>`
+    /// when a constructor's input type gives V and its result depends on P.
+    fn hint_known_subject_args(&mut self, subject: u32, tr: &str, args: &[u32], caller: Option<u32>) -> bool {
+        if self.shape[subject as usize].is_none()
+            || args.iter().all(|&arg| self.known_in_full(arg, 0))
+            || !self.known_in_full(subject, 0)
+        {
+            return false;
+        }
+        let Some(subject) = self.resolve(subject) else { return false };
+        let partial: Vec<_> = args.iter().map(|&arg| {
+            self.known_in_full(arg, 0).then(|| self.resolve(arg)).flatten().unwrap_or(Ty::Param(crate::program::HOLE))
+        }).collect();
+        let enclosing = caller.and_then(|caller| self.default_trait_arguments(caller));
+        let assumed = enclosing.as_ref()
+            .and_then(|(name, types)| types.split_first().map(|(&subject, args)| (subject, *name, args)));
+        let Some(inferred) = self.prog.tdb.infer_bound_args_in(self.prog, subject, tr, &partial, assumed) else { return false };
+        if !args.iter().zip(&inferred).all(|(&arg, &ty)| self.fits_in(arg, ty, 0, &mut ImplFit::default())) {
+            return false;
+        }
+        for (&arg, ty) in args.iter().zip(inferred) {
+            let known = self.known(ty);
+            self.unify(arg, known);
+        }
+        true
+    }
+
+    /// Infer the subject or trait arguments from the only impl that can satisfy the bound.
+    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>) -> bool {
         if self.deferred_opaque.is_some() && let Some(actual) = self.opaque_trait_args(v, tr, args.len()) {
             for (&formal, actual) in args.iter().zip(actual) {
                 self.unify(formal, actual);
@@ -2902,9 +2929,10 @@ impl<'p> Solver<'p> {
         }
         let root = self.find(v);
         let literal = self.int_lit[root as usize] && self.shape[root as usize].is_none();
-        if literal && !args.iter().all(|&arg| self.known_in_full(arg, 0))
-            || !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..))) || self.known_in_full(root, 0))
-        {
+        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..))) || self.known_in_full(root, 0)) {
+            return self.hint_known_subject_args(root, tr, args, caller);
+        }
+        if literal && !args.iter().all(|&arg| self.known_in_full(arg, 0)) {
             return false;
         }
         let prog = self.prog;
