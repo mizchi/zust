@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797167849234,
+  "lastUpdate": 1797167857344,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -482802,6 +482802,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/72ed5ca306c949a063977e55877c71684fd48639"
         },
         "date": 1797166890160,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1680,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6453,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "312fb60c2c8becb69918fc7cb9ce316aec2ef87c",
+          "message": "Probe slice reference defaults before dereferencing the receiver (#1970)",
+          "timestamp": "2026-12-13T21:53:59+09:00",
+          "tree_id": "0e911213e63dc45530afb61cf8f3f6ab090104d0",
+          "url": "https://github.com/mizchi/zust/commit/312fb60c2c8becb69918fc7cb9ce316aec2ef87c"
+        },
+        "date": 1797167856357,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
