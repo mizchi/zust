@@ -74,6 +74,25 @@ mod shared {
     }
 }
 
+trait Chunk {
+    fn chunk(&self) -> &[u8];
+
+    fn read_word(&mut self) -> Option<u16> {
+        const SIZE: usize = core::mem::size_of::<u16>();
+        self.chunk().get(..SIZE).map(|bytes| unsafe {
+            u16::from_be_bytes(*(bytes as *const _ as *const [_; SIZE]))
+        })
+    }
+}
+
+impl Chunk for &[u8] {
+    fn chunk(&self) -> &[u8] { self }
+}
+
+fn prefix<T: Chunk>(source: T) -> Option<u8> {
+    source.chunk().get(..2).map(|bytes| bytes[0])
+}
+
 fn main() {
     assert_eq!(use_it(&mut [4]), 6);
     let data: &mut [u8] = &mut [0];
@@ -82,4 +101,9 @@ fn main() {
     assert_eq!(take_two(&mut data), (b'a', b'b'));
     assert!(data.is_empty());
     assert_eq!(shared::read(&data), 9);
+    let mut bytes: &[u8] = b"ab";
+    assert_eq!((&mut bytes).read_word(), Some(0x6162));
+    assert_eq!(prefix(bytes), Some(b'a'));
+    let mut short: &[u8] = b"a";
+    assert_eq!((&mut short).read_word(), None);
 }
