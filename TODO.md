@@ -17,25 +17,27 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-13 20:52 UTC on `9438388`: 267 of 273 crates build (98.1% of their downloads); 18 errors in 6 packages.
+Survey of 2026-12-13 23:56 UTC on `944a5c2`: 266 of 273 crates build (97.8% of their downloads); 18 errors in 7 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.5% | 0 |
-| 2 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.5% | 0 |
-| 3 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.5% | 0 |
-| 4 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 0 |
-| 5 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
-| 6 | expected N arguments, found N | none yet | 0.1% | 0 |
-| 7 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
-| 8 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
-| 9 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
+| 2 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.5% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 0 |
+| 4 | false E0119: impls read as overlapping | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 |
+| 5 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 0 |
+| 6 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
+| 7 | expected N arguments, found N | none yet | 0.1% | 0 |
+| 8 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
+| 9 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
+| 10 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.5% | 1 | E0277: std impls the prelude lacks, found as a bound |
+| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 | false E0119: impls read as overlapping |
 | T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 1 | mismatched types (to sort by cause) |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 
