@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797176999322,
+  "lastUpdate": 1797177006571,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -402960,6 +402960,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/09f8c6db6e67815ce11165b02c17e86e425d033d"
         },
         "date": 1797175543667,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 84.848,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 84,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.05,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "59cc8cab99c72eebc042e4f63c70921b497072c9",
+          "message": "Use instantiated field types for generic trait receivers (#1990)",
+          "timestamp": "2026-12-14T00:37:21+09:00",
+          "tree_id": "ea1d302209f539a45b01154e3046dee93e20891d",
+          "url": "https://github.com/mizchi/zust/commit/59cc8cab99c72eebc042e4f63c70921b497072c9"
+        },
+        "date": 1797177005764,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
