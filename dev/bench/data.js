@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797179445257,
+  "lastUpdate": 1797179453851,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -487625,6 +487625,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8a91d07f3e90b495d4230717489cc51fb7960b7c"
         },
         "date": 1797178581290,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1681,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6454,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6a2c6dcfc1db32717543d59eb30fa91442f5e149",
+          "message": "Infer and preserve trait arguments supplied by objects (#1994)\n\n* Infer and preserve trait arguments supplied by objects\n\n* Keep named object regions out of erased argument inference",
+          "timestamp": "2026-12-14T01:12:33+09:00",
+          "tree_id": "b0f63927fb3b2f9e08f8a9a0d0ac64ce336cbda9",
+          "url": "https://github.com/mizchi/zust/commit/6a2c6dcfc1db32717543d59eb30fa91442f5e149"
+        },
+        "date": 1797179452636,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
