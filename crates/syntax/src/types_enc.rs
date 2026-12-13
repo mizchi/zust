@@ -141,6 +141,7 @@ crate::enc_struct!(SigSyn {
     extern_rust,
     foreign_abi,
     target_features,
+    async_no_suspend,
     variadic,
     is_main,
     impl_of,

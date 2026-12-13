@@ -8742,7 +8742,7 @@ impl Cx<'_> {
     /// Fill explicit holes and omitted arguments from the selected impl, through
     /// any forwarding predicates, using already known associated projections.
     #[cold]
-    fn args_from_partial_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+    fn args_from_partial_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>], expressions: Option<(&[&Expr], usize)>) {
         let declaration = std::cell::OnceCell::new();
         let names = std::cell::OnceCell::new();
         for (subject, (_, bounds)) in sig.generics.iter().enumerate() {
@@ -8771,7 +8771,28 @@ impl Cx<'_> {
                         return None;
                     }
                     (self.prog.tdb.holds_with(self.prog, ty, &tr, result.clone()) != crate::traits::Ans::No).then_some(result)
-                }).or_else(|| self.prog.tdb.infer_bound_args(self.prog, ty, &tr, &actual));
+                }).or_else(|| {
+                    if let Ty::Fn(pointer) = ty && matches!(pointer.ret, Ty::Struct(future) if self.prog.is_async_fut(future))
+                        && let Some((args, skip)) = expressions
+                    {
+                        let mut positions = sig.params.iter().enumerate().filter_map(|(index, &param)| {
+                            (param == Ty::Param(subject as u8)).then_some(index)
+                        });
+                        if let (Some(index), None) = (positions.next(), positions.next())
+                            && let Some(arg) = index.checked_sub(skip).and_then(|index| args.get(index))
+                            && let argument @ Expr::Path(None, path) = strip_paren(arg)
+                            && let Some(name) = ident_of(path)
+                            && !self.prog.overloads.contains_key(name)
+                            && let Some(id) = self.fn_item(argument)
+                            && let item = &self.prog.sigs[id as usize]
+                            && item.async_no_suspend && !item.is_generic()
+                            && item.params == pointer.params && item.ret == pointer.ret
+                        {
+                            return self.prog.tdb.infer_bound_args_for_nonsuspending_callable(self.prog, ty, &tr, &actual);
+                        }
+                    }
+                    self.prog.tdb.infer_bound_args(self.prog, ty, &tr, &actual)
+                });
                 let Some(inferred) = inferred else { continue };
                 let mut inferred_sol = sol.to_vec();
                 if formals.iter().zip(inferred).all(|(&formal, actual)| self.prog.match_ty_exact(formal, actual, &mut inferred_sol)) {
@@ -9202,7 +9223,14 @@ impl Cx<'_> {
         None
     }
 
-    pub(crate) fn resolve_call(&mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp) -> R<(u32, FnSig)> {
+    pub(crate) fn resolve_call(&mut self, id: u32, arg_tys: &[Ty], sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp) -> R<(u32, FnSig)> {
+        self.resolve_call_with_exprs(id, arg_tys, sol, ret_hint, span, None)
+    }
+
+    fn resolve_call_with_exprs(
+        &mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp,
+        expressions: Option<(&[&Expr], usize)>,
+    ) -> R<(u32, FnSig)> {
         let sig = self.prog.sigs[id as usize].clone();
         if !sig.is_generic() {
             return Ok((id, sig));
@@ -9281,7 +9309,7 @@ impl Cx<'_> {
             self.prog.infer_callable_assoc_args(&sig.generics, &mut sol);
         }
         if sol.iter().any(|s| s.is_none_or(|ty| has_hole(self.prog, ty))) {
-            self.args_from_partial_bounds(&sig, &mut sol);
+            self.args_from_partial_bounds(&sig, &mut sol, expressions);
             // A trait method's receiver can supply a callable whose Fn bound
             // names a parameter left unsolved by the method's arguments and result.
             let callable_receiver = match sig.self_ty {
@@ -12523,7 +12551,7 @@ impl Cx<'_> {
         if let (Some(Ty::Dyn(d)), true) = (unsize_to, sol0.iter().any(|s| s.is_none())) {
             self.sol_from_dyn_bindings(d, sig0.ret, &mut sol0);
         }
-        let r = self.resolve_call(id, &arg_tys, sol0, expected, span);
+        let r = self.resolve_call_with_exprs(id, &arg_tys, sol0, expected, span, Some((args, skip)));
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
         let (mut target, sig) = r?;
         if let Some(alias) = alias_owner {

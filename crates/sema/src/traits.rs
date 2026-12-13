@@ -2089,7 +2089,13 @@ impl TraitDb {
         &self, p: &Program, subject: Ty, name: &str, args: &[Ty], assumed_trait: Option<(Ty, &str, &[Ty])>,
     ) -> Option<Vec<Ty>> {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
-        cx.infer_bound_args(subject, name, args, 8, assumed_trait).ok().flatten()
+        cx.infer_bound_args(subject, name, args, 8, assumed_trait, false).ok().flatten()
+    }
+
+    /// The known async item cannot suspend. Only its input values can affect the future's auto traits.
+    pub fn infer_bound_args_for_nonsuspending_callable(&self, p: &Program, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        cx.infer_bound_args(subject, name, args, 8, None, true).ok().flatten()
     }
 
     /// Recover the arguments of a nominal self type from a trait goal with known arguments.
@@ -3083,8 +3089,58 @@ impl Cx<'_> {
         Some(inferred)
     }
 
+    /// Use signatures and built-in projections to solve parameters used only in impl predicates.
+    #[cold]
+    fn infer_builtin_bound(&self, clause: &Clause, pred: &Pred, subject: Ty, sol: &mut [Option<Ty>]) -> Ans {
+        if pred.hr.is_some() || pred.raw.contains('\'') || self.db.user.contains(&pred.tr) {
+            return Ans::Overflow;
+        }
+        if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") && Some(pred.ty) == clause.self_ty
+            && pred.args.is_none() && pred.eqs_read && pred.eqs.is_empty()
+        {
+            let (Some(formal), Ty::Fn(actual)) = (self.db.callable_signatures.get(&clause.item), subject) else {
+                return Ans::Overflow;
+            };
+            if !actual.implements_call_traits() {
+                return Ans::No;
+            }
+            if formal.params.len() != actual.params.len() {
+                return Ans::No;
+            }
+            // Types with borrowed inputs may need a higher-ranked signature comparison.
+            if actual.params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0)) {
+                return Ans::Overflow;
+            }
+            return self.infer_builtin_types(
+                formal.params.iter().copied().zip(actual.params.iter().copied()).chain([(formal.ret, actual.ret)]),
+                sol,
+            );
+        }
+        if pred.tr == "Future" && pred.eqs_read && pred.args.as_ref().is_some_and(Vec::is_empty)
+            && let [(name, formal)] = pred.eqs.as_slice()
+            && name == "Output"
+            && let Some(actual) = self.p.builtin_async_output(subject)
+        {
+            return self.infer_builtin_types(std::iter::once((*formal, actual)), sol);
+        }
+        Ans::Overflow
+    }
+
+    fn infer_builtin_types(&self, mut pairs: impl Iterator<Item = (Ty, Ty)> + Clone, sol: &mut [Option<Ty>]) -> Ans {
+        let mut inferred = sol.to_vec();
+        if !pairs.clone().all(|(formal, actual)| mtch(self.p, formal, actual, &mut inferred, false, 0)) {
+            return Ans::No;
+        }
+        if !pairs.all(|(formal, actual)| self.isubst(formal, &inferred, 0) == Some(actual)) {
+            return Ans::Overflow;
+        }
+        sol.copy_from_slice(&inferred);
+        Ans::Yes
+    }
+
     fn infer_bound_args(
         &mut self, subject: Ty, name: &str, args: &[Ty], depth: u32, assumed_trait: Option<(Ty, &str, &[Ty])>,
+        async_no_suspend: bool,
     ) -> Result<Option<Vec<Ty>>, ()> {
         if depth == 0 || !ground(self.p, subject, 0) || self.steps >= 128 {
             return Err(());
@@ -3137,15 +3193,37 @@ impl Cx<'_> {
                     *value = Some(ty);
                 }
             }
-            if !clause.exact || !clause.where_ok {
+            if !(clause.exact || clause.loose) || !clause.where_ok {
                 return Err(());
             }
 
             let mut excluded = false;
             let mut discharged = Vec::new();
+            let mut builtin = false;
+            let mut callable_output = None;
             for (index, pred) in clause.body.iter().enumerate() {
                 // Ground predicates can rule out an otherwise matching candidate.
                 let Some(subject) = self.isubst(pred.ty, &sol, 0) else { continue };
+                if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce" | "Future") {
+                    match self.infer_builtin_bound(clause, pred, subject, &mut sol) {
+                        Ans::Yes => {
+                            builtin = true;
+                            if pred.tr != "Future" && async_no_suspend
+                                && let Ty::Fn(actual) = subject
+                                && let Some(formal) = self.db.callable_signatures.get(&clause.item)
+                            {
+                                callable_output = Some((formal.ret, actual));
+                            }
+                            discharged.push(index);
+                            continue;
+                        }
+                        Ans::No => {
+                            excluded = true;
+                            break;
+                        }
+                        Ans::Overflow => {}
+                    }
+                }
                 let Some(formals) = pred.args.as_ref() else { continue };
                 let partial: Vec<_> = sol.iter().zip(&shapes)
                     .map(|(value, shape)| value.or(*shape).unwrap_or(Ty::Param(crate::program::HOLE)))
@@ -3177,7 +3255,7 @@ impl Cx<'_> {
                         excluded = true;
                         break;
                     }
-                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait)? {
+                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait, false)? {
                     if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
                         excluded = true;
                         break;
@@ -3189,6 +3267,43 @@ impl Cx<'_> {
             }
             if excluded {
                 continue;
+            }
+            // A loose head is usable once all of its standard projection equalities are proved.
+            if clause.loose && clause.body.iter().enumerate().any(|(index, pred)| {
+                !self.db.user.contains(&pred.tr) && pred.raw.contains('=') && !discharged.contains(&index)
+            }) {
+                return Err(());
+            }
+            if builtin {
+                // An erased async future stores no capture information in its type. Use the actual
+                // item's inputs only when its body is known to have no suspension points.
+                for (index, pred) in clause.body.iter().enumerate().filter(|(_, pred)| {
+                    matches!(pred.tr.as_str(), "Send" | "Sync" | "Unpin") && pred.raw.trim() == pred.tr
+                        && !self.db.user.contains(&pred.tr)
+                }) {
+                    if discharged.contains(&index) || !self.isubst(pred.ty, &sol, 0).is_some_and(|ty| self.p.builtin_async_output(ty).is_some()) {
+                        continue;
+                    }
+                    if pred.tr == "Unpin" {
+                        excluded = true;
+                        break;
+                    }
+                    let Some((_, actual)) = callable_output.filter(|(formal, _)| *formal == pred.ty) else {
+                        return Err(());
+                    };
+                    for &parameter in &actual.params {
+                        match self.auto_goal(parameter, &pred.tr, &[]) {
+                            Ans::Yes => {}
+                            Ans::No => excluded = true,
+                            Ans::Overflow => return Err(()),
+                        }
+                    }
+                    discharged.push(index);
+                }
+                discharged.sort_unstable();
+                if excluded {
+                    continue;
+                }
             }
             let concrete = head.iter().map(|&t| self.isubst(t, &sol, 0)).collect::<Option<Vec<_>>>().ok_or(())?;
             if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
@@ -4159,6 +4274,9 @@ impl Cx<'_> {
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
+        if matches!(tr, "Copy" | "Clone") && matches!(t, Ty::Fn(_)) && raw.trim() == tr {
+            return Ans::Yes;
+        }
         if matches!(tr, "Fn" | "FnMut" | "FnOnce")
             && (matches!(t, Ty::Fn(signature) if !signature.implements_call_traits()) || self.never_callable(t))
         {

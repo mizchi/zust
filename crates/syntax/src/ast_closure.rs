@@ -1815,6 +1815,21 @@ fn binds_name_or_item(e: &Expr, n: &str, d: u32, items: bool) -> bool {
     }
 }
 
+/// An unexpanded macro can introduce an await, so it also prevents this proof.
+pub(crate) fn may_suspend(block: &Block) -> bool {
+    fn expr_may_suspend(expr: &Expr, depth: usize) -> bool {
+        if depth == 0 || matches!(expr, Expr::Macro(..)) || matches!(expr, Expr::Unary(op, ..) if op == "await") {
+            return true;
+        }
+        let mut may_suspend = false;
+        each_child(expr, &mut |child| may_suspend = may_suspend || expr_may_suspend(child, depth - 1));
+        may_suspend
+    }
+    let mut may_suspend = false;
+    block_exprs(block, &mut |expr| may_suspend = may_suspend || expr_may_suspend(expr, 64));
+    may_suspend
+}
+
 pub fn each_child_pub(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     each_child(e, f)
 }
