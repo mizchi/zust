@@ -454,6 +454,13 @@ impl Cx<'_> {
             }
         }
         let left_ty = self.peek(left);
+        // (`*a == Foo` of an `a: &dyn A` with `trait A: PartialEq<Foo>`, or `a == &Foo`: the object's `eq` through its
+        // table, `(*a).eq(&Foo)`; `<` and the others by its `partial_cmp`)
+        if !assign && is_cmp(op) && let Some(lt @ (Ty::Dyn(_) | Ty::Ref(_, Ty::Dyn(_)))) = left_ty
+            && let Some(v) = self.dyn_cmp(e, op, lt, left, right, expected)?
+        {
+            return Ok(v);
+        }
         if !assign && !self.prog.primitive_binary_operators.is_empty()
             && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool)
             && let Some(rhs) = self.peek(right)
@@ -1178,6 +1185,76 @@ impl Cx<'_> {
         }
         let v = self.arith(e, op, l, lt, r, rt)?;
         Ok((Some(v), lt))
+    }
+
+    /// `l op r` (a comparison) with l an object, or a reference to one: by an impl of the trait for the object's type
+    /// (`impl PartialEq for dyn Foo`), `(*a).eq(&b)`; by std's PartialEq / PartialOrd among its trait's supertraits with
+    /// another right-hand side (`trait A: PartialEq<Foo>`), `(*a).eq(&Foo)` through its table. `<` and the others by
+    /// `partial_cmp`. With neither, E0369 (rustc's, `dyn A` has no impl of its own); a reference to an object against
+    /// one to a type no supertrait names, E0277 (`&A: PartialEq<&B>` needs `A: PartialEq<B>`). None where l is no
+    /// object
+    #[cold]
+    #[inline(never)]
+    fn dyn_cmp(&mut self, e: &Expr, op: &str, lt: Ty, left: &Expr, right: &Expr, expected: Option<Ty>) -> R<Option<V>> {
+        let tr = if matches!(op, "==" | "!=") { "PartialEq" } else { "PartialOrd" };
+        if self.prog.tdb.user.contains(tr) {
+            return Ok(None);
+        }
+        let d = match lt {
+            Ty::Dyn(d) => d,
+            Ty::Ref(_, Ty::Dyn(d)) => *d,
+            _ => return Ok(None),
+        };
+        let base = super::p1_expr::dyn_base(crate::types::dyn_autos(d.as_str()).0);
+        // (Program::peq / pord hold the impls written with a right-hand side; `impl PartialEq for dyn Foo`'s method is
+        // `__dyn_Foo::eq`, by its name and receiver)
+        let (cands, bare) = if tr == "PartialEq" { (&self.prog.peq, "::eq") } else { (&self.prog.pord, "::partial_cmp") };
+        let of_dyn = |id: u32| matches!(self.prog.sigs[id as usize].params.first(),
+            Some(Ty::Ref(_, Ty::Dyn(x))) if super::p1_expr::dyn_base(crate::types::dyn_autos(x.as_str()).0) == base);
+        let for_dyn = cands.iter().any(|&id| of_dyn(id))
+            || (0..self.prog.names.len() as u32).any(|id| self.prog.names[id as usize].ends_with(bare) && of_dyn(id));
+        // (`partial_cmp` of such an impl is not found as a method of the object: not told here)
+        if for_dyn && tr == "PartialOrd" {
+            return Ok(None);
+        }
+        let (obj, recv, arg, rhs) = match (lt, self.peek(right)) {
+            (Ty::Dyn(d), Some(rt)) => (d, paren(left), Expr::Ref(false, Box::new(paren(right))), (rt, false)),
+            (Ty::Ref(_, Ty::Dyn(d)), Some(Ty::Ref(_, rt))) if for_dyn || !matches!(rt, Ty::Dyn(_)) => {
+                (*d, Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(paren(left)), Default::default()))), paren(right), (*rt, true))
+            }
+            _ => return Ok(None),
+        };
+        if !for_dyn {
+            let given = self.dyn_cmp_rhs(obj.as_str(), tr);
+            if given.is_empty() {
+                // (a supertrait std's comparison trait is for whose declaration the program does not hold, `trait Foo:
+                // PartialEq<i32>` with no impl of PartialEq of the program's: not told here)
+                if !self.user_code || super::p1_expr::names_super(self.prog, base, tr) {
+                    return Ok(None);
+                }
+                let msg = format!("binary operation `{op}` cannot be applied to type `{}` (E0369)", self.prog.tn(lt));
+                return Err(self.at(self.op_pos(e), msg));
+            }
+            if let (rt, true) = rhs
+                && self.user_code
+                && !given.contains(&rt)
+            {
+                let msg = format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(Ty::Dyn(obj)), self.prog.tn(rt));
+                return Err(self.at(self.op_pos(e), msg));
+            }
+        }
+        if tr == "PartialEq" {
+            let call = mcall(recv, "eq", vec![arg]);
+            let ne = if op == "!=" { Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(call))), Default::default()) } else { call };
+            let ne = self.keep_expr(ne);
+            return self.expr(ne, expected).map(Some);
+        }
+        let call = self.keep_expr(mcall(recv, "partial_cmp", vec![arg]));
+        let (v, t) = self.expr(call, None)?;
+        let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
+        let (c, _) = self.call_named("__exr_pord_code", vec![Ty::Unit], &[(v, Ty::Ref(false, intern(t)))], SP)?;
+        let e = self.ord_code_test(c.unwrap(), op);
+        Ok(Some((Some(e), Ty::Bool)))
     }
 
     /// `l == r` (types differ) by an impl of PartialEq<R>. Self type S and right side R match either the value's type

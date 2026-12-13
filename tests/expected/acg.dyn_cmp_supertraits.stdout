@@ -1,0 +1,7 @@
+(false, false, true, true, false) (true, true, false, true, true)
+(false, true, false, true) (false, true) (7, false, false) (false, false, false, false, None)
+false false false None
+(true, false, false, true) (true, true) (7, true, false) (false, true, false, true, Some(Equal))
+true false true Some(Equal)
+(false, true, true, false) (false, false) (7, false, true) (false, false, true, true, Some(Greater))
+false true false Some(Greater)

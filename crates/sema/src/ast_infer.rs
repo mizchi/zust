@@ -3095,7 +3095,11 @@ impl Inf<'_> {
                         let (fx, fy) = (self.find(x), self.find(y));
                         let seqish =
                             |s: &Option<Shape>| matches!(s, Some(Shape::Slc(_) | Shape::Arr(..) | Shape::Known(Ty::Slice(_) | Ty::Array(..))));
-                        if seqish(&self.shape[fx as usize]) && seqish(&self.shape[fy as usize]) {
+                        let dynish = |s: &Option<Shape>| matches!(s, Some(Shape::Known(Ty::Dyn(_))));
+                        // (an object against a value of another type, `a == &Foo` of an `a: &dyn A` with `trait A:
+                        // PartialEq<Foo>`: the supertrait's right-hand side, not one type)
+                        if dynish(&self.shape[fx as usize]) != dynish(&self.shape[fy as usize]) && self.shape[fy as usize].is_some() && self.shape[fx as usize].is_some() {
+                        } else if seqish(&self.shape[fx as usize]) && seqish(&self.shape[fy as usize]) {
                             self.seq_unify(x, y)
                         } else {
                             self.unify(l, r)
@@ -3106,6 +3110,25 @@ impl Inf<'_> {
                 self.known(Ty::Bool)
             }
             "<" | "<=" | ">" | ">=" => {
+                // (an object against a value of another type, `*b < Foo` of a `b: &dyn B` with `trait B:
+                // PartialOrd<Foo>`: the supertrait's right-hand side, not one type)
+                let dynish = |this: &mut Self, t: u32| {
+                    let f = this.find(t);
+                    match this.shape[f as usize] {
+                        Some(Shape::Known(Ty::Dyn(_) | Ty::Ref(_, Ty::Dyn(_)))) => Some(true),
+                        Some(Shape::Ref(_, x)) => {
+                            let fx = this.find(x);
+                            Some(matches!(this.shape[fx as usize], Some(Shape::Known(Ty::Dyn(_)))))
+                        }
+                        Some(_) => Some(false),
+                        None => None,
+                    }
+                };
+                if let (Some(a), Some(b)) = (dynish(self, l), dynish(self, r))
+                    && a != b
+                {
+                    return self.known(Ty::Bool);
+                }
                 self.unify(l, r);
                 self.known(Ty::Bool)
             }

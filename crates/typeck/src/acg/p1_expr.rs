@@ -5673,13 +5673,17 @@ impl Cx<'_> {
         let mut fits = vec![];
         for k in named {
             let (_, args) = self.dyn_trait_args(&supers[k].text);
-            let ds = &self.prog.sigs[d as usize];
-            let mut sol: Vec<Option<Ty>> = vec![None; ds.generics.len()];
+            let mut sol: Vec<Option<Ty>> = vec![None; self.prog.sigs[d as usize].generics.len()];
             for (j, &a) in args.iter().enumerate() {
                 if let Some(slot) = sol.get_mut(1 + j) {
                     *slot = Some(a);
                 }
             }
+            // (std's `eq` / `partial_cmp`: the right-hand side is the prelude's `Self`)
+            if let Some(r) = self.cmp_rhs(d, &args) {
+                sol[0] = Some(r);
+            }
+            let ds = &self.prog.sigs[d as usize];
             if ds.params.len() == margs.len() + 1
                 && ds.params[1..].iter().zip(&given).all(|(&p, g)| g.is_some_and(|g| self.prog.partial_subst(p, &sol) == g))
             {
@@ -5863,6 +5867,13 @@ impl Cx<'_> {
                         }
                         _ => false,
                     }
+            } else if let ("PartialEq" | "PartialOrd", &[r]) = (tr, targs.as_slice())
+                && r != t
+                && !self.prog.has_param(r)
+            {
+                // (std's comparison trait with another right-hand side, the table of `PartialEq<Foo>` under a `trait A:
+                // PartialEq<Foo>`: the program's impl for it)
+                self.cmp_impl(tr, t, r).is_none()
             } else {
                 !self.prog.implements(t, tr)
             };
@@ -5924,6 +5935,13 @@ impl Cx<'_> {
                     }
                 };
                 let targs = self.dyn_decl_targs(d, tr, tr0, &targs);
+                // (std's comparison traits written with another right-hand side, `trait A: PartialEq<Foo>`: the program's
+                // impl for it, `Aimpl::<PartialEq<Foo>>::eq`, which the trait's method (the prelude's has no `Rhs`) does
+                // not find by Self)
+                if let Some(entry) = self.cmp_rhs_entry(d, t, &targs) {
+                    fns.push(entry);
+                    continue;
+                }
                 let ds = &self.prog.sigs[d as usize];
                 // (generics of its own past those of its trait's: a supertrait's `position<P>` of Iterator through a
                 // `dyn IterTrait<'a, T>` has none, whatever the object's arguments are)
@@ -5962,6 +5980,13 @@ impl Cx<'_> {
                     // (a method whose where clauses this type does not meet has no entry, as in rustc: `fn m(&self)
                     // where Self::A: Foo` of `impl<T> Tr for T { type A = (); }`)
                     Err(_) if self.impl_method_preds_fail(tr, d, t) => {
+                        fns.push(u32::MAX);
+                        continue;
+                    }
+                    // (std's PartialEq / PartialOrd written twice with other right-hand sides, `trait A: PartialEq<Foo>
+                    // + PartialEq<Bar>`: a call goes through that supertrait's own table (repeated_super_call), whose
+                    // entry is the impl for its right-hand side)
+                    Err(_) if self.std_cmp_method(d) && reaches_super_args(self.prog, tr) => {
                         fns.push(u32::MAX);
                         continue;
                     }
@@ -6179,7 +6204,8 @@ impl Cx<'_> {
                     t = pt;
                 }
             }
-            self.same(SP, t, pt)?;
+            // (at the argument, as an ordinary call's mismatch)
+            self.same(expr_start(a), t, pt)?;
             vals.push(v);
         }
         self.bk.fnptr_reborrows = reborrows;
@@ -6242,6 +6268,58 @@ impl Cx<'_> {
         }
         let r = self.b.inst_results(call).first().copied();
         Ok((r, ret))
+    }
+
+    /// Whether d is a method of std's PartialEq / PartialOrd (`eq` / `partial_cmp`), which the prelude declares with
+    /// `Self` for the right-hand side
+    fn std_cmp_method(&self, d: u32) -> bool {
+        let sg = &self.prog.sigs[d as usize];
+        let Some(owner) = sg.trait_of.as_deref() else { return false };
+        let owner = owner.rsplit("::").next().unwrap_or(owner);
+        matches!(owner, "PartialEq" | "PartialOrd") && !self.prog.tdb.user.contains(owner) && sg.generics.len() == 1
+    }
+
+    /// The right-hand side of method d of std's PartialEq / PartialOrd through an object whose trait writes the
+    /// supertrait with one, `trait A: PartialEq<Foo>` (targs: the supertrait's arguments): the `Self` of its
+    /// `other: &Self`
+    pub(crate) fn cmp_rhs(&self, d: u32, targs: &[Ty]) -> Option<Ty> {
+        let &[r] = targs else { return None };
+        (self.std_cmp_method(d) && !self.prog.has_param(r)).then_some(r)
+    }
+
+    /// The right-hand sides that the trait of object d writes std's trait tr (PartialEq / PartialOrd) with among its
+    /// supertraits (`trait A: PartialEq<Foo>`: `Foo`), whose method a comparison of the object calls through its table
+    #[cold]
+    pub(crate) fn dyn_cmp_rhs(&mut self, d: &str, tr: &str) -> Vec<Ty> {
+        let obj = crate::types::dyn_autos(d).0;
+        if self.prog.tdb.user.contains(tr) || !reaches_super_args(self.prog, dyn_base(obj)) {
+            return vec![];
+        }
+        let texts: Vec<String> = self.vtable_supers(obj).into_iter().filter(|s| dyn_base(&s.text) == tr && s.text.contains('<')).map(|s| s.text).collect();
+        texts.iter().filter_map(|t| match self.dyn_trait_args(t).1.as_slice() {
+            &[r] => Some(r),
+            _ => None,
+        }).collect()
+    }
+
+    /// The vtable entry of method d of std's PartialEq / PartialOrd for t with a right-hand side other than t
+    /// (cmp_rhs): the program's impl for it, `Aimpl::<PartialEq<Foo>>::eq`, which the trait's method, whose `other` is
+    /// `&Self`, does not find
+    fn cmp_rhs_entry(&self, d: u32, t: Ty, targs: &[Ty]) -> Option<u32> {
+        let r = self.cmp_rhs(d, targs).filter(|&r| r != t)?;
+        let owner = self.prog.sigs[d as usize].trait_of.as_deref()?;
+        self.cmp_impl(owner.rsplit("::").next().unwrap_or(owner), t, r)
+    }
+
+    /// The `eq` / `partial_cmp` of the program's impl of std's PartialEq / PartialOrd (tr) for t with right-hand side
+    /// r, `impl PartialEq<Foo> for Aimpl`, when it is not generic
+    fn cmp_impl(&self, tr: &str, t: Ty, r: Ty) -> Option<u32> {
+        let (sr, rr) = (Ty::Ref(false, intern(t)), Ty::Ref(false, intern(r)));
+        let impls = if tr == "PartialEq" { &self.prog.peq } else { &self.prog.pord };
+        impls.iter().copied().find(|&f| {
+            let sg = &self.prog.sigs[f as usize];
+            sg.generics.is_empty() && sg.params.len() == 2 && sg.params[0] == sr && sg.params[1] == rr
+        })
     }
 
     /// The trait of `dyn Tr<A, B, Assoc = C>` and the types of its own arguments (the bindings are left out)
@@ -6748,6 +6826,12 @@ impl Cx<'_> {
                 *slot = Some(*a);
             }
         }
+        // (std's `eq` / `partial_cmp` of a supertrait written with another right-hand side, `trait A: PartialEq<Foo>`:
+        // its `other: &Self` is a `&Foo`)
+        if let Some(r) = self.cmp_rhs(decls[idx], &targs) {
+            sol[0] = Some(r);
+        }
+        let ds = &self.prog.sigs[decls[idx] as usize];
         let ps: Vec<Ty> = ds.params[1..].iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
         let ret = self.prog.partial_subst(ds.ret, &sol);
         // (`Self::Out` of `dyn Tr<Out = u32>`: the type bound in the dyn type, also inside another, `Option<Self::Item>`)
@@ -10328,7 +10412,7 @@ struct VtSuper {
 }
 
 /// The trait of an object's text, without its arguments and auto traits (`Foo` of `Foo < u8 > + Send`)
-fn dyn_base(object: &str) -> &str {
+pub(crate) fn dyn_base(object: &str) -> &str {
     let object = crate::types::dyn_autos(object).0;
     object.split('<').next().unwrap_or(object).trim()
 }
@@ -10355,6 +10439,30 @@ fn reaches_super_args(prog: &Program, trait_name: &str) -> bool {
         }
         seen.push(name);
         pending.extend(prog.trait_supers.get(name).into_iter().flatten().map(String::as_str));
+    }
+    false
+}
+
+/// Whether trait_name names the trait tr among its supertraits, theirs and so on, by the names as written (std's
+/// PartialEq of `trait Foo: PartialEq<i32>`, whose declaration the program may not hold)
+pub(crate) fn names_super(prog: &Program, trait_name: &str, tr: &str) -> bool {
+    let head = |w: &str| -> String {
+        let n = w.split('<').next().unwrap_or(w).trim();
+        n.rsplit("::").next().unwrap_or(n).trim().to_string()
+    };
+    let (mut pending, mut seen) = (vec![trait_name.to_string()], vec![]);
+    while let Some(name) = pending.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        let written = prog.trait_super_args.get(&name).into_iter().flat_map(|(_, ws)| ws.iter());
+        for n in prog.trait_supers.get(&name).into_iter().flatten().chain(written).map(|w| head(w)) {
+            if n == tr {
+                return true;
+            }
+            pending.push(n);
+        }
+        seen.push(name);
     }
     false
 }

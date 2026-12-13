@@ -485,7 +485,12 @@ pub fn not_held(t: &str, tr: &str) -> String {
         "Iterator" => format!("`{t}` is not an iterator"),
         "Sized" => format!("the size for values of type `{t}` cannot be known at compilation time"),
         "Display" | "Debug" => format!("`{t}` doesn't implement `{tr}`"),
-        _ => format!("the trait bound `{t}: {}` is not satisfied", bound_text(tr)),
+        // (std's on_unimplemented of the comparison traits: `Rhs` defaults to Self)
+        "PartialEq" | "PartialOrd" => format!("can't compare `{t}` with `{t}`"),
+        _ => match tr.strip_prefix("PartialEq<").or_else(|| tr.strip_prefix("PartialOrd<")).and_then(|r| r.strip_suffix('>')) {
+            Some(rhs) => format!("can't compare `{t}` with `{}`", bound_text(rhs)),
+            None => format!("the trait bound `{t}: {}` is not satisfied", bound_text(tr)),
+        },
     }
 }
 

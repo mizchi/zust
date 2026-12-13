@@ -12665,3 +12665,53 @@ fn part142_any_as_a_supertrait() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part143_comparisons_of_objects_with_other_right_hand_sides_that_do_not_fit() {
+    // (an object of `trait A: PartialEq<Foo>` compared with what its supertrait does not name: `*a == Bar`, `*a != Bar`,
+    // `a.eq(&Bar)` and `*a == *a` E0308, `*a < Foo` without PartialOrd E0369 at the operator, `a == &Bar` E0277 (`&dyn A:
+    // PartialEq<&Bar>` needs `dyn A: PartialEq<Bar>`) and `Foo == *a` E0369. An impl of a trait whose supertrait is
+    // written with an argument no impl of the type gives (`PartialEq<Bar>` beside an impl of `PartialEq<Foo>`, none at
+    // all, PartialOrd without its impl, `From<u8>` beside an impl of `From<u16>`), E0277 at the impl. Each as rustc 1.97)
+    const H: &str = "trait A: PartialEq<Foo> { }\nstruct Foo;\nstruct Bar;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl A for Aimpl { }\n";
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
+        (H.to_string() + "fn f(a: &dyn A) -> bool { *a == Bar }\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
+        (H.to_string() + "fn f(a: &dyn A) -> bool { *a != Bar }\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
+        (H.to_string() + "fn f(a: &dyn A) -> bool { a.eq(&Bar) }\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
+        (H.to_string() + "fn f(a: &dyn A) -> bool { *a < Foo }\n", Some((7, "binary operation `<` cannot be applied to type `dyn A`")), Some((7, "binary operation `<` cannot be applied to type `dyn A`"))),
+        (H.to_string() + "fn f(a: &dyn A) -> bool { a == &Bar }\n", Some((7, "can't compare `dyn A` with `Bar`")), Some((7, "can't compare `dyn A` with `Bar`"))),
+        (H.to_string() + "fn f(a: &dyn A) -> bool { Foo == *a }\n", Some((7, "binary operation `==` cannot be applied to type `Foo`")), Some((7, "binary operation `==` cannot be applied to type `Foo`"))),
+        (H.to_string() + "fn f(a: &dyn A) -> bool { *a == *a }\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
+        ("trait A: PartialEq<Foo> + PartialEq<Bar> { }\nstruct Foo;\nstruct Bar;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl A for Aimpl { }\n".to_string(), Some((6, "can't compare `Aimpl` with `Bar`")), Some((6, "can't compare `Aimpl` with `Bar`"))),
+        ("trait A: PartialEq<Foo> { }\nstruct Foo;\nstruct Aimpl;\nimpl A for Aimpl { }\n".to_string(), Some((4, "can't compare `Aimpl` with `Foo`")), Some((4, "can't compare `Aimpl` with `Foo`"))),
+        ("trait B: PartialOrd<Foo> { }\nstruct Foo;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl B for Aimpl { }\n".to_string(), Some((5, "can't compare `Aimpl` with `Foo`")), Some((5, "can't compare `Aimpl` with `Foo`"))),
+        ("trait UInt: From<u8> { }\nstruct X;\nimpl UInt for X { }\n".to_string(), Some((3, "the trait bound `X: From<u8>` is not satisfied")), Some((3, "the trait bound `X: From<u8>` is not satisfied"))),
+        ("struct X;\ntrait UInt: From<u8> { }\nimpl From<u16> for X { fn from(_: u16) -> X { X } }\nimpl UInt for X { }\n".to_string(), Some((4, "the trait bound `X: From<u8>` is not satisfied")), Some((4, "the trait bound `X: From<u8>` is not satisfied"))),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part143_comparisons_of_objects_with_other_right_hand_sides() {
+    // (the same where they fit: `*a == Foo`, `!=`, `a == &Foo` and `a.eq(&Foo)` of an object of `trait A:
+    // PartialEq<Foo>`, of one with two such supertraits and in a box, `*b < Foo`, `>=` and `partial_cmp` of one of
+    // `trait B: PartialOrd<Foo>`, a generic trait's `dyn G<Foo>`, the trait with a derived PartialEq beside (its object
+    // is dyn-compatible: E0038 is of `PartialEq<Self>`), Into and AsRef supertraits, and `From<u8>`, `From<Y>` and `From<Z>`
+    // of Z itself, an impl of PartialEq for the object's type (`impl PartialEq for dyn Val`), and an object whose trait's
+    // supertrait's supertrait is `PartialEq<i32>`, each accepted, as rustc 1.97)
+    const H: &str = "trait A: PartialEq<Foo> { }\nstruct Foo;\nstruct Bar;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl A for Aimpl { }\n";
+    let cases: Vec<(String, Option<(usize, &str)>, Option<(usize, &str)>)> = vec![
+        (H.to_string() + "fn f(a: &dyn A) -> (bool, bool, bool, bool) { (*a == Foo, *a != Foo, a == &Foo, a.eq(&Foo)) }\nfn g() -> bool { f(&Aimpl).0 }\n", None, None),
+        ("trait A: PartialEq<Foo> + PartialEq<Bar> { }\nstruct Foo;\nstruct Bar;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl PartialEq<Bar> for Aimpl { fn eq(&self, _rhs: &Bar) -> bool { false } }\nimpl A for Aimpl { }\nfn f(a: &dyn A) -> (bool, bool, bool) { (*a == Foo, *a == Bar, a.eq(&Bar)) }\nfn g() -> bool { let b: Box<dyn A> = Box::new(Aimpl); *b == Bar }\n".to_string(), None, None),
+        ("use std::cmp::Ordering;\ntrait B: PartialOrd<Foo> { }\nstruct Foo;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl PartialOrd<Foo> for Aimpl { fn partial_cmp(&self, _rhs: &Foo) -> Option<Ordering> { None } }\nimpl B for Aimpl { }\nfn f(b: &dyn B) -> (bool, bool, Option<Ordering>, Option<Ordering>) { (*b < Foo, *b >= Foo, b.partial_cmp(&Foo), (*b).partial_cmp(&Foo)) }\n".to_string(), None, None),
+        ("trait G<T>: PartialEq<T> { }\nstruct Foo;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl G<Foo> for Aimpl { }\nfn f(g: &dyn G<Foo>) -> bool { *g == Foo }\n".to_string(), None, None),
+        ("trait A: PartialEq<Foo> { }\nstruct Foo;\n#[derive(PartialEq)]\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl A for Aimpl { }\n".to_string(), None, None),
+        ("trait A: Into<Foo> { }\nstruct Foo;\nstruct Aimpl;\nimpl From<Aimpl> for Foo { fn from(_: Aimpl) -> Foo { Foo } }\nimpl A for Aimpl { }\ntrait B: AsRef<str> { }\nstruct S;\nimpl AsRef<str> for S { fn as_ref(&self) -> &str { \"\" } }\nimpl B for S {}\n".to_string(), None, None),
+        ("struct X;\ntrait UInt: From<u8> { }\nimpl From<u8> for X { fn from(_: u8) -> X { X } }\nimpl UInt for X { }\nstruct Y;\ntrait Conv: From<Y> {}\nimpl From<Y> for X { fn from(_: Y) -> X { X } }\nimpl Conv for X {}\ntrait Same: From<Z> {}\nstruct Z;\nimpl Same for Z {}\n".to_string(), None, None),
+        ("trait Val { fn v(&self) -> u8; }\nimpl PartialEq for dyn Val { fn eq(&self, o: &dyn Val) -> bool { self.v() == o.v() } }\nfn f(a: &'static dyn Val, b: &'static dyn Val) -> (bool, bool, bool) { (*a == *b, a == b, *a != *b) }\n".to_string(), None, None),
+        ("trait Foo: PartialEq<i32> {}\ntrait Bar: Foo {}\nfn f(b: &dyn Bar) -> bool { *b == 1 }\n".to_string(), None, None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}
