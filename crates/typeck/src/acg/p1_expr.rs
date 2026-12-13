@@ -6156,7 +6156,7 @@ impl Cx<'_> {
     pub(crate) fn dyn_call(
         &mut self, fat: Value, idx: usize, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp, caller: Option<Sp>,
     ) -> R<V> {
-        self.indirect_call(Indirect::Vtable { object: fat, index: idx, caller, receiver_by_address: false, receiver_drop: None }, params, ret, args, span)
+        self.indirect_call(Indirect::Vtable { object: fat, index: idx, caller, receiver_by_address: false, receiver_drop: None, declaration: None }, params, ret, args, span)
     }
 
     /// A call through a function pointer / vtable
@@ -6186,21 +6186,39 @@ impl Cx<'_> {
             }
             Indirect::Ptr(..) => None,
         };
+        let declaration = match callee {
+            Indirect::Vtable { declaration, .. } if self.bk_on() && self.bk_ty(ret).1 => declaration,
+            _ => None,
+        };
         let mut vals = vec![];
         let mut reborrows = vec![];
-        for (a, &pt) in args.iter().zip(params) {
-            let (mut v, mut t) = self.expr(a, Some(pt))?;
+        for (index, (a, &pt)) in args.iter().zip(params).enumerate() {
+            // A fresh reference input cannot supply a loan to an independent result.
+            let apart = declaration.is_some_and(|id| {
+                let sig = &self.prog.sigs[id as usize];
+                let param = sig.params[index + 1];
+                matches!(param, Ty::Ref(..)) && !self.bk_ret_from(id, index + 1)
+                    && self.elided_argument_apart(id, sig, index + 1, param)
+            });
+            if apart {
+                self.bk_frame();
+            }
+            let result = self.expr(a, Some(pt));
+            let loan = match (&result, pt) {
+                (Ok((_, actual)), Ty::Ref(mutable, _)) if *actual != Ty::Never => self.bk_reborrow_arg(a, mutable, false),
+                _ => None,
+            };
+            if apart {
+                let mut sources = self.bk_frame_end_quiet();
+                sources.extend(loan.map(borrowck::Src::Loan));
+                self.bk_call_temp_all(&sources);
+            } else if let Some(loan) = loan && !self.rg.on {
+                // The result may hold the argument's reborrow when region checking is off.
+                reborrows.push((index, loan));
+            }
+            let (mut v, mut t) = result?;
             if t == Ty::Never {
                 return Ok((None, Ty::Never));
-            }
-            // (without the region check, the reborrow by the argument's place, for a result that borrows from it
-            // (Bk::fnptr_reborrows): `let r = f(x); *x = 1; use(r)` with `f: fn(&i32) -> &i32` is E0506)
-            if let Ty::Ref(m, _) = pt {
-                if let Some(ln) = self.bk_reborrow_arg(a, m, false) {
-                    if !self.rg.on {
-                        reborrows.push((vals.len(), ln));
-                    }
-                }
             }
             // (`&Box<T>` / `&&T` for a `&T` argument: deref coercion)
             while let (Ty::Ref(_, _), Ty::Ref(m, inner @ (Ty::Ref(..) | Ty::Box(_))), Some(val)) = (pt, t, v) {
@@ -6950,9 +6968,11 @@ impl Cx<'_> {
         }
         let caller = ((self.prog.panic_handler.is_none() || self.custom_panic_caller_helper().is_some())
             && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
+        let argument_temps = self.bk.call_temps.len();
         let r = self.indirect_call(
             Indirect::Vtable {
                 object: fat, index: slot, caller, receiver_by_address: pin.is_some() || rc.is_some(), receiver_drop,
+                declaration: Some(decl),
             },
             &ps, ret, &args, SP,
         );
@@ -6976,6 +6996,7 @@ impl Cx<'_> {
                 self.bk.src(s);
             }
         }
+        self.bk_call_temps_end(argument_temps);
         if r.is_ok() {
             self.rg_dyn_call(mc, decl, &sol, &ps, ret);
         }

@@ -12872,3 +12872,34 @@ fn part144_arguments_of_trait_objects_well_formed() {
         ("trait Object<T> { }\nstruct MustBeCopy<T:Copy> { t: T }\ntype A<T> = Box<dyn Object<MustBeCopy<T>>>;\n", None, None),
     ]);
 }
+
+#[test]
+fn vtable_argument_loans_follow_the_declared_regions() {
+    let cases = [
+        (r#"
+trait Visitor { fn visit(&self); }
+trait Factory {
+    fn create<'a>(&self, input: &'a [u8]) -> Box<dyn Visitor + 'a>;
+}
+fn use_temporary(factory: &dyn Factory, value: u32) {
+    let visitor = factory.create(&value.to_le_bytes());
+    visitor.visit();
+}
+fn main() {}
+"#, "temporary value dropped while borrowed"),
+        (r#"
+trait Visitor {}
+trait Factory {
+    fn create(&self, input: &[u8], count: usize) -> Box<dyn Visitor>;
+}
+fn conflict(factory: &dyn Factory, mut input: Vec<u8>) {
+    let _visitor = factory.create(&input, { input.clear(); 0 });
+}
+fn main() {}
+"#, "cannot borrow `input` as mutable"),
+    ];
+    for (source, expected) in cases {
+        let errors = check(source);
+        assert!(errors.iter().any(|(_, msg)| msg.contains(expected)), "{errors:?}");
+    }
+}

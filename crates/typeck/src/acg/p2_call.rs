@@ -15117,7 +15117,7 @@ impl Cx<'_> {
 
     /// A borrow passed inside a concrete aggregate can end at the call when
     /// every region it holds is elided and the result's regions are explicit.
-    fn elided_argument_apart(&self, id: u32, sig: &FnSig, index: usize, param: Ty) -> bool {
+    pub(crate) fn elided_argument_apart(&self, id: u32, sig: &FnSig, index: usize, param: Ty) -> bool {
         // (a reference of an elided lifetime to what holds no reference, where elision gives the result's elided
         // regions to another argument (`fn get(&mut self, key: &str) -> &mut V`): its region is a fresh one that
         // nothing outlives, which the result cannot name, whatever the argument is made of (schemars' `let next =
