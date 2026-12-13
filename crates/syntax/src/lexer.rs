@@ -1137,6 +1137,25 @@ mod tests {
         assert!(out.contains("-> *mut mylibc__unix__linux_like__tm"), "{out}");
     }
 
+    #[test]
+    fn nested_type_argument_in_function_parameter_uses_the_import() {
+        let source = r#"
+mod types {
+    pub type Response = u32;
+    pub struct Pair<A, B, C>(pub A, pub B, pub C);
+}
+mod caller {
+    use crate::types::{Pair, Response};
+    pub struct Route<E>(Pair<Pair<u8, Response, E>, u8, u8>);
+    impl<E> Route<E> {
+        fn new(inner: Pair<Pair<u8, Response, E>, u8, u8>) -> Self { Self(inner) }
+    }
+}
+"#;
+        let renamed = rename_module_collisions(source).unwrap();
+        assert!(renamed.contains("fn new(inner: Pair<Pair<u8, types__Response, E>"), "{renamed}");
+    }
+
     /// A path through a module imported by name: glibc's `bits` has `pub(crate) use super::sysdeps::bits::{types};`
     /// and signal.rs `pub use crate::new::glibc::bits::types::siginfo_t::*;` (libc's `crate::siginfo_t`)
     #[test]
@@ -9180,8 +9199,11 @@ fn rename_module_collisions_pass(
                         if d == 0 {
                             // (not a fn pointer's type, `fn(u8)`, nor a tuple struct's or variant's fields,
                             //  `struct u8x2(u8, u8);` / `enum E { lower(u8) }`)
-                            let fields = (q >= 2 && (is_id(q - 2, b"struct") || is_id(q - 2, b"union"))) || (q >= 1 && variant_tok[q - 1]);
-                            return q >= 1 && toks[q - 1].0 == 0 && s[toks[q - 1].1].is_ascii_lowercase() && !is_id(q - 1, b"fn") && !fields;
+                            // A named function's parameter list can include commas inside a type argument.
+                            let declaration = (q >= 2 && matches!(tok(q - 2), b"fn" | b"struct" | b"union"))
+                                || (q >= 1 && variant_tok[q - 1]);
+                            return q >= 1 && toks[q - 1].0 == 0 && s[toks[q - 1].1].is_ascii_lowercase()
+                                && !is_id(q - 1, b"fn") && !declaration;
                         }
                         d -= 1;
                     }
