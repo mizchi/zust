@@ -192,6 +192,14 @@ impl Span {
     pub fn located_at(&self, other: Span) -> Span { other }
     pub fn resolved_at(&self, _: Span) -> Span { *self }
 
+    pub fn start(&self) -> Span {
+        Span { end: self.start, ..*self }
+    }
+
+    pub fn end(&self) -> Span {
+        Span { start: self.end, ..*self }
+    }
+
     pub fn source_text(&self) -> Option<String> {
         let source = SOURCE.lock().unwrap();
         if self.request == 0 || self.request != source.request {
