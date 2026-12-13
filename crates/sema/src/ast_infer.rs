@@ -6245,6 +6245,13 @@ impl Inf<'_> {
         }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
+        if n == "try_into" && tf.is_empty() && args.is_empty()
+            && named.as_deref().is_none_or(|name| name == "TryInto")
+            && let Some(result) = self.try_into_bound_result(recv)
+        {
+            self.expr(recv);
+            return self.known(result);
+        }
         let io_position = if self.user && named.is_none() && at.line != 0 && self.prog.has_scoped_io_method(n) {
             self.source_origin.map(|(line_base, first_col)| {
                 let col = at.col + if at.line == 1 { first_col } else { 0 };
@@ -6377,6 +6384,40 @@ impl Inf<'_> {
             return r;
         }
         self.method_call_rest(recv, n, tf, args, expected, io_position)
+    }
+
+    /// The written conversion bound determines the result before primitive method inference.
+    #[cold]
+    fn try_into_bound_result(&self, receiver: &Expr) -> Option<Ty> {
+        use crate::types::TySyn;
+
+        let prog = self.prog;
+        if prog.user_traits.contains("TryInto") || prog.user_traits.contains("TryFrom")
+            || (self.edition < 2021 && !prog.use_names.contains("TryInto"))
+        {
+            return None;
+        }
+        let Ty::Param(parameter) = self.gen_ty(receiver, 0)? else { return None };
+        let sig = prog.sigs.get(self.gen_root? as usize)?;
+        let (name, bounds) = sig.generics.get(parameter as usize)?;
+        let mut target = None;
+        for (trait_name, arguments) in bounds.iter().filter_map(|bound| crate::ast_summary::bound_args(bound)) {
+            if trait_name.rsplit("::").next() != Some("TryInto") {
+                continue;
+            }
+            let [argument] = arguments.as_slice() else { continue };
+            if target.as_ref().is_some_and(|earlier| earlier != argument) {
+                return None;
+            }
+            target = Some(argument.clone());
+        }
+        let target = target?;
+        let projection = TySyn::Assoc(
+            Box::new(TySyn::Tuple(vec![TySyn::Named(name.clone()), target.clone()])),
+            format!("{}TryInto#Error", crate::ast_types::TARGS_PREFIX),
+        );
+        let result = TySyn::App("Result".to_string(), vec![target, projection]);
+        prog.resolve_env_edition(&result, self.env, self.edition).ok()
     }
 
     /// method_call's for a method in Program::ref_dispatch: the probe's walk (Program::ref_impl_walk) of the receiver's
