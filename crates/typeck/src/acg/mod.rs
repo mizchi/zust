@@ -4837,12 +4837,17 @@ impl Cx<'_> {
                     self.bk.tuple_first_receiver = self.bk.tuple_call_receiver.take()
                         .filter(|(at, ..)| matches!(pat, Pat::Tuple(_)) && *at == strip_paren(init) as *const Expr as usize)
                         .map(|(_, loan, fields)| (loan, fields));
+                    let concrete_start = (!self.prog.ref_dispatch.is_empty() && self.is_concrete_pattern_input(init))
+                        .then(|| self.scopes.last().map_or(0, Vec::len));
                     let r = self.pat_bind(pat, place, BindMode::Move);
                     self.bk.tuple_first_receiver = None;
                     self.in_destructuring_assignment = assignment;
                     self.at_pat_at = ap0;
                     self.bk_bind_end();
                     r?;
+                    if let Some(start) = concrete_start {
+                        self.record_concrete_pattern(start);
+                    }
                     let binding_owners = self.owned.len() - owned_before_pattern;
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
                         self.deref_move_check(init)?;
