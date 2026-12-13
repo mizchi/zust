@@ -1035,6 +1035,13 @@ impl PathNesting {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TupleArgument {
+    Known(Ty),
+    Integer,
+    IntegerArray(u32),
+}
+
 #[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
@@ -17874,6 +17881,99 @@ impl Program {
             });
         let source = candidates.next()?;
         candidates.all(|other| other == source).then_some(source)
+    }
+
+    /// Infer the tuple fields when the destination has a single applicable source shape.
+    pub(crate) fn tuple_conversion_source(&self, id: u32, fields: &[TupleArgument]) -> Option<Ty> {
+        let sig = &self.sigs[id as usize];
+        if sig.impl_trait.as_deref() != Some("From")
+            || self.user_traits.contains("From") || self.user_traits.contains("Into")
+        {
+            return None;
+        }
+        let key = self.names[id as usize].split('#').next()?;
+        let group = self.overloads.get(key).map(Vec::as_slice).unwrap_or(std::slice::from_ref(&id));
+        let mut tuple_source = None;
+        for &candidate in group {
+            let sig_candidate = &self.sigs[candidate as usize];
+            if sig_candidate.impl_trait.as_deref() != Some("From") || sig_candidate.self_ty != sig.self_ty {
+                continue;
+            }
+            let &[source] = sig_candidate.params.as_slice() else { continue };
+            if matches!(source, Ty::Param(_)) {
+                return None;
+            }
+            let Ty::Struct(tuple) = source else { continue };
+            if !self.is_tuple(tuple) || self.structs[tuple as usize].args.len() != fields.len() {
+                continue;
+            }
+            if tuple_source.replace((sig_candidate, tuple)).is_some() {
+                return None;
+            }
+        }
+        let (source, tuple) = tuple_source?;
+        let types = &self.structs[tuple as usize].args;
+        let mut solved = vec![None; source.generics.len()];
+        let args = types.iter().zip(fields).map(|(&ty, &field)| {
+            let inferred = match (field, ty) {
+                (TupleArgument::Known(actual), _) => actual,
+                (TupleArgument::Integer, _) if ty.is_int() => ty,
+                (TupleArgument::IntegerArray(len), Ty::Array(element, n)) if len == n && element.is_int() => ty,
+                (TupleArgument::IntegerArray(len), Ty::Param(parameter)) => self.array_literal_into_source(source, parameter, len)?,
+                _ => return None,
+            };
+            self.match_ty_exact(ty, inferred, &mut solved).then_some(inferred)
+        }).collect::<Option<Vec<_>>>()?;
+        self.instantiate(self.base_of(tuple), args).ok().map(Ty::Struct)
+    }
+
+    fn array_literal_into_source(&self, sig: &FnSig, parameter: u8, len: u32) -> Option<Ty> {
+        let (_, bounds) = sig.generics.get(parameter as usize)?;
+        let [bound] = bounds.as_slice() else { return None };
+        let (name, arguments) = crate::ast_summary::bound_args(bound)?;
+        let [target] = arguments.as_slice() else { return None };
+        if name.rsplit("::").next() != Some("Into") {
+            return None;
+        }
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let target = self.resolve_g(target, &names).ok()?;
+        self.unique_array_into_source(target, len)
+    }
+
+    /// The only integer array of this length with a registered conversion
+    /// into a concrete target.
+    fn unique_array_into_source(&self, target: Ty, len: u32) -> Option<Ty> {
+        if self.has_param(target) {
+            return None;
+        }
+        let mut choice = None;
+        for (trait_name, into) in [("From", false), ("Into", true)] {
+            for &(receiver, ref arguments, generics) in self.impl_targs.get(trait_name).into_iter().flatten() {
+                let &[argument] = arguments.as_slice() else { continue };
+                let (destination, source) = if into { (argument, receiver) } else { (receiver, argument) };
+                if !matches!(source, Ty::Array(..) | Ty::Param(_)) {
+                    continue;
+                }
+                let mut solved = vec![None; generics];
+                if !self.match_ty_exact(destination, target, &mut solved) {
+                    continue;
+                }
+                let source = self.partial_subst(source, &solved);
+                match source {
+                    Ty::Array(element, n) if n == len && element.is_int() => {
+                        if choice.is_some_and(|previous| previous != source) {
+                            return None;
+                        }
+                        choice = Some(source);
+                    }
+                    Ty::Param(_) => return None,
+                    Ty::Array(element, n) if (n == len || n >= CONST_LEN_BASE)
+                        && (element.is_int() || self.has_param(*element)) => return None,
+                    _ => {}
+                }
+            }
+        }
+        choice
     }
 
     /// The region codes of the associated type just pushed (the k-th of item ii's summary), if its value names a
