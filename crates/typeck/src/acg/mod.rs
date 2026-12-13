@@ -1308,6 +1308,17 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         r => r,
     };
     let held = |e: &str| e.ends_with("in the current scope (E0599)") && e.contains("found for type parameter `");
+    // (`x.copied()` / `x.cloned()` of an `Option<T>`: std's are of `Option<&T>` and `Option<&mut T>`, which a type
+    // parameter is not, unless a method of the program's has the name)
+    let option_ref_method = |e: &str| {
+        let Some(r) = e.strip_suffix(">` in the current scope (E0599)") else { return false };
+        ["copied", "cloned"].into_iter().any(|m| {
+            r.split_once(&format!("no method named `{m}` found for enum `Option<")).is_some_and(|(_, arg)| {
+                arg.strip_suffix('#').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                    && !prog.fns_named(m).is_some_and(|ids| ids.iter().any(|&id| prog.item_of[id as usize].is_some_and(|i| i < prog.prelude_from)))
+            })
+        })
+    };
     // (nor what the trait solver proved of a type with no placeholder in it: crate::traits::SOLVED_NO)
     let solved = |e: &str| e.contains(crate::traits::SOLVED_NO)
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
@@ -1320,7 +1331,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(RIGID_UFCS_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
     let sum_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028") || e.contains("parameter `P` declared on the method `product` (E028");
-    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !solved(e) && !sum_ambiguity(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }

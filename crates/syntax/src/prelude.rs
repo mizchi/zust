@@ -2071,6 +2071,36 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
+/// Whether the program writes a map or a set of String keys: `HashMap<String, ..>`, `BTreeSet::<String>`, spaced
+/// (`HashMap< String, i32 >`, a macro's `HashMap < String`) or by String's path (`HashMap<std::string::String, _>`)
+fn string_keyed(sc: &mut PreludeScan) -> bool {
+    if ["Map<String", "Set<String", "Map::<String", "Set::<String"].iter().any(|n| sc.has(n)) {
+        return true;
+    }
+    let src = sc.src;
+    let keyed = |at: usize| {
+        let mut r = src[at + 3..].trim_start();
+        if let Some(x) = r.strip_prefix("::") {
+            r = x.trim_start();
+        }
+        let Some(x) = r.strip_prefix('<') else { return false };
+        r = x.trim_start();
+        // (`std::string::String`, `::alloc::string::String`)
+        let path = |r: &str| -> Option<usize> {
+            let mut q = r.strip_prefix("::").map_or(r, str::trim_start);
+            q = q.strip_prefix("std").or_else(|| q.strip_prefix("alloc"))?.trim_start();
+            q = q.strip_prefix("::")?.trim_start().strip_prefix("string")?.trim_start();
+            q = q.strip_prefix("::")?.trim_start();
+            Some(r.len() - q.len())
+        };
+        if let Some(n) = path(r) {
+            r = &r[n..];
+        }
+        r.strip_prefix("String").is_some_and(|x| !x.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    };
+    sc.any_text_match("Map", keyed) || sc.any_text_match("Set", keyed)
+}
+
 /// Whether the program may implement `Borrow<Q>`: `Borrow` before a `<`, past any spaces, line breaks and comments
 /// between them (`impl Borrow\n<u8> for K`), where the source has an `impl` at all
 fn borrow_impl(sc: &mut PreludeScan, src: &str) -> bool {
@@ -2675,7 +2705,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // fnv app, a map of u64 and a `{:?}`) does not pay for the prelude's conversions)
     if need.contains("String")
         && ["HashMap", "HashSet", "BTreeMap", "BTreeSet"].iter().any(|n| need.contains(n))
-        && ["Map<String", "Set<String", "Map::<String", "Set::<String"].iter().any(|n| sc.has(n))
+        && string_keyed(&mut sc)
         && ["get", "get_mut", "contains_key", "contains", "remove", "remove_entry", "get_key_value", "take"].iter().any(|n| sc.has(n))
     {
         need.insert("from");

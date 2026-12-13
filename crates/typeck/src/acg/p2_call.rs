@@ -276,6 +276,12 @@ impl Cx<'_> {
             self.peek_m = e as *const Expr as usize;
         }
         self.bk.last_call = None;
+        if let Expr::MethodCall(recv, name, _, args, sp) = e
+            && matches!(name.as_str(), "unwrap" | "expect" | "unwrap_err" | "expect_err" | "unwrap_or_default")
+            && let Some(m) = self.unwrap_bound(recv, name, args.len())
+        {
+            return Err(self.at(sp.at, m));
+        }
         let r = if !self.distinguish_bound_receivers && (!self.env_rigid || self.gen_params.is_empty()) {
             self.method_call_in(e, expected)
         } else {
@@ -294,6 +300,54 @@ impl Cx<'_> {
             self.bk.opaque_mcalls.push((e as *const Expr as usize, id));
         }
         r
+    }
+
+    /// The bound of std's `Result::unwrap` / `expect` (`E: Debug`), `unwrap_err` / `expect_err` (`T: Debug`) and
+    /// `Option` / `Result::unwrap_or_default` (`T: Default`) that a type of the program's does not meet: the error
+    #[cold]
+    #[inline(never)]
+    fn unwrap_bound(&self, recv: &Expr, name: &str, nargs: usize) -> Option<String> {
+        let Some(Ty::Struct(sid)) = self.peek(recv) else { return None };
+        let p = self.prog;
+        let b = p.base_of(sid);
+        if !p.struct_item.get(b as usize).is_some_and(|&i| i >= p.prelude_from) {
+            return None;
+        }
+        let args = &p.structs[sid as usize].args;
+        let (debug, arg) = match (crate::prelude::unrenamed(&p.structs[b as usize].name), name, nargs) {
+            ("Result", "unwrap", 0) | ("Result", "expect", 1) => (true, *args.get(1)?),
+            ("Result", "unwrap_err", 0) | ("Result", "expect_err", 1) => (true, *args.first()?),
+            ("Result" | "Option", "unwrap_or_default", 0) => (false, *args.first()?),
+            _ => return None,
+        };
+        if debug {
+            let x = self.debug_lacking(arg, false, 0)?;
+            return Some(format!("`{}` doesn't implement `Debug` (E0277)", p.tn(x)));
+        }
+        let x = self.default_lacking(arg, 0)?;
+        Some(format!("the trait bound `{}: Default` is not satisfied (E0277)", p.tn(x)))
+    }
+
+    /// A type of the program's with no Default that t's Default requires: t itself, or an argument of a tuple or of
+    /// an instance of a struct whose Default is derived (`impl<T: Default> Default for S<T>`; an enum's, of its
+    /// `#[default]` variant, bounds none of its parameters). None where none is known to lack it
+    pub(crate) fn default_lacking(&self, t: Ty, depth: u32) -> Option<Ty> {
+        let Ty::Struct(sid) = t else { return None };
+        let p = self.prog;
+        let sd = &p.structs[sid as usize];
+        let b = p.base_of(sid);
+        if depth > 8 || sd.placeholder.is_some() || !p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) {
+            return None;
+        }
+        let tuple = p.is_tuple(b);
+        if !tuple && !p.impls.contains(&(b, "Default".to_string())) {
+            return Some(t);
+        }
+        let follows = tuple || (!p.structs[b as usize].is_enum && p.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Default")));
+        if !follows {
+            return None;
+        }
+        sd.args.iter().find_map(|&a| self.default_lacking(a, depth + 1))
     }
 
     /// peek_ret for the call of `id`, when it is the method call peek_m names: the callee has the method's name, and
@@ -14576,10 +14630,21 @@ impl Cx<'_> {
         }
         let qt = self.parse_ty(q).ok()?;
         let builtin = matches!(qt, Ty::Slice(_) | Ty::Array(..) | Ty::Str | Ty::Bool | Ty::Char) || qt.is_int() || qt.is_float();
-        // A derived Debug impl has no method body in the function table.
-        let derived_debug = tr.name == "Debug" && m.name == "fmt" && rest.len() == 1
-            && matches!(qt, Ty::Struct(_)) && self.prog.implements(qt, "Debug");
-        if !(builtin || derived_debug) || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
+        // A derived impl has no method body in the function table: `<X as PartialEq>::eq(&a, &b)`, `<X as
+        // Hash>::hash(&x, &mut h)` and `<X as Ord>::max(a, b)` of a derive's trait are the method call, as for Debug's
+        // `fmt`
+        let derived = matches!(qt, Ty::Struct(_))
+            && matches!(
+                (tr.name.as_str(), m.name.as_str(), rest.len()),
+                ("Debug", "fmt", 1)
+                    | ("PartialEq", "eq" | "ne", 1)
+                    | ("PartialOrd", "partial_cmp" | "lt" | "le" | "gt" | "ge", 1)
+                    | ("Ord", "cmp" | "max" | "min", 1)
+                    | ("Hash", "hash", 1)
+                    | ("Clone", "clone", 0)
+            )
+            && self.prog.implements(qt, &tr.name);
+        if !(builtin || derived) || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
             return None;
         }
         Some(self.ufcs_block(q, tr, m, p.pos, first, rest))

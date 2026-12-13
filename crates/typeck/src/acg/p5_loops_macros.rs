@@ -2261,6 +2261,13 @@ impl Cx<'_> {
                 };
                 // With formatting available, also prints the left / right values ({:?}) as rustc does (a, b evaluated once)
                 if self.prog.panic_handler.is_none() && self.prog.index.contains_key("__exr_panic_fmt") {
+                    // (a side whose `{:?}` the failure's message needs and a type of the program's lacks: at the
+                    // macro, not at the message built below, whose positions are its own text's)
+                    for x in [a, b] {
+                        if let Some(l) = self.peek(x).and_then(|t| self.debug_lacking(t, false, 0)) {
+                            return Err(self.at(self.mstart, format!("`{}` doesn't implement `Debug` (E0277)", self.prog.tn(l))));
+                        }
+                    }
                     let op = if name.ends_with("_eq") { "==" } else { "!=" };
                     let (l, c) = if self.caller_loc { (0u32, 0u32) } else { self.loc(self.mstart) };
                     // (the references compared where one side is a range index, an unsized slice: `&[u8; 16] == &[u8]`, as
@@ -4915,6 +4922,22 @@ impl Cx<'_> {
             glue.segs = vec![crate::parse::Seg {
                 name: "__exr_clone".to_string(), args: vec![GArg::Ty(owner)], fn_args: None, text: "__exr_clone".to_string(),
             }];
+            let glue = self.keep_expr(Expr::Path(None, glue));
+            return self.fn_value(glue, id, _expected);
+        }
+        // (and by its qualified path, `v.iter().map(<X as Clone>::clone)`: the same glue for X)
+        if let Some(qt) = q.as_deref() && let [.., tr, member] = p.segs.as_slice()
+            && tr.name == "Clone" && member.name == "clone" && tr.args.is_empty() && member.args.is_empty()
+            && !self.prog.user_traits.contains("Clone")
+            && let Ok(ty @ Ty::Struct(sid)) = self.parse_ty(qt)
+            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
+            && self.prog.implements(ty, "Clone")
+            && let Some(&id) = self.prog.index.get("__exr_clone")
+        {
+            let glue = Path {
+                call_origin: None, global: false, pos: p.pos,
+                segs: vec![crate::parse::Seg { name: "__exr_clone".to_string(), args: vec![GArg::Ty(qt.clone())], fn_args: None, text: "__exr_clone".to_string() }],
+            };
             let glue = self.keep_expr(Expr::Path(None, glue));
             return self.fn_value(glue, id, _expected);
         }
