@@ -1984,7 +1984,15 @@ impl Cx<'_> {
                 }
                 let mut cs = vec![];
                 chain(cond, &mut cs);
-                if cs.iter().any(|c| matches!(c, Expr::Let(..))) {
+                if let Some((pat, scrutinee)) = cs.iter().find_map(|c| match c {
+                    Expr::Let(pat, scrutinee) => Some((pat, scrutinee)),
+                    _ => None,
+                }) {
+                    if self.user_code && then_branch.spos.edition().unwrap_or(self.edition()) < 2024 {
+                        let pos = crate::parse::pat_pos(pat);
+                        let pos = if pos.line == 0 { expr_start(scrutinee) } else { pos };
+                        return err(pos, "let chains are only allowed in Rust 2024 or later");
+                    }
                     // Inference keys are AST addresses. The boxed conditions and statements in the cloned
                     // branches keep their new addresses as the nested ifs are assembled.
                     let mut body = then_branch.clone();
