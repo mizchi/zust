@@ -184,6 +184,29 @@ fn by_mut_reference<F: FnMut()>(_: &mut F) {}
 }
 
 #[test]
+fn unsafe_function_pointers_keep_their_qualifier_in_blanket_bounds() {
+    let declarations = r#"
+type UnsafeCallback = unsafe fn() -> u8;
+trait Dispatch<T> {}
+impl<F: FnOnce() -> u8> Dispatch<()> for F {}
+fn dispatch<F: Dispatch<()>>(_: F) {}
+fn safe() -> u8 { 1 }
+unsafe fn unchecked() -> u8 { 2 }
+fn invoke(f: UnsafeCallback) -> u8 { unsafe { f() } }
+"#;
+    let check = |body| {
+        let source = format!("{declarations}fn main() {{ {body} }}");
+        Session::new(Options { jobs: 1, ..Options::default() }).check(&source)
+    };
+    let diagnostics = check("dispatch(safe); let f: fn() -> u8 = safe; invoke(f); invoke(safe as UnsafeCallback);");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for body in ["dispatch(unchecked);", "let f: UnsafeCallback = unchecked; dispatch(f);"] {
+        let diagnostics = check(body);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("unsafe fn() -> u8") && d.msg.contains("E0277")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn calls_through_type_parameters_require_callable_bounds() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "fn invoke<F CALLABLE>(f: F) { f(); }\nfn main() { invoke(|| {}); }";

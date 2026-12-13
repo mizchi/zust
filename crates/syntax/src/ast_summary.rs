@@ -29,6 +29,22 @@ fn has_attr(attrs: &[String], name: &str) -> bool {
     })
 }
 
+fn target_features(attrs: &[String]) -> Option<Box<Vec<String>>> {
+    let mut features = Vec::new();
+    for attr in attrs.iter().filter(|attr| attr.contains("target_feature")) {
+        let Ok(tokens) = crate::parse::tokenize(attr) else { continue };
+        if tokens.get(2).is_none_or(|token| token.text != "target_feature") {
+            continue;
+        }
+        for pair in tokens.windows(3).filter(|pair| pair[0].text == "enable" && pair[1].text == "=") {
+            if let Some(list) = crate::cfg::str_value(&pair[2].text) {
+                features.extend(list.split(',').map(str::trim).filter(|feature| !feature.is_empty()).map(str::to_owned));
+            }
+        }
+    }
+    (!features.is_empty()).then(|| Box::new(features))
+}
+
 /// The std crate a derive's path names `name` right under, `#[derive(core::name)]` / `#[derive(::std::name)]`
 #[cold]
 fn derive_root_of(attrs: &[String], name: &str) -> Option<&'static str> {
@@ -1318,6 +1334,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         is_extern: is_extern,
         extern_rust: false,
         foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
+        target_features: None,
         variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
@@ -4040,7 +4057,7 @@ pub fn opaque_fn_type(ty: &PTy) -> Option<PTy> {
             return None;
         }
         let (params, ret) = seg.fn_args.as_ref()?;
-        Some(PTy::Fn(params.clone(), ret.clone().unwrap_or_else(|| Box::new(PTy::Tuple(Vec::new()))), false))
+        Some(PTy::Fn(params.clone(), ret.clone().unwrap_or_else(|| Box::new(PTy::Tuple(Vec::new()))), Default::default()))
     })
 }
 
@@ -5271,6 +5288,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         }
     }
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
+    sig.target_features = target_features(&item.attrs);
     check_exported_generics(item, &sig)?;
     // (E0106: a method with no receiver elides as a free fn; the program's, not the prelude's, which writes no
     // lifetimes: the driver reports it of the program's items)
@@ -6119,6 +6137,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
+    sig.target_features = target_features(&item.attrs);
     let const_array = sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty();
     if const_array && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC]) {
         note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
@@ -6760,6 +6779,7 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
             }
             ItemKind::Fn(fs, body) => {
                 let mut sig = parse_sig(fs, false, false, Some(ow))?;
+                sig.target_features = target_features(&item.attrs);
                 sig.has_body = body.is_some();
                 // (`fn f(&self) -> impl Tr;` in a trait: each impl's method has its own type from its body; the
                 // declaration's type is a placeholder (calls through a type parameter do not know it))

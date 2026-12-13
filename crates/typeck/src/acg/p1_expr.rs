@@ -2910,7 +2910,7 @@ impl Cx<'_> {
                             self.requested.push(iid);
                             let fr = self.fref(iid, &sig);
                             let v = self.b.ins().func_addr(PTR, fr);
-                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }));
+                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
                             self.same(SP, t, to)?;
                             return Ok((Some(v), t));
                         }
@@ -3127,6 +3127,7 @@ impl Cx<'_> {
                         return err(SP, format!("cannot cast thin pointer `{}` to wide pointer `{}` (E0607)", self.prog.tn(from), self.prog.tn(to)));
                     }
                     (Ty::Ptr(..), Ty::Ptr(..)) => return Ok((v, to)),
+                    (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected) => return Ok((v, to)),
                     // (a fn pointer as a raw pointer: the same address)
                     (Ty::Fn(_), Ty::Ptr(..)) => return Ok((v, to)),
                     (Ty::Ptr(..), t) if matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {
@@ -5054,7 +5055,7 @@ impl Cx<'_> {
             self.requested.push(iid);
             let fr = self.fref(iid, &sig);
             let v = self.b.ins().func_addr(PTR, fr);
-            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }));
+            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
@@ -7231,6 +7232,7 @@ impl Cx<'_> {
         let mut fn_items: Vec<u32> = vec![];
         let mut members = 0;
         let mut any_closure = false;
+        let mut is_unsafe = false;
         let mut agree = |sig: &mut Option<(Vec<Ty>, Ty)>, s: (Vec<Ty>, Ty)| -> bool {
             if s.0.iter().chain([&s.1]).any(|&x| self.prog.has_param(x)) {
                 return false;
@@ -7304,6 +7306,7 @@ impl Cx<'_> {
                             any_closure = true;
                         }
                         Ty::Fn(f) => {
+                            is_unsafe |= f.is_unsafe;
                             if !agree(&mut sig, (f.params.clone(), f.ret)) {
                                 return None;
                             }
@@ -7319,12 +7322,14 @@ impl Cx<'_> {
                             let fs = &self.prog.sigs[fid as usize];
                             kinds.push(Some(Ty::Param(crate::program::HOLE)));
                             fn_items.push(fid);
+                            is_unsafe |= self.prog.pointer_is_unsafe_in(fs, self.root);
                             (fs.params.clone(), fs.ret)
                         }
                         Some(_) => return None,
                         None => match self.peek(c)? {
                             Ty::Fn(f) => {
                                 kinds.push(Some(Ty::Fn(f)));
+                                is_unsafe |= f.is_unsafe;
                                 (f.params.clone(), f.ret)
                             }
                             _ => return None,
@@ -7360,7 +7365,7 @@ impl Cx<'_> {
         if !any_closure && !kinds.iter().any(|k| matches!(k, Some(Ty::Param(_)))) {
             return None;
         }
-        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret })))
+        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe, params, ret })))
     }
 
     /// If t is a closure type (a struct instance), its argument and return types

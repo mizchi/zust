@@ -58,7 +58,7 @@ pub enum Shape {
     Bx(u32),
     /// A fn pointer type with variables in it (`fn(u32) -> _` written in a `let`): adt_args[start..start+n] are its
     /// parameters, the one after its result
-    Fnp(u32, u32, bool),
+    Fnp(u32, u32, crate::types::FnQualifiers),
 }
 
 /// What an impl's type parameter is bound to while fits matches its self type: a type variable, or a known type
@@ -839,7 +839,7 @@ impl<'p> Solver<'p> {
                     self.unify(p, q);
                 }
             }
-            (Some(Shape::Fnp(st, n, abi)), Some(Shape::Known(Ty::Fn(f)))) | (Some(Shape::Known(Ty::Fn(f))), Some(Shape::Fnp(st, n, abi))) if f.params.len() == n as usize && abi == f.foreign_abi => {
+            (Some(Shape::Fnp(st, n, abi)), Some(Shape::Known(Ty::Fn(f)))) | (Some(Shape::Known(Ty::Fn(f))), Some(Shape::Fnp(st, n, abi))) if f.params.len() == n as usize && abi == f.qualifiers() => {
                 let (fr, kr) = if matches!(self.shape[a as usize], Some(Shape::Fnp(..))) { (a, b) } else { (b, a) };
                 self.link(fr, kr);
                 for (i, &t) in f.params.iter().chain([&f.ret]).enumerate() {
@@ -848,7 +848,7 @@ impl<'p> Solver<'p> {
                     self.unify(p, k);
                 }
             }
-            (Some(Shape::Fnp(s1, n1, false)), Some(Shape::Clo(s2, n2))) | (Some(Shape::Clo(s2, n2)), Some(Shape::Fnp(s1, n1, false))) if n1 == n2 => {
+            (Some(Shape::Fnp(s1, n1, crate::types::FnQualifiers { foreign_abi: false, .. })), Some(Shape::Clo(s2, n2))) | (Some(Shape::Clo(s2, n2)), Some(Shape::Fnp(s1, n1, crate::types::FnQualifiers { foreign_abi: false, .. }))) if n1 == n2 => {
                 for i in 0..=n1 {
                     let (p, q) = (self.adt_args[(s1 + i) as usize], self.adt_args[(s2 + i) as usize]);
                     self.unify(p, q);
@@ -1011,7 +1011,7 @@ impl<'p> Solver<'p> {
                     params = sig.params.clone();
                 }
             }
-            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret })));
+            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
             self.unify(v, f);
         }
     }
@@ -1959,7 +1959,7 @@ impl<'p> Solver<'p> {
                     ps.push(self.resolve(self.adt_args[(st + i) as usize])?);
                 }
                 let ret = self.resolve(self.adt_args[(st + n) as usize])?;
-                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: abi, params: ps, ret })))
+                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
             }
             Some(Shape::Clo(st, n)) => {
                 // クロージャの struct: 親の型引数 + キャプチャ + 注釈のない引数 + 戻り値
@@ -2279,7 +2279,7 @@ impl<'p> Solver<'p> {
                 let vs: Vec<u32> = ps.into_iter().chain([r]).map(|x| self.known_g(x, pv)).collect();
                 let st = self.adt_args.len() as u32;
                 self.adt_args.extend(vs);
-                self.with(Shape::Fnp(st, n, f.foreign_abi))
+                self.with(Shape::Fnp(st, n, f.qualifiers()))
             }
             Ty::Assoc(a) => {
                 let b = self.known_g(a.base, pv);

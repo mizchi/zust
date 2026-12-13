@@ -639,7 +639,7 @@ impl TraitDb {
                     && let Some(params) = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect()
                     && let Ok(ret) = p.resolve_g(&ret, &gn)
                 {
-                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret }));
+                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
                 }
             }
             if matches!(self_ty, Some(Ty::Struct(_))) && args.as_ref().is_some_and(Vec::is_empty) {
@@ -651,7 +651,7 @@ impl TraitDb {
                     let (_, params, ret) = crate::ast_summary::parse_fn_bound(&predicate.raw)?;
                     let params = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect::<Option<Vec<_>>>()?;
                     let ret = p.resolve_g(&ret, &gn).ok()?;
-                    Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params, ret })))
+                    Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret })))
                 }).collect();
                 if !signatures.is_empty() {
                     db.nominal_callable_bounds.entry(tr.clone()).or_default().insert(ii, signatures);
@@ -2633,8 +2633,8 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
         S::Tuple(xs) => format!("({})", list(xs)),
         S::Dyn(d) => format!("dyn {d}"),
         // (the last is the return value; `()` is not written)
-        S::FnPtr(xs, foreign_abi) => {
-            let abi = if *foreign_abi { "extern \"C\" " } else { "" };
+        S::FnPtr(xs, qualifiers) => {
+            let abi = qualifiers.prefix();
             match xs.split_last() {
                 Some((r, ps)) if matches!(r, S::Prim(Ty::Unit)) || matches!(r, S::Tuple(v) if v.is_empty()) => format!("{abi}fn({})", list(ps)),
                 Some((r, ps)) => format!("{abi}fn({}) -> {}", list(ps), ty_text(r, depth + 1)),
@@ -2841,7 +2841,7 @@ fn unify(p: &Program, a: Ty, b: Ty, sol: &mut [Option<Ty>], depth: u32) -> Optio
             }
         }
         (Ty::Fn(f), Ty::Fn(g)) => {
-            if f.foreign_abi != g.foreign_abi || f.params.len() != g.params.len() {
+            if f.qualifiers() != g.qualifiers() || f.params.len() != g.params.len() {
                 return Some(false);
             }
             if has_ref(p, a, 0) || has_ref(p, b, 0) {
@@ -3905,7 +3905,7 @@ impl Cx<'_> {
                     ps.push(self.isubst(x, sol, depth + 1)?);
                 }
                 let ret = self.isubst(f.ret, sol, depth + 1)?;
-                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: f.foreign_abi, params: ps, ret }))
+                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
             }
             Ty::Struct(sid) if self.p.has_param(t) || has_assoc(self.p, t, 0) => {
                 let sd = &self.p.structs[sid as usize];
@@ -4159,7 +4159,9 @@ impl Cx<'_> {
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
-        if matches!(tr, "Fn" | "FnMut" | "FnOnce") && self.never_callable(t) {
+        if matches!(tr, "Fn" | "FnMut" | "FnOnce")
+            && (matches!(t, Ty::Fn(signature) if !signature.implements_call_traits()) || self.never_callable(t))
+        {
             return Ans::No;
         }
         // (an unsized type (str, a slice, a trait object) is never Copy, Clone, Sized or Default: those need a value of
@@ -4319,7 +4321,7 @@ fn constrain_open_arg(p: &Program, formal: Ty, actual: Ty, shapes: &mut [Option<
             constrain_open_arg(p, *x, *y, shapes)
         }
         (Ty::Assoc(_), _) => true,
-        (Ty::Fn(a), Ty::Fn(b)) => a.foreign_abi == b.foreign_abi,
+        (Ty::Fn(a), Ty::Fn(b)) => a.qualifiers() == b.qualifiers(),
         _ => formal == actual,
     }
 }
@@ -4367,7 +4369,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
             }
         }
         (Ty::Fn(a), Ty::Fn(b)) => {
-            a.foreign_abi == b.foreign_abi && a.params.len() == b.params.len()
+            a.qualifiers() == b.qualifiers() && a.params.len() == b.params.len()
                 && a.params.iter().zip(&b.params).all(|(&x, &y)| mtch(p, x, y, sol, lenient, depth + 1))
                 && mtch(p, a.ret, b.ret, sol, lenient, depth + 1)
         }
@@ -4419,7 +4421,7 @@ mod tests {
     #[test]
     fn default_call_exclusion_requires_concrete_function_pointer_types() {
         let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
-        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params: vec![param], ret: Ty::Unit }));
+        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
         let generic = callback(Ty::Struct(p.placeholder(0, 0, "T", &[])));
         assert!(!p.tdb.excludes_default_call(&p, generic, "Choose", &[Ty::U8], true));
         assert!(!p.tdb.excludes_default_call(&p, Ty::Unit, "Choose", &[generic], true));

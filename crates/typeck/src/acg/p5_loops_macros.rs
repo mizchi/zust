@@ -4306,7 +4306,16 @@ impl Cx<'_> {
         }
         let f = self.fref(target, &sig);
         let v = self.b.ins().func_addr(PTR, f);
-        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret }));
+        let is_unsafe = if matches!(expected, Some(Ty::Fn(_))) {
+            self.prog.pointer_is_unsafe_in(&sig, self.root)
+        } else {
+            sig.pointer_is_unsafe()
+        };
+        let pointer = crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe, params: sig.params.clone(), ret: sig.ret });
+        let t = match expected {
+            Some(Ty::Fn(want)) if pointer.coerces_to(want) => Ty::Fn(want),
+            _ => Ty::Fn(pointer),
+        };
         Ok((Some(v), t))
     }
 
@@ -4323,7 +4332,7 @@ impl Cx<'_> {
             return None;
         }
         let &identity = self.prog.index.get("__core_identity")?;
-        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, params: vec![source], ret: source }));
+        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
         let expression = self.keep_expr(path_expr("__core_identity"));
         Some(self.fn_value_with_owner(expression, identity, Some(signature), None))
     }
@@ -4636,6 +4645,7 @@ impl Cx<'_> {
             if let Some(id) = function {
                 let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
                     foreign_abi: false,
+                    is_unsafe: false,
                     params: vec![source], ret: target,
                 }));
                 self.fn_value_bound = None;
