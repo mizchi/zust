@@ -315,6 +315,22 @@ impl<'p> Solver<'p> {
     /// `==` の両辺: Vec と配列 (`PartialEq<[U; N]> for Vec<T>`) なら要素の型どうし、それ以外は普通に単一化する
     pub fn seq_unify(&mut self, a: u32, b: u32) {
         let (fa, fb) = (self.find(a), self.find(b));
+        if let Some(Shape::Arr(element, 0)) = self.shape[fb as usize] {
+            let root = self.find(element);
+            if self.shape[root as usize].is_none() && !self.int_lit[root as usize] && !self.float_lit[root as usize] {
+                let slice = match self.shape[fa as usize] {
+                    Some(Shape::Ref(_, inner)) => self.find(inner),
+                    _ => fa,
+                };
+                if let Some(Shape::Slc(peer)) = self.shape[slice as usize]
+                    && let Some(ty) = self.resolve(peer)
+                    && self.prog.unique_scalar_eq_rhs(ty)
+                {
+                    self.unify(element, peer);
+                    return;
+                }
+            }
+        }
         // An integral or floating inference variable can flow through a generic call. Its
         // comparison with a user type constrains it through PartialEq<Rhs>.
         if !self.prog.peq.is_empty() && self.shape[fb as usize].is_none()

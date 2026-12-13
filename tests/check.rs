@@ -2,6 +2,20 @@
 use zustc::{Options, Session};
 
 #[test]
+fn slice_equality_leaves_an_empty_array_ambiguous_with_two_element_impls() {
+    let source = r#"
+struct Other;
+impl PartialEq<Other> for u8 {
+    fn eq(&self, _: &Other) -> bool { false }
+}
+fn cmp(slice: &[u8]) -> bool { slice == [] }
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type annotations needed for an empty array")), "{diagnostics:?}");
+}
+
+#[test]
 fn ambiguous_static_trait_call_needs_an_owner_type() {
     let declarations = include_str!("acg/static_trait_owner_inference.rs").split("fn main()").next().unwrap();
     let source = format!("{declarations}fn main() {{ let _ = Count::from_bytes(3usize).unwrap(); }}");
