@@ -2634,6 +2634,10 @@ pub mod deeper {
     }
 }
 "#),
+            ("third.rs", r#"
+#[macro_export]
+macro_rules! answer { () => { 59u32 }; }
+"#),
             ("app.rs", r#"
 struct Baked;
 const _: () = {
@@ -2641,6 +2645,8 @@ const _: () = {
     provide!(Baked);
 };
 use ::second::provide as imported;
+use second::hidden as direct;
+use third::answer as plain;
 use second::visible::{self, call as nested};
 use second::deeper::{self as imported_parent};
 use second as imported_crate;
@@ -2649,14 +2655,14 @@ mod local {
 }
 use crate::local::{self as local_alias};
 fn main() {
-    println!("{} {} {} {} {}", Baked::VALUE, second::provide!(), imported!(), second::visible::call!(), nested!());
+    println!("{} {} {} {} {} {} {}", Baked::VALUE, second::provide!(), imported!(), second::visible::call!(), nested!(), direct!(), plain!());
     println!("{} {} {} {} {}", visible::call!(), imported_parent::child::call!(), imported_crate::visible::call!(), local_alias::call!(), ::second::visible::call!());
 }
 "#),
-            ("ws.txt", "lib first first.rs\nlib second second.rs\nbin app app.rs first second\n"),
+            ("ws.txt", "lib first first.rs\nlib second second.rs\nlib third third.rs\nbin app app.rs first second third\n"),
         ],
     );
-    assert_eq!(want, "31 41 41 41 41\n41 41 41 41 41\n");
+    assert_eq!(want, "31 41 41 41 41 41 59\n41 41 41 41 41\n");
     assert_eq!(got, want);
 }
 
