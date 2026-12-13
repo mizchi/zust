@@ -2,6 +2,22 @@
 use zustc::{Options, Session};
 
 #[test]
+fn ambiguous_static_trait_call_needs_an_owner_type() {
+    let declarations = include_str!("acg/static_trait_owner_inference.rs").split("fn main()").next().unwrap();
+    let source = format!("{declarations}fn main() {{ let _ = Count::from_bytes(3usize).unwrap(); }}");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Count<..>") && d.msg.contains("E0283")), "{diagnostics:?}");
+}
+
+#[test]
+fn ambiguous_static_trait_function_item_needs_a_signature() {
+    let declarations = include_str!("acg/static_trait_function_item_owner.rs").split("fn main()").next().unwrap();
+    let source = format!("{declarations}fn main() {{ let _ = Count::from_count; }}");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Count<..>") && d.msg.contains("E0283")), "{diagnostics:?}");
+}
+
+#[test]
 fn format_arguments_cannot_outlive_their_temporary() {
     let cases = [
         (r#"
@@ -10724,4 +10740,19 @@ fn dynamic_method_result_can_still_borrow_its_owner() {
         .replace("-> Option<Box<dyn Item>>", "-> Option<Box<dyn Item + '_>>");
     let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(&source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("`owner`") && d.msg.contains("E0515")), "{diagnostics:?}");
+}
+
+#[test]
+fn qualified_numeric_bytes_require_the_written_scalar_type() {
+    let source = r#"
+fn narrowed(n: u64) { let _ = u32::to_be_bytes(n); }
+fn borrowed(n: &u32) { let _ = u32::to_ne_bytes(n); }
+fn wrong_float() { let _ = f32::to_le_bytes(1.0f64); }
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (expected, actual) in [("u32", "u64"), ("u32", "&u32"), ("f32", "f64")] {
+        let mismatch = format!("expected `{expected}`, found `{actual}`");
+        assert!(diagnostics.iter().any(|d| d.msg.contains(&mismatch)), "{diagnostics:?}");
+    }
 }

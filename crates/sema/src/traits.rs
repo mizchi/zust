@@ -4096,28 +4096,68 @@ impl Cx<'_> {
     }
 }
 
-/// Match a non-reflexive standard Borrow impl for a type represented by the prelude.
-pub fn standard_borrows(p: &Program, key: Ty, query: Ty) -> bool {
-    let std_name = |id| {
-        let base = p.base_of(id);
-        p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from)
-            .then(|| p.structs[base as usize].name.as_str()).unwrap_or("")
-    };
-    match (key, query) {
-        (Ty::Ref(_, target) | Ty::Box(target), _) => *target == query,
-        (Ty::Array(element, _), Ty::Slice(target)) => element == target,
-        (Ty::Struct(id), _) => {
-            let args = &p.structs[id as usize].args;
-            match (std_name(id), query) {
-                ("String" | "__CowStr" | "PathBuf", Ty::Str) => true,
-                ("Vec" | "Cow", Ty::Slice(target)) => args.first() == Some(target),
-                ("Rc" | "Arc" | "__CowSized" | "__CowOwned", _) => args.first() == Some(&query),
-                ("CString", Ty::Struct(target)) => std_name(target) == "CStr",
-                _ => false,
+fn prelude_struct_name(p: &Program, id: u32) -> &str {
+    let base = p.base_of(id);
+    p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from)
+        .then(|| p.structs[base as usize].name.as_str()).unwrap_or("")
+}
+
+enum StandardBorrowView {
+    Exact(Ty),
+    SliceOf(Ty),
+    CStr,
+}
+
+fn borrow_view(p: &Program, key: Ty) -> Option<StandardBorrowView> {
+    use StandardBorrowView::*;
+    match key {
+        Ty::Ref(_, target) | Ty::Box(target) => Some(Exact(*target)),
+        Ty::Array(element, _) => Some(SliceOf(*element)),
+        Ty::Struct(id) => {
+            let target = p.structs[id as usize].args.first().copied();
+            match prelude_struct_name(p, id) {
+                "String" | "__CowStr" | "PathBuf" => Some(Exact(Ty::Str)),
+                "Vec" | "Cow" => target.map(SliceOf),
+                "Rc" | "Arc" | "__CowSized" | "__CowOwned" => target.map(Exact),
+                "CString" => Some(CStr),
+                _ => None,
             }
         }
+        _ => None,
+    }
+}
+
+/// The concrete type of a known non-reflexive standard Borrow view.
+pub fn standard_borrow_view(p: &Program, key: Ty) -> Option<Ty> {
+    match borrow_view(p, key)? {
+        StandardBorrowView::Exact(target) => Some(target),
+        StandardBorrowView::SliceOf(element) => Some(Ty::Slice(crate::types::intern(element))),
+        StandardBorrowView::CStr => p.struct_index.get("CStr").copied()
+            .filter(|&id| prelude_struct_name(p, id) == "CStr").map(Ty::Struct),
+    }
+}
+
+pub fn standard_borrows(p: &Program, key: Ty, query: Ty) -> bool {
+    match (borrow_view(p, key), query) {
+        (Some(StandardBorrowView::Exact(target)), query) => target == query,
+        (Some(StandardBorrowView::SliceOf(element)), Ty::Slice(target)) => element == *target,
+        (Some(StandardBorrowView::CStr), Ty::Struct(id)) => prelude_struct_name(p, id) == "CStr",
         _ => false,
     }
+}
+
+/// An open Borrow goal is solved by the reflexive impl when no other impl can match.
+pub fn unique_reflexive_borrow(p: &Program, key: Ty) -> bool {
+    if p.tdb.user.contains("Borrow") || !ground(p, key, 0) || p.names_placeholder(key, 0)
+        || borrow_view(p, key).is_some()
+    {
+        return false;
+    }
+    !p.impl_targs.get("Borrow").into_iter().flatten().any(|(subject, args, generics)| {
+        let mut solution = vec![None; *generics];
+        p.match_ty_exact(*subject, key, &mut solution)
+            && args.iter().any(|&arg| p.partial_subst(arg, &solution) != key)
+    })
 }
 
 /// t names no type parameter, associated type or generic struct without its arguments (`W` for `W<T>`)

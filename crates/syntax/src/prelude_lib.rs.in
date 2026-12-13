@@ -389,6 +389,21 @@ impl<'a, T: ?Sized> Option<&'a T> {
     }
 }
 
+impl<'a, T: ?Sized> Option<&'a mut T> {
+    pub fn as_deref<G>(&self) -> Option<&T> {
+        match self {
+            Some(reference) => Some(&**reference),
+            None => None,
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Option<&mut T> {
+        match self {
+            Some(reference) => Some(&mut **reference),
+            None => None,
+        }
+    }
+}
+
 pub fn __exr_option_as_deref<T: Deref>(option: &Option<T>) -> Option<&T::Target> {
     match option {
         Some(value) => Some(Deref::deref(value)),
@@ -5544,13 +5559,6 @@ impl<T: Copy + Ord> Iterator for Range<T> {
     }
 }
 
-// BTreeMap::range の添字の範囲 [a, b)
-impl<T> Range<T> {
-    pub fn __bt_span<V>(&self, m: &BTreeMap<T, V>) -> (usize, usize) {
-        (m.bt_find(&self.start).0, m.bt_find(&self.end).0)
-    }
-}
-
 // (`r.start()` / `r.end()`: its bounds (regex-automata's range trie); gated (`__rangeincl_bounds`), as the names are
 // common)
 impl<B> RangeInclusive<B> {
@@ -5559,19 +5567,6 @@ impl<B> RangeInclusive<B> {
     }
     pub fn end(&self) -> &B {
         &self.end
-    }
-}
-
-impl<T> RangeInclusive<T> {
-    pub fn __bt_span<V>(&self, m: &BTreeMap<T, V>) -> (usize, usize) {
-        let (i, found) = m.bt_find(&self.end);
-        (m.bt_find(&self.start).0, if found { i + 1 } else { i })
-    }
-}
-
-impl<T> RangeFrom<T> {
-    pub fn __bt_span<V>(&self, m: &BTreeMap<T, V>) -> (usize, usize) {
-        (m.bt_find(&self.start).0, m.len())
     }
 }
 
@@ -10129,7 +10124,7 @@ impl Ipv4Addr {
     pub fn is_loopback(&self) -> bool {
         self.o[0] == 127
     }
-    pub fn is_unspecified(&self) -> bool {
+    pub const fn is_unspecified(&self) -> bool {
         self.o[0] == 0 && self.o[1] == 0 && self.o[2] == 0 && self.o[3] == 0
     }
     pub fn to_bits(&self) -> u32 {
@@ -10239,8 +10234,15 @@ impl Ipv6Addr {
     pub fn is_loopback(&self) -> bool {
         *self == Ipv6Addr::LOCALHOST
     }
-    pub fn is_unspecified(&self) -> bool {
-        *self == Ipv6Addr::UNSPECIFIED
+    pub const fn is_unspecified(&self) -> bool {
+        let mut index = 0;
+        while index < 16 {
+            if self.o[index] != 0 {
+                return false;
+            }
+            index += 1;
+        }
+        true
     }
     /// The address of the big-endian u128
     pub const fn from_bits(bits: u128) -> Ipv6Addr {
@@ -10464,6 +10466,12 @@ impl FromStr for Ipv6Addr {
 }
 
 impl IpAddr {
+    pub const fn is_unspecified(&self) -> bool {
+        match self {
+            IpAddr::V4(addr) => addr.is_unspecified(),
+            IpAddr::V6(addr) => addr.is_unspecified(),
+        }
+    }
     pub fn is_ipv4(&self) -> bool {
         match self {
             IpAddr::V4(_) => true,
@@ -17093,7 +17101,7 @@ impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
 }
 
 /// `std::ops::RangeBounds`: where a range starts and ends (`fn subspan<R: RangeBounds<usize>>(&self, range: R)`)
-pub trait RangeBounds<T> {
+pub trait RangeBounds<T: ?Sized> {
     fn start_bound(&self) -> Bound<&T>;
     fn end_bound(&self) -> Bound<&T>;
     // (std's, by T's own order: the item past the start bound and before the end one)
@@ -17167,7 +17175,7 @@ impl<T> RangeBounds<T> for RangeToInclusive<T> {
 }
 
 // (std's ranges of references: `.range(r.start()..=r.end())` is a `RangeBounds<i64>`)
-impl<T> RangeBounds<T> for (Bound<&T>, Bound<&T>) {
+impl<T: ?Sized> RangeBounds<T> for (Bound<&T>, Bound<&T>) {
     fn start_bound(&self) -> Bound<&T> {
         self.0
     }
@@ -17176,7 +17184,7 @@ impl<T> RangeBounds<T> for (Bound<&T>, Bound<&T>) {
     }
 }
 
-impl<T> RangeBounds<T> for Range<&T> {
+impl<T: ?Sized> RangeBounds<T> for Range<&T> {
     fn start_bound(&self) -> Bound<&T> {
         Bound::Included(self.start)
     }
@@ -17185,7 +17193,7 @@ impl<T> RangeBounds<T> for Range<&T> {
     }
 }
 
-impl<T> RangeBounds<T> for RangeInclusive<&T> {
+impl<T: ?Sized> RangeBounds<T> for RangeInclusive<&T> {
     fn start_bound(&self) -> Bound<&T> {
         Bound::Included(self.start)
     }
@@ -17194,7 +17202,7 @@ impl<T> RangeBounds<T> for RangeInclusive<&T> {
     }
 }
 
-impl<T> RangeBounds<T> for RangeFrom<&T> {
+impl<T: ?Sized> RangeBounds<T> for RangeFrom<&T> {
     fn start_bound(&self) -> Bound<&T> {
         Bound::Included(self.start)
     }
@@ -17203,7 +17211,7 @@ impl<T> RangeBounds<T> for RangeFrom<&T> {
     }
 }
 
-impl<T> RangeBounds<T> for RangeTo<&T> {
+impl<T: ?Sized> RangeBounds<T> for RangeTo<&T> {
     fn start_bound(&self) -> Bound<&T> {
         Bound::Unbounded
     }
@@ -17212,7 +17220,7 @@ impl<T> RangeBounds<T> for RangeTo<&T> {
     }
 }
 
-impl<T> RangeBounds<T> for RangeToInclusive<&T> {
+impl<T: ?Sized> RangeBounds<T> for RangeToInclusive<&T> {
     fn start_bound(&self) -> Bound<&T> {
         Bound::Unbounded
     }
@@ -17221,7 +17229,7 @@ impl<T> RangeBounds<T> for RangeToInclusive<&T> {
     }
 }
 
-impl<T> RangeBounds<T> for RangeFull {
+impl<T: ?Sized> RangeBounds<T> for RangeFull {
     fn start_bound(&self) -> Bound<&T> {
         Bound::Unbounded
     }
@@ -22220,11 +22228,43 @@ impl<K, V> BTreeMap<K, V> {
     pub fn iter(&self) -> BtIter<K, V> {
         BtIter { ks: self.ks.ptr as *const K, vs: self.vs.ptr as *const V, i: 0, len: self.ks.len }
     }
-    // `m.range(a..b)` / `a..=b` / `a..`: 範囲のキーだけを順に
-    pub fn range<R>(&self, r: R) -> BtIter<K, V> {
-        let (a, b) = r.__bt_span(self);
-        let b = if b < a { a } else { b };
-        BtIter { ks: self.ks.ptr as *const K, vs: self.vs.ptr as *const V, i: a, len: b }
+    pub fn range<Q: ?Sized + Ord, R: RangeBounds<Q>>(&self, range: R) -> BtIter<K, V> where K: Borrow<Q> {
+        let len = self.len();
+        if len == 0 {
+            return self.iter();
+        }
+        let start = <R as RangeBounds<Q>>::start_bound(&range);
+        let end = <R as RangeBounds<Q>>::end_bound(&range);
+        match (start, end) {
+            (Bound::Excluded(start), Bound::Excluded(end)) => {
+                if __exr_cmp::<&Q>(&start, &end) >= 0 {
+                    panic!("range start and end are equal and excluded or start is greater than end");
+                }
+            }
+            (Bound::Included(start) | Bound::Excluded(start), Bound::Included(end) | Bound::Excluded(end)) => {
+                if __exr_cmp::<&Q>(&start, &end) > 0 {
+                    panic!("range start is greater than range end in BTreeMap");
+                }
+            }
+            _ => {}
+        }
+        let start = match start {
+            Bound::Included(key) => self.__bt_find_borrowed(key).0,
+            Bound::Excluded(key) => {
+                let (index, found) = self.__bt_find_borrowed(key);
+                index + (found as usize)
+            }
+            Bound::Unbounded => 0,
+        };
+        let end = match end {
+            Bound::Included(key) => {
+                let (index, found) = self.__bt_find_borrowed(key);
+                index + (found as usize)
+            }
+            Bound::Excluded(key) => self.__bt_find_borrowed(key).0,
+            Bound::Unbounded => len,
+        };
+        BtIter { ks: self.ks.ptr as *const K, vs: self.vs.ptr as *const V, i: start, len: end }
     }
     pub fn iter_mut(&mut self) -> BtIterMut<K, V> {
         BtIterMut { ks: self.ks.ptr as *const K, vs: self.vs.ptr, i: 0, len: self.ks.len }

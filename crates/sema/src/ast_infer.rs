@@ -1240,6 +1240,16 @@ impl Inf<'_> {
             self.gen_fns.push((v, id, Some((vec![param], ret))));
             return v;
         }
+        if !self.prog.self_ty_groups.is_empty() && let Some(id) = id
+            && self.prog.sigs[id as usize].impl_trait.is_some() && !self.prog.sigs[id as usize].has_self
+            && let Some((base, decl, _)) = self.prog.static_trait_overloads(id, p)
+        {
+            let owner = self.open_static_owner(base);
+            let mut variables = vec![Some(owner)];
+            let sig = &self.prog.sigs[decl as usize];
+            let pointer = FnTy { foreign_abi: sig.foreign_abi, params: sig.params.clone(), ret: sig.ret };
+            return self.known_g(Ty::Fn(intern_fn(pointer)), &mut variables);
+        }
         match id {
             Some(id) if !self.prog.const_index.contains_key(&p.segs.last().unwrap().name)
                 && {
@@ -5436,6 +5446,14 @@ impl Inf<'_> {
             }
         } else { None };
         let avs = self.argument_vars(args, callee, None, generics, callable, expected);
+        if let (Some(id), Expr::Path(None, path)) = (callee, f)
+            && !self.prog.self_ty_groups.is_empty()
+            && !self.prog.sigs[id as usize].has_self
+            && self.prog.sigs[id as usize].impl_trait.is_some()
+            && let Some(result) = self.infer_static_trait_call(id, path, &avs)
+        {
+            return result;
+        }
         // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
         // the argument's type)
         let callee = callee.map(|id| {
@@ -5540,6 +5558,44 @@ impl Inf<'_> {
             }
         }
         self.apply(callee, avs, 0)
+    }
+
+    #[cold]
+    fn infer_static_trait_call(&mut self, id: u32, path: &Path, args: &[u32]) -> Option<u32> {
+        let prog = self.prog;
+        let (base, decl, candidates) = prog.static_trait_overloads(id, path)?;
+        if prog.sigs[decl as usize].params.len() != args.len() {
+            return None;
+        }
+        let inputs: Vec<_> = args.iter().map(|&arg| {
+            let root = self.find(arg) as usize;
+            let integer = self.shape[root].is_none() && self.int_lit[root];
+            let float = self.shape[root].is_none() && self.float_lit[root];
+            let ty = if integer || float { None } else { self.resolve(arg) };
+            (ty, integer, float)
+        }).collect();
+        let mut matches = candidates.iter().copied().filter(|&candidate| {
+            prog.sigs[candidate as usize].params.iter().zip(&inputs).all(|(&param, &(actual, integer, float))| {
+                if integer {
+                    param.is_int()
+                } else if float {
+                    param.is_float()
+                } else {
+                    actual.is_none_or(|ty| ty == Ty::Never || prog.has_param(ty) || prog.match_ty_exact(param, ty, &mut []))
+                }
+            })
+        });
+        let first = matches.next()?;
+        if matches.next().is_none() {
+            return Some(self.apply(Some(first), args.to_vec(), 0));
+        }
+        let owner = self.open_static_owner(base);
+        Some(self.apply_with(Some(decl), args.to_vec(), 0, None, vec![Some(owner)]))
+    }
+
+    fn open_static_owner(&mut self, base: u32) -> u32 {
+        let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
+        self.adt(base, parameters)
     }
 
     fn closure(&mut self, c: &Expr) -> u32 {

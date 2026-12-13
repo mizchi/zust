@@ -13057,3 +13057,34 @@ fn part145_clone_of_std_pointers_and_cells() {
         ("fn f<T: Clone>(t: T) { let _ = t; }\nfn g() { f(std::cell::OnceCell::<std::sync::Mutex<u8>>::new()); }\n", Some((2, "the trait bound `OnceCell<Mutex<u8>>: Clone` is not satisfied")), Some((2, "the trait bound `OnceCell<Mutex<u8>>: Clone` is not satisfied"))),
     ]);
 }
+
+#[test]
+fn vtable_argument_loans_follow_the_declared_regions() {
+    let cases = [
+        (r#"
+trait Visitor { fn visit(&self); }
+trait Factory {
+    fn create<'a>(&self, input: &'a [u8]) -> Box<dyn Visitor + 'a>;
+}
+fn use_temporary(factory: &dyn Factory, value: u32) {
+    let visitor = factory.create(&value.to_le_bytes());
+    visitor.visit();
+}
+fn main() {}
+"#, "temporary value dropped while borrowed"),
+        (r#"
+trait Visitor {}
+trait Factory {
+    fn create(&self, input: &[u8], count: usize) -> Box<dyn Visitor>;
+}
+fn conflict(factory: &dyn Factory, mut input: Vec<u8>) {
+    let _visitor = factory.create(&input, { input.clear(); 0 });
+}
+fn main() {}
+"#, "cannot borrow `input` as mutable"),
+    ];
+    for (source, expected) in cases {
+        let errors = check(source);
+        assert!(errors.iter().any(|(_, msg)| msg.contains(expected)), "{errors:?}");
+    }
+}

@@ -10332,6 +10332,47 @@ impl Program {
         self.default_method_inner(sid, name, true, |_| true)
     }
 
+    /// A bare generic owner can be inferred from the argument and result types
+    /// of an associated trait function. Keep the declaration's signature for
+    /// inference while the individual impls have concrete signatures.
+    #[cold]
+    pub fn static_trait_overloads(&self, id: u32, path: &crate::parse::Path) -> Option<(u32, u32, &[u32])> {
+        let [.., owner, method] = path.segs.as_slice() else { return None };
+        if !owner.args.is_empty() || !method.args.is_empty() {
+            return None;
+        }
+        let &base = self.struct_index.get(&owner.name)?;
+        if self.structs[base as usize].generics.is_empty() {
+            return None;
+        }
+        let head = |name: &str| name.find('<').map_or(name.len(), |offset| offset);
+        let sig = &self.sigs[id as usize];
+        let trait_name = sig.impl_trait.as_deref()?;
+        let trait_name = trait_name[..head(trait_name)].trim_end();
+        let name = &self.names[id as usize];
+        let key = name.split('#').next().unwrap_or(name);
+        if !self.self_ty_groups.contains(key) {
+            return None;
+        }
+        let candidates = self.overloads.get(key)?;
+        let applies = |&candidate: &u32| {
+            let candidate = &self.sigs[candidate as usize];
+            !candidate.has_self && candidate.generics.is_empty() && candidate.params.len() == sig.params.len()
+                && candidate.impl_trait.as_deref().is_some_and(|name| name[..head(name)].trim_end() == trait_name)
+                && matches!(candidate.self_ty, Some(Ty::Struct(sid)) if self.base_of(sid) == base)
+                && !self.has_param(candidate.ret)
+        };
+        if candidates.len() < 2 || !candidates.iter().all(applies) {
+            return None;
+        }
+        let decl = self.traits.get(trait_name)?.iter().copied().find(|&decl| {
+            let sig = &self.sigs[decl as usize];
+            !sig.has_self && sig.params.len() == self.sigs[id as usize].params.len()
+                && self.has_param(sig.ret) && Self::method_name(&self.names[decl as usize]) == method.name
+        })?;
+        Some((base, decl, candidates))
+    }
+
     /// A trait's default constructor through an owner whose generic arguments are inferred.
     pub fn inferred_default_constructor(&self, path: &crate::parse::Path) -> Option<(u32, u32)> {
         let [owner, method] = path.segs.as_slice() else { return None };

@@ -4154,9 +4154,52 @@ impl Cx<'_> {
         if let Some(r) = self.reflexive_from_fn(e, bound_params.as_deref(), expected) {
             return r;
         }
-        let id = match &bound_params {
-            Some(bp) => self.overload_fitting(id, bp),
-            None => id,
+        let sig = &self.prog.sigs[id as usize];
+        let overloads = if q.is_none() && !self.prog.self_ty_groups.is_empty() && !sig.has_self && sig.impl_trait.is_some() {
+            self.prog.static_trait_overloads(id, p)
+        } else {
+            None
+        };
+        let expected = if overloads.is_some() {
+            let is_known_pointer = |ty: Ty| matches!(ty, Ty::Fn(_)) && !self.prog.has_param(ty);
+            expected.filter(|&ty| is_known_pointer(ty))
+                .or_else(|| self.lets.get(&(e as *const Expr as usize)).copied().filter(|&ty| is_known_pointer(ty)))
+                .or(expected)
+        } else {
+            expected
+        };
+        let id = if let Some((base, _, choices)) = overloads {
+            let mut matching = choices.iter().copied().filter(|&candidate| {
+                let sig = &self.prog.sigs[candidate as usize];
+                let actual = match expected {
+                    Some(Ty::Fn(expected)) => {
+                        if sig.foreign_abi != expected.foreign_abi || !self.prog.has_param(expected.ret)
+                            && !self.prog.match_ty_exact(sig.ret, expected.ret, &mut [])
+                        {
+                            return false;
+                        }
+                        Some(expected.params.as_slice())
+                    }
+                    _ => bound_params.as_deref(),
+                };
+                actual.is_none_or(|params| sig.params.len() == params.len()
+                    && sig.params.iter().zip(params).all(|(&want, &got)| {
+                        self.prog.has_param(got) || self.prog.match_ty_exact(want, got, &mut [])
+                    }))
+            });
+            match (matching.next(), matching.next()) {
+                (Some(found), None) => found,
+                (Some(_), Some(_)) if self.user_code && !crate::acg::infer_fallback() => {
+                    let owner = &self.prog.structs[base as usize].name;
+                    return err(p.pos, format!("type annotations needed for `{owner}<..>` (E0283)"));
+                }
+                _ => id,
+            }
+        } else {
+            match &bound_params {
+                Some(bp) => self.overload_fitting(id, bp),
+                None => id,
+            }
         };
         // (`Cow::into_owned` where a `Cow<str>` is given, which the prelude has as a type of its own: that type's method)
         let id = match (expected, &bound_params) {

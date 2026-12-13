@@ -10,6 +10,19 @@ pub(crate) fn label_name(l: &str) -> String {
     l.trim_start_matches('\'').to_string()
 }
 
+/// The fallback type of an unsuffixed numeric literal.
+fn numeric_literal_fallback(e: &Expr) -> Option<Ty> {
+    match strip_paren(e) {
+        Expr::Unary(op, operand, _) if op == "-" => numeric_literal_fallback(operand),
+        Expr::Lit(token, _) => match lit::lit(token)? {
+            Lit::Int(i) if i.suffix().is_empty() => Some(Ty::I32),
+            Lit::Float(f) if f.suffix().is_empty() => Some(Ty::F64),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Makes a closure body an ordinary fn: `fn call(__env: (), a: _, __p1: _) { let (x, y) = __p1; body }`.
 /// (as closure::synth. Given to the body's type inference (infer_ctx) to find the open argument and return types)
 pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
@@ -388,21 +401,8 @@ impl Cx<'_> {
                     if let Some(s) = self.parse_ty(sty).ok().filter(|&s| !self.prog.has_param(s) && !has_hole(self.prog, s)) {
                         // (a literal of the source's kind takes it as its suffix (`6` as `6u8`, out of range an error as for
                         // `300u8`); one of the other kind is a mismatch (`from(3.5)` for a u8), as rustc says)
-                        // (the literal's parsed kind, only without a suffix: `1f32` and `1E3` are floats, `5u8` keeps its own)
-                        fn unsuffixed(e: &Expr) -> Option<bool> {
-                            match e {
-                                Expr::Paren(i) => unsuffixed(i),
-                                Expr::Unary(op, i, _) if op == "-" => unsuffixed(i),
-                                Expr::Lit(t, _) => match super::lit::lit(t)? {
-                                    super::lit::Lit::Int(i) if i.suffix().is_empty() => Some(true),
-                                    super::lit::Lit::Float(f) if f.suffix().is_empty() => Some(false),
-                                    _ => None,
-                                },
-                                _ => None,
-                            }
-                        }
-                        let kind = unsuffixed(x);
-                        let (int, float) = (kind == Some(true), kind == Some(false));
+                        let fallback = numeric_literal_fallback(x);
+                        let (int, float) = (fallback == Some(Ty::I32), fallback == Some(Ty::F64));
                         if int || float {
                             if (int && !s.is_int()) || (float && !s.is_float()) {
                                 let found = if int { "integer" } else { "floating-point number" };
@@ -6164,7 +6164,7 @@ impl Cx<'_> {
     pub(crate) fn dyn_call(
         &mut self, fat: Value, idx: usize, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp, caller: Option<Sp>,
     ) -> R<V> {
-        self.indirect_call(Indirect::Vtable { object: fat, index: idx, caller, receiver_by_address: false, receiver_drop: None }, params, ret, args, span)
+        self.indirect_call(Indirect::Vtable { object: fat, index: idx, caller, receiver_by_address: false, receiver_drop: None, declaration: None }, params, ret, args, span)
     }
 
     /// A call through a function pointer / vtable
@@ -6194,21 +6194,39 @@ impl Cx<'_> {
             }
             Indirect::Ptr(..) => None,
         };
+        let declaration = match callee {
+            Indirect::Vtable { declaration, .. } if self.bk_on() && self.bk_ty(ret).1 => declaration,
+            _ => None,
+        };
         let mut vals = vec![];
         let mut reborrows = vec![];
-        for (a, &pt) in args.iter().zip(params) {
-            let (mut v, mut t) = self.expr(a, Some(pt))?;
+        for (index, (a, &pt)) in args.iter().zip(params).enumerate() {
+            // A fresh reference input cannot supply a loan to an independent result.
+            let apart = declaration.is_some_and(|id| {
+                let sig = &self.prog.sigs[id as usize];
+                let param = sig.params[index + 1];
+                matches!(param, Ty::Ref(..)) && !self.bk_ret_from(id, index + 1)
+                    && self.elided_argument_apart(id, sig, index + 1, param)
+            });
+            if apart {
+                self.bk_frame();
+            }
+            let result = self.expr(a, Some(pt));
+            let loan = match (&result, pt) {
+                (Ok((_, actual)), Ty::Ref(mutable, _)) if *actual != Ty::Never => self.bk_reborrow_arg(a, mutable, false),
+                _ => None,
+            };
+            if apart {
+                let mut sources = self.bk_frame_end_quiet();
+                sources.extend(loan.map(borrowck::Src::Loan));
+                self.bk_call_temp_all(&sources);
+            } else if let Some(loan) = loan && !self.rg.on {
+                // The result may hold the argument's reborrow when region checking is off.
+                reborrows.push((index, loan));
+            }
+            let (mut v, mut t) = result?;
             if t == Ty::Never {
                 return Ok((None, Ty::Never));
-            }
-            // (without the region check, the reborrow by the argument's place, for a result that borrows from it
-            // (Bk::fnptr_reborrows): `let r = f(x); *x = 1; use(r)` with `f: fn(&i32) -> &i32` is E0506)
-            if let Ty::Ref(m, _) = pt {
-                if let Some(ln) = self.bk_reborrow_arg(a, m, false) {
-                    if !self.rg.on {
-                        reborrows.push((vals.len(), ln));
-                    }
-                }
             }
             // (`&Box<T>` / `&&T` for a `&T` argument: deref coercion)
             while let (Ty::Ref(_, _), Ty::Ref(m, inner @ (Ty::Ref(..) | Ty::Box(_))), Some(val)) = (pt, t, v) {
@@ -6958,9 +6976,11 @@ impl Cx<'_> {
         }
         let caller = ((self.prog.panic_handler.is_none() || self.custom_panic_caller_helper().is_some())
             && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
+        let argument_temps = self.bk.call_temps.len();
         let r = self.indirect_call(
             Indirect::Vtable {
                 object: fat, index: slot, caller, receiver_by_address: pin.is_some() || rc.is_some(), receiver_drop,
+                declaration: Some(decl),
             },
             &ps, ret, &args, SP,
         );
@@ -6984,6 +7004,7 @@ impl Cx<'_> {
                 self.bk.src(s);
             }
         }
+        self.bk_call_temps_end(argument_temps);
         if r.is_ok() {
             self.rg_dyn_call(mc, decl, &sol, &ps, ret);
         }
@@ -9463,6 +9484,26 @@ impl Cx<'_> {
             return self.lower_borrow(lowered, c, expected);
         }
         if let Some(e) = self.prim_method_call(c) {
+            // The written scalar type supplies the argument of a by-value byte conversion.
+            if let (Expr::Path(None, path), Expr::MethodCall(_, method, ..)) = (&**func, &e)
+                && matches!(method.as_str(), "to_le_bytes" | "to_be_bytes" | "to_ne_bytes")
+                && let [owner, member] = path.segs.as_slice()
+                && let Some(ty) = if owner.name == "Self" { self.env.self_ty } else { Ty::prim(&owner.name) }
+                && (ty.is_int() || ty.is_float())
+            {
+                if !member.args.is_empty() {
+                    return err(path.pos, "byte conversion takes no generic arguments (E0107)");
+                }
+                let [arg] = cargs.as_slice() else {
+                    return err(path.pos, format!("expected 1 argument, found {} (E0061)", cargs.len()));
+                };
+                let (value, actual) = self.expr_with_fixed_type(arg, ty)?;
+                self.same(expr_start(arg), actual, ty)?;
+                return Ok(match value {
+                    Some(value) => self.scalar_to_bytes(value, ty, method == "to_be_bytes"),
+                    None => (None, Ty::Never),
+                });
+            }
             let e = self.keep_expr(e);
             // (`crate::a::M::m(&x)`: the trait the path names, which a trait in scope must not replace)
             if let (Expr::Path(None, p), Expr::MethodCall(..)) = (&**func, e) {
@@ -9765,7 +9806,18 @@ impl Cx<'_> {
             },
             _ => None,
         };
-        let mut explicit_impl = None;
+        let mut explicit_impl = if !self.prog.self_ty_groups.is_empty()
+            && !self.prog.sigs[id as usize].has_self && self.prog.sigs[id as usize].impl_trait.is_some()
+            && let Expr::Path(None, path) = &**func
+        {
+            let expected = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+            self.pick_static_trait_call(id, path, &args, expected)?
+        } else {
+            None
+        };
+        if let Some(candidate) = explicit_impl {
+            id = candidate;
+        }
         let mut fixed_trait_args = false;
         // `Buf::<8>::new()` / `Vec::<i32>::new()`: type arguments of the type segment
         if let Expr::Path(qs, p) = &**func {
@@ -10044,7 +10096,7 @@ impl Cx<'_> {
             }
         }
         if let Some(one) = explicit_impl {
-            // The qualified trait arguments fix the impl before literals are inferred.
+            // The written trait arguments or inferred result fix the impl before literals are lowered.
             chosen = one;
             self.keep_overload.set(Some(one));
             kept = true;
@@ -10069,6 +10121,45 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         r
+    }
+
+    #[cold]
+    fn pick_static_trait_call(&self, id: u32, path: &Path, args: &[&Expr], expected: Option<Ty>) -> R<Option<u32>> {
+        let Some((base, _, candidates)) = self.prog.static_trait_overloads(id, path) else { return Ok(None) };
+        let concrete = |ty: Ty| ty != Ty::Never && !self.prog.has_param(ty);
+        let inputs: Vec<_> = args.iter().map(|arg| {
+            (self.peek(arg).filter(|&ty| concrete(ty)), numeric_literal_fallback(arg))
+        }).collect();
+        let fits = |param, actual: Option<Ty>| actual.is_none_or(|ty| self.prog.match_ty_exact(param, ty, &mut []));
+        let matching = candidates.iter().copied().filter(|&candidate| {
+            let sig = &self.prog.sigs[candidate as usize];
+            sig.params.len() == inputs.len()
+                && fits(sig.ret, expected.filter(|&ty| concrete(ty)))
+                && sig.params.iter().zip(&inputs).all(|(&param, &(actual, literal))| match literal {
+                    Some(Ty::I32) => param.is_int(),
+                    Some(Ty::F64) => param.is_float(),
+                    _ => fits(param, actual),
+                })
+        });
+        let mut choices = matching.clone();
+        let Some(first) = choices.next() else { return Ok(None) };
+        if choices.next().is_none() {
+            return Ok(Some(first));
+        }
+        // Numeric fallback is relevant only when the arguments and result have
+        // left more than one candidate.
+        let mut choices = matching.filter(|&candidate| {
+            self.prog.sigs[candidate as usize].params.iter().zip(&inputs)
+                .all(|(&param, &(actual, literal))| fits(param, actual.or(literal)))
+        });
+        match (choices.next(), choices.next()) {
+            (Some(one), None) => Ok(Some(one)),
+            _ if self.user_code && inputs.iter().all(|&(actual, literal)| actual.is_some() || literal.is_some()) => {
+                let owner = &self.prog.structs[base as usize].name;
+                Err(self.at(path.pos, format!("type annotations needed for `{owner}<..>` (E0283)")))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// An unqualified associated call can name functions from multiple traits at once.

@@ -8528,6 +8528,14 @@ impl Cx<'_> {
     #[cold]
     fn impl_args_for_bound(&self, tr: &str, st: Ty) -> Vec<Vec<Ty>> {
         let mut candidates = Vec::new();
+        if tr == "Borrow" && !self.prog.tdb.user.contains("Borrow")
+            && !self.prog.has_param(st) && !self.prog.names_placeholder(st, 0)
+        {
+            candidates.push(vec![st]);
+            if let Some(view) = crate::traits::standard_borrow_view(self.prog, st) && view != st {
+                candidates.push(vec![view]);
+            }
+        }
         for (receiver, args, generics) in self.prog.impl_targs.get(tr).into_iter().flatten() {
             let mut solution = vec![None; *generics];
             if !self.prog.match_ty(*receiver, st, &mut solution) {
@@ -15134,7 +15142,7 @@ impl Cx<'_> {
 
     /// A borrow passed inside a concrete aggregate can end at the call when
     /// every region it holds is elided and the result's regions are explicit.
-    fn elided_argument_apart(&self, id: u32, sig: &FnSig, index: usize, param: Ty) -> bool {
+    pub(crate) fn elided_argument_apart(&self, id: u32, sig: &FnSig, index: usize, param: Ty) -> bool {
         // (a reference of an elided lifetime to what holds no reference, where elision gives the result's elided
         // regions to another argument (`fn get(&mut self, key: &str) -> &mut V`): its region is a fresh one that
         // nothing outlives, which the result cannot name, whatever the argument is made of (schemars' `let next =
