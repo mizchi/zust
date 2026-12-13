@@ -322,6 +322,50 @@ impl Cx<'_> {
         }
     }
 
+    /// A type of the program's with no Debug that t's Debug requires: an argument of an instance whose Debug is
+    /// derived (`X` of `S<X>`: the derive's impl is `impl<T: Debug> Debug for S<T>`), of a tuple, or of std's Option,
+    /// Vec or Result. outer: t itself is not judged (fmt_ok has). None where none is known to lack it (a placeholder,
+    /// an impl the program writes, whose bounds are its own)
+    pub(crate) fn debug_lacking(&self, t: Ty, outer: bool, depth: u32) -> Option<Ty> {
+        if depth > 8 {
+            return None;
+        }
+        match t {
+            // (a reference with a Debug impl of its own, `impl Debug for &X`, is not judged by X's: impls for references
+            // are not in impls)
+            Ty::Ref(_, i)
+                if self.prog.ref_impl_pats.iter().any(|p| p.1 == "Debug")
+                    || self.prog.ref_impls.iter().any(|(r, tr)| tr == "Debug" && matches!(r, Ty::Ref(_, j) if **j == *i)) =>
+            {
+                None
+            }
+            Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.debug_lacking(*i, outer, depth + 1),
+            Ty::Struct(sid) => {
+                let p = self.prog;
+                let sd = &p.structs[sid as usize];
+                if sd.placeholder.is_some() {
+                    return None;
+                }
+                let b = p.base_of(sid);
+                let user = p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from);
+                if sd.args.is_empty() {
+                    return (!outer && user && !p.is_tuple(b) && !p.impls.contains(&(b, "Debug".to_string()))).then_some(t);
+                }
+                let follows = p.is_tuple(b)
+                    || if user {
+                        p.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Debug"))
+                    } else {
+                        matches!(crate::prelude::unrenamed(&p.structs[b as usize].name), "Option" | "Vec" | "Result")
+                    };
+                if !follows {
+                    return None;
+                }
+                sd.args.iter().find_map(|&a| self.debug_lacking(a, false, depth + 1))
+            }
+            _ => None,
+        }
+    }
+
     /// The prelude's helper that writes a raw pointer's `{:?}` (thin: its address; to a slice / str or a `dyn`: std's
     /// `Pointer { addr, metadata }`), if this program's prelude has it.
     pub(crate) fn ptr_debug_helper(&self, fat: bool, dyn_: bool) -> Option<&'static str> {
@@ -668,6 +712,10 @@ impl Cx<'_> {
                                 if *debug { "Debug" } else { "Display" }
                             ),
                         );
+                    }
+                    // (`{:?}` of `S(X)` with `#[derive(Debug)] struct S<T>`: the derive's `T: Debug`, which X has not)
+                    if *debug && radix_tr.is_none() && !ptr_debug && !ptr_fmt && let Some(x) = self.debug_lacking(t, true, 0) {
+                        return err(asp, format!("`{}` doesn't implement `Debug` (E0277)", self.prog.tn(x)));
                     }
                     if *spec != cur || spec.width_arg.is_some() || spec.prec_arg.is_some() {
                         let c = |this: &mut Self, ty: Type, x: i64| this.b.ins().iconst(ty, x);

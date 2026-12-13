@@ -21885,6 +21885,77 @@ fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
 
 fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{Block, Expr, GArg, Pos, Seg, Stmt, Ty as PTy};
+    // (`<X as Clone>::clone(&x)` / `<[X; 3] as Default>::default()` of a struct or an enum of the program's that has
+    // no impl of the trait (nor a derive of it): E0277 at the type. Not of a type that names the fn's parameters, nor
+    // of std's types, whose impls the program's table does not list)
+    fn std_trait_unmet(prog: &Program, generics: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
+        let name = tr.name.as_str();
+        if !tr.args.is_empty() || !matches!(name, "Clone" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+            return None;
+        }
+        let text = crate::parse::ty_text(q);
+        let word = |w: &str| text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|x| x == w);
+        if word("Self") || generics.iter().any(|g| word(&g.0)) {
+            return None;
+        }
+        let t = prog.resolve_g(&crate::ast_types::tysyn(q, None).ok()?, &[]).ok()?;
+        // (an impl of the comparison with trait arguments, `impl<T> PartialEq<T> for X`, is not in the table under
+        // the trait's bare name but among the comparison impls' methods: one for t whose right side is t, or any)
+        let compares = |t: Ty| {
+            let ids = match name {
+                "PartialEq" => &prog.peq,
+                "PartialOrd" => &prog.pord,
+                _ => return false,
+            };
+            ids.iter().any(|&id| {
+                let sig = &prog.sigs[id as usize];
+                let [Ty::Ref(_, left), Ty::Ref(_, right)] = sig.params.as_slice() else { return false };
+                let mut sol = vec![None; sig.generics.len()];
+                prog.match_ty_exact(**left, t, &mut sol) && (matches!(**right, Ty::Param(_)) || prog.match_ty_exact(**right, t, &mut sol))
+            })
+        };
+        let lacks = |t: Ty| match t {
+            Ty::Struct(sid) => {
+                let sd = &prog.structs[sid as usize];
+                let b = prog.base_of(sid);
+                sd.placeholder.is_none() && !prog.is_tuple(b) && !prog.has_param(t)
+                    && prog.struct_item.get(b as usize).is_some_and(|&i| i < prog.prelude_from)
+                    && !prog.impls.contains(&(b, name.to_string()))
+                    && !compares(t)
+            }
+            _ => false,
+        };
+        let unmet = match t {
+            // (`[T; 0]` is Default whatever T is; past 32, no `[T; N]` is, whatever T is: std's impls stop there)
+            Ty::Array(_, n) if name == "Default" && n > 32 => true,
+            Ty::Array(e, n) => lacks(*e) && !(name == "Default" && n == 0),
+            t => lacks(t),
+        };
+        if !unmet {
+            return None;
+        }
+        // (an array's element, as rustc names it, but where std has no impl for the length: `[X; 35]: Default`)
+        let text = match t {
+            Ty::Array(_, n) if name == "Default" && n > 32 => crate::traits::display_ty(prog, t),
+            Ty::Array(e, _) => prog.tn(*e),
+            _ => text,
+        };
+        // (in rustc's words of the trait's `on_unimplemented`)
+        Some(match name {
+            "Debug" => format!("`{text}` doesn't implement `Debug` (E0277)"),
+            "PartialEq" | "PartialOrd" => format!("can't compare `{text}` with `{text}` (E0277)"),
+            _ => format!("the trait bound `{text}: {name}` is not satisfied (E0277)"),
+        })
+    }
+    // (a qualified path's self type, where rustc points: an array's or a slice's `[`, the column before its element's
+    // as written `<[X; 2] as Tr>`)
+    fn qself_pos(q: &PTy, or: Pos) -> Pos {
+        match q {
+            PTy::Array(i, _) | PTy::Slice(i) => crate::wf::pos_of(i).map(|p| Pos { col: p.col.saturating_sub(1), ..p }),
+            _ => crate::wf::pos_of(q),
+        }
+        .unwrap_or(or)
+    }
     type Found<'f> = &'f mut dyn FnMut(&PTy, &Seg, Pos);
     fn in_path(p: &crate::parse::Path, f: Found) {
         for segment in &p.segs {
@@ -21906,7 +21977,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 if let Some(q) = q {
                     // (at the self type, as rustc's)
                     if p.segs.len() >= 2 {
-                        f(q, &p.segs[p.segs.len() - 2], crate::wf::pos_of(q).unwrap_or(p.pos));
+                        f(q, &p.segs[p.segs.len() - 2], qself_pos(q, p.pos));
                     }
                     in_ty(q, f);
                 }
@@ -21964,7 +22035,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 in_expr(c, f);
                 return in_block(b, f);
             }
-            Expr::Path(Some(q), p) if p.segs.len() >= 2 => f(q, &p.segs[p.segs.len() - 2], crate::wf::pos_of(q).unwrap_or(p.pos)),
+            Expr::Path(Some(q), p) if p.segs.len() >= 2 => f(q, &p.segs[p.segs.len() - 2], qself_pos(q, p.pos)),
             Expr::Cast(_, t) => in_ty(t, f),
             _ => {}
         }
@@ -21973,7 +22044,10 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     // (the bound of the trait seg for the type parameter q, or the error)
     type Defaults<'d> = &'d dyn Fn(&str) -> Option<Vec<(String, Option<String>)>>;
     fn check(prog: &Program, generics: &[(String, Vec<String>)], where_traits: &[&str], defaults: Defaults, q: &PTy, tr: &Seg) -> Option<String> {
-        if !prog.user_traits.contains(&tr.name) || prog.blanket_traits.contains(&tr.name) {
+        if !prog.user_traits.contains(&tr.name) {
+            return std_trait_unmet(prog, generics, q, tr);
+        }
+        if prog.blanket_traits.contains(&tr.name) {
             return None;
         }
         let param = match q {
@@ -22132,7 +22206,8 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     let fnptr_impls = sums[..user.min(sums.len())]
         .iter()
         .any(|sm| sm.impl_self.as_deref() == Some("__fnptr") || sm.impl_self_ty.as_ref().is_some_and(|t| matches!(t, crate::types::TySyn::App(..)) && has_fnptr(t)));
-    if prog.user_traits.is_empty() && !fnptr_impls {
+    // (or a derivable trait of std's through a qualified path, `<X as Default>::default()`: std_trait_unmet)
+    if prog.user_traits.is_empty() && !fnptr_impls && !(src.contains(">::") && src.contains(" as ")) {
         return None;
     }
     // (the program's traits whose header has a where clause, which may give supertraits (`where Self: Get`) the
@@ -25423,6 +25498,11 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     None
 }
 
+/// std's range types by name, none of which is PartialOrd or Ord
+fn is_std_range(name: &str) -> bool {
+    matches!(name, "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive")
+}
+
 /// A derive of the program's whose field does not have the derived trait: `line:col: ..` of the first such field
 /// (`#[derive(Hash)] struct S { x: Error }`, `#[derive(Eq)]` of an f64).
 /// Follow built-in containers whose implementation requires the trait of their contents.
@@ -25456,6 +25536,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") && p.is_prelude_rc(base) {
                         return missing_in_field(p, *def.args.first()?, tr, user, cmp, depth + 1);
                     }
+                    // (std's ranges are not ordered: `#[derive(PartialOrd, Ord)]` of a `Range<usize>` field)
+                    if builtin && matches!(tr, "PartialOrd" | "Ord") && is_std_range(name) {
+                        return Some(t);
+                    }
                     // (an instance of a generic type of the program's, `I<u16>` with only `impl Clone for I<u8>`)
                     // (not one an impl's bound on an argument rules out, which rustc words by the bound)
                     if !p.has_param(t) {
@@ -25464,6 +25548,11 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 } else if def.placeholder.is_none() && !p.is_tuple(s)
                     && p.struct_item.get(s as usize).is_some_and(|&item| (item as usize) < user)
                     && !p.implements(t, tr)
+                {
+                    return Some(t);
+                } else if matches!(tr, "PartialOrd" | "Ord")
+                    && p.struct_item.get(s as usize).is_some_and(|&item| item >= p.prelude_from)
+                    && crate::prelude::unrenamed(&def.name) == "RangeFull"
                 {
                     return Some(t);
                 }
@@ -25522,7 +25611,13 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     bad = Some((vi, fi, message));
                     break 'fields;
                 }
-                if symbolic {
+                // (std's ranges are not ordered whatever their argument: a `Range<T>` field of the derive's parameter
+                // is checked as a field of known type is)
+                let std_range = matches!(*ft, Ty::Struct(s) if prog.structs[s as usize].base.is_some_and(|b| {
+                    prog.struct_item.get(b as usize).is_some_and(|&item| item >= prog.prelude_from)
+                        && is_std_range(crate::prelude::unrenamed(&prog.structs[b as usize].name))
+                }));
+                if symbolic && !std_range {
                     // (a field of an instance of a generic type of the program's with the derive's parameters, `I<T>`:
                     // the derive's impl has `T: Clone` and the declared bounds of T, which an impl of I must meet)
                     if !has_where
@@ -25541,6 +25636,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     if let Some(n) = float.map(str::to_string).or_else(|| {
                         field.map(|field| {
                             let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { field };
+                            // (a range of the derive's parameter by its name, `std::ops::Range<T>`)
+                            if symbolic {
+                                return crate::traits::display_ty(prog, prog.subst(ty, &derive_placeholders(prog, sid)));
+                            }
                             prog.tn(ty).replace("__u_", "")
                         })
                     }) {

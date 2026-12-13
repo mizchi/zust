@@ -2536,6 +2536,7 @@ check-pass	consts/min_const_fn/min_const_fn_dyn.rs
 check-pass	consts/min_const_fn/min_const_fn_unsafe_ok.rs
 compile-fail	consts/min_const_fn/promotion.rs
 compile-fail	consts/mir_check_nonconst.rs
+compile-fail	consts/missing-larger-array-impl.rs
 compile-fail	consts/missing_assoc_const_type.rs
 compile-fail	consts/missing_assoc_const_type2.rs
 run-pass	consts/module-const-array-size-13763.rs
@@ -2711,6 +2712,7 @@ compile-fail	derives/issue-91550.rs
 check-pass	derives/no-ice-on-derived-copy-with-associated-type-field.rs
 compile-fail	derives/no-send-sync-derives.rs
 run-pass	derives/no-spurious-unused-variable-warning-on-derive-hash.rs
+compile-fail	derives/redundant-derive-note-on-unimplemented.rs
 build-pass	derives/six-hundred-fields.rs
 compile-fail	derives/ufcs-in-derive-hash.rs
 compile-fail	destructuring-assignment/bad-expr-lhs.rs
@@ -5892,6 +5894,7 @@ compile-fail	mismatched_types/issue-47706.rs
 compile-fail	mismatched_types/issue-74918-missing-lifetime.rs
 compile-fail	mismatched_types/issue-75361-mismatched-impl.rs
 compile-fail	mismatched_types/issue-84976.rs
+compile-fail	mismatched_types/method-help-unsatisfied-bound.rs
 compile-fail	mismatched_types/mismatch-args-crash-issue-130400.rs
 compile-fail	mismatched_types/mismatch-args-vargs-issue-130372.rs
 compile-fail	mismatched_types/mismatch-sugg-for-shorthand-field.rs
@@ -7639,6 +7642,7 @@ compile-fail	range/range-negative-literal-unsigned-type.rs
 compile-fail	range/range-pattern-out-of-bounds-issue-68972.rs
 compile-fail	range/range-to-iterator-suggestion-issue-147749.rs
 run-pass	range/range_inclusive.rs
+compile-fail	range/range_traits-1.rs
 compile-fail	range/range_traits-2.rs
 compile-fail	range/range_traits-3.rs
 check-pass	range/range_traits-4.rs

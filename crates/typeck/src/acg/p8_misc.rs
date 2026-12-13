@@ -981,6 +981,22 @@ impl Cx<'_> {
                 }
             }
         }
+        // (a type of the program's without Default: `X::default()` names no item of X (E0599), `Default::default()`
+        // as an X needs the impl (E0277))
+        if self.user_code && let Some(x) = self.default_lacking(t, 0) {
+            let named = qself.is_none() && matches!(path.segs.as_slice(), [s, _] if s.name != "Default") && x == t;
+            let message = if named {
+                let is_enum = matches!(t, Ty::Struct(s) if self.prog.structs[self.prog.base_of(s) as usize].is_enum);
+                let (items, kind) = if is_enum { ("variant, associated function, or constant", "enum") } else { ("associated function or constant", "struct") };
+                let message = format!("no {items} named `default` found for {kind} `{}` in the current scope (E0599)", self.prog.tn(t));
+                // (at the `default` of `X::default()`, as rustc's: past the type's segment and its `::`, as written)
+                let at = crate::parse::Pos { col: path.pos.col + path.segs[0].name.len() as u32 + 2, ..path.pos };
+                return Err(self.at(at, message));
+            } else {
+                format!("the trait bound `{}: Default` is not satisfied (E0277)", self.prog.tn(x))
+            };
+            return Err(self.at(path.pos, message));
+        }
         self.call_named("__exr_default", vec![t], &[], SP).map(Some)
     }
 

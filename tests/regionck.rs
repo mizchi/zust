@@ -13508,6 +13508,123 @@ fn part146_items_of_iterators_through_by_ref_and_mutable_references() {
 }
 
 #[test]
+fn part147_debug_of_derived_types_through_their_type_arguments() {
+    // (`{:?}` of a derived Debug type whose type argument has no Debug, through Vec, Option, references and nested derives, and
+    // `dbg!` / `assert_eq!` of them: std's `impl<T: Debug> Debug for W<T>` that the derive writes. E0277 at the macro, as rustc
+    // 1.97 (missed before; `assert_eq!` of a type without Debug was at the fn before). Accepted where every argument has
+    // Debug: derived, written by hand, through a path, by a macro or a blanket impl, and where it is a bounded parameter,
+    // and a reference whose own impl is written, `impl Debug for &X`)
+    part118_cases(&[
+        ("#[derive(Debug)]\nstruct W<T>(T);\nstruct X;\nfn main_() {\n    let v = vec![W(X)];\n    println!(\"{:?}\", v);\n}\n", Some((6, "`X` doesn't implement `Debug`")), Some((6, "`X` doesn't implement `Debug`"))),
+        ("#[derive(Debug)]\nstruct W<T>(T);\nstruct X;\nfn main_() {\n    let o = Some(W(X));\n    println!(\"{:?}\", &o);\n}\n", Some((6, "`X` doesn't implement `Debug`")), Some((6, "`X` doesn't implement `Debug`"))),
+        ("#[derive(Debug)]\nstruct W<T>(T);\n#[derive(Debug)]\nstruct V<T>(T);\nstruct X;\nfn main_() {\n    let w = W(V(X));\n    let s = format!(\"{w:?}\");\n    println!(\"{s}\");\n}\n", Some((8, "`X` doesn't implement `Debug`")), Some((8, "`X` doesn't implement `Debug`"))),
+        ("#[derive(Debug)]\nenum E<T> { A(T), B }\nstruct X;\nfn main_() {\n    let e: E<X> = E::B;\n    dbg!(e);\n}\n", Some((6, "`X` doesn't implement `Debug`")), Some((6, "`X` doesn't implement `Debug`"))),
+        ("#[derive(Debug)]\nstruct S<T>(T);\nstruct X;\nfn main_() { let s = S(X); let _ = format!(\"{:?}\", s); }\n", Some((4, "`X` doesn't implement `Debug`")), Some((4, "`X` doesn't implement `Debug`"))),
+        ("#[derive(Debug, PartialEq)]\nstruct W<T>(T);\n#[derive(PartialEq)]\nstruct X;\nfn main_() {\n    assert_eq!(W(X), W(X));\n}\n", Some((6, "`X` doesn't implement `Debug`")), Some((6, "`X` doesn't implement `Debug`"))),
+        ("#[derive(PartialEq)]\nstruct X;\nfn main_() {\n    let a = 1;\n    assert_eq!(X, X);\n}\n", Some((5, "`X` doesn't implement `Debug`")), Some((5, "`X` doesn't implement `Debug`"))),
+        ("#[derive(Debug)]\nstruct W<T>(T);\n#[derive(Debug)]\nstruct X;\nfn main_() {\n    let v = vec![W(X)];\n    println!(\"{:?}\", v);\n    let r: Result<u8, W<X>> = Ok(1);\n    println!(\"{}\", r.unwrap());\n}\n", None, None),
+        ("use std::fmt;\nstruct A;\nimpl fmt::Debug for A { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"A\") } }\nstruct B;\nimpl std::fmt::Debug for B { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, \"B\") } }\nstruct C;\nimpl ::core::fmt::Debug for C { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, \"C\") } }\n#[derive(Debug)]\nstruct W<T>(T);\n#[derive(Debug, Default)]\nstruct D<T> { x: T }\nstruct E;\nimpl Default for E { fn default() -> E { E } }\nstruct G;\nimpl std::default::Default for G { fn default() -> G { G } }\n#[derive(Clone)]\nstruct H;\nmacro_rules! dbg_impl { ($t:ident) => { impl fmt::Debug for $t { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, stringify!($t)) } } } }\nstruct M;\ndbg_impl!(M);\nfn main_() {\n    println!(\"{:?} {:?} {:?}\", W(A), W(B), W(C));\n    println!(\"{:?}\", W(M));\n    println!(\"{:?}\", D { x: W(Some(vec![A])) });\n    let r: Result<u8, A> = Ok(1); r.unwrap();\n    let r: Result<u8, B> = Ok(1); let _ = r.expect(\"b\");\n    let r: Result<C, u8> = Err(1); let _ = r.unwrap_err();\n    let r: Result<u8, M> = Ok(1); r.unwrap();\n    let r: Result<u8, W<(A, B)>> = Ok(1); r.unwrap();\n    let o: Option<E> = None; let _ = o.unwrap_or_default();\n    let o: Option<G> = None; let _ = o.unwrap_or_default();\n    let o: Option<D<E>> = None; let _ = o.unwrap_or_default();\n    let _ = <E as Default>::default();\n    let _ = <G as Default>::default();\n    let _ = <H as Clone>::clone(&H);\n    let _ = <[E; 3] as Default>::default();\n    let _ = <[A; 0] as Default>::default();\n    let _ = <A as fmt::Debug>::fmt;\n    let _ = <D<E> as Default>::default();\n    let r: Result<u8, Box<dyn std::error::Error>> = Ok(1); r.unwrap();\n    let r: Result<u8, std::num::ParseIntError> = \"1\".parse::<u8>(); r.unwrap();\n    let r: Result<u8, String> = Ok(1); r.unwrap();\n    let r: Result<u8, ()> = Ok(1); r.unwrap();\n    let r: Result<u8, (u8, A)> = Ok(1); r.unwrap();\n    let r: Result<u8, [A; 2]> = Ok(1); r.unwrap();\n    let r: Result<u8, &A> = Ok(1); r.unwrap();\n    let r: Result<String, u8> = Ok(String::new()); let _ = r.unwrap_or_default();\n}\n", None, None),
+        ("use std::fmt;\nstruct X;\nimpl fmt::Debug for &X {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"refX\") }\n}\nfn main_() {\n    let x = X;\n    let r: Result<u8, &X> = Ok(1);\n    let _ = r.unwrap();\n    let e: Result<u8, &X> = Err(&x);\n    let _ = format!(\"{:?} {:?}\", e, Some(&x));\n}\n", None, None),
+        ("use std::fmt::Debug;\n#[derive(Debug)]\nstruct S<T>(T);\nstruct Wr<T>(T);\nimpl<T> Default for Wr<Option<T>> { fn default() -> Self { Wr(None) } }\nimpl<T> Debug for Wr<T> { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(\"Wr\") } }\nmod m {\n    pub struct P;\n    impl std::fmt::Debug for P { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(\"P\") } }\n    impl Default for P { fn default() -> P { P } }\n    impl P { pub fn clone_p(&self) -> u8 { 1 } }\n}\nfn f<E: Debug>(r: Result<u8, E>) -> u8 { r.unwrap() }\nfn g<T: Debug>(t: T) { println!(\"{:?}\", S(t)); }\nfn h<T: Default>(o: Option<T>) -> T { o.unwrap_or_default() }\nstruct X;\n#[derive(PartialEq, Debug)]\nstruct Q<T>(T);\nfn main_() {\n    f::<String>(Ok(1));\n    g(1u8);\n    let _: u8 = h(None);\n    println!(\"{:?}\", S(Wr(X)));\n    let r: Result<u8, Wr<X>> = Ok(1); r.unwrap();\n    let o: Option<Wr<Option<X>>> = None; let _ = o.unwrap_or_default();\n    let r: Result<u8, m::P> = Ok(1); r.unwrap();\n    let o: Option<m::P> = None; let _ = o.unwrap_or_default();\n    let _ = <m::P as Default>::default();\n    let _ = m::P::default();\n    assert_eq!(Q(1), Q(1));\n    assert_eq!(Q(m::P::default().clone_p()), Q(1));\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part147_unwrap_expect_and_unwrap_or_default_against_their_bounds() {
+    // (`Result::unwrap` / `expect` need `E: Debug`, `unwrap_err` / `expect_err` need `T: Debug`, `unwrap_or_default` of a
+    // Result or an Option needs `T: Default`: E0277 at the method, as rustc 1.97, through derived types' arguments too.
+    // Missed before. A trait's `unwrap` the path names, `Ext::unwrap(r)`, is that trait's and is accepted; `r.unwrap()`
+    // is std's)
+    part118_cases(&[
+        ("struct Err1;\nfn f() -> Result<u8, Err1> { Ok(1) }\nfn main_() {\n    let x = f().unwrap();\n    println!(\"{x}\");\n}\n", Some((4, "`Err1` doesn't implement `Debug`")), Some((4, "`Err1` doesn't implement `Debug`"))),
+        ("#[derive(Debug)]\nstruct W<T>(T);\nstruct X;\nfn main_() {\n    let r: Result<u8, W<X>> = Ok(1);\n    let y = r.expect(\"no\");\n    println!(\"{y}\");\n}\n", Some((6, "`X` doesn't implement `Debug`")), Some((6, "`X` doesn't implement `Debug`"))),
+        ("struct X;\nfn main_() {\n    let r: Result<X, u8> = Err(1);\n    let e = r.unwrap_err();\n    println!(\"{e}\");\n}\n", Some((4, "`X` doesn't implement `Debug`")), Some((4, "`X` doesn't implement `Debug`"))),
+        ("struct X;\nfn main_() {\n    let r: Result<u8, X> = Ok(2);\n    match r.unwrap() { 2 => {} _ => {} }\n}\n", Some((4, "`X` doesn't implement `Debug`")), Some((4, "`X` doesn't implement `Debug`"))),
+        ("struct X;\nfn main_() {\n    let v: Vec<Result<u8, X>> = vec![Ok(1)];\n    let s: u8 = v.into_iter().map(|r| r.unwrap()).sum();\n    println!(\"{s}\");\n}\n", Some((4, "`X` doesn't implement `Debug`")), Some((4, "`X` doesn't implement `Debug`"))),
+        ("struct X;\nfn main_() {\n    let r: Result<X, u8> = Err(1);\n    let _x = r.unwrap_or_default();\n}\n", Some((4, "the trait bound `X: Default` is not satisfied")), Some((4, "the trait bound `X: Default` is not satisfied"))),
+        ("#[derive(Default)]\nstruct D<T> { t: T }\nstruct X;\nfn main_() {\n    let o: Option<D<X>> = None;\n    let _d = o.unwrap_or_default();\n}\n", Some((6, "the trait bound `X: Default` is not satisfied")), Some((6, "the trait bound `X: Default` is not satisfied"))),
+        ("struct NoDebug;\ntrait Ext { fn unwrap(self) -> u8; }\nimpl Ext for Result<(), NoDebug> { fn unwrap(self) -> u8 { 1 } }\nfn main_() {\n    let r: Result<(), NoDebug> = Ok(());\n    println!(\"{}\", Ext::unwrap(r));\n}\n", None, None),
+        ("struct NoDebug;\ntrait Ext { fn unwrap(self) -> u8; }\nimpl Ext for Result<(), NoDebug> { fn unwrap(self) -> u8 { 1 } }\nfn main_() {\n    let r: Result<(), NoDebug> = Ok(());\n    let _ = r.unwrap();\n}\n", Some((6, "`NoDebug` doesn't implement `Debug`")), Some((6, "`NoDebug` doesn't implement `Debug`"))),
+    ]);
+}
+
+#[test]
+fn part147_std_traits_through_qualified_paths_and_default_calls() {
+    // (`<X as Clone>::clone`, `<X as Default>::default`, `<[K; 2] as Default>::default` of the program's types without the
+    // impl: E0277, naming the element of an array; `Default::default()` into such a type E0277, `X::default()` E0599 (for
+    // an enum, the wording of variants), and `W::default()` of a derive whose argument has no Default E0277. As rustc
+    // 1.97; missed before. An enum's derived Default, of its `#[default]` variant, bounds none of its parameters. A derive's
+    // method by its qualified path, `<E as PartialEq>::eq(&a, &b)` or `map(<W<u8> as Clone>::clone)`, is accepted (a false
+    // "cannot find value" before); without the derive it is E0277 in rustc's words, "can't compare" for PartialEq and
+    // PartialOrd, "doesn't implement" for Debug, at the self type (an array's `[`). Past 32, `[T; N]` is no Default
+    // whatever T is. A trait path through a module that is none of std's, core's, a `use`'s or the program's,
+    // `<X as missing::Clone>::clone`, is not std's Clone: rustc's E0433 there, zustc's "cannot find value")
+    part118_cases(&[
+        ("struct X;\nfn main_() {\n    let x = X;\n    let _y = <X as Clone>::clone(&x);\n}\n", Some((4, "the trait bound `X: Clone` is not satisfied")), Some((4, "the trait bound `X: Clone` is not satisfied"))),
+        ("#[derive(Clone)]\nstruct X;\nfn main_() {\n    let _y = <X as Default>::default();\n    let _z = <X as PartialEq>::eq(&X, &X);\n}\n", Some((4, "the trait bound `X: Default` is not satisfied")), Some((4, "the trait bound `X: Default` is not satisfied"))),
+        ("enum K { A }\nfn main_() {\n    let _y = <[K; 2] as Default>::default();\n}\n", Some((3, "the trait bound `K: Default` is not satisfied")), Some((3, "the trait bound `K: Default` is not satisfied"))),
+        ("struct X;\nfn main_() { let _ = <X as Clone>::clone(&X); }\n", Some((2, "the trait bound `X: Clone` is not satisfied")), Some((2, "the trait bound `X: Clone` is not satisfied"))),
+        ("struct X;\nfn main_() { let _ = <X as Default>::default(); }\n", Some((2, "the trait bound `X: Default` is not satisfied")), Some((2, "the trait bound `X: Default` is not satisfied"))),
+        ("struct X;\nfn main_() { let _: X = Default::default(); }\n", Some((2, "the trait bound `X: Default` is not satisfied")), Some((2, "the trait bound `X: Default` is not satisfied"))),
+        ("struct X;\nfn main_() { let _ = X::default(); }\n", Some((2, "no associated function or constant named `default` found for struct `X` in the current scope")), Some((2, "no associated function or constant named `default` found for struct `X` in the current scope"))),
+        ("enum K { A }\n#[derive(Default)]\nstruct W<T> { t: T }\nfn main_() {\n    let _k = K::default();\n    let _w: W<K> = Default::default();\n}\n", Some((5, "no variant, associated function, or constant named `default` found for enum `K` in the current scope")), Some((5, "no variant, associated function, or constant named `default` found for enum `K` in the current scope"))),
+        ("#[derive(Default)]\nstruct W<T> { t: T }\nstruct X;\nfn main_() {\n    let _w: W<X> = W::default();\n}\n", Some((5, "the trait bound `X: Default` is not satisfied")), Some((5, "the trait bound `X: Default` is not satisfied"))),
+        ("#[derive(Clone)]\nstruct X;\nfn main_() {\n    let a = <X as PartialEq>::eq(&X, &X);\n    println!(\"{}\", a);\n}\n", Some((4, "can't compare `X` with `X`")), Some((4, "can't compare `X` with `X`"))),
+        ("struct X;\nfn main_() {\n    let _ = <[X; 2] as PartialOrd>::lt(&[X, X], &[X, X]);\n}\n", Some((3, "can't compare `X` with `X`")), Some((3, "can't compare `X` with `X`"))),
+        ("struct X;\nfn main_() {\n    let _f = <X as std::fmt::Debug>::fmt;\n}\n", Some((3, "`X` doesn't implement `Debug`")), Some((3, "`X` doesn't implement `Debug`"))),
+        ("use std::hash::{Hash, Hasher};\nuse std::fmt;\n#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Debug)]\nenum E { A, B }\n#[derive(PartialEq, PartialOrd, Debug, Clone)]\nstruct W<T>(T);\nstruct Y(E);\nimpl fmt::Display for Y { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { <E as fmt::Debug>::fmt(&self.0, f) } }\nfn h<H: Hasher>(e: &E, s: &mut H) { <E as Hash>::hash(e, s); }\nfn main_() {\n    let a = <E as PartialEq>::eq(&E::A, &E::B);\n    let b = <E as Ord>::max(E::A, E::B);\n    let c = <E as PartialOrd>::partial_cmp(&E::A, &E::B);\n    let d = <W<f64> as PartialOrd>::le(&W(1.0), &W(2.0));\n    let e = <W<u8> as PartialEq>::ne(&W(1), &W(2));\n    let g = <E as Clone>::clone(&E::A);\n    let v = vec![W(1u8), W(2)];\n    let w: Vec<W<u8>> = v.iter().map(<W<u8> as Clone>::clone).collect();\n    let n = v.iter().filter(|x| <W<u8> as PartialEq>::eq(x, &w[0])).count();\n    let mut s = std::collections::hash_map::DefaultHasher::new();\n    h(&E::A, &mut s);\n    let _ = s.finish();\n    println!(\"{} {:?} {:?} {} {} {:?} {} {}\", a, b, c, d, e, g, n, Y(E::B));\n}\n", None, None),
+        ("struct X;\n#[derive(Default)]\nenum O<T> {\n    #[default]\n    N,\n    #[allow(dead_code)]\n    S(T),\n}\n#[derive(Default)]\nenum F {\n    #[default]\n    A,\n    #[allow(dead_code)]\n    B(X),\n}\nfn main_() {\n    let _a = O::<X>::default();\n    let _b: O<X> = Default::default();\n    let o: Option<O<X>> = None;\n    let _c = o.unwrap_or_default();\n    let _d = F::default();\n}\n", None, None),
+        ("#[derive(Default)]\nstruct X;\nfn main_() {\n    let _a = <[X; 33] as Default>::default();\n}\n", Some((4, "the trait bound `[X; 33]: Default` is not satisfied")), Some((4, "the trait bound `[X; 33]: Default` is not satisfied"))),
+        ("fn main_() {\n    let _a = <[u8; 40] as Default>::default();\n}\n", Some((2, "the trait bound `[u8; 40]: Default` is not satisfied")), Some((2, "the trait bound `[u8; 40]: Default` is not satisfied"))),
+        ("#[derive(Clone)]\nstruct X;\nfn main_() {\n    let f = <X as missing::Clone>::clone;\n    let _y = f(&X);\n}\n", Some((4, "cannot find")), Some((4, "cannot find"))),
+        ("#[derive(Clone)]\nstruct X;\nfn main_() {\n    let _y = <X as missing::Clone>::clone(&X);\n}\n", Some((4, "cannot find")), Some((4, "cannot find"))),
+        ("#[derive(Clone)]\nstruct X;\nfn main_() {\n    let _y = <X as clone::Clone>::clone(&X);\n}\n", Some((4, "cannot find")), Some((4, "cannot find"))),
+        ("use std::clone;\nmod m { pub mod n { pub use std::clone::Clone; } }\n#[derive(Clone)]\nstruct X;\nfn main_() {\n    let f = <X as clone::Clone>::clone;\n    let g = <X as ::std::clone::Clone>::clone;\n    let h = <X as core::clone::Clone>::clone;\n    let _a = (f(&X), g(&X), h(&X));\n    let _b = <X as m::n::Clone>::clone(&X);\n    let _c = <X as std::clone::Clone>::clone(&X);\n}\n", None, None),
+        ("#[derive(Default, Debug)]\nstruct X;\nfn main_() {\n    let a = <[X; 32] as Default>::default();\n    let b = <[u8; 0] as Default>::default();\n    println!(\"{:?} {:?}\", a.len(), b);\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part147_ranges_in_derived_comparisons() {
+    // (std's ranges have PartialEq, Eq, Hash, Clone and Debug but no PartialOrd or Ord: a derive of them over a field of a
+    // range is E0277 "can't compare" at the field, RangeFull too, and a range of the derive's parameter (`Range<T>`), as
+    // rustc 1.97. Missed before; the derives ranges have are accepted)
+    part118_cases(&[
+        ("use std::ops::RangeInclusive;\n#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct S {\n    a: u8,\n    r: RangeInclusive<u32>,\n}\n", Some((5, "can't compare `RangeInclusive<u32>` with `RangeInclusive<u32>`")), Some((5, "can't compare `RangeInclusive<u32>` with `RangeInclusive<u32>`"))),
+        ("#[derive(PartialEq, PartialOrd)]\nenum S {\n    A(u8),\n    B(std::ops::RangeFrom<u8>),\n}\n", Some((4, "can't compare `RangeFrom<u8>` with `RangeFrom<u8>`")), Some((4, "can't compare `RangeFrom<u8>` with `RangeFrom<u8>`"))),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct S(std::ops::RangeFull);\n", Some((2, "can't compare `RangeFull` with `RangeFull`")), Some((2, "can't compare `RangeFull` with `RangeFull`"))),
+        ("#[derive(PartialEq, PartialOrd)]\nstruct A { r: std::ops::Range<usize> }\n", Some((2, "can't compare `Range<usize>` with `Range<usize>`")), Some((2, "can't compare `Range<usize>` with `Range<usize>`"))),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct A { r: std::ops::Range<usize> }\n", Some((2, "can't compare `Range<usize>` with `Range<usize>`")), Some((2, "can't compare `Range<usize>` with `Range<usize>`"))),
+        ("#[derive(PartialEq, Eq, Hash, Clone, Debug)]\nstruct S { r: std::ops::Range<u8>, f: std::ops::RangeFull }\n#[derive(Default, Debug)]\nstruct D<T> { t: T }\nfn main_() {\n    let o: Option<D<u8>> = None;\n    let d = o.unwrap_or_default();\n    let a = <[u8; 3] as Default>::default();\n    let s = S { r: 0..2, f: .. };\n    println!(\"{:?} {:?} {:?}\", d, a, s.clone());\n}\n", None, None),
+        ("#[derive(PartialEq, PartialOrd)]\nstruct S<T> {\n    r: std::ops::Range<T>,\n}\n", Some((3, "can't compare `Range<T>` with `Range<T>`")), Some((3, "can't compare `Range<T>` with `Range<T>`"))),
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct S<T> {\n    a: T,\n    r: std::ops::RangeToInclusive<T>,\n}\n", Some((4, "can't compare `RangeToInclusive<T>` with `RangeToInclusive<T>`")), Some((4, "can't compare `RangeToInclusive<T>` with `RangeToInclusive<T>`"))),
+        ("#[derive(PartialEq, Eq, Clone, Debug, Hash, Default)]\nstruct S<T> {\n    r: std::ops::Range<T>,\n}\nfn main_() {\n    let s = S::<u8>::default();\n    println!(\"{:?}\", s.clone() == s);\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part147_copied_and_cloned_of_options_of_type_parameters() {
+    // (`copied` / `cloned` of an `Option<T>` whose T is a parameter, not a reference: E0599 in the generic fn's own check, as
+    // rustc 1.97. Missed before, as the placeholder instance's error was dropped)
+    part118_cases(&[
+        ("fn f<T: Copy>(x: Option<T>) { x.copied(); }\n", Some((1, "no method named `copied` found for enum `Option<T>` in the current scope")), Some((1, "no method named `copied` found for enum `Option<T>` in the current scope"))),
+        ("fn f<T>(x: Option<T>) { x.cloned(); }\n", Some((1, "no method named `cloned` found for enum `Option<T>` in the current scope")), Some((1, "no method named `cloned` found for enum `Option<T>` in the current scope"))),
+    ]);
+}
+
+#[test]
+fn part147_lookups_of_string_keys_written_spaced_or_by_path() {
+    // (a map or set of String keys looked up by a `&str` where the key type is spaced or written by String's path, in a
+    // program that names no conversion: `HashMap< String, i32 >`, `HashMap<std::string::String, i32>`, `BTreeSet <
+    // ::std::string::String >`. Accepted, as rustc 1.97; a false E0308 "expected `&String`, found `&str`" before)
+    part118_cases(&[
+        ("use std::collections::HashMap;\nfn f(m: &HashMap< String, i32 >) -> Option<&i32> {\n    m.get(\"k\")\n}\nfn main_() { let m = HashMap::new(); println!(\"{:?}\", f(&m)); }\n", None, None),
+        ("use std::collections::HashMap;\nfn f(m: &HashMap<std::string::String, i32>) -> bool {\n    m.contains_key(\"k\")\n}\nfn main_() { let m = HashMap::new(); println!(\"{:?}\", f(&m)); }\n", None, None),
+        ("use std::collections::BTreeSet;\nfn main_() {\n    let mut s: BTreeSet < ::std::string::String > = BTreeSet::new();\n    s.insert(\"a\".into());\n    println!(\"{}\", s.contains(\"a\"));\n}\n", None, None),
+    ]);
+}
+
+#[test]
 fn vtable_argument_loans_follow_the_declared_regions() {
     let cases = [
         (r#"
