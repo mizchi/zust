@@ -4440,10 +4440,9 @@ impl<'a> MacroAliases<'a> {
     }
 }
 
-/// Public aliases of this crate's exported macro_rules definitions, including
-/// declarations and use items produced by expanding include! or another macro.
+/// Routes to this crate's exported macro_rules definitions by their original names and re-exports.
 pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &str) -> Vec<(Vec<String>, String)> {
-    if definitions.is_empty() || !source.contains("use") {
+    if definitions.is_empty() {
         return Vec::new();
     }
     let tokens = crate::lexer::tokenize(definitions.as_bytes());
@@ -4454,13 +4453,17 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
         names.push(definitions[tokens[i + 2].1..tokens[i + 2].2].to_string());
         i = close[i + 3] + 1;
     }
+    let mut aliases: Vec<_> = names.iter().map(|name| (vec![name.clone()], name.clone())).collect();
+    if !source.contains("use") {
+        return aliases;
+    }
     let tokens = crate::lexer::tokenize(source.as_bytes());
     let (close, _) = brackets(source.as_bytes(), &tokens);
     let scope = MacroAliases::new(source, &tokens, &close, Some(crate_module), MacroSources::Exported {
         names: &names, dependencies: None, public_only: true, local: None,
     });
     let Some(modules) = scope.module_macros.as_deref() else {
-        return Vec::new();
+        return aliases;
     };
     let mut visible = HashMap::default();
     visible.insert(scope.root, Vec::<String>::new());
@@ -4476,7 +4479,6 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
             visible.insert(start, path);
         }
     }
-    let mut aliases = Vec::new();
     for (&module, exports) in &modules.exports {
         let Some(path) = visible.get(&module) else { continue };
         for (alias, target) in exports {
