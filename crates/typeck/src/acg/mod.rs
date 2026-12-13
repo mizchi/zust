@@ -6039,13 +6039,22 @@ impl Cx<'_> {
                     }
                     let Expr::Path(None, path) = strip_paren(recv) else { return None };
                     let receiver = ident_of(path)?;
-                    let (_, parameter) = self.generic_args.iter().find(|(n, _)| n == receiver)?;
-                    if self.scopes.iter().rposition(|scope| scope.iter().any(|v| v.0 == receiver)) != Some(0) {
-                        return None;
-                    }
-                    let (_, bounds) = self.prog.sigs[self.root as usize].generics.iter().find(|(n, _)| n == parameter)?;
+                    let signature = &self.prog.sigs[self.root as usize];
+                    let parameter = if receiver == "self" && signature.has_self && signature.trait_of.is_some() {
+                        "Self"
+                    } else {
+                        let (_, parameter) = self.generic_args.iter().find(|(n, _)| n == receiver)?;
+                        if self.scopes.iter().rposition(|scope| scope.iter().any(|v| v.0 == receiver)) != Some(0) {
+                            return None;
+                        }
+                        parameter
+                    };
+                    let (_, bounds) = signature.generics.iter().find(|(n, _)| n == parameter)?;
                     let id = self.method_in_bounds(bounds, name)?;
-                    return Some(self.prog.sigs[id as usize].ret).filter(|&ret| ret.is_int());
+                    let result = self.prog.sigs[id as usize].ret;
+                    return (result.is_int()
+                        || matches!(result, Ty::Ref(_, Ty::Slice(_))) && !self.prog.has_param(result))
+                        .then_some(result);
                 };
                 let id = self.prog.self_method(sid, name).or_else(|| self.prog.self_default_method(sid, name))?;
                 let sig = &self.prog.sigs[id as usize];
