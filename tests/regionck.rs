@@ -8598,6 +8598,80 @@ fn part96_self_assoc_types_of_trait_impl_methods() {
 }
 
 #[test]
+fn temporary_iterator_result_keeps_the_items_own_borrows() {
+    let src = include_str!("acg/iterator_temporary_drop_independent_item.rs");
+    errors_at(src, &[], "the iterator drops before the decoder is used again");
+    let while_live = src.replace("*discard += n;", "assert!(self.decoder.done()); *discard += n;");
+    errors_at(&while_live, &[(24, "cannot borrow `self.decoder`")], "the iterator is alive inside the callback");
+    let borrowed_bytes = src.replace("assert!(core.aligned);", "bytes[0] = 40; assert!(core.aligned);");
+    errors_at(&borrowed_bytes, &[(37, "cannot assign to `bytes[..]`")], "the returned packet still borrows the buffer");
+    errors_at(r#"struct Decoder { remaining: usize }
+struct Messages<'a, 'b> { decoder: &'a Decoder, bytes: &'b [u8] }
+impl Decoder {
+    fn messages<'a, 'b>(&'a self, bytes: &'b [u8]) -> Messages<'a, 'b> {
+        Messages { decoder: self, bytes }
+    }
+}
+impl<'a> Iterator for Messages<'a, '_> {
+    type Item = (&'a usize, usize);
+    fn next(&mut self) -> Option<Self::Item> {
+        Some((&self.decoder.remaining, self.bytes.len()))
+    }
+}
+fn main() {
+    let mut decoder = Decoder { remaining: 2 };
+    let bytes = [20u8];
+    let packet = decoder.messages(&bytes).next().unwrap();
+    decoder.remaining = 0;
+    assert_eq!(*packet.0, 2);
+}
+"#, &[(18, "cannot assign to `decoder.remaining`")], "an item actually borrowing the decoder");
+}
+
+#[test]
+fn borrowed_temporary_receiver_cannot_outlive_the_statement() {
+    errors_at(r#"struct Root(u8);
+struct Owner<'a>(&'a mut u8, u8);
+impl Root {
+    fn owner(&mut self) -> Owner<'_> { Owner(&mut self.0, 5) }
+}
+impl Owner<'_> {
+    fn stored(&self) -> Option<&u8> { Some(&self.1) }
+}
+impl Drop for Owner<'_> {
+    fn drop(&mut self) { *self.0 += 1; }
+}
+fn main() {
+    let mut root = Root(0);
+    let stored = root.owner().stored();
+    assert_eq!(*stored.unwrap(), 5);
+}
+"#, &[(14, "temporary value dropped while borrowed")], "the result refers to storage owned by the temporary");
+}
+
+#[test]
+fn nested_associated_result_keeps_projection_order() {
+    errors_at(r#"struct Split<'a, 'b>(&'a u8, &'b u8);
+trait Parts {
+    type Left;
+    type Right;
+    fn parts(&self) -> Option<(Self::Right, Self::Left)>;
+}
+impl<'a, 'b> Parts for Split<'a, 'b> {
+    type Left = &'a u8;
+    type Right = &'b u8;
+    fn parts(&self) -> Option<(Self::Right, Self::Left)> {
+        Some((self.1, self.0))
+    }
+}
+fn projected<'a>(p: Split<'a, 'static>) -> Option<(&'a u8, &'static u8)> {
+    p.parts()
+}
+fn main() {}
+"#, &[(15, "lifetime may not live long enough")], "the two projections borrow different inputs");
+}
+
+#[test]
 fn part96_fn_once_parameters_called_in_a_closure_are_held_by_value() {
     // (`|| Ok(f())` of `f: F` with `F: FnOnce() -> T` takes f by value, so the closure holds it and borrows nothing of
     // the fn's (once_cell's get_or_init, rustc 1.97 accepts it); of `F: Fn() -> T` the closure borrows f, which a

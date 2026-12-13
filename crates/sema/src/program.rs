@@ -5195,7 +5195,7 @@ impl Program {
                 // (a generic associated type, `type Output<O> = O`: its own parameters after the mark, which the
                 // signature's `Self::Output<X>` gives)
                 let mut borrowed_assoc_regions = vec![];
-                let mut result_assoc_regions = None;
+                let mut own_region_codes = vec![];
                 let mut own: Vec<(String, Vec<String>, TySyn)> = match (it.kind, &ss.self_ty) {
                     (crate::lexer::ItemKind::ImplMember(h), Some(self_ty)) => own_assocs
                         .get(&(h as usize))
@@ -5207,8 +5207,8 @@ impl Program {
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
                                 if k == g.len() && let Some(codes) = regions.as_deref() {
-                                    if matches!(&ss.ret, TySyn::Assoc(base, name) if &**base == self_ty && name == n) {
-                                        result_assoc_regions = Some(codes);
+                                    if !codes.contains(&R_UNKNOWN) {
+                                        own_region_codes.push((n.as_str(), codes));
                                     }
                                     for (i, ty) in ss.params.iter().chain([&ss.ret]).enumerate() {
                                         if matches!(ty, TySyn::Ref(_, inner)
@@ -5287,6 +5287,7 @@ impl Program {
                 }
                 let bound_projections = !bound_projection_names.is_empty() && !ss.generics.is_empty()
                     && ss.params.iter().chain([&ss.ret]).chain(&ss.self_ty).any(|ty| has_bound_projection(ty, &bound_projection_names));
+                let written_signature = ss;
                 let ss_own;
                 let ss = if own.is_empty() && !bound_projections {
                     ss
@@ -5482,7 +5483,8 @@ impl Program {
                     ret_from: ss.ret_from,
                     is_unsafe: ss.is_unsafe,
                     is_const: ss.is_const,
-                    regions: p.alias_spliced(&ss).or_else(|| ss.regions.as_deref().cloned()).map(|r| {
+                    regions: (!own_region_codes.is_empty()).then(|| p.signature_regions(written_signature, &own_region_codes)).flatten()
+                        .or_else(|| p.signature_regions(ss, &[])).or_else(|| ss.regions.as_deref().cloned()).map(|r| {
                         let mut r = r;
                         // Keep the reference's own region and use the associated
                         // definition's written regions for its referent.
@@ -5494,11 +5496,10 @@ impl Program {
                                 slots.extend_from_slice(codes);
                             }
                         }
-                        // The impl's value supplies the regions of a bare `Self::Assoc` result.
-                        // It can contain a named lifetime even when the method elides every lifetime.
-                        if let Some(codes) = result_assoc_regions
-                            && let Some(slots) = r.slots.last_mut()
-                            && !codes.contains(&crate::types::R_UNKNOWN)
+                        if let (Some(self_ty), TySyn::Assoc(base, name), Some(slots)) =
+                            (&written_signature.self_ty, &written_signature.ret, r.slots.last_mut())
+                            && &**base == self_ty
+                            && let Some((_, codes)) = own_region_codes.iter().find(|(key, _)| *key == name)
                         {
                             slots.clear();
                             slots.extend_from_slice(codes);
@@ -15506,10 +15507,6 @@ impl Program {
         s
     }
 
-    /// A signature that writes an alias of alias_rcodes without lifetimes (`f: F`, `x: &mut Thing<Sub>`): its region
-    /// codes with the alias's spliced in where the summary has the one mark of a path written without lifetimes
-    /// (R_ELIDED_ADT). A signature with no regions (`fn want_g(f: G)`) gets codes then, elided ones but for the
-    /// alias's. None where no alias of them is written, or where a type the walk does not follow comes first
     /// RSigSyn::ret_proj: the slots of the part of a projection result (its self type, or one of its trait's type
     /// arguments) that its impl's value is: the one impl of the trait whose associated type of the name fits, with the
     /// value one of its type parameters that its self type or a trait argument is as a whole (`type Arg = T;` of `impl<T,
@@ -15586,25 +15583,28 @@ impl Program {
             }
     }
 
-    pub fn alias_spliced(&self, ss: &SigSyn) -> Option<RSigSyn> {
-        if self.alias_rcodes.is_empty() {
+    /// Expand region codes where a signature names an alias or its impl's own associated type.
+    fn signature_regions(&self, ss: &SigSyn, associated: &[(&str, &[u8])]) -> Option<RSigSyn> {
+        if self.alias_rcodes.is_empty() && associated.is_empty() {
             return None;
         }
-        let tys: Vec<&TySyn> = ss.params.iter().chain([&ss.ret]).collect();
-        if !tys.iter().any(|t| self.names_region_alias(t, 0)) {
+        let tys = || ss.params.iter().chain([&ss.ret]);
+        let own = ss.self_ty.as_ref().filter(|_| !associated.is_empty() && tys().any(syn_has_assoc))
+            .map(|ty| (ty, associated));
+        if own.is_none() && !tys().any(|t| self.names_region_alias(t, 0)) {
             return None;
         }
         let tps: Vec<&str> = ss.generics.iter().map(|g| g.0.as_str()).collect();
         let mut r = ss.regions.as_deref().cloned().unwrap_or_default();
-        if ss.regions.is_some() && r.slots.len() != tys.len() {
+        if ss.regions.is_some() && r.slots.len() != ss.params.len() + 1 {
             return None;
         }
-        let mut slots = vec![];
-        for (i, t) in tys.iter().enumerate() {
+        let mut slots = Vec::with_capacity(ss.params.len() + 1);
+        for (i, t) in tys().enumerate() {
             let codes = ss.regions.as_ref().map(|_| r.slots[i].as_slice());
             let mut pos = 0;
             let mut out = vec![];
-            if !self.splice_alias_codes(t, codes, &mut pos, &mut out, &tps, false, 0) || codes.is_some_and(|c| pos != c.len()) {
+            if !self.splice_region_codes(t, codes, &mut pos, &mut out, &tps, own, false, 0) || codes.is_some_and(|c| pos != c.len()) {
                 // (as the summary has them; none (every region elided) for a signature with no regions)
                 match codes {
                     Some(c) => out = c.to_vec(),
@@ -15612,6 +15612,9 @@ impl Program {
                 }
             }
             slots.push(out);
+        }
+        if own.is_some() && slots == r.slots {
+            return None;
         }
         r.slots = slots;
         Some(r)
@@ -15622,6 +15625,11 @@ impl Program {
     /// does not follow t (`Self`, a type it does not know the lifetime parameters of)
     #[allow(clippy::too_many_arguments)]
     pub fn splice_alias_codes(&self, t: &TySyn, codes: Option<&[u8]>, pos: &mut usize, out: &mut Vec<u8>, tps: &[&str], in_fn: bool, depth: u32) -> bool {
+        self.splice_region_codes(t, codes, pos, out, tps, None, in_fn, depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn splice_region_codes(&self, t: &TySyn, codes: Option<&[u8]>, pos: &mut usize, out: &mut Vec<u8>, tps: &[&str], own: Option<(&TySyn, &[(&str, &[u8])])>, in_fn: bool, depth: u32) -> bool {
         if depth > 24 {
             return false;
         }
@@ -15646,10 +15654,10 @@ impl Program {
         let elided = if in_fn { R_BOUND } else { R_ELIDED };
         match t {
             TySyn::Prim(_) | TySyn::Str | TySyn::ConstExpr(_) => true,
-            TySyn::Ref(_, i) => take(pos, out, elided) && self.splice_alias_codes(i, codes, pos, out, tps, in_fn, depth + 1),
-            TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self.splice_alias_codes(i, codes, pos, out, tps, in_fn, depth + 1),
-            TySyn::Tuple(ts) => ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, in_fn, depth + 1)),
-            TySyn::FnPtr(ts, _) => take(pos, out, R_FN) && ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, true, depth + 1)),
+            TySyn::Ref(_, i) => take(pos, out, elided) && self.splice_region_codes(i, codes, pos, out, tps, own, in_fn, depth + 1),
+            TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self.splice_region_codes(i, codes, pos, out, tps, own, in_fn, depth + 1),
+            TySyn::Tuple(ts) => ts.iter().all(|x| self.splice_region_codes(x, codes, pos, out, tps, own, in_fn, depth + 1)),
+            TySyn::FnPtr(ts, _) => take(pos, out, R_FN) && ts.iter().all(|x| self.splice_region_codes(x, codes, pos, out, tps, own, true, depth + 1)),
             TySyn::Named(n) | TySyn::App(n, _) => {
                 let args: &[TySyn] = if let TySyn::App(_, a) = t { a } else { &[] };
                 if args.is_empty() && tps.contains(&n.as_str()) {
@@ -15677,7 +15685,7 @@ impl Program {
                     };
                     for a in args {
                         let mut tmp = vec![];
-                        if !self.splice_alias_codes(a, codes, pos, &mut tmp, tps, in_fn, depth + 1) || tmp.iter().any(|&c| c != R_ELIDED_ADT) {
+                        if !self.splice_region_codes(a, codes, pos, &mut tmp, tps, own, in_fn, depth + 1) || tmp.iter().any(|&c| c != R_ELIDED_ADT) {
                             return false;
                         }
                     }
@@ -15733,7 +15741,7 @@ impl Program {
                         }
                     }
                 }
-                args.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, in_fn, depth + 1))
+                args.iter().all(|x| self.splice_region_codes(x, codes, pos, out, tps, own, in_fn, depth + 1))
             }
             // (a trait object: its code, and the lifetimes its trait's arguments name)
             TySyn::Dyn(_) => {
@@ -15750,8 +15758,23 @@ impl Program {
                 }
                 true
             }
-            // (a projection, `_`: one code, which the check does not follow)
-            TySyn::Assoc(..) | TySyn::Infer => take(pos, out, R_UNKNOWN),
+            // The associated value can supply regions inside a larger type such as Option<Self::Item>.
+            TySyn::Assoc(base, name) => {
+                let Some(replacement) = own.filter(|(self_ty, _)| &**base == *self_ty)
+                    .and_then(|(_, regions)| regions.iter().find(|(key, _)| *key == name).map(|(_, codes)| *codes))
+                else {
+                    return take(pos, out, R_UNKNOWN);
+                };
+                if let Some(codes) = codes {
+                    if !matches!(codes.get(*pos), Some(&R_UNKNOWN | &R_ELIDED_ADT)) {
+                        return false;
+                    }
+                    *pos += 1;
+                }
+                out.extend_from_slice(replacement);
+                true
+            }
+            TySyn::Infer => take(pos, out, R_UNKNOWN),
         }
     }
 
@@ -24617,6 +24640,34 @@ const BUILTIN_SLICE: &[&str] = &[
 #[cfg(test)]
 mod subst_tests {
     use super::*;
+
+    #[test]
+    fn nested_associated_outputs_keep_their_written_regions() {
+        let src = r#"
+            enum Option<T> { None, Some(T) }
+            struct Split<'a, 'b>(&'a u8, &'b u8);
+            trait Parts {
+                type Left;
+                type Right;
+                fn parts(&self) -> Option<(Self::Right, Self::Left)>;
+            }
+            impl<'a, 'b> Parts for Split<'a, 'b> {
+                type Left = &'a u8;
+                type Right = &'b u8;
+                fn parts(&self) -> Option<(Self::Right, Self::Left)> { None }
+            }
+        "#;
+        let items = crate::lexer::split(src).unwrap();
+        let mut sums = Vec::new();
+        for it in &items {
+            let owner = crate::ast_summary::owner_of(it, &sums);
+            sums.push(crate::ast_summary::parse_and_summarize(src, it, owner.as_ref()).unwrap());
+        }
+        let p = Program::build_with(&items, &mut sums, false, items.len()).unwrap();
+        let id = p.index["Split::parts"];
+        let regions = p.sigs[id as usize].regions.as_ref().unwrap();
+        assert_eq!(regions.slots[1], [R_ELIDED_ADT, 1, 0]);
+    }
 
     /// `[u8; N]` substituted with no argument for N keeps its length, as a type parameter with none keeps itself
     /// (block-buffer and the crates that use it panicked here, index out of bounds)
