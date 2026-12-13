@@ -389,6 +389,21 @@ impl<'a, T: ?Sized> Option<&'a T> {
     }
 }
 
+impl<'a, T: ?Sized> Option<&'a mut T> {
+    pub fn as_deref<G>(&self) -> Option<&T> {
+        match self {
+            Some(reference) => Some(&**reference),
+            None => None,
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Option<&mut T> {
+        match self {
+            Some(reference) => Some(&mut **reference),
+            None => None,
+        }
+    }
+}
+
 pub fn __exr_option_as_deref<T: Deref>(option: &Option<T>) -> Option<&T::Target> {
     match option {
         Some(value) => Some(Deref::deref(value)),
