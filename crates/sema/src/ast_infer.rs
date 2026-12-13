@@ -5464,6 +5464,11 @@ impl Inf<'_> {
         }
         let callee = match f {
             Expr::Path(None, p) if ident(p).is_some_and(|id| self.lookup(id).is_some()) => None,
+            // The inherent Box conversion takes precedence over traits with an into_raw method.
+            Expr::Path(None, p)
+                if matches!(p.segs.as_slice(), [.., owner, method] if owner.name == "Box" && method.name == "into_raw")
+                    && args.len() == 1
+                    && !self.prog.struct_index.contains_key("Box") => None,
             Expr::Path(None, p) => self.fn_by(p),
             _ => None,
         };
