@@ -4529,6 +4529,7 @@ run-pass	inference/auto-instantiate.rs
 check-pass	inference/bitwise-integer-inference-68951.rs
 run-pass	inference/bivariant-param.rs
 compile-fail	inference/cannot-infer-closure-circular.rs
+compile-fail	inference/cannot-infer-iterator-sum-return-type.rs
 compile-fail	inference/char-as-str-multi.rs
 compile-fail	inference/char-as-str-single.rs
 check-pass	inference/closure-arg-lifetime-by-ref.rs
@@ -8541,6 +8542,7 @@ compile-fail	span/send-is-not-static-std-sync-2.rs
 compile-fail	span/slice-borrow.rs
 compile-fail	span/suggestion-non-ascii.rs
 compile-fail	span/suggestion-raw-68962.rs
+compile-fail	span/type-annotations-needed-expr.rs
 compile-fail	span/type-binding.rs
 compile-fail	span/typo-suggestion.rs
 run-pass	span/unused-warning-point-at-identifier.rs

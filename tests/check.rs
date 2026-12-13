@@ -7814,8 +7814,9 @@ fn standard_iterator_aggregates_check_the_item_type() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for (source, message) in [
         ("fn main() {\n    let values: &[f64] = &[1.0];\n    let _: Vec<f64> = values.into_iter().collect();\n}", "cannot be built from an iterator over elements of type `&f64`"),
-        ("fn main() {\n    let _: i32 = [()].iter().sum();\n}", "Sum<&()>"),
-        ("fn main() {\n    let _ = [()].iter().product::<i32>();\n}", "Product<&()>"),
+        // (in rustc's words for Sum and Product)
+        ("fn main() {\n    let _: i32 = [()].iter().sum();\n}", "a value of type `i32` cannot be made by summing an iterator over elements of type `&()`"),
+        ("fn main() {\n    let _ = [()].iter().product::<i32>();\n}", "a value of type `i32` cannot be made by multiplying all elements of type `&()` from an iterator"),
     ] {
         let diagnostics = check(source);
         assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{diagnostics:?}");

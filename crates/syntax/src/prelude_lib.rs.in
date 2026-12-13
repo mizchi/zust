@@ -370,11 +370,17 @@ impl<T> Option<Vec<T>> {
     }
 }
 
-// (an `Option<String>`'s: its `&str`)
+// (an `Option<String>`'s: its `&str`, or `&mut str`)
 impl Option<String> {
     pub fn as_deref<G>(&self) -> Option<&str> {
         match self {
             Some(x) => Some(x.as_str()),
+            None => None,
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Option<&mut str> {
+        match self {
+            Some(x) => Some(x.as_mut_str()),
             None => None,
         }
     }
@@ -675,7 +681,7 @@ impl<T> Option<T> {
     }
 }
 
-impl<T> Option<&T> {
+impl<T: Copy> Option<&T> {
     pub fn copied(self) -> Option<T> {
         match self {
             Some(v) => Some(*v),
@@ -685,6 +691,24 @@ impl<T> Option<&T> {
 }
 
 impl<T: Clone> Option<&T> {
+    pub fn cloned(self) -> Option<T> {
+        match self {
+            Some(v) => Some(v.clone()),
+            None => None,
+        }
+    }
+}
+
+impl<T: Copy> Option<&mut T> {
+    pub fn copied(self) -> Option<T> {
+        match self {
+            Some(v) => Some(*v),
+            None => None,
+        }
+    }
+}
+
+impl<T: Clone> Option<&mut T> {
     pub fn cloned(self) -> Option<T> {
         match self {
             Some(v) => Some(v.clone()),
@@ -713,7 +737,7 @@ pub enum Result<T, E> {
     Err(E),
 }
 
-impl<T, E> Result<&T, E> {
+impl<T: Copy, E> Result<&T, E> {
     pub fn copied(self) -> Result<T, E> {
         match self {
             Ok(v) => Ok(*v),
@@ -723,6 +747,24 @@ impl<T, E> Result<&T, E> {
 }
 
 impl<T: Clone, E> Result<&T, E> {
+    pub fn cloned(self) -> Result<T, E> {
+        match self {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T: Copy, E> Result<&mut T, E> {
+    pub fn copied(self) -> Result<T, E> {
+        match self {
+            Ok(v) => Ok(*v),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T: Clone, E> Result<&mut T, E> {
     pub fn cloned(self) -> Result<T, E> {
         match self {
             Ok(v) => Ok(v.clone()),
