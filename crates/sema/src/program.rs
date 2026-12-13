@@ -319,9 +319,13 @@ impl Drop for AliasExpansion {
 }
 
 /// The struct / enum table. Instances such as `Option<i64>` can be added later (also during parallel codegen).
-/// Elements are boxed and never removed or moved, so a reference to an element can be returned from `&self`
+/// Elements are allocated one by one and never removed or moved, so a reference to an element can be returned from
+/// `&self`
 pub struct AdtTable {
-    v: Mutex<Vec<Box<StructDef>>>,
+    /// The elements, owned as the raw pointers Box::into_raw gave (freed in Drop). Every access, the lock-free reads
+    /// of `read` included, goes through these same pointers: no Box is ever mutably borrowed after an address of its
+    /// element is published
+    v: Mutex<Vec<AdtElem>>,
     /// The elements' addresses, for reads without the lock (an index is the hot path: a lock per read was ~2% of a
     /// check). Written under `v`'s lock as elements are pushed
     read: AdtReadTable,
@@ -398,12 +402,33 @@ impl Drop for AdtReadTable {
     }
 }
 
+/// An element of AdtTable: an allocation of Box::into_raw, owned by the table
+struct AdtElem(*mut StructDef);
+
+// SAFETY: AdtElem owns its StructDef as a Box would; StructDef is Send and Sync
+unsafe impl Send for AdtElem {}
+unsafe impl Sync for AdtElem {}
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<StructDef>()
+};
+
+impl Drop for AdtTable {
+    fn drop(&mut self) {
+        for e in self.v.get_mut().unwrap().drain(..) {
+            // SAFETY: allocated by Box::into_raw in push or clone, freed only here
+            drop(unsafe { Box::from_raw(e.0) });
+        }
+    }
+}
+
 impl Clone for AdtTable {
     fn clone(&self) -> Self {
-        let v: Vec<Box<StructDef>> = self.v.lock().unwrap().iter().map(|b| Box::new((**b).clone())).collect();
+        // SAFETY: the elements are live until the table drops (see AdtElem)
+        let v: Vec<AdtElem> = self.v.lock().unwrap().iter().map(|e| AdtElem(Box::into_raw(Box::new(unsafe { &*e.0 }.clone())))).collect();
         let read = AdtReadTable::new();
-        for (i, b) in v.iter().enumerate() {
-            read.set(i, &**b);
+        for (i, e) in v.iter().enumerate() {
+            read.set(i, e.0);
         }
         AdtTable {
             v: Mutex::new(v),
@@ -437,18 +462,23 @@ impl AdtTable {
     }
     fn push(&self, d: StructDef) -> u32 {
         let mut g = self.v.lock().unwrap();
-        g.push(Box::new(d));
+        let p = Box::into_raw(Box::new(d));
+        g.push(AdtElem(p));
         let i = g.len() - 1;
-        self.read.set(i, &*g[i]);
+        self.read.set(i, p);
         i as u32
     }
     fn get_mut(&mut self, i: usize) -> &mut StructDef {
-        &mut self.v.get_mut().unwrap()[i & !(DST_TAG as usize)]
+        let p = self.v.get_mut().unwrap()[i & !(DST_TAG as usize)].0;
+        // SAFETY: a live element (AdtElem); &mut self excludes every other reference into the table
+        unsafe { &mut *p }
     }
     /// Fills in an instance whose id was reserved first (only for ids not yet handed out to anyone)
     fn replace(&self, i: u32, d: StructDef) {
-        let mut g = self.v.lock().unwrap();
-        *g[(i & !DST_TAG) as usize] = d;
+        let g = self.v.lock().unwrap();
+        // SAFETY: a live element (AdtElem), written under the lock; no reference to it is out yet (the id is not)
+        let p = g[(i & !DST_TAG) as usize].0;
+        unsafe { *p = d };
     }
 }
 
@@ -457,8 +487,9 @@ impl std::ops::Index<usize> for AdtTable {
     #[inline]
     fn index(&self, i: usize) -> &StructDef {
         let p = self.read.get(i & !(DST_TAG as usize));
-        // SAFETY: the elements are boxed and never removed (a reallocation of the Vec moves only the Box pointers).
-        // Only get_mut, which takes &mut self (during build), changes an element after it is published
+        // SAFETY: p is the element's own pointer from Box::into_raw (AdtElem), which every access goes through, and the
+        // element lives until the table drops. Only get_mut (&mut self, so no reference from here is alive) and replace
+        // (of an id no one has yet) write an element once it is published
         unsafe { &*p }
     }
 }
