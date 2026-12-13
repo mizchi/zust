@@ -10807,3 +10807,24 @@ fn main() {}
         assert!(diagnostics.iter().any(|d| d.msg.contains(&mismatch)), "{diagnostics:?}");
     }
 }
+
+#[test]
+fn filter_map_next_keeps_capture_loans_in_items() {
+    let source = r#"
+trait Algorithm {}
+struct Sample;
+impl Algorithm for Sample {}
+
+fn invalid(input: &[u8]) -> Option<&dyn Algorithm> {
+    let captured = Sample;
+    input.iter()
+        .filter_map(|data| if *data > 0 { Some(&captured as &dyn Algorithm) } else { None })
+        .next()
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("`captured`") && diagnostics[0].msg.contains("E0373"), "{diagnostics:?}");
+}
