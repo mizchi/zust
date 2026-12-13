@@ -190,6 +190,9 @@ impl<'p> Cx<'p> {
         let s_margs = std::mem::replace(&mut self.margs, margs);
         let s_texts = std::mem::replace(&mut self.texts, texts);
         let s_iret = std::mem::replace(&mut self.inline_ret, Some(cont));
+        // The caller's source expression takes its instantiated call regions after the expansion.
+        let call_regions = self.rg.st.as_deref_mut().and_then(|state| state.last_call.take());
+        let took_regions = self.rg.last_took.take();
         self.inline_depth += 1;
         let r = self.inline_body(f, sig, if sret { &args[1..] } else { args });
         self.inline_depth -= 1;
@@ -238,6 +241,10 @@ impl<'p> Cx<'p> {
         self.margs = s_margs;
         self.texts = s_texts;
         self.inline_ret = s_iret;
+        if let Some(state) = self.rg.st.as_deref_mut() {
+            state.last_call = call_regions;
+        }
+        self.rg.last_took = took_regions;
         r?;
         self.b.switch_to_block(cont);
         Ok(Some(rv))
