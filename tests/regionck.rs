@@ -3,6 +3,34 @@
 use zustc::{Options, Session};
 
 #[test]
+fn closure_drop_follows_captures_instead_of_result_types() {
+    let errors = check(r#"
+use std::sync::Arc;
+type Error = Arc<dyn std::error::Error + Send + Sync>;
+struct Data { items: Vec<u8> }
+fn update(data: &mut Data) -> Result<(), Error> {
+    data.items = data.items.iter().map(|item| Ok::<u8, Error>(*item)).collect::<Result<_, _>>()?;
+    Ok(())
+}
+fn main() {}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let errors = check(r#"
+struct Watch<'a>(&'a mut u8);
+impl Drop for Watch<'_> { fn drop(&mut self) { *self.0 += 1; } }
+fn main() {
+    let mut value = 1;
+    let watch = Watch(&mut value);
+    let _closure = move || { let _ = &watch; };
+    value = 3;
+    assert_eq!(value, 3);
+}
+"#);
+    assert!(errors.iter().any(|(_, message)| message.contains("cannot assign to `value` because it is borrowed")), "{errors:?}");
+}
+
+#[test]
 fn associated_type_alias_keeps_the_future_object_lifetime() {
     let source = r#"
 use std::convert::Infallible;
