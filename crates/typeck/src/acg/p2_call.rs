@@ -4779,7 +4779,7 @@ impl Cx<'_> {
                         };
                         self.prog.match_ty_exact(self_t, rt, &mut vec![None; sig.generics.len()])
                     };
-                    if own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref())
+                    if own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref(), |_| true)
                         .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{name}` (E0034)")))?.is_some()
                     {
                         pick = Some(m);
@@ -6969,7 +6969,7 @@ impl Cx<'_> {
             let by_value_default = own
                 .filter(|&id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..)))))
                 .filter(|_| self.explicit_trait.as_ref().is_none_or(|(m, _)| m != method))
-                .and_then(|_| self.prog.ref_self_default(t, method, None).ok().flatten())
+                .and_then(|_| self.prog.ref_self_default(t, method, None, |_| true).ok().flatten())
                 .filter(|&d| self.prog.sigs[d as usize].has_self && !matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(..))))
                 .filter(|&d| !self.prog.sigs[d as usize].trait_of.as_deref().is_some_and(|tr| self.prog.ref_trait_hidden(tr)));
             if let Some(d) = by_value_default {
@@ -6988,6 +6988,48 @@ impl Cx<'_> {
                 args.extend(margs.iter().cloned());
                 let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
                 return self.expr(&c, expected).map(Some);
+            }
+        }
+        if let Ty::Ref(_, slice @ Ty::Slice(_)) = t
+            && !self.prog.ref_impl_defaults(method).is_empty()
+        {
+            let named = self.explicit_trait.as_ref().filter(|(name, _)| name == method).map(|(_, tr)| tr.as_str());
+            let overridden = self.prog.prim_self_method(t, method).is_some_and(|id| self.self_fits(id, t));
+            if !overridden && (named.is_some() || !self.own_method_at(*slice, t, method)) {
+                let visible = |tr: &str| {
+                    let short = tr.rsplit("__").next();
+                    self.traits_in_scope().is_none_or(|scope| {
+                        scope.iter().any(|name| name == tr)
+                            || !scope.iter().any(|name| name.rsplit("__").next() == short)
+                    })
+                        && !self.prog.ref_trait_hidden(tr)
+                };
+                let default = self.prog.ref_self_default(t, method, named, visible)
+                    .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))?;
+                if let Some(id) = default {
+                    let sig = &self.prog.sigs[id as usize];
+                    let tr = sig.trait_of.as_deref().unwrap();
+                    let count = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
+                    let mut trait_types = vec![None; count];
+                    trait_types[0] = Some(t);
+                    self.trait_args_from_receiver(sig, &mut trait_types);
+                    let Some(types) = trait_types.into_iter().skip(1).map(|ty| ty.map(|ty| self.prog.tn(ty))).collect::<Option<Vec<_>>>() else {
+                        return Ok(None);
+                    };
+                    let tr = if types.is_empty() { tr.to_string() } else { format!("{tr}<{}>", types.join(", ")) };
+                    // The ordinary call path keeps a receiver reborrow alive
+                    // when the default method returns a reference to its Self.
+                    let source = format!("<{} as {tr}>::{method}", self.prog.tn(t));
+                    let Ok(Expr::Path(owner, mut path)) = crate::parse::parse_expr_at(&source, msp.at) else { return Ok(None) };
+                    path.segs.last_mut().unwrap().args = gargs.clone();
+                    let receiver = match sig.params.first() {
+                        Some(Ty::Ref(m, Ty::Param(0))) => Expr::Ref(*m, Box::new(recv.clone())),
+                        _ => recv.clone(),
+                    };
+                    let args = std::iter::once(receiver).chain(margs.iter().cloned()).collect();
+                    let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(owner, path)), args));
+                    return self.expr(call, expected).map(Some);
+                }
             }
         }
         // (impls of traits of one method for `X<T>`, `&X<T>`, `&&X<T>`.. with bounds, `(&&&&&&x).value_parser()` of
@@ -7202,7 +7244,7 @@ impl Cx<'_> {
                     .is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(),
                         Some(Ty::Ref(m, inner)) if Some(*m) == wrap && !matches!(**inner, Ty::Ref(..))));
                 let default = if named.is_some() || !same_receiver {
-                    self.prog.ref_self_default(t, method, named.as_deref())
+                    self.prog.ref_self_default(t, method, named.as_deref(), |_| true)
                         .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))?
                 } else {
                     None

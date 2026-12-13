@@ -16008,7 +16008,7 @@ impl Program {
     /// The default method m of a trait implemented for the reference type t itself and not for what it refers to,
     /// which the impl leaves out: `collect_seq` of serde's Serializer for a `&mut Ser<W>` (`impl<W: io::Write>
     /// Serializer for &mut Ser<W>`). Of the trait `named`, when the call names one
-    pub fn ref_self_default(&self, t: Ty, m: &str, named: Option<&str>) -> Result<Option<u32>, ()> {
+    pub fn ref_self_default(&self, t: Ty, m: &str, named: Option<&str>, visible: impl Fn(&str) -> bool) -> Result<Option<u32>, ()> {
         if !matches!(t, Ty::Ref(..)) || (self.ref_impls.is_empty() && self.ref_impl_pats.is_empty()) {
             return Ok(None);
         }
@@ -16016,7 +16016,7 @@ impl Program {
         let by_pat = self.ref_impl_pats.iter().filter(|p| matches!(p.0, Ty::Ref(..))).map(|p| &p.1);
         let candidates = exact
             .chain(by_pat)
-            .filter(|tr| named.is_none_or(|n| n == tr.as_str()))
+            .filter(|tr| named.map_or_else(|| visible(tr), |n| n == tr.as_str()))
             .filter_map(|tr| {
                 let d = self.traits.get(tr)?.iter().copied().find(|&d| {
                     let sg = &self.sigs[d as usize];
@@ -19855,7 +19855,10 @@ impl Program {
     fn build_ref_impl_defaults(&self) -> FxMap<String, Vec<(Ty, String)>> {
         {
             let mut map: FxMap<String, Vec<(Ty, String)>> = FxMap::default();
-            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)) {
+            let slice_patterns = self.ref_impl_pats.iter().filter_map(|(receiver, tr, _, _)| {
+                matches!(receiver, Ty::Ref(_, Ty::Slice(_))).then_some((receiver, tr))
+            });
+            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)).chain(slice_patterns) {
                 if !self.user_traits.contains(tr) {
                     continue;
                 }
