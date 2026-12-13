@@ -249,3 +249,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-12 | [Trait checking, part 141: values coerced to trait objects, trait objects of the callee's type parameters, and defaults and const arguments of traits](2026-12-12-06-trait-check-141.md) |
 | 2026-12-12 | [Trait checking, part 142: upcasts to supertraits with type arguments, supertraits named twice, upcasts that drop the principal trait, and `Any` as a supertrait](2026-12-12-07-trait-check-142.md) |
 | 2026-12-12 | [Trait checking, part 143: std's comparison traits as supertraits with another right-hand side, and the arguments of supertraits at impls](2026-12-12-08-trait-check-143.md) |
+| 2026-12-13 | [Trait checking, part 144: objects of std's comparison traits, items two traits give, primitives' comparison supertraits, and the signatures of operator impls](2026-12-13-01-trait-check-144.md) |

@@ -16,12 +16,20 @@ impl Program {
             let impl_opaques = implementation.map_or(0, |sig| sig.argument_opaques as usize);
             // Hash's prelude declaration preserves the named generic parameter of the Rust method.
             let hash_opaque = !user_trait && (tr, name) == ("Hash", "hash") && impl_opaques != 0;
-            if !user_trait && !hash_opaque && !matches!((tr, name), ("From", "from") | ("Iterator", "next")) {
+            // (an impl for a reference names its methods `__ref_m`)
+            let operator = !user_trait && operator_method(tr).is_some_and(|m| name.trim_start_matches("__ref_") == m);
+            if !user_trait && !hash_opaque && !operator && !matches!((tr, name), ("From", "from") | ("Iterator", "next")) {
                 continue;
             }
             let implementation_header = &sums[header as usize];
             let impl_params = &implementation_header.impl_generics;
             let line = items[ii].line;
+            if operator {
+                if let Some(part) = self.operator_signature_mismatch(method, implementation_header, tr) {
+                    return Err(signature_error(line, part, name.trim_start_matches("__ref_"), tr));
+                }
+                continue;
+            }
             if !user_trait && !hash_opaque {
                 if !method.has_body || method.generics.len() != impl_params.len() { continue; }
                 let (Some(self_ty), [parameter]) = (method.self_ty, method.params.as_slice()) else { continue };
@@ -190,6 +198,57 @@ impl Program {
         Ok(())
     }
 
+    /// The part of an impl's method of std's operator traits that is not the trait's, as rustc's E0053 points at it.
+    /// Of an impl without parameters: `fn mul(self, rhs: Rhs) -> Self::Output` (Rhs is Self when the impl writes no
+    /// argument), `fn neg(self) -> Self::Output` and `fn mul_assign(&mut self, rhs: Rhs)`
+    fn operator_signature_mismatch(&self, method: &FnSig, header: &Summary, tr: &str) -> Option<&'static str> {
+        if !method.has_body || !method.has_self || !header.impl_generics.is_empty() || !method.generics.is_empty() {
+            return None;
+        }
+        let self_ty = method.self_ty?;
+        let differs = |a, b| self.signature_type_differs(a, b, &[], 0);
+        let rhs = match header.impl_trait_args.as_slice() {
+            [] => self_ty,
+            [arg] => self.resolve_g(arg, &[]).ok()?,
+            _ => return None,
+        };
+        // (an impl of no local type is E0117, which rustc gives instead: a type of the program itself, through
+        // references and boxes, as Self or as the argument)
+        fn local(p: &Program, t: Ty) -> bool {
+            match t {
+                Ty::Ref(_, t) | Ty::Box(t) => local(p, *t),
+                Ty::Struct(sid) => p.struct_item.get(p.base_of(sid) as usize).is_some_and(|&i| i < p.std_items_from),
+                _ => false,
+            }
+        }
+        if !local(self, self_ty) && !local(self, rhs) {
+            return None;
+        }
+        let unary = matches!(tr, "Neg" | "Not");
+        match (method.params.as_slice(), tr.ends_with("Assign")) {
+            ([receiver, ..], false) if differs(self_ty, *receiver) => return Some("self"),
+            ([Ty::Ref(true, receiver), ..], true) if !differs(self_ty, **receiver) => {}
+            ([_, ..], true) => return Some("self"),
+            _ => {}
+        }
+        match method.params.as_slice() {
+            [_] if unary => {}
+            [_, given] if !unary => {
+                if differs(rhs, *given) { return Some("p1"); }
+            }
+            _ => return None,
+        }
+        if tr.ends_with("Assign") {
+            return (method.ret != Ty::Unit && differs(Ty::Unit, method.ret)).then_some("r");
+        }
+        // (the impl's `type Output`, of its own arguments)
+        let output = self.assocs.iter().find(|a| {
+            a.name == "Output" && a.ngen == 0 && a.self_ty == self_ty && a.trait_name == tr
+                && a.trait_args.as_deref().is_some_and(|args| if unary || args.is_empty() { args.is_empty() && rhs == self_ty } else { args == [rhs] })
+        })?;
+        differs(output.value, method.ret).then_some("r")
+    }
+
     fn signature_type_differs(&self, a: Ty, b: Ty, generics: &[(String, Vec<String>)], depth: u32) -> bool {
         if a == b || depth > 16 { return false; }
         let differs = |a, b| self.signature_type_differs(a, b, generics, depth + 1);
@@ -234,6 +293,19 @@ pub(super) fn method_arity_mismatch(line: Option<usize>, tr: &str, method: &str,
     (expected != actual).then(|| {
         let count = if actual == 1 { "parameter" } else { "parameters" };
         format!("{}method `{method}` has {actual} {count} but the declaration in trait `{tr}::{method}` has {expected} (E0050)", position("parameters"))
+    })
+}
+
+/// The method of one of std's operator traits
+fn operator_method(tr: &str) -> Option<&'static str> {
+    Some(match tr {
+        "Add" => "add", "Sub" => "sub", "Mul" => "mul", "Div" => "div", "Rem" => "rem",
+        "BitAnd" => "bitand", "BitOr" => "bitor", "BitXor" => "bitxor", "Shl" => "shl", "Shr" => "shr",
+        "Neg" => "neg", "Not" => "not",
+        "AddAssign" => "add_assign", "SubAssign" => "sub_assign", "MulAssign" => "mul_assign", "DivAssign" => "div_assign",
+        "RemAssign" => "rem_assign", "BitAndAssign" => "bitand_assign", "BitOrAssign" => "bitor_assign",
+        "BitXorAssign" => "bitxor_assign", "ShlAssign" => "shl_assign", "ShrAssign" => "shr_assign",
+        _ => return None,
     })
 }
 

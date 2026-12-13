@@ -3221,6 +3221,7 @@ impl Session {
         }
         // (one look at the program's own text for `dyn`, for this and E0038's check)
         let has_dyn = items[..user].last().is_some_and(|l| src[..l.end.min(src.len())].contains("dyn"));
+        prog.has_dyn = has_dyn;
         if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user])).flatten() {
             return Err(e);
         }
@@ -3687,6 +3688,11 @@ impl Session {
                 .collect();
         }
         resolve_opaque(&mut prog, &src, &items)?;
+        // (a const initializer that reads a const two traits give a type, by a path naming neither (E0034): where the
+        // program has modules, one of the traits may be out of scope)
+        if !prog.has_mods && let Some(err) = prog.ambiguous_const_initializer(&items, &sums, user) {
+            return Err(err);
+        }
         // (the words of the program's `use` declarations, fn bodies' too: from the lexer's identifier tokens, the
         // `use` keyword's to its `;`)
         // (one search of the source first: most programs have no `use`)
@@ -4309,6 +4315,34 @@ impl Session {
                             Ty::Struct(sid) => prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&si| (si as usize) < user),
                             _ => false,
                         };
+                        // (a primitive's comparison supertrait, `impl Foo for u8` with `trait Foo: PartialEq<i32>`: std
+                        // compares a number, bool or char only with its own type, and the program's impls take a type
+                        // of the program's (`impl PartialEq<Foo> for u8`))
+                        if !own && matches!(sup.as_str(), "PartialEq" | "PartialOrd") && (t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)) {
+                            let n = crate::traits::display_ty(&prog, t);
+                            for (args, _) in with_args.iter().filter(|a| !a.1 && a.0 != "Self" && a.0 != n) {
+                                const PRIMS: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char"];
+                                // (the program's type of the name, one that shadows std's too (`struct String;`, which the
+                                // frontend renames `__u_String`): its impls are compared by the type, not by its name)
+                                let user_struct = [args.clone(), format!("__u_{args}")].iter().find_map(|n| prog.struct_index.get(n.as_str()).copied())
+                                    .filter(|&sid| prog.struct_item.get(sid as usize).is_some_and(|&si| (si as usize) < user));
+                                let other = if let Some(want) = user_struct {
+                                    sums.iter().take(user.min(items.len())).any(|ism| {
+                                        ism.impl_generics.is_empty()
+                                            && ism.impl_trait.as_deref().is_some_and(|x| x.split('<').next().unwrap_or(x).trim() == sup)
+                                            && ism.impl_self_ty.as_ref().is_some_and(|ist| prog.resolve_g(ist, &[]).ok() == Some(t))
+                                            && ism.impl_trait_args.first().and_then(|a| prog.resolve_g(a, &[]).ok()).is_some_and(|a| matches!(a, Ty::Struct(s) if prog.base_of(s) == prog.base_of(want)))
+                                    })
+                                } else if PRIMS.contains(&args.as_str()) || matches!(args.as_str(), "str" | "String") {
+                                    false
+                                } else {
+                                    continue;
+                                };
+                                if !other {
+                                    return Err(format!("{}:1: {} (E0277)", items[ii].line, crate::traits::not_held(&n, &format!("{sup}<{args}>"))));
+                                }
+                            }
+                        }
                         for (args, generic) in with_args.iter().filter(|a| own && a.0 != "Self") {
                             let goal = format!("{sup}<{args}>");
                             let mut full = if *generic { crate::traits::Ans::Overflow } else { prog.tdb.holds_rigid(&prog, t, &goal) };
@@ -24905,6 +24939,12 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             Ty::Fn(f) => {
                 for &p in f.params.iter().chain([&f.ret]) {
                     needs(prog, sums, user, p, out, depth + 1);
+                }
+            }
+            // (a trait object's arguments, `dyn Object<MustBeCopy<T>>`: each is a type that must be well-formed)
+            Ty::Dyn(s) if s.contains('<') || s.contains('(') => {
+                for a in prog.dyn_arg_types(s) {
+                    needs(prog, sums, user, a, out, depth + 1);
                 }
             }
             _ => {}

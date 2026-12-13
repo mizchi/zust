@@ -148,6 +148,7 @@ run-pass	associated-consts/assoc-const-in-array-size.rs
 run-pass	associated-consts/assoc-const-in-static-array-size.rs
 check-pass	associated-consts/assoc-const-through-assoc-type-path.rs
 run-pass	associated-consts/associated-const-access.rs
+compile-fail	associated-consts/associated-const-ambiguity-report.rs
 compile-fail	associated-consts/associated-const-array-len.rs
 run-pass	associated-consts/associated-const-const-eval.rs
 compile-fail	associated-consts/associated-const-dead-code.rs
@@ -9694,6 +9695,7 @@ check-pass	traits/wf-object/reverse-order.rs
 check-pass	traits/where-clause-on-self-assoc-type.rs
 run-pass	traits/where-clause-vs-impl.rs
 run-pass	traits/with-bounds-default.rs
+compile-fail	traits/wrong-mul-method-signature.rs
 compile-fail	transmutability/malformed-program-gracefulness/feature-missing.rs
 compile-fail	transmutability/transmute-between-associated-types-with-lifetimers-21174.rs
 check-pass	transmutability/transmute-copy-associated-type.rs
@@ -10347,6 +10349,7 @@ compile-fail	wf/wf-in-fn-type-static.rs
 compile-fail	wf/wf-in-fn-where-clause.rs
 compile-fail	wf/wf-in-foreign-fn-decls-issue-80468.rs
 compile-fail	wf/wf-in-obj-type-static.rs
+compile-fail	wf/wf-in-obj-type-trait.rs
 compile-fail	wf/wf-packed-on-proj-of-type-as-unimpl-trait.rs
 compile-fail	wf/wf-static-method.rs
 compile-fail	wf/wf-trait-default-fn-arg.rs

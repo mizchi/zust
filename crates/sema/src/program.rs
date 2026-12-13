@@ -1046,6 +1046,9 @@ pub struct Program {
     /// the program's source declares modules (`mod m { .. }`), whose scopes are flattened away: a name's item may then
     /// be out of scope where the name is written
     pub has_mods: bool,
+    /// the program's own text writes `dyn` (session's one look): what reads a trait object's type in the program's
+    /// code alone may skip it otherwise
+    pub has_dyn: bool,
     /// The program's inline modules and the fields of its structs and unions it may not see everywhere, for E0616
     /// (set by the driver where it reads the modules)
     pub field_priv: Option<Box<FieldPriv>>,
@@ -1067,6 +1070,10 @@ pub struct Program {
     pub multi_blanket_methods: FxSet<String>,
     /// of those, the types (a struct's base, a primitive) two of the traits that declare the name are implemented for
     pub ambiguous_methods: FxMap<String, Vec<Ty>>,
+    /// the consts two impls of two of the program's traits give one type, with no inherent one of the name (`S::ID`
+    /// with `impl Foo for S { const ID }` and `impl Bar for S { const ID }`): a path to one that names no trait,
+    /// `S::ID` or `<S>::ID`, is E0034. By the name the first one's const goes by
+    pub ambiguous_consts: FxSet<String>,
     /// the program's traits with a blanket impl without bounds (`impl<T> A for T {}`): every type implements them
     pub unbounded_blankets: FxSet<String>,
     /// the names the program's `use` declarations write (fn bodies' too): a value of one is imported, not undeclared,
@@ -3531,6 +3538,7 @@ impl Program {
             tail_syn: FxMap::default(),
             nongeneric_struct_ids: Vec::new(),
             has_mods: false,
+            has_dyn: false,
             field_priv: None,
             tuple_field_priv: None,
             tuple_field_item_lines: Vec::new(),
@@ -3539,6 +3547,7 @@ impl Program {
             scalar_extension_methods: FxMap::default(),
             multi_blanket_methods: FxSet::default(),
             ambiguous_methods: FxMap::default(),
+            ambiguous_consts: FxSet::default(),
             unbounded_blankets: FxSet::default(),
             use_names: FxSet::default(),
             std_fn_imports: vec![],
@@ -3948,12 +3957,27 @@ impl Program {
                                 return Err(format!("{}:1: duplicate definition of `{n}`", items[ii].line));
                             }
                         }
-                        (Some(tr), _) => {
+                        (Some(tr), other) => {
+                            // (two traits' for one self type as written (`impl A for S<u8>` and `impl B for S<u16>` are
+                            // told apart by `S::<u8>::ID`); a primitive's own const goes first (`u8::MAX`))
+                            let same_self = header(ii).zip(header(pk)).is_some_and(|(a, b)| sums[a as usize].impl_self_ty == sums[b as usize].impl_self_ty);
+                            let prim_own = n.rsplit_once("::").and_then(|(b, l)| Ty::prim(b).map(|t| prim_assoc_const(t, l).is_some())).unwrap_or(false);
+                            if other.is_some() && !n.contains(" as ") && same_self && !prim_own {
+                                p.ambiguous_consts.insert(n.clone());
+                                // (and for the self type as written, which a path with type arguments must name: `S::<u8>::ID`
+                                // is ambiguous, `S::<u16>::ID` of a third trait's `impl C for S<u16>` is not)
+                                if let Some(st) = header(ii).and_then(|h| sums[h as usize].impl_self_ty.as_ref()) {
+                                    p.ambiguous_consts.insert(ambiguous_const_key(&n, st));
+                                }
+                            }
                             let (base, last) = n.rsplit_once("::").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
                             n = format!("{base} as {tr}::{last}");
                         }
                         (None, Some(tr)) => {
                             // (the trait impl's came first: it moves to its qualified name)
+                            p.ambiguous_consts.remove(&n);
+                            let keyed = format!("{n}#");
+                            p.ambiguous_consts.retain(|k| !k.starts_with(&keyed));
                             let (base, last) = n.rsplit_once("::").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
                             let q = format!("{base} as {tr}::{last}");
                             p.const_index.remove(&n);
@@ -18535,6 +18559,30 @@ impl Program {
             .is_some_and(|(_, parts)| parts.iter().any(|(name, t)| name.is_none() && self.has_param(*t)))
     }
 
+    /// The first of the program's const initializers that reads a const two of the program's traits give its type, by
+    /// a path that names neither trait (`const X: i32 = <i32>::ID;`): rustc's E0034 at the const, used or not. Session
+    /// asks it of a program without modules, where both traits are in scope
+    pub fn ambiguous_const_initializer(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> Option<String> {
+        if self.ambiguous_consts.is_empty() {
+            return None;
+        }
+        let c = self.consts.iter().filter(|c| (c.item as usize) < user).find(|c| {
+            // (the type parameters of the const's impl: `S::ID` of `impl<S: A> Holder<S>` is the bound's)
+            let generics: &[(String, Vec<String>)] = match items[c.item as usize].kind {
+                crate::lexer::ItemKind::ImplMember(h) => sums.get(h as usize).map_or(&[], |sm| sm.impl_generics.as_slice()),
+                _ => &[],
+            };
+            crate::parse::parse_expr(&c.expr).is_ok_and(|e| names_ambiguous_const(&e, &self.ambiguous_consts, &|n| generics.iter().any(|g| g.0 == n)))
+        })?;
+        Some(format!("{}:1: multiple applicable items in scope (E0034)", items[c.item as usize].line))
+    }
+
+    /// The types a trait object's text gives its trait, positional and bound alike (`MustBeCopy<T>` of `dyn
+    /// Object<MustBeCopy<T>>`, `u8` of `dyn Iterator<Item = u8>`); none where the text does not read
+    pub fn dyn_arg_types(&self, s: &str) -> Vec<Ty> {
+        self.dyn_parts(crate::types::dyn_autos(s).0).map(|(_, parts)| parts.into_iter().map(|(_, t)| t).collect()).unwrap_or_default()
+    }
+
     fn dyn_parts(&self, s: &str) -> Option<(String, Vec<(Option<String>, Ty)>)> {
         use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
         let f = crate::parse::parse_file(&format!("type __B = dyn {s};")).ok()?;
@@ -20777,6 +20825,45 @@ fn impl_unification_generics(summary: &Summary) -> Vec<String> {
     summary.impl_generics.iter().map(|(name, _)| {
         if summary.adt_unsized.contains(name) { format!("?{name}") } else { name.clone() }
     }).collect()
+}
+
+/// Whether an expression reads a const two of the program's traits give its type by a path that names neither trait:
+/// `<i32>::ID` or `S::ID` (not `Self::ID`, whose impl chooses)
+/// The key of ambiguous_consts for a const n of the impls for the self type st as written
+fn ambiguous_const_key(n: &str, st: &TySyn) -> String {
+    format!("{n}#{st:?}")
+}
+
+pub fn names_ambiguous_const(e: &crate::parse::Expr, ambiguous: &FxSet<String>, param: &dyn Fn(&str) -> bool) -> bool {
+    use crate::parse::{Expr, Path, Ty as PTy};
+    // (the owner as written, not a type parameter in scope: `S::ID` of a `fn g<S: Foo>` is its bound's. With type
+    // arguments, the self type they name: `S::<u16>::ID` is not ambiguous for two traits' impls for `S<u8>`)
+    let keyed = |n: String, owner: &PTy| match crate::ast_types::tysyn(owner, None) {
+        Ok(st) => ambiguous_const_key(&n, &st),
+        Err(_) => String::new(),
+    };
+    let name = match e {
+        Expr::Path(Some(q), p) if p.segs.len() == 1 => match &**q {
+            PTy::Path(None, qp) if qp.segs.len() != 1 || !param(&qp.segs[0].name) => qp.segs.last().map(|s| {
+                let n = format!("{}::{}", s.name, p.segs[0].name);
+                if s.args.is_empty() { n } else { keyed(n, q) }
+            }),
+            _ => None,
+        },
+        Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name != "Self" && !param(&p.segs[0].name) => {
+            let n = format!("{}::{}", p.segs[0].name, p.segs[1].name);
+            Some(if p.segs[0].args.is_empty() { n } else {
+                keyed(n, &PTy::Path(None, Path { call_origin: None, global: false, segs: vec![p.segs[0].clone()], pos: p.pos }))
+            })
+        }
+        _ => None,
+    };
+    if name.is_some_and(|n| ambiguous.contains(&n)) {
+        return true;
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |c| found = found || names_ambiguous_const(c, ambiguous, param));
+    found
 }
 
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify

@@ -1077,6 +1077,15 @@ impl Cx<'_> {
 impl Cx<'_> {
     /// A const embeds the expression itself
     pub(crate) fn const_value(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
+        // (a const two of the program's traits give the type, by a path that names neither: `<i32>::ID`, `S::ID`. The
+        // path as written: `T::ID` of a parameter T is its bound's, whatever type T is, also a T named as a type of the
+        // program's is (`fn g<S: Foo>() -> i32 { S::ID }`))
+        if !self.prog.ambiguous_consts.is_empty() && self.user_code && !self.prog.has_mods
+            && let Expr::Path(_, path) = p
+            && crate::program::names_ambiguous_const(p, &self.prog.ambiguous_consts, &|n| self.env.params.iter().any(|(name, _)| name == n))
+        {
+            return err(path.pos, "multiple applicable items in scope (E0034)");
+        }
         let saved = std::mem::replace(&mut self.const_initializer, true);
         let r = self.const_value_in(p, ci, hint);
         self.const_initializer = saved;
