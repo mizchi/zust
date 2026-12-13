@@ -11,6 +11,24 @@ fn tf_of(tf: &[GArg]) -> Option<&[GArg]> {
 }
 
 impl Cx<'_> {
+    pub(crate) fn scalar_to_bytes(&mut self, value: Value, ty: Ty, big_endian: bool) -> V {
+        let len = ty.bits() / 8;
+        let bits = if ty.is_float() {
+            let int = if ty == Ty::F32 { types::I32 } else { types::I64 };
+            self.b.ins().bitcast(int, MemFlagsData::new(), value)
+        } else {
+            value
+        };
+        // Native stores use little-endian byte order on the supported targets.
+        let bits = if big_endian && len > 1 { self.b.ins().bswap(bits) } else { bits };
+        let array = Ty::Array(intern(Ty::U8), len);
+        let out = self.temp(array);
+        let mut flags = MemFlagsData::new();
+        flags.set_notrap();
+        self.b.ins().store(flags, bits, out, 0);
+        (Some(out), array)
+    }
+
     /// Whether type t is an iterator (a struct with next)
     pub(crate) fn is_iterator_ty(&self, t: Ty) -> bool {
         match t {
@@ -1499,19 +1517,7 @@ impl Cx<'_> {
                 let it = if f32 { types::I32 } else { types::I64 };
                 (Some(self.b.ins().bitcast(it, MemFlagsData::new(), a)), if f32 { Ty::U32 } else { Ty::U64 })
             }
-            // (the bits' bytes, as the integer's: x86-64 is little-endian, be reverses them first)
-            "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => {
-                let it = if f32 { types::I32 } else { types::I64 };
-                let bits = self.b.ins().bitcast(it, MemFlagsData::new(), a);
-                let n = if f32 { 4 } else { 8 };
-                let at = Ty::Array(intern(Ty::U8), n);
-                let out = self.temp(at);
-                let v = if name == "to_be_bytes" { self.b.ins().bswap(bits) } else { bits };
-                let mut fl = MemFlagsData::new();
-                fl.set_notrap();
-                self.b.ins().store(fl, v, out, 0);
-                (Some(out), at)
-            }
+            "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => self.scalar_to_bytes(a, t, name == "to_be_bytes"),
             // (std's: r = a % b, r + |b| when r < 0; the quotient is trunc(a / b), one less (b > 0) or more when r < 0)
             "rem_euclid" | "div_euclid" => {
                 let b = arg(self, 0, t)?;
