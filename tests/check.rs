@@ -1116,6 +1116,78 @@ fn main() {
 }
 
 #[test]
+fn trait_arguments_infer_the_receiver_seen_by_a_closure() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+trait Pointer {
+    type Target;
+    fn as_const_ptr(&self) -> *const Self::Target;
+}
+trait IntoPointer<P> { fn into_pointer(self) -> Option<P>; }
+impl<T> IntoPointer<*mut T> for *mut T {
+    fn into_pointer(self) -> Option<*mut T> { if self.is_null() { None } else { Some(self) } }
+}
+struct Whole { part: i32 }
+impl Pointer for *mut Whole {
+    type Target = Whole;
+    fn as_const_ptr(&self) -> *const Whole { *self }
+}
+type Owner<T> = ManagedPointer<*mut T>;
+struct ManagedPointer<P: Pointer>(P);
+struct View<'a, T>(*const T, std::marker::PhantomData<&'a T>);
+impl<P: Pointer> ManagedPointer<P> {
+    fn new<V: IntoPointer<P>>(value: V) -> Result<Self, ()> { value.into_pointer().map(Self).ok_or(()) }
+    fn as_const_ptr(&self) -> *const P::Target { self.0.as_const_ptr() }
+    fn project<'a, C>(&'a self, f: unsafe fn(&'a Self) -> *const C) -> Result<View<'a, C>, ()> {
+        let ptr = unsafe { f(self) };
+        if ptr.is_null() { return Err(()); }
+        Ok(View(ptr, std::marker::PhantomData))
+    }
+}
+unsafe extern "C" fn part(ptr: *const Whole) -> *const i32 { unsafe { &(*ptr).part } }
+fn sample() -> Result<(), ()> {
+    let mut val = Whole { part: 7 };
+    let owner = Owner::new(&mut val as *mut Whole)?;
+    let field = owner.project(unsafe { |owner| part(owner.as_const_ptr()) })?;
+    assert_eq!(unsafe { *field.0 }, 7);
+    Ok(())
+}
+fn main() { sample().unwrap(); }
+    "#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let forwarding = r#"
+struct Forward<T>(T);
+impl<T, P> IntoPointer<P> for Forward<T> where T: IntoPointer<P> {
+    fn into_pointer(self) -> Option<P> { self.0.into_pointer() }
+}
+    "#;
+    let forwarded = format!("{forwarding}{}", source.replace(
+        "Owner::new(&mut val as *mut Whole)", "Owner::new(Forward(&mut val as *mut Whole))",
+    ));
+    let diagnostics = check(&forwarded);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let alternative = r#"
+struct Other;
+impl Pointer for *mut Other {
+    type Target = Other;
+    fn as_const_ptr(&self) -> *const Other { *self }
+}
+impl IntoPointer<*mut Other> for *mut Whole {
+    fn into_pointer(self) -> Option<*mut Other> { None }
+}
+    "#;
+    let ambiguous = format!("{alternative}{source}");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `P`")), "{diagnostics:?}");
+    let explicit = ambiguous.replace("Owner::new", "Owner::<Whole>::new");
+    let diagnostics = check(&explicit);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn trait_argument_inference_preserves_omitted_defaults() {
     let source = r#"
 use std::mem::MaybeUninit;
