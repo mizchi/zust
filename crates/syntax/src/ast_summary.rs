@@ -5217,7 +5217,6 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
         }
     }
     let mut value = if let Some(trait_name) = ow.impl_trait.as_deref()
-        && !ow.trait_args.is_empty()
         && names_self(t, 0)
     {
         crate::ast_types::impl_assoc_value(t, ow, trait_name)?

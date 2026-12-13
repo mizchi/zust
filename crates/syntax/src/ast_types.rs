@@ -489,16 +489,58 @@ pub const TARGS_PREFIX: &str = "#targs:";
 /// Its candidate trait and arguments use the same tuple as a qualified projection.
 pub const IMPL_ASSOC_PREFIX: &str = "#impl-assoc:";
 
+/// A projection inside the textual representation of a trait object in an impl's associated value.
+pub const IMPL_OBJECT_ASSOC: &str = "__exr_impl_object_assoc_";
+
+fn impl_object_projections(bounds: &str) -> Option<String> {
+    use crate::parse::{TokKind, tokenize};
+    if !bounds.contains("Self") || !bounds.contains("::") {
+        return None;
+    }
+    let tokens = tokenize(bounds).ok()?;
+    let mut result = String::new();
+    let mut last = 0;
+    let mut const_depth = 0;
+    for (i, span) in tokens.windows(4).enumerate() {
+        let [base, first, second, member] = span else { return None };
+        match base.text.as_str() {
+            "{" => const_depth += 1,
+            "}" => const_depth -= 1,
+            _ => {}
+        }
+        if const_depth != 0 || base.text != "Self" || first.text != ":" || !first.joint || second.text != ":"
+            || member.kind != TokKind::Ident || member.is_raw()
+            || tokens.get(i + 4).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
+        {
+            continue;
+        }
+        let start = base.lo as usize;
+        result.push_str(&bounds[last..start]);
+        result.push_str(IMPL_OBJECT_ASSOC);
+        result.push_str(&member.text);
+        last = member.lo as usize + member.text.len();
+    }
+    if last == 0 {
+        return None;
+    }
+    result.push_str(&bounds[last..]);
+    Some(result)
+}
+
 pub fn impl_assoc_value(t: &PTy, owner: &crate::types::Owner, trait_name: &str) -> R<TySyn> {
     fn bind(ty: &mut TySyn, owner: &crate::types::Owner, trait_name: &str) {
         match ty {
-            TySyn::Assoc(base, name) if matches!(base.as_ref(), TySyn::Named(n) if n == "Self") && !name.starts_with('#') => {
+            TySyn::Assoc(base, name) if !owner.trait_args.is_empty()
+                && matches!(base.as_ref(), TySyn::Named(n) if n == "Self") && !name.starts_with('#') => {
                 let parts = std::iter::once(owner.self_ty.clone()).chain(owner.trait_args.iter().cloned()).collect();
                 *base = Box::new(TySyn::Tuple(parts));
                 *name = format!("{IMPL_ASSOC_PREFIX}{trait_name}#{name}");
             }
             TySyn::Named(name) if name == "Self" => *ty = owner.self_ty.clone(),
             TySyn::Dyn(bounds) => {
+                if let Some(marked) = impl_object_projections(bounds) {
+                    *bounds = marked;
+                }
                 if let TySyn::Named(name) = &owner.self_ty
                     && name != "Self"
                     && bounds.contains("Self")
