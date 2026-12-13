@@ -7807,7 +7807,7 @@ impl Inf<'_> {
                     // (or a default method of its trait: `data.m()` with `trait Tr { fn m(self) {..} }`)
                     let id = self.prog.prim_self_method(t, n).filter(|&id| self.prog.sigs[id as usize].impl_trait.is_some() && self.prog.sigs[id as usize].params.first() == Some(&t));
                     let visible = |d: &u32| !self.prog.sigs[*d as usize].trait_of.as_deref().is_some_and(|tr| self.prog.ref_trait_hidden(tr));
-                    id.or_else(|| self.prog.ref_self_default(t, n, None).ok().flatten().filter(visible)).map(|id| (id, t))
+                    id.or_else(|| self.prog.ref_self_default(t, n, None, |_| true).ok().flatten().filter(visible)).map(|id| (id, t))
                 };
                 // (before the slice's own: rustc's probe takes the method by value at the reference's step, where one
                 // of `impl Read for &[u8]` would take `&mut &[u8]`)
