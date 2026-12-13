@@ -1316,6 +1316,30 @@ fn main() {
 }
 
 #[test]
+fn slice_observers_follow_multiple_deref_steps() {
+    let source = r#"use std::ops::Deref;
+use std::sync::Arc;
+struct Slice(Box<[u8]>);
+impl Deref for Slice {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+fn read(value: &Arc<Slice>) -> u8 {
+    assert_eq!(value.len(), 2);
+    assert!(!value.is_empty());
+    unsafe { *value.as_ptr() }
+}
+fn main() {
+    let value = Arc::new(Slice(Box::new([7, 9])));
+    assert_eq!(read(&value), 7);
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let errors = s.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn reference_trait_method_precedes_deref_to_a_slice() {
     let source = r#"
 use std::ops::Deref;

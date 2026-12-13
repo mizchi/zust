@@ -6,6 +6,14 @@ use crate::parse::GArg;
 const CHAR_PREDS: [&str; 7] = ["is_alphabetic", "is_alphanumeric", "is_numeric", "is_whitespace", "is_lowercase", "is_uppercase", "is_control"];
 
 impl Cx<'_> {
+    pub(crate) fn slice_non_null_data(&mut self, data: Value, element: Ty) -> Value {
+        // Empty slices can have no allocation. Their data pointer is still non-null and aligned.
+        let alignment = self.prog.size_align(element).1;
+        let dangling = self.b.ins().iconst(PTR, i64::from(alignment));
+        let null = self.b.ins().icmp_imm_u(IntCC::Equal, data, 0);
+        self.b.ins().select(null, dangling, data)
+    }
+
     pub(crate) fn slice_to_array_ref(source: Ty, target: Ty) -> bool {
         matches!((source, target), (Ty::Ref(sm, Ty::Slice(se)), Ty::Ref(tm, Ty::Array(te, _))) if sm == tm && se == te)
     }
@@ -899,13 +907,8 @@ impl Cx<'_> {
             }
             "as_ptr" | "as_mut_ptr" => {
                 let (base, _, elem) = self.indexable(&*mc_recv)?;
-                // An empty boxed slice can have no allocation. The pointer
-                // exposed by the slice is still non-null and aligned.
                 let data = if matches!(rt, Ty::Ref(_, Ty::Slice(_))) {
-                    let alignment = self.prog.size_align(elem).1;
-                    let dangling = self.b.ins().iconst(PTR, i64::from(alignment));
-                    let null = self.b.ins().icmp_imm_u(IntCC::Equal, base, 0);
-                    self.b.ins().select(null, dangling, base)
+                    self.slice_non_null_data(base, elem)
                 } else {
                     base
                 };
