@@ -7448,7 +7448,7 @@ fn attr_name_msg(name: &str, input: &str) -> Option<String> {
     match (name, input.strip_prefix('='), input.strip_prefix('(').and_then(|r| r.strip_suffix(')'))) {
         ("link", _, Some(list)) if link_kinds_ok(list) => link_name_msg(list),
         ("derive", _, Some(_)) => Some("expected path to a trait, found literal (E0777)".to_string()),
-        ("link_name" | "export_name", Some(v), _) => match str_value(v.trim()) {
+        ("link_name" | "export_name", Some(v), _) => match crate::macro_text::literal_string(&crate::cfg::blank_comments(v)) {
             Some(v) if v.is_empty() && name == "link_name" => Some("link name must not be empty (E0454)".to_string()),
             Some(v) if v.is_empty() => Some("`export_name` may not be empty".to_string()),
             Some(v) if v.contains('\0') && name == "link_name" => Some("link name may not contain null characters (E0648)".to_string()),
@@ -7717,7 +7717,9 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             "crate_type" | "recursion_limit" | "type_length_limit" | "crate_name" => form == '=' && str_lit(inner),
             // (`link_name = "x"`, `export_name = "x"`, `link_section = ".x"`; `link_ordinal(N)`, an integer)
             // (E0454 / E0648: a link name or export name that is empty or has a NUL)
-            "link_name" | "export_name" | "link_section" => form == '=' && str_lit(inner) && (name == "link_section" || str_value(inner).is_none_or(|v| !v.is_empty() && !v.contains('\0'))),
+            "link_name" | "export_name" => form == '='
+                && crate::macro_text::literal_string(inner).is_some_and(|v| !v.is_empty() && !v.contains('\0')),
+            "link_section" => form == '=' && str_lit(inner),
             "link_ordinal" => form == '(' && inner.trim().starts_with(|c: char| c.is_ascii_digit()) && inner.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
             "inline" => form == ' ' || (form == '(' && matches!(inner, "always" | "never")),
             "must_use" => form == ' ' || (form == '=' && str_lit(inner)),

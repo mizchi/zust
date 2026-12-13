@@ -21035,31 +21035,7 @@ pub fn lit_int(t: &str) -> Option<i128> {
     Some(v as i128)
 }
 
-pub fn char_lit(s: &str) -> Option<char> {
-    let mut cs = s.chars();
-    let c = cs.next()?;
-    if c != '\\' {
-        return Some(c);
-    }
-    Some(match cs.next()? {
-        'n' => '\n',
-        't' => '\t',
-        'r' => '\r',
-        '0' => '\0',
-        '\\' => '\\',
-        '\'' => '\'',
-        '"' => '"',
-        'x' => {
-            let h: String = cs.take(2).collect();
-            u8::from_str_radix(&h, 16).ok()? as char
-        }
-        'u' => {
-            let h: String = cs.filter(|c| c.is_ascii_hexdigit()).collect();
-            char::from_u32(u32::from_str_radix(&h, 16).ok()?)?
-        }
-        _ => return None,
-    })
-}
+pub use crate::lit::char_lit;
 
 /// Compare impl headers with the resolved const and collection arguments that method dispatch uses.
 fn normalize_impl_header(p: &Program, ty: &mut TySyn, generics: &[String]) {
