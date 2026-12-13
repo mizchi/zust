@@ -3964,6 +3964,11 @@ impl Program {
                             let prim_own = n.rsplit_once("::").and_then(|(b, l)| Ty::prim(b).map(|t| prim_assoc_const(t, l).is_some())).unwrap_or(false);
                             if other.is_some() && !n.contains(" as ") && same_self && !prim_own {
                                 p.ambiguous_consts.insert(n.clone());
+                                // (and for the self type as written, which a path with type arguments must name: `S::<u8>::ID`
+                                // is ambiguous, `S::<u16>::ID` of a third trait's `impl C for S<u16>` is not)
+                                if let Some(st) = header(ii).and_then(|h| sums[h as usize].impl_self_ty.as_ref()) {
+                                    p.ambiguous_consts.insert(ambiguous_const_key(&n, st));
+                                }
                             }
                             let (base, last) = n.rsplit_once("::").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
                             n = format!("{base} as {tr}::{last}");
@@ -3971,6 +3976,8 @@ impl Program {
                         (None, Some(tr)) => {
                             // (the trait impl's came first: it moves to its qualified name)
                             p.ambiguous_consts.remove(&n);
+                            let keyed = format!("{n}#");
+                            p.ambiguous_consts.retain(|k| !k.starts_with(&keyed));
                             let (base, last) = n.rsplit_once("::").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
                             let q = format!("{base} as {tr}::{last}");
                             p.const_index.remove(&n);
@@ -20822,15 +20829,33 @@ fn impl_unification_generics(summary: &Summary) -> Vec<String> {
 
 /// Whether an expression reads a const two of the program's traits give its type by a path that names neither trait:
 /// `<i32>::ID` or `S::ID` (not `Self::ID`, whose impl chooses)
+/// The key of ambiguous_consts for a const n of the impls for the self type st as written
+fn ambiguous_const_key(n: &str, st: &TySyn) -> String {
+    format!("{n}#{st:?}")
+}
+
 pub fn names_ambiguous_const(e: &crate::parse::Expr, ambiguous: &FxSet<String>, param: &dyn Fn(&str) -> bool) -> bool {
-    use crate::parse::{Expr, Ty as PTy};
-    // (the owner as written, not a type parameter in scope: `S::ID` of a `fn g<S: Foo>` is its bound's)
+    use crate::parse::{Expr, Path, Ty as PTy};
+    // (the owner as written, not a type parameter in scope: `S::ID` of a `fn g<S: Foo>` is its bound's. With type
+    // arguments, the self type they name: `S::<u16>::ID` is not ambiguous for two traits' impls for `S<u8>`)
+    let keyed = |n: String, owner: &PTy| match crate::ast_types::tysyn(owner, None) {
+        Ok(st) => ambiguous_const_key(&n, &st),
+        Err(_) => String::new(),
+    };
     let name = match e {
         Expr::Path(Some(q), p) if p.segs.len() == 1 => match &**q {
-            PTy::Path(None, qp) if qp.segs.len() != 1 || !param(&qp.segs[0].name) => qp.segs.last().map(|s| format!("{}::{}", s.name, p.segs[0].name)),
+            PTy::Path(None, qp) if qp.segs.len() != 1 || !param(&qp.segs[0].name) => qp.segs.last().map(|s| {
+                let n = format!("{}::{}", s.name, p.segs[0].name);
+                if s.args.is_empty() { n } else { keyed(n, q) }
+            }),
             _ => None,
         },
-        Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name != "Self" && !param(&p.segs[0].name) => Some(format!("{}::{}", p.segs[0].name, p.segs[1].name)),
+        Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name != "Self" && !param(&p.segs[0].name) => {
+            let n = format!("{}::{}", p.segs[0].name, p.segs[1].name);
+            Some(if p.segs[0].args.is_empty() { n } else {
+                keyed(n, &PTy::Path(None, Path { call_origin: None, global: false, segs: vec![p.segs[0].clone()], pos: p.pos }))
+            })
+        }
         _ => None,
     };
     if name.is_some_and(|n| ambiguous.contains(&n)) {
