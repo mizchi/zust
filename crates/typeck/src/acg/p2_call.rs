@@ -14633,8 +14633,11 @@ impl Cx<'_> {
         let builtin = matches!(qt, Ty::Slice(_) | Ty::Array(..) | Ty::Str | Ty::Bool | Ty::Char) || qt.is_int() || qt.is_float();
         // A derived impl has no method body in the function table: `<X as PartialEq>::eq(&a, &b)`, `<X as
         // Hash>::hash(&x, &mut h)` and `<X as Ord>::max(a, b)` of a derive's trait are the method call, as for Debug's
-        // `fmt`
+        // `fmt` (not of a type that names a placeholder: in a body checked with placeholders, `<PutBack<Fuse<I>> as
+        // Clone>::clone(&x)` is what the where clause `PutBack<Fuse<I>>: Clone` made of `x.clone()`, and the method
+        // call would be made of it again, a cycle that overflowed the stack)
         let derived = matches!(qt, Ty::Struct(_))
+            && !self.prog.names_placeholder(qt, 0)
             && matches!(
                 (tr.name.as_str(), m.name.as_str(), rest.len()),
                 ("Debug", "fmt", 1)
