@@ -2506,6 +2506,28 @@ fn path_call_self_lifetimes() {
 /// (`impl<T> Fake for T`) is found for `()`, a reference to a number or `()`, and a reference to a `Box`: Self is the
 /// referent, and the reference is the receiver
 #[test]
+fn vtable_aggregate_arguments_do_not_borrow_an_owned_result() {
+    let source = r#"trait Output {}
+trait Factory {
+    fn make(&self, input: Option<&[u8]>) -> Box<dyn Output>;
+}
+fn update(factory: &dyn Factory, stored: &mut Box<dyn Output>) {
+    let bytes = [4u8];
+    *stored = factory.make(Some(&bytes));
+}
+fn main() {}
+"#;
+    errors_at(source, &[], "independent boxed output");
+    let borrowed = source.replace(
+        "fn make(&self, input: Option<&[u8]>) -> Box<dyn Output>;",
+        "fn make<'a>(&self, input: Option<&'a [u8]>) -> Box<dyn Output + 'a>;",
+    );
+    errors_at(&borrowed, &[(7, "does not live long enough")], "output borrows the input");
+    let static_input = source.replace("Option<&[u8]>", "Option<&'static [u8]>");
+    errors_at(&static_input, &[(7, "does not live long enough")], "input requires a static borrow");
+}
+
+#[test]
 fn dyn_receiver_loans_and_blanket_receivers() {
     let pre = "trait Fake { fn use_mut(&mut self) {} fn use_ref(&self) {} }\nimpl<T> Fake for T {}\ntrait Foo { fn borrowed(&self) -> &(); fn mut_borrowed(&mut self) -> &(); }\n";
     let at = |body: &str| check(&format!("{pre}{body}\nfn main() {{}}\n"));

@@ -6244,7 +6244,7 @@ impl Cx<'_> {
             let apart = declaration.is_some_and(|id| {
                 let sig = &self.prog.sigs[id as usize];
                 let param = sig.params[index + 1];
-                matches!(param, Ty::Ref(..)) && !self.bk_ret_from(id, index + 1)
+                !self.bk_ret_from(id, index + 1)
                     && self.elided_argument_apart(id, sig, index + 1, param)
             });
             if apart {
