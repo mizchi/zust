@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-13 10:11 UTC on `12d2ae3`: 265 of 273 crates build (97.5% of their downloads); 58 errors in 11 packages.
+Survey of 2026-12-13 10:37 UTC on `ae50d51`: 265 of 273 crates build (97.5% of their downloads); 56 errors in 11 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.3% | 0 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.4% | 0 |
 | 2 | cannot borrow data in a `…` reference as mutable (E0596) | none yet | 0.1% | 0 |
 | 3 | cannot find struct | none yet | 0.1% | 0 |
 | 4 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
@@ -30,15 +30,15 @@ Survey of 2026-12-13 10:11 UTC on `12d2ae3`: 265 of 273 crates build (97.5% of t
 | 7 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.1% | 0 |
 | 8 | `…` does not live long enough (stored where it outlives the function) | none yet | 0.1% | 0 |
 | 9 | cannot assign to `…` because it is borrowed (at N:N) | none yet | 0.1% | 0 |
-| 10 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.1% | 0 |
-| 11 | cannot return value referencing local variable `…` (E0515) | none yet | 0.1% | 0 |
-| 12 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.1% | 0 |
+| 10 | cannot return value referencing local variable `…` (E0515) | none yet | 0.1% | 0 |
+| 11 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.1% | 0 |
+| 12 | unsupported impl self type | none yet | 0.1% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.3% | 1 | mismatched types (to sort by cause) |
+| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.4% | 1 | mismatched types (to sort by cause) |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.1% | 1 | E0277: std impls the prelude lacks, found as a bound |
