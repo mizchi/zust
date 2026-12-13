@@ -6401,6 +6401,13 @@ pub fn io_trait_import_scopes(src: &str) -> Vec<UseScope> {
         (mask != 0 && text(steps[1]) == b"as" && steps[2].0 == 0 && alias != b"_").then_some((alias, mask))
     }).collect();
     trait_import_scopes(src, Some(&tokens), |path, binding| {
+        // A formatting import cannot bring any of the I/O traits into scope.
+        if let [root, module, ..] = path
+            && matches!(root.as_slice(), b"std" | b"core")
+            && module == b"fmt"
+        {
+            return 0;
+        }
         let Some(name) = path.last() else { return 0 };
         if binding == b"*" {
             // A glob over an enum introduces variants instead of traits.
