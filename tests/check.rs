@@ -10575,6 +10575,25 @@ fn main() {}
     assert!(diagnostics[0].msg.contains("mismatched types"), "{diagnostics:?}");
 }
 
+#[test]
+fn generic_record_alias_requires_consistent_arguments() {
+    let declarations = r#"
+struct Pair<T, U> { left: T, right: U }
+type Same<T> = Pair<T, T>;
+type Left<T> = Pair<u8, T>;
+type Default<T, U = T> = Pair<U, T>;
+"#;
+    for body in [
+        "let _: Pair<u8, u16> = Same { left: 1u8, right: 2u16 };",
+        "let _: Pair<u16, u8> = Left { left: 1u16, right: 2u8 };",
+        "let _ = Default::<Option<_>> { left: Some(1u8), right: Some(2u16) };",
+    ] {
+        let source = format!("{declarations} fn main() {{ {body} }}");
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{body}: {diagnostics:?}");
+    }
+}
+
 /// A struct pattern through an alias to another instance of the struct is a mismatch, as rustc says (the literal and
 /// pattern through an alias to an instance: tests/acg/alias_instance_struct_literal.rs)
 #[test]

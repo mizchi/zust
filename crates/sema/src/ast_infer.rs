@@ -3888,39 +3888,43 @@ impl Inf<'_> {
                 value
             }
             Expr::Struct(p, fs, base) => {
-                let mut args = vec![];
-                // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
+                let variant = self.variant_by(p);
                 let prog = self.prog;
-                let aliased = || match p.segs.as_slice() {
-                    [s] if s.args.is_empty() => prog.alias_struct(&s.name),
-                    _ => None,
-                };
-                let fields = if self.ordered_arguments {
-                    self.variant_by(p).map(|(s, v)| (s, Some(v)))
-                        .or_else(|| self.struct_by_turbofish(p).or_else(|| self.struct_by(p)).or_else(aliased).map(|s| (s, None)))
-                        .map(|(s, v)| self.constructor_fields(p, s, v, self.aggregate_var(e))).unwrap_or_default()
-                } else { Vec::new() };
-                for (n, x) in fs {
-                    let param = fields.iter().find(|(name, _)| name == n).map(|f| f.1);
-                    args.push((n.clone(), self.expr_for_param(x, param)));
-                }
-                let v = if let Some((sid, vi)) = self.variant_by(p) {
-                    self.adt_ctor(sid, Some(vi), args)
-                } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
-                    // (with the instance a turbofish writes, `OppOrder::<3, u32> { arr: [0, 0, 0] }`)
-                    let v = self.adt_ctor(sid, None, args);
-                    if p.segs.last().is_some_and(|s| !s.args.is_empty()) && let Some(t) = self.variant_turbofish(p, sid) {
+                let direct = variant.is_none().then(|| {
+                    self.struct_by(p).or_else(|| self.struct_by_turbofish(p)).or_else(|| match p.segs.as_slice() {
+                        [seg] if seg.args.is_empty() => prog.alias_struct(&seg.name),
+                        _ => None,
+                    })
+                }).flatten();
+                let expected = self.aggregate_var(e);
+                let v = if let Some((sid, vi)) = variant.map(|(s, v)| (s, Some(v))).or_else(|| direct.map(|s| (s, None))) {
+                    let fields = self.constructor_fields(p, sid, vi, expected);
+                    let args = fs.iter().map(|(name, expr)| {
+                        let param = fields.iter().find(|(field, _)| field == name).map(|f| f.1);
+                        (name.clone(), self.expr_for_param(expr, param))
+                    }).collect();
+                    let v = self.adt_ctor(sid, vi, args);
+                    if vi.is_none() && let Some(t) = self.variant_turbofish(p, sid) {
                         self.unify_written(v, t);
                     }
                     v
-                } else if let Some(sid) = self.struct_by_turbofish(p) {
-                    // (`S::<u32> { t: 1 }`: the instance the turbofish writes)
-                    let v = self.adt_ctor(sid, None, args);
-                    if let Some(t) = self.variant_turbofish(p, sid) {
-                        self.unify_written(v, t);
+                } else if let Some(Ok((sid, arity))) = prog.generic_record_alias(p, self.env, self.edition) {
+                    // One variable per alias parameter preserves equality between repeated arguments such as Pair<T, T>.
+                    let mut params = vec![None; arity];
+                    let v = self.known_g(Ty::Struct(sid), &mut params);
+                    if let Some(expected) = expected {
+                        self.unify(v, expected);
+                    }
+                    let fields = self.pat_fields(v, sid, None);
+                    for (name, expr) in fs {
+                        let param = fields.iter().find(|(field, _)| field == name).map(|f| f.1);
+                        self.expr_for_param(expr, param);
                     }
                     v
                 } else {
+                    for (_, expr) in fs {
+                        self.expr(expr);
+                    }
                     self.var()
                 };
                 // (`S { a, ..base }`: the base is the struct's type, `..input.parse()?` of `fn parse<T: Parse>` a

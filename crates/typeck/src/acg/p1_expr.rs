@@ -4409,6 +4409,13 @@ impl Cx<'_> {
             let Ty::Struct(s) = ty else { return None };
             (!self.prog.structs[s as usize].is_enum && self.prog.assoc_placeholder_of(s).is_none()).then_some(s)
         });
+        let record_alias = if found.is_none() && !to_projection {
+            self.prog.generic_record_alias(path, &self.env, self.edition()).transpose()
+                .map_err(|error| self.at(path.pos, error))?
+        } else {
+            None
+        };
+        let found = found.or_else(|| record_alias.as_ref().map(|(sid, _)| self.prog.base_of(*sid)));
         // (or an alias without parameters to an instance of a generic struct, moxcms' `Vector3f { v: [..] }` with
         // `type Vector3f = Vector3<f32>`: the struct, with the alias's arguments as written ones)
         let found = match found {
@@ -4446,7 +4453,7 @@ impl Cx<'_> {
             }
             return err(SP, "cannot find struct");
         };
-        if self_projection && self.prog.field_priv.is_some() {
+        if (self_projection || record_alias.is_some()) && self.prog.field_priv.is_some() {
             let record = &self.prog.structs[sid as usize];
             if let Some((field, ..)) = record.fields.iter().find(|(name, ..)| self.field_privacy(sid, name, path.pos).is_err()) {
                 return Err(self.at(path.pos, format!("field `{field}` of struct `{}` is private (E0451)", record.name)));
@@ -4613,7 +4620,11 @@ impl Cx<'_> {
         if written.is_some() {
             self.adt_targs = written;
         }
-        let r = self.adt_value(sid, None, &args, expected, SP, None)?;
+        let via_alias = record_alias.is_some();
+        let r = self.adt_value(sid, None, &args, expected, SP, None, record_alias)?;
+        if via_alias && let Some((a, tr)) = self.unmet_adt_bound(r.1, 0) {
+            return Err(self.at(path.pos, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(a))));
+        }
         // (a generic union's instance: its fields are `Copy` or `ManuallyDrop`, as the definition's bounds require
         // (`union U<T: Copy> { a: T }` with `U { a: Rc::new(0u32) }`, E0277))
         if let (true, Ty::Struct(inst)) = (union, r.1) {
@@ -8587,7 +8598,7 @@ impl Cx<'_> {
             if left == right {
                 return self.variant_value(sid, left, &args, expected);
             }
-            let result = self.adt_value(sid, Some(left), &args, expected, SP, None)?;
+            let result = self.adt_value(sid, Some(left), &args, expected, SP, None, None)?;
             if let (Some(value), ty) = result {
                 self.rg_variants(ty, &[left, right], &args);
                 let tag = clif_ty(tag).unwrap();
@@ -9794,7 +9805,7 @@ impl Cx<'_> {
                         self.adt_targs = Some(ts);
                     }
                     let args: Vec<(usize, &Expr)> = cargs.iter().enumerate().collect();
-                    let r = self.adt_value(sid, None, &args, expected, SP, None);
+                    let r = self.adt_value(sid, None, &args, expected, SP, None, None);
                     if let Ok((_, t)) = &r {
                         self.rg_ctor(c, *t, &args);
                         self.rg_written_ctor(c, p);
