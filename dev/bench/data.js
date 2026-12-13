@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797178574329,
+  "lastUpdate": 1797178582468,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -487254,6 +487254,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/63e50b8764029be6011c865d13af14c1d8d57f5d"
         },
         "date": 1797177676147,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1681,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6454,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8a91d07f3e90b495d4230717489cc51fb7960b7c",
+          "message": "Check Iterator membership before skipping iterator conversion (#1993)",
+          "timestamp": "2026-12-14T00:54:17+09:00",
+          "tree_id": "77b435b1df143160805ac69c04b9e9fcde1194e6",
+          "url": "https://github.com/mizchi/zust/commit/8a91d07f3e90b495d4230717489cc51fb7960b7c"
+        },
+        "date": 1797178581290,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
