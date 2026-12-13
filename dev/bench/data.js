@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797172556049,
+  "lastUpdate": 1797172563633,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -484657,6 +484657,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/683140b95bcd028a43b29154f838eddfac1e7bc8"
         },
         "date": 1797171672277,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1680,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6454,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5244a3ec5bd6e879537e3a428122e5b80960e40d",
+          "message": "Implement span endpoints in native proc-macro workers (#1982)",
+          "timestamp": "2026-12-13T23:16:22+09:00",
+          "tree_id": "8665fe9d10590e45b8ad3b34131c8788fd536a59",
+          "url": "https://github.com/mizchi/zust/commit/5244a3ec5bd6e879537e3a428122e5b80960e40d"
+        },
+        "date": 1797172562818,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
