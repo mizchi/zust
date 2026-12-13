@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797149501912,
+  "lastUpdate": 1797149509707,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -475011,6 +475011,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/52a02bae021483e3d13cec000d860f8ddc46a99f"
         },
         "date": 1797148787165,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1680,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6446,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dcfa72a9f247448f536aa762b3eb25cf4c575b19",
+          "message": "Check the written scalar type of qualified byte conversions (#1939)",
+          "timestamp": "2026-12-13T16:53:51+09:00",
+          "tree_id": "c15e19c9273d162d4bd03f5055a62b371092187a",
+          "url": "https://github.com/mizchi/zust/commit/dcfa72a9f247448f536aa762b3eb25cf4c575b19"
+        },
+        "date": 1797149508617,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
