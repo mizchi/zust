@@ -3078,8 +3078,16 @@ impl Cx<'_> {
             // when no impl clause can provide an argument for it.
             return Err(());
         }
-        let Some(clauses) = self.db.clauses.get(name) else { return Ok(None) };
-        let mut found = None;
+        let mut found = if let Ty::Dyn(text) = subject {
+            self.p.object_trait_reference(subject, text, name)?.map(|(arguments, _)| arguments).filter(|arguments| {
+                arguments.len() == args.len() && args.iter().zip(arguments).all(|(&given, &actual)| {
+                    given == actual || self.p.fits_holes(given, actual, 0)
+                })
+            })
+        } else {
+            None
+        };
+        let Some(clauses) = self.db.clauses.get(name) else { return Ok(found) };
         for clause in clauses {
             if self.db.callable_signatures.contains_key(&clause.item) && self.never_callable(subject) {
                 continue;

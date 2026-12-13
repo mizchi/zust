@@ -9359,7 +9359,7 @@ impl Cx<'_> {
             // (impls of the trait with other arguments for the same type (`impl Conv<u64> for u8` and `impl Conv<bool>
             // for u8`): the one whose method has the trait's signature under the trait's arguments the call has (Self,
             // then the trait's own: `T = bool`), as the solver selects the impl whose head matches the goal)
-                let imp = imp.map(|imp| {
+            let imp = imp.map(|imp| {
                 let Some(group) = self.prog.overloads.get(self.prog.names[imp as usize].split('#').next().unwrap_or("")) else { return imp };
                 let want_ret = self.prog.subst(sig.ret, &args);
                 let want_params: Vec<Ty> = sig.params.iter().map(|&t| self.prog.subst(t, &args)).collect();
@@ -9368,8 +9368,9 @@ impl Cx<'_> {
                 }
                 let fit: Vec<u32> = group.iter().copied().filter(|&c| {
                     let cs = &self.prog.sigs[c as usize];
-                    // (an impl for the call's Self itself: `impl Conv<u8> for W<u16>` is not one for `W<u8>`)
+                    // A return type alone cannot distinguish two impls with different trait arguments.
                     !cs.is_generic() && cs.self_ty == args.first().copied() && cs.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim()) == tr0 && cs.ret == want_ret && cs.params.len() == want_params.len()
+                        && !self.impl_targs_differ(c, &args)
                         && cs.params.iter().zip(&want_params).skip(1).all(|(a, b)| a == b)
                 }).collect();
                 if fit.len() == 1 { fit[0] } else { imp }

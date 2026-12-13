@@ -8780,6 +8780,17 @@ impl Program {
     #[cold]
     fn dyn_binding_with_args(&self, object: Ty, text: &str, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
         self.assoc_bounds.get(&(tr.to_string(), name.to_string()))?;
+        let (positional, parts) = self.object_trait_reference(object, text, tr).ok()??;
+        if positional != args {
+            return None;
+        }
+        parts.into_iter().find_map(|(binding, value)| (binding.as_deref() == Some(name)).then_some(value))
+    }
+
+    /// The trait reference supplied by a dyn object's principal or its unique supertrait.
+    /// An unreadable or ambiguous reference prevents inference from other candidates alone.
+    #[cold]
+    pub(crate) fn object_trait_reference(&self, object: Ty, text: &str, tr: &str) -> Result<Option<(Vec<Ty>, Vec<(Option<String>, Ty)>)>, ()> {
         thread_local! {
             static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
         }
@@ -8790,28 +8801,29 @@ impl Program {
         // The object's arguments and its supertrait's arguments can themselves contain projections.
         let depth = DEPTH.with(|depth| depth.get());
         if depth == 16 {
-            return None;
+            return Err(());
         }
         DEPTH.with(|cell| cell.set(depth + 1));
         let _restore = RestoreDepth(depth);
 
-        let (principal, parts) = self.dyn_parts(text)?;
-        let value = parts.iter().find_map(|(binding, value)| (binding.as_deref() == Some(name)).then_some(*value))?;
-        let mut positional: Vec<_> = parts.into_iter().filter_map(|(binding, ty)| binding.is_none().then_some(ty)).collect();
-        self.fill_trait_type_defaults(&principal, object, &mut positional).ok()?;
+        let (principal, parts) = self.dyn_parts(text).ok_or(())?;
+        let mut positional: Vec<_> = parts.iter().filter_map(|(binding, ty)| binding.is_none().then_some(*ty)).collect();
+        self.fill_trait_type_defaults(&principal, object, &mut positional).map_err(|_| ())?;
         if principal != tr {
-            if self.supertrait_repetitions(&principal).get(tr) != Some(&false) {
-                return None;
+            match self.supertrait_repetitions(&principal).get(tr) {
+                None => return Ok(None),
+                Some(true) => return Err(()),
+                Some(false) => {}
             }
-            let written = positional.iter().map(|&ty| self.dyn_src(ty, "")).collect::<Option<Vec<_>>>()?;
-            let super_args = self.super_args(&principal, &written, tr, 0)?;
+            let written = positional.iter().map(|&ty| self.dyn_src(ty, "")).collect::<Option<Vec<_>>>().ok_or(())?;
+            let super_args = self.super_args(&principal, &written, tr, 0).ok_or(())?;
             positional = super_args.iter().map(|arg| {
                 let ty = crate::ast_summary::ty_of_text(arg, Some(&TySyn::Named("Self".into())))?;
                 self.resolve_with(&ty, &|name| (name == "Self").then_some(object)).ok()
-            }).collect::<Option<_>>()?;
-            self.fill_trait_type_defaults(tr, object, &mut positional).ok()?;
+            }).collect::<Option<_>>().ok_or(())?;
+            self.fill_trait_type_defaults(tr, object, &mut positional).map_err(|_| ())?;
         }
-        (positional == args).then_some(value)
+        Ok(Some((positional, parts)))
     }
 
     /// A trait object's bindings against the bounds with bindings its trait declares on them: `dyn Obj<U = i32, V =
