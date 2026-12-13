@@ -9745,6 +9745,28 @@ fn main() {}
 }
 
 #[test]
+fn dyn_coercion_infers_callable_outputs_from_a_unique_impl() {
+    let common = r#"
+trait Choose {}
+struct Wrapper<G, F, T> { callback: F, inner: Option<G>, value: Option<T> }
+impl<G, F, T> Wrapper<G, F, T> {
+    fn new(callback: F) -> Self { Self { callback, inner: None, value: None } }
+}
+fn choose() -> Box<dyn Choose> { Box::new(Wrapper::new(|| || 7)) }
+fn main() {}
+"#;
+    let check = |impls| Session::new(Options::default()).check(&format!("{common}{impls}"));
+    let errors = check("impl<G, F, T> Choose for Wrapper<G, F, T> where G: Fn() -> T, F: Fn() -> G {}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let errors = check(
+        "impl<G: Fn() -> u8, F: Fn() -> G> Choose for Wrapper<G, F, u8> {}\n\
+         impl<G: Fn() -> u16, F: Fn() -> G> Choose for Wrapper<G, F, u16> {}",
+    );
+    assert!(errors.iter().any(|error| error.msg.contains("cannot infer type parameter")), "{errors:?}");
+}
+
+#[test]
 fn boxed_futures_keep_borrows_from_async_captures() {
     let source = r#"
 use std::future::Future;

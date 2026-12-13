@@ -2971,6 +2971,37 @@ impl<'p> Solver<'p> {
         let r = self.find(v);
         let Some(Shape::Adt(base, ..)) = self.shape[r as usize] else { return false };
         let prog = self.prog;
+        let callable_impl = prog.tdb.nominal_callable_impl(tr, |ty| match ty {
+            Ty::Struct(sid) => prog.base_of(sid) == base && self.fits(r, ty, 0),
+            Ty::Param(_) | Ty::Assoc(_) => true,
+            _ => false,
+        });
+        let mut callable_hint = false;
+        if let Some((self_ty, generics, signatures)) = callable_impl {
+            let mut variables = vec![None; generics];
+            self.unify_pat(r, self_ty, &mut variables, 0);
+            // The output of one callable can provide the type of another callable in the same impl.
+            let mut pending = signatures.to_vec();
+            while !pending.is_empty() {
+                let before = pending.len();
+                pending.retain(|&(index, signature)| {
+                    let Some(Some(callback)) = variables.get(index as usize).copied() else { return true };
+                    let Some((params, result)) = self.callable(callback, signature.params.len()) else { return true };
+                    for (var, ty) in params.into_iter().zip(signature.params.iter().copied()).chain([(result, signature.ret)]) {
+                        let ty = self.known_g(ty, &mut variables);
+                        self.unify(var, ty);
+                    }
+                    false
+                });
+                if pending.len() == before {
+                    break;
+                }
+                callable_hint = true;
+            }
+            if callable_hint && self.known_in_full(r, 0) {
+                return true;
+            }
+        }
         // (the impls of tr for that type: their self types, each once, with the impl's generics and bounds)
         let mut cands: Vec<(Ty, usize)> = vec![];
         for (i, sig) in prog.sigs.iter().enumerate() {
@@ -2982,7 +3013,7 @@ impl<'p> Solver<'p> {
                 cands.push((st, i));
             }
         }
-        let [(st, i)] = cands[..] else { return false };
+        let [(st, i)] = cands[..] else { return callable_hint };
         let gs = &prog.sigs[i].generics;
         let mut pv: Vec<Option<u32>> = vec![None; gs.len()];
         self.unify_pat(r, st, &mut pv, 0);
