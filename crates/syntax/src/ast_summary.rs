@@ -6040,12 +6040,14 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
-    if sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty()
-        && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
-    {
+    let const_array = sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty();
+    if const_array && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC]) {
         note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
     } else {
         note_const_fn(item, sm, fs, &name, false);
+        if const_array && sig.params.iter().any(|ty| matches!(ty, TySyn::Array(..) | TySyn::Ref(false, _))) {
+            note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
+        }
     }
     note_unit_const_fn(item, sm, &sig, fs, body, &name);
     // Layout helpers can require a named bound even when they take no value arguments.
