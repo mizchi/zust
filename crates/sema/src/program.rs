@@ -5256,7 +5256,7 @@ impl Program {
                 let mut params = vec![];
                 for t in &ss.params {
                     params.push(
-                        p.resolve_g(t, &gnames)
+                        p.resolve_impl_object_type(t, &gnames, items, ii)
                             .map_err(|e| format!("{}:1: {e}", it.line))?,
                     );
                 }
@@ -5275,7 +5275,7 @@ impl Program {
                     p.opaque.push(p.names.len() as u32);
                     Ty::Unit
                 } else {
-                    p.resolve_g(&ss.ret, &gnames)
+                    p.resolve_impl_object_type(&ss.ret, &gnames, items, ii)
                         .map_err(|e| format!("{}:1: {e}", it.line))?
                 };
                 // A written alias is resolved only here. Give it the same entry
@@ -16462,7 +16462,29 @@ impl Program {
             && let crate::lexer::ItemKind::ImplMember(header) = items[item].kind
             && let Some(length) = self.impl_array_length(length, items, header)
         {
-            return self.resolve_g(&TySyn::Array(element.clone(), ArrLen::Lit(length?)), generics);
+            return self.resolve_impl_object_type(&TySyn::Array(element.clone(), ArrLen::Lit(length?)), generics, items, item);
+        }
+        self.resolve_impl_object_type(value, generics, items, item)
+    }
+
+    fn resolve_impl_object_type(&self, value: &TySyn, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
+        if let crate::lexer::ItemKind::ImplMember(header) = items[item].kind
+            && names_impl_object_assoc(value)
+        {
+            return self.resolve_with(value, &|name| {
+                if let Some(member) = name.strip_prefix(crate::ast_types::IMPL_OBJECT_ASSOC) {
+                    let (definition, _) = self.assocs.iter().zip(&self.assoc_items).find(|(def, index)| {
+                        def.name == member && def.ngat == 0 && items[**index as usize].kind == crate::lexer::ItemKind::ImplMember(header)
+                    })?;
+                    if self.trait_supers.get(&definition.trait_name).into_iter().flatten().any(|parent| {
+                        self.assoc_bounds_of(crate::traits::trait_name(parent), member).is_some()
+                    }) {
+                        return None;
+                    }
+                    return Some(definition.value);
+                }
+                generics.iter().position(|g| *g == name).map(|index| Ty::Param(index as u8))
+            });
         }
         self.resolve_g(value, generics)
     }
@@ -21830,9 +21852,19 @@ fn syn_names(t: &TySyn, n: &str) -> bool {
     }
 }
 
+fn names_impl_object_assoc(t: &TySyn) -> bool {
+    match t {
+        TySyn::Dyn(bounds) => bounds.contains(crate::ast_types::IMPL_OBJECT_ASSOC),
+        TySyn::Assoc(i, _) | TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names_impl_object_assoc(i),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().any(names_impl_object_assoc),
+        _ => false,
+    }
+}
+
 pub(crate) fn syn_has_assoc(t: &TySyn) -> bool {
     match t {
         TySyn::Assoc(..) => true,
+        TySyn::Dyn(bounds) => bounds.contains(crate::ast_types::IMPL_OBJECT_ASSOC),
         TySyn::App(n, a) => n.contains("::") || a.iter().any(syn_has_assoc),
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => syn_has_assoc(i),
         TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(syn_has_assoc),
