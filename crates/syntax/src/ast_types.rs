@@ -485,6 +485,42 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
 /// the self type and the arguments (`<S as Trait<usize>>::Assoc` is `#targs:Trait#Assoc` of `(S, usize)`)
 pub const TARGS_PREFIX: &str = "#targs:";
 
+/// A projection written as `Self::Item` in the value of a trait impl's associated type.
+/// Its candidate trait and arguments use the same tuple as a qualified projection.
+pub const IMPL_ASSOC_PREFIX: &str = "#impl-assoc:";
+
+pub fn impl_assoc_value(t: &PTy, owner: &crate::types::Owner, trait_name: &str) -> R<TySyn> {
+    fn bind(ty: &mut TySyn, owner: &crate::types::Owner, trait_name: &str) {
+        match ty {
+            TySyn::Assoc(base, name) if matches!(base.as_ref(), TySyn::Named(n) if n == "Self") && !name.starts_with('#') => {
+                let parts = std::iter::once(owner.self_ty.clone()).chain(owner.trait_args.iter().cloned()).collect();
+                *base = Box::new(TySyn::Tuple(parts));
+                *name = format!("{IMPL_ASSOC_PREFIX}{trait_name}#{name}");
+            }
+            TySyn::Named(name) if name == "Self" => *ty = owner.self_ty.clone(),
+            TySyn::Dyn(bounds) => {
+                if let TySyn::Named(name) = &owner.self_ty
+                    && name != "Self"
+                    && bounds.contains("Self")
+                {
+                    *bounds = replace_self_word(bounds, name);
+                }
+            }
+            TySyn::Assoc(inner, _) | TySyn::Ref(_, inner) | TySyn::Ptr(_, inner)
+            | TySyn::Slice(inner) | TySyn::Array(inner, _) => bind(inner, owner, trait_name),
+            TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
+                for arg in args {
+                    bind(arg, owner, trait_name);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value = tysyn(t, Some(&TySyn::Named("Self".into())))?;
+    bind(&mut value, owner, trait_name);
+    Ok(value)
+}
+
 /// The result projection of a type bounded by a callable trait.
 pub const FN_OUTPUT: &str = "__FnOutput";
 

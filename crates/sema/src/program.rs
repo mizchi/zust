@@ -10507,6 +10507,31 @@ impl Program {
                 Ty::Dyn(intern_str(self.dyn_canon(s, names).as_deref().unwrap_or(s)))
             }
             TySyn::Infer => Ty::Param(HOLE),
+            // Only the trait that declares the member supplies the impl's trait arguments.
+            // An inherited member still follows the ordinary unqualified projection path.
+            TySyn::Assoc(base, name) if name.starts_with(crate::ast_types::IMPL_ASSOC_PREFIX) => {
+                let TySyn::Tuple(parts) = base.as_ref() else { return Err("invalid impl projection".into()) };
+                let Some((self_ty, args)) = parts.split_first() else { return Err("invalid impl projection".into()) };
+                let qualified = &name[crate::ast_types::IMPL_ASSOC_PREFIX.len()..];
+                let Some((tr, member)) = qualified.split_once('#') else { return Err("invalid impl projection".into()) };
+                let trait_name = tr.rsplit("::").next().unwrap_or(tr);
+                if !self.assoc_bounds.contains_key(&(trait_name.to_owned(), member.to_owned())) {
+                    return r(&TySyn::Assoc(Box::new(self_ty.clone()), member.to_owned()));
+                }
+                if self.trait_supers.get(trait_name).into_iter().flatten().any(|parent| {
+                    let parent = crate::traits::trait_name(parent);
+                    self.assoc_bounds_of(parent, member).is_some()
+                }) {
+                    return Err(format!("ambiguous associated type `{member}` in bounds of `Self` (E0221)"));
+                }
+                let bt = r(self_ty)?;
+                let args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
+                if let Some(value) = self.unique_assoc_of_targs(bt, tr, &args, member) {
+                    return Ok(value);
+                }
+                let tuple = r(base)?;
+                Ty::Assoc(intern_assoc(AssocTy { base: tuple, name: format!("{}{qualified}", crate::ast_types::TARGS_PREFIX) }))
+            }
             // (`M::S<u8>` of a module M reads as a generic associated type `#gat:S` of `(M, u8)`: when M is no type,
             // it is the type S<u8> as before)
             TySyn::Assoc(b, n) if n.starts_with(crate::ast_types::GAT_PREFIX) && matches!(&**b, TySyn::Tuple(p) if !p.is_empty() && r(&p[0]).is_err()) => {
