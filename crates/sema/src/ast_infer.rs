@@ -2657,7 +2657,11 @@ impl Inf<'_> {
                     let v = match ann {
                         Some(t) => {
                             let k = self.known(t);
-                            self.unify(v, k);
+                            if matches!(t, Ty::Ref(_, Ty::Dyn(_))) {
+                                self.unify_assigned(k, v);
+                            } else {
+                                self.unify(v, k);
+                            }
                             // A slice binding keeps the written slice shape even when its element type is inferred
                             // from an initializer that borrows an array or Vec.
                             if self.prog.has_param(t) && !matches!(t, Ty::Ref(_, Ty::Slice(_))) { v } else { k }
@@ -4352,7 +4356,7 @@ impl Inf<'_> {
                 let l = self.expr(l);
                 let expected = if self.ordered_arguments { self.resolve(l) } else { None };
                 let r = self.expr_expected(r, expected);
-                self.unify(l, r);
+                self.unify_assigned(l, r);
                 self.known(Ty::Unit)
             }
             Expr::If(c, t, els) => {
