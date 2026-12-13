@@ -4143,6 +4143,10 @@ impl Session {
         // impl's parameters as placeholders whose bounds are all the impl assumes (`impl<T> Complete for T` with `trait
         // Complete: Partial` and `trait Partial: Copy` needs `T: Copy`))
         if !prog.tdb.user.is_empty() {
+            // (the program's trait declarations, for the supertraits written with arguments below: a scan of all the
+            // items for each impl and supertrait is dear in a program of many impls)
+            let trait_decls: Vec<(usize, &str)> = sums.iter().enumerate().take(user.min(items.len()))
+                .filter_map(|(ti, ts)| ts.trait_decl.as_deref().map(|d| (ti, d))).collect();
             for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
                 let (Some(tr), Some(st)) = (sm.impl_trait.as_deref(), sm.impl_self_ty.as_ref()) else { continue };
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
@@ -4259,11 +4263,8 @@ impl Session {
                     }
                     // (a supertrait written with arguments, `trait UInt: From<u8>`: the recorded name has lost them,
                     // and `u16: From` of any argument is not the goal (the prelude's `From` holds only String's impls))
-                    let with_args: Vec<(String, bool)> = sums.iter().enumerate().take(user.min(items.len())).flat_map(|(ti, ts)| {
+                    let with_args: Vec<(String, bool)> = trait_decls.iter().filter(|&&(_, d)| d == tr || supers.iter().any(|x| x == d)).flat_map(|&(ti, decl)| {
                         let mut found = vec![];
-                        let Some(decl) = ts.trait_decl.as_deref().filter(|d| *d == tr || supers.iter().any(|x| x == d)) else {
-                            return found;
-                        };
                         let params = prog.trait_parameters(decl);
                         let h = blank_comments(src.get(items[ti].start..items[ti].end).unwrap_or(""));
                         // (the bounds on `Self` alone: `trait A<T: From<u8>>: From<u16>` writes `From<u16>`, and
@@ -21167,23 +21168,67 @@ fn gat_projection_under_binder(subj: &str) -> Option<(Vec<String>, String, Optio
 fn header_self_bounds(head: &str) -> String {
     let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
     let word = |s: &str, w: &str| s.match_indices(w).find(|(i, _)| ok(s[..*i].chars().next_back()) && ok(s[i + w.len()..].chars().next())).map(|(i, _)| i);
-    let Some(t) = word(head, "trait") else { return String::new() };
+    // (the keyword outside the strings of the attributes before it, `#[doc = "trait A"] trait A: From<u8>`)
+    let b = head.as_bytes();
+    let (mut i, mut t) = (0, None);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b't' if head[i..].starts_with("trait") && ok(head[..i].chars().next_back()) && ok(head[i + 5..].chars().next()) => {
+                t = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(t) = t else { return String::new() };
     let rest = head[t + 5..].trim_start();
+    // (a raw name, `trait r#A`, is the name A)
+    let rest = rest.strip_prefix("r#").unwrap_or(rest);
     let rest = rest[rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len())..].trim_start();
-    // (past the trait's generics, `<T: From<u8>, F: Fn() -> u8>`: the `>` of `->` closes nothing)
+    // (past the trait's generics, `<T: From<u8>, F: Fn() -> u8>`: the `>` of `->` closes nothing, nor one of a
+    // character literal, `<const C: char = '>'>`, where a lifetime's `'a` is not a literal)
     let rest = match rest.strip_prefix('<') {
         Some(_) => {
-            let b = rest.as_bytes();
             let mut depth = 0i32;
-            let end = (0..b.len()).find(|&i| {
-                match b[i] {
-                    b'>' if i > 0 && b[i - 1] == b'-' => {}
-                    b'<' => depth += 1,
-                    b'>' => depth -= 1,
+            let mut end = None;
+            let mut cs = rest.char_indices().peekable();
+            let mut prev = ' ';
+            while let Some((i, c)) = cs.next() {
+                match c {
+                    '>' if prev == '-' => {}
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    '\'' => {
+                        let mut look = rest[i + 1..].chars();
+                        match (look.next(), look.next()) {
+                            (Some('\\'), _) => {
+                                cs.next();
+                                cs.next();
+                                while cs.next_if(|&(_, x)| x != '\'').is_some() {}
+                                cs.next();
+                            }
+                            (Some(_), Some('\'')) => {
+                                cs.next();
+                                cs.next();
+                            }
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
-                depth == 0
-            });
+                prev = c;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
             rest[end.map_or(rest.len(), |e| e + 1)..].trim_start()
         }
         None => rest,

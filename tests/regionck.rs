@@ -12687,6 +12687,9 @@ fn part143_comparisons_of_objects_with_other_right_hand_sides_that_do_not_fit() 
         ("trait B: PartialOrd<Foo> { }\nstruct Foo;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _rhs: &Foo) -> bool { true } }\nimpl B for Aimpl { }\n".to_string(), Some((5, "can't compare `Aimpl` with `Foo`")), Some((5, "can't compare `Aimpl` with `Foo`"))),
         ("trait UInt: From<u8> { }\nstruct X;\nimpl UInt for X { }\n".to_string(), Some((3, "the trait bound `X: From<u8>` is not satisfied")), Some((3, "the trait bound `X: From<u8>` is not satisfied"))),
         ("struct X;\ntrait UInt: From<u8> { }\nimpl From<u16> for X { fn from(_: u16) -> X { X } }\nimpl UInt for X { }\n".to_string(), Some((4, "the trait bound `X: From<u8>` is not satisfied")), Some((4, "the trait bound `X: From<u8>` is not satisfied"))),
+        ("#[doc = \"trait A\"]\ntrait A: From<u8> {}\nstruct X;\nimpl From<u16> for X { fn from(_: u16) -> X { X } }\nimpl A for X {}\n".to_string(), Some((5, "the trait bound `X: From<u8>` is not satisfied")), Some((5, "the trait bound `X: From<u8>` is not satisfied"))),
+        ("trait r#A: From<u8> {}\nstruct X;\nimpl From<u16> for X { fn from(_: u16) -> X { X } }\nimpl r#A for X {}\n".to_string(), Some((4, "the trait bound `X: From<u8>` is not satisfied")), Some((4, "the trait bound `X: From<u8>` is not satisfied"))),
+        ("trait A<const C: char = '>'>: From<u8> {}\nstruct X;\nimpl From<u16> for X { fn from(_: u16) -> X { X } }\nimpl A for X {}\n".to_string(), Some((4, "the trait bound `X: From<u8>` is not satisfied")), Some((4, "the trait bound `X: From<u8>` is not satisfied"))),
     ];
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
     part118_cases(&cases);
@@ -12717,6 +12720,8 @@ fn part143_comparisons_of_objects_with_other_right_hand_sides() {
         ("struct X;\nimpl From<u16> for X { fn from(_: u16) -> Self { X } }\ntrait A<T: From<u8>>: From<u16> {}\nimpl A<u16> for X {}\ntrait C<F: Fn() -> u8>: From<u16> {}\nimpl<F: Fn() -> u8> C<F> for X {}\n".to_string(), None, None),
         ("struct Foo;\nstruct Aimpl;\nimpl PartialEq<Foo> for Aimpl { fn eq(&self, _: &Foo) -> bool { true } }\ntrait Mid<T>: PartialEq<T> {}\ntrait Root: Mid<Foo> {}\nimpl Mid<Foo> for Aimpl {}\nimpl Root for Aimpl {}\nfn f(a: &dyn Root) -> (bool, bool) { (a.eq(&Foo), *a == Foo) }\nfn g() -> bool { f(&Aimpl).0 }\n".to_string(), None, None),
         ("trait A: PartialOrd<u8> + PartialEq<u8> {}\nimpl A for u8 {}\nfn f(a: &dyn A) -> (bool, bool) { let x = 1; let y = 2; (*a < x, *a == y) }\nfn g() -> bool { f(&0).0 }\n".to_string(), None, None),
+        ("trait A: PartialEq<u8> + std::fmt::Debug {}\nimpl A for u8 {}\nfn f(a: &dyn A) { let x = 1; assert_eq!(*a, x); let y = 2; assert_ne!(*a, y); }\nfn g() { f(&1) }\n".to_string(), None, None),
+        ("/// trait B: From<u16>\n#[doc = \"a \\\"trait\\\" B\"]\npub trait A<'a, const C: char = '\\''>: From<u8> where Self: Sized {}\nstruct X;\nimpl From<u8> for X { fn from(_: u8) -> X { X } }\nimpl<'a> A<'a> for X {}\n".to_string(), None, None),
     ];
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
     part118_cases(&cases);

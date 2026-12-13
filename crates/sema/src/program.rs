@@ -22808,8 +22808,14 @@ impl Program {
             }
             for x in self.trait_supers.get(t).into_iter().flatten().filter(|x| !x.starts_with('#')) {
                 let tail = x.rsplit("::").next().unwrap_or(x);
-                let given = written.iter().find(|(n, _)| n == x || n.rsplit("::").next() == Some(tail)).map(|(_, a)| a.clone());
-                todo.push((x.as_str(), given.unwrap_or_default()));
+                let mut given = written.iter().filter(|(n, _)| n == x || n.rsplit("::").next() == Some(tail)).map(|(_, a)| a);
+                let first = given.next().cloned();
+                // (a deeper trait written twice with two sets of arguments, `trait Root: Mid<u8> + Mid<i32>` with
+                // `trait Mid<T>: PartialEq<T>`: not told here either)
+                if given.any(|a| Some(a) != first.as_ref()) {
+                    return None;
+                }
+                todo.push((x.as_str(), first.unwrap_or_default()));
             }
         }
         None

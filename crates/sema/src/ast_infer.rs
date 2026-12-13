@@ -4310,6 +4310,10 @@ impl Inf<'_> {
                 let object = known(self, fa) && known(self, fb) && dynish(self.shape[fa as usize]) != dynish(self.shape[fb as usize]);
                 if unify && !object {
                     self.seq_unify(va, vb);
+                } else if object && dynish(self.shape[fa as usize]) {
+                    // (a literal's variable on the other side, `assert_eq!(*a, x)` with `let x = 1`: the supertrait's
+                    // right-hand side, as `==` takes it)
+                    self.object_literal(va, vb, "PartialEq");
                 }
             }
             return self.known(Ty::Unit);

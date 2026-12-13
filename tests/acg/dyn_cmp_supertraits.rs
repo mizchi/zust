@@ -12,7 +12,9 @@
 // derived `enum E`) and a generic one of the program's (`impl<R> PartialEq<R> for Wide` under `trait W: PartialEq<i64>
 // + PartialEq<i32>`) fill the same tables. The operators are std's traits' even where the object's trait has methods
 // `eq` and `partial_cmp` of its own, a generic supertrait passes its argument on (`trait Root: Mid<Foo>` with `trait
-// Mid<T>: PartialEq<T>`), and a literal's variable compared with an object is the supertrait's right-hand side
+// Mid<T>: PartialEq<T>`), and a literal's variable compared with an object is the supertrait's right-hand side, in
+// `assert_eq!(*a, x)` too. A generic supertrait written twice (`trait Twice: Mid<u8> + Mid<i32>`) leaves a literal to
+// its default, i32
 use std::cmp::Ordering;
 trait A: PartialEq<Foo> + PartialEq<Bar> {
     fn hi(&self) -> u8 {
@@ -164,12 +166,50 @@ fn literals(a: &dyn Byte, h: &dyn Half) -> (bool, bool, bool, bool, bool) {
     let f = 0.5;
     (*a < x, *a == y, a == &z, *a >= 1, *h > f)
 }
+trait Dbg: PartialEq<u8> + std::fmt::Debug {}
+impl Dbg for u8 {}
+fn asserts(a: &dyn Dbg) -> bool {
+    let x = 3;
+    assert_eq!(*a, x);
+    let y = 4;
+    assert_ne!(*a, y);
+    true
+}
+trait Twice: Mid<u8> + Mid<i32> {}
+struct Two;
+impl PartialEq<u8> for Two {
+    fn eq(&self, _: &u8) -> bool {
+        true
+    }
+}
+impl PartialEq<i32> for Two {
+    fn eq(&self, _: &i32) -> bool {
+        false
+    }
+}
+impl PartialOrd<u8> for Two {
+    fn partial_cmp(&self, _: &u8) -> Option<Ordering> {
+        Some(Ordering::Less)
+    }
+}
+impl PartialOrd<i32> for Two {
+    fn partial_cmp(&self, _: &i32) -> Option<Ordering> {
+        Some(Ordering::Greater)
+    }
+}
+impl Mid<u8> for Two {}
+impl Mid<i32> for Two {}
+impl Twice for Two {}
+fn twice(t: &dyn Twice) -> (bool, bool, bool, bool) {
+    (*t == 1, *t == 1u8, *t < 1, *t < 1u8)
+}
 fn main() {
     println!("{:?} {:?}", vals(&1u8, &2u8), vals(&1u8, &1u8));
     for k in 0..3 {
         println!("{:?} {:?}", owns(&Aimpl(k)), roots(&Aimpl(k)));
     }
     println!("{:?} {:?}", literals(&0, &1.0f32), literals(&2, &0.25f32));
+    println!("{} {:?}", asserts(&3), twice(&Two));
     let s = String::from("b");
     println!("{:?} {:?} {:?}", named(&s), strs(&"a"), strs(&"b"));
     println!("{:?} {:?} {:?}", ens(&E::X), ens(&E::Y), wides(&Wide));
