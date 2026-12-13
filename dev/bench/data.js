@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797174155266,
+  "lastUpdate": 1797174163536,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -298612,6 +298612,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 281.773,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d3658806bbcfaca68921744f38898bc00277c05d",
+          "message": "Preserve inferred types when lowering let chains (#1984)\n\n* Preserve inference when lowering let chains\n\n* Record expected output for the let-chain fixture\n\n* Gate let chains on Rust 2024\n\n* Run let-chain fixtures with their Rust 2024 edition",
+          "timestamp": "2026-12-13T23:49:36+09:00",
+          "tree_id": "9e600ff43ed65c173d68cfe96aac239f7983789c",
+          "url": "https://github.com/mizchi/zust/commit/d3658806bbcfaca68921744f38898bc00277c05d"
+        },
+        "date": 1797174162430,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.149,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.571,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.71,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 47.509,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.814,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.94,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 25.789,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 467.388,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 281.66,
             "unit": "MiB"
           }
         ]
