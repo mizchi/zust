@@ -492,7 +492,10 @@ pub const IMPL_ASSOC_PREFIX: &str = "#impl-assoc:";
 /// A projection inside the textual representation of a trait object in an impl's associated value.
 pub const IMPL_OBJECT_ASSOC: &str = "__exr_impl_object_assoc_";
 
-fn impl_object_projections(bounds: &str) -> Option<String> {
+/// Rewrite an unqualified `Self::Item` projection in a trait object's bounds.
+pub fn rewrite_object_self_projections(
+    bounds: &str, mut resolve: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
     use crate::parse::{TokKind, tokenize};
     if !bounds.contains("Self") || !bounds.contains("::") {
         return None;
@@ -514,10 +517,10 @@ fn impl_object_projections(bounds: &str) -> Option<String> {
         {
             continue;
         }
+        let Some(replacement) = resolve(&member.text) else { continue };
         let start = base.lo as usize;
         result.push_str(&bounds[last..start]);
-        result.push_str(IMPL_OBJECT_ASSOC);
-        result.push_str(&member.text);
+        result.push_str(&replacement);
         last = member.lo as usize + member.text.len();
     }
     if last == 0 {
@@ -538,7 +541,7 @@ pub fn impl_assoc_value(t: &PTy, owner: &crate::types::Owner, trait_name: &str) 
             }
             TySyn::Named(name) if name == "Self" => *ty = owner.self_ty.clone(),
             TySyn::Dyn(bounds) => {
-                if let Some(marked) = impl_object_projections(bounds) {
+                if let Some(marked) = rewrite_object_self_projections(bounds, |name| Some(format!("{IMPL_OBJECT_ASSOC}{name}"))) {
                     *bounds = marked;
                 }
                 if let TySyn::Named(name) = &owner.self_ty
