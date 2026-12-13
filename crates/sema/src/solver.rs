@@ -1976,7 +1976,8 @@ impl<'p> Solver<'p> {
                     // (one the body gives away by its name, moved for its type: held by value, as the lowering
                     // decides it (Program::moved_by_name))
                     // SAFETY: cexpr points into the body the inference runs over
-                    let by_value = moved.get(i).copied().unwrap_or(false) || self.prog.moved_by_name(t) && cd.captures.get(i).is_some_and(|n| crate::ast_closure::gives_away(unsafe { &*cexpr }, n, &|m| self.prog.method_takes_self(t, m)));
+                    let by_value = moved.get(i).copied().unwrap_or(false)
+                        || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(unsafe { &*cexpr }, n, t));
                     args.push(if by_value { t } else { Ty::Ptr(true, intern(t)) });
                 }
                 for i in free {

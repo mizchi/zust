@@ -9363,6 +9363,21 @@ fn await_requires_a_future_and_points_at_the_await_token() {
 }
 
 #[test]
+fn await_moves_a_named_mutable_reference() {
+    let check = |body| {
+        let source = format!("use std::future::Ready; async fn run(future: &mut Ready<()>) {{ {body} }} fn main() {{}}");
+        Session::new(Options::default()).check(&source)
+    };
+    for body in ["future.await; let _again = future;", "let next = async { future.await }; next.await; let _again = future;"] {
+        let errors = check(body);
+        assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+        assert!(errors[0].msg.contains("use of moved value: `future`"), "{body}: {errors:?}");
+    }
+    let errors = check("(&mut *future).await; let _again = future;");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn directly_recursive_async_impl_methods_need_boxing() {
     let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let src = "struct Value;\nimpl Value {\n    async fn count(&self, n: usize) {\n        if n > 0 { self.count(n - 1).await; }\n    }\n}\nfn main() {}\n";

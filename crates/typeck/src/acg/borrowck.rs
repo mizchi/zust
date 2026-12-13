@@ -6007,6 +6007,13 @@ impl Cx<'_> {
         // (a use that captures nothing (`match a { [_, ..] => .. }`) is marked by a place of no local)
         let seen = BPlace { local: u32::MAX, proj: vec![] };
         match e {
+            // Await consumes a named mutable reference. An explicit reborrow captures through it.
+            Expr::Unary(op, x, _) if op == "await" && matches!(strip_paren(x), Expr::Path(..)) => {
+                if let Some((p, t @ Some(Ty::Ref(true, _)))) = self.bk_rooted_at(x, n) {
+                    out.push((p, t, CapMode::ValMove, err_pos(x)));
+                    return;
+                }
+            }
             Expr::Match(x, arms) => {
                 if let Some((p, t)) = self.bk_rooted_at(x, n) {
                     out.push((seen, None, CapMode::Use, super::SP));
