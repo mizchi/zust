@@ -433,6 +433,11 @@ struct Inf<'p> {
     /// the program's `let x = ..` / `let _ = ..` without a type, met once a sum was (the binding's variable, where
     /// `let` is): rustc's E0283 is at the binding whose type is the S nothing gives ("consider giving `x` a type")
     sum_lets: Vec<(u32, crate::parse::Pos)>,
+    /// Operators with such an S as an operand, not unified while it is not given (the operator, its operands' and
+    /// result's variables): sum_operands, link_sum_ops
+    sum_ops: Vec<(Box<str>, u32, u32, u32)>,
+    /// the first `-` / `!` of such an S (E0282, before any E0283 of the end of the fn): unary_sum
+    unary_sum: Option<(crate::parse::Pos, String)>,
     /// Receivers of a program's generic struct with parameters left open, and the result variables of their Into calls
     /// (finish_adt_into_conversions)
     adt_into_conversions: Vec<(u32, u32)>,
@@ -708,6 +713,8 @@ fn infer_block(
         int_into_conversions: vec![],
         sums: vec![],
         ambiguous_sum: None,
+        sum_ops: vec![],
+        unary_sum: None,
         sum_lets: vec![],
         adt_into_conversions: vec![],
         result_overloads: vec![],
@@ -921,6 +928,9 @@ fn infer_block(
     s.finish_try_errs();
     s.finish_gen_fns();
     s.finish_open_sums();
+    if let Some(unary) = s.unary_sum.take() {
+        s.ambiguous_sum = Some(unary);
+    }
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -1657,6 +1667,9 @@ impl Inf<'_> {
         if self.sums.is_empty() {
             return;
         }
+        if !self.sum_ops.is_empty() {
+            self.link_sum_ops(false);
+        }
         let mut open = vec![];
         for (s, number, at) in std::mem::take(&mut self.sums) {
             let root = self.find(s) as usize;
@@ -1680,6 +1693,9 @@ impl Inf<'_> {
     /// check
     fn finish_open_sums(&mut self) {
         if self.sums.is_empty() {
+            if !self.sum_ops.is_empty() {
+                self.link_sum_ops(true);
+            }
             return;
         }
         let sums = std::mem::take(&mut self.sums);
@@ -1687,16 +1703,32 @@ impl Inf<'_> {
         // (the binding of the S, where one is: before any S is given its number)
         let sites: Vec<_> = sums.iter().map(|&(s, _, at)| {
             let root = self.find(s);
-            at.map(|(at, method)| (lets.iter().find(|&&(v, _)| self.find(v) == root && !method.ends_with(" as")).map_or(at, |&(_, p)| p), method))
+            at.map(|(at, method)| (lets.iter().find(|&&(v, _)| self.find(v) == root && !method.contains(' ')).map_or(at, |&(_, p)| p), method))
         }).collect();
         for ((s, number, _), at) in sums.into_iter().zip(sites) {
             let root = self.find(s) as usize;
             match self.shape[root] {
+                // (one an untyped literal's variable took, `total = v.iter().sum()` of a `let mut total = 0`: rustc's
+                // integer variable, which std's one impl of an integer for `&N` (`Sum<&u8> for u8`) gives N)
+                None if self.int_lit[root] || self.float_lit[root] => {
+                    let n = self.find(number) as usize;
+                    let int = match self.shape[n] {
+                        Some(Shape::Known(t)) => t.is_int(),
+                        _ => self.int_lit[n],
+                    };
+                    if int == self.int_lit[root] {
+                        self.unify(s, number);
+                    }
+                }
                 None => {
                     if let Some((at, method)) = at
                         && self.ambiguous_sum.as_ref().is_none_or(|(first, _)| (at.line, at.col) < (first.line, first.col))
                     {
-                        let (method, code) = method.strip_suffix(" as").map_or((method, "E0283"), |m| (m, "E0282"));
+                        let (method, code) = match method.split_once(' ') {
+                            Some((m, "as")) => (m, "E0282"),
+                            Some((m, _)) => (m, "E0284"),
+                            None => (method, "E0283"),
+                        };
                         // (std's `fn sum<S>` and `fn product<P>`)
                         let param = if method == "product" { "P" } else { "S" };
                         let message = format!("type annotations needed: cannot infer type of the type parameter `{param}` declared on the method `{method}` ({code})");
@@ -1712,6 +1744,9 @@ impl Inf<'_> {
                 }
                 _ => {}
             }
+        }
+        if !self.sum_ops.is_empty() {
+            self.link_sum_ops(true);
         }
     }
 
@@ -2558,6 +2593,10 @@ impl Inf<'_> {
         let mut res = None;
         let n = b.stmts.len();
         for (i, st) in b.stmts.iter().enumerate() {
+            // (the operators of a sum whose S an earlier statement gave, before the uses of their results)
+            if !self.sum_ops.is_empty() {
+                self.link_sum_ops(false);
+            }
             match st {
                 Stmt::Let(pat, ann_ty, init, otherwise, ..) => {
                     let ann_len = ann_ty.as_ref().filter(|t| {
@@ -3284,6 +3323,101 @@ impl Inf<'_> {
     fn binary(&mut self, op: &str, le: &Expr, re: &Expr) -> u32 {
         let l = self.expr(le);
         let r = self.expr(re);
+        if !self.sums.is_empty() && !matches!(op, "&&" | "||") && let Some(v) = self.sum_operands(op, l, r, re) {
+            return v;
+        }
+        self.binary_vars(op, l, r)
+    }
+
+    /// A sum's S nothing gave yet (sum_of_numbers): not an untyped literal's either
+    fn open_sum(&mut self, v: u32) -> bool {
+        let root = self.find(v);
+        if self.shape[root as usize].is_some() || self.int_lit[root as usize] || self.float_lit[root as usize] {
+            return false;
+        }
+        (0..self.sums.len()).any(|i| {
+            let s = self.sums[i].0;
+            self.find(s) == root
+        })
+    }
+
+    /// An operator with a sum's S nothing gave yet as an operand: rustc's `?S: Add<R>` / `L: Add<?S>` obligations,
+    /// which do not unify the operands while S is not known (only a number on the left of a comparison picks its one
+    /// impl's right-hand side, `3 == v.iter().sum()`). They are linked once a later use gives S (link_sum_ops); one
+    /// never given is E0283 at the binding or the call (finish_open_sums), E0284 at the call where it is the right
+    /// operand of a number's arithmetic (`1 + v.iter().sum()`, "cannot satisfy `<i32 as Add<_>>::Output == _`")
+    #[cold]
+    #[inline(never)]
+    fn sum_operands(&mut self, op: &str, l: u32, r: u32, re: &Expr) -> Option<u32> {
+        let cmp = matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=");
+        let left = self.open_sum(l);
+        let right = !cmp && !left && self.open_sum(r);
+        if !left && !right {
+            return None;
+        }
+        let assign = !cmp && op.ends_with('=');
+        if right && !assign
+            && let Expr::MethodCall(_, m, _, _, sp) = crate::program::strip_parens(re)
+            && matches!(m.as_str(), "sum" | "product")
+            && let Some(entry) = self.sums.iter_mut().rev().find(|e| e.2.is_some_and(|(p, _)| p == sp.at))
+        {
+            entry.2 = entry.2.map(|(p, m)| (p, if m == "sum" { "sum op" } else { "product op" }));
+        }
+        let out = if cmp {
+            self.known(Ty::Bool)
+        } else if assign {
+            self.known(Ty::Unit)
+        } else {
+            self.var()
+        };
+        self.sum_ops.push((op.into(), l, r, out));
+        Some(out)
+    }
+
+    /// `-` / `!` of a sum's S nothing gave yet (`-v.iter().sum()`, `-s` of a `let s = v.iter().sum();`): rustc's E0282,
+    /// as the operator needs its operand's type there, whatever a later use gives. At the call, or at the binding whose
+    /// type S is
+    #[cold]
+    #[inline(never)]
+    fn unary_sum(&mut self, v: u32, x: &Expr) {
+        let root = self.find(v);
+        let Some((at, method)) = (0..self.sums.len()).find_map(|i| {
+            let (s, _, at) = self.sums[i];
+            (self.find(s) == root).then_some(at).flatten()
+        }) else {
+            return;
+        };
+        let direct = matches!(crate::program::strip_parens(x), Expr::MethodCall(_, m, _, _, sp) if sp.at == at && matches!(m.as_str(), "sum" | "product"));
+        let binding = if direct {
+            None
+        } else {
+            (0..self.sum_lets.len()).find_map(|i| {
+                let (w, p) = self.sum_lets[i];
+                (self.find(w) == root).then_some(p)
+            })
+        };
+        let method = method.split(' ').next().unwrap_or(method);
+        let param = if method == "product" { "P" } else { "S" };
+        let message = format!("type annotations needed: cannot infer type of the type parameter `{param}` declared on the method `{method}` (E0282)");
+        self.unary_sum = Some((binding.unwrap_or(at), message));
+    }
+
+    /// The operators of sum_operands whose S a use gave since (all: every one, once finish_open_sums gave the rest
+    /// theirs): unified as any other
+    #[cold]
+    #[inline(never)]
+    fn link_sum_ops(&mut self, all: bool) {
+        for (op, l, r, out) in std::mem::take(&mut self.sum_ops) {
+            if !all && (self.open_sum(l) || self.open_sum(r)) {
+                self.sum_ops.push((op, l, r, out));
+                continue;
+            }
+            let v = self.binary_vars(&op, l, r);
+            self.unify(v, out);
+        }
+    }
+
+    fn binary_vars(&mut self, op: &str, l: u32, r: u32) -> u32 {
         let is_adt = |this: &mut Self, v: u32| {
             let mut t = this.resolve(v);
             while let Some(Ty::Ref(_, i)) = t {
@@ -4038,6 +4172,9 @@ impl Inf<'_> {
                 } else if op == "await" {
                     self.await_output(v, 0)
                 } else {
+                    if !self.sums.is_empty() && matches!(op.as_str(), "-" | "!") && self.unary_sum.is_none() && self.open_sum(v) {
+                        self.unary_sum(v, x);
+                    }
                     // `-&x` / `!&b`: 数値・bool への参照は中身の型 (impl Neg for &i32)
                     let r = self.find(v);
                     match self.shape[r as usize] {
@@ -4527,6 +4664,13 @@ impl Inf<'_> {
                 let va = self.expr(unsafe { &*a });
                 let vb = self.expr(unsafe { &*b });
                 self.pos_record -= 1;
+                // (a sum's S nothing gave yet on the left, `assert_eq!(v.iter().sum(), 3)`: the expansion's `*l == *r`,
+                // which does not give it (sum_operands))
+                if !self.sums.is_empty() && self.open_sum(va) {
+                    let out = self.known(Ty::Bool);
+                    self.sum_ops.push(("==".into(), va, vb, out));
+                    return self.known(Ty::Unit);
+                }
                 // (unified unless both sides are calls: a generic call's result (`foo(&node)` with V from an associated
                 // type) would take the other call's integer default (`Some(22)`). Unless one of them is of a type known
                 // in full: `assert_eq!(map.get(&k), Some(&v))` makes `let v = 46;` a usize)
