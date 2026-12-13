@@ -10121,6 +10121,10 @@ impl Ipv4Addr {
     pub const fn octets(&self) -> [u8; 4] {
         self.o
     }
+    /// Map this address into the IPv6 `::ffff:0:0/96` prefix.
+    pub const fn to_ipv6_mapped(&self) -> Ipv6Addr {
+        Ipv6Addr { o: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, self.o[0], self.o[1], self.o[2], self.o[3]] }
+    }
     pub fn is_loopback(&self) -> bool {
         self.o[0] == 127
     }
