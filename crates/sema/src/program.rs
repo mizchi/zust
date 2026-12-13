@@ -15858,6 +15858,15 @@ impl Program {
         }
     }
 
+    /// Inference and lowering must agree on whether the closure owns a named capture.
+    pub fn capture_moves_by_value(&self, closure: &crate::parse::Expr, name: &str, ty: Ty) -> bool {
+        let moves_by_name = self.moved_by_name(ty);
+        // IntoFuture::into_future takes its argument by value. In particular,
+        // awaiting a named mutable reference consumes that reference.
+        let moves_on_await = moves_by_name || matches!(ty, Ty::Ref(true, _));
+        crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, &|method| self.method_takes_self(ty, method))
+    }
+
     pub fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {
         let Ty::Struct(id) = ty else { return None };
         let base = self.base_of(id);
@@ -18139,7 +18148,14 @@ impl Program {
     pub fn future_output(&self, t: Ty) -> Option<Ty> {
         // (`(&mut fut).await`: std's `impl Future for &mut F` polls F (`__exr_await_mut`))
         if let Ty::Ref(true, inner) = t {
-            return self.future_output(*inner).filter(|_| self.index.contains_key("__exr_await_mut"));
+            if !self.index.contains_key("__exr_await_mut") {
+                return None;
+            }
+            // A borrowed Ready must be polled through the reference instead of taking it apart.
+            if let Ty::Struct(sid) = *inner && self.is_std_ready(sid) {
+                return self.structs[sid as usize].args.first().copied();
+            }
+            return self.future_output(*inner);
         }
         if !matches!(t, Ty::Struct(_)) || !self.index.contains_key("__exr_await") || !self.traits.contains_key("Future") {
             return None;

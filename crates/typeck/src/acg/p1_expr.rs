@@ -2222,12 +2222,18 @@ impl Cx<'_> {
             }
             // (of a future the program implements or gets: polled where it stands, `__exr_await(fut)`)
             Expr::Unary(op, future, _) if op == "await" && self.peek(future).is_some_and(|t| self.prog.future_output(t).is_some()) => {
-                let f = if matches!(self.peek(future), Some(Ty::Ref(..))) { "__exr_await_mut" } else { "__exr_await" };
+                let by_mut_ref = matches!(self.peek(future), Some(Ty::Ref(true, _)));
+                let f = if by_mut_ref { "__exr_await_mut" } else { "__exr_await" };
                 let call = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![(**future).clone()]));
                 if self.bk_on() {
                     self.bk.awaited.insert(e as *const Expr as usize, call);
                 }
-                self.expr(call, expected)
+                let value = self.expr(call, expected)?;
+                if by_mut_ref && let Some((place, _)) = self.bk_place(future) {
+                    // Polling the referent uses a borrow internally; the await operand still moves its reference.
+                    self.bk_acc_place(place, borrowck::Acc::Move, err_pos(future));
+                }
+                Ok(value)
             }
             Expr::Unary(op, future, span) if op == "await" => {
                 let want = match (self.peek(future), expected) {
@@ -2249,7 +2255,13 @@ impl Cx<'_> {
                     && self.prog.future_output(ty).is_some()
                 {
                     return match ty {
-                        Ty::Ref(true, inner) => self.call_named("__exr_await_mut", vec![*inner], &[(value, ty)], span.at),
+                        Ty::Ref(true, inner) => {
+                            let result = self.call_named("__exr_await_mut", vec![*inner], &[(value, ty)], span.at)?;
+                            if let Some((place, _)) = self.bk_place(future) {
+                                self.bk_acc_place(place, borrowck::Acc::Move, err_pos(future));
+                            }
+                            Ok(result)
+                        }
                         _ => self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at),
                     };
                 }

@@ -5839,8 +5839,7 @@ impl Cx<'_> {
             && crate::ast_closure::moves_capture_places(closure, std::slice::from_ref(name), &|expr, names, _| {
                 !names.is_empty() && self.call_moves_capture(expr, name)
             })
-            || self.prog.moved_by_name(ty)
-                && crate::ast_closure::gives_away(closure, name, &|method| self.prog.method_takes_self(ty, method))
+            || self.prog.capture_moves_by_value(closure, name, ty)
     }
 
     /// std's `AsMut<str>` of `recv.as_mut()`: `recv.as_mut_str()` of a String, `&mut *recv` of a str (through `&mut`

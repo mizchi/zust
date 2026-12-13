@@ -884,6 +884,7 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         // (`c?` gives c to `Try::branch`, which takes it by value: a non-`move` async block's `child?` owns `child`
         // (tokio's `Command::output`, `async { child?.wait_with_output().await }`, #743))
         Expr::Try(x) if takes(x, caps, None) => return true,
+        Expr::Unary(op, _, _) if op == "await" && takes(e, caps, None) => return true,
         _ => {}
     }
     // (`let C(ref mut r, _) = c;` binds by reference: not a move)
@@ -1064,12 +1065,17 @@ pub fn moves_capture_by(c: &Expr, caps: &[String], by: MovesBy) -> bool {
 /// and a `for` loop's iterable. The summary's `moved` leaves syntactic moves out where the closure also assigns a
 /// capture (a `Copy` value so used is read, and the closure holds it by `&mut`); a value that is not `Copy` is
 /// moved there too (`|| { core.n += 1; *slot = Some(core); }`)
-pub fn gives_away(c: &Expr, n: &str, by_value: &dyn Fn(&str) -> bool) -> bool {
+pub fn gives_away(c: &Expr, n: &str, moves_by_name: bool, moves_on_await: bool, by_value: &dyn Fn(&str) -> bool) -> bool {
+    if !moves_by_name && !moves_on_await {
+        return false;
+    }
     let caps = [n.to_string()];
-    moves_capture(c, &caps)
+    moves_by_name && moves_capture(c, &caps)
         || moves_capture_places(c, &caps, &|e, names, _| {
             !names.is_empty()
                 && match e {
+                    Expr::Unary(op, future, _) if op == "await" => moves_on_await && is_cap(unparen(future), names),
+                    _ if !moves_by_name => false,
                     Expr::Assign(_, v, _) => is_cap(unparen(v), names),
                     Expr::MethodCall(recv, m, _, args, _) => args.iter().any(|a| is_cap(unparen(a), names)) || is_cap(unparen(recv), names) && by_value(m),
                     Expr::For(_, _, iterable, _) => is_cap(unparen(iterable), names),
