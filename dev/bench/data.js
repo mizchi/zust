@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797169526207,
+  "lastUpdate": 1797169534288,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -483544,6 +483544,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6618dc784a9c2db752d296ac2c11cea3d73483cb"
         },
         "date": 1797168721366,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2201,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1680,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6453,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "475bdf806c8e244c7545c320f7c695f70894f73d",
+          "message": "Preserve module positions for aggregate trait method lookup (#1968)\n\n* Preserve module positions for aggregate trait method lookup\n\n* Keep prepared dependency interface reuse for module scopes\n\n* Limit aggregate trait scope work to changed source",
+          "timestamp": "2026-12-13T22:20:42+09:00",
+          "tree_id": "1382c653dbaf228548f3646a2d2be32fb098dc80",
+          "url": "https://github.com/mizchi/zust/commit/475bdf806c8e244c7545c320f7c695f70894f73d"
+        },
+        "date": 1797169533118,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
