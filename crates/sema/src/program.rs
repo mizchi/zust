@@ -19129,6 +19129,28 @@ impl Program {
         self.match_ty_in::<true>(pt, at, sol, false)
     }
 
+    /// t compares with itself by an impl of the program's (name `PartialEq` or `PartialOrd`) that has trait arguments,
+    /// `impl<T> PartialEq<T> for X` / `impl PartialEq<X> for X`: such an impl is not in impls under the trait's bare name,
+    /// but its method is among the comparison impls' (peq / pord), for t, with t or a parameter on the right
+    pub fn compares_with_self(&self, t: Ty, name: &str) -> bool {
+        self.compares_with(t, t, name)
+    }
+
+    /// The same with rhs on the right (`<X as PartialEq<u8>>` of `impl<T> PartialEq<T> for X`)
+    pub fn compares_with(&self, t: Ty, rhs: Ty, name: &str) -> bool {
+        let ids = match name {
+            "PartialEq" => &self.peq,
+            "PartialOrd" => &self.pord,
+            _ => return false,
+        };
+        ids.iter().any(|&id| {
+            let sig = &self.sigs[id as usize];
+            let [Ty::Ref(_, left), Ty::Ref(_, right)] = sig.params.as_slice() else { return false };
+            let mut sol = vec![None; sig.generics.len()];
+            self.match_ty_exact(**left, t, &mut sol) && (matches!(**right, Ty::Param(_)) || self.match_ty_exact(**right, rhs, &mut sol))
+        })
+    }
+
     /// match_ty with no coercion: a `&` is no `&mut`, a reference no raw pointer. For the inherent methods of one name
     /// in impls for disjoint instances (`W<&T>::copied` / `W<&mut T>::copied`): the receiver's own
     pub fn match_ty_exact(&self, pt: Ty, at: Ty, sol: &mut [Option<Ty>]) -> bool {

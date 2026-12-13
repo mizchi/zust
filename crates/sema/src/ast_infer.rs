@@ -5356,6 +5356,20 @@ impl Inf<'_> {
             };
             return self.method_call(recv, &m.name, &vec![], &[], Default::default());
         }
+        // (`<u8 as Clone>::clone(&1)`: the literal is the self type's, as the method's `&Self` makes it in rustc; the
+        // lowering's method call would leave it i32)
+        if let (Expr::Path(Some(q), p), [x @ Expr::Ref(false, lit)]) = (f, args)
+            && let [.., tr, m] = &p.segs[..]
+            && tr.name == "Clone" && m.name == "clone" && tr.args.is_empty() && m.args.is_empty()
+            && !self.prog.user_traits.contains("Clone")
+            && matches!(&**lit, Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) && num_suffix(t).1.is_empty())
+        {
+            let a = self.expr(x);
+            let s = self.ty_var(q);
+            let want = self.with(Shape::Ref(false, s));
+            self.unify(a, want);
+            return s;
+        }
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets); also `<&[T;
         // N]>::try_from(&s[..N])` of a slice (chrono))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
@@ -8652,6 +8666,15 @@ impl Inf<'_> {
             if matches!(name, "min" | "max" | "powf" | "atan2" | "hypot" | "copysign" | "mul_add" | "clamp" | "rem_euclid" | "div_euclid" | "abs_sub" | "maximum" | "minimum" | "midpoint") {
                 for &a in &avs {
                     self.unify(a, rv);
+                }
+            }
+            // (`total_cmp(&self, other: &Self)`: the literal under the reference is that type, `1.0f32.total_cmp(&2.0)`)
+            if name == "total_cmp" {
+                for &a in &avs {
+                    let f = self.find(a) as usize;
+                    if let Some(Shape::Ref(_, i)) = self.shape[f] {
+                        self.unify(i, rv);
+                    }
                 }
             }
             return match name {

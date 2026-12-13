@@ -21900,20 +21900,8 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         }
         let t = prog.resolve_g(&crate::ast_types::tysyn(q, None).ok()?, &[]).ok()?;
         // (an impl of the comparison with trait arguments, `impl<T> PartialEq<T> for X`, is not in the table under
-        // the trait's bare name but among the comparison impls' methods: one for t whose right side is t, or any)
-        let compares = |t: Ty| {
-            let ids = match name {
-                "PartialEq" => &prog.peq,
-                "PartialOrd" => &prog.pord,
-                _ => return false,
-            };
-            ids.iter().any(|&id| {
-                let sig = &prog.sigs[id as usize];
-                let [Ty::Ref(_, left), Ty::Ref(_, right)] = sig.params.as_slice() else { return false };
-                let mut sol = vec![None; sig.generics.len()];
-                prog.match_ty_exact(**left, t, &mut sol) && (matches!(**right, Ty::Param(_)) || prog.match_ty_exact(**right, t, &mut sol))
-            })
-        };
+        // the trait's bare name: compares_with_self reads the comparison impls' methods)
+        let compares = |t: Ty| prog.compares_with_self(t, name);
         let lacks = |t: Ty| match t {
             Ty::Struct(sid) => {
                 let sd = &prog.structs[sid as usize];

@@ -253,3 +253,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-13 | [Trait checking, part 145: std's marker traits, arrays in qualified paths, traits out of scope, and consts two traits give in any order](2026-12-13-02-trait-check-145.md) |
 | 2026-12-13 | [Trait checking, part 146: copied and cloned of mutable references, String keys looked up by str, sums whose type nothing gives, and items through by_ref](2026-12-13-03-trait-check-146.md) |
 | 2026-12-13 | [Trait checking, part 147: std's bounds of derived Debug, unwrap and Default, std traits through qualified paths, and ranges in derived comparisons](2026-12-13-04-trait-check-147.md) |
+| 2026-12-13 | [Trait checking, part 148: comparison methods as values, methods no bound gives, and fn items against traits of fn pointers](2026-12-13-05-trait-check-148.md) |

@@ -2072,12 +2072,44 @@ impl<'a> PreludeScan<'a> {
 }
 
 /// Whether the program writes a map or a set of String keys: `HashMap<String, ..>`, `BTreeSet::<String>`, spaced
-/// (`HashMap< String, i32 >`, a macro's `HashMap < String`) or by String's path (`HashMap<std::string::String, _>`)
+/// (`HashMap< String, i32 >`, a macro's `HashMap < String`), by String's path (`HashMap<std::string::String, _>`) or
+/// by an alias of String (`type K = String;` and `HashMap<K, i32>`)
 fn string_keyed(sc: &mut PreludeScan) -> bool {
     if ["Map<String", "Set<String", "Map::<String", "Set::<String"].iter().any(|n| sc.has(n)) {
         return true;
     }
     let src = sc.src;
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // (`std::string::String`, `::alloc::string::String`: the length of the path before `String`)
+    let path = |r: &str| -> Option<usize> {
+        let mut q = r.strip_prefix("::").map_or(r, str::trim_start);
+        q = q.strip_prefix("std").or_else(|| q.strip_prefix("alloc"))?.trim_start();
+        q = q.strip_prefix("::")?.trim_start().strip_prefix("string")?.trim_start();
+        q = q.strip_prefix("::")?.trim_start();
+        Some(r.len() - q.len())
+    };
+    fn string<'a>(r: &'a str, path: impl Fn(&str) -> Option<usize>) -> Option<&'a str> {
+        let r = path(r).map_or(r, |n| &r[n..]);
+        r.strip_prefix("String").filter(|x| !x.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    }
+    // (the names of the aliases of String: `type K = String;`, `pub type Name = std::string::String;`. Where the text
+    // has both, through the byte index: a source of traits has a `type` in every impl)
+    let mut aliases: Vec<&str> = Vec::new();
+    if sc.has("String;") && sc.has("type ") {
+        sc.any_text_match("type ", |at| {
+            if !src[..at].ends_with(word) {
+                let r = src[at + 5..].trim_start();
+                let n = r.find(|c: char| !word(c)).unwrap_or(r.len());
+                if let Some(rhs) = r[n..].trim_start().strip_prefix('=')
+                    && n > 0
+                    && string(rhs.trim_start(), path).is_some_and(|x| x.trim_start().starts_with(';'))
+                {
+                    aliases.push(&r[..n]);
+                }
+            }
+            false
+        });
+    }
     let keyed = |at: usize| {
         let mut r = src[at + 3..].trim_start();
         if let Some(x) = r.strip_prefix("::") {
@@ -2085,18 +2117,7 @@ fn string_keyed(sc: &mut PreludeScan) -> bool {
         }
         let Some(x) = r.strip_prefix('<') else { return false };
         r = x.trim_start();
-        // (`std::string::String`, `::alloc::string::String`)
-        let path = |r: &str| -> Option<usize> {
-            let mut q = r.strip_prefix("::").map_or(r, str::trim_start);
-            q = q.strip_prefix("std").or_else(|| q.strip_prefix("alloc"))?.trim_start();
-            q = q.strip_prefix("::")?.trim_start().strip_prefix("string")?.trim_start();
-            q = q.strip_prefix("::")?.trim_start();
-            Some(r.len() - q.len())
-        };
-        if let Some(n) = path(r) {
-            r = &r[n..];
-        }
-        r.strip_prefix("String").is_some_and(|x| !x.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        string(r, path).is_some() || aliases.iter().any(|a| r.strip_prefix(a).is_some_and(|x| !x.starts_with(word)))
     };
     sc.any_text_match("Map", keyed) || sc.any_text_match("Set", keyed)
 }
@@ -2522,6 +2543,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             false
         });
+    }
+    // (`X::eq`, `<X as PartialEq>::ne` and `PartialOrd::partial_cmp` as values, of std's impls or a derive's, which
+    // have no fn: the glue acg's qualified_ord_value makes the value of)
+    for (name, path, helper) in [("eq", "::eq", "__exr_eq_dyn"), ("ne", "::ne", "__exr_ne_dyn"), ("partial_cmp", "::partial_cmp", "__exr_pcmp_dyn")] {
+        if need.contains(name) && sc.has(path) {
+            need.insert(helper);
+        }
     }
     // (an `async fn` / block's `__AsyncFut<T>`, which the parser names: before the `no_std` return too (the rest of
     //  its items below))
@@ -4279,6 +4307,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || (iter_lib && (need.contains("max") || need.contains("min")))
         || (sc.has("Ord)") || sc.has("Ord,") || sc.has("Ord for"))
             && (need.contains("max") || need.contains("min") || need.contains("clamp"))
+        // (or `Ord::max` / `<i32 as Ord>::min` as a value, whose glue is __exr_max's)
+        || (need.contains("max") || need.contains("min"))
+            && (sc.has("Ord::max") || sc.has("Ord::min") || sc.has("Ord>::max") || sc.has("Ord>::min"))
     {
         need.insert("__exr_cmp");
         // (turns Ordering into i32 when the glue calls a hand-written impl)

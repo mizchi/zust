@@ -9312,7 +9312,7 @@ impl Cx<'_> {
 
     fn resolve_call_with_exprs(
         &mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp,
-        expressions: Option<(&[&Expr], usize)>,
+        expressions: Option<(&[&Expr], usize, u64)>,
     ) -> R<(u32, FnSig)> {
         let sig = self.prog.sigs[id as usize].clone();
         if !sig.is_generic() {
@@ -9343,6 +9343,56 @@ impl Cx<'_> {
                 // check passes over as zustc's gap, not `&String`'s, which it would report)
                 let pt = Some(self.prog.partial_subst(pt, &known)).filter(|&t| !self.prog.holds_placeholder(t, 0) && !self.prog.holds_placeholder(at, 0)).unwrap_or(pt);
                 return err(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(pt), self.prog.tn(at)));
+            }
+        }
+        // (a fn item given for a parameter bounded by a trait of the program's: the item's own type, which no impl can
+        // name, not the fn pointer type it coerces to (`impl Foo for fn() -> bool`). Only a blanket impl could give it
+        // the trait (`impl<F: Fn() -> bool> Foo for F`). rustc's E0277 "the trait bound `fn() -> bool {example}: Foo`
+        // is not satisfied", traits/fn-pointer/fn-trait-cast-diagnostic). Not where the parameter is decided before the
+        // item: by a turbofish (`d::<fn()>(ex)`, decided's bits), the receiver (`W<fn()>`'s `w.m(ex)`) or an argument
+        // before it (`d(f, ex)` with `f: fn()`), whose fn pointer type the item coerces to)
+        // (a fn of std's, as the prelude has it, has no bound of the program's traits)
+        if let Some((args, skip, decided)) = expressions
+            && !self.prog.tdb.user.is_empty()
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from)
+        {
+            for (index, (&pt, &at)) in sig.params.iter().zip(arg_tys).enumerate() {
+                let (Ty::Param(k), Ty::Fn(_)) = (pt, at) else { continue };
+                if k < 64 && decided & 1 << k != 0 {
+                    continue;
+                }
+                let Some((_, bounds)) = sig.generics.get(k as usize) else { continue };
+                // (a closure-trait bound, `F: FnMut(u8)`, the usual one of a fn's value, is std's: read before the names
+                // are looked up)
+                let unmet = bounds.iter().find(|b| {
+                    let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
+                    !matches!(tr, "Fn" | "FnMut" | "FnOnce")
+                        && self.prog.tdb.user.contains(tr) && !self.prog.blanket_traits.contains(tr) && !self.prog.blanket_bounds.contains_key(tr)
+                });
+                let Some(b) = unmet else { continue };
+                let Some(arg) = index.checked_sub(skip).and_then(|i| args.get(i)) else { continue };
+                let Some(item) = self.fn_item(strip_paren(arg)) else { continue };
+                if self.prog.sigs[item as usize].is_generic() {
+                    continue;
+                }
+                let mut only = vec![None; sig.generics.len()];
+                only[k as usize] = Some(Ty::Never);
+                if sig.params[..index].iter().any(|&p| self.prog.partial_subst(p, &only) != p) {
+                    continue;
+                }
+                // (nor where the type the result is expected to have decides it, as rustc's expectation does before the
+                // arguments: `let _: Option<fn()> = accept(ex)`, or `same(ex)` of a fn returning `fn()`, whose item
+                // coerces to the `fn()` it gives. Not the type inference found for a `let` with none written, `let _ =
+                // accept(ex)`, which the item's own type decides)
+                if let Some(hint) = ret_hint && !args.iter().any(|&a| a as *const Expr as usize == self.hint_args) {
+                    let mut by_ret = vec![None; sig.generics.len()];
+                    self.prog.match_ty(sig.ret, hint, &mut by_ret);
+                    if matches!(by_ret[k as usize], Some(Ty::Fn(_))) {
+                        continue;
+                    }
+                }
+                let name = self.prog.names[item as usize].rsplit("::").next().unwrap_or("");
+                return err(span, format!("the trait bound `{} {{{name}}}: {b}` is not satisfied (E0277)", self.prog.tn(at)));
             }
         }
         // 引数から決まらない型パラメータは期待される戻り値型から (`let s: S<i64> = S::new()`)
@@ -9392,7 +9442,7 @@ impl Cx<'_> {
             self.prog.infer_callable_assoc_args(&sig.generics, &mut sol);
         }
         if sol.iter().any(|s| s.is_none_or(|ty| has_hole(self.prog, ty))) {
-            self.args_from_partial_bounds(&sig, &mut sol, expressions);
+            self.args_from_partial_bounds(&sig, &mut sol, expressions.map(|(args, skip, _)| (args, skip)));
             // A trait method's receiver can supply a callable whose Fn bound
             // names a parameter left unsolved by the method's arguments and result.
             let callable_receiver = match sig.self_ty {
@@ -9526,6 +9576,12 @@ impl Cx<'_> {
                 }
                 // Unit impls are indexed with the name of the empty tuple.
                 Ty::Unit => self.trait_candidate_where(&format!("#tuple0::{m}"), tr0.unwrap_or(""), |i| self.self_fits(i, Ty::Unit)),
+                // (an impl for a fn pointer type, `impl Foo for fn() -> u8`: `__fnptr::m` of the one for this type, as
+                // for a `dyn Foo` made of a `&fn() -> u8`; "`Foo::go` has no implementation" before. Only where the
+                // program has one: std's `FnMut` of a fn's value comes here)
+                t @ Ty::Fn(_) if !self.prog.fnptr_impls.is_empty() => {
+                    self.trait_candidate_where(&format!("__fnptr::{m}"), tr0.unwrap_or(""), |i| self.self_fits(i, t))
+                }
                 // (an impl of the trait for a reference type (`impl<'a> Foo for &'a isize`): its method, as for a
                 // `dyn Foo` made of a `&isize`)
                 // (named `__ref_m` of the referent's type: the impl of the trait the call names among them, for this
@@ -10951,6 +11007,8 @@ impl Cx<'_> {
         {
             return err(span, "selected trait implementation does not match its trait arguments (E0277)");
         }
+        // (the type parameters a turbofish, an alias's or an impl's arguments decide, before the inference's)
+        let decided = initial_types.iter().take(64).enumerate().fold(0u64, |m, (i, s)| if s.is_some() { m | 1 << i } else { m });
         if let Some(types) = inferred.filter(|types| types.callee == id) {
             for (slot, ty) in initial_types.iter_mut().zip(types.arguments) {
                 *slot = slot.or(ty);
@@ -12197,6 +12255,20 @@ impl Cx<'_> {
                         }
                     }
                 }
+                // (E0271: a fn named by its path whose result is another type than the bound's, `v.sort_by(myeq)` of
+                // a `fn myeq(&P, &P) -> bool` where the bound is `FnMut(&T, &T) -> Ordering`, or `v.sort_by(P::eq)`.
+                // Only plain types on both sides: a reference's, a parameter's or `!` may still coerce or be inferred)
+                if let (Some((_, bret)), Ty::Fn(ft), Expr::Path(_, fp)) = (&fb, t, strip_paren(a)) {
+                    let want = self.prog.partial_subst(*bret, &sol);
+                    let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit)
+                        || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].placeholder.is_none()
+                            && !self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid)));
+                    if want != ft.ret && plain(want) && plain(ft.ret) && !self.prog.has_param(want) && !self.prog.has_param(ft.ret)
+                        && let Some(name) = fp.segs.last()
+                    {
+                        return Err(self.at(super::borrowck::pos(a), format!("expected `{}` to return `{}`, but it returns `{}` (E0271)", name.name, self.prog.tn(want), self.prog.tn(ft.ret))));
+                    }
+                }
                 // (two closure-trait bounds on the parameter whose signatures take other kinds of references (`F:
                 // Fn(&char) -> bool + Fn(char) -> bool`): a closure has one signature, so it meets one of them at most
                 // (closures/multiple-fn-bounds.rs))
@@ -12634,7 +12706,7 @@ impl Cx<'_> {
         if let (Some(Ty::Dyn(d)), true) = (unsize_to, sol0.iter().any(|s| s.is_none())) {
             self.sol_from_dyn_bindings(d, sig0.ret, &mut sol0);
         }
-        let r = self.resolve_call_with_exprs(id, &arg_tys, sol0, expected, span, Some((args, skip)));
+        let r = self.resolve_call_with_exprs(id, &arg_tys, sol0, expected, span, Some((args, skip, decided)));
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
         let (mut target, sig) = r?;
         if let Some(alias) = alias_owner {
@@ -14683,15 +14755,17 @@ impl Cx<'_> {
     /// `{ let __q: &Q = a; __q.m(b..) }`, a's form (`&Q`, `&mut Q`, `Q`) as it is passed, so a coerces to Q's
     /// reference as rustc's call does (`&Bytes` derefs to `&[u8]`) and the method is Q's (#265)
     /// The module path before the trait of `<Q as a::Tr>::m` is one the program may have: none, std's, core's, the
-    /// crate's, one a `use` names, a module of the program's items, or one through which a `use` may re-export the
-    /// trait (`mod m { pub use std::clone::Clone; }`: a `use` names the trait). `<X as missing::Clone>::clone` names no
-    /// module (rustc's E0433), so it is not std's trait
+    /// crate's, one a `use` names, a module of the program's items, or, in a source with modules, one through which a
+    /// `use` may re-export the trait (`mod m { pub use std::clone::Clone; }`: a `use` names the trait or a later
+    /// segment). `<X as missing::Clone>::clone` names no module (rustc's E0433), so it is not std's trait, also beside
+    /// `use std::clone::Clone;` in a source without modules
     pub(crate) fn trait_prefix_known(&self, p: &Path) -> bool {
         let n = p.segs.len().saturating_sub(2);
         let Some(head) = p.segs[..n].first() else { return true };
         let name = head.name.as_str();
         matches!(name, "std" | "core" | "alloc" | "crate" | "self" | "super")
-            || p.segs[..=n].iter().any(|s| self.prog.use_names.contains(s.name.as_str()))
+            || self.prog.use_names.contains(name)
+            || self.prog.has_mods && p.segs[1..=n].iter().any(|s| self.prog.use_names.contains(s.name.as_str()))
             || self.prog.index.keys().any(|k| k.strip_prefix(name).is_some_and(|r| r.starts_with("::")))
     }
 
@@ -14758,7 +14832,14 @@ impl Cx<'_> {
                     | ("Hash", "hash", 1)
                     | ("Clone", "clone", 0)
             )
-            && self.prog.implements(qt, &tr.name);
+            // (or a comparison impl with trait arguments, `impl<T> PartialEq<T> for X`, whose method by the bare
+            // trait's path is X's with X: the operator)
+            && (self.prog.implements(qt, &tr.name)
+                || match tr.args.as_slice() {
+                    [] => self.prog.compares_with_self(qt, &tr.name),
+                    [crate::parse::GArg::Ty(r)] => self.parse_ty(r).is_ok_and(|r| self.prog.compares_with(qt, r, &tr.name)),
+                    _ => false,
+                });
         if !(builtin || derived) || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
             return None;
         }

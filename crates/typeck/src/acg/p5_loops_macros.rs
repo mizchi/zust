@@ -449,6 +449,18 @@ fn let_stmt(name: &str, init: Expr) -> Stmt {
     Stmt::Let(Pat::Ident(false, false, name.to_string(), None), None, Some(init), None, Default::default())
 }
 
+/// The std trait whose method a comparison method's name is, of those whose impls (std's for primitives, a derive's)
+/// have no fn the path could name: `eq` and `ne` of PartialEq, `partial_cmp`, `lt`, `le`, `gt` and `ge` of
+/// PartialOrd, `cmp`, `max` and `min` of Ord
+fn std_cmp_trait(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "eq" | "ne" => "PartialEq",
+        "partial_cmp" | "lt" | "le" | "gt" | "ge" => "PartialOrd",
+        "cmp" | "max" | "min" => "Ord",
+        _ => return None,
+    })
+}
+
 /// A value path no reading answers, named as written, as rustc's E0425 / E0433 name theirs: ``cannot find value
 /// `core::char::REPLACEMENT_CHARACTER` (unsupported path)`` (#265). `<T as Tr>::C` keeps its qualified self (the
 /// trait's path is the segments before the last). Made only here, on the error, so the readings above pay nothing
@@ -4462,15 +4474,25 @@ impl Cx<'_> {
     }
 
     /// Built-in ordering methods without a written impl can use comparison glue as a function value.
+    /// (Also PartialEq's `eq` / `ne`, PartialOrd's `partial_cmp` and Ord's `max` / `min`, of std's impls and the
+    /// derives', which have no fn either: `v.sort_by(<X as Ord>::cmp)`, `let f = <X as PartialEq>::eq;`,
+    /// `fold(X(0), <X as Ord>::max)`. The glue of two arguments of the self type, or one for `max` / `min`)
     #[cold]
     fn qualified_ord_value(&mut self, qualifier: &crate::parse::Ty, path: &Path, expected: Option<Ty>) -> Option<R<V>> {
         let [modules @ .., trait_name, member] = path.segs.as_slice() else { return None };
         let partial = trait_name.name == "PartialOrd";
-        let helper = match (trait_name.name.as_str(), member.name.as_str()) {
-            ("Ord", "cmp") => "__exr_cmp_m",
-            ("PartialOrd", method) => crate::prelude::partial_order_fn(method)?,
+        // (whether the glue takes the self type twice, as the right-hand side too: `__exr_eq_dyn::<X, X>`)
+        let (helper, twice) = match (trait_name.name.as_str(), member.name.as_str()) {
+            ("Ord", "cmp") => ("__exr_cmp_m", false),
+            ("Ord", "max") => ("__exr_max", false),
+            ("Ord", "min") => ("__exr_min", false),
+            ("PartialEq", "eq") => ("__exr_eq_dyn", true),
+            ("PartialEq", "ne") => ("__exr_ne_dyn", true),
+            ("PartialOrd", "partial_cmp") => ("__exr_pcmp_dyn", true),
+            ("PartialOrd", method) => (crate::prelude::partial_order_fn(method)?, false),
             _ => return None,
         };
+        let eq = trait_name.name == "PartialEq";
         if self.prog.user_traits.contains(&trait_name.name)
             || path.segs.iter().any(|segment| !segment.args.is_empty())
         {
@@ -4495,6 +4517,9 @@ impl Cx<'_> {
                 if partial {
                     partial_bound = self.has_self_partial_ord_bound(bounds);
                     if !partial_bound { return None; }
+                } else if eq {
+                    partial_bound = bounds.iter().any(|bound| self.prog.bound_implies(bound, &["PartialEq"], false, 0));
+                    if !partial_bound { return None; }
                 } else if !bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Ord"], false, 0)) {
                     return None;
                 }
@@ -4502,8 +4527,13 @@ impl Cx<'_> {
                 return None;
             }
         }
-        if (!partial && self.prog.maybe_unsized(ty)
-            || partial && !partial_bound && !matches!(ty, Ty::Bool | Ty::Char | Ty::Str) && !ty.is_int() && !ty.is_float())
+        // (PartialEq's and PartialOrd's glue for a primitive, or a type of the program's whose impl is the derive's:
+        // an impl the program writes has fns of its own, which the readings before this one take)
+        let derived = matches!(ty, Ty::Struct(sid) if self.prog.derived.get(&self.prog.base_of(sid))
+            .is_some_and(|traits| traits.iter().any(|name| *name == trait_name.name)));
+        let plain = matches!(ty, Ty::Bool | Ty::Char | Ty::Str) || ty.is_int() || ty.is_float() || derived;
+        if (!partial && !eq && self.prog.maybe_unsized(ty)
+            || (partial || eq) && !partial_bound && !plain)
             || self.prog.tdb.holds(self.prog, ty, &trait_name.name) != crate::traits::Ans::Yes
         {
             return None;
@@ -4511,6 +4541,9 @@ impl Cx<'_> {
         let mut helper = path_of(helper);
         helper.pos = path.pos;
         helper.segs[0].args.push(GArg::Ty(qualifier.clone()));
+        if twice {
+            helper.segs[0].args.push(GArg::Ty(qualifier.clone()));
+        }
         let helper = self.keep_expr(Expr::Path(None, helper));
         Some(self.fn_value(helper, id, expected))
     }
@@ -4956,13 +4989,17 @@ impl Cx<'_> {
             let glue = self.keep_expr(Expr::Path(None, glue));
             return self.fn_value(glue, id, _expected);
         }
-        // (and by its qualified path, `v.iter().map(<X as Clone>::clone)`: the same glue for X)
+        // (and by its qualified path, `v.iter().map(<X as Clone>::clone)`: the same glue for X, and for a primitive,
+        // `<u8 as Clone>::clone`, whose clone is a copy)
         if let Some(qt) = q.as_deref() && let [.., tr, member] = p.segs.as_slice()
             && tr.name == "Clone" && member.name == "clone" && tr.args.is_empty() && member.args.is_empty()
             && !self.prog.user_traits.contains("Clone")
             && self.trait_prefix_known(p)
-            && let Ok(ty @ Ty::Struct(sid)) = self.parse_ty(qt)
-            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
+            && let Ok(ty) = self.parse_ty(qt)
+            && match ty {
+                Ty::Struct(sid) => self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone")),
+                t => t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char),
+            }
             && self.prog.implements(ty, "Clone")
             && let Some(&id) = self.prog.index.get("__exr_clone")
         {
@@ -5178,18 +5215,54 @@ impl Cx<'_> {
         // `<S as Tr>::m`)
         if q.is_none() && segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.prog.traits.contains_key(&segs[0]) {
             if let Some(Ty::Fn(f)) = _expected {
+                // (past its reference, but not for `Ord::max` / `Ord::min`, which take self by value: the `&i32` of
+                // `fn(&'a i32, &'a i32) -> &'a i32` is theirs, for the comparison traits' arm below)
+                let by_value = matches!(segs[1].as_str(), "max" | "min") && std_cmp_trait(&segs[1]) == Some(segs[0].as_str());
                 let st = match f.params.first() {
-                    Some(Ty::Ref(_, i)) => Some(**i),
+                    Some(Ty::Ref(_, i)) if !by_value => Some(**i),
                     Some(&t) => Some(t),
                     None => None,
                 };
-                // (only when `S::m` is Tr's impl: an inherent `m` of S would answer the qualified path)
-                let tr_impl = |t: Ty| self.trait_candidate(&format!("{}::{}", self.ty_key(t), segs[1]), &segs[0]).is_some();
+                // (only when `S::m` is Tr's impl: an inherent `m` of S would answer the qualified path. Or std's
+                // impl or a derive's of a comparison trait, which has no fn: `let f: fn(&X, &X) -> Ordering = Ord::cmp`)
+                let tr_impl = |t: Ty| self.trait_candidate(&format!("{}::{}", self.ty_key(t), segs[1]), &segs[0]).is_some()
+                    || std_cmp_trait(&segs[1]) == Some(segs[0].as_str()) && !self.prog.user_traits.contains(&segs[0])
+                        && self.prog.implements(t, &segs[0]);
                 if let Some(st) = st.filter(|&t| !self.prog.has_param(t) && (t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str) || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].base.is_none())) && tr_impl(t)) {
                     if let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {}>::{}", self.prog.tn(st), segs[0], segs[1])) {
                         let ne: &Expr = self.keep_expr(ne);
                         return self.expr(ne, _expected);
                     }
+                }
+            }
+        }
+        // (`X::cmp`, `i32::eq` and `X::max` as values, of a comparison trait of std's whose impl for X is std's or a
+        // derive's, which has no fn of the name: the glue of `<X as Ord>::cmp`)
+        if q.is_none() && let [owner, member] = p.segs.as_slice() && member.args.is_empty()
+            && let Some(tr) = std_cmp_trait(&member.name)
+            && !self.prog.user_traits.contains(tr)
+        {
+            let syn = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![owner.clone()], pos: p.pos });
+            if let Ok(t) = self.parse_ty(&syn) && !self.prog.has_param(t) && self.prog.implements(t, tr) {
+                let trait_seg = crate::parse::Seg { name: tr.to_string(), args: vec![], fn_args: None, text: tr.to_string() };
+                let qualified = Path { call_origin: None, global: false, segs: vec![trait_seg, member.clone()], pos: p.pos };
+                if let Some(r) = self.qualified_ord_value(&syn, &qualified, _expected) {
+                    return r;
+                }
+            }
+            // (`Ord::cmp` itself, where a fn of known types is expected, `let f: fn(&X, &X) -> Ordering = Ord::cmp`:
+            // the self type is the first parameter's, past its reference. Not past it for `max` and `min`, which take
+            // self by value: `fn(&'a i32, &'a i32) -> &'a i32` is `<&i32 as Ord>::max`'s)
+            if owner.name == tr && owner.args.is_empty() && !self.prog.struct_index.contains_key(tr)
+                && let Some(Ty::Fn(f)) = _expected
+                && let Some(&first) = f.params.first()
+            {
+                let st = match first { Ty::Ref(_, inner) if !matches!(member.name.as_str(), "max" | "min") => *inner, t => t };
+                if !self.prog.has_param(st) && self.prog.implements(st, tr)
+                    && let Ok(Expr::Path(Some(qt), qualified)) = crate::parse::parse_expr(&format!("<{} as {tr}>::{}", self.prog.tn(st), member.name))
+                    && let Some(r) = self.qualified_ord_value(&qt, &qualified, _expected)
+                {
+                    return r;
                 }
             }
         }

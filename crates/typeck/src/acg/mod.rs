@@ -843,6 +843,7 @@ impl<'p> Cx<'p> {
             index_read: 0,
             scrut_mut: false,
             ann_init: 0,
+            hint_args: 0,
             part_vars: vec![],
             known_var: vec![],
             owned: vec![],
@@ -1293,6 +1294,20 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let Ty::Struct(sid) = receiver else { return None };
         let unbounded = prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().all(marker));
         let blanket = prog.blanket.contains_key(m) || matches!(m, "into" | "try_into" | "borrow" | "borrow_mut" | "type_id");
+        // (or one bounded by the program's traits without supertraits only (`T: Tr`, `Self` in a default method of
+        // `trait T`), calling a method that no fn of the program's or std's (as the prelude has them) takes self by:
+        // no bound gives it, nor a blanket impl. rustc's E0599, traits/issue-117794)
+        let nowhere = || {
+            prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| {
+                bs.iter().any(|b| !marker(b))
+                    && bs.iter().all(|b| marker(b) || prog.tdb.user.contains(b.split('<').next().unwrap_or(b).trim()) && !prog.bound_has_supertraits(b))
+            }) && prog.fns_named(m).is_none_or(|ids| ids.iter().all(|&id| {
+                // (an inherent method of the program's own types is not the placeholder's)
+                let sig = &prog.sigs[id as usize];
+                let own = prog.item_of.get(id as usize).copied().flatten().is_some_and(|ii| ii < prog.prelude_from);
+                !sig.has_self || own && sig.trait_of.is_none() && sig.impl_trait.is_none() && sig.self_ty.is_some()
+            }))
+        };
         let mut declared = false;
         let ruled_out = cx.env_rigid && prog.fns_named(m).into_iter().flatten().filter_map(|&id| {
             let sig = &prog.sigs[id as usize];
@@ -1301,7 +1316,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             declared = true;
             !prog.targ_traits.contains(tr) && prog.tdb.excludes_rigid(prog, receiver, tr)
         });
-        (!blanket && (unbounded || ruled_out && declared)).then(|| format!("{}no method named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]))
+        (!blanket && (unbounded || ruled_out && declared || !declared && nowhere())).then(|| format!("{}no method named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]))
     };
     let r = match r {
         Err(e) if placeholder => Err(unbounded_method(&e).unwrap_or(e)),
@@ -2129,6 +2144,10 @@ pub struct Cx<'p> {
     /// The initializer of the `let` with a type annotation being typed, by address (0 if none): the type it is
     /// expected to have is written, not what inference found
     pub ann_init: usize,
+    /// The first argument (by address) of the call that is the initializer of the `let` with no type annotation (or
+    /// `_`) being typed (0 if none): the type the call is expected to have is what inference found for the binding,
+    /// which its arguments decided, not an expectation
+    pub hint_args: usize,
     /// The variants (offset in the local, enum, variant) of the split under way (split_moved)
     pub part_vars: Vec<(i32, u32, usize)>,
     /// Locals (their drop flags) that a match left known to be one variant (enum, variant): every arm that went on
@@ -3664,6 +3683,33 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// E0277 of a `let` that makes a trait object of the program's of a fn item, `let _x: &dyn Foo = &main;` with `impl
+    /// Foo for fn()`: the item's own type, which no impl can name, is not the fn pointer type. Only a blanket impl could
+    /// give it the trait (traits/fn-pointer/suggest-wrap-parens)
+    #[inline(never)]
+    fn let_fn_item_object(&self, st: &Stmt) -> R<()> {
+        let Stmt::Let(_, Some(crate::parse::Ty::Ref(_, _, object)), Some(init), _, _) = st else { return Ok(()) };
+        let (crate::parse::Ty::Dyn(bounds), Expr::Ref(_, value)) = (&**object, strip_paren(init)) else { return Ok(()) };
+        let Some(item) = self.fn_item(strip_paren(value)) else { return Ok(()) };
+        let sig = &self.prog.sigs[item as usize];
+        if sig.is_generic() || sig.has_self {
+            return Ok(());
+        }
+        let unmet = bounds.iter().find_map(|b| match b {
+            crate::parse::Bound::Trait(_, p) => p.segs.last().map(|s| s.name.as_str()).filter(|tr| {
+                self.prog.tdb.user.contains(*tr) && !self.prog.blanket_traits.contains(*tr) && !self.prog.blanket_bounds.contains_key(*tr)
+            }),
+            _ => None,
+        });
+        let Some(tr) = unmet else { return Ok(()) };
+        let params: Vec<String> = sig.params.iter().map(|&t| self.prog.tn(t)).collect();
+        let ret = if sig.ret == Ty::Unit { String::new() } else { format!(" -> {}", self.prog.tn(sig.ret)) };
+        let name = self.prog.names[item as usize].rsplit("::").next().unwrap_or("");
+        let unsafety = if sig.is_unsafe { "unsafe " } else { "" };
+        // (solved: no type parameter is in it, so an uncalled generic fn's placeholder instance reports it too)
+        Err(self.at(expr_start(init), format!("the trait bound `{unsafety}fn({}){ret} {{{name}}}: {tr}` is not satisfied {}", params.join(", "), crate::traits::SOLVED_NO)))
+    }
+
     fn body(&mut self, f: &ItemFn, sig: &FnSig) -> R<()> {
         // (E0107: a struct or enum of the signature written with another number of lifetime arguments than it has:
         // `Foo<'_, '_, 'a>` for `struct Foo<'c, 'd>`)
@@ -4716,6 +4762,9 @@ impl Cx<'_> {
             if dropck {
                 self.let_dropck(st)?;
             }
+            if self.user_code && !self.prog.tdb.user.is_empty() {
+                self.let_fn_item_object(st)?;
+            }
             match st {
                 // (`let None = x;`: a unit variant or a constant, a pattern to test (E0005), not a new name)
                 Stmt::Let(pat, ann_ty, init, els, let_at) if !is_simple_let(pat) || els.is_some() || self.names_variant_or_const(pat) => {
@@ -5002,11 +5051,13 @@ impl Cx<'_> {
                             _ => full,
                         };
                         let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
+                        let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.as_ref().is_none_or(|a| matches!(a, crate::parse::Ty::Infer)) { first_arg(init) } else { 0 });
                         let r = match strip_paren(init) {
                             repeat @ Expr::Repeat(..) => self.repeat_lit(repeat, exp, true).map_err(|m| self.at(err_pos(init), m)),
                             _ => self.expr(init, exp),
                         };
                         self.ann_init = ai0;
+                        self.hint_args = ha0;
                         let (mut v, mut t) = r?;
                         if t == Ty::Never {
                             diverged = true;
@@ -5212,9 +5263,11 @@ impl Cx<'_> {
                     let plain = if ann_ty.is_none() && self.bk_on() { borrowck::value_tail(init) as *const Expr as usize } else { 0 };
                     let plain0 = std::mem::replace(&mut self.bk.plain_init, plain);
                     let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
+                    let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.as_ref().is_none_or(|a| matches!(a, crate::parse::Ty::Infer)) { first_arg(init) } else { 0 });
                     let args_start = self.mark_format_args_scopes(init);
                     let r = self.expr(init, ann.or(hint));
                     self.ann_init = ai0;
+                    self.hint_args = ha0;
                     self.bk.plain_init = plain0;
                     // (`let b: &mut T = a;` / `let b: &T = s.f;` with a place of a `&mut T`: a coercion site, b reborrows
                     // what it points to (rustc's `&mut *a` / `&*s.f`), not a copy or a move of it: a use of `*a` while b
@@ -7345,5 +7398,13 @@ fn ret_holds_data(t: &crate::parse::Ty, generics: &[(String, Vec<String>)], behi
                 && p.segs.iter().all(|s| s.args.iter().all(|a| matches!(a, GArg::Ty(t) if ret_holds_data(t, generics, behind))))
         }
         _ => false,
+    }
+}
+
+/// The first argument of a call or method call, by address (0 if it has none): `hint_args`'s
+fn first_arg(e: &Expr) -> usize {
+    match strip_paren(e) {
+        Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args.first().map_or(0, |a| a as *const Expr as usize),
+        _ => 0,
     }
 }
