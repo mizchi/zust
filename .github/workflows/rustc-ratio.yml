@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: write
+      statuses: write
     # (bash with pipefail: a measurement that fails under `| tee` fails its step, not the next one)
     defaults:
       run:
@@ -55,7 +56,10 @@ jobs:
       # (only main writes, and only when every ratio is at or above its floor)
       - name: Raise the floors
         if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          source scripts/publish-ci-report.sh
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           for i in 1 2 3 4; do
@@ -65,7 +69,7 @@ jobs:
               | tee -a "$GITHUB_STEP_SUMMARY"
             if git diff --quiet -- bench/rustc_ratio.txt; then exit 0; fi
             git commit -q -m "rustc ratio: floors measured on ${GITHUB_SHA::7} [skip ci]" bench/rustc_ratio.txt
-            if git push -q origin HEAD:main; then exit 0; fi
+            if publish_ci_report; then exit 0; fi
             sleep $((i * 5))
           done
           echo "::warning::could not push bench/rustc_ratio.txt (main moved on); the next run raises the floors"

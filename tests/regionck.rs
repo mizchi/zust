@@ -48,6 +48,30 @@ fn main() {
 }
 
 #[test]
+fn qualified_generic_method_uses_its_declared_trait_bound() {
+    let source = r#"
+trait Provider {
+    fn provide(&self) -> Box<Self>;
+}
+impl<T: Clone> Provider for T {
+    fn provide(&self) -> Box<Self> { Box::new(self.clone()) }
+}
+fn forward<T: Provider>(value: &T) -> Box<T> {
+    <T as Provider>::provide(value)
+}
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replace("T: Provider", "T"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("trait bound"), "{errors:?}");
+    let errors = check(&source.replace("Provider>::provide(value)", "Provider>::provide(&1u8)"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("mismatched types"), "{errors:?}");
+}
+
+#[test]
 fn closure_drop_follows_captures_instead_of_result_types() {
     let errors = check(r#"
 use std::sync::Arc;

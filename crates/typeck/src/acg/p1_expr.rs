@@ -9989,6 +9989,19 @@ impl Cx<'_> {
             if let Some(q) = qs {
                 // The type fixes Self for both `<[u8]>::make` and `<[u8] as Tr>::make`.
                 self.seg_self = self.parse_ty(q).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
+                // A concrete receiver cannot stand in for an unknown Self.
+                let signature = &self.prog.sigs[id as usize];
+                if let Some(subject) = self.seg_self
+                    && let Some(trait_name) = signature.trait_of.as_deref().filter(|_| signature.has_self)
+                    && self.placeholder_holds_trait(subject, trait_name)
+                    && let Some(arg) = cargs.first()
+                    && let Some(actual) = self.peek(arg)
+                    && actual != Ty::Never && !self.prog.has_param(actual) && !has_hole(self.prog, actual)
+                    && !self.prog.mentions_assoc(actual) && !self.prog.holds_placeholder(actual, 0)
+                {
+                    let want = self.prog.subst(signature.params[0], &[subject]);
+                    return err(expr_start(arg), format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(actual)));
+                }
             } else if let Some(declaration) = receiver_trait
                 && let Some(actual) = cargs.first().and_then(|arg| self.peek(arg))
             {

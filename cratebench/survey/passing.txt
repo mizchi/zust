@@ -132,6 +132,7 @@ miniz_oxide
 mio
 nb
 nix
+nom
 nu-ansi-term
 num-bigint
 num-conv

@@ -9659,7 +9659,8 @@ impl Cx<'_> {
                     let count = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
                     args.get(1..count).is_some_and(|trait_args| self.has_structured_bound(tr, args[0], trait_args))
                 });
-            let from_where = held_debug || held_user || (self.is_prelude_sub_declaration(id)
+            let held_parameter = tr0.is_some_and(|tr| self.placeholder_holds_trait(args[0], tr));
+            let from_where = held_debug || held_user || held_parameter || (self.is_prelude_sub_declaration(id)
                 && matches!(args.as_slice(), [lhs, rhs] if self.has_structured_sub_bound(*lhs, *rhs)));
             let imp = match args[0] {
                 _ if from_where => None,
@@ -9752,7 +9753,7 @@ impl Cx<'_> {
             // and how many trait arguments come before the method's own generics)
             let header: std::cell::RefCell<Option<(Vec<Option<Ty>>, usize)>> = std::cell::RefCell::new(None);
             let imp = imp.or_else(|| {
-                if held_debug || held_user {
+                if held_debug || held_user || held_parameter {
                     return None;
                 }
                 // (the trait's own: `Program::blanket` keeps one method of each name, of whichever trait came first, so
