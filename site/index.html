@@ -31,7 +31,11 @@
   .term .p { color: var(--muted); user-select: none; }
   .term .c { color: var(--muted); }
   .tools { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-  @media (max-width: 820px) { .tools { grid-template-columns: minmax(0, 1fr); } }
+  .tools.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 820px) { .tools, .tools.two { grid-template-columns: minmax(0, 1fr); } }
+  a.tool { color: inherit; text-decoration: none; }
+  a.tool:hover { border-color: var(--accent); }
+  a.tool h3 { color: var(--accent); }
   .tool { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; display: flex; flex-direction: column; gap: 8px; }
   .tool h3 { margin: 0; font: 500 17px var(--mono); }
   .tool p { margin: 0; font-size: 14px; }
@@ -40,6 +44,7 @@
   @media (max-width: 820px) { .cols { grid-template-columns: minmax(0, 1fr); } }
   .bar-row { display: grid; grid-template-columns: 9.5em minmax(0, 1fr) 4.2em; align-items: center; gap: 10px; font-size: 13px; }
   .bar-row .name { font-family: var(--mono); }
+  .bar-row .name small { display: block; font: 12px var(--sans); color: var(--muted); font-variant-numeric: tabular-nums; }
   .bar-row .track, .bar-row .fill { display: block; }
   .bar-row .track { height: 10px; background: var(--grid); border-radius: 5px; overflow: hidden; }
   .bar-row .fill { height: 100%; background: var(--accent); border-radius: 5px; width: 0; }
@@ -73,7 +78,7 @@
     </nav>
     <nav class="toc" aria-label="On this page">
       <p class="label">On this page</p>
-      <a href="#speed">Measured on every push</a>
+      <a href="#measured">What is measured</a>
       <a href="#tools">Three tools</a>
       <a href="#try">Try it</a>
       <a href="#coverage">How much of Rust</a>
@@ -84,8 +89,8 @@
 
 <main class="wrap stack">
   <section class="hero">
-    <p class="eyebrow">A compiler for a subset of Rust</p>
-    <h1>Edit one function, rebuild in milliseconds.</h1>
+    <p class="eyebrow">Experimental · Linux x86-64</p>
+    <h1>A compiler for a subset of Rust</h1>
     <p class="lede">zustc has its own lexer, parser and type inference, generates code with Cranelift or its own small x86-64
       backend, and is tuned for the edit-and-rebuild loop: rebuild time, peak memory, cache size and binary size.
       It compiles itself.</p>
@@ -96,16 +101,17 @@
     </div>
   </section>
 
-  <section class="sec" id="speed">
-    <h2>Measured on every push</h2>
-    <p class="note">Latest CI run (<span id="kpi-commit">—</span>) on generated programs of 5000 functions, shared GitHub Actions runners.</p>
-    <div class="tiles" id="kpi-tiles">
-      <div class="tile"><span class="tl">Build after editing one function</span><span class="big" data-b="gen5000 build edit 1 fn">—</span><span class="sub">gen5000</span></div>
-      <div class="tile"><span class="tl">No-op build</span><span class="big" data-b="gen5000 build noop">—</span><span class="sub">nothing changed, no link</span></div>
-      <div class="tile"><span class="tl">Cold build</span><span class="big" data-b="gen5000 build cold">—</span><span class="sub">gen5000</span></div>
-      <div class="tile"><span class="tl"><code>zustc check</code></span><span class="big" data-b="gen5000 check">—</span><span class="sub">gen5000</span></div>
-      <div class="tile"><span class="tl">Build cache</span><span class="big" data-b="gen5000 cache">—</span><span class="sub">gen5000, on disk</span></div>
-      <div class="tile"><span class="tl">LSP go-to-definition</span><span class="big" data-b="lsp definition p50">—</span><span class="sub">zust-analyzer, p50</span></div>
+  <section class="sec" id="measured">
+    <h2>What is measured</h2>
+    <p class="note">Each push to main is measured on shared GitHub Actions runners: build times, instruction counts, peak
+      memory and binary and cache size on generated programs; the run time of small programs built with <code>-O</code>;
+      zust-analyzer's latency and how often its answers match rust-analyzer's; and rustc's tests/ui. Build times against
+      other tools are measured on libraries, real-world apps and generated code.</p>
+    <div class="tools two">
+      <a class="tool" href="benchmarks/"><h3>Benchmarks</h3><p>Every number from each push to main, over time, with the
+        commit that moved it.</p></a>
+      <a class="tool" href="compare/"><h3>Against rustc, forge, blaze</h3><p>The same builds and edits timed with each
+        tool, one pattern at a time, including where zust is slower.</p></a>
     </div>
   </section>
 
@@ -144,13 +150,14 @@
     <div class="cols">
       <div class="sec">
         <h2>How much of Rust</h2>
-        <p class="note">rustc's own UI tests (rust-lang/rust 1.100.0 <code>tests/ui</code>), counting only tests zustc can be asked to
-          handle. Latest CI run: <span id="ui-commit">—</span>.</p>
+        <p class="note">rustc's own UI tests (rust-lang/rust 1.100.0 <code>tests/ui</code>), over the tests zustc can be asked to
+          handle: tests that need nightly features, auxiliary crates, other compiler flags, revisions or another platform
+          are not counted, nor those rustc itself fails when run the same way. Latest CI run: <span id="ui-commit">—</span>.</p>
         <div class="bars" id="ui-bars">
-          <div class="bar-row" data-k="run_pass"><span class="name">run-pass</span><span class="track"><span class="fill"></span></span><span class="v">—</span></div>
-          <div class="bar-row" data-k="check_pass"><span class="name">check-pass</span><span class="track"><span class="fill"></span></span><span class="v">—</span></div>
-          <div class="bar-row" data-k="build_pass"><span class="name">build-pass</span><span class="track"><span class="fill"></span></span><span class="v">—</span></div>
-          <div class="bar-row" data-k="compile_fail"><span class="name">compile-fail</span><span class="track"><span class="fill"></span></span><span class="v">—</span></div>
+          <div class="bar-row" data-k="run_pass"><span class="name">run-pass<small></small></span><span class="track"><span class="fill"></span></span><span class="v">—</span></div>
+          <div class="bar-row" data-k="check_pass"><span class="name">check-pass<small></small></span><span class="track"><span class="fill"></span></span><span class="v">—</span></div>
+          <div class="bar-row" data-k="build_pass"><span class="name">build-pass<small></small></span><span class="track"><span class="fill"></span></span><span class="v">—</span></div>
+          <div class="bar-row" data-k="compile_fail"><span class="name">compile-fail<small></small></span><span class="track"><span class="fill"></span></span><span class="v">—</span></div>
         </div>
         <p class="note" id="ui-pending" hidden></p>
       </div>
@@ -161,9 +168,8 @@
             are partial, so it does not replace rustc for checking correctness. zust-analyzer implements part of what
             rust-analyzer does.</p>
         </div>
-        <p class="note">This repository's history spans <span id="history-days">about two weeks</span>, and almost all of its commits were made by
-          coding agents, with rustc's test suite as the spec and the KPIs checked on every change.
-          <a href="dashboard/">See the retrospective.</a></p>
+        <p class="note">Almost all of this repository's commits were made by coding agents, with rustc's test suite as the
+          spec and the benchmarks checked on every change. <a href="dashboard/">See the retrospective.</a></p>
       </div>
     </div>
   </section>
@@ -188,53 +194,25 @@
 
 <script>
 (() => {
-  // Latest numbers from the benchmark history: the compact copy the /benchmarks/ page reads (scripts/bench_site.py),
-  // not dev/bench/data.js, which is tens of MB. Each suite's numbers are from the last commit it measured.
-  fetch('benchmarks/data/bench.json').then((r) => (r.ok ? r.json() : Promise.reject())).then((B) => {
-    const latest = {};
-    for (const key of ['zustc', 'zust-analyzer']) {
-      const benches = Object.entries(B.suites?.[key]?.benches || {});
-      let i = B.commits.length - 1;
-      while (i >= 0 && !benches.some(([, s]) => s.v[i] != null)) i--;
-      if (i < 0) continue;
-      for (const [name, s] of benches) if (s.v[i] != null) latest[name] = { value: s.v[i], unit: s.unit };
-      if (key === 'zustc') document.getElementById('kpi-commit').textContent = B.commits[i][0].slice(0, 7);
-    }
-    const show = (b) => {
-      if (b.unit === 'ms') return b.value < 10 ? `${b.value.toFixed(2)} ms` : `${Math.round(b.value)} ms`;
-      if (b.unit === 'KiB') return b.value >= 1024 ? `${(b.value / 1024).toFixed(1)} MiB` : `${Math.round(b.value)} KiB`;
-      return `${b.value} ${b.unit}`;
-    };
-    document.querySelectorAll('[data-b]').forEach((n) => { const b = latest[n.dataset.b]; if (b) n.textContent = show(b); });
-  }).catch(() => {});
+  const fmt = (n) => n.toLocaleString('en');
   fetch('dashboard/data/ui.json').then((r) => (r.ok ? r.json() : Promise.reject())).then((rows) => {
     const u = rows[rows.length - 1];
     document.getElementById('ui-commit').textContent = u.commit.slice(0, 7);
     document.querySelectorAll('#ui-bars .bar-row').forEach((row) => {
-      const v = u[row.dataset.k + '_rate']; if (v == null) return;
+      const v = u[row.dataset.k + '_rate'], n = u[row.dataset.k + '_passing']; if (v == null) return;
       row.querySelector('.fill').style.width = v + '%';
       row.querySelector('.v').textContent = v.toFixed(1) + '%';
+      // (the tests counted: the passing ones over the rate, as scripts/retro/extract.py counts them)
+      if (n != null && v > 0) row.querySelector('.name small').textContent = `${fmt(n)} of ${fmt(Math.round(n / (v / 100)))}`;
     });
   }).catch(() => {});
-  // (how long the history is: the retrospective's first and last day, so the page does not go stale)
-  fetch('dashboard/data/daily.json').then((r) => (r.ok ? r.json() : Promise.reject())).then((rows) => {
-    if (!rows.length) return;
-    const days = Math.round((Date.parse(rows[rows.length - 1].date) - Date.parse(rows[0].date)) / 864e5) + 1;
-    document.getElementById('history-days').textContent = `about ${days} days`;
-  }).catch(() => {});
-  // (what the open pull requests add, and how far 90% is: the retrospective's forecast dataset)
+  // (every kind together, from the retrospective's forecast dataset: the last CI run that measured every kind)
   fetch('dashboard/data/forecast.json').then((r) => (r.ok ? r.json() : Promise.reject())).then((rows) => {
     const a = rows.find((r) => r.kind === 'all');
     if (!a) return;
     const n = document.getElementById('ui-pending');
-    // (reached when nothing is needed; the days are rounded, so "under a day" rather than 0 with tests left)
-    const d = (v) => (v < 1 ? 'less than a day' : `about ${Math.round(v)} days`);
-    const days = a.needed === 0 ? ' 90% is reached.' : a.days_linear == null ? ''
-      : ` 90% of them is ${d(a.days_linear)} away at the last two days' pace (${Math.round(a.pace_per_day)} tests a day), or ${a.days_geometric == null ? 'longer' : d(a.days_geometric)} if it slows down as the easier tests are taken.`;
-    // (the CI run these totals are from: the last that measured every kind, which may be older than the bars')
-    n.textContent = `All kinds, CI run ${a.commit.slice(0, 7)}: ${a.passing.toLocaleString('en')} of ${a.applicable.toLocaleString('en')} (${a.rate.toFixed(1)}%). ` +
-      (a.pending ? `Open pull requests add ${a.pending.toLocaleString('en')} more (${a.rate_with_pending.toFixed(1)}%).` : '') + days + ' ';
-    const l = document.createElement('a'); l.href = 'dashboard/#progress'; l.textContent = 'By kind and by pull request.';
+    n.textContent = `All kinds, CI run ${a.commit.slice(0, 7)}: ${fmt(a.passing)} of ${fmt(a.applicable)} (${a.rate.toFixed(1)}%). `;
+    const l = document.createElement('a'); l.href = 'dashboard/#ui'; l.textContent = 'Over time, by kind.';
     n.append(l); n.hidden = false;
   }).catch(() => {});
 })();

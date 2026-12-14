@@ -526,7 +526,7 @@
       (R.worst ? ` It is furthest behind rustc on ${R.worst.col.label} in ${R.worst.row.key} (${fmtX(R.worst.cell.r)}).` : '');
     document.getElementById('tiles').replaceChildren(
       ...[R, B, F].filter((M) => M.cells.length).map((M) => tile(`Ahead of ${M.target.label}`, `${M.ahead.length} / ${M.cells.length}`,
-        `patterns · median ${fmtX(M.median)}`, M.median >= 1 ? 'good' : 'bad')),
+        `patterns${M.byGroup.length === 1 ? `, ${M.byGroup[0].g.label.toLowerCase()} only` : ''} · median ${fmtX(M.median)}`, M.median >= 1 ? 'good' : 'bad')),
       ...(R.best ? [tile('Furthest ahead of rustc', fmtX(R.best.cell.r), `${R.best.row.key} · ${R.best.col.label}`, 'good')] : []),
       ...(R.worst ? [tile('Furthest behind rustc', fmtX(R.worst.cell.r), `${R.worst.row.key} · ${R.worst.col.label}`, 'bad')] : []),
     );

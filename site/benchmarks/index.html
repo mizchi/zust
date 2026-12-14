@@ -62,12 +62,12 @@
     <nav class="toc" aria-label="On this page">
       <p class="label">On this page</p>
       <a href="#tiles">Summary</a>
-      <a href="#build">zustc: rebuilds and check</a>
-      <a href="#size">zustc: memory and sizes</a>
-      <a href="#run">zustc: run time</a>
+      <a href="#ui">rustc's tests/ui</a>
       <a href="#lsp">zust-analyzer</a>
       <a href="#parity">Against rust-analyzer</a>
-      <a href="#ui">rustc's tests/ui</a>
+      <a href="#run">Run time of its code</a>
+      <a href="#build">Generated programs: builds</a>
+      <a href="#size">Generated programs: sizes</a>
       <a href="#latest">Every number</a>
       <a href="#method">How it is measured</a>
     </nav>
@@ -89,12 +89,12 @@
 
   <section class="tiles" id="tiles" aria-label="Summary"></section>
 
-  <section class="sec" id="build"></section>
-  <section class="sec" id="size"></section>
-  <section class="sec" id="run"></section>
+  <section class="sec" id="ui"></section>
   <section class="sec" id="lsp"></section>
   <section class="sec" id="parity"></section>
-  <section class="sec" id="ui"></section>
+  <section class="sec" id="run"></section>
+  <section class="sec" id="build"></section>
+  <section class="sec" id="size"></section>
   <section class="sec" id="other" hidden></section>
 
   <section class="sec" id="latest">
@@ -109,11 +109,12 @@
   <details class="fold" id="method">
     <summary>How it is measured</summary>
     <ul>
-      <li><code>bench/ci_bench.py</code>: gen1000 and gen5000, generated programs of 1000 and 5000 functions (cold build,
-        no-op build, a build after editing one function, <code>check</code>, peak memory, binary and cache size, and the
-        instruction counts under valgrind); bench/rt's small programs built with <code>-O</code> and run; zust-analyzer on
-        zustc's own sources (each request's median latency, startup, memory) and its answers against rust-analyzer's.</li>
       <li><code>bench/rust_ui.py</code>: rustc's tests/ui, the pass rate over the tests zustc can be asked to handle.</li>
+      <li><code>bench/ci_bench.py</code>: zust-analyzer on zustc's own sources (each request's median latency, startup,
+        memory) and its answers against rust-analyzer's; bench/rt's small programs built with <code>-O</code> and run; and
+        gen1000 and gen5000, generated programs of 1,000 and 5,000 functions (cold build, no-op build, a build after
+        editing one function, <code>check</code>, peak memory, binary and cache size, and the instruction counts under
+        valgrind).</li>
       <li>github-action-benchmark stores each run on the gh-pages branch (<a href="../dev/bench/data.js">dev/bench/data.js</a>);
         the Pages workflow turns it into this page's <code>data/bench.json</code> (<code>scripts/bench_site.py</code>) after
         each run.</li>
@@ -181,19 +182,19 @@
     const one = (suite, bench, title) => ({title: title || en(bench), suite, series: [{bench, label: ''}]});
     const pair = (metric) => ({title: ZUSTC[metric], suite: 'zustc', series: PROGS.map((p) => ({bench: `${p} ${metric}`, label: p}))});
     const S = [
-      {id: 'build', title: 'zustc: rebuilds and check', note: 'gen1000 and gen5000, generated programs of 1000 and 5000 functions. The instruction counts first: they move only when zustc does.',
-        charts: ['build edit 1 fn instructions', 'check instructions', 'build noop instructions', 'build edit 1 fn', 'check', 'build cold', 'build noop'].map(pair)},
-      {id: 'size', title: 'zustc: memory and sizes', note: 'The peak RSS of a cold build, the binary, and the cache zustc keeps next to it.',
-        charts: ['build cold peak RSS', 'binary', 'cache'].map(pair)},
-      {id: 'run', title: 'zustc: run time of its code', note: "bench/rt's small programs built with -O, then run.",
-        charts: names('zustc').filter((n) => n.startsWith('rt/')).map((n) => one('zustc', n, n.replace(/ run \(-O\)$/, '')))},
+      {id: 'ui', title: "rustc's tests/ui", note: 'The pass rate over the tests zustc can be asked to handle, and the passing tests, by kind (higher is better).',
+        charts: names('rustc tests/ui').map((n) => one('rustc tests/ui', n, n.replace(/^tests\/ui /, '')))},
       {id: 'lsp', title: 'zust-analyzer', note: "On zustc's own sources: the median latency of each request, the time to index, and the memory.",
         charts: names('zust-analyzer').map((n) => one('zust-analyzer', n, n.replace(/^lsp /, '')))},
       {id: 'parity', title: 'zust-analyzer against rust-analyzer', note: "How often zust-analyzer's answer matches rust-analyzer's on the same requests (higher is better).",
         charts: [...names('zust-analyzer parity with rust-analyzer')].sort((a, b) => (/一致の平均/.test(b) ? 1 : 0) - (/一致の平均/.test(a) ? 1 : 0))
           .map((n) => one('zust-analyzer parity with rust-analyzer', n, en(n).replace(/^parity /, '')))},
-      {id: 'ui', title: "rustc's tests/ui", note: 'The pass rate over the tests zustc can be asked to handle, and the passing tests, by kind (higher is better).',
-        charts: names('rustc tests/ui').map((n) => one('rustc tests/ui', n, n.replace(/^tests\/ui /, '')))},
+      {id: 'run', title: 'zustc: run time of its code', note: "bench/rt's small programs built with -O, then run.",
+        charts: names('zustc').filter((n) => n.startsWith('rt/')).map((n) => one('zustc', n, n.replace(/ run \(-O\)$/, '')))},
+      {id: 'build', title: 'zustc on generated programs: builds and check', note: 'gen1000 and gen5000 are programs of 1,000 and 5,000 functions of one shape, written by bench/gen.py: integer loops and arithmetic, no structs, generics or traits. One edit changes one function body. The instruction counts first: they move only when zustc does.',
+        charts: ['build edit 1 fn instructions', 'check instructions', 'build noop instructions', 'build edit 1 fn', 'check', 'build cold', 'build noop'].map(pair)},
+      {id: 'size', title: 'zustc on generated programs: memory and sizes', note: 'The same two programs: the peak RSS of a cold build, the binary, and the cache zustc keeps next to it.',
+        charts: ['build cold peak RSS', 'binary', 'cache'].map(pair)},
     ];
     const used = new Set(S.flatMap((s) => s.charts.flatMap((c) => c.series.map((x) => `${c.suite}\t${x.bench}`))));
     const rest = Object.entries(D.suites).flatMap(([suite, s]) => Object.keys(s.benches).filter((b) => !used.has(`${suite}\t${b}`)).map((b) => one(suite, b, `${suite}: ${en(b)}`)));
@@ -202,9 +203,10 @@
     for (const s of S) s.charts = s.charts.filter((c) => c.series.some((x) => D.suites[c.suite] && D.suites[c.suite].benches[x.bench]));
     return S.filter((s) => s.charts.length);
   }
-  const TILES = [['zustc', 'gen5000 build edit 1 fn instructions', 'Rebuild after one edit, gen5000'], ['zustc', 'gen5000 check instructions', 'check, gen5000'],
-    ['zustc', 'gen5000 build cold', 'Cold build, gen5000'], ['zust-analyzer', 'lsp definition p50', 'LSP definition, p50'],
-    ['zust-analyzer parity with rust-analyzer', 'parity 一致の平均', 'Parity with rust-analyzer'], ['rustc tests/ui', 'tests/ui run-pass pass rate', 'tests/ui run-pass']];
+  // (one number from each area, the generated programs' builds among them)
+  const TILES = [['rustc tests/ui', 'tests/ui run-pass pass rate', 'tests/ui run-pass'], ['rustc tests/ui', 'tests/ui compile-fail pass rate', 'tests/ui compile-fail'],
+    ['zust-analyzer parity with rust-analyzer', 'parity 一致の平均', 'Parity with rust-analyzer'], ['zust-analyzer', 'lsp definition p50', 'LSP definition, p50'],
+    ['zustc', 'gen5000 build edit 1 fn instructions', 'Rebuild after one edit, generated program']];
 
   const fmtV = (v, unit) => {
     if (v == null || isNaN(v)) return '—';
