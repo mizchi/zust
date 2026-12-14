@@ -417,6 +417,7 @@ struct Inf<'p> {
     // binding over one is a path value, `obj.strip_prefix(dir)` std's Path::strip_prefix (cc))
     path_slice_vars: crate::fxhash::FxSet<u32>,
     path_to_owned_calls: Vec<u64>,
+    as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     os_texts: Option<Box<OsTextHints>>,
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
@@ -519,6 +520,7 @@ pub struct TextTypes {
     pub os_string_calls: Box<[(crate::parse::Pos, u64)]>,
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
+    pub as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
@@ -707,6 +709,7 @@ fn infer_block(
         path_values: Default::default(),
         path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
+        as_ref_text_results: Default::default(),
         os_texts: None,
         box_try_into: vec![],
         vec_box_conversions: vec![],
@@ -987,6 +990,7 @@ fn infer_block(
     let texts = TextTypes {
         types: texts,
         path_to_owned: s.path_to_owned_calls,
+        as_ref_text_results: s.as_ref_text_results,
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
         ambiguity: s.ambiguous_sum,
@@ -2685,6 +2689,15 @@ impl Inf<'_> {
                         matches!(t, PTy::Array(_, n) if crate::ast_types::infer_array_len(n))
                     }).map(|t| self.ty_var(t));
                     let ann = if ann_len.is_none() { ann_ty.as_ref().and_then(|t| self.parse_ty(t)) } else { None };
+                    if !self.prog.as_ref_text_targets.is_empty() && ann == Some(Ty::Ref(false, intern(Ty::Str)))
+                        && let (Some(written), Some(init)) = (ann_ty, init)
+                        && let call @ Expr::MethodCall(_, method, generics, args, _) = crate::program::strip_parens(init)
+                        && method == "as_ref" && generics.is_empty() && args.is_empty()
+                        && let Ok(crate::types::TySyn::Ref(false, target)) = crate::ast_types::tysyn(written, None)
+                        && let Some(target) = self.prog.text_target(&target)
+                    {
+                        self.as_ref_text_results.insert(call as *const Expr as usize, target);
+                    }
                     let v = match init {
                         Some(init) if let Some(array) = ann_len => {
                             let init = self.expr_expected_var(init, Some(array));

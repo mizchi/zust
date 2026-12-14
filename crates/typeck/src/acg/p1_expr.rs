@@ -10025,8 +10025,20 @@ impl Cx<'_> {
                                 _ => self.ty_key(st),
                             };
                             let name = format!("{owner}::{}", p.segs[1].name);
+                            let text_target = if tr == "AsRef" && !self.prog.as_ref_text_targets.is_empty()
+                                && wa.as_slice() == [Ty::Str]
+                                && let [GArg::Ty(written)] = p.segs[0].args.as_slice()
+                            {
+                                crate::ast_types::tysyn(written, None).ok().and_then(|ty| self.prog.text_target(&ty))
+                            } else {
+                                None
+                            };
                             explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
-                                (self.prog.impl_fn_targs.get(&c) == Some(&wa)
+                                let concrete = self.prog.impl_fn_targs.get(&c) == Some(&wa)
+                                    && text_target.is_none_or(|target| {
+                                        self.prog.as_ref_text_targets.get(&c).copied().unwrap_or(crate::program::TextTarget::Str) == target
+                                    });
+                                (concrete
                                     || self.prog.generic_impl_fn_targs.get(&c).is_some_and(|patterns| self.generic_impl_targs_match(c, st, patterns, &wa)))
                                     && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
                             });
