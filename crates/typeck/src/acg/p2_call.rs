@@ -4911,7 +4911,10 @@ impl Cx<'_> {
             let found = match found {
                 Some(id) if !explicit && self.user_code && (!prog.own_src.is_empty() || prog.expanded_struct_trait_source.is_some())
                     && self.struct_trait_out_of_scope(id, sid, &name) => {
-                    let visible = |c: u32| c != id && fits_pin(c, sid) && !self.struct_trait_out_of_scope(c, sid, &name);
+                    let visible = |c: u32| {
+                        c != id && fits_pin(c, sid) && self.self_fits(c, receiver)
+                            && !self.struct_trait_out_of_scope(c, sid, &name)
+                    };
                     let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
                     let other = prog.overloads.get(&key).into_iter().flatten().copied()
                         .find(|&c| prog.sigs[c as usize].has_self && prog.sigs[c as usize].impl_trait.is_some() && visible(c))
