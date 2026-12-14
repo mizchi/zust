@@ -6268,7 +6268,13 @@ impl Cx<'_> {
                 !self.bk_ret_from(id, index + 1)
                     && self.elided_argument_apart(id, sig, index + 1, param)
             });
-            if apart {
+            let outer_apart = !apart && matches!(pt, Ty::Ref(..)) && declaration.is_some_and(|id| {
+                let from = self.prog.sigs[id as usize].ret_from;
+                from & crate::types::OPAQUE_FROM == 0
+                    && !self.bk_ret_from(id, index + 1)
+                    && self.bk_ret_skips_reference_region(id, index + 1)
+            });
+            if apart || outer_apart {
                 self.bk_frame();
             }
             let result = self.expr(a, Some(pt));
@@ -6276,8 +6282,20 @@ impl Cx<'_> {
                 (Ok((_, actual)), Ty::Ref(mutable, _)) if *actual != Ty::Never => self.bk_reborrow_arg(a, mutable, false),
                 _ => None,
             };
-            if apart {
+            if apart || outer_apart {
                 let mut sources = self.bk_frame_end_quiet();
+                if outer_apart {
+                    // Keep loans inside the referent in the result. Only the borrow made for the call ends here.
+                    let outer = loan.or_else(|| {
+                        let Expr::Ref(_, place) = strip_paren(a) else { return None };
+                        self.bk.loan_of.get(&(&**place as *const Expr as usize)).copied()
+                    });
+                    for &source in &sources {
+                        if !matches!(source, borrowck::Src::Loan(id) if outer == Some(id)) {
+                            self.bk.src(source);
+                        }
+                    }
+                }
                 sources.extend(loan.map(borrowck::Src::Loan));
                 self.bk_call_temp_all(&sources);
             } else if let Some(loan) = loan && !self.rg.on {
