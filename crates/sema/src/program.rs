@@ -20016,7 +20016,10 @@ impl Program {
             let following = toks.get(k + 1);
             let projection = following.is_some_and(|n| n.text == ":" && n.joint)
                 && toks.get(k + 2).is_some_and(|n| n.text == ":");
-            if k == 0 || toks[k - 1].text == ":" || projection && t.text == "Self"
+            // Keep the written spelling of projections with their own arguments.
+            // In particular, a GAT can use a lifetime bound by the callable.
+            let projection_with_args = projection && toks.get(k + 4).is_some_and(|n| matches!(n.text.as_str(), "<" | ":"));
+            if k == 0 || toks[k - 1].text == ":" || projection && t.text == "Self" || projection_with_args
                 || following.is_some_and(|n| n.text == "=" || n.text == ":" && !projection)
             {
                 return None;
