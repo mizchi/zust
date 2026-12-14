@@ -17,16 +17,16 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 10:07 UTC on `9a5ba71`: 258 of 273 crates build (95.3% of their downloads); 28 errors in 13 packages.
+Survey of 2026-12-14 10:41 UTC on `0b5e11d`: 260 of 273 crates build (95.8% of their downloads); 27 errors in 12 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.0% | 3 |
-| 2 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 3 |
-| 3 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.6% | 0 |
-| 4 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.6% | 0 |
-| 5 | a loan kept after copying a shared-reference field through Deref | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 0 |
-| 6 | cannot borrow `…` as mutable because it is also borrowed as immutable (at N:N) | none yet | 0.4% | 0 |
+| 2 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.6% | 0 |
+| 3 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.6% | 0 |
+| 4 | a loan kept after copying a shared-reference field through Deref | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 0 |
+| 5 | cannot borrow `…` as mutable because it is also borrowed as immutable (at N:N) | none yet | 0.4% | 0 |
+| 6 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 0.3% | 1 |
 | 7 | false E0119: impls read as overlapping | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 |
 | 8 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
 | 9 | expected N arguments, found N | none yet | 0.1% | 0 |
@@ -39,8 +39,8 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.0% | 1 | mismatched types (to sort by cause) |
-| T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 1 | a loan kept after copying a shared-reference field through Deref |
+| T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.3% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 | false E0119: impls read as overlapping |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 

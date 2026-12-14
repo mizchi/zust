@@ -50,6 +50,7 @@ der
 deranged
 derive_more[from]
 digest
+dyn-clone
 either
 embassy-embedded-hal
 embassy-executor[executor-thread,platform-std]
@@ -178,6 +179,7 @@ rustls-pki-types
 rustls-webpki
 ryu
 same-file
+schemars
 scopeguard
 semver
 serde
