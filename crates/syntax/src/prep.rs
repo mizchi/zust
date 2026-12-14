@@ -23,10 +23,11 @@ pub struct Prep {
     pub text: String,
     /// When nested items were moved to the end: (start line in the input (0-based), number of newlines) of each moved item
     pub moved: Option<Vec<(usize, usize)>>,
-    expanded_lint_source: Option<String>,
-    module_scope_source: Option<Box<ModuleScopeSource>>,
+    pub(crate) expanded_lint_source: Option<String>,
+    pub(crate) module_scope_source: Option<Box<ModuleScopeSource>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModuleScopeSource {
     pub source: String,
     pub(crate) offsets: crate::macro_spans::ScopeOffsets,
@@ -139,7 +140,7 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
 /// input_expanded: the source is a workspace crate's expansion with its dependencies' expanded interfaces
 /// (PrepMemo::expanded), whose macros expand_for_prep finds nothing left of: it is not run (with
 /// ZUSTC_PREP_EXPAND_VERIFY it is, and must leave the text as it is)
-fn prep_full_with_spans(
+pub(crate) fn prep_full_with_spans(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
     module_scope_lines: Option<usize>, input_expanded: bool,
 ) -> R<Prep> {
@@ -446,7 +447,7 @@ pub fn has_hoist_mark(text: &str) -> bool {
     text.len() >= HOIST_MARK.len() && hoist_mark_offsets(text).next().is_some()
 }
 
-fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
     hoist_mark_offsets(text).filter(|&start| start == 0 || text.as_bytes()[start - 1] == b'\n')
 }
 
@@ -473,7 +474,7 @@ pub fn marked(p: Prep) -> String {
     marked_with_spans(p, None)
 }
 
-fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
+pub(crate) fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
     let Some(info) = &p.moved else { return p.text };
     let b = p.text.as_bytes();
     let total_nl = b.iter().filter(|&&c| c == b'\n').count();
@@ -599,6 +600,17 @@ pub struct PrepMemo {
     /// The source is a workspace crate's expansion with its dependencies' expanded interfaces (build_workspace's):
     /// its macros are not expanded again (prep_full_with_spans)
     pub expanded: bool,
+    /// The last build's record of this crate's full preparation, which the next preparation predicts its result from
+    /// (prep_spec), set by the session that keeps it
+    pub spec_record: Option<crate::prep_spec::PrepRecord>,
+    /// Whether to keep the record of the full preparation (spec_new): the session will write it for the next build
+    pub spec_keep: bool,
+    /// The record to keep, of the last preparation
+    pub spec_new: Option<crate::prep_spec::PrepRecord>,
+    /// The full preparation running beside an analysis of the prediction
+    spec: Option<crate::prep_spec::Speculation>,
+    /// The full preparation's result, for the analysis done again after a prediction it is not
+    spec_real: Option<crate::prep_spec::Real>,
 }
 
 impl PrepMemo {
@@ -614,11 +626,96 @@ impl PrepMemo {
         self.keep_first = true;
     }
 
-    /// Forgets the chunks (not the number of calls, nor keep_from_first)
+    /// Forgets the chunks (not the number of calls, nor keep_from_first, nor the speculation's state)
     fn forget(&mut self) {
         let rmeta = std::mem::take(&mut self.rmeta);
-        *self = PrepMemo { calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded, ..PrepMemo::default() };
+        let (spec_record, spec_new, spec, spec_real) = (self.spec_record.take(), self.spec_new.take(), self.spec.take(), self.spec_real.take());
+        *self = PrepMemo {
+            calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded,
+            spec_record, spec_keep: self.spec_keep, spec_new, spec, spec_real, ..PrepMemo::default()
+        };
     }
+
+    /// Whether the full preparation running beside the analysis has found its result is not the prediction
+    pub fn speculation_missed(&self) -> bool {
+        self.spec.as_ref().is_some_and(crate::prep_spec::Speculation::missed)
+    }
+
+    /// Waits for the full preparation that runs beside the analysis: None without one, Some(true) when its result is
+    /// the prediction, Some(false) when not (the next preparation then takes its result, or prepares in full). The
+    /// record to keep is spec_new after it
+    pub fn finish_speculation(&mut self) -> Option<bool> {
+        let (same, real, record) = self.spec.take()?.finish();
+        self.spec_new = record;
+        if !same {
+            self.spec_real = real;
+        }
+        Some(same)
+    }
+
+    /// The number of calls, to put back for an analysis done again
+    pub fn calls(&self) -> u32 {
+        self.calls
+    }
+
+    pub fn set_calls(&mut self, calls: u32) {
+        self.calls = calls;
+    }
+}
+
+/// The preparation of a workspace crate whose session keeps its record (PrepMemo::spec_keep): the result a missed
+/// prediction found, a prediction (prep_spec) with the full preparation beside it, or the full preparation, recorded
+fn spec_prep(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, memo: &mut PrepMemo,
+    mut spans: Option<&mut MacroSpans>, scope_lines: Option<usize>,
+) -> R<String> {
+    if let Some(real) = memo.spec_real.take() {
+        let (text, f, spans_out, lint, scope) = real?;
+        fix.extend(f);
+        if let (Some(s), Some(out)) = (spans, spans_out) {
+            *s = out;
+        }
+        memo.expanded_lint_source = lint;
+        memo.module_scope_source = scope;
+        return Ok(text);
+    }
+    let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
+    let spans_in = spans.as_deref().cloned();
+    let record = memo.spec_record.take();
+    if memo.expanded && std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none()
+        && let Some(rec) = &record
+        && let Some(predicted) = crate::prep_spec::predict(rec, key, src, spans_in.as_ref())
+    {
+        let predicted = std::sync::Arc::new(predicted);
+        fix.extend(predicted.fix.iter().copied());
+        if let (Some(s), Some(out)) = (spans, &predicted.spans) {
+            *s = out.clone();
+        }
+        memo.module_scope_source = predicted.scope.clone();
+        let text = predicted.text.clone();
+        memo.spec = Some(crate::prep_spec::start(predicted, key, src.to_string(), crates.to_vec(), cfg.cloned(), spans_in, scope_lines, memo.expanded));
+        return Ok(text);
+    }
+    drop(record);
+    let mut f = vec![];
+    let mut p = prep_full_with_spans(src, crates, &mut f, cfg, spans.as_deref_mut(), scope_lines, memo.expanded)?;
+    memo.expanded_lint_source = p.expanded_lint_source.take();
+    memo.module_scope_source = p.module_scope_source.take();
+    let text = marked_with_spans(p, spans.as_deref_mut());
+    if memo.expanded_lint_source.is_none()
+        && crate::prep_spec::spans_recordable(spans_in.as_ref())
+        && crate::prep_spec::spans_recordable(spans.as_deref())
+    {
+        memo.spec_new = Some(crate::prep_spec::PrepRecord {
+            key, input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
+            scope: memo.module_scope_source.clone(),
+        });
+    } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+        eprintln!("prep: not recordable: lint source {} spans in {} out {}", memo.expanded_lint_source.is_some(),
+            crate::prep_spec::spans_recordable(spans_in.as_ref()), crate::prep_spec::spans_recordable(spans.as_deref()));
+    }
+    fix.extend(f);
+    Ok(text)
 }
 
 /// Chunk start position (byte), and the hash of what encloses it (the sequence of mod names / impl / trait)
@@ -2134,6 +2231,10 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
     memo.inc = false;
     let start = file_start(src);
     let src: &str = start.as_deref().unwrap_or(src);
+    if (memo.spec_keep || memo.spec_real.is_some()) && memo.rmeta.is_empty() && !memo.keep_first {
+        memo.forget();
+        return spec_prep(src, crates, fix, cfg, memo, None, None);
+    }
     // Once an expansion changes attribute or module scopes, keep a complete source for those scopes
     // across edits. A reduced source omits the unchanged expansions that define them.
     let needs_scope_source = memo.expanded_lint_source.is_some() || memo.module_scope_source.is_some();
@@ -2210,6 +2311,9 @@ pub(crate) fn prep_with_spans(
     }
     let start = file_start(src);
     let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
+    if memo.spec_keep || memo.spec_real.is_some() {
+        return spec_prep(start.as_deref().unwrap_or(src), crates, fix, cfg, memo, Some(spans), scope_lines);
+    }
     let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans), scope_lines, memo.expanded)?;
     memo.expanded_lint_source = p.expanded_lint_source.take();
     memo.module_scope_source = p.module_scope_source.take();

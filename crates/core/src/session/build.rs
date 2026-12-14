@@ -2658,6 +2658,9 @@ impl Session {
         if self.record_types {
             self.rec = self.ws_types.remove(name).unwrap_or_default();
         }
+        if marks.is_some() {
+            self.spec_path = Some(out_dir.join(format!("{name}.pspec").as_str()));
+        }
         let mut diags = self.check(&src);
         let own_lines = self.ctx.own_lines as usize;
         if self.ctx.bodies_dropped > 0 && diags.iter().any(|d| bodies::may_need_a_body(Some(d.line).filter(|&l| l > 0), own_lines)) {
@@ -2775,6 +2778,7 @@ impl Session {
             let dropped = self.ctx.bodies_dropped;
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
+                self.spec_path = (!self.opts.no_cache).then(|| out_dir.join(format!("{}.pspec", c.name).as_str()));
                 let a = self.analyze(&src).map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
                     (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))

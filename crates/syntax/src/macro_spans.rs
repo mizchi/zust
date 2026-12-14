@@ -142,7 +142,7 @@ impl TokenOrigin {
 
 /// A sidecar indexed by byte offsets in the expanded source. Offsets and
 /// contexts are kept out of the source text passed to the lexer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MacroSpans {
     root: TokenOrigin,
     changes: Vec<(usize, TokenOrigin)>,
@@ -159,7 +159,7 @@ pub struct MacroSpans {
 }
 
 /// Reverses the length changes made by successive preprocessing passes.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ScopeOffsets(Vec<Vec<(usize, isize)>>);
 
 impl ScopeOffsets {
@@ -176,6 +176,30 @@ impl ScopeOffsets {
         if !offsets.is_empty() {
             self.0.push(offsets);
         }
+    }
+
+    pub(crate) fn rounds(&self) -> &[Vec<(usize, isize)>] {
+        &self.0
+    }
+
+    pub(crate) fn from_rounds(rounds: Vec<Vec<(usize, isize)>>) -> Self {
+        Self(rounds)
+    }
+
+    /// The offsets after `grow` bytes are added to the text the rounds started from at `at`, a place none of their
+    /// edits is in or at: each round's ends past it (in that round's text) moved by them
+    pub(crate) fn moved_past(&self, mut at: usize, grow: isize) -> Self {
+        Self(self.0.iter().map(|edits| {
+            // (`at` in this round's text: past the edits that end before it, by their shift)
+            let before = edits.partition_point(|&(end, shift)| end.wrapping_add_signed(-shift) <= at);
+            let out = edits.iter().enumerate()
+                .map(|(i, &(end, shift))| if i < before { (end, shift) } else { (end.wrapping_add_signed(grow), shift) })
+                .collect();
+            if before > 0 {
+                at = at.wrapping_add_signed(edits[before - 1].1);
+            }
+            out
+        }).collect())
     }
 
     pub(crate) fn original(&self, mut offset: usize) -> usize {

@@ -24,6 +24,7 @@ pub mod pm;
 pub mod prelude;
 mod prelude_names;
 pub mod prep;
+pub mod prep_spec;
 pub mod regions;
 pub mod wf;
 pub mod srcmap;

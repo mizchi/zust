@@ -309,11 +309,11 @@ pub(super) fn apply_surrounding(at: &mut Levels, around: &[ScopedLevel], pos: us
 /// consts' and statics' values, where the lint is denied: by the crate's levels, then those of the modules, impls and
 /// traits around (levels_around: original byte ranges), then the attributes in the item's text. `line:col: unnecessary
 /// parentheses around ..`, at the `(`
-pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel]) -> Option<String> {
+pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel]) -> Option<String> {
     // (the starts of the lines of the source as written, read once something is found)
     let mut lines0: Option<Vec<usize>> = None;
     let scope_marked = !around.is_empty();
-    let mut moved_lines: Vec<_> = crate::prep::hoist_marks(src).into_iter().map(|(_, line)| line).collect();
+    let mut moved_lines: Vec<_> = marks.iter().map(|&(_, line)| line).collect();
     moved_lines.sort_unstable();
     for it in items.iter().filter(|it| own_lines == 0 || it.line <= own_lines) {
         let text = src.get(it.start..it.end).unwrap_or("");

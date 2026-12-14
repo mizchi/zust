@@ -77,6 +77,8 @@ pub struct Analysis {
     /// fn の本体だけを変えた編集では変わらない (check の記憶 ChkMemo を使ってよいかの印)
     pub iface_fp: u64,
     pub src: String,
+    /// src's prep::hoist_marks
+    hoist_marks: Vec<(usize, usize)>,
     macro_spans: Option<crate::macro_spans::MacroSpans>,
     macro_spans_key: Key,
     pub items: Vec<SrcItem>,
@@ -1186,6 +1188,9 @@ pub struct Session {
     pub root_file: Option<std::path::PathBuf>,
     /// In a `check`: its analysis adds const_check_item
     checking: bool,
+    /// Where a workspace crate's analysis keeps the record of its preparation for the next build's prediction
+    /// (prep_spec): `<name>.pspec`
+    pub(crate) spec_path: Option<std::path::PathBuf>,
     /// In a check of a source with `macro_rules!` macros of its own: the key of the text its analysis read, for the
     /// places of errors in their expansions (expansion_locations)
     front_key: Option<Key>,
@@ -1260,7 +1265,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1489,7 +1494,45 @@ impl Session {
     }
 
     /// 要約はアイテムのハッシュで引く
+    /// The analysis of src0. For a workspace crate whose preparation is predicted from the last build's (spec_path,
+    /// prep_spec), the analysis of the prediction stands once the full preparation that runs beside it is found to be
+    /// the same; otherwise it is done again with the real one
     pub fn analyze(&mut self, src0: &str) -> R<Analysis> {
+        let Some(path) = self.spec_path.take() else { return self.analyze_once(src0) };
+        let memo = &mut self.sel.prep;
+        if memo.spec_record.is_none() {
+            memo.spec_record = std::fs::read(path.as_path()).ok().and_then(|b| crate::prep_spec::PrepRecord::from_bytes(&b));
+        }
+        memo.spec_keep = true;
+        let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
+        let mut r = self.analyze_once(src0);
+        if self.sel.prep.finish_speculation() == Some(false) {
+            if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+                eprintln!("prep: the prediction missed; analyzed again");
+            }
+            drop(r);
+            let (externs, cfg_err, cfg_checked, calls, expanded) = before;
+            (self.externs, self.cfg_err, self.cfg_checked) = (externs, cfg_err, cfg_checked);
+            self.sel.prep.set_calls(calls);
+            self.sel.prep.expanded = expanded;
+            r = self.analyze_once(src0);
+        } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+            eprintln!("prep: {}", if self.sel.prep.spec_new.is_some() { "recorded" } else { "not recorded" });
+        }
+        self.sel.prep.spec_keep = false;
+        self.sel.prep.spec_record = None;
+        if let Some(rec) = self.sel.prep.spec_new.take() {
+            let _ = std::fs::write(path.as_path(), rec.to_bytes());
+        }
+        r
+    }
+
+    /// An analysis whose preparation runs beside it (analyze) stops at a phase's end once that is found to differ
+    fn speculation_missed(&self) -> R<()> {
+        if self.sel.prep.speculation_missed() { Err("internal: the predicted preparation missed".into()) } else { Ok(()) }
+    }
+
+    fn analyze_once(&mut self, src0: &str) -> R<Analysis> {
         self.front_key = None;
         // (closures' captures by edition: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(self.edition() >= 2021));
@@ -2001,6 +2044,7 @@ impl Session {
             self.sum_fp = new_fp;
             h.finish() as u64
         };
+        self.speculation_missed()?;
         tm.lap("summaries", {
             if tm.on {
                 let ol = self.ctx.own_lines as usize;
@@ -2632,7 +2676,7 @@ impl Session {
             }
         }
         // (E0434: a fn written inside another fn that uses one of its locals; only with hoisted items)
-        if let Some(e) = first_env_capture(&src, src0, &items[..user_src], &sums[..user_src]) {
+        if let Some(e) = first_env_capture(&src, src0, &items[..user_src], &sums[..user_src], &marks) {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
@@ -2934,7 +2978,7 @@ impl Session {
                 && attr_denies_matching(own0, |a| a.contains("dead_code"));
             let offset = src0.len() - own_src0.len();
             if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens::crate_levels(own0), &around) {
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around) {
                     return Err(e);
                 }
             }
@@ -3201,6 +3245,7 @@ impl Session {
                 }
             }
         }
+        self.speculation_missed()?;
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
         if prog.panic_handler.is_some() && !self.ctx.map.files.is_empty() {
@@ -4783,6 +4828,7 @@ impl Session {
         if let Some((fp, _)) = memo {
             self.refs_memo = Some((fp, used));
         }
+        self.speculation_missed()?;
         tm.lap("refs", String::new());
         let mut imported_variant_keys = FxMap::default();
         if !prog.use_leaves.is_empty() {
@@ -4841,7 +4887,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -5688,7 +5734,7 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
 /// `fn foo() { let y = 5; fn bar() -> u32 { y } }`. A name the program also has an item of is that item.
 /// E0435 the same way for a value a constant holds: a `const` / `static` item's, an enum's discriminant, an impl's
 /// associated const, written in a fn (`let n = 1; static Y: usize = n + 1;`)
-fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
+fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)]) -> Option<String> {
     use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
     // (hoisted items come last, each piece's first line starting with a mark: none when the last item's isn't)
     let last = items.last()?;
@@ -5700,7 +5746,6 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary])
     if !src[line_start..].starts_with(crate::prep::HOIST_MARK) && !src[head.start..].starts_with(crate::prep::HOIST_MARK) {
         return None;
     }
-    let marks = crate::prep::hoist_marks(src);
     if marks.is_empty() {
         return None;
     }
@@ -8922,14 +8967,35 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
         return;
     }
     // A named import takes precedence over a wildcard, independent of declaration order.
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // (each name a `use` writes before `::`, a whole word, with where its rest starts: what an enum's name is looked
+    // for at, once for every use instead of a search of every use for every variant)
+    let mut segments: FxMap<&str, Vec<(usize, usize)>> = FxMap::default();
+    for (u, (text, _)) in uses.iter().enumerate() {
+        for (i, _) in text.match_indices("::") {
+            let from = text[..i].char_indices().rev().take_while(|&(_, c)| word(c)).last().map_or(i, |(j, _)| j);
+            if from < i {
+                segments.entry(&text[from..i]).or_default().push((u, i + 2));
+            }
+        }
+    }
     let priority = |e: &str, v: &str, std_side: Option<bool>| {
-        let word = |c: char| c.is_alphanumeric() || c == '_';
         let mut rank = 0;
-        for (text, side) in &uses {
+        let found_at: Vec<(usize, usize)> = if !e.is_empty() && e.chars().all(word) {
+            segments.get(e).cloned().unwrap_or_default()
+        } else {
+            uses.iter().enumerate().flat_map(|(u, (text, _))| {
+                text.match_indices(&format!("{e}::"))
+                    .filter(|&(i, _)| !text[..i].chars().next_back().is_some_and(word))
+                    .map(move |(i, prefix)| (u, i + prefix.len()))
+                    .collect::<Vec<_>>()
+            }).collect()
+        };
+        for (u, at) in found_at {
+            let (text, side) = &uses[u];
             if std_side.is_some_and(|w| w != *side) { continue; }
-            for (i, prefix) in text.match_indices(&format!("{e}::")) {
-                if text[..i].chars().next_back().is_some_and(word) { continue; }
-                let rest = &text[i + prefix.len()..];
+            {
+                let rest = &text[at..];
                 let score = |leaf: &str| if leaf == v { 2 } else { u8::from(leaf == "*") };
                 let found = match rest.strip_prefix('{') {
                     Some(r) => r.split('}').next().unwrap_or("").split(',').map(score).max().unwrap_or(0),

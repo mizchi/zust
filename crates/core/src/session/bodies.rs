@@ -224,7 +224,7 @@ impl Session {
         }
         let src = &a.src;
         let word = |&(s0, e0): &(u32, u32)| src.get(s0 as usize..e0 as usize).unwrap_or("");
-        let marks = crate::prep::hoist_marks(src);
+        let marks = &a.hoist_marks;
         // (each dependency fn item's line (of its `fn`, in the combined source) and place in it; an item moved out
         // of a fn's body is not one (the interface text has it in the body))
         let mut on_line: FxMap<usize, Vec<(usize, usize)>> = FxMap::default();
@@ -232,7 +232,7 @@ impl Session {
             if !a.ext_items.get(ii).copied().unwrap_or(false) || !matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
                 continue;
             }
-            if crate::prep::hoisted_at(&marks, it.line).is_some() {
+            if crate::prep::hoisted_at(marks, it.line).is_some() {
                 continue;
             }
             // (`fn` and a name: `fn(u8)` is a type)
