@@ -1,7 +1,7 @@
 //! 型推論の単一化器 (型変数・形・union-find・関連型と境界の後回し)。infer.rs (syn の構文木を辿る) から
 //! 構文木に依存しない部分を分けたもの。外部クレートに依存しないので zustc 自身でもコンパイルできる。
 
-use crate::program::{Program, TyEnv};
+use crate::program::{PathTail, Program, TyEnv};
 use crate::types::{Ty, intern};
 
 pub type R<T> = Result<T, String>;
@@ -489,7 +489,7 @@ impl<'p> Solver<'p> {
         let bound = crate::types::dyn_autos(bound).0;
         if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
             let tr = tr.trim();
-            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            let tr = tr.path_tail().unwrap_or(tr);
             if self.prog.trait_ngen.get(tr) == Some(&1) && !self.known_in_full(source, 0) {
                 for (name, syn) in crate::ast_summary::assoc_bindings(bound) {
                     let name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
@@ -1400,7 +1400,7 @@ impl<'p> Solver<'p> {
                         }
                     }
                 }
-                let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
+                let tr = b.split('<').next().unwrap_or(b).trim().path_tail().unwrap_or(b);
                 if self.prog.tdb.user.contains(tr) {
                     let complete = self.known_in_full(v, 0);
                     let subject = complete.then(|| self.resolve(v)).flatten().filter(|&ty| {
@@ -1430,7 +1430,7 @@ impl<'p> Solver<'p> {
                 }
                 // (a number's own arithmetic, `T: Add<Output = U>` given f32: its Output is the number, which the
                 // program writes no impl of (taffy's `Rect::horizontal_axis_sum`))
-                if b.split('<').next().is_some_and(|tr| matches!(tr.trim().rsplit("::").next(), Some("Add" | "Sub" | "Mul" | "Div" | "Rem")))
+                if b.split('<').next().is_some_and(|tr| matches!(tr.trim().path_tail(), Some("Add" | "Sub" | "Mul" | "Div" | "Rem")))
                     && crate::ast_summary::bound_args(b).is_some_and(|(tr, args)| args.is_empty() && !self.prog.user_traits.contains(&tr))
                     && self.resolve(v).is_some_and(|t| t.is_int() || t.is_float())
                 {
@@ -1475,7 +1475,7 @@ impl<'p> Solver<'p> {
                     let w = self.known_g(want, pv);
                     // (std's `IntoIterator for Vec<T>` / `[T; N]` by value: its Item is T, `I: IntoIterator<Item = R>`
                     // given `vec![]` (regex-syntax's `ClassUnicode::new(vec![])`); not a reference's, whose Item is &T)
-                    let into_iter_item = an == "Item" && b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("IntoIterator"));
+                    let into_iter_item = an == "Item" && b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("IntoIterator"));
                     let r = self.find(v);
                     let array_item = into_iter_item && matches!(self.shape[r as usize], Some(Shape::Arr(..)));
                     let actual = match if array_item {
@@ -1571,7 +1571,7 @@ impl<'p> Solver<'p> {
         use crate::types::TySyn;
         let trait_arg = |bound: &str, trait_name: &str| {
             let (name, _) = bound.split_once('<')?;
-            let name = name.trim().rsplit("::").next()?;
+            let name = name.trim().path_tail()?;
             if name.strip_prefix("__p_").unwrap_or(name) != trait_name {
                 return None;
             }
@@ -1683,7 +1683,7 @@ impl<'p> Solver<'p> {
             let arg = bounds.iter().find_map(|b| {
                 let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
                 let (tr, rest) = b.split_once('<')?;
-                if !user(tr.rsplit("::").next().unwrap_or(tr)) {
+                if !user(tr.path_tail().unwrap_or(tr)) {
                     return None;
                 }
                 let a = rest.strip_suffix('>')?;
@@ -1764,7 +1764,7 @@ impl<'p> Solver<'p> {
         let mut own = vec![];
         for b in bounds {
             let head = b.split('<').next().unwrap_or(b).trim();
-            if prog.tdb.user.contains(head.rsplit("::").next().unwrap_or(head)) {
+            if prog.tdb.user.contains(head.path_tail().unwrap_or(head)) {
                 own.push(b);
             } else if by_ref.is_some() {
                 return;
@@ -1818,7 +1818,7 @@ impl<'p> Solver<'p> {
         }
         if open {
             let tr = trait_of.split('<').next().unwrap_or(trait_of).trim();
-            self.int_lit_by_impl(recv, tr.rsplit("::").next().unwrap_or(tr), 0);
+            self.int_lit_by_impl(recv, tr.path_tail().unwrap_or(tr), 0);
         }
     }
 
@@ -3727,5 +3727,5 @@ fn scalar_ty(t: Ty) -> bool {
 
 /// Whether a bound's text is `Future<..>` (`std::future::Future<Output = T>`)
 fn is_future_bound(b: &str) -> bool {
-    b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Future"))
+    b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("Future"))
 }

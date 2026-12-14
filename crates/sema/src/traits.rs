@@ -20,7 +20,7 @@
 use std::sync::OnceLock;
 
 use crate::fxhash::{FxMap, FxSet};
-use crate::program::Program;
+use crate::program::{PathTail, Program};
 use crate::types::{Summary, Ty, TySyn, CONST_GENERIC, CONST_LEN_BASE};
 
 /// The mark of an error the solver proved (`No`) of a goal that names no placeholder: it holds whatever the type
@@ -227,7 +227,7 @@ pub fn instantiate_bound(p: &Program, b: &str, gn: &[&str], inst: &[Ty]) -> Opti
 /// A bound's trait, its path's last segment (`a::Foo < 'x >`: `Foo`)
 pub(crate) fn trait_name(b: &str) -> &str {
     let n = b.split(['<', '(']).next().unwrap_or(b).trim();
-    n.rsplit("::").next().unwrap_or(n).trim()
+    n.path_tail().unwrap_or(n).trim()
 }
 
 /// A closure bound's kind (`Fn`, `FnMut`, `FnOnce`), its text without lifetimes, and the lifetimes of its parameters
@@ -341,7 +341,7 @@ fn lt_args_of(b: &str) -> Option<(&str, Vec<&str>)> {
         None => (b, None),
     };
     let name = head.trim();
-    let name = name.rsplit("::").next().unwrap_or(name).trim();
+    let name = name.path_tail().unwrap_or(name).trim();
     let args = match rest {
         None => vec![],
         Some(r) => {
@@ -577,7 +577,7 @@ impl TraitDb {
         }
         for (ii, s) in sums.iter().enumerate() {
             let h = header(ii).unwrap_or(ii);
-            let tr = sums.get(h).and_then(|x| x.impl_trait.as_deref()).map(|t| t.split('<').next().unwrap_or(t).trim()).map(|t| t.rsplit("::").next().unwrap_or(t));
+            let tr = sums.get(h).and_then(|x| x.impl_trait.as_deref()).map(|t| t.split('<').next().unwrap_or(t).trim()).map(|t| t.path_tail().unwrap_or(t));
             if ii >= user || tr.is_none_or(|t| !db.user.contains(t)) {
                 for a in &s.assocs {
                     db.other_assoc.insert(a.name.clone());
@@ -593,7 +593,7 @@ impl TraitDb {
             let Some(tr) = &s.impl_trait else { continue };
             // (`impl a::Tr<u8> for S`: the trait's own name)
             let tr = tr.split('<').next().unwrap_or(tr).trim();
-            let tr = tr.rsplit("::").next().unwrap_or(tr).to_string();
+            let tr = tr.path_tail().unwrap_or(tr).to_string();
             if !matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom") && !db.user.contains(&tr) {
                 continue;
             }
@@ -1283,7 +1283,7 @@ impl TraitDb {
             if b.contains('<') || b.contains('(') || b.contains('=') {
                 return false;
             }
-            let n = b.rsplit("::").next().unwrap_or(&b).to_string();
+            let n = b.path_tail().unwrap_or(&b).to_string();
             if STD_EXACT.contains(&n.as_str()) {
                 if std_gives(&n, tr) {
                     return false;
@@ -1307,7 +1307,7 @@ impl TraitDb {
     pub fn gives_auto(&self, p: &Program, b: &str, tr: &str) -> Option<bool> {
         let b = b.trim();
         let name = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
-        let name = name.rsplit("::").next().unwrap_or(name);
+        let name = name.path_tail().unwrap_or(name);
         if name == tr {
             return Some(true);
         }
@@ -1326,7 +1326,7 @@ impl TraitDb {
                 }
                 for sup in p.trait_supers.get(&t).into_iter().flatten() {
                     let n = sup.split('<').next().unwrap_or(sup).trim();
-                    let n = n.rsplit("::").next().unwrap_or(n).to_string();
+                    let n = n.path_tail().unwrap_or(n).to_string();
                     if self.user.contains(&n) {
                         todo.push(n);
                     } else if n == tr {
@@ -1632,7 +1632,7 @@ impl TraitDb {
         p.structs[sid as usize].placeholder.as_ref()?;
         let tr = tr.trim();
         let (head, rest) = tr.split_once('<')?;
-        let gname = head.trim().rsplit("::").next().unwrap_or(head).trim();
+        let gname = head.trim().path_tail().unwrap_or(head).trim();
         if !self.user.contains(gname) || tr.contains('(') || tr.contains('=') {
             return None;
         }
@@ -2531,7 +2531,7 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
     // (the cheap look first: a name of the three, or of an alias of the program's)
     fn may(t: &S, own: &OwnAliases, depth: u32) -> bool {
         let named = |n: &str| {
-            let last = n.rsplit("::").next().unwrap_or(n);
+            let last = n.path_tail().unwrap_or(n);
             matches!(last, "OsString" | "OsStr" | "Path") || crate::simd_sig::vector_name(last).is_some() || own.contains_key(n)
         };
         depth <= 32
@@ -2601,7 +2601,7 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
             return false;
         }
         let named = |n: &str| {
-            let last = n.rsplit("::").next().unwrap_or(n);
+            let last = n.path_tail().unwrap_or(n);
             // (a vector type of core::arch, `__m128` beside `__m128i`: one type here, two in Rust)
             if crate::simd_sig::vector_name(last).is_some() && !gn.contains(&n) && !p.struct_index.contains_key(last) {
                 return true;
@@ -2641,7 +2641,7 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
     if depth > 32 {
         return "_".into();
     }
-    let last = |n: &str| n.rsplit("::").next().unwrap_or(n).replace("__u_", "");
+    let last = |n: &str| n.path_tail().unwrap_or(n).replace("__u_", "");
     let list = |xs: &[S]| xs.iter().map(|x| ty_text(x, depth + 1)).collect::<Vec<_>>().join(", ");
     match t {
         S::Prim(Ty::Unit) => "()".into(),
@@ -2923,7 +2923,7 @@ fn pred_with_resolved_types(t: Ty, b: &str, resolve: impl Fn(&TySyn) -> Option<T
     }
     let path = b.split('<').next().unwrap_or(b);
     let head = path.split('(').next().unwrap_or(path).trim();
-    let tr = head.rsplit("::").next().unwrap_or(head).to_string();
+    let tr = head.path_tail().unwrap_or(head).to_string();
     let args = if path.contains('(') {
         None
     } else {
@@ -3479,7 +3479,7 @@ impl Cx<'_> {
                     _ => part,
                 };
                 let pn = part.split('<').next().unwrap_or(part).trim();
-                if pn.rsplit("::").next() != Some(tr) || !part.contains('=') {
+                if pn.path_tail() != Some(tr) || !part.contains('=') {
                     continue;
                 }
                 for (n, x) in crate::ast_summary::assoc_bindings(part) {
@@ -4051,7 +4051,7 @@ impl Cx<'_> {
                     let self_ty = self.isubst(self_ty, sol, depth + 1)?;
                     let args = trait_args.iter().map(|&arg| self.isubst(arg, sol, depth + 1)).collect::<Option<Vec<_>>>()?;
                     let member = member.strip_prefix(NO_STD_ASSOC).unwrap_or(member);
-                    let tr = tr.rsplit("::").next().unwrap_or(tr);
+                    let tr = tr.path_tail().unwrap_or(tr);
                     return self.normalize(self_ty, member, Some(tr), Some(&args));
                 }
                 let b = self.isubst(a.base, sol, depth + 1)?;
@@ -4362,8 +4362,8 @@ impl Cx<'_> {
             && (self.db.prelude.contains(tr) || matches!(tr, "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash"));
         // (the trait as `implements` knows it: `core::fmt::Debug` is `Debug`, its arguments kept)
         let raw_n = match raw.find('<') {
-            Some(lt) => format!("{}{}", raw[..lt].rsplit("::").next().unwrap_or(&raw[..lt]).trim(), &raw[lt..]),
-            None => raw.rsplit("::").next().unwrap_or(raw).trim().to_string(),
+            Some(lt) => format!("{}{}", raw[..lt].path_tail().unwrap_or(&raw[..lt]).trim(), &raw[lt..]),
+            None => raw.path_tail().unwrap_or(raw).trim().to_string(),
         };
         let raw = raw_n.as_str();
         if self.p.implements(t, raw) {
