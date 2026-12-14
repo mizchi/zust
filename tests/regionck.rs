@@ -14628,6 +14628,12 @@ fn part153_bounds_of_the_programs_traits_in_generic_bodies() {
         ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; }\nfn t<T: Tr>(a: T::A) where T: Tr<A: Wf> { need(a) }\n", None, None),
         ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A: Wf; fn m(&self) -> Self::A; }\nfn t(x: impl Tr) { need(x.m()) }\n", None, None),
         ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; fn m(&self) -> Self::A; }\nfn t(x: impl Tr<A: Wf>) { need(x.m()) }\n", None, None),
+        // (a where clause on a projection equal to the parameter, `I::Item: Wf` with `I: Iterator<Item = T>`, gives it
+        // the bound; a redundant bound before the one with the constraint)
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Wf { need(x) }\n", None, None),
+        ("fn need<T: Eq>(_: T) {}\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Eq { need(x) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where <I as Iterator>::Item: Wf { need(x) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator + Iterator<Item: Wf>>(x: I::Item) { need(x) }\n", None, None),
     ]);
 }
 
@@ -14682,6 +14688,12 @@ fn part153_bounds_of_constructors_and_struct_literals() {
         ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\ntrait Tr { fn m(&self) -> u8; }\nstruct C<T: Tr>(T);\nfn t<T: Tr>(x: T) -> u8 { let c = C(x); c.0.m() }\n", None, None),
         ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nfn t<T: Wf, F: Fn() -> T>(f: F) { let _ = W(f()); }\n", None, None),
         ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Copy>(T);\ntrait Num: Copy {}\nfn t<T: Num>(x: T) { let _ = C(x); }\n", None, None),
+        // (a where-Self supertrait, `trait Tr where Self: Eq`, as `trait Tr: Eq`, at a constructor and an annotation;
+        // a where clause on a projection equal to the parameter)
+        ("trait Tr where Self: Eq {}\nstruct W<T: Eq>(T);\nfn t<T: Tr>(x: T) { let _ = W(x); }\n", None, None),
+        ("trait Tr where Self: Eq {}\nstruct W<T: Eq>(T);\nfn t<T: Tr>() { let _: Option<W<T>> = None; }\n", None, None),
+        ("struct W<T: Eq>(T);\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Eq { let _ = W(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Wf { let _ = W(x); }\n", None, None),
     ]);
 }
 
@@ -14705,5 +14717,8 @@ fn part153_closure_and_auto_trait_bounds_of_signatures() {
         ("trait Tr: Send {}\ntrait Sub: Tr {}\nstruct X<F: Send>(F);\nfn foo<F: Sub>(f: F) -> X<F> { X(f) }\n", None, None),
         ("trait Tr: Send {}\nstruct X<F: Sync>(F);\nfn foo<F: Tr>(f: F) -> X<F> { X(f) }\n", Some((3, "`F` cannot be shared between threads safely")), Some((3, "`F` cannot be shared between threads safely"))),
         ("trait Tr<T: Send> {}\nstruct X<F: Send>(F);\nfn foo<F: Tr<u8>>(f: F) -> X<F> { X(f) }\n", Some((3, "`F` cannot be sent between threads safely")), Some((3, "`F` cannot be sent between threads safely"))),
+        // (of a fn in a fn body, at its written line)
+        ("struct X<T: Send>(T);\nfn outer() {\n    fn inner<F: Copy>(_: X<F>) {}\n}\n", Some((3, "`F` cannot be sent between threads safely")), Some((3, "`F` cannot be sent between threads safely"))),
+        ("struct X<T: Sync>(T);\nfn outer() {\n    fn inner<F: Copy>(_: X<F>) {}\n}\n", Some((3, "`F` cannot be shared between threads safely")), Some((3, "`F` cannot be shared between threads safely"))),
     ]);
 }
