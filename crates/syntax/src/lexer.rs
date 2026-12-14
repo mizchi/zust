@@ -6442,11 +6442,18 @@ fn trait_import_scopes(
     };
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &bytes[lo..hi]);
     let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    // (the line and the column in chars of a token; the tokens are asked for in order: the column of the last one
+    // asked for on the same line is counted on from)
+    let last = std::cell::Cell::new((usize::MAX, 0usize, 0u32));
     let position = |i: usize| {
         let offset = tokens[i].1;
         let before = newlines.partition_point(|&at| at < offset);
         let start = before.checked_sub(1).map_or(0, |last| newlines[last] + 1);
-        (1 + before as u32, src[start..offset].chars().count() as u32)
+        let (line, from, col) = last.get();
+        let (from, col) = if line == before && from <= offset { (from, col) } else { (start, 0) };
+        let col = col + bytes[from..offset].iter().filter(|&&c| (c & 0xC0) != 0x80).count() as u32;
+        last.set((before, offset, col));
+        (1 + before as u32, col)
     };
     let end_of_source = (1 + newlines.len() as u32, u32::MAX);
     let mut scopes: Vec<UseScope> = vec![((1, 0), end_of_source, 0)];

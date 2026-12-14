@@ -1228,6 +1228,10 @@ pub struct Session {
     /// The workspace's dependency crates' prepared interfaces, by crate (ZUSTC_RMETA: prep::rmeta)
     #[cfg(feature = "build")]
     ws_rmeta: Vec<Option<std::sync::Arc<crate::prep::Rmeta>>>,
+    /// The workspace's crates whose own text and interface are this build's expansions (build_workspace_in): a crate
+    /// and its dependencies all such, its source is not expanded again (PrepMemo::expanded)
+    #[cfg(feature = "build")]
+    ws_expanded: Vec<bool>,
     /// (keep_for_edits) The last analysis's item summaries by their cache key (as the cache's bytes decode: a summary
     /// encodes every field): the next analysis takes those of its items from here instead of decoding each (and
     /// dropping them after)
@@ -1256,7 +1260,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1536,8 +1540,10 @@ impl Session {
         crate::macros::UNBOUND.with(|c| c.borrow_mut().take());
         crate::macros::DUP_EXPORT.with(|c| c.borrow_mut().take());
         let mut macro_spans = expansion_contexts(&self.ctx.map).map(crate::macro_spans::MacroSpans::contexts_only);
-        let (mut src, mut items, mut user, prelude_line0) =
-            with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut())?;
+        let prepared = with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut());
+        // (ws_source's word for this source only)
+        self.sel.prep.expanded = false;
+        let (mut src, mut items, mut user, prelude_line0) = prepared?;
         if self.checking && src0.contains("macro_rules") {
             let mut h = KeyHasher::new();
             h.add(src.as_str());

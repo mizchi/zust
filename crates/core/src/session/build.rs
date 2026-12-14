@@ -2444,6 +2444,8 @@ impl Session {
         };
         self.sel.prep.rmeta = deps.iter().filter_map(|&j| self.ws_rmeta.get(j).cloned().flatten()).collect();
         self.sel.prep.rmeta_from = own_lines as usize;
+        let expanded = |j: usize| self.ws_expanded.get(j).copied().unwrap_or(false);
+        self.sel.prep.expanded = expanded(i) && deps.iter().all(|&j| expanded(j));
         src
     }
 
@@ -3125,6 +3127,7 @@ impl Session {
         let mut dep_items_all: Vec<Option<Vec<crate::stub::StubItem>>> = (0..crates.len()).map(|_| None).collect();
         let mut own_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = loaded.clone();
         let mut dep_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = loaded.clone();
+        self.ws_expanded = vec![false; crates.len()];
         if reuse && !stale.is_empty() {
             let t2 = now_ns();
             let mut pm_workers = crate::pm::Workers::default();
@@ -3401,6 +3404,7 @@ impl Session {
                                     (body[own_len..exports_start].to_string(), stub_map)
                                 });
                                 own_v[i] = Some((body[..own_len].to_string(), map));
+                                self.ws_expanded[i] = true;
                                 crate::macros::append_dependency_macros(&mut defs[i], &body[exports_start..], &crates[i].name);
                                 continue;
                             }
@@ -3569,6 +3573,7 @@ impl Session {
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 dep_v[i] = stub;
                 own_v[i] = Some((exp, map));
+                self.ws_expanded[i] = true;
             }
             if self.opts.time {
                 eprintln!("  {:<12} {:>8.2} ms", "(prepare)", (now_ns() - t2) as f64 / 1e6);

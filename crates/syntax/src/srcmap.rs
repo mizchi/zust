@@ -338,7 +338,18 @@ impl SrcMap {
 }
 
 fn line_count(s: &str) -> u32 {
-    s.as_bytes().iter().filter(|&&c| c == b'\n').count() as u32
+    crate::lexer::count_newlines(s.as_bytes()) as u32
+}
+
+/// line_count of a text that grows (a prefix of it longer each time), counting what was added since the last call
+/// (`seen`: the length and the lines counted)
+fn lines_so_far(text: &str, seen: &mut (usize, u32)) -> u32 {
+    if text.len() < seen.0 {
+        *seen = (0, 0);
+    }
+    seen.1 += line_count(&text[seen.0..]);
+    seen.0 = text.len();
+    seen.1
 }
 
 /// Reads the crate root file (main.rs / lib.rs), expanding `mod x;`; display names the root (as `src/main.rs`)
@@ -593,6 +604,8 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     // (a `mod x;` inside inline modules: its file goes in that place, `pub mod x { .. }` on lines of its own; the
     // rest of the line continues on the line of the closing brace)
     let mut text = String::new();
+    let mut seen = (0, 0);
+    let mut blanked_seen = (0, 0);
     let mut last = 0;
     let mut top = vec![];
     for ModuleFile { name, path_attr, nested, private, import_macros } in kids {
@@ -603,7 +616,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         };
         text.push_str(&blanked[last..pos]);
         last = pos;
-        let file_line = 1 + line_count(&blanked[..pos]);
+        let file_line = 1 + lines_so_far(&blanked[..pos], &mut blanked_seen);
         let mut dir = mod_dir.to_path_buf();
         let mut ddisp = disp_dir.to_string();
         for p in &parts {
@@ -664,11 +677,11 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         };
         let attribute = if import_macros { "#[macro_use] " } else { "" };
         text.push_str(&format!("\n{attribute}{vis} mod {name} {{\n"));
-        let at = start + line_count(&text);
+        let at = start + lines_so_far(&text, &mut seen);
         let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
         text.push_str(&body);
         text.push_str("\n}");
-        map.segs.push((start + line_count(&text), fi, file_line));
+        map.segs.push((start + lines_so_far(&text, &mut seen), fi, file_line));
     }
     text.push_str(&blanked[last..]);
     if top.is_empty() {
@@ -685,11 +698,11 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             let disp = join_disp(disp_dir, &pa);
             let sub = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             text.push_str(&format!("{vis} mod {name} {{\n"));
-            let at = start + line_count(&text);
+            let at = start + lines_so_far(&text, &mut seen);
             let body = load_file(p.as_path(), &disp, sub.as_path(), disp_dir, at, map, cfg, open)?;
             text.push_str(&body);
             text.push_str("\n}\n");
-            map.segs.push((start + line_count(&text) - 1, fi, 1 + line_count(&src)));
+            map.segs.push((start + lines_so_far(&text, &mut seen) - 1, fi, end_line));
             continue;
         }
         let a = mod_dir.join(format!("{}.rs", fs_name(&name)).as_str());
@@ -704,12 +717,12 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             return Err(mod_not_found(display, &src, &name));
         };
         text.push_str(&format!("{vis} mod {name} {{\n"));
-        let at = start + line_count(&text);
+        let at = start + lines_so_far(&text, &mut seen);
         let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
         text.push_str(&body);
         text.push_str("\n}\n");
         // (the `}` line counts as following the last line of the original file)
-        map.segs.push((start + line_count(&text) - 1, fi, 1 + line_count(&src)));
+        map.segs.push((start + lines_so_far(&text, &mut seen) - 1, fi, end_line));
     }
     hoist_macro_mods(text, path, mod_dir, disp_dir, start, map, cfg, open, fi, end_line)
 }

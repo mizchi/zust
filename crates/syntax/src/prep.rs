@@ -133,19 +133,34 @@ fn has_compact_modules(src: &str) -> bool {
 
 /// Preprocesses the whole (in with_prelude_in's original order)
 pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>) -> R<Prep> {
-    prep_full_with_spans(src, crates, fix, cfg, None, None)
+    prep_full_with_spans(src, crates, fix, cfg, None, None, false)
 }
 
+/// input_expanded: the source is a workspace crate's expansion with its dependencies' expanded interfaces
+/// (PrepMemo::expanded), whose macros expand_for_prep finds nothing left of: it is not run (with
+/// ZUSTC_PREP_EXPAND_VERIFY it is, and must leave the text as it is)
 fn prep_full_with_spans(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
-    module_scope_lines: Option<usize>,
+    module_scope_lines: Option<usize>, input_expanded: bool,
 ) -> R<Prep> {
     let tl = lexer::expand_thread_local_with_spans(src, spans.as_deref_mut());
     let s1: &str = match &tl {
         Some(t) => t.as_str(),
         None => src,
     };
-    let (expanded, may_have_std_aliases) = crate::macros::expand_for_prep_with_spans(s1, cfg, spans.as_deref_mut())?;
+    let (expanded, may_have_std_aliases) = if !input_expanded {
+        crate::macros::expand_for_prep_with_spans(s1, cfg, spans.as_deref_mut())?
+    } else if std::env::var_os("ZUSTC_PREP_EXPAND_VERIFY").is_none() {
+        // (nothing expanded; alias lowering checks for itself whether the text may name one)
+        (None, true)
+    } else {
+        let before = spans.as_deref().map(|s| s.to_text());
+        let (out, aliases) = crate::macros::expand_for_prep_with_spans(s1, cfg, spans.as_deref_mut())?;
+        if out.as_deref().is_some_and(|t| t != s1) || spans.as_deref().map(|s| s.to_text()) != before {
+            return Err("internal: the macros of an expanded source expanded again".into());
+        }
+        (out, aliases)
+    };
     let s2: &str = match &expanded {
         Some(t) => t.as_str(),
         None => s1,
@@ -581,6 +596,9 @@ pub struct PrepMemo {
     /// as they are (prep_reusing)
     pub rmeta: Vec<std::sync::Arc<Rmeta>>,
     pub rmeta_from: usize,
+    /// The source is a workspace crate's expansion with its dependencies' expanded interfaces (build_workspace's):
+    /// its macros are not expanded again (prep_full_with_spans)
+    pub expanded: bool,
 }
 
 impl PrepMemo {
@@ -599,7 +617,7 @@ impl PrepMemo {
     /// Forgets the chunks (not the number of calls, nor keep_from_first)
     fn forget(&mut self) {
         let rmeta = std::mem::take(&mut self.rmeta);
-        *self = PrepMemo { calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, ..PrepMemo::default() };
+        *self = PrepMemo { calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded, ..PrepMemo::default() };
     }
 }
 
@@ -2137,14 +2155,14 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
         return Ok(text);
     }
     if needs_scope_source || std::env::var_os("ZUSTC_NO_PREP_INC").is_some() || (memo.calls == 1 && !memo.keep_first && std::env::var_os("ZUSTC_PREP_VERIFY").is_none()) {
-        return prep_full(src, crates, fix, cfg).map(|p| remember_scope_source(p, memo));
+        return prep_full_with_spans(src, crates, fix, cfg, None, None, memo.expanded).map(|p| remember_scope_source(p, memo));
     }
     let r = prep_inc(src, crates, cfg, memo);
     let (text, fx) = match r {
         Ok(Some(x)) => x,
         Ok(None) => {
             memo.forget();
-            return prep_full(src, crates, fix, cfg).map(|p| remember_scope_source(p, memo));
+            return prep_full_with_spans(src, crates, fix, cfg, None, None, memo.expanded).map(|p| remember_scope_source(p, memo));
         }
         Err(e) => {
             memo.forget();
@@ -2178,7 +2196,7 @@ pub(crate) fn prep_with_spans(
     }
     let start = file_start(src);
     let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
-    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans), scope_lines)?;
+    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans), scope_lines, memo.expanded)?;
     memo.expanded_lint_source = p.expanded_lint_source.take();
     memo.module_scope_source = p.module_scope_source.take();
     Ok(marked_with_spans(p, Some(spans)))
@@ -2497,7 +2515,7 @@ fn prep_reusing(
         let mut f = vec![];
         // Only the current crate uses its item positions for aggregate trait lookup.
         // An interface being prepared for storage has no current-crate callers.
-        let p = match prep_full_with_spans(&red, crates, &mut f, cfg, None, Some(from)) {
+        let p = match prep_full_with_spans(&red, crates, &mut f, cfg, None, Some(from), false) {
             Ok(p) => p,
             Err(_) => return Ok(None),
         };
