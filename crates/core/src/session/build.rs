@@ -2684,6 +2684,7 @@ impl Session {
         }
         if marks.is_some() {
             self.spec_path = Some(out_dir.join(format!("{name}.pspec").as_str()));
+            self.chk_path = (!self.opts.no_cache).then(|| out_dir.join(format!("{name}.check-record").as_str()));
         }
         let mut diags = self.check(&src);
         let own_lines = self.ctx.own_lines as usize;

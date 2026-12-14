@@ -53,6 +53,69 @@ pub struct ChkMemo {
     ents: FxMap<String, ChkEnt>,
 }
 
+const CHK_MAGIC: &[u8] = b"zust-chk-1\n";
+
+impl ChkMemo {
+    /// The record as the bytes of a file, under key (Session::chk_file_key)
+    fn to_bytes(&self, key: Key) -> Vec<u8> {
+        let mut b = Vec::with_capacity(64 + self.ents.len() * 96);
+        b.extend_from_slice(CHK_MAGIC);
+        b.extend_from_slice(&key.to_le_bytes());
+        b.extend_from_slice(&self.fp.to_le_bytes());
+        b.extend_from_slice(&self.lint.to_le_bytes());
+        let bytes = |b: &mut Vec<u8>, s: &[u8]| {
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s);
+        };
+        b.extend_from_slice(&(self.ents.len() as u32).to_le_bytes());
+        for (name, e) in &self.ents {
+            bytes(&mut b, name.as_bytes());
+            bytes(&mut b, e.body.as_bytes());
+            b.extend_from_slice(&e.body_hash.to_le_bytes());
+            b.extend_from_slice(&(e.children.len() as u32).to_le_bytes());
+            for c in &e.children {
+                bytes(&mut b, c.as_bytes());
+            }
+            bytes(&mut b, &e.me);
+            b.push(e.ok as u8);
+        }
+        b
+    }
+
+    /// The record of to_bytes, if its key is key
+    fn from_bytes(b: &[u8], key: Key) -> Option<ChkMemo> {
+        let d = b.strip_prefix(CHK_MAGIC)?;
+        let mut r = crate::build_cache::Rd { d, pos: 0 };
+        let mut n32 = |r: &mut crate::build_cache::Rd| -> Option<usize> { Some(u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize) };
+        if Key::from_le_bytes(r.take(16)?.try_into().ok()?) != key {
+            return None;
+        }
+        let fp = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+        let lint = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
+        let n = n32(&mut r)?;
+        let mut ents = FxMap::default();
+        for _ in 0..n {
+            let mut text = |r: &mut crate::build_cache::Rd| -> Option<String> {
+                let len = n32(r)?;
+                String::from_utf8(r.take(len)?.to_vec()).ok()
+            };
+            let name = text(&mut r)?;
+            let body = text(&mut r)?;
+            let body_hash = Key::from_le_bytes(r.take(16)?.try_into().ok()?);
+            let nc = n32(&mut r)?;
+            let mut children = Vec::with_capacity(nc.min(1 << 16));
+            for _ in 0..nc {
+                children.push(text(&mut r)?);
+            }
+            let len = n32(&mut r)?;
+            let me = r.take(len)?.to_vec();
+            let ok = r.take(1)?[0] == 1;
+            ents.insert(name, ChkEnt { body, body_hash, children, me, ok });
+        }
+        (r.pos == d.len()).then_some(ChkMemo { fp, lint, ents })
+    }
+}
+
 #[derive(Clone)]
 struct ChkEnt {
     /// 本体の関数の名前と、そのアイテムのハッシュ
@@ -1193,6 +1256,8 @@ pub struct Session {
     /// Where a workspace crate's analysis keeps the record of its preparation for the next build's prediction
     /// (prep_spec): `<name>.pspec`
     pub(crate) spec_path: Option<std::path::PathBuf>,
+    /// (a workspace crate's `zago check`) Where the check's record (ChkMemo) is kept between builds: `<name>.check-record`
+    pub(crate) chk_path: Option<std::path::PathBuf>,
     /// In a check of a source with `macro_rules!` macros of its own: the key of the text its analysis read, for the
     /// places of errors in their expansions (expansion_locations)
     front_key: Option<Key>,
@@ -1267,7 +1332,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1386,6 +1451,23 @@ impl Session {
 
     fn edition(&self) -> u16 {
         self.ctx.edition.unwrap_or(self.opts.edition)
+    }
+
+    /// The key of a check's record kept in a file (chk_path): the compiler's and what of the options and the crate a
+    /// check reads beside the source (the record's own fingerprint is the program's)
+    fn chk_file_key(&self) -> Key {
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("check record");
+        h.add(&self.opts.opt);
+        h.add(&self.opts.backend_id());
+        h.add(&self.opts.test);
+        h.add(&self.edition());
+        h.add(&self.opts.cfgs);
+        h.add(&self.ctx.lib);
+        h.add(&self.ctx.cfgs);
+        h.add(&self.ctx.features);
+        h.finish()
     }
 
     /// Where the items moved out of fn bodies came from, for src as analyze prepares it (Prep::moved)
@@ -19139,6 +19221,12 @@ impl Session {
 
     pub fn check(&mut self, src: &str) -> Vec<Diagnostic> {
         let user_lines = src.bytes().filter(|&c| c == b'\n').count() + 1;
+        // (the last build's record of this crate's check, read before the analysis: its key is the options')
+        let chk_path = self.chk_path.take();
+        if let Some(p) = &chk_path {
+            let key = self.chk_file_key();
+            self.chk = std::fs::read(p.as_path()).ok().and_then(|b| ChkMemo::from_bytes(&b, key));
+        }
         // (a check that stops before the fns, at a parse error: no table, not the last text's)
         self.type_table.clear();
         self.checking = true;
@@ -19420,6 +19508,16 @@ impl Session {
         }
         if keep && !unnamed {
             self.chk = Some(memo);
+        }
+        if let Some(p) = &chk_path {
+            match &self.chk {
+                Some(m) => {
+                    let _ = std::fs::write(p.as_path(), m.to_bytes(self.chk_file_key()));
+                }
+                None => {
+                    let _ = std::fs::remove_file(p.as_path());
+                }
+            }
         }
         if let Some(sink) = a.inl.record.take() {
             let hash = |name: &str| rec_token(&a, name);
