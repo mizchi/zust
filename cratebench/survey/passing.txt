@@ -166,6 +166,7 @@ proc-macro-crate
 proc-macro2
 prost
 quick-xml
+quinn
 quinn-proto
 quinn-udp
 quote
