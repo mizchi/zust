@@ -412,12 +412,11 @@ zago test --lib parse -- --include-ignored
 
 ## まだのもの (mizchi/zust#28)
 
-- **1 つのライブラリの 2 つの版**はエラーになる: zustc のワークスペースでは、クレートごとに名前が 1 つである。名前を
-  変えた依存 (`common = { package = "crypto-common" }`) は、それを使うクレートの中でだけその名前のライブラリになる
-  (ワークスペースのファイルの `extern=`。rustc の `--extern common=..` と同じ)。まだのもの: bin やテストのクレートの
-  トップレベルのモジュールが依存のライブラリと同じ名前のとき (spin の単体テストの `mod lock_api` とライブラリ lock_api):
-  クレートのモジュールとライブラリは 1 つの名前空間にある。
+- **依存のライブラリと同じ名前のモジュール:** bin やテストのクレートのトップレベルのモジュールが依存のライブラリと同じ
+  名前のとき (spin の単体テストの `mod lock_api` とライブラリ lock_api)、両者を区別しない: クレートのモジュールと
+  ライブラリは 1 つの名前空間にある。(1 つのライブラリの 2 つの版は mizchi/zust#1005 から、proc macro も
+  mizchi/zust#1562 からビルドできる。名前を変えた依存 `common = { package = "crypto-common" }` は、それを使うクレートの
+  中でだけその名前のライブラリになる: ワークスペースのファイルの `extern=`。rustc の `--extern common=..` と同じ。)
 - **ほかのソース:** git の依存、ほかのレジストリ、ソースの置き換え。
-- **`[patch]`、自前のリゾルバ、ダウンロード、`doc` はない。**
-- **edition:** zustc には edition の設定がない: どの edition が受け付けるものも受け付ける。なので、クレートの
-  edition は渡さない (ビルドスクリプトをビルドする rustc には、それぞれのクレートの edition を渡す)。
+- **`[patch]`、自前のリゾルバ、ダウンロード、`doc` はない。** パッケージには `Cargo.lock` が要り (`cargo
+  generate-lockfile`)、`[patch]` でパスに置き換えたパッケージはエラーになる ("no directory for the path package")。
