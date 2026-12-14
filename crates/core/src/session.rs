@@ -3737,7 +3737,10 @@ impl Session {
         // (only `zustc check` has the placeholders' round that reads them)
         // (the keyword and any space after it: `use` then a newline is one too)
         // (the SIMD `contains` first: a source with no "use" at all costs one fast scan, not a byte-by-byte search)
-        let any_use = self.checking && src.contains("use") && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
+        // (and, for `f32::consts::PI` (E0223 without `use std::f32;`), whether a `use` names a float module: in every
+        // mode, only where the source has the word (a macro's expansion spaces the path: `f64 :: consts :: PI`))
+        let float_paths = memchr::memmem::find(sb, b"consts").is_some();
+        let any_use = (self.checking || float_paths) && src.contains("use") && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
         for it in items[..user].iter().filter(|_| any_use) {
             for &(a, b) in &it.idents {
                 let (a, b) = (a as usize, b as usize);
@@ -3746,7 +3749,15 @@ impl Session {
                 }
                 let end = use_end(sb, b, it.end.min(sb.len()));
                 // (its identifier tokens: not the words of a comment in it)
-                prog.use_names.extend(it.idents.iter().map(|&(x, y)| (x as usize, y as usize)).filter(|&(x, y)| x > b && y <= end).filter_map(|(x, y)| src.get(x..y)).map(str::to_string));
+                let words = it.idents.iter().map(|&(x, y)| (x as usize, y as usize)).filter(|&(x, y)| x > b && y <= end).filter_map(|(x, y)| src.get(x..y));
+                if self.checking {
+                    prog.use_names.extend(words.clone().map(str::to_string));
+                }
+                if float_paths {
+                    for w in words {
+                        prog.float_mod_uses |= match w { "f32" => 1, "f64" => 2, _ => 0 };
+                    }
+                }
             }
         }
         // (the fmt traits the program's `use` declarations import, for `x.fmt(f)` of a type with both (#256): only when

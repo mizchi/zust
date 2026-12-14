@@ -3352,11 +3352,23 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// `let _: Self::Baz` in an inherent impl's method: an associated type only a trait gives, E0223
+    fn self_projection_err(&self, t: &crate::parse::Ty) -> R<()> {
+        if self.user_code && let Some(sig) = self.prog.sigs.get(self.root as usize)
+            && sig.self_ty.is_some() && sig.impl_trait.is_none() && sig.trait_of.is_none()
+            && let Some(m) = crate::ast_summary::self_projection(t)
+        {
+            return Err(format!("ambiguous associated type `{m}`: use fully-qualified syntax, `<Self as Trait>::{m}` (E0223)"));
+        }
+        Ok(())
+    }
+
     pub fn parse_ty(&self, t: &crate::parse::Ty) -> R<Ty> {
         // (a plain name, the most common, writes no arguments)
         if self.user_code && !matches!(t, crate::parse::Ty::Path(None, p) if p.segs.iter().all(|s| s.args.is_empty())) {
             self.lifetime_args_order(t, 0)?;
         }
+        self.self_projection_err(t)?;
         let ts = crate::ast_types::tysyn(t, Some(&crate::types::TySyn::Named("Self".into()))).map_err(|e| self.item_line_err(e))?;
         let r = self.resolve_body_ty(&ts).map_err(|e| self.local_len_err(t, e))?;
         // (E0277: a type written in the program's code that puts a maybe-unsized type where only a sized one may be:
@@ -5095,6 +5107,9 @@ impl Cx<'_> {
                     }
                 }
                 Stmt::Let(Pat::Wild, ann_ty, init, None, let_at) => {
+                    if let Some(t) = ann_ty {
+                        self.self_projection_err(t).map_err(|e| self.at(*let_at, e))?;
+                    }
                     // `let _ = e;`: 場所ならムーブしない。値ならすぐ drop する
                     let Some(init) = init else {
                         // (`let _: T;`: T must name a type (a well-formed one); nothing else happens)

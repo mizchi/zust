@@ -5195,6 +5195,37 @@ fn tail_borrows_own_local(b: &Block) -> Option<(u32, String, bool)> {
     Some((p.pos.line, seg.name.clone(), init.is_some()))
 }
 
+/// The member of the first `Self::X` / `<Self>::X` that t writes: in an inherent impl, an associated type that only
+/// a trait could give, which rustc asks to be named with its trait (E0223)
+pub fn self_projection(t: &PTy) -> Option<&str> {
+    fn path_args(p: &Path) -> Option<&str> {
+        p.segs.iter().find_map(|sg| {
+            sg.args
+                .iter()
+                .find_map(|a| match a {
+                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => self_projection(t),
+                    _ => None,
+                })
+                .or_else(|| sg.fn_args.as_ref().and_then(|(ps, r)| ps.iter().find_map(self_projection).or_else(|| r.as_deref().and_then(self_projection))))
+        })
+    }
+    match t {
+        PTy::Path(q, p) => {
+            let own = match (q.as_deref(), p.segs.as_slice()) {
+                (None, [base, member]) if !p.global && base.name == "Self" && base.args.is_empty() && base.fn_args.is_none() => Some(member.name.as_str()),
+                (Some(PTy::Path(None, qp)), [member]) if !qp.global && matches!(qp.segs.as_slice(), [s] if s.name == "Self" && s.args.is_empty()) => Some(member.name.as_str()),
+                _ => None,
+            };
+            own.or_else(|| q.as_deref().and_then(self_projection)).or_else(|| path_args(p))
+        }
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => self_projection(i),
+        PTy::Tuple(ts) => ts.iter().find_map(self_projection),
+        PTy::Fn(ps, r, _) => ps.iter().find_map(self_projection).or_else(|| self_projection(r)),
+        PTy::Dyn(bs) | PTy::Impl(bs) => bs.iter().find_map(|b| if let Bound::Trait(_, p) = b { path_args(p) } else { None }),
+        _ => None,
+    }
+}
+
 /// Check shorthand associated type paths in generic bounds and function signatures.
 fn projection_error(item: &Item) -> Option<String> {
     fn simple_type(t: &PTy) -> Option<&str> {
@@ -5292,6 +5323,13 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
     }
     if let Some(m) = projection_error(item) {
         return err(&m);
+    }
+    // (`fn f() -> Self::Baz` of an inherent impl's method: E0223, whatever trait impl of the self type has a Baz)
+    if let (Some(o), ItemKind::Fn(fs, _)) = (owner, &item.kind)
+        && !o.is_trait && o.impl_trait.is_none()
+        && let Some(member) = fs.recv_ty.iter().chain(fs.params.iter().map(|(_, t)| t)).chain(fs.ret.iter()).chain(fs.generics.preds.iter().map(|(t, _)| t)).find_map(self_projection)
+    {
+        return err(&format!("ambiguous associated type `{member}`: use fully-qualified syntax, `<Self as Trait>::{member}` (E0223)"));
     }
     let mut sm = Summary::default();
     // (`type Assoc<T = u32>;` in a trait or an impl: an associated type's parameters take no defaults)

@@ -5112,6 +5112,14 @@ impl Cx<'_> {
         if q.is_none() && p.segs.len() == 3 && matches!(p.segs[0].name.as_str(), "std" | "core") && Ty::prim(&p.segs[1].name).is_some() {
             return self.prim_module_path(p, _expected);
         }
+        // (`f32::consts::PI`: `consts` read as an associated type of the primitive, E0223, where no `use std::f32;`
+        // brings the module in)
+        if q.is_none() && !p.global && self.user_code && p.segs.len() == 3 && p.segs[1].name == "consts"
+            && matches!(p.segs[0].name.as_str(), "f32" | "f64") && self.prog.float_mod_uses & (if p.segs[0].name == "f32" { 1 } else { 2 }) == 0
+        {
+            let (f, c) = (&p.segs[0].name, &p.segs[2].name);
+            return Err(self.at(p.pos, format!("ambiguous associated type `consts`: you are looking for the module in `std`, not the primitive type: `std::{f}::consts::{c}` (E0223)")));
+        }
         let segs: Vec<String> = p.segs.iter().map(|s| s.name.clone()).collect();
         // `char::UNICODE_VERSION` describes the same tables as the prelude's character operations.
         if q.is_none() && segs.len() >= 2 && segs[segs.len() - 1] == "UNICODE_VERSION" && segs[segs.len() - 2] == "char" {
