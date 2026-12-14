@@ -19741,11 +19741,16 @@ impl Program {
     }
 
     fn dyn_parts(&self, s: &str) -> Option<(String, Vec<(Option<String>, Ty)>)> {
-        use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
+        use crate::parse::{Bound, ItemKind, Ty as PTy};
         let f = crate::parse::parse_file(&format!("type __B = dyn {s};")).ok()?;
         let ItemKind::Type(_, _, _, Some(PTy::Dyn(bs))) = &f.items.first()?.kind else { return None };
-        let Some(Bound::Trait(_, p)) = bs.first() else { return None };
-        let seg = p.segs.last()?;
+        let Some(Bound::Trait(_, path)) = bs.first() else { return None };
+        Some((path.segs.last()?.name.clone(), self.dyn_trait_parts(path)?))
+    }
+
+    fn dyn_trait_parts(&self, path: &crate::parse::Path) -> Option<Vec<(Option<String>, Ty)>> {
+        use crate::parse::{GArg, Ty as PTy};
+        let seg = path.segs.last()?;
         let ty = |t: &PTy| self.resolve_with(&crate::ast_types::tysyn(t, None).ok()?, &|_| None).ok();
         let mut out = vec![];
         if let Some((ps, r)) = &seg.fn_args {
@@ -19773,7 +19778,75 @@ impl Program {
                 GArg::Const(_) => return None,
             }
         }
-        Some((seg.name.clone(), out))
+        Some(out)
+    }
+
+    /// Compare a spelling mismatch caused by aliases inside a closed trait object.
+    /// Region-bearing arguments still need their written identity or a region proof.
+    #[cold]
+    pub fn same_dyn_alias_type(&self, a: Ty, b: Ty) -> bool {
+        self.same_dyn_alias_type_at(a, b, false, 0)
+    }
+
+    fn same_dyn_alias_type_at(&self, a: Ty, b: Ty, inside_object: bool, depth: u32) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        if a == b && !inside_object {
+            return true;
+        }
+        let nested = |a, b| self.same_dyn_alias_type_at(a, b, inside_object, depth + 1);
+        match (a, b) {
+            (Ty::Dyn(a), Ty::Dyn(b)) => self.same_closed_dyn_arguments(a, b, depth + 1),
+            (Ty::Struct(a), Ty::Struct(b)) if self.base_of(a) == self.base_of(b) => {
+                let base = self.base_of(a);
+                if inside_object && (self.is_placeholder(a) || self.is_async_fut(a) || self.is_closure(base)
+                    || self.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty()))
+                {
+                    return false;
+                }
+                let a = &self.structs[a as usize].args;
+                let b = &self.structs[b as usize].args;
+                a.len() == b.len() && a.iter().zip(b).all(|(&left, &right)| nested(left, right))
+            }
+            (Ty::Ref(m, a), Ty::Ref(n, b)) if !inside_object => m == n && nested(*a, *b),
+            (Ty::Ptr(m, a), Ty::Ptr(n, b)) => m == n && nested(*a, *b),
+            (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => nested(*a, *b),
+            (Ty::Array(a, n), Ty::Array(b, m)) => n == m && n < CONST_LEN_BASE && nested(*a, *b),
+            _ => a == b && (!inside_object || self.types_without_lifetimes(a, 0)),
+        }
+    }
+
+    fn same_closed_dyn_arguments(&self, a: &str, b: &str, depth: u32) -> bool {
+        use crate::parse::{Bound, ItemKind, Ty as PTy};
+        if depth > 24 || [a, b].iter().any(|s| s.contains('\'') || s.contains(PMARK)) {
+            return false;
+        }
+        let ((a, a_send, a_sync), (b, b_send, b_sync)) = (crate::types::dyn_autos(a), crate::types::dyn_autos(b));
+        if (a_send, a_sync) != (b_send, b_sync) {
+            return false;
+        }
+
+        let parse = |text| {
+            let file = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
+            let ItemKind::Type(_, _, _, Some(PTy::Dyn(mut bounds))) = file.items.into_iter().next()?.kind else { return None };
+            let Bound::Trait(false, path) = bounds.pop()? else { return None };
+            if !bounds.is_empty() || path.segs.is_empty() || path.segs.iter().any(|seg| seg.fn_args.is_some()) {
+                return None;
+            }
+            if path.segs[..path.segs.len() - 1].iter().any(|seg| !seg.args.is_empty()) {
+                return None;
+            }
+            Some(path)
+        };
+        let (Some(a), Some(b)) = (parse(a), parse(b)) else { return false };
+        if a.global != b.global || !a.segs.iter().map(|seg| &seg.name).eq(b.segs.iter().map(|seg| &seg.name)) {
+            return false;
+        }
+        let (Some(a), Some(b)) = (self.dyn_trait_parts(&a), self.dyn_trait_parts(&b)) else { return false };
+        a.len() == b.len() && a.into_iter().zip(b).all(|((ak, at), (bk, bt))| {
+            ak == bk && self.same_dyn_alias_type_at(at, bt, true, depth + 1)
+        })
     }
 
     /// A trait's name written as a type behind a pointer before the 2021 edition (`Box<X>`, `&A<T>`): its trait object,
