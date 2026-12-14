@@ -16,8 +16,10 @@ enum Call {
 }
 
 #[cold]
+/// own_lines: a workspace crate's own lines (CrateCtx::own_lines; 0 for a program of one crate, whose lines are all
+/// its own): the fns past them are its dependencies', which are not linted
 pub(super) fn first_error(
-    src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)], cfg: &crate::cfg::CfgSet,
+    src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)], cfg: &crate::cfg::CfgSet, own_lines: usize,
 ) -> Option<String> {
     let configured = crate::cfg::strip(original, cfg);
     let written = configured.as_deref().unwrap_or(original);
@@ -32,12 +34,29 @@ pub(super) fn first_error(
         at > before.len() && before.strip_suffix("mod").is_some_and(|prefix| !prefix.ends_with(ident))
             && !original[at + 7..].starts_with(ident)
     });
+    // (another crate's fn (one of a dependency's, in a workspace crate's source) is only a name in `calls`, the walk
+    // being of the crate's own fns: one that is no free fn is not looked at, and one whose text has no `!`, which a
+    // result of `!` needs, is not parsed. The name's entry is the same: `calls` takes a name's fns in any order)
+    let ol = if own_lines > 0 { own_lines } else { written_lines.len() };
+    let mut other_fns: Vec<&str> = vec![];
     let functions: Vec<_> = items.iter().filter_map(|item| {
         let text = src.get(item.start..item.end)?;
         text.contains("fn").then_some(())?;
+        if !own_line(marks, ol, item.line) {
+            if item.kind != ItemKind::Normal {
+                return None;
+            }
+            if !text.contains('!') && let Some(name) = fn_item_name(text) {
+                other_fns.push(name);
+                return None;
+            }
+        }
         parse_fn(src, item).ok().flatten().map(|function| (item, function))
     }).collect();
     let mut calls = FxMap::default();
+    for name in other_fns {
+        calls.entry(name).and_modify(|old| *old = None).or_insert(None);
+    }
     for (item, function) in &functions {
         if item.kind != ItemKind::Normal {
             continue;
@@ -52,7 +71,7 @@ pub(super) fn first_error(
         calls.entry(function.sig.name.as_str()).and_modify(|old| *old = None).or_insert(result);
     }
     for (item, function) in &functions {
-        if !own_line(marks, written_lines.len(), item.line) {
+        if !own_line(marks, ol, item.line) {
             continue;
         }
         let text = &src[item.start..item.end];
@@ -84,6 +103,69 @@ pub(super) fn first_error(
         }
     }
     None
+}
+
+/// The name of the fn item `text` is, with a body (what parse_fn reads of it): its attributes, visibility and
+/// qualifiers, `fn`, its name, and a `}` at its end. None for any other item, or where its head is not read so
+fn fn_item_name(text: &str) -> Option<&str> {
+    let b = text.as_bytes();
+    if !text.trim_end().ends_with('}') {
+        return None;
+    }
+    // (the head: up to the first `(`, the parameters' (an attribute's own are skipped with it))
+    let toks = crate::lexer::tokenize(&b[..text.len().min(4096)]);
+    let word = |k: usize| toks.get(k).filter(|t| t.0 == 0).map(|t| &text[t.1..t.2]);
+    let sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && b[t.1] == c);
+    let mut k = 0;
+    loop {
+        if sym(k, b'#') {
+            // (`#[..]`, its brackets balanced)
+            k += 1;
+            if !sym(k, b'[') {
+                return None;
+            }
+            let mut d = 0;
+            loop {
+                if sym(k, b'[') {
+                    d += 1;
+                } else if sym(k, b']') {
+                    d -= 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+                k += 1;
+                if k >= toks.len() {
+                    return None;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        match word(k)? {
+            "pub" => {
+                k += 1;
+                if sym(k, b'(') {
+                    while !sym(k, b')') {
+                        k += 1;
+                        if k >= toks.len() {
+                            return None;
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            "const" | "async" | "unsafe" | "default" => k += 1,
+            "extern" => {
+                k += 1;
+                if toks.get(k).is_some_and(|t| t.0 == 2) {
+                    k += 1;
+                }
+            }
+            "fn" => return word(k + 1).filter(|w| !w.starts_with("r#") && (sym(k + 2, b'(') || sym(k + 2, b'<'))),
+            _ => return None,
+        }
+    }
 }
 
 fn never_function(pat: &Pat, ty: &Ty) -> bool {

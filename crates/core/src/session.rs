@@ -3026,7 +3026,7 @@ impl Session {
         };
         if self.ctx.lib.is_none()
             && (deny_unreachable_code || names_unreachable_code())
-            && let Some(error) = unreachable::first_error(&src[..own_end], own_src0, &items[..user_src], &marks, &cfg)
+            && let Some(error) = unreachable::first_error(&src[..own_end], own_src0, &items[..user_src], &marks, &cfg, self.ctx.own_lines as usize)
         {
             return Err(error);
         }
@@ -3867,7 +3867,7 @@ impl Session {
         // (only when one of them has a bounded parameter)
         // (or a trait of the program's with a bounded parameter: `trait Getter<T: Clone2>`)
         if sums[..user.min(sums.len())].iter().any(|s| !s.adt_bounds.is_empty() || (s.trait_decl.is_some() && s.trait_generics.iter().any(|g| !g.0.starts_with('#') && g.0 != "Self" && !g.1.is_empty()))) {
-            if let Some(e) = wf_error(&prog, &sums, &src, &items, user) {
+            if let Some(e) = wf_error(&prog, &sums, &src, &items, user, &ext_items) {
                 return Err(e);
             }
         }
@@ -25613,8 +25613,11 @@ fn bounded_struct_at(sums: &[Summary], user: usize, text: &str) -> Option<usize>
 /// the enclosing item holds it when its own bounds give it, or when the item names the trait anywhere (a where clause
 /// zustc does not read, a bound with arguments); a concrete type when bound_holds says so (the program's traits, and
 /// the prelude's for the types `implements` judges exactly)
-fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+/// ext: the dependencies' items (ext_items), whose own builds checked them: their bounds are read, their fields and
+/// impls not checked again
+fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     let user_sm = |ii: usize| ii < user;
+    let mine = |ii: usize| !ext.get(ii).copied().unwrap_or(false);
     // (the bounded parameters of the program's structs named in t, with what t gives them)
     fn needs(prog: &Program, sums: &[Summary], user: usize, t: Ty, out: &mut Vec<(Ty, String)>, depth: u32) {
         if depth > 16 {
@@ -25799,7 +25802,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         None
     };
     // (the fields of the program's structs and enums)
-    let mut sids: Vec<u32> = (0..prog.structs.len() as u32).filter(|&s| prog.structs[s as usize].base.is_none() && prog.struct_item.get(s as usize).is_some_and(|&ii| user_sm(ii as usize))).collect();
+    let mut sids: Vec<u32> = (0..prog.structs.len() as u32).filter(|&s| prog.structs[s as usize].base.is_none() && prog.struct_item.get(s as usize).is_some_and(|&ii| user_sm(ii as usize) && mine(ii as usize))).collect();
     sids.sort_by_key(|&s| prog.struct_item[s as usize]);
     for sid in sids {
         let sd = &prog.structs[sid as usize];
@@ -25836,6 +25839,9 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         // (the impl's header once: an impl of members is split into its header and them)
         let Some(st) = &sm.impl_self_ty else { continue };
+        if !mine(ii) {
+            continue;
+        }
         if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplHeader) {
             continue;
         }
@@ -25871,7 +25877,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // MySet<T: MyHash>`, at the struct's name in the value, as rustc's well-formedness check of the impl)
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let ItemKind::ImplMember(h) = items[ii].kind else { continue };
-        if sm.assocs.is_empty() {
+        if sm.assocs.is_empty() || !mine(ii) {
             continue;
         }
         let Some(hd) = sums.get(h as usize) else { continue };
@@ -25949,7 +25955,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // The signatures and bounds of free functions and trait methods.
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let item = &items[ii];
-        if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) {
+        if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) || !mine(ii) {
             continue;
         }
         for (_, sig) in &sm.fns {
