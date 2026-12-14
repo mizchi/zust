@@ -1583,6 +1583,15 @@ impl Session {
     /// the same; otherwise it is done again with the real one
     pub fn analyze(&mut self, src0: &str) -> R<Analysis> {
         let Some(path) = self.spec_path.take() else { return self.analyze_once(src0) };
+        // (what the front keeps of the dependencies' part: `<name>.front-deps`, read once)
+        let deps_path = path.with_extension("front-deps");
+        self.sel.deps.on = true;
+        self.sel.deps.kept.clear();
+        self.sel.deps.used.clear();
+        self.sel.deps.fresh = false;
+        if let Ok(b) = std::fs::read(deps_path.as_path()) {
+            self.sel.deps.read(&b);
+        }
         let memo = &mut self.sel.prep;
         if memo.spec_record.is_none() {
             memo.spec_record = std::fs::read(path.as_path()).ok().and_then(|b| crate::prep_spec::PrepRecord::from_bytes(&b));
@@ -1608,6 +1617,14 @@ impl Session {
         if let Some(rec) = self.sel.prep.spec_new.take() {
             let _ = std::fs::write(path.as_path(), rec.to_bytes());
         }
+        let deps = &mut self.sel.deps;
+        if deps.fresh || deps.kept.keys().any(|k| !deps.used.contains(k)) {
+            let _ = std::fs::write(deps_path.as_path(), deps.to_bytes());
+            deps.kept.retain(|k, _| deps.used.contains(k));
+            deps.fresh = false;
+        }
+        deps.on = false;
+        deps.kept.clear();
         r
     }
 
@@ -1667,6 +1684,9 @@ impl Session {
         crate::macros::UNBOUND.with(|c| c.borrow_mut().take());
         crate::macros::DUP_EXPORT.with(|c| c.borrow_mut().take());
         let mut macro_spans = expansion_contexts(&self.ctx.map).map(crate::macro_spans::MacroSpans::contexts_only);
+        // (a workspace crate's source: its own lines, then its dependencies' (FrontMemo::deps))
+        self.sel.deps.own_lines = self.ctx.own_lines as usize;
+        self.sel.deps.newlines = if self.sel.deps.on { src0.bytes().filter(|&c| c == b'\n').count() } else { 0 };
         let prepared = with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut());
         // (ws_source's word for this source only)
         self.sel.prep.expanded = false;
