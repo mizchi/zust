@@ -4991,24 +4991,48 @@ impl Cx<'_> {
                 let addr = self.addr_plus(a, o);
                 let _ = base;
                 let (v, vt) = self.call_fn_vals(did, &[(addr, Ty::Ref(false, intern(Ty::Struct(sid))))], SP)?;
-                if matches!(method, "as_ptr" | "len" | "is_empty") && margs.is_empty() && gargs.is_empty()
+                if margs.is_empty() && gargs.is_empty()
                     && self.explicit_trait.as_ref().is_none_or(|(member, _)| member != method)
-                    && let (Some(slice), Ty::Ref(_, Ty::Slice(element))) = (v, vt)
+                    && let (Some(sequence), Ty::Ref(_, target @ (Ty::Slice(_) | Ty::Str))) = (v, vt)
+                    && (*target != Ty::Str || self.prog.sigs[did as usize].impl_trait.as_deref() == Some("Deref"))
                 {
-                    // The completed Deref chain has already produced the slice pair.
-                    self.bk_acc(recv, borrowck::Acc::Read);
-                    let (value, ty) = match method {
-                        "as_ptr" => {
-                            let data = self.b.ins().load(PTR, mf(), slice, 0);
-                            (self.slice_non_null_data(data, **element), Ty::Ptr(false, *element))
+                    if method == "as_bytes" && *target == Ty::Str {
+                        let ty = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
+                        let reborrow = matches!(p0_ty, Ty::Ref(..)) || !recv_is_place && through_ref;
+                        let temporary = !reborrow && (!recv_is_place || self.temp_root(recv).is_some());
+                        if self.bk_on() {
+                            if temporary {
+                                self.bk_temp_borrow(recv, false, p0_ty);
+                            } else if recv_is_place {
+                                let borrow = self.bk_recv_ev(recv, Ty::Ref(false, intern(Ty::Struct(sid))), true);
+                                self.bk_push(borrow);
+                            }
                         }
-                        "len" => (self.b.ins().load(PTR, mf(), slice, 8), Ty::Usize),
-                        _ => {
-                            let len = self.b.ins().load(PTR, mf(), slice, 8);
-                            (self.b.ins().icmp_imm_u(IntCC::Equal, len, 0), Ty::Bool)
+                        if reborrow {
+                            self.rg_builtin(e, recv, ty);
+                        } else {
+                            self.rg_autoref_result(e, recv, p0_ty, ty, temporary);
                         }
+                        return Ok((Some(sequence), ty));
+                    }
+                    // The completed Deref chain has already produced the metadata.
+                    let result = match (method, *target) {
+                        ("as_ptr", Ty::Slice(element)) => {
+                            let data = self.b.ins().load(PTR, mf(), sequence, 0);
+                            Some((self.slice_non_null_data(data, *element), Ty::Ptr(false, element)))
+                        }
+                        ("as_ptr", Ty::Str) => Some((self.b.ins().load(PTR, mf(), sequence, 0), Ty::Ptr(false, intern(Ty::U8)))),
+                        ("len", _) => Some((self.b.ins().load(PTR, mf(), sequence, 8), Ty::Usize)),
+                        ("is_empty", _) => {
+                            let len = self.b.ins().load(PTR, mf(), sequence, 8);
+                            Some((self.b.ins().icmp_imm_u(IntCC::Equal, len, 0), Ty::Bool))
+                        }
+                        _ => None,
                     };
-                    return Ok((Some(value), ty));
+                    if let Some((value, ty)) = result {
+                        self.bk_acc(recv, borrowck::Acc::Read);
+                        return Ok((Some(value), ty));
+                    }
                 }
                 let inner_t = match vt {
                     Ty::Ref(_, t) => *t,
