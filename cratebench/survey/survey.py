@@ -38,6 +38,9 @@ import sys
 import tempfile
 import time
 import urllib.request
+from pathlib import Path
+
+import ratchet
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -48,6 +51,7 @@ from test import zago_outcomes
 LIST = os.path.join(HERE, "crates.tsv")
 LOCK = os.path.join(HERE, "Cargo.lock")
 RESULTS = os.path.join(HERE, "results.json")
+PASSING = Path(HERE) / "passing.txt"
 HISTORY = os.path.join(HERE, "history.tsv")
 DOC = os.path.join(ROOT, "CRATES_SUPPORT.md")
 TODO = os.path.join(ROOT, "TODO.md")
@@ -436,7 +440,7 @@ def probe_in(r, d, work, jobs, tests, out, packages):
                                 lines=lines_of(os.path.join(dirs[p["id"]], "src")) or lines_of(dirs[p["id"]]))
     env = {"CARGO_TARGET_DIR": os.path.join(d, "target")}
     code, _, err, _ = sh([ZAGO, "check", "-j", str(jobs)], cwd=d, env=env)
-    open(os.path.join(d, "check.log"), "w").write(err)
+    (Path(d) / "check.log").write_text(err)
     if code is None:
         out.update(status="timeout", first_error="zago check: " + err)
         return
@@ -466,9 +470,12 @@ def probe_in(r, d, work, jobs, tests, out, packages):
         first = (f'{bad[0]}: {errs[next(p["id"] for p in pkgs if key(p) == bad[0])][0]}' if bad else
                  f'not checked: its dependency `{unchecked[top["id"]]}` could not be read or expanded')
         out.update(status="blocked", first_error=first[:300])
+    elif code != 0:
+        first = (err.strip().splitlines() or [f"zago check exited with {code}"])[-1]
+        out.update(status="graph-fail", first_error=first[:300])
     else:
         code, _, err, _ = sh([ZAGO, "build", "-j", str(jobs)], cwd=d, env=env)
-        open(os.path.join(d, "build.log"), "w").write(err)
+        (Path(d) / "build.log").write_text(err)
         if code == 0:
             out["status"] = "builds"
             if tests:
@@ -513,28 +520,19 @@ def base(r, **kw):
                 blocked_by=[]) | kw
 
 
-def cmd_run(a):
-    if not os.path.exists(ZAGO):
-        sys.exit(f"{ZAGO} is missing: cargo build --release -p zustc -p zago first")
-    # Probe commands run from their own directories and receive generated target paths.
-    work = os.path.abspath(a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey"))
-    rows = read_list()
-    if a.names:
-        rows = [r for r in rows if r["name"] in a.names or r["id"] in a.names]
-    os.makedirs(work, exist_ok=True)
-    old = json.load(open(RESULTS)) if a.names and os.path.exists(RESULTS) else None
+def run_probes(rows, work, parallel, tests):
     crates, packages = {}, {}
     todo = [r for r in rows if r["kind"] != "other-platform"]
     for r in rows:
         if r["kind"] == "other-platform":
             crates[r["id"]] = base(r)
-    jobs = max(1, (os.cpu_count() or 2) // a.parallel)
+    jobs = max(1, (os.cpu_count() or 2) // parallel)
     t0 = time.time()
     # (the largest graphs first, as far as the last run knows them: the run ends sooner)
-    last = json.load(open(RESULTS))["crates"] if os.path.exists(RESULTS) else {}
+    last = json.loads(Path(RESULTS).read_text())["crates"] if os.path.exists(RESULTS) else {}
     todo.sort(key=lambda r: -(last.get(r["id"], {}).get("seconds") or 0))
-    with concurrent.futures.ThreadPoolExecutor(a.parallel) as ex:
-        futs = {ex.submit(probe, r, work, jobs, a.tests): r for r in todo}
+    with concurrent.futures.ThreadPoolExecutor(parallel) as ex:
+        futs = {ex.submit(probe, r, work, jobs, tests): r for r in todo}
         for f in concurrent.futures.as_completed(futs):
             r = futs[f]
             try:
@@ -546,12 +544,48 @@ def cmd_run(a):
                 merge_package(packages, k, v)
             print(f'{c["rank"]:4} {c["id"][:28]:28} {c["status"]:10} {c["errors"]:3} {c.get("tests", "")[:11]:11} '
                   f'{c["first_error"][:90]}', flush=True)
+    return crates, packages, round(time.time() - t0)
+
+
+def survey_work(path):
+    if not os.path.exists(ZAGO):
+        sys.exit(f"{ZAGO} is missing: cargo build --release -p zustc -p zago first")
+    # Probe commands run from their own directories and receive generated target paths.
+    work = os.path.abspath(path or os.path.join(tempfile.gettempdir(), "zust-crate-survey"))
+    os.makedirs(work, exist_ok=True)
+    return work
+
+
+def cmd_verify(a):
+    required = ratchet.read(PASSING)
+    if a.base is not None:
+        dropped = ratchet.read(a.base) - required
+        if dropped:
+            sys.exit("Previously protected profiles removed from passing.txt: " + ", ".join(sorted(dropped)))
+    if not required:
+        sys.exit("No crate profiles are protected by passing.txt")
+    rows = [r for r in read_list() if ratchet.profile(r) in required]
+    missing = required - {ratchet.profile(r) for r in rows}
+    if missing:
+        sys.exit("Protected profiles missing from crates.tsv: " + ", ".join(sorted(missing)))
+    crates, _, _ = run_probes(rows, survey_work(a.work), a.parallel, False)
+    if not ratchet.report(required, crates):
+        raise SystemExit(1)
+
+
+def cmd_run(a):
+    work = survey_work(a.work)
+    rows = read_list()
+    if a.names:
+        rows = [r for r in rows if r["name"] in a.names or r["id"] in a.names]
+    old = json.load(open(RESULTS)) if a.names and os.path.exists(RESULTS) else None
+    crates, packages, seconds = run_probes(rows, work, a.parallel, a.tests)
     if old:
         old["crates"].update(crates)
         old["packages"].update(packages)
         crates, packages = old["crates"], old["packages"]
     res = dict(date=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), commit=a.commit or git_head(),
-               seconds=round(time.time() - t0), top=n_top(), categories=CATEGORIES,
+               seconds=seconds, top=n_top(), categories=CATEGORIES,
                crates=dict(sorted(crates.items(), key=lambda kv: kv[1]["rank"])),
                packages=dict(sorted(packages.items())), tests=a.tests or bool(old and old.get("tests")))
     save(res, write_report(res, a.history))
@@ -1014,11 +1048,15 @@ def main():
     p.add_argument("--work")
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
+    p = sub.add_parser("verify", help="build the protected crate profiles")
+    p.add_argument("-j", "--parallel", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    p.add_argument("--work")
+    p.add_argument("--base", type=Path, help="base branch baseline, to catch removed entries")
     p = sub.add_parser("report")
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
     a = ap.parse_args()
-    {"list": cmd_list, "lock": cmd_lock, "run": cmd_run, "report": cmd_report}[a.cmd](a)
+    {"list": cmd_list, "lock": cmd_lock, "run": cmd_run, "verify": cmd_verify, "report": cmd_report}[a.cmd](a)
 
 
 if __name__ == "__main__":

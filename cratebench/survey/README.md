@@ -11,6 +11,7 @@ python3 cratebench/survey/survey.py run                 # every crate of crates.
 python3 cratebench/survey/survey.py run tokio serde     # some of them (the others' results are kept)
 python3 cratebench/survey/survey.py run --tests         # also the own tests of the crates that build
 python3 cratebench/survey/survey.py report              # CRATES_SUPPORT.md again from results.json
+python3 cratebench/survey/survey.py verify              # CI ratchet for known buildable profiles
 ```
 
 ## Files
@@ -23,9 +24,22 @@ python3 cratebench/survey/survey.py report              # CRATES_SUPPORT.md agai
 | `Cargo.lock` | one lock for every probe (the probes resolved as one workspace); each probe takes the versions it uses | `survey.py lock [--fresh]` |
 | `results.json` | each crate's result, each package's errors, and the priorities and error kinds derived from them | `survey.py run` / `report` |
 | `history.tsv` | one row per survey on main | `run --history` (CI) |
+| `passing.txt` | the crate profiles that must check and build on Linux | the main-branch survey |
 
 `list` and `lock` change what is measured, so run them on purpose and commit what they write: a new list or new
 versions move the numbers as much as zustc does.
+
+## Crate support ratchet
+
+The **Crate support ratchet** PR check runs fresh check and build probes for every profile in
+`passing.txt`. A profile is a crate name and its requested features, including whether default
+features are disabled. The current survey list and lockfile supply the crate versions. Any protected
+profile that fails or disappears fails the job. Removing entries from the base branch's baseline
+also fails it.
+
+The full survey on main fails its **Crate support on main** check on regressions and still publishes
+the current results. Publication adds every newly passing profile to `passing.txt` and retains the
+earlier entries.
 
 ## What a probe is
 
