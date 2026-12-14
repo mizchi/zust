@@ -224,7 +224,7 @@ impl Session {
                     let d = crate::build_cache::decode_blob(raw.as_ref().unwrap(), &a.prog, &insts);
                     match &d {
                         None => eprintln!("decode-fail {}", a.prog.names[insts.lock().unwrap().body_of(id) as usize]),
-                        Some(b) if !(b.line_base.is_none() || b.line_base == lb) => eprintln!("line-mismatch {}", a.prog.names[insts.lock().unwrap().body_of(id) as usize]),
+                        Some(b) if !(b.line_base.is_none() || b.line_base == lb) => eprintln!("line-mismatch {} {:?} -> {:?} (prelude_line0 {})", a.prog.names[insts.lock().unwrap().body_of(id) as usize], b.line_base, lb, a.prelude_line0),
                         _ => {}
                     }
                 }
@@ -3683,7 +3683,12 @@ impl Session {
                 // A binary with no dependents only needs its own expansion and diagnostic locations.
                 let stub = prepare_stub.then(|| {
                     let mut stub_map = map.clone();
-                    let text = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
+                    let mut text = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
+                    // (without the comments, doc attributes and blanked-out whitespace no dependent reads: every pass
+                    // over a dependent's source reads its dependencies' interfaces too)
+                    if std::env::var_os("ZUSTC_NO_COMPACT").is_none() {
+                        text = crate::stub::compact_with_spans(&text, stub_map.macro_spans.as_mut());
+                    }
                     stub_map.macro_spans = stub_map.macro_spans.filter(|spans| spans.has_proc_locations() || track_macro_spans);
                     (text, stub_map)
                 });

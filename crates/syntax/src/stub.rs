@@ -36,6 +36,172 @@ pub fn interface_text(src: &str) -> String {
     interface_text_with_spans(src, None)
 }
 
+/// The longest run of spaces between two tokens of a line that compact keeps as it is (what cfg blanks out is
+/// longer; indentation and alignment are not)
+const KEEP_RUN: usize = 16;
+/// The longest indentation compact keeps
+const KEEP_INDENT: usize = 64;
+
+/// Whether gap (the text between two tokens, with the doc attributes compact takes out made `skip`) holds only
+/// whitespace and comments other than zust's own (`/*zust:...*/`, which the preprocessing reads): what compact
+/// may take out of it. (whether so, whether it is whitespace only)
+fn gap_kind(s: &[u8], from: usize, to: usize, skip: &[(usize, usize)], mut sk: usize) -> (bool, bool) {
+    let mut i = from;
+    let mut plain = true;
+    while i < to {
+        while sk < skip.len() && skip[sk].1 <= i {
+            sk += 1;
+        }
+        if sk < skip.len() && skip[sk].0 <= i {
+            i = skip[sk].1;
+            plain = false;
+            continue;
+        }
+        let c = s[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'/' && s.get(i + 1) == Some(&b'/') {
+            plain = false;
+            while i < to && s[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && s.get(i + 1) == Some(&b'*') {
+            if s[i..].starts_with(b"/*zust:") {
+                return (false, false);
+            }
+            plain = false;
+            let mut d = 0;
+            while i < to {
+                if s[i] == b'/' && s.get(i + 1) == Some(&b'*') {
+                    d += 1;
+                    i += 2;
+                } else if s[i] == b'*' && s.get(i + 1) == Some(&b'/') {
+                    d -= 1;
+                    i += 2;
+                    if d == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            return (false, false);
+        }
+    }
+    (true, plain)
+}
+
+/// The interface text src without what the crates that use it never read, each of its newlines kept (a line is
+/// the line it was, as the line maps and the places of bodies (session/bodies.rs) count them): comments (but
+/// zust's own), the `#[doc = ".."]` and `#![doc = ".."]` attributes outside `macro_rules!` definitions, the
+/// whitespace at a line's end and of a line with no token, an indentation longer than KEEP_INDENT, and a run of
+/// whitespace between two tokens of a line longer than KEEP_RUN (what cfg blanks out), made one space. A token
+/// keeps its column unless one of these is before it on its line. Unchanged if there is nothing to take out
+pub fn compact_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> String {
+    let s = src.as_bytes();
+    let toks = crate::lexer::tokenize(s);
+    let n = toks.len();
+    let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && s[toks[k].1] == c;
+    let word = |k: usize, w: &[u8]| k < n && toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
+    // (the doc attributes taken out, as byte ranges, and the tokens they hold)
+    let close = matching(s, &toks);
+    let mut skip: Vec<(usize, usize)> = vec![];
+    let mut skip_tok = vec![false; n];
+    let mut k = 0;
+    while k < n {
+        if word(k, b"macro_rules") && sym(k + 1, b'!') {
+            // (a definition's tokens are what it expands to)
+            let mut b = k + 2;
+            while b < n && !(sym(b, b'{') || sym(b, b'(') || sym(b, b'[')) {
+                b += 1;
+            }
+            k = if b < n && close[b] != usize::MAX { close[b] + 1 } else { n };
+            continue;
+        }
+        if sym(k, b'#') {
+            let o = if sym(k + 1, b'!') { k + 2 } else { k + 1 };
+            if sym(o, b'[') && word(o + 1, b"doc") && sym(o + 2, b'=') && o + 3 < n && toks[o + 3].0 == 2 && sym(o + 4, b']') {
+                skip.push((toks[k].1, toks[o + 4].2));
+                for t in &mut skip_tok[k..=o + 4] {
+                    *t = true;
+                }
+                k = o + 5;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    let mut out = String::with_capacity(src.len() / 2);
+    let mut edits: Vec<(usize, usize, usize)> = vec![];
+    let mut prev = 0;
+    let mut sk = 0;
+    let nl = |a: usize, b: usize| memchr::memchr_iter(b'\n', &s[a..b]).count();
+    let gap = |from: usize, to: usize, last: bool, out: &mut String, edits: &mut Vec<(usize, usize, usize)>, sk: &mut usize| {
+        if from == to {
+            return;
+        }
+        while *sk < skip.len() && skip[*sk].1 <= from {
+            *sk += 1;
+        }
+        let (free, plain) = gap_kind(s, from, to, &skip, *sk);
+        let lines = if free { nl(from, to) } else { 0 };
+        let keep: &str = if !free {
+            &src[from..to]
+        } else if lines > 0 {
+            // (the newlines, then the next token's indentation if it is whitespace and not long)
+            let tail = &src[from + memchr::memrchr(b'\n', &s[from..to]).unwrap() + 1..to];
+            if !last && tail.len() <= KEEP_INDENT && tail.bytes().all(|c| c == b' ' || c == b'\t') { tail } else { "" }
+        } else if last || from == 0 {
+            ""
+        } else if plain && to - from <= KEEP_RUN {
+            &src[from..to]
+        } else {
+            " "
+        };
+        if free && lines + keep.len() != to - from {
+            let at = out.len();
+            for _ in 0..lines {
+                out.push('\n');
+            }
+            out.push_str(keep);
+            edits.push((from, to, out.len() - at));
+        } else {
+            out.push_str(&src[from..to]);
+        }
+    };
+    // (what is kept as it is: the tokens but the doc attributes', and zust's own comments, which are no tokens)
+    let mut pieces: Vec<(usize, usize)> = toks.iter().enumerate().filter(|&(k, _)| !skip_tok[k]).map(|(_, t)| (t.1, t.2)).collect();
+    let marks: Vec<(usize, usize)> = memchr::memmem::find_iter(s, b"/*zust:")
+        .filter(|&at| {
+            let k = toks.partition_point(|t| t.2 <= at);
+            k >= n || toks[k].1 > at
+        })
+        .map(|at| (at, memchr::memmem::find(&s[at + 2..], b"*/").map_or(s.len(), |e| at + 2 + e + 2)))
+        .collect();
+    if !marks.is_empty() {
+        pieces.extend(marks);
+        pieces.sort_unstable();
+    }
+    for (a, z) in pieces {
+        if a < prev {
+            continue;
+        }
+        gap(prev, a, false, &mut out, &mut edits, &mut sk);
+        out.push_str(&src[a..z]);
+        prev = z;
+    }
+    gap(prev, s.len(), true, &mut out, &mut edits, &mut sk);
+    if edits.is_empty() {
+        return src.to_string();
+    }
+    debug_assert_eq!(out.matches('\n').count(), src.matches('\n').count());
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
+    out
+}
+
 pub fn interface_text_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> String {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
@@ -712,6 +878,42 @@ mod tests {
         let (out, n) = drop_bodies_with_spans(src, &|_, _| true, None);
         assert_eq!(n, 1, "{out}");
         assert!(out.contains("fn m(&self) { 0u8() }") && out.contains("(**self).m()") && out.contains("fn made() { 3 }"), "{out}");
+    }
+
+    /// compact keeps every line and every token but the doc attributes outside macro_rules!, and the text of
+    /// strings, zust's own comments and short runs of spaces as they are
+    #[test]
+    fn compact_keeps_lines_and_tokens() {
+        let src = concat!(
+            "//! crate docs\n",
+            "/// doc of S\n",
+            "#[doc = \"more\"] # ! [doc = r\" inner\" ]\n",
+            "pub struct S { a: u8,   b: u8 }   \n",
+            "                                        \n",
+            "fn f() { let s = \"a  // not a comment\n   two   \"; }  // trailing\n",
+            "/*zust:pm*/ fn g() {}\n",
+            "x                                y /* c */ z\n",
+            "macro_rules! m { () => { #[doc = \"kept\"] fn h() {} } }\n",
+            "    /* multi\n line */ fn k() {}\n",
+        );
+        let out = compact_with_spans(src, None);
+        assert_eq!(out.matches('\n').count(), src.matches('\n').count(), "{out}");
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines[0], "");
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "");
+        assert_eq!(lines[3], "pub struct S { a: u8,   b: u8 }");
+        assert_eq!(lines[4], "");
+        assert_eq!(lines[5], "fn f() { let s = \"a  // not a comment");
+        assert_eq!(lines[6], "   two   \"; }");
+        assert_eq!(lines[7], "/*zust:pm*/ fn g() {}");
+        assert_eq!(lines[8], "x y z");
+        assert_eq!(lines[9], "macro_rules! m { () => { #[doc = \"kept\"] fn h() {} } }");
+        assert_eq!(lines[10], "");
+        assert_eq!(lines[11], "fn k() {}");
+        // (nothing to take out: the same text)
+        let plain = "fn a() {}\n    fn b() {}\n";
+        assert_eq!(compact_with_spans(plain, None), plain);
     }
 
     /// A pruned item takes its outer doc comments with it: one left before the end of a module documents nothing

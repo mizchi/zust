@@ -901,11 +901,13 @@ impl Analysis {
         }
     }
 
-    /// アイテム ii の panic の場所の行の基準 (アイテムの先頭の行 - 1)
+    /// アイテム ii の panic の場所の行の基準 (アイテムの先頭の行 - 1). A prelude item's is its line in the prelude from
+    /// PRELUDE_LINE on, also in a program whose own lines and its dependencies' go past PRELUDE_LINE (the location
+    /// table has no prelude there: a line past 16 bits cannot be told either): an edit that moves the prelude's lines
+    /// leaves its fns' code as it was
     pub fn line_base(&self, ii: usize) -> u32 {
         let it = &self.items[ii];
-        let user_lines = self.prelude_line0 as u32;
-        if ii >= self.prog.prelude_from as usize && self.prelude_line0 > 0 && user_lines < PRELUDE_LINE && it.line >= self.prelude_line0 {
+        if ii >= self.prog.prelude_from as usize && self.prelude_line0 > 0 && it.line >= self.prelude_line0 {
             PRELUDE_LINE + (it.line - self.prelude_line0).saturating_sub(1) as u32
         } else {
             it.line as u32 - 1
@@ -2676,7 +2678,7 @@ impl Session {
             }
         }
         // (E0434: a fn written inside another fn that uses one of its locals; only with hoisted items)
-        if let Some(e) = first_env_capture(&src, src0, &items[..user_src], &sums[..user_src], &marks) {
+        if let Some(e) = first_env_capture(&src, src0, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
@@ -5734,7 +5736,9 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
 /// `fn foo() { let y = 5; fn bar() -> u32 { y } }`. A name the program also has an item of is that item.
 /// E0435 the same way for a value a constant holds: a `const` / `static` item's, an enum's discriminant, an impl's
 /// associated const, written in a fn (`let n = 1; static Y: usize = n + 1;`)
-fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)]) -> Option<String> {
+/// ol: the crate's own lines (a workspace crate's, 0 for a program of one crate): the dependencies' items, whose own
+/// builds checked them, are not looked at
+fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], ol: usize) -> Option<String> {
     use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
     // (hoisted items come last, each piece's first line starting with a mark: none when the last item's isn't)
     let last = items.last()?;
@@ -5758,7 +5762,9 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary],
     let hoisted: Vec<usize> = (0..items.len())
         .filter(|&i| {
             let t = text_of(&items[i]);
-            crate::prep::hoisted_at(&marks, items[i].line).is_some() && (t.contains("fn ") || t.contains("const ") || t.contains("static ") || (t.contains("enum ") && t.contains('=')))
+            crate::prep::hoisted_at(&marks, items[i].line).is_some()
+                && (ol == 0 || own_line(marks, ol, items[i].line))
+                && (t.contains("fn ") || t.contains("const ") || t.contains("static ") || (t.contains("enum ") && t.contains('=')))
         })
         .collect();
     if hoisted.is_empty() {
