@@ -210,6 +210,7 @@ subtle
 syn
 sync_wrapper
 synstructure
+tempfile
 thiserror
 thread_local
 time
