@@ -1944,6 +1944,16 @@ impl Cx<'_> {
     /// An inherent `into` whose receiver matches the method probe before conversions.
     fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
+            // (a placeholder bounded by a trait of the program's that declares `into`: a bound's method is a candidate
+            // of the parameter's own, ahead of std's blanket Into (`t.into()` of a `T: MyInto`))
+            // (or by one of its supertraits, `T: Sup` of a `trait Sup: MyInto`)
+            Ty::Struct(sid) if self.prog.is_placeholder(sid) => {
+                let Some(bounds) = self.prog.structs[sid as usize].placeholder.as_ref() else { return false };
+                let declaring: Vec<&str> = self.prog.user_traits.iter().map(String::as_str).filter(|tr| {
+                    self.prog.traits.get(*tr).is_some_and(|ms| ms.iter().any(|&m| self.prog.names[m as usize].rsplit("::").next() == Some("into")))
+                }).collect();
+                !declaring.is_empty() && bounds.iter().any(|b| self.prog.bound_implies(b, &declaring, false, 0))
+            }
             Ty::Struct(sid) => self.prog.self_method_of(sid, "into").is_some_and(|id| {
                 self.self_fits(id, Ty::Struct(sid)) && !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..)))
             }),

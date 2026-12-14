@@ -17794,9 +17794,9 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
     }
     // (the names the `use`s of the source as written write, read once at the first std trait outside the prelude:
     // the preprocessing takes std's `use`s away; and whether one is a glob)
-    let mut used: Option<(bool, crate::fxhash::FxSet<&str>)> = None;
-    let mut imported = |n: &str| {
-        let (globs, names) = used.get_or_insert_with(|| {
+    let used: std::cell::OnceCell<(bool, crate::fxhash::FxSet<&str>)> = std::cell::OnceCell::new();
+    let imported = |n: &str| {
+        let (globs, names) = used.get_or_init(|| {
             let mut names: crate::fxhash::FxSet<&str> = Default::default();
             let mut globs = false;
             // (each `use ` that starts a declaration (after its line's indentation and a `pub`), to its `;`)
@@ -17913,7 +17913,21 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             let std_outside = NON_PRELUDE_TRAITS.contains(&name);
             let shadows = sg.generics.iter().any(|(parameter, bounds)| parameter == name
                 && !const_parameter_bound(bounds));
-            let Some(problem) = classify(name, shadows) else { continue };
+            let Some(problem) = classify(name, shadows) else {
+                // (a trait that resolves: a type its arguments name that nothing declares, `impl AsRef<Path>` with no
+                // `Path` (traits/error-reporting/apit-with-bad-path): rustc's "cannot find type")
+                if b.len() > name.len()
+                    && let Some(n) = unknown_bound_argument(prog, b, sg, &items[..user], ii, sums, src0, &imported)
+                    && let Some(at) = whole_word(raw, n)
+                {
+                    let marks = hoist_marks.get_or_init(|| crate::prep::hoist_marks(src));
+                    let (line, col) = item_pos(src, src0, marks, item, at);
+                    if first_error.as_ref().is_none_or(|first| item.start + at < first.0) {
+                        first_error = Some((item.start + at, format!("{line}:{col}: cannot find type `{n}` in this scope (E0412)")));
+                    }
+                }
+                continue;
+            };
             if predicate || matches!(problem, InvalidBound::Type(_)) {
                 let signature = parsed_signature.get_or_insert_with(|| {
                     let decl = fn_body_start(raw).map_or(std::borrow::Cow::Borrowed(raw), |end| {
@@ -17963,6 +17977,77 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         }
     }
     header_error.map(|(_, message)| message)
+}
+
+/// The first type a bound's arguments name (`AsRef<Path>`'s `Path`, `Into<Vec<Nope>>`'s `Nope`) that nothing declares:
+/// a capitalized name alone (not a path's segment, an associated type's name `Item = ..`, a lifetime, a macro or a bound
+/// after `dyn` / `impl` / `:` / `+`) that is no type, trait, alias or constant of the program's or its prelude, no name
+/// a `use` writes (any, after a glob), no parameter of the fn, its impl or its trait, and no item of the source as
+/// written (one in a block or a macro's). items is the program's own (a struct of a later item is the prelude's)
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn unknown_bound_argument<'b>(
+    prog: &Program, b: &'b str, sg: &crate::program::FnSig, items: &[SrcItem], ii: u32, sums: &[Summary], src0: &str, imported: &impl Fn(&str) -> bool,
+) -> Option<&'b str> {
+    let open = b.find('<')?;
+    let bb = b.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let owner = match items.get(ii as usize).map(|it| it.kind) {
+        Some(crate::lexer::ItemKind::ImplMember(h) | crate::lexer::ItemKind::TraitMember(h)) => sums.get(h as usize),
+        _ => None,
+    };
+    let mut k = open + 1;
+    while k < bb.len() {
+        if !(bb[k].is_ascii_uppercase() && (k == 0 || !id(bb[k - 1]))) {
+            k += 1;
+            continue;
+        }
+        let e = (k..bb.len()).find(|&j| !id(bb[j])).unwrap_or(bb.len());
+        let n = &b[k..e];
+        let before = b[..k].trim_end();
+        let after = b[e..].trim_start();
+        let skip = before.ends_with("::") || before.ends_with('\'') || before.ends_with([':', '+']) || before.ends_with("dyn") || before.ends_with("impl")
+            || after.starts_with("::") || after.starts_with('!') || (after.starts_with('=') && !after.starts_with("=="));
+        k = e;
+        if skip
+            || n == "Self"
+            // (a type of the program's own: the prelude's selection brings std's types the text names, `Path` too)
+            || prog.struct_index.get(n).is_some_and(|&sid| prog.struct_item.get(sid as usize).is_some_and(|&it| (it as usize) < items.len()))
+            // (an alias of the program's own: the prelude's `type Path = str` is no alias the text can name)
+            || sums[..items.len().min(sums.len())].iter().any(|s| s.aliases.iter().any(|a| a.0 == n))
+            || prog.traits.contains_key(n)
+            || prog.user_traits.contains(n)
+            || prog.use_names.contains(n)
+            || matches!(n, "Box" | "Vec" | "String" | "Option" | "Result")
+            || STD_TRAITS.contains(&n)
+            || prog.consts.iter().any(|c| c.name == n)
+            || sg.generics.iter().any(|(p, _)| p == n)
+            || owner.is_some_and(|o| o.impl_generics.iter().chain(&o.trait_generics).any(|(p, _)| p == n))
+            || imported(n)
+        {
+            continue;
+        }
+        let declared = ["const ", "static ", "struct ", "enum ", "union ", "type ", "trait ", "fn ", "mod "].iter().any(|kw| {
+            src0.match_indices(kw).any(|(i, _)| {
+                let r = &src0[i + kw.len()..];
+                r.starts_with(n) && r[n.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+        });
+        if !declared {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// The offset of the first n in text as a whole word, not a path's segment
+fn whole_word(text: &str, n: &str) -> Option<usize> {
+    let tb = text.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    text.match_indices(n).map(|(k, _)| k).find(|&k| {
+        (k == 0 || !id(tb[k - 1])) && tb.get(k + n.len()).is_none_or(|&c| !id(c)) && !text[..k].ends_with("::") && !text[k + n.len()..].starts_with("::")
+    })
 }
 
 /// A merge's diff marker in the source (`<<<<<<<` at a line's start, outside strings and comments) in place of the
@@ -19842,6 +19927,14 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     let compares = ops && ["==", "!=", "<=", ">=", " < ", " > ", "sort", "max_by", "min_by", "contains", "dedup", "binary_search"].iter().any(|o| body.contains(o));
                     return (called || compares) && made.contains_key(&(id as u32));
                 }
+            }
+            // (one of which no instance is made, whatever its body calls of a trait's of the program's: no instance
+            // checks its body either. rustc's E0277 for `t.run()?` into an error type with no `From` of the bound's
+            // associated type, of a fn nothing calls (traits/bound/suggest-complex-bound-on-method.rs). Not a trait's
+            // default method or a trait impl's (`impl<T: Measure> Measure for Vec<T>` that only a `dyn` or nothing
+            // calls): checking those costs their typeck (+0.37% of the patterns check KPI))
+            if decls.is_some() && sig.trait_of.is_none() && sig.impl_trait.is_none() && !made.contains_key(&(id as u32)) {
+                return false;
             }
             // (a trait not known: as calling)
             // (but a method whose declaration names lifetimes (the trait's `'a`, its own): its call says something of
