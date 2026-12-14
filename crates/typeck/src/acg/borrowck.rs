@@ -223,6 +223,8 @@ pub struct Bk {
     pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
     pub filter_map_callback_loans: HashMap<usize, Vec<u32>>,
+    /// The iterable expression of a tuple-pattern loop and the sources of its Zip operands.
+    pub zip_for_sources: Option<(usize, Option<Vec<Vec<Src>>>)>,
     /// Nesting of `place()`: only the outermost records an access
     pub place_depth: u32,
     /// The next outermost `place()` is the left side of an assignment
@@ -3677,13 +3679,27 @@ impl Cx<'_> {
         if items.len() == srcs.len() && items.iter().zip(srcs).all(|(a, b)| a == b) {
             return;
         }
-        let id = self.bk.locals.len() as u32;
         let ty = self.bk.locals[it as usize].ty;
+        let id = self.bk_scope_sources(ty, items);
+        self.bk.iter_items.insert(it, id);
+    }
+
+    /// Snapshot the sources now, even if an operand local is reassigned before the next iterator item.
+    pub(crate) fn bk_zip_operand(&mut self, ty: Ty, sources: Vec<Src>) -> Vec<Src> {
+        if sources.iter().any(|source| matches!(source, Src::Local(_))) {
+            vec![Src::Local(self.bk_scope_sources(ty, sources))]
+        } else {
+            sources
+        }
+    }
+
+    fn bk_scope_sources(&mut self, ty: Ty, sources: Vec<Src>) -> u32 {
+        let id = self.bk.locals.len() as u32;
         self.bk.locals.push(Local { name: TEMP.to_string(), ty, copy: false, refs: true, mutable: None, decl: super::SP, via_ref: false });
         self.bk_ev(Ev::Bind(id, true));
-        self.bk_ev(Ev::Def(id, items));
+        self.bk_ev(Ev::Def(id, sources));
         self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
-        self.bk.iter_items.insert(it, id);
+        id
     }
 
     pub(crate) fn bk_local_of(&self, name: &str) -> Option<u32> {

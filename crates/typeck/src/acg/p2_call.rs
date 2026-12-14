@@ -808,7 +808,7 @@ impl Cx<'_> {
     /// Whether method id is of a trait's impl for an instance of sid's type that sid is not (`impl Tr for
     /// Arc<dyn X>` and an `Arc<P>`), none of the impls of the name fitting sid either, and sid's type derefs: the
     /// probe goes on to the target
-    fn trait_impl_of_other_instance(&self, id: u32, sid: u32) -> bool {
+    fn trait_impl_of_other_instance(&self, id: u32, sid: u32, expected: Option<Ty>) -> bool {
         let sg = &self.prog.sigs[id as usize];
         let Some(Ty::Struct(ss)) = sg.self_ty else { return false };
         if sg.impl_trait.is_none() || !sg.has_self || ss == sid || self.prog.structs[sid as usize].base.is_none() {
@@ -817,12 +817,8 @@ impl Cx<'_> {
         let t = Ty::Struct(sid);
         // (an impl that fits by its self type but whose bounds do not hold of this instance, `impl<P: PrefilterI +
         // ?Sized> PrefilterI for Arc<P>` on an `Arc<dyn Strategy>` (regex-automata's `self.imp.strat.memory_usage()`):
-        // not this receiver's either; the bounds asked only of an impl with some)
-        let fits = |c: u32| {
-            let sg = &self.prog.sigs[c as usize];
-            sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)]))
-                && (sg.generics.iter().all(|g| g.1.is_empty()) || self.prog.impl_bounds_hold(c, t))
-        };
+        // not this receiver's either; reuse the self match when testing the bounds)
+        let fits = |c: u32| self.prog.impl_bounds_hold_for_result(c, t, expected);
         // (the cheap answers first: most receivers' types have no Deref)
         if !self.prog.has_deref(sid) || self.prog.has_param(t) || has_hole(self.prog, t) || fits(id) {
             return false;
@@ -4819,7 +4815,7 @@ impl Cx<'_> {
             // instance's impl of the trait does not override it (`impl Schedule for Arc<current_thread::Handle>` without
             // `yield_now`, beside multi_thread's `impl Schedule for Arc<Handle>` with one: tokio's `Harness::poll`, #743))
             let own = match own {
-                Some(id) if self.trait_impl_of_other_instance(id, sid) => {
+                Some(id) if self.trait_impl_of_other_instance(id, sid, expected) => {
                     // (the default of the override's trait, which this instance implements (the solver's answer, with
                     // the impl's bounds): not of an impl whose bounds fail, `Stream::size_hint` of `impl<P: DerefMut>
                     // Stream for Pin<P>` on a `Pin<&dyn Body>`, which goes on to what the pin derefs to)
@@ -4890,7 +4886,7 @@ impl Cx<'_> {
             // (a trait's method implemented for another instance of a type that derefs, `impl Automaton for
             // Arc<dyn AcAutomaton>` on an `Arc<Patterns>`: none of this receiver's, as rustc's probe; it goes on to what
             // the type derefs to (aho-corasick's `self.patterns.match_kind()`))
-            let found = found.filter(|&id| !self.trait_impl_of_other_instance(id, sid))
+            let found = found.filter(|&id| !self.trait_impl_of_other_instance(id, sid, expected))
                 .map(|id| prog.inherent_overload_for(id, receiver));
             // The receiver may only be known after evaluating the place. Display and Debug take
             // &self, which can occur before the receiver of the otherwise selected method.
@@ -5650,7 +5646,46 @@ impl Cx<'_> {
             let split = detached_collect.then_some(true).or_else(|| referent.then_some(false));
             self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split)
         };
+        let zip_receiver = if method == "zip"
+            && self.bk.zip_for_sources.as_ref().is_some_and(|(expr, _)| *expr == e as *const Expr as usize)
+            && self.prog.names[id as usize] == "Iterator::zip"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && args.len() == 1
+            && recv_mark.0 == self.bk.frames.len()
+        {
+            self.bk.frames.last().and_then(|frame| frame.get(recv_mark.1..)).map(<[_]>::to_vec)
+        } else {
+            None
+        };
+        let zip_receiver = zip_receiver.map(|receiver| {
+            // Evaluate and save `self` before the other operand can change its locals.
+            let left = self.bk_zip_operand(recv_ty, receiver.clone());
+            self.bk_frame();
+            (receiver, left)
+        });
         let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None, None);
+        if let Some((receiver, left)) = zip_receiver {
+            let right = self.bk_frame_end_quiet();
+            if let Ok((_, Ty::Struct(s))) = r
+                && self.std_struct_name(s) == "Zip"
+                && let [_, right_ty] = self.prog.structs[s as usize].args.as_slice()
+                && let Some(frame) = self.bk.frames.last_mut()
+                && frame.get(recv_mark.1..) == Some(receiver.as_slice())
+            {
+                frame.truncate(recv_mark.1);
+                let right = self.bk_zip_operand(*right_ty, right);
+                for &source in left.iter().chain(&right) {
+                    self.bk.src(source);
+                }
+                if let Some((_, sources)) = &mut self.bk.zip_for_sources {
+                    *sources = Some(vec![left, right]);
+                }
+            } else {
+                for source in right {
+                    self.bk.src(source);
+                }
+            }
+        }
         if let Some(t0) = apart {
             self.bk_call_temps_end(t0);
         }

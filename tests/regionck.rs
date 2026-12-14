@@ -3,6 +3,51 @@
 use zustc::{Options, Session};
 
 #[test]
+fn zip_item_projection_preserves_shared_sources_and_iteration_borrows() {
+    let errors = check(r#"
+fn main() {
+    let mut data = [1u8, 2];
+    let slice: &[u8] = &data;
+    let mut selected = &0u8;
+    for (_, value) in slice.iter().zip(slice.iter()) {
+        selected = value;
+    }
+    data[0] = 3;
+    assert_eq!(*selected, 2);
+}
+"#);
+    assert!(errors.iter().any(|(_, message)| message.contains("cannot assign to `data") && message.contains("because it is borrowed")), "{errors:?}");
+
+    let errors = check(r#"
+fn main() {
+    let other = [3u8];
+    let mut slots = [0u8];
+    for (slot, value) in slots.iter_mut().zip(other.iter()) {
+        slots[0] = 1;
+        *slot = *value;
+    }
+}
+"#);
+    assert!(errors.iter().any(|(_, message)| message.contains("cannot assign to `slots") && message.contains("because it is borrowed")), "{errors:?}");
+
+    let errors = check(r#"
+fn main() {
+    let mut data = [1u8, 2];
+    let other = [3u8, 4];
+    let mut slice: &[u8] = &data;
+    let mut selected = &0u8;
+    for (value, _) in slice.iter().zip({ slice = &other; 0..2 }) {
+        selected = value;
+    }
+    data[0] = 3;
+    assert_eq!(*selected, 2);
+    assert_eq!(slice[0], 3);
+}
+"#);
+    assert!(errors.iter().any(|(_, message)| message.contains("cannot assign to `data") && message.contains("because it is borrowed")), "{errors:?}");
+}
+
+#[test]
 fn closure_drop_follows_captures_instead_of_result_types() {
     let errors = check(r#"
 use std::sync::Arc;

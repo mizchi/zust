@@ -16602,11 +16602,25 @@ impl Program {
     /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
     /// Option<Label>` and `impl<T: Parse + Token> Parse for Option<T>` (syn), only the first is Option<Label>'s
     pub fn impl_bounds_hold(&self, i: u32, t: Ty) -> bool {
+        self.impl_bounds_hold_for_result(i, t, None)
+    }
+
+    pub fn impl_bounds_hold_for_result(&self, i: u32, t: Ty, expected: Option<Ty>) -> bool {
         let sg = &self.sigs[i as usize];
         let Some(st) = sg.self_ty else { return true };
         let mut sol = vec![None; sg.generics.len().max(1)];
         if !self.match_ty(st, t, &mut sol) {
             return false;
+        }
+        if let Some(result) = expected
+            && sol.iter().any(Option::is_none)
+            && sg.generics.iter().any(|g| !g.1.is_empty())
+            && !self.has_param(result)
+        {
+            let mut result_sol = sol.clone();
+            if self.match_ty_exact(sg.ret, result, &mut result_sol) {
+                sol = result_sol;
+            }
         }
         // (a bound naming the impl's other parameters, `F: Fn() -> T`: asked again with what they matched, `Fn() ->
         // Cache` of a `Box<dyn Fn() -> Cache>` (regex-automata's Pool))
