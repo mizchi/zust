@@ -14281,6 +14281,58 @@ fn part150_uncalled_fns_calling_bound_methods() {
 }
 
 #[test]
+fn generic_try_into_uses_the_written_success_and_error_types() {
+    let declarations = r#"
+struct Method;
+struct MethodError;
+struct Error;
+impl From<MethodError> for Error {
+    fn from(_: MethodError) -> Self { Error }
+}
+impl TryFrom<&[u8]> for Method {
+    type Error = MethodError;
+    fn try_from(_: &[u8]) -> Result<Self, Self::Error> { Ok(Method) }
+}
+"#;
+    let accepted = format!(r#"{declarations}
+fn convert<T>(input: T) -> Result<Method, Error>
+where
+    T: TryInto<Method>,
+    <T as TryInto<Method>>::Error: Into<Error>,
+{{
+    let method = input.try_into().map_err(Into::into)?;
+    Ok(method)
+}}
+fn with_bound_error<T: TryInto<Method>>(input: T) -> Result<Method, T::Error> {{
+    input.try_into()
+}}
+fn with_fixed_error<T: TryInto<Method, Error = MethodError>>(input: T) -> Result<Method, Error> {{
+    input.try_into().map_err(Error::from)
+}}
+impl Method {{
+    fn with_self_target<T: TryInto<Self>>(input: T) -> Result<Self, T::Error> {{
+        input.try_into()
+    }}
+}}
+impl MethodError {{
+    fn with_self_error<T: TryInto<Method, Error = Self>>(input: T) -> Result<Method, Self> {{
+        input.try_into()
+    }}
+}}
+fn main() {{}}
+"#);
+    let rejected = accepted.replace("    <T as TryInto<Method>>::Error: Into<Error>,
+", "");
+    for edition in [2021, 2024] {
+        let errors = check_ed(&accepted, edition);
+        assert!(errors.is_empty(), "{edition}: {errors:?}");
+        let errors = check_ed(&rejected, edition);
+        assert_eq!(errors.len(), 1, "{edition}: {errors:?}");
+        assert!(errors[0].1.contains("From<<T as TryInto<Method>>::Error>"), "{edition}: {errors:?}");
+    }
+}
+
+#[test]
 fn part150_question_mark_into_placeholder_errors() {
     // (`?` of a placeholder's error, a type parameter or a bound's associated type, into an error type of the
     // program's with no `From` for it: rustc's E0277 "`?` couldn't convert the error", the source as rustc shows it

@@ -11153,6 +11153,45 @@ fn a_supertrait_method_of_an_associated_type_bound_is_found_beside_another_trait
 }
 
 #[test]
+fn a_supertrait_method_uses_the_bound_instead_of_a_compatibility_blanket_impl() {
+    let source = r#"
+pub mod first {
+    pub trait Probe { fn state(&self) -> bool; }
+    pub trait Change { fn change(&mut self); }
+    pub mod toggleable {
+        use super::{Change, Probe};
+        pub trait Default: Probe {}
+        impl<P: Default> Change for P {
+            fn change(&mut self) { if self.state() {} }
+        }
+    }
+}
+pub mod second {
+    pub trait Probe { fn state(&self) -> Result<bool, ()>; }
+    pub trait Change { fn change(&mut self); }
+    pub mod toggleable {
+        use super::{Change, Probe};
+        pub trait Default: Probe {}
+        impl<P: Default> Change for P {
+            fn change(&mut self) { if self.state().unwrap() {} }
+        }
+    }
+}
+
+mod compat {
+    use super::{first, second};
+    impl<T: first::Probe> second::Probe for T {
+        fn state(&self) -> Result<bool, ()> { Ok(self.state()) }
+    }
+    impl<T: first::toggleable::Default> second::toggleable::Default for T {}
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn optimized_check_solves_associated_bounds_of_placeholder_methods() {
     let source = r#"
 use std::marker::PhantomData;

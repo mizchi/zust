@@ -1666,6 +1666,39 @@ impl Cx<'_> {
         Some(self.expr(recv, Some(r)).map(|(_, ty)| self.zero_of(if ty == Ty::Never { ty } else { target })))
     }
 
+    /// Check a generic `TryInto` call with the result given by its parameter bound.
+    #[cold]
+    fn try_into_by_bound(&mut self, recv: &Expr, sid: u32) -> Option<R<V>> {
+        if !self.prog.is_placeholder(sid) || !self.insts.lock().unwrap().lenient {
+            return None;
+        }
+        let (destination, error) = self.prog.placeholder_try_into(sid)?;
+        let &result = self.prog.struct_index.get("Result")?;
+        let result = Ty::Struct(self.prog.instantiate(result, vec![destination, error]).ok()?);
+        Some(self.expr(recv, Some(Ty::Struct(sid))).map(|(_, ty)| self.zero_of(if ty == Ty::Never { ty } else { result })))
+    }
+
+    /// Resolve a conversion of the abstract error before probing concrete From overloads.
+    #[cold]
+    fn into_from_try_into_error(&mut self, recv: &Expr, error: u32, target: Ty) -> Option<R<V>> {
+        let (_, owner, member) = self.prog.assoc_placeholder_of(error)?;
+        if member != "Error" || !self.prog.is_std_try_into(&owner) || self.prog.user_traits.contains("Into")
+            || self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr.rsplit("::").next() != Some("Into"))
+            || self.prog.holds_placeholder(target, 0) || !self.insts.lock().unwrap().lenient
+        {
+            return None;
+        }
+        let source = Ty::Struct(error);
+        if self.has_structured_bound("Into", source, &[target])
+            || self.prog.tdb.select_rigid(self.prog, target, "From", &[source]).is_some()
+            || self.prog.tdb.select_rigid(self.prog, source, "Into", &[target]).is_some()
+        {
+            return Some(self.expr(recv, Some(source)).map(|(_, ty)| self.zero_of(if ty == Ty::Never { ty } else { target })));
+        }
+        Some(err(SP, format!("the trait bound `{}: From<{}>` is not satisfied {}", self.prog.tn(target),
+            placeholder_shown(self.prog, error), crate::traits::SOLVED_NO)))
+    }
+
     fn conversion_bound_target(&self, recv: &Expr, t: Ty, trait_name: &str) -> Option<Ty> {
         let targets = self.conversion_bound_targets(recv, t, trait_name)?;
         let &first = targets.first()?;
@@ -3676,6 +3709,12 @@ impl Cx<'_> {
                             let shown = placeholder_shown(self.prog, ps);
                             return err(SP, format!("the trait bound `String: From<{shown}>` is not satisfied {}", crate::traits::SOLVED_NO));
                         }
+                        if let Some(Ty::Struct(error)) = rt
+                            && self.prog.is_placeholder(error)
+                            && let Some(result) = self.into_from_try_into_error(recv, error, converted)
+                        {
+                            return result;
+                        }
                         let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
                         // (a receiver inference has no type of: `T::from(x)` is a T, `std::ffi::OsString::from(name)`)
                         let rt = rt.or_else(|| self.from_call_ty(recv));
@@ -3739,6 +3778,11 @@ impl Cx<'_> {
             {
                 // (else U of the expected `Result<U, E>`, also a reference: schemars' `impl<'a> TryFrom<&'a mut Value>
                 // for &'a mut Schema` and `i.try_into().ok()` with i: &mut Value)
+                if let Ty::Struct(sid) = source
+                    && let Some(result) = self.try_into_by_bound(recv, sid)
+                {
+                    return result;
+                }
                 let destination = self.conversion_bound_target(recv, source, "TryInto").or_else(|| match target {
                     Some(Ty::Struct(rs)) if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result" => {
                         self.prog.structs[rs as usize].args.first().copied().filter(|&u| u != source && !self.prog.has_param(u))
@@ -5897,7 +5941,12 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
-        self.method_in_bounds(bounds, name)
+        self.method_in_bounds(bounds, name).or_else(|| {
+            self.prog.blanket_method(name)?;
+            let mut candidates = super::bound_method_candidates(self.prog, bounds, name);
+            let (id, _) = candidates.next()?;
+            candidates.all(|(other, _)| other == id).then_some(id)
+        })
     }
 
     /// Whether a bound of placeholder `receiver`, or a supertrait of one, may give a method `name`: rustc's probe takes
