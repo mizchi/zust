@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797269845094,
+  "lastUpdate": 1797269854126,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -502465,6 +502465,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/187cb6d6f1f1efe95532d34acbdc5a91ad1d3d62"
         },
         "date": 1797267764016,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "88275c52e322f1f96cf1f764389faf70512efa01",
+          "message": "Preserve argument source types during trait object coercion (#2040)\n\n* Preserve argument source types during trait object coercion\n\n* Keep inference order for ordinary call arguments",
+          "timestamp": "2026-12-15T02:19:15+09:00",
+          "tree_id": "233d364cc59e18d1ad888e1deea2e3cae787a06d",
+          "url": "https://github.com/mizchi/zust/commit/88275c52e322f1f96cf1f764389faf70512efa01"
+        },
+        "date": 1797269852784,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
