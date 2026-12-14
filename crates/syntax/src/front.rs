@@ -60,21 +60,11 @@ impl DepMemo {
         if !self.active() {
             return None;
         }
-        let b = t.as_bytes();
-        let mut n = 0;
-        let mut a = None;
-        for (i, &c) in b.iter().enumerate() {
-            if c == b'\n' {
-                n += 1;
-                if n == self.own_lines {
-                    a = Some(i + 1);
-                }
-                if n == self.newlines {
-                    return Some((a?, i + 1));
-                }
-            }
-        }
-        None
+        // (by memchr: the text is a megabyte, and each part's scan asks for the range)
+        let mut nl = memchr::memchr_iter(b'\n', t.as_bytes());
+        let a = nl.nth(self.own_lines as usize - 1)? + 1;
+        let z = nl.nth((self.newlines - self.own_lines) as usize - 1)? + 1;
+        Some((a, z))
     }
 
     /// The kept bytes for key, or make's (kept for the next build)
@@ -442,7 +432,7 @@ pub fn with_prelude_with_spans(
     };
     // (`vec::Drain` through std's `vec`, which the selection looks for: std_vec_drain, a text of the same length, so
     // the positions above hold; split again)
-    let drained = if cache.sel.vec_drain { crate::prelude::std_vec_drain(src, orig, crates) } else { None };
+    let drained = if cache.sel.vec_drain { crate::prelude::std_vec_drain_in(src, orig, crates, &mut cache.deps) } else { None };
     if let Some(r) = &drained {
         items = split_inc_in(r, &mut cache.split, &mut cache.deps)?;
     }

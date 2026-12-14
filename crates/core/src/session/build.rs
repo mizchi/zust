@@ -478,21 +478,7 @@ impl Analysis {
 /// mixes per word); the lanes, the tail and the length then go through KeyHasher. Not cryptographic: the object
 /// is zustc's own output.
 fn object_hash(b: &[u8]) -> crate::key::Key {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h: [u64; 4] = [0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
-    let mut i = 0;
-    while i + 32 <= b.len() {
-        for (l, x) in h.iter_mut().enumerate() {
-            let w = u64::from_le_bytes(b[i + 8 * l..i + 8 * l + 8].try_into().unwrap());
-            *x = (*x ^ w).wrapping_mul(K).rotate_left(31);
-        }
-        i += 32;
-    }
-    let mut k = crate::key::KeyHasher::new();
-    k.add(&h);
-    k.add(&b[i..]);
-    k.add(&(b.len() as u64));
-    k.finish()
+    crate::key::text_key(b)
 }
 
 fn write_archive(obj: &std::path::Path, output: &std::path::Path) -> R<()> {
@@ -1922,7 +1908,7 @@ impl Session {
         h.add(&self.cid);
         h.add(what);
         for x in inputs {
-            h.add(x);
+            h.add(&crate::key::text_key(x.as_bytes()));
         }
         let key = key_hex(h.finish());
         let p = out_dir.join(format!("{name}.{what}").as_str());
@@ -2511,7 +2497,7 @@ impl Session {
                         let key = {
                             let mut h = KeyHasher::new();
                             h.add("stub: fn bodies");
-                            h.add(t);
+                            h.add(&crate::key::text_key(t.as_bytes()));
                             h.finish()
                         };
                         let fns = match self.get(key).and_then(|b| crate::stub::fn_bodies_of(&b)) {
@@ -3152,6 +3138,8 @@ impl Session {
         // (the hash of the parts of a library that affect its users)
         // (if the source is the same as last time, read last time's from out_dir/<name>.iface: `source-hash interface-hash`)
         let mut ifaces: Vec<Key> = vec![0; crates.len()];
+        // (each loaded text's key, once: the interface's key and the fingerprint read it, and the texts are megabytes)
+        let text_keys: Vec<Key> = loaded.iter().map(|l| l.as_ref().map_or(0, |(t, _)| crate::key::text_key(t.as_bytes()))).collect();
         for i in 0..crates.len() {
             if !crates[i].lib {
                 continue;
@@ -3159,7 +3147,8 @@ impl Session {
             let text = &loaded[i].as_ref().unwrap().0;
             let mut h = KeyHasher::new();
             h.add(&self.cid);
-            h.add(text);
+            h.add("text key");
+            h.add(&text_keys[i]);
             let raw = key_hex(h.finish());
             let ip = out_dir.join(format!("{}.iface", crates[i].name).as_str());
             let old = std::fs::read_to_string(ip.as_path()).unwrap_or_default();
@@ -3209,8 +3198,8 @@ impl Session {
             h.add(&self.opts.backend_id());
             h.add(&(c.lib as u8));
             h.add(&cfg_keys[i]);
-            let (text, map) = loaded[i].as_mut().unwrap();
-            h.add(text);
+            let (_, map) = loaded[i].as_mut().unwrap();
+            h.add(&text_keys[i]);
             // Configuration blanks root extern declarations. Their aliases still affect resolution.
             if !map.crate_aliases.is_empty() {
                 h.add(&map.crate_aliases);

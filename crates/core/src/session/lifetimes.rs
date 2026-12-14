@@ -1312,7 +1312,7 @@ pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[S
     if scopes.iter().all(Option::is_none) {
         return None;
     }
-    let l0: Vec<usize> = std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let l0: Vec<usize> = crate::session::line_starts(src0);
     // (where an offset of an item's text is in the source as written, else on its line in the item's text)
     let orig = |it: &SrcItem, o: usize| {
         written_at(src, src0, &l0, it, o).unwrap_or_else(|| {
@@ -1395,7 +1395,7 @@ pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[S
                 let lints = (denied[k][OVERCAPTURES] && edition < 2024, denied[k][REDUNDANT_CAPTURES]);
                 if let Some((p, use_bound, msg)) = captures(&cx, sig, pg, self_ty, place, edition, lints) {
                     let toks = toks();
-                    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+                    let starts: Vec<usize> = crate::session::line_starts(text);
                     let o = starts.get((p.pos.line as usize).wrapping_sub(1)).and_then(|&ls| text[ls..].char_indices().nth(p.pos.col as usize).map(|(i, _)| ls + i));
                     // (rustc's span: the `use<..>`, or the `impl` of the opaque)
                     let arrow = toks.iter().position(|t| t.1 > 0 && &text[t.1..t.2] == ">" && text.as_bytes()[t.1 - 1] == b'-');
@@ -1495,7 +1495,7 @@ pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[S
             }
             let Some(p) = paths.iter().min_by_key(|p| (p.pos.line, p.pos.col)) else { continue };
             // (at the last segment's name, or its `<` where it has type arguments)
-            let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+            let starts: Vec<usize> = crate::session::line_starts(text);
             let Some(&ls) = starts.get((p.pos.line as usize).wrapping_sub(1)) else { continue };
             let Some(o) = text[ls..].char_indices().nth(p.pos.col as usize).map(|(i, _)| ls + i) else { continue };
             let toks = toks();

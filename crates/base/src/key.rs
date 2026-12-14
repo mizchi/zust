@@ -98,3 +98,24 @@ impl KeyHasher {
         ((hi as u128) << 64) | lo as u128
     }
 }
+
+/// The key of a large text or byte string: four independent multiply-rotate lanes of 8 bytes each (about half the
+/// instructions of KeyHasher's two mixes per word), then the lanes, the tail and the length through KeyHasher. For
+/// what is hashed whole and often (an object, a crate's source): not to be mixed with KeyHasher's of the same bytes
+pub fn text_key(b: &[u8]) -> Key {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h: [u64; 4] = [0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
+    let mut i = 0;
+    while i + 32 <= b.len() {
+        for (l, x) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(b[i + 8 * l..i + 8 * l + 8].try_into().unwrap());
+            *x = (*x ^ w).wrapping_mul(K).rotate_left(31);
+        }
+        i += 32;
+    }
+    let mut k = KeyHasher::new();
+    k.add(&h);
+    k.add(&b[i..]);
+    k.add(&(b.len() as u64));
+    k.finish()
+}

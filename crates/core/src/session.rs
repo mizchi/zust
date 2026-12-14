@@ -3257,7 +3257,7 @@ impl Session {
                 };
                 let Ok(Some(f)) = parse_fn(&src, it) else { continue };
                 let params: Vec<&Pat> = f.sig.params.iter().map(|(p, _)| p).collect();
-                let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+                let starts: Vec<usize> = crate::session::line_starts(text);
                 let sig_at = text.find("fn ").unwrap_or(0);
                 for (pos, n) in crate::ast_closure::unused_bindings(&params, &f.block) {
                     let at = match pos {
@@ -5816,6 +5816,31 @@ fn attr_denies_matching(src: &str, relevant: impl Fn(&str) -> bool) -> bool {
 
 /// First-line offsets for diagnostics and the editor's type table. Items are in source order,
 /// so each prefix on a line with multiple items is counted only once.
+/// The byte offsets the lines of t start at (the first 0): by memchr, as the texts are a megabyte
+pub(crate) fn line_starts(t: &str) -> Vec<usize> {
+    std::iter::once(0).chain(memchr::memchr_iter(b'\n', t.as_bytes()).map(|i| i + 1)).collect()
+}
+
+/// The offset line `line` (0-based) of t starts at, None past its last
+pub(crate) fn line_start_at(t: &str, line: usize) -> Option<usize> {
+    if line == 0 {
+        return Some(0);
+    }
+    memchr::memchr_iter(b'\n', t.as_bytes()).nth(line - 1).map(|i| i + 1)
+}
+
+/// t's lines, as `t.split('\n')` gives them
+pub(crate) fn split_lines(t: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for i in memchr::memchr_iter(b'\n', t.as_bytes()) {
+        out.push(&t[at..i]);
+        at = i + 1;
+    }
+    out.push(&t[at..]);
+    out
+}
+
 fn item_columns(src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Vec<u32> {
     // (a hoisted item's mark starts its first line, before the item: it is in the text between items, which is looked
     // at instead of the whole text, as for every program's analysis)
@@ -5826,7 +5851,7 @@ fn item_columns(src: &str, original: &str, items: &[SrcItem], marks: &[(usize, u
         crate::prep::has_hoist_mark(gap)
     });
     let marks = if hoisted { marks } else { &[] };
-    let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };
+    let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { crate::session::split_lines(original) };
     let mut previous = (0, 0, 0);
     items.iter().map(|it| {
         if let Some(line) = crate::prep::hoisted_at(marks, it.line) {
@@ -5980,8 +6005,10 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary],
     // (where an item starts in the file as written: its first line up to its `{` (a fn's body, which the items
     // hoisted out of it leave), found in the line it was written on)
     // (the lines as written, split once: orig_at is asked for many items on one line, a macro's expansion)
-    let orig_lines: Vec<&str> = orig.split('\n').collect();
+    // (when one is asked: most programs hoist nothing a fn's locals could be captured by)
+    let orig_lines_cell: std::cell::OnceCell<Vec<&str>> = std::cell::OnceCell::new();
     let orig_at = |it: &SrcItem| -> Option<usize> {
+        let orig_lines = orig_lines_cell.get_or_init(|| crate::session::split_lines(orig));
         let text = text_of(it);
         let first = &text[..text.find('\n').unwrap_or(text.len())];
         let skip = first.find("*/").filter(|_| first.starts_with(crate::prep::HOIST_MARK)).map_or(0, |n| n + 2);
@@ -6140,7 +6167,11 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary],
     };
     // (each item's lines once: the loop below asks them of every item for every hoisted one; its place as written and
     // whether it has a fn, when asked)
-    let ranges: Vec<(usize, usize)> = items.iter().map(range).collect();
+    // (each item's first line, and its last when one starts before the line looked at: a dependency's lines come after
+    // the crate's own, whose items are the ones hoisted)
+    let starts: Vec<usize> = items.iter().map(|it| crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line)).collect();
+    let ends: Vec<std::cell::OnceCell<usize>> = items.iter().map(|_| Default::default()).collect();
+    let range_of = |i: usize| (starts[i], *ends[i].get_or_init(|| range(&items[i]).1));
     let at_cache: Vec<std::cell::OnceCell<Option<usize>>> = items.iter().map(|_| Default::default()).collect();
     let orig_at_i = |i: usize| *at_cache[i].get_or_init(|| orig_at(&items[i]));
     let has_fn: Vec<std::cell::OnceCell<bool>> = items.iter().map(|_| Default::default()).collect();
@@ -6155,12 +6186,15 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary],
             continue;
         }
         // (the locals of the fns it is written in)
-        let line = ranges[h].0;
+        let line = starts[h];
         let mut outer: Vec<String> = vec![];
         let mut scoped = Vec::new();
         for (g, gi) in items.iter().enumerate() {
-            let (a, b) = ranges[g];
-            if g == h || !(a <= line && line <= b) || !*has_fn[g].get_or_init(|| text_of(gi).contains("fn ")) {
+            if g == h || starts[g] > line {
+                continue;
+            }
+            let (a, b) = range_of(g);
+            if !(a <= line && line <= b) || !*has_fn[g].get_or_init(|| text_of(gi).contains("fn ")) {
                 continue;
             }
             // (on the line a fn starts or ends on, its columns say whether it is around: `fn a(x: u8) {} fn b() {
@@ -8363,7 +8397,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     // (a `macro_rules!`'s attributes, read from the file as written: expansion takes the definition out of the items.
     // Those `unused_attributes` reports there, where the crate denies it)
     if unused_attributes_denied && src0.contains("macro_rules!") {
-        let lines: Vec<&str> = src0.split('\n').collect();
+        let lines: Vec<&str> = crate::session::split_lines(src0);
         for (k, l) in lines.iter().enumerate() {
             if !l.trim_start().starts_with("macro_rules!") {
                 continue;
@@ -8483,7 +8517,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                 let scopes = around.get_or_init(|| parens::levels_around(lint_source, 0, "unused_attributes", false).unwrap_or_default());
                 if !scopes.is_empty() {
                     let lines: &Vec<_> = written_lines.get_or_init(|| {
-                        std::iter::once(0).chain(lint_source.match_indices('\n').map(|(i, _)| i + 1)).collect()
+                        crate::session::line_starts(lint_source)
                     });
                     if let Some(&start) = lines.get(written_row - 1) {
                         let original = lint_source[start..].split('\n').next().unwrap_or("");
@@ -8668,7 +8702,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                     let row = it.line + text[..at].matches('\n').count();
                     let written_row = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row).unwrap_or(row);
                     let lines = written_lines.get_or_init(|| {
-                        std::iter::once(0).chain(lint_source.match_indices('\n').map(|(i, _)| i + 1)).collect()
+                        crate::session::line_starts(lint_source)
                     });
                     if let Some(&start) = written_row.checked_sub(1).and_then(|i| lines.get(i)) {
                         let abs = it.start + at;
@@ -14894,7 +14928,7 @@ fn lint_source_scopes_in(src: &str, name: &str, group: &str) -> Option<Vec<crate
         return Some(vec![]);
     }
     let Ok(items) = crate::lexer::split(src) else { return None };
-    let lines: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let lines: Vec<usize> = crate::session::line_starts(src);
     let position = |offset| {
         let line = lines.partition_point(|&start| start <= offset);
         (line as u32, src[lines[line - 1]..offset].chars().count() as u32)
@@ -15184,7 +15218,7 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
         };
         let pos = crate::parse::expr_pos(expression);
         let line = pos.line.checked_sub(1)? as usize;
-        let start = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).nth(line)?;
+        let start = crate::session::line_start_at(text, line)?;
         return text[start..].char_indices().nth(pos.col as usize).map(|(i, _)| start + i);
     }
     let toks = crate::lexer::tokenize(text.as_bytes());
@@ -15779,7 +15813,7 @@ fn variant_binding_levels(src: &str) -> Vec<((u32, u32), (u32, u32), u8)> {
         }
         None
     };
-    let lines: Vec<_> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let lines: Vec<_> = crate::session::line_starts(src);
     let pos = |at: usize| {
         let row = lines.partition_point(|&l| l <= at) - 1;
         (row as u32 + 1, src[lines[row]..at].chars().count() as u32 + 1)
@@ -18373,7 +18407,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
 
     fn bound_offset(text: &str, pos: crate::parse::Pos) -> Option<usize> {
         let line = pos.line.checked_sub(1)? as usize;
-        let start = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).nth(line)?;
+        let start = crate::session::line_start_at(text, line)?;
         Some(start + text[start..].char_indices().nth(pos.col as usize)?.0)
     }
 
@@ -20263,7 +20297,7 @@ fn const_init_eq(src: &str, name: &str, item_line: Option<usize>, value: Option<
     let name = name.rsplit("::").next().unwrap_or(name);
     let leaf = name.rsplit("__").next().unwrap_or(name);
     let line = item_line.and_then(|l| {
-        let start = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).nth(l.checked_sub(1)?)?;
+        let start = crate::session::line_start_at(src, l.checked_sub(1)?)?;
         Some(start..start + src[start..].find('\n').unwrap_or(src.len() - start))
     });
     let mut calls = Vec::new();
@@ -28314,7 +28348,7 @@ impl<'a> ExternBlockLints<'a> {
         };
         let mut level = parens::crate_levels_in_group(self.configured, lint, group, (0, false));
         let written = crate::prep::hoisted_at(marks, line).unwrap_or(line);
-        let lines = self.lines.get_or_init(|| std::iter::once(0).chain(self.written.match_indices('\n').map(|(i, _)| i + 1)).collect());
+        let lines = self.lines.get_or_init(|| crate::session::line_starts(self.written));
         if let Some(&start) = written.checked_sub(1).and_then(|i| lines.get(i)) {
             let written_col = ctx.map.fix_col(written as u32, col as u32) as usize;
             let row = self.written[start..].split('\n').next().unwrap_or_default();

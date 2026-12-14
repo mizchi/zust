@@ -325,7 +325,7 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
         if !moved_lines.is_empty() && text.contains("fn ") {
             let last = it.line + text.bytes().filter(|&c| c == b'\n').count();
             if moved_lines.get(moved_lines.partition_point(|&line| line < it.line)).is_some_and(|&line| line <= last) {
-                let lines = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
+                let lines = lines0.get_or_insert_with(|| crate::session::line_starts(src0));
                 let column = |at| at - src[..at].rfind('\n').map_or(0, |i| i + 1);
                 if let Some((a, b)) = lines.get(it.line - 1).zip(lines.get(last - 1)) {
                     let range = (a + column(start), b + column(end));
@@ -387,8 +387,8 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
         if found.expressions.is_empty() && found.positions.patterns.is_empty() && types.is_empty() {
             continue;
         }
-        let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
-        let l0 = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
+        let starts: Vec<usize> = crate::session::line_starts(text);
+        let l0 = lines0.get_or_insert_with(|| crate::session::line_starts(src0));
         let first_col = start - src[..start].rfind('\n').map_or(0, |k| k + 1);
         let original_at = |o: usize| {
             let row = starts.partition_point(|&offset| offset <= o) - 1;

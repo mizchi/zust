@@ -52,7 +52,7 @@ impl<'a> Scopes<'a> {
 
     pub(super) fn apply(&self, mut levels: Levels, line: usize, column: usize) -> Levels {
         let starts = self.lines.get_or_init(|| {
-            std::iter::once(0).chain(self.source.match_indices('\n').map(|(at, _)| at + 1)).collect()
+            crate::session::line_starts(self.source)
         });
         let Some(&start) = line.checked_sub(1).and_then(|line| starts.get(line)) else { return levels };
         let row = self.source[start..].split('\n').next().unwrap_or_default();

@@ -1252,6 +1252,64 @@ pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String>
     if own_modules(orig, crates).iter().any(|m| m == "vec") {
         return None;
     }
+    if !vec_imports(orig, crates).is_some_and(|std_vec| std_vec) {
+        return None;
+    }
+    drained_at(src, &drain_paths(src))
+}
+
+/// std_vec_drain of a text whose dependencies' part (front::DepMemo) is read by part: the crate's own lines and the
+/// rest each time, the dependencies' module names, `vec` imports and `vec::Drain` paths kept by their text
+pub(crate) fn std_vec_drain_in(src: &str, orig: &str, crates: &[String], deps: &mut crate::front::DepMemo) -> Option<String> {
+    if !src.contains("vec::Drain") {
+        return None;
+    }
+    let (Some((a, z)), Some((oa, oz))) = (deps.range(src), deps.range(orig)) else { return std_vec_drain(src, orig, crates) };
+    let r = std_vec_drain_by_part(src, orig, crates, deps, (a, z), (oa, oz));
+    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && r != std_vec_drain(src, orig, crates) {
+        panic!("internal: std_vec_drain by part differs from the whole text's");
+    }
+    r
+}
+
+fn std_vec_drain_by_part(
+    src: &str, orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize), (oa, oz): (usize, usize),
+) -> Option<String> {
+    let opart = &orig[oa..oz];
+    let crates_key = crates.join("\n");
+    let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
+    if own_modules(&orig[..oa], crates).iter().chain(&own_b).chain(&own_modules(&orig[oz..], crates)).any(|m| m == "vec") {
+        return None;
+    }
+    // (each part's: None where it imports another `vec`, else whether it imports std's)
+    let kept = deps.get_or(part_key("front: vec imports", &[opart, &crates_key]), || Some(vec![match vec_imports(opart, crates) {
+        None => 2,
+        Some(std_vec) => std_vec as u8,
+    }]))?;
+    let mut std_vec = false;
+    for v in [vec_imports(&orig[..oa], crates), match kept.first()? { 2 => None, &x => Some(x == 1) }, vec_imports(&orig[oz..], crates)] {
+        std_vec |= v?;
+    }
+    if !std_vec {
+        return None;
+    }
+    let part = &src[a..z];
+    let kept = deps.get_or(part_key("front: vec::Drain paths", &[part]), || {
+        let mut b = vec![];
+        for at in drain_paths(part) {
+            b.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+        }
+        Some(b)
+    })?;
+    let mut at: Vec<usize> = drain_paths(&src[..a]);
+    at.extend(kept.chunks_exact(4).map(|c| a + u32::from_le_bytes(c.try_into().unwrap()) as usize));
+    at.extend(drain_paths(&src[z..]).into_iter().map(|x| z + x));
+    drained_at(src, &at)
+}
+
+/// Whether orig imports std's `vec` (Some(true)), none (Some(false)), or another `vec` outside the crates' modules
+/// (None: std_vec_drain leaves the text as it is)
+fn vec_imports(orig: &str, crates: &[String]) -> Option<bool> {
     let ob = orig.as_bytes();
     let ot = crate::lexer::tokenize(ob);
     let ow = |i: usize| &ob[ot[i].1..ot[i].2];
@@ -1290,15 +1348,16 @@ pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String>
         }
         i += 1;
     }
-    if !std_vec {
-        return None;
-    }
-    // (a path's start, `vec::Drain` written as one: not `std::vec::Drain`, nor a field or method `.vec`, nor a `use`'s)
+    Some(std_vec)
+}
+
+/// Where src writes `vec::Drain` as a path's start (as one: not `std::vec::Drain`, nor a field or method `.vec`, nor
+/// a `use`'s)
+fn drain_paths(src: &str) -> Vec<usize> {
     let b = src.as_bytes();
     let toks = crate::lexer::tokenize(b);
     let w = |i: usize| &b[toks[i].1..toks[i].2];
-    let mut out = String::with_capacity(src.len());
-    let mut at = 0;
+    let mut out = vec![];
     for k in 0..toks.len().saturating_sub(3) {
         if !(toks[k].0 == 0 && w(k) == b"vec" && toks[k + 3].0 == 0 && w(k + 3) == b"Drain") || &b[toks[k].1..toks[k + 3].2] != b"vec::Drain" {
             continue;
@@ -1307,14 +1366,24 @@ pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String>
         if after_path || (k >= 1 && ((toks[k - 1].0 == 1 && w(k - 1) == b".") || (toks[k - 1].0 == 0 && w(k - 1) == b"use"))) {
             continue;
         }
-        out.push_str(&src[at..toks[k].1]);
-        out.push_str(STD_VEC_DRAIN);
-        at = toks[k + 3].2;
+        out.push(toks[k].1);
     }
-    if at == 0 {
+    out
+}
+
+/// src with STD_VEC_DRAIN at each of `at` (the `vec::Drain`s drain_paths finds), None at none
+fn drained_at(src: &str, at: &[usize]) -> Option<String> {
+    if at.is_empty() {
         return None;
     }
-    out.push_str(&src[at..]);
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    for &x in at {
+        out.push_str(&src[last..x]);
+        out.push_str(STD_VEC_DRAIN);
+        last = x + "vec::Drain".len();
+    }
+    out.push_str(&src[last..]);
     Some(out)
 }
 

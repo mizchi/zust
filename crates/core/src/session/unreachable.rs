@@ -35,7 +35,7 @@ pub(super) fn first_error(
         items.iter().filter(|item| own_line(marks, own_lines, item.line)).map(|item| item.end).max().unwrap_or(0).min(src.len())
     };
     let local = parens::levels_around(&src[..own_end], 0, LINT, false).unwrap_or_default();
-    let written_lines: Vec<_> = std::iter::once(0).chain(written.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let written_lines: Vec<_> = crate::session::line_starts(written);
     // A crate can define its own `process::exit` with an ordinary return type.
     let user_process = original.match_indices("process").any(|(at, _)| {
         let ident = |c: char| c.is_alphanumeric() || c == '_';
