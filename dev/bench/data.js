@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797263655778,
+  "lastUpdate": 1797263665296,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -501352,6 +501352,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/56b0efd19cd37c1d65276e967774f67e8dd03fa9"
         },
         "date": 1797262197234,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "da33e84e9e25ff5dc43fbab2b961d98d3c03592f",
+          "message": "Infer the borrowed-sequence flatten adapter consistently (#2037)",
+          "timestamp": "2026-12-15T00:43:19+09:00",
+          "tree_id": "2c74f7cc0cea0aaca4582274ec9017e9b665f947",
+          "url": "https://github.com/mizchi/zust/commit/da33e84e9e25ff5dc43fbab2b961d98d3c03592f"
+        },
+        "date": 1797263664175,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
