@@ -1673,6 +1673,67 @@ pub enum OsText {
     Borrowed,
 }
 
+/// An impl of std's `From<X>` / `TryFrom<X>` for S that std's `impl<T> From<T> for T` (and the `impl<T, U: Into<T>>
+/// TryFrom<U> for T` it gives) already covers where X is S (E0119): X a parameter of the impl's that no bound
+/// constrains (lifetimes and `?Sized` aside) and S does not name (`impl<X> From<X> for AppErr`, not `impl<T> From<T>
+/// for W<T>`), or, for From, a projection of a parameter of the impl's whose bounds bind none of its associated types
+/// (`impl<S: Storage> From<S::Error> for MyError<S>`, error-codes/e0119/so-37347311.rs). S as rustc shows it, its
+/// parameters as `_`. None otherwise, or where S is not written in a way shown here
+fn reflexive_overlap(sm: &Summary, from: bool) -> Option<String> {
+    let param = |n: &str| sm.impl_generics.iter().find(|g| g.0 == n);
+    let free = match &sm.impl_trait_args[0] {
+        TySyn::Named(x) => param(x).is_some_and(|(_, bs)| bs.iter().all(|b| b.starts_with('\'') || b == "?Sized" || b == "Sized")),
+        TySyn::Assoc(base, _) if from => {
+            matches!(&**base, TySyn::Named(x) if param(x).is_some_and(|(_, bs)| !bs.is_empty() && !bs.iter().any(|b| b.contains('='))))
+        }
+        _ => false,
+    };
+    // (nor one a header predicate on another type names, `where E: Allowed<T>`: whether the substitution of S for X
+    // meets it is no question answered here)
+    let mentions = |text: &str, x: &str| text.match_indices(x).any(|(k, _)| {
+        let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
+        (k == 0 || !id(text.as_bytes()[k - 1])) && text.as_bytes().get(k + x.len()).is_none_or(|&c| !id(c))
+    });
+    let source = match &sm.impl_trait_args[0] {
+        TySyn::Named(x) => Some(x.as_str()),
+        TySyn::Assoc(base, _) => match &**base { TySyn::Named(x) => Some(x.as_str()), _ => None },
+        _ => None,
+    };
+    if !free || source.is_some_and(|x| sm.assoc_bounds.iter().any(|(subject, _, bs)| bs.first().is_some_and(|h| h == "#hdr")
+        && (mentions(subject, x) || bs[1..].iter().any(|b| mentions(b, x)))))
+    {
+        return None;
+    }
+    fn names(t: &TySyn, n: &str) -> bool {
+        match t {
+            TySyn::Named(x) => x == n,
+            TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs, _) => xs.iter().any(|x| names(x, n)),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => names(i, n),
+            TySyn::Dyn(d) => d.contains(n),
+            _ => false,
+        }
+    }
+    let self_ty = sm.impl_self_ty.as_ref()?;
+    if let TySyn::Named(x) = &sm.impl_trait_args[0]
+        && names(self_ty, x)
+    {
+        return None;
+    }
+    fn shown(t: &TySyn, sm: &Summary) -> Option<String> {
+        Some(match t {
+            TySyn::Named(x) if sm.impl_generics.iter().any(|g| g.0 == *x) => "_".to_string(),
+            TySyn::Named(x) => x.rsplit("::").next().unwrap_or(x).to_string(),
+            TySyn::App(n, xs) => {
+                let args: Option<Vec<String>> = xs.iter().map(|x| shown(x, sm)).collect();
+                format!("{}<{}>", n.rsplit("::").next().unwrap_or(n), args?.join(", "))
+            }
+            _ => return None,
+        })
+    }
+    shown(self_ty, sm)
+}
+
+
 #[derive(Clone)]
 pub struct PanicSource {
     pub map: crate::srcmap::SrcMap,
@@ -5917,6 +5978,13 @@ impl Program {
             // (not `impl From<TokenStream> for proc_macro::TokenStream`: a path names another crate's type, proc-macro2)
             if (tr == "From" || tr == "TryFrom") && !sm.impl_self_path && sm.impl_trait_args.len() == 1 && sm.impl_self_ty.as_ref() == Some(&sm.impl_trait_args[0]) {
                 return Err(format!("{}:1: conflicting implementations of trait `{tr}<{sn}>` for type `{sn}` (E0119)", it.line));
+            }
+            if (tr == "From" || tr == "TryFrom") && ii < user && !sm.impl_self_path && sm.impl_trait_args.len() == 1
+                && !sm.impl_generics.is_empty()
+                && let Some(shown) = reflexive_overlap(sm, tr == "From")
+            {
+                let source = if tr == "From" { shown.as_str() } else { "_" };
+                return Err(format!("{}:1: conflicting implementations of trait `{tr}<{source}>` for type `{shown}` (E0119)", it.line));
             }
             // Trait impls for primitive types (`impl Tr for u32`)
             // (`impl Hash for str`: str is kept as a built-in type too)

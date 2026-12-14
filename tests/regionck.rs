@@ -14135,3 +14135,152 @@ fn part149_into_of_type_parameters() {
         ("fn f<T: Into<u32> + Into<u64>>(t: T) -> String {\n    t.into()\n}\n", Some((2, "the trait bound `String: From<T>` is not satisfied")), Some((2, "the trait bound `String: From<T>` is not satisfied"))),
     ]);
 }
+
+#[test]
+fn part150_unknown_types_in_bound_arguments() {
+    // (a bound's trait resolves but a type its arguments name does not: `impl AsRef<Path>` with no `Path` in scope,
+    // rustc's "cannot find type" at the argument (traits/error-reporting/apit-with-bad-path.rs, where-clause-with-bad-
+    // path.rs). Not a name the program declares, imports (`use`, a glob, a module's items), a parameter of the fn's,
+    // its impl's or its trait's, an associated type binding (`Item = ..`), a const argument, one of std's prelude, a
+    // literal's text (`extern "C" fn()`) or the tail of a non-ASCII name (`ΩType`); at the argument, not a lifetime)
+    part118_cases(&[
+        ("fn foo(filename: impl AsRef<Path>) { let _ = filename; }\n", Some((1, "cannot find type `Path`")), Some((1, "cannot find type `Path`"))),
+        ("fn foo<T: AsRef<Path>>(filename: T) { let _ = filename; }\n", Some((1, "cannot find type `Path`")), Some((1, "cannot find type `Path`"))),
+        ("fn foo<T>(t: T) where T: Into<Vec<Nope>> { let _ = t; }\n", Some((1, "cannot find type `Nope`")), Some((1, "cannot find type `Nope`"))),
+        ("trait Tr<X> {}\nfn foo<T: Tr<Option<Gone>>>(t: T) { let _ = t; }\n", Some((2, "cannot find type `Gone`")), Some((2, "cannot find type `Gone`"))),
+        ("struct S;\nimpl S {\n    fn m<V: Into<Missing>>(v: V) { let _ = v; }\n}\n", Some((3, "cannot find type `Missing`")), Some((3, "cannot find type `Missing`"))),
+        ("use std::path::Path;\nfn foo<T: AsRef<Path>>(f: T) { let _ = f.as_ref(); }\n", None, None),
+        ("fn foo<T: AsRef<std::path::Path>>(f: T) { let _ = f.as_ref(); }\n", None, None),
+        ("use std::path::{self, Path};\nfn foo(f: impl AsRef<Path>) { let _ = f.as_ref(); let _ = path::MAIN_SEPARATOR; }\n", None, None),
+        ("struct S<K>(K);\nimpl<K> S<K> {\n    fn m<V: Into<K>>(v: V) -> K { v.into() }\n}\n", None, None),
+        ("trait Tr<K> {\n    fn m<V: Into<K>>(v: V) -> K { v.into() }\n}\n", None, None),
+        ("fn f<I: Iterator<Item = u8>>(i: I) { let _ = i; }\n", None, None),
+        ("fn f<T: Into<Box<dyn Fn() -> String>>>(t: T) { let _ = t; }\n", None, None),
+        ("fn f<const N: usize, T: Into<[u8; N]>>(t: T) { let _ = t; }\n", None, None),
+        ("use std::collections::HashMap;\nfn f<T: PartialEq<HashMap<u8, u8>>>(t: T) { let _ = t; }\n", None, None),
+        ("use std::collections::*;\nfn f<T: PartialEq<BTreeMap<u8, u8>>>(t: T) { let _ = t; }\n", None, None),
+        ("mod m { pub struct W; }\nuse m::W;\nfn f<T: From<W>>(t: T) { let _ = t; }\n", None, None),
+        ("mod m { pub struct W; }\nfn f<T: From<m::W>>(t: T) { let _ = t; }\n", None, None),
+        ("trait Tr { type Assoc; }\nfn f<T: Tr<Assoc = u8>>(t: T) { let _ = t; }\n", None, None),
+        ("struct S;\nimpl Iterator for S {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { None }\n}\nimpl S {\n    fn g<T: Into<<S as Iterator>::Item>>(t: T) -> u8 { t.into() }\n}\n", None, None),
+        ("fn outer() {\n    struct L;\n    fn g<T: Into<L>>(t: T) -> L { t.into() }\n    let _ = g(L);\n}\n", None, None),
+        ("macro_rules! mk { ($n:ident) => { struct $n; } }\nmk!(Zed);\nfn f<T: Into<Zed>>(t: T) { let _ = t; }\n", None, None),
+        ("type Alias = u8;\nfn f<T: Into<Alias>>(t: T) -> Alias { t.into() }\n", None, None),
+        ("enum E { A }\nfn f<T: Into<E>>(t: T) -> E { t.into() }\n", None, None),
+        ("trait Tr<X: ?Sized> { fn m(&self) -> u8 { 0 } }\nfn f<T: Tr<dyn Fn(u8) -> u8>>(t: T) -> u8 { t.m() }\n", None, None),
+        ("use std::rc::Rc;\nfn f<T: Into<Rc<str>>>(t: T) -> Rc<str> { t.into() }\n", None, None),
+        ("fn f<T: AsRef<str>, U: AsRef<[T]>>(u: U) { let _ = u; }\n", None, None),
+        ("struct W<T>(T);\nimpl<T> W<T> {\n    fn m<U>(self) -> U where T: Into<U> { self.0.into() }\n}\n", None, None),
+        ("trait Tr { fn m<T: Into<Self>>(t: T) -> Self where Self: Sized { t.into() } }\n", None, None),
+        ("static Z: u8 = 0;\nfn f<T: Into<Box<u8>>>(t: T) { let _ = t; let _ = Z; }\n", None, None),
+        ("fn f<T>(t: T)\nwhere\n    T: AsRef<Path>,\n{\n    let _ = t;\n}\n", Some((3, "cannot find type `Path`")), Some((3, "cannot find type `Path`"))),
+        ("trait Tr {\n    fn m(&self, f: impl Into<Unknown>);\n}\n", Some((2, "cannot find type `Unknown`")), Some((2, "cannot find type `Unknown`"))),
+        ("fn f<T: PartialEq<HashMap<u8, u8>>>(t: T) { let _ = t; }\n", Some((1, "cannot find type `HashMap`")), Some((1, "cannot find type `HashMap`"))),
+        ("fn f<T: Into<Rc<str>>>(t: T) { let _ = t; }\n", Some((1, "cannot find type `Rc`")), Some((1, "cannot find type `Rc`"))),
+        ("struct S;\nfn f<T: Into<S>>(t: T) -> S { t.into() }\nfn g<U: From<Sx>>(u: U) { let _ = u; }\n", Some((3, "cannot find type `Sx`")), Some((3, "cannot find type `Sx`"))),
+        ("fn f<T: Into<Path>>(t: T) { let _ = t; }\nfn g(p: &std::path::Path) -> &std::path::Path { p }\n", Some((1, "cannot find type `Path`")), Some((1, "cannot find type `Path`"))),
+        ("use std::fmt::Debug;\nfn f<T: Debug + Into<Vec<Box<dyn Debug>>>>(t: T) { let _ = t; }\n", None, None),
+        ("fn f<'Missing,\n    T: Into<Missing>>(t: T) { let _ = t; }\n", Some((2, "cannot find type `Missing` in this scope")), Some((2, "cannot find type `Missing` in this scope"))),
+        ("fn f<ΩType, T: Into<ΩType>>(t: T) { let _ = t; }\nfn g<T: Into<extern \"C\" fn()>>(t: T) { let _ = t; }\nfn h<T: AsRef<str>>(t: T) -> usize { let s = \"Path\"; t.as_ref().len() + s.len() }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part150_uncalled_fns_calling_bound_methods() {
+    // (a generic fn nothing calls whose body calls a method of a bound of the program's trait is checked with
+    // placeholders: rustc checks its body whatever calls it (`let x: u8 = "s"` beside `t.n()`, accepted before). Not
+    // a trait's default method or a trait impl's, which the KPIs' cost keeps to their instances. A bound's `into`
+    // precedes std's only taking self by value)
+    part118_cases(&[
+        ("trait Tr { type Out; fn get(&self) -> Self::Out; }\nfn f<T: Tr>(t: &T) -> T::Out { t.get() }\n", None, None),
+        ("trait Tr { type Out: Clone; fn get(&self) -> Self::Out; }\nfn f<T: Tr>(t: &T) -> (T::Out, T::Out) { let a = t.get(); (a.clone(), a) }\n", None, None),
+        ("trait Tr { type Out: std::fmt::Debug; fn get(&self) -> Self::Out; }\nfn f<T: Tr>(t: &T) { println!(\"{:?}\", t.get()); }\n", None, None),
+        ("trait Tr { type E; fn run(&self) -> Result<(), Self::E>; }\nfn f<T: Tr>(t: &T) -> Result<(), T::E> { t.run()?; Ok(()) }\n", None, None),
+        ("#[derive(Debug)] struct AppErr;\ntrait Tr { type E: Into<AppErr>; fn run(&self) -> Result<(), Self::E>; }\nfn f<T: Tr>(t: &T) -> Result<(), AppErr> { t.run().map_err(Into::into)?; Ok(()) }\n", None, None),
+        ("#[derive(Debug)] struct AppErr;\ntrait Tr { type E; fn run(&self) -> Result<(), Self::E>; }\nfn f<T: Tr>(t: &T) -> Result<(), AppErr> where AppErr: From<T::E> { t.run()?; Ok(()) }\n", None, None),
+        ("#[derive(Debug)] struct AppErr;\ntrait Tr { type E; fn run(&self) -> Result<(), Self::E>; }\nfn f<T: Tr<E = AppErr>>(t: &T) -> Result<(), AppErr> { t.run()?; Ok(()) }\n", None, None),
+        ("trait Tr { type E: std::error::Error + 'static; fn run(&self) -> Result<(), Self::E>; }\nfn f<T: Tr>(t: &T) -> Result<(), Box<dyn std::error::Error>> { t.run()?; Ok(()) }\n", None, None),
+        ("trait Conv<U> { fn conv(&self) -> U; }\nfn f<T: Conv<u32>>(t: &T) -> u32 { t.conv() + 1 }\n", None, None),
+        ("trait Conv<U> { fn conv(&self) -> U; }\nfn f<U, T: Conv<U>>(t: &T) -> U { t.conv() }\n", None, None),
+        ("trait Conv<U> { fn conv(&self) -> U; }\nfn f<T: Conv<u32> + Conv<String>>(t: &T) -> u32 { let s: String = t.conv(); let n: u32 = t.conv(); n + s.len() as u32 }\n", None, None),
+        ("trait A { fn a(&self) -> u8; }\ntrait B: A { fn b(&self) -> u8 { self.a() } }\nfn f<T: B>(t: &T) -> u8 { t.a() + t.b() }\n", None, None),
+        ("trait A: Clone { fn a(&self) -> u8; }\nfn f<T: A>(t: &T) -> (T, u8) { (t.clone(), t.a()) }\n", None, None),
+        ("trait A: std::fmt::Display { fn a(&self) -> u8; }\nfn f<T: A>(t: &T) -> String { format!(\"{} {}\", t, t.a()) }\n", None, None),
+        ("trait Make { fn make() -> Self; fn val(&self) -> i32; }\nfn f<T: Make>() -> i32 { let t = T::make(); t.val() }\n", None, None),
+        ("trait Make { fn make(n: u8) -> Self; }\nfn f<T: Make>() -> Vec<T> { (0..3).map(T::make).collect() }\n", None, None),
+        ("trait Make: Sized { fn make(n: u8) -> Option<Self>; }\nfn f<T: Make>() -> Option<T> { let x = T::make(1)?; Some(x) }\n", None, None),
+        ("trait Src { fn next_val(&mut self) -> Option<u8>; }\nfn f<S: Src>(s: &mut S) -> u32 { let mut n = 0; while let Some(v) = s.next_val() { n += v as u32; } n }\n", None, None),
+        ("trait Tr { fn items(&self) -> Vec<u8>; }\nfn f<T: Tr>(t: &T) -> u8 { t.items().iter().copied().max().unwrap_or(0) }\n", None, None),
+        ("trait Tr { type It: Iterator<Item = u8>; fn iter(&self) -> Self::It; }\nfn f<T: Tr>(t: &T) -> u32 { t.iter().map(|x| x as u32).sum() }\n", None, None),
+        ("trait Tr { fn it(&self) -> Box<dyn Iterator<Item = u8> + '_>; }\nfn f<T: Tr>(t: &T) -> Vec<u8> { t.it().collect() }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nfn f<T>(t: T) -> usize where T: Tr { t.n() * 2 }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nfn f(t: impl Tr) -> usize { t.n() }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nfn f<T: Tr + ?Sized>(t: &T) -> usize { t.n() }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nfn f<T: Tr>(ts: &[T]) -> usize { ts.iter().map(|t| t.n()).sum() }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nfn f<T: Tr>(ts: Vec<Box<T>>) -> usize { ts.iter().map(|t| t.n()).sum() }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nstruct W<T>(T);\nimpl<T: Tr> W<T> { fn n2(&self) -> usize { self.0.n() + 1 } }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nstruct W<T>(Vec<T>);\nimpl<T: Tr> W<T> { fn total(&self) -> usize { self.0.iter().map(Tr::n).sum() } }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nstruct W<T>(T);\nimpl<T: Tr> Tr for W<T> { fn n(&self) -> usize { self.0.n() } }\n", None, None),
+        ("trait Tr<'a> { fn s(&self) -> &'a str; }\nfn f<'a, T: Tr<'a>>(t: &T) -> &'a str { t.s() }\n", None, None),
+        ("trait Tr { fn s(&self) -> &str; }\nfn f<T: Tr>(t: &T) -> &str { t.s() }\n", None, None),
+        ("trait Tr { fn s(&self) -> &str; }\nfn f<T: Tr>(t: &T) -> String { t.s().to_uppercase() }\n", None, None),
+        ("trait Tr { fn map<F: Fn(u8) -> u8>(&self, f: F) -> u8; }\nfn g<T: Tr>(t: &T) -> u8 { t.map(|x| x + 1) }\n", None, None),
+        ("trait Tr { fn get<X: Default>(&self) -> X; }\nfn g<T: Tr>(t: &T) -> u8 { t.get::<u8>() + t.get::<u8>() }\n", None, None),
+        ("trait Num: Copy + std::ops::Add<Output = Self> { fn zero() -> Self; }\nfn sum<T: Num>(xs: &[T]) -> T { xs.iter().fold(T::zero(), |a, &b| a + b) }\n", None, None),
+        ("trait Tr { fn n(&self) -> usize; }\nfn f<T: Tr>(t: &T) -> u8 { let _ = t.n(); let x: u8 = \"s\"; x }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("trait Tr { fn n(&self) -> usize; }\nfn f<T: Tr>(t: &T) -> u8 { t.n() }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("trait Tr { fn n(&self) -> usize; }\nfn f<T: Tr>(t: &T) -> usize { t.m() }\n", Some((2, "no method named `m`")), Some((2, "no method named `m`"))),
+        ("trait MyInto { fn into(self) -> String; }\nfn f<T: MyInto>(t: T) -> String { t.into() }\ntrait MyInto2 { fn into(self) -> u8; }\nfn g<T: MyInto2 + Clone>(t: T) -> u8 { t.clone().into() + 1 }\ntrait Sup: MyInto {}\nfn k<T: Sup>(t: T) -> String { t.into() }\n", None, None),
+        ("trait Factory { fn into() -> u32; }\nfn f<T: Factory>(t: T) -> T { t.into() }\ntrait BorrowInto { fn into(&self) -> u32; }\nfn g<T: BorrowInto>(t: T) -> T { t.into() }\nfn h<T: BorrowInto>(t: &T) -> u32 { t.into() }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part150_question_mark_into_placeholder_errors() {
+    // (`?` of a placeholder's error, a type parameter or a bound's associated type, into an error type of the
+    // program's with no `From` for it: rustc's E0277 "`?` couldn't convert the error", the source as rustc shows it
+    // (`<T as Trait>::Error`, `<impl Trait as Trait>::Error`) (traits/bound/suggest-complex-bound-on-method.rs).
+    // Not where a blanket impl, a where clause or a binding converts it, into the error type itself or into
+    // `Box<dyn Error>`)
+    part118_cases(&[
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait>(t: T) -> Result<(), AppError> {\n    t.run()?;\n    let _ = AppError::Quit;\n    Ok(())\n}\n", Some((8, "the trait `From<<T as Trait>::Error>` is not implemented for `AppError`")), Some((8, "the trait `From<<T as Trait>::Error>` is not implemented for `AppError`"))),
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait>(t: T) -> Result<(), AppError> {\n    let r: Result<(), T::Error> = t.run();\n    r?;\n    Ok(())\n}\n", Some((9, "the trait `From<<T as Trait>::Error>` is not implemented for `AppError`")), Some((9, "the trait `From<<T as Trait>::Error>` is not implemented for `AppError`"))),
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing(t: impl Trait) -> Result<(), AppError> {\n    t.run()?;\n    Ok(())\n}\n", Some((8, "the trait `From<<impl Trait as Trait>::Error>` is not implemented for `AppError`")), Some((8, "the trait `From<<impl Trait as Trait>::Error>` is not implemented for `AppError`"))),
+        ("#[derive(Debug)]\nenum AppError { Quit }\nfn other<E: std::fmt::Debug>(r: Result<(), E>) -> Result<(), AppError> {\n    r?;\n    let _ = AppError::Quit;\n    Ok(())\n}\n", Some((4, "the trait `From<E>` is not implemented for `AppError`")), Some((4, "the trait `From<E>` is not implemented for `AppError`"))),
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nimpl<E: std::error::Error> From<E> for AppError { fn from(_: E) -> Self { AppError::Quit } }\nfn thing<T: Trait>(t: T) -> Result<(), AppError> { t.run()?; Ok(()) }\n", None, None),
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait>(t: T) -> Result<(), AppError> where AppError: From<T::Error> { t.run()?; Ok(()) }\n", None, None),
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait<Error = std::fmt::Error>>(t: T) -> Result<(), AppError> { t.run().map_err(|_| AppError::Quit)?; Ok(()) }\n", None, None),
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait>(t: T) -> Result<(), T::Error> { t.run()?; Ok(()) }\n", None, None),
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait>(t: T) -> Result<(), Box<dyn std::error::Error>> where T::Error: 'static { t.run()?; Ok(()) }\n", None, None),
+        ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait>(t: T) -> Option<u8> { t.run().ok()?; Some(1) }\n", None, None),
+        ("#[derive(Debug)]\nstruct AppError;\nimpl From<std::num::ParseIntError> for AppError { fn from(_: std::num::ParseIntError) -> Self { AppError } }\nfn p<T: std::str::FromStr<Err = std::num::ParseIntError>>(s: &str) -> Result<T, AppError> { Ok(s.parse::<T>()?) }\n", None, None),
+        ("trait Run<A> {\n    type Error;\n    fn run(self) -> Result<(), Self::Error>;\n}\nstruct E;\nfn f<T: Run<u8>>(t: T) -> Result<(), E> {\n    t.run()?;\n    Ok(())\n}\n", Some((7, "the trait `From<<T as Run<u8>>::Error>` is not implemented for `E`")), Some((7, "the trait `From<<T as Run<u8>>::Error>` is not implemented for `E`"))),
+        ("trait Run {\n    type Error;\n    fn run(self) -> Result<(), Self::Error>;\n}\ntrait Converts<S>: From<S> {}\nstruct E;\nfn f<T: Run>(t: T) -> Result<(), E>\nwhere\n    E: Converts<T::Error>,\n{\n    t.run()?;\n    Ok(())\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part150_from_impls_std_reflexive_impl_covers() {
+    // (`impl<X> From<X> for S`, X a parameter no bound constrains that S does not name, or a projection of the
+    // impl's parameter (`From<S::Error> for MyError<S>`): std's `impl<T> From<T> for T` covers X = S, E0119
+    // (error-codes/e0119/so-37347311.rs). TryFrom too, by the impl From gives. Not one whose bounds S may not meet
+    // (`X: std::error::Error` of a type that is no Error), one a where clause on another type names (`where E:
+    // Allowed<T>`), `From<T> for W<T>`, or a binding `S: Storage<Error = u8>`)
+    part118_cases(&[
+        ("#[derive(Debug)] struct AppErr;\nimpl<X> From<X> for AppErr { fn from(_: X) -> Self { AppErr } }\n", Some((2, "conflicting implementations")), Some((2, "conflicting implementations"))),
+        ("struct AppErr;\nimpl<X: std::error::Error> From<X> for AppErr { fn from(_: X) -> Self { AppErr } }\n", None, None),
+        ("struct AppErr;\nimpl<X: std::fmt::Display> From<X> for AppErr { fn from(_: X) -> Self { AppErr } }\n", None, None),
+        ("struct W<T>(T);\nimpl<T> From<T> for W<T> { fn from(t: T) -> Self { W(t) } }\n", None, None),
+        ("struct W<T>(Option<T>);\nimpl<T> From<Option<T>> for W<T> { fn from(t: Option<T>) -> Self { W(t) } }\n", None, None),
+        ("struct W<T>(T);\nimpl<T, U> From<U> for W<T> { fn from(_: U) -> Self { loop {} } }\n", Some((2, "conflicting implementations")), Some((2, "conflicting implementations"))),
+        ("struct W;\nimpl<T: ?Sized> From<Box<T>> for W { fn from(_: Box<T>) -> Self { W } }\n", None, None),
+        ("struct W;\nimpl<X> From<X> for W where X: Copy { fn from(_: X) -> Self { W } }\n", None, None),
+        ("trait Storage { type Error; }\nenum MyError<S: Storage> { P(S::Error) }\nimpl<S: Storage> From<S::Error> for MyError<S> { fn from(e: S::Error) -> Self { MyError::P(e) } }\n", Some((3, "conflicting implementations")), Some((3, "conflicting implementations"))),
+        ("trait Storage { type Error: std::error::Error; }\nenum MyError<S: Storage> { P(S::Error) }\nimpl<S: Storage> From<S::Error> for MyError<S> { fn from(e: S::Error) -> Self { MyError::P(e) } }\n", Some((3, "conflicting implementations")), Some((3, "conflicting implementations"))),
+        ("trait Storage { type Error; }\nstruct E2;\nimpl<S: Storage> From<(S, S::Error)> for E2 { fn from(_: (S, S::Error)) -> Self { E2 } }\n", None, None),
+        ("trait Storage { type Error; }\nstruct E2;\nimpl<S: Storage<Error = u8>> From<S> for E2 { fn from(_: S) -> Self { E2 } }\n", None, None),
+        ("struct AppErr;\nimpl<X> TryFrom<X> for AppErr { type Error = (); fn try_from(_: X) -> Result<Self, ()> { Err(()) } }\n", Some((2, "conflicting implementations")), Some((2, "conflicting implementations"))),
+        ("struct AppErr;\nimpl<'a, X: 'a> From<&'a X> for AppErr { fn from(_: &'a X) -> Self { AppErr } }\n", None, None),
+        ("trait Allowed<T> {}\nstruct E;\nimpl Allowed<u8> for E {}\nimpl<T> From<T> for E where E: Allowed<T> {\n    fn from(_: T) -> Self { E }\n}\n", None, None),
+    ]);
+}

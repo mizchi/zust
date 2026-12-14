@@ -3015,6 +3015,7 @@ run-pass	enum-discriminant/discriminant_value-wrapper.rs
 run-pass	enum-discriminant/enum-discriminant-const-eval-truncation-9837.rs
 compile-fail	enum-discriminant/eval-error.rs
 run-pass	enum-discriminant/get_discr.rs
+compile-fail	enum-discriminant/ice-from-type-error-issue-148515.rs
 run-pass	enum-discriminant/issue-104519.rs
 compile-fail	enum-discriminant/issue-41394.rs
 run-pass	enum-discriminant/issue-61696.rs
@@ -3274,6 +3275,7 @@ compile-fail	error-codes/E0799.rs
 compile-fail	error-codes/E0800.rs
 compile-fail	error-codes/e0119/conflict-with-std.rs
 compile-fail	error-codes/e0119/issue-28981.rs
+compile-fail	error-codes/e0119/so-37347311.rs
 compile-fail	error-codes/ex-E0611.rs
 compile-fail	error-codes/ex-E0612.rs
 compile-fail	error-emitter/error-festival.rs
@@ -8945,6 +8947,7 @@ compile-fail	suggestions/issue-66968-suggest-sorted-words.rs
 compile-fail	suggestions/issue-68049-2.rs
 compile-fail	suggestions/issue-71394-no-from-impl.rs
 compile-fail	suggestions/issue-72766.rs
+compile-fail	suggestions/issue-79843-impl-trait-with-missing-bounds-on-async-fn.rs
 compile-fail	suggestions/issue-81098.rs
 compile-fail	suggestions/issue-82361.rs
 compile-fail	suggestions/issue-82566-1.rs
@@ -9128,6 +9131,7 @@ compile-fail	suggestions/suppress-consider-slicing-issue-120605.rs
 compile-fail	suggestions/too-many-field-suggestions.rs
 compile-fail	suggestions/trait-hidden-method.rs
 compile-fail	suggestions/trait-impl-bound-suggestions.rs
+compile-fail	suggestions/trait-with-missing-associated-type-restriction-fixable.rs
 compile-fail	suggestions/trait-with-missing-associated-type-restriction.rs
 compile-fail	suggestions/try-operator-dont-suggest-semicolon.rs
 run-pass	suggestions/try-removing-the-field.rs
@@ -9336,6 +9340,7 @@ compile-fail	traits/bound/on-structs-and-enums.rs
 check-pass	traits/bound/recursion.rs
 check-pass	traits/bound/recursive-trait-bound-on-type-param.rs
 compile-fail	traits/bound/sugar.rs
+compile-fail	traits/bound/suggest-complex-bound-on-method.rs
 compile-fail	traits/bound/unknown-assoc-with-const-arg.rs
 run-pass	traits/bug-7183-generics.rs
 run-pass	traits/bug-7295.rs
@@ -9400,9 +9405,11 @@ run-pass	traits/dynamic-dispatch-trait-objects-5666.rs
 run-pass	traits/early-vtbl-resolution.rs
 run-pass	traits/elaborate-type-region.rs
 compile-fail	traits/error-reporting/ambiguity-in-dropck-err-reporting.rs
+compile-fail	traits/error-reporting/apit-with-bad-path.rs
 compile-fail	traits/error-reporting/conditionally-implemented-trait-158423.rs
 compile-fail	traits/error-reporting/incompatible-method-multiline.rs
 compile-fail	traits/error-reporting/incomplete-partial-ord-impl.rs
+compile-fail	traits/error-reporting/where-clause-with-bad-path.rs
 run-pass	traits/error-trait-object-from-string.rs
 compile-fail	traits/eval-caching-error-region.rs
 compile-fail	traits/explicit-reference-cast-hrtb.rs

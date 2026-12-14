@@ -3092,6 +3092,32 @@ impl Cx<'_> {
         bounds.iter().any(|bound| matches_source(bound, &env))
     }
 
+    /// In a placeholder instance, the error type of a `?` (a placeholder or its trait's associated type) as rustc shows
+    /// it (`T`, `impl Trait`, `<T as Trait>::Error`), where it goes into target, a struct or enum of the program's that
+    /// holds no placeholder and is no Box (std's `From<E: Error> for Box<dyn Error>`): the `From` check found no impl
+    #[cold]
+    fn placeholder_error_shown(&self, source: Ty, target: Ty) -> Option<String> {
+        let prog = self.prog;
+        let (Ty::Struct(sid), Ty::Struct(tid)) = (source, target) else { return None };
+        if !prog.is_placeholder(sid) || prog.holds_placeholder(target, 0) || !self.insts.lock().unwrap().lenient {
+            return None;
+        }
+        let base = prog.base_of(tid);
+        let own = prog.struct_item.get(base as usize).is_some_and(|&it| it < prog.prelude_from);
+        if !own || prog.structs[base as usize].name.trim_start_matches("__p_") == "Box" {
+            return None;
+        }
+        Some(match prog.assoc_placeholder_of(sid) {
+            Some((receiver, owner, member)) => {
+                // (the trait's last segment with its arguments, `Run<u8>`)
+                let (path, args) = owner.split_at(owner.find('<').unwrap_or(owner.len()));
+                let owner = format!("{}{}", path.trim().rsplit("::").next().unwrap_or(""), args.trim().replace("< ", "<").replace(" >", ">"));
+                format!("<{} as {owner}>::{member}", super::p2_call::placeholder_shown(prog, receiver))
+            }
+            None => super::p2_call::placeholder_shown(prog, sid),
+        })
+    }
+
     /// `e?`: returns None for an Option, or converts a Result's error to the enclosing return type.
     pub(crate) fn try_(&mut self, t: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
@@ -3283,6 +3309,14 @@ impl Cx<'_> {
                     None if scalar(ety) && scalar(rety) => {
                         let (from, to) = (self.prog.tn(ety), self.prog.tn(rety));
                         return err(SP, format!("`?` couldn't convert the error to `{to}`: the trait `From<{from}>` is not implemented for `{to}` (E0277)"));
+                    }
+                    // (a type parameter's error, or its trait's associated type's (`t.run()?` of a `T: Trait` whose
+                    // `type Error: Error`), into a type of the program's with no `From` impl that takes it and no
+                    // bound that gives one: rustc's E0277 in the generic fn, which no instance decides
+                    // (traits/bound/suggest-complex-bound-on-method))
+                    None if let Some(from) = self.placeholder_error_shown(ety, rety) => {
+                        let to = self.prog.tn(rety);
+                        return err(SP, format!("`?` couldn't convert the error to `{to}`: the trait `From<{from}>` is not implemented for `{to}` {}", crate::traits::SOLVED_NO));
                     }
                     None => {
                         self.same(SP, ety, rety)?;
