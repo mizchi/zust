@@ -8,7 +8,7 @@ Rc など) は、zustc が持つ組み込みの prelude (`crates/syntax/src/prel
 (`tests/compare.sh` は `examples/*.rs`、`tests/probe.sh` は `tests/probe/*.rs`)。no_std のものは rustc 側を libcore だけ
 (`-C panic=abort`) でビルドする。
 
-**大事な前提**: 借用検査・可変性の検査・ムーブの検査・match の網羅性の検査はしない (下の「型推論と検査」)。rustc を通る
+**大事な前提**: 借用・ムーブ・可変性と match の網羅性は検査するが、一部にとどまる (下の「型推論と検査」)。rustc を通る
 プログラムを速くビルドするための道具で、rustc の代わりに正しさを確かめるものではない。
 
 ## 言語
@@ -287,7 +287,7 @@ prelude は、ユーザのコードの識別子から辿れるアイテムだけ
 - 型推論は関数単位の単一化で行う（`crates/sema/src/ast_infer.rs`）。
   - 参照・ポインタ・配列・スライス、ジェネリックな ADT の形も単一化する。
   - リテラル・構築・呼び出しの型も記録し、codegen で期待型が分からないときに使う（`Pair { a: 1 }.swap()` の `1` を、後ろの使用箇所から `i64` に決める）。
-- 借用検査・可変性検査・ムーブ検査・match の網羅性検査はしない。
+- 借用・ムーブ・可変性と match の網羅性は検査する（競合する借用、ムーブ後の使用、不変の束縛への再代入、`mut` のない束縛の `&mut`、網羅していない `match`、値より長く生きる借用）。ただし rustc の検査の一部にとどまり、zustc が通してしまう compile-fail テストは SUPPORT.md にある。codegen は rustc を通るプログラムを前提にしている。
   - rustc を通るプログラムなら意味は変わらない前提で、struct は常にコピーしている。
   - どの arm にも合わなければ trap する。
   - オーバーフローは rustc の debug ビルドと同じく検査する（`-O` なら wrap する。上の「オーバーフロー検査」）。
@@ -296,12 +296,12 @@ prelude は、ユーザのコードの識別子から辿れるアイテムだけ
 
 - async は、本体を専用のスタックで実行する future（stackful コルーチン）になる。`async fn` / `async {}` / `async |x| ..` は future（prelude の `__AsyncFut<T>`。本体をクロージャとして Box に持つ）を返し、poll されるまで何も実行しない。そのため一度も poll されない future は実行されず、プログラム自身の executor が動く（`fn block_on<F: Future>(f: F)` での `block_on(run())`、`Box::pin(fut)`、`Future::poll`）。最初の poll で本体を専用のスタック（1 MiB を予約し末尾にガードページ。ページは触れたときに作られる。スレッドは解放されたスタックを次の本体のために 16 個まで保持する）で開始する。中の `.await` は poll の `Context`（その waker）で future を poll し、その future が pending の間は本体が poll に切り替えて戻り、poll は `Pending` を返す。次の poll で再び本体に切り替わるので、tokio の `sleep`、spawn したタスク、`select!` / `join!` 系の組み合わせが rustc と同じく交互に進む。まだ poll されていない `async fn` の future への `.await` は、待つ側の本体のスタックでその本体を実行する（専用スタックを作らない）。専用スタックが得られない場合（`getcontext` / `swapcontext` のない wasm、またはスタックのメモリを確保できないとき）は、最初の poll で本体を最後まで実行し、各 `.await` は no-op waker でその場で ready になるまで poll する（`Pending` のたびにスレッドを譲る）
   - 本体が `.await` で待っている間に drop された future は、本体のローカル変数を drop しない（drop を実行する巻き戻しがない）。そのスタックも解放しない（それらのローカルが貸したもの、たとえばリストにつながれたタイマーのエントリに、まだ到達されうるため）。rustc はこれらを drop する
-  - `Pin<Box<dyn Future<Output = T>>>`（と `Box<dyn Future<..>>`）は同じ `__AsyncFut<T>` になる。それが求められる所の `Pin<Box<F>>` は、最初の poll で F を poll するものに変わる。その他の `dyn Future`（`NonNull<dyn Future>`、`&mut dyn Future`）と `pin!` は未対応
+  - `Pin<Box<dyn Future<Output = T>>>`（と `Box<dyn Future<..>>`）は同じ `__AsyncFut<T>` になる。それが求められる所の `Pin<Box<F>>` は、最初の poll で F を poll するものに変わる。その他の `dyn Future`（`NonNull<dyn Future>`、`&mut dyn Future`）は未対応。`pin!(fut)` は使える
   - `-> impl Future<Output = T>` も `__AsyncFut<T>` になる（trait の `async fn` と impl の `fn .. -> impl Future` が一致する）。そこで返す手書きの future は最初の poll で poll される
-  - future は捕捉したものを借用するが、その型はライフタイムを持たない。`async fn` の future は参照引数の借用を保つ（それらの借用を返す fn と同じ）が、借用元より長生きする async ブロックの future は借用チェックで検出しない。また同じ出力の future はすべて同じ型なので、別々の async ブロックを一つの `F` として渡しても通る
+  - future は捕捉したものを借用するが、その型はライフタイムを持たない。`async fn` の future は参照引数の借用を保つ（それらの借用を返す fn と同じ）。スコープを越えてローカルを借用する async ブロックや、ローカルを借用して `F: 'static` に渡す async ブロックはエラーになる（E0597, E0373）。ただし次の二つは通る。ローカルの参照を使う `move` なしの async ブロックを `F: 'static` に渡すもの（`let r = &x;` の後の `spawn(async { r.len(); })`）と、`self` を借用したまま `impl Future + 'static` として返すもの。また同じ出力の future はすべて同じ型なので、別々の async ブロックを一つの `F` として渡しても通る
   - future は捕捉するものによらずすべて `Send` / `Sync` になる（`__AsyncFut` は捕捉を消去する）。そのため `Rc` を持つ async ブロックを `F: Send` に渡しても通る
   - `async fn` の引数は、使われなくても future に move され、本体の後に rustc と同じく後ろから順に drop される。一度も poll されずに drop される future でも後ろから順に drop される（rustc は前から順）
-  - `async fn` の本体はクロージャになるため、シグネチャを見る本体内の検査は行わない: 返す値のライフタイム省略や `'a` の不一致、fn より長く `self` を借用するクロージャ、`unreachable_code`
+  - `async fn` の本体は fn と同じくシグネチャに照らして検査する: 返す値のライフタイム省略や `'a` の不一致、`unreachable_code`（mizchi/zust#1380）
   - 手書きの `impl Future` とその `poll` 関数はただのコードとして動く: `std::task::ready!`、`Poll::map` / `map_ok` / `map_err`、`Poll::from`、`Poll<Result<T, E>>` / `Poll<Option<Result<T, E>>>` を返す関数の中での `Result` の `?`。そうした型（またはその `&mut` / `Pin<&mut>` / `Pin<Box<..>>`）への `.await` は、その場で ready になるまで poll し、値は impl の `Output` になる
 - `Box<[T]>`、`Box::into_raw` などの Box の関数（`new` 以外）
 - `String + &str` / `Vec` のスライスメソッドの一部（prelude に書いたもの以外。`&v` を `&[T]` にすれば組み込みのスライスメソッドは使える）
