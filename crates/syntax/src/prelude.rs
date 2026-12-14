@@ -2124,6 +2124,24 @@ pub struct SelectCache {
     pub associated_trait: bool,
 }
 
+/// Names and a flag as bytes: the flag, then each name and a newline
+fn names_bytes_with(names: &[&str], flag: bool) -> Vec<u8> {
+    let mut b = vec![flag as u8];
+    for n in names {
+        b.extend_from_slice(n.as_bytes());
+        b.push(b'\n');
+    }
+    b
+}
+
+/// names_bytes_with read back
+fn names_with_of(b: &[u8]) -> Option<(Vec<&str>, bool)> {
+    let (&flag, rest) = b.split_first()?;
+    let text = std::str::from_utf8(rest).ok()?;
+    let names = text.strip_suffix('\n').map_or(vec![], |t| t.split('\n').collect());
+    (flag <= 1).then_some((names, flag == 1))
+}
+
 /// Checks each item instead of the whole user source (`contains` and so on), keeping results by item hash.
 /// Text outside the items (such as a leading `#![no_std]`) is checked directly. LSP skips unchanged items
 struct PreludeScan<'a> {
@@ -2138,6 +2156,21 @@ struct PreludeScan<'a> {
     /// Whether the source has a macro's expansion, whose paths are spaced (`std  ::  io  ::  Error`): asked once, at
     /// the first `has` of a path that finds nothing
     spaced: Option<bool>,
+    /// The dependencies' part of a workspace crate's source (front::DepMemo): has_text looks in the rest, and keeps
+    /// what it finds in the part by the part's text
+    part: Option<ScanPart<'a>>,
+}
+
+/// The dependencies' part of PreludeScan's source: its range, its text's key and the memo that keeps what it has
+struct ScanPart<'a> {
+    a: usize,
+    z: usize,
+    key: crate::key::Key,
+    deps: &'a mut crate::front::DepMemo,
+    /// The part's byte index, built at the first pattern none was kept for
+    idx: Option<ByteIdx>,
+    /// The byte indexes of the text before the part and after it (built at the first pattern)
+    rest: Option<(ByteIdx, ByteIdx)>,
 }
 
 /// the positions of each indexed byte, in order (`start[b]..start[b + 1]` of `pos`)
@@ -2212,7 +2245,70 @@ impl<'a> PreludeScan<'a> {
         if memo.len() > 1 << 20 {
             memo.clear();
         }
-        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None }
+        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None, part: None }
+    }
+
+    /// Looks for a text by part: the dependencies' part (deps.range) by what was kept for it
+    fn by_part(mut self, deps: Option<&'a mut crate::front::DepMemo>) -> Self {
+        if let Some(deps) = deps
+            && self.src.len() >= 1 << 18
+            && let Some((a, z)) = deps.range(self.src)
+            && a < z
+        {
+            let key = crate::key::text_key(&self.src.as_bytes()[a..z]);
+            self.part = Some(ScanPart { a, z, key, deps, idx: None, rest: None });
+        }
+        self
+    }
+
+    /// What make gives for the dependencies' part ((a, z), its range), kept by the part's text, what (the name of
+    /// the result) and extra: (a, z, the bytes). None without a part
+    fn kept_for_part(&mut self, what: &str, extra: &[u8], make: impl FnOnce((usize, usize)) -> Option<Vec<u8>>) -> Option<(usize, usize, Vec<u8>)> {
+        let part = self.part.as_mut()?;
+        let key = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add(what);
+            h.add(&part.key);
+            h.add(extra);
+            h.finish()
+        };
+        let (a, z) = (part.a, part.z);
+        Some((a, z, part.deps.get_or(key, || make((a, z)))?))
+    }
+
+    /// has_text by part (None without one): the text before and after the dependencies' part, and across its ends,
+    /// read; the part's answer kept by its text
+    fn has_text_by_part(&mut self, pat: &str) -> Option<bool> {
+        let part = self.part.as_mut()?;
+        let (src, p) = (self.src.as_bytes(), pat.as_bytes());
+        if p.is_empty() {
+            return None;
+        }
+        let (a, z, n) = (part.a, part.z, p.len() - 1);
+        let found = |h: &[u8]| memchr::memmem::find(h, p).is_some();
+        let (before, after) = part.rest.get_or_insert_with(|| (ByteIdx::new(&src[..a]), ByteIdx::new(&src[z..])));
+        let found_in = |idx: &ByteIdx, h: &[u8]| idx.contains(h, p).unwrap_or_else(|| found(h));
+        // (a match across an end starts within n bytes before it and ends within n after it)
+        if found_in(before, &src[..a]) || found_in(after, &src[z..])
+            || found(&src[a.saturating_sub(n)..(a + n).min(src.len())])
+            || found(&src[z.saturating_sub(n)..(z + n).min(src.len())])
+        {
+            return Some(true);
+        }
+        let key = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("prelude scan: the dependencies' part has");
+            h.add(&part.key);
+            h.add(pat);
+            h.finish()
+        };
+        let (deps, idx) = (&mut part.deps, &mut part.idx);
+        let kept = deps.get_or(key, || {
+            let text = &src[a..z];
+            let idx = idx.get_or_insert_with(|| ByteIdx::new(text));
+            Some(vec![idx.contains(text, p).unwrap_or_else(|| found(text)) as u8])
+        })?;
+        Some(kept.first() == Some(&1))
     }
 
     /// any, when f can be true only where one of `pre` is in the source (looked up in the byte index first: most of
@@ -2270,7 +2366,18 @@ impl<'a> PreludeScan<'a> {
         false
     }
 
+    /// Whether the source is one has_text indexes (any_text_match then finds its matches as fast as `any` reads it)
+    fn large(&self) -> bool {
+        self.src.len() >= 1 << 14
+    }
+
     fn has_text(&mut self, pat: &str) -> bool {
+        if let Some(found) = self.has_text_by_part(pat) {
+            if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != self.src.contains(pat) {
+                panic!("internal: the prelude scan by part differs from the whole text's for {pat:?}");
+            }
+            return found;
+        }
         // (the index costs two passes over the source; a selection asks ~100 patterns, each a whole pass without it:
         // past a few pages, the index is the cheaper)
         if self.src.len() < 1 << 14 {
@@ -2290,8 +2397,20 @@ impl<'a> PreludeScan<'a> {
         {
             return found;
         }
-        let Some(first) = pat.chars().next() else { return false };
-        self.src.match_indices(first).any(|(at, _)| self.src[at..].starts_with(pat) && accept(at))
+        // (each match, overlapping ones too, in order: memmem's search from the place after the last)
+        if pat.is_empty() {
+            return false;
+        }
+        let finder = memchr::memmem::Finder::new(pat.as_bytes());
+        let src = self.src.as_bytes();
+        let mut from = 0;
+        while let Some(i) = finder.find(&src[from..]) {
+            if accept(from + i) {
+                return true;
+            }
+            from += i + 1;
+        }
+        false
     }
 }
 
@@ -2578,6 +2697,11 @@ fn seq_accessor_option(need: &mut crate::fxhash::FxSet<&str>) {
 }
 
 pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache) -> String {
+    select_with_in(user_src, user_items, cache, None)
+}
+
+/// select_with, its texts looked for by part where deps has a dependencies' part (PreludeScan::by_part)
+pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache, deps: Option<&mut crate::front::DepMemo>) -> String {
     let all = items();
     cache.items = None;
     cache.vec_drain = false;
@@ -2585,127 +2709,173 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // Building a set of every identifier costs ms per build on a large program, so look up in a small set
     // Compare directly with the few candidates per first character: no hashing, so large programs stay fast
     let by_first = PRELUDE_LOOKUP_NAMES;
+    // (the names the dependencies' part's items add, as kept: `need` borrows them)
+    let mut part_names_kept: Vec<u8> = vec![];
     // (Fx hashing: the set is asked thousands of times per build)
     let mut need: crate::fxhash::FxSet<&str> = Default::default();
     let bytes = user_src.as_bytes();
     let mut chain = false;
     let shadow_paths = cache.shadow_paths;
-    let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
+    let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan).by_part(deps);
     let old = std::mem::take(&mut cache.map);
     // With an empty cache every item will be read. Rule out ranges once for the
     // whole source. On an edit only cache misses need to inspect their text.
     let may_have_range = !old.is_empty() || sc.has_text("..");
+    // (an item's names, and whether it chains an iterator: what it adds to the selection, read from its text)
+    let item_names = |it: &SrcItem| -> (Vec<&'static str>, bool) {
+        let mut names: Vec<&'static str> = vec![];
+    // (whether the item writes `.parse()`, a parse whose type is inferred (one with a turbofish names it): asked
+    // once, at its first `bool`. The item's own text, as the names it brings are kept by its hash)
+    let mut parse_text: Option<bool> = None;
+    // (`__p_Duration`, a std path to a prelude type the program shadows (std_paths_to_shadowed): the prelude's
+    // `Duration`, which the program's own name alone does not bring. A loop of its own, only for such a source)
+    if shadow_paths {
+        for &(a, b) in &it.idents {
+            if let Some(w) = user_src[a as usize..b as usize].strip_prefix("__p_").filter(|w| !w.is_empty()) {
+                if let Some(n) = by_first[bucket(w.as_bytes()[0], w.len())].iter().find(|n| **n == w) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    for &(a, b) in &it.idents {
+        let cands = &by_first[bucket(bytes[a as usize], (b - a) as usize)];
+        if cands.is_empty() {
+            continue;
+        }
+        let w = &user_src[a as usize..b as usize];
+        if let Some(n) = cands.iter().find(|n| **n == w) {
+            // An Iterator method name counts only in a method call's position (`.count()`)
+            // (a local variable `count` or `sum` does not add Iterator)
+            // (the last segment of a path such as `mem::take(..)` counts)
+            let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
+            // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
+            // or as Formatter's path, `fmt::Formatter::align(f)`)
+            let fmt_member = || method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
+            if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "sign_minus" | "sign_aware_zero_pad") && !fmt_member() {
+                continue;
+            }
+            // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
+            // the name alone, for that type's)
+            if *n == "align" {
+                let fmt_member = fmt_member();
+                if fmt_member && !names.contains(&FMT_ALIGN) {
+                    names.push(FMT_ALIGN);
+                }
+                if !fmt_member && !after_path {
+                    continue;
+                }
+            }
+            let iterator_call = || after_path
+                || method_call_at(bytes, a as usize, b as usize)
+                || bytes[..a as usize].trim_ascii_end().ends_with(b"::");
+            if *n != "Iterator" && ITER_NAMES.contains(n) && !iterator_call() {
+                continue;
+            }
+            // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
+            if matches!(*n, "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
+                && bytes[b as usize..].iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'!')
+            {
+                // (but `fmt::format(args)`, a path's last segment, is the fn: a mark, FMT_FORMAT)
+                if *n == "format" && after_path && !names.contains(&FMT_FORMAT) {
+                    names.extend([FMT_FORMAT, *n]);
+                }
+                continue;
+            }
+            if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
+                continue;
+            }
+            // (the program's own function `clamp(v, lo, hi)` does not add it)
+            if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
+                continue;
+            }
+            // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
+            // (a `bool` with an inferred parse in its item: `let b: bool = s.parse().unwrap()`)
+            if (*n == "bool"
+                && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
+                    || bytes[b as usize..].starts_with(b"::from_str")
+                    || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str("))))
+                || *n == "ParseBoolError")
+                && !names.contains(&BOOL_PARSE)
+            {
+                names.push(BOOL_PARSE);
+            }
+            if *n == "bool" {
+                continue;
+            }
+            // (`Vec::from(..)`: a mark, VEC_FROM)
+            if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
+                names.push(VEC_FROM);
+            }
+            if *n == "bytes" && iterator_call() && !names.contains(&BYTES_CALL) {
+                names.push(BYTES_CALL);
+            }
+            if !names.contains(n) {
+                names.push(n);
+            }
+        }
+    }
+    // An iterator chain appears only inside an item
+    let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
+    // A prefix range needs its type even when the source only spells the literal.
+    if may_have_range {
+        let source = &user_src[it.start..it.end];
+        if source.contains("..") {
+            add_prefix_range_types(source, &mut names);
+        }
+    }
+        (names, c)
+    };
+    // (the items wholly in the dependencies' part: what they add, kept by the part's text (PreludeScan::kept_for_part))
+    let part_names = sc.kept_for_part("prelude selection: the dependencies' items' names", &[shadow_paths as u8, may_have_range as u8], |(a, z)| {
+        let (mut names, mut chain): (Vec<&'static str>, bool) = (vec![], false);
+        for it in user_items.iter().filter(|it| a <= it.start && it.end <= z) {
+            let (n, c) = item_names(it);
+            for n in n {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+            chain |= c;
+        }
+        Some(names_bytes_with(&names, chain))
+    });
+    if let Some((_, _, b)) = &part_names {
+        part_names_kept = b.clone();
+    }
+    let part_range = part_names.as_ref().map(|&(a, z, _)| (a, z));
+    if part_range.is_some() {
+        let (names, c) = names_with_of(&part_names_kept).unwrap_or_default();
+        need.extend(names);
+        chain |= c;
+    }
     for it in user_items {
+        if part_range.is_some_and(|(a, z)| a <= it.start && it.end <= z) {
+            continue;
+        }
         if let Some(r) = old.get(&it.hash) {
             need.extend(r.0.iter().copied());
             chain |= r.1;
             cache.map.insert(it.hash, r.clone());
             continue;
         }
-        let mut names: Vec<&'static str> = vec![];
-        // (whether the item writes `.parse()`, a parse whose type is inferred (one with a turbofish names it): asked
-        // once, at its first `bool`. The item's own text, as the names it brings are kept by its hash)
-        let mut parse_text: Option<bool> = None;
-        // (`__p_Duration`, a std path to a prelude type the program shadows (std_paths_to_shadowed): the prelude's
-        // `Duration`, which the program's own name alone does not bring. A loop of its own, only for such a source)
-        if shadow_paths {
-            for &(a, b) in &it.idents {
-                if let Some(w) = user_src[a as usize..b as usize].strip_prefix("__p_").filter(|w| !w.is_empty()) {
-                    if let Some(n) = by_first[bucket(w.as_bytes()[0], w.len())].iter().find(|n| **n == w) {
-                        names.push(n);
-                    }
-                }
-            }
-        }
-        for &(a, b) in &it.idents {
-            let cands = &by_first[bucket(bytes[a as usize], (b - a) as usize)];
-            if cands.is_empty() {
-                continue;
-            }
-            let w = &user_src[a as usize..b as usize];
-            if let Some(n) = cands.iter().find(|n| **n == w) {
-                // An Iterator method name counts only in a method call's position (`.count()`)
-                // (a local variable `count` or `sum` does not add Iterator)
-                // (the last segment of a path such as `mem::take(..)` counts)
-                let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
-                // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
-                // or as Formatter's path, `fmt::Formatter::align(f)`)
-                let fmt_member = || method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "sign_minus" | "sign_aware_zero_pad") && !fmt_member() {
-                    continue;
-                }
-                // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
-                // the name alone, for that type's)
-                if *n == "align" {
-                    let fmt_member = fmt_member();
-                    if fmt_member && !names.contains(&FMT_ALIGN) {
-                        names.push(FMT_ALIGN);
-                    }
-                    if !fmt_member && !after_path {
-                        continue;
-                    }
-                }
-                let iterator_call = || after_path
-                    || method_call_at(bytes, a as usize, b as usize)
-                    || bytes[..a as usize].trim_ascii_end().ends_with(b"::");
-                if *n != "Iterator" && ITER_NAMES.contains(n) && !iterator_call() {
-                    continue;
-                }
-                // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
-                if matches!(*n, "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
-                    && bytes[b as usize..].iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'!')
-                {
-                    // (but `fmt::format(args)`, a path's last segment, is the fn: a mark, FMT_FORMAT)
-                    if *n == "format" && after_path && !names.contains(&FMT_FORMAT) {
-                        names.extend([FMT_FORMAT, *n]);
-                    }
-                    continue;
-                }
-                if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
-                    continue;
-                }
-                // (the program's own function `clamp(v, lo, hi)` does not add it)
-                if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
-                    continue;
-                }
-                // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
-                // (a `bool` with an inferred parse in its item: `let b: bool = s.parse().unwrap()`)
-                if (*n == "bool"
-                    && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
-                        || bytes[b as usize..].starts_with(b"::from_str")
-                        || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str("))))
-                    || *n == "ParseBoolError")
-                    && !names.contains(&BOOL_PARSE)
-                {
-                    names.push(BOOL_PARSE);
-                }
-                if *n == "bool" {
-                    continue;
-                }
-                // (`Vec::from(..)`: a mark, VEC_FROM)
-                if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
-                    names.push(VEC_FROM);
-                }
-                if *n == "bytes" && iterator_call() && !names.contains(&BYTES_CALL) {
-                    names.push(BYTES_CALL);
-                }
-                if !names.contains(n) {
-                    names.push(n);
-                }
-            }
-        }
-        // An iterator chain appears only inside an item
-        let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
-        // A prefix range needs its type even when the source only spells the literal.
-        if may_have_range {
-            let source = &user_src[it.start..it.end];
-            if source.contains("..") {
-                add_prefix_range_types(source, &mut names);
-            }
-        }
+        let (names, c) = item_names(it);
         need.extend(names.iter().copied());
         chain |= c;
         cache.map.insert(it.hash, (names, c));
+    }
+    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && let Some((a, z)) = part_range {
+        let mut whole: crate::fxhash::FxSet<&str> = Default::default();
+        let mut whole_chain = false;
+        for it in user_items.iter().filter(|it| a <= it.start && it.end <= z) {
+            let (n, c) = item_names(it);
+            whole.extend(n);
+            whole_chain |= c;
+        }
+        let (kept, kept_chain) = names_with_of(&part_names_kept).unwrap_or_default();
+        if kept.into_iter().collect::<crate::fxhash::FxSet<&str>>() != whole || kept_chain != whole_chain {
+            panic!("internal: the prelude selection's names by part differ from the items'");
+        }
     }
     cache.associated_trait = STANDARD_ASSOC_TRAITS.iter().any(|(name, ..)| need.contains(name));
     // A method may parse into Self with bool named only on its impl header.
@@ -3369,7 +3539,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
             // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
             // the index too)
-            if need.contains(method) && sc.has(method) && if sc.idx.is_some() {
+            if need.contains(method) && sc.has(method) && if sc.large() {
                 let (src, (mut char_names, mut own_consts)) = (sc.src, (None, None));
                 sc.any_text_match(method, |at| {
                     (at == 0 || !matches!(src.as_bytes()[at - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
@@ -4163,7 +4333,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // 128-bit integers: division and formatting (and `x.isqrt()` on one). Also in the loop below, for a 128-bit type
     // that another prelude item brings in (`NonZeroU128::get`, `impl FromStr for u128`) rather than the program's text
-    let wide = |need: &mut crate::fxhash::FxSet<&'static str>| {
+    let wide = |need: &mut crate::fxhash::FxSet<_>| {
         need.extend(["__exr_udiv128", "__exr_sdiv128", "__exr_fmt_int128", "__exr_u128_to_f", "__exr_f_to_u128"]);
         if isqrt {
             need.insert("__exr_isqrt128");
