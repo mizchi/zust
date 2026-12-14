@@ -6391,6 +6391,18 @@ impl Cx<'_> {
         (0..n).find(|&i| fits(i, false)).or_else(|| (0..n).find(|&i| fits(i, true)))
     }
 
+    /// A rigid parameter whose declared bounds supply a non-parameterized trait.
+    pub(crate) fn placeholder_holds_trait(&self, subject: Ty, trait_name: &str) -> bool {
+        let Ty::Struct(sid) = subject else { return false };
+        self.prog.is_placeholder(sid)
+            && self.prog.tdb.user.contains(trait_name)
+            && !self.prog.tdb.lt_traits.contains(trait_name)
+            && self.prog.trait_ngen.get(trait_name) == Some(&1)
+            && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| {
+                bounds.iter().any(|bound| self.prog.bound_implies(bound, &[trait_name], false, 0))
+            })
+    }
+
     pub fn callee(&self, f: &Expr) -> Option<(u32, &FnSig)> {
         let Expr::Path(q, p) = f else { return None };
         let by_ty = |t: Ty, m: &str| -> Option<u32> {
@@ -6437,6 +6449,13 @@ impl Cx<'_> {
             // trait's of the same name)
             if p.segs.len() >= 2 {
                 let tr = &p.segs[p.segs.len() - 2].name;
+                if p.segs.len() == 2 && p.segs[0].args.is_empty() && self.placeholder_holds_trait(t, tr)
+                    && let Some(id) = self.prog.traits.get(tr).and_then(|items| items.iter().copied().find(|&id| {
+                        self.prog.names[id as usize].rsplit("::").next() == Some(m.as_str())
+                    }))
+                {
+                    return Some((id, &self.prog.sigs[id as usize]));
+                }
                 if tr == "Sub" && m == "sub"
                     && let [crate::parse::GArg::Ty(rhs)] = p.segs[p.segs.len() - 2].args.as_slice()
                     && self.parse_ty(rhs).ok().is_some_and(|rhs| self.has_structured_sub_bound(t, rhs))
