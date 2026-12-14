@@ -25390,7 +25390,7 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
         }
         // (a fn's signature, free or of an impl: `fn iceman(c: Vec<[i32]>)`, `fn g1<X: ?Sized>(x: X)`, `-> [u8]`. An
         // impl's parameters are taken as sized: their `?Sized` is not known here)
-        for (_, sig) in &sm.fns {
+        for (name, sig) in &sm.fns {
             if sig.trait_of.is_some() || sig.is_extern || !sig.has_body {
                 continue;
             }
@@ -25408,7 +25408,20 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                 if named_proj(t, &gn) {
                     continue;
                 }
-                let Ok(resolved) = prog.resolve_g(t, &gn) else { continue };
+                // The built signature has already substituted the associated
+                // types from this impl, including nested projections.
+                let resolved_return = if k == sig.params.len() && sig.generics.is_empty()
+                    && matches!(items[ii].kind, ItemKind::ImplMember(_))
+                    && matches!(t, crate::types::TySyn::Assoc(base, _) if matches!(base.as_ref(), crate::types::TySyn::Ref(..)))
+                {
+                    let member = name.rsplit("::").next().unwrap_or(name).split('#').next().unwrap_or(name);
+                    prog.fns_named(member).into_iter().flatten().find_map(|&id| {
+                        (prog.item_of[id as usize] == Some(ii as u32)).then_some(prog.sigs[id as usize].ret)
+                    })
+                } else {
+                    None
+                };
+                let Some(resolved) = resolved_return.or_else(|| prog.resolve_g(t, &gn).ok()) else { continue };
                 // A written `dyn` return type has its own E0746 diagnostic. A type alias that resolves to a trait
                 // object still needs a sized return type, which is checked here.
                 let by_value = may(resolved) && !(k == sig.params.len() && matches!(t, crate::types::TySyn::Dyn(_)));
