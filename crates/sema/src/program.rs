@@ -336,6 +336,9 @@ pub struct AdtTable {
     /// of `read` included, goes through these same pointers: no Box is ever mutably borrowed after an address of its
     /// element is published
     v: Mutex<Vec<AdtElem>>,
+    /// Elements `replace` took out of `v`: a reader may still hold a reference to one, so it is freed only with the
+    /// table
+    retired: Mutex<Vec<AdtElem>>,
     /// The elements' addresses, for reads without the lock (an index is the hot path: a lock per read was ~2% of a
     /// check). Written under `v`'s lock as elements are pushed
     read: AdtReadTable,
@@ -425,8 +428,9 @@ const _: () = {
 
 impl Drop for AdtTable {
     fn drop(&mut self) {
-        for e in self.v.get_mut().unwrap().drain(..) {
-            // SAFETY: allocated by Box::into_raw in push or clone, freed only here
+        let retired = std::mem::take(self.retired.get_mut().unwrap());
+        for e in self.v.get_mut().unwrap().drain(..).chain(retired) {
+            // SAFETY: allocated by Box::into_raw in push, clone or replace, freed only here
             drop(unsafe { Box::from_raw(e.0) });
         }
     }
@@ -442,6 +446,7 @@ impl Clone for AdtTable {
         }
         AdtTable {
             v: Mutex::new(v),
+            retired: Mutex::new(vec![]),
             read,
             inst: Mutex::new(self.inst.lock().unwrap().clone()),
             tuples: Mutex::new(self.tuples.lock().unwrap().clone()),
@@ -456,6 +461,7 @@ impl AdtTable {
     fn new() -> Self {
         AdtTable {
             v: Mutex::new(vec![]),
+            retired: Mutex::new(vec![]),
             read: AdtReadTable::new(),
             inst: Mutex::new(HashMap::default()),
             tuples: Mutex::new(HashMap::default()),
@@ -483,12 +489,17 @@ impl AdtTable {
         // SAFETY: a live element (AdtElem); &mut self excludes every other reference into the table
         unsafe { &mut *p }
     }
-    /// Fills in an instance whose id was reserved first (only for ids not yet handed out to anyone)
+    /// Fills in an instance whose id was reserved first (a placeholder of a recursive instantiation). The new
+    /// definition goes into an allocation of its own, published in place of the placeholder's: the placeholder is
+    /// never written, so a reader holding a reference to it (another thread that found the id by walking the table,
+    /// #1992) reads it unchanged, and it lives until the table drops
     fn replace(&self, i: u32, d: StructDef) {
-        let g = self.v.lock().unwrap();
-        // SAFETY: a live element (AdtElem), written under the lock; no reference to it is out yet (the id is not)
-        let p = g[(i & !DST_TAG) as usize].0;
-        unsafe { *p = d };
+        let i = (i & !DST_TAG) as usize;
+        let p = Box::into_raw(Box::new(d));
+        let mut g = self.v.lock().unwrap();
+        let old = std::mem::replace(&mut g[i].0, p);
+        self.read.set(i, p);
+        self.retired.lock().unwrap().push(AdtElem(old));
     }
 }
 
@@ -498,8 +509,8 @@ impl std::ops::Index<usize> for AdtTable {
     fn index(&self, i: usize) -> &StructDef {
         let p = self.read.get(i & !(DST_TAG as usize));
         // SAFETY: p is the element's own pointer from Box::into_raw (AdtElem), which every access goes through, and the
-        // element lives until the table drops. Only get_mut (&mut self, so no reference from here is alive) and replace
-        // (of an id no one has yet) write an element once it is published
+        // element lives until the table drops (one that replace took out too, in `retired`). Only get_mut (&mut self, so
+        // no reference from here is alive) writes an element once it is published: replace publishes a new one
         unsafe { &*p }
     }
 }
@@ -25109,5 +25120,42 @@ impl DTerm {
                 n
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod adt_table_tests {
+    use super::*;
+
+    /// replace publishes a new allocation: a reference to the placeholder taken before it stays valid and unchanged,
+    /// and a reader on another thread that indexes the id while it is filled in never reads a write in progress (#1992;
+    /// under Miri, an in-place write here is a data race)
+    #[test]
+    fn replace_leaves_held_placeholders_intact() {
+        let table = AdtTable::new();
+        let id = table.push(StructDef::blank("Pending".into(), false));
+        let held = &table[id as usize];
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut seen = 0;
+                for _ in 0..200 {
+                    let name = &table[id as usize].name;
+                    assert!(name == "Pending" || name == "Filled");
+                    seen += (name == "Filled") as u32;
+                }
+                seen
+            });
+            let mut filled = StructDef::blank("Filled".into(), false);
+            filled.symbolic = true;
+            table.replace(id, filled);
+            reader.join().unwrap();
+        });
+        assert_eq!(held.name, "Pending");
+        assert!(!held.symbolic);
+        assert_eq!(table[id as usize].name, "Filled");
+        assert!(table[id as usize].symbolic);
+        assert_eq!(table.len(), 1);
+        let copy = table.clone();
+        assert_eq!(copy[id as usize].name, "Filled");
     }
 }
