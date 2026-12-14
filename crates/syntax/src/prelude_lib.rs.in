@@ -11242,6 +11242,19 @@ pub struct PathBuf {
     s: String,
 }
 
+// The prelude lowers Path to str. A user's own Path type must not be used here.
+impl PartialEq<&str> for PathBuf {
+    fn eq(&self, other: &&str) -> bool {
+        self.s.as_str() == *other
+    }
+}
+
+impl PartialEq<PathBuf> for &str {
+    fn eq(&self, other: &PathBuf) -> bool {
+        *self == other.s.as_str()
+    }
+}
+
 unsafe extern "C" {
     #[link_name = "stat"]
     fn __exr_stat_c(path: *const u8, buf: *mut u8) -> i32;

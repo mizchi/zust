@@ -4555,6 +4555,7 @@ impl Inf<'_> {
                     }
                     let dereferenced = matches!(source, Expr::Unary(op, _, _) if op == "*");
                     if path || dereferenced || matches!(source, Expr::Field(..) | Expr::Try(..))
+                        || matches!(source, Expr::MethodCall(_, name, _, _, _) if name == "as_ref")
                         || !self.prog.path_returns.is_empty()
                     {
                         let receiver = self.expr(recv);
@@ -6923,7 +6924,37 @@ impl Inf<'_> {
             self.pre_recv = None;
             return r;
         }
-        self.method_call_rest(recv, n, tf, args, expected, io_position)
+        let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
+        if self.prog.track_path_values && n == "as_ref" && args.is_empty() && tf.is_empty()
+            && named.as_deref().is_none_or(|trait_name| trait_name == "AsRef")
+            && self.path_as_ref_bound(recv)
+        {
+            self.path_values.insert(result, PathNesting::PATH);
+        }
+        result
+    }
+
+    /// Keep the nominal Path type of a parameter with a unique standard AsRef bound.
+    fn path_as_ref_bound(&self, receiver: &Expr) -> bool {
+        if self.prog.user_traits.contains("AsRef") {
+            return false;
+        }
+        let Some(Ty::Param(index)) = self.gen_ty(receiver, 0).map(Self::strip_refs_ty) else { return false };
+        let Some(root) = self.gen_root else { return false };
+        let generics = &self.prog.sigs[root as usize].generics;
+        let Some((_, bounds)) = generics.get(index as usize) else { return false };
+        let mut targets = bounds.iter().filter_map(|bound| {
+            let name = bound.split_once('<')?.0.trim().trim_start_matches("::");
+            if !matches!(name, "AsRef" | "std::convert::AsRef" | "core::convert::AsRef") {
+                return None;
+            }
+            crate::ast_summary::bound_args(bound).map(|(_, arguments)| arguments)
+        });
+        let is_path = |arguments: Vec<crate::types::TySyn>| {
+            matches!(arguments.as_slice(), [target @ crate::types::TySyn::Named(name)]
+                if !generics.iter().any(|(parameter, _)| parameter == name) && self.prog.std_path_type(target))
+        };
+        targets.next().is_some_and(is_path) && targets.all(is_path)
     }
 
     /// The written conversion bound determines the result before primitive method inference.
