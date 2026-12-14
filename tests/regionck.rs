@@ -14856,6 +14856,23 @@ fn f<T>(target: Slot, n: T) where Slot: Visit<T> { target.visit(n); }
             None,
             None,
         ),
+        (
+            "trait Stream { type Item; }
+trait FusedStream: Stream { fn is_terminated(&self) -> bool; }
+struct Inner<St, U> { stream: St, next: Option<U> }
+impl<St: Stream> Stream for Inner<St, St::Item> { type Item = u8; }
+impl<St: FusedStream> FusedStream for Inner<St, St::Item> {
+    fn is_terminated(&self) -> bool { self.next.is_none() && self.stream.is_terminated() }
+}
+struct Outer<St: Stream> { inner: Inner<St, St::Item> }
+impl<St: Stream> Stream for Outer<St> { type Item = u8; }
+impl<St: Stream> FusedStream for Outer<St> where Inner<St, St::Item>: FusedStream {
+    fn is_terminated(&self) -> bool { self.inner.is_terminated() }
+}
+",
+            None,
+            None,
+        ),
     ]);
 }
 

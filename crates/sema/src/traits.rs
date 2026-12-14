@@ -352,7 +352,8 @@ fn region_free_impl_pattern(p: &Program, ty: Ty, depth: u8) -> bool {
     }
     let check = |ty| region_free_impl_pattern(p, ty, depth + 1);
     match ty {
-        Ty::Ref(..) | Ty::Dyn(_) | Ty::Assoc(_) => false,
+        Ty::Ref(..) | Ty::Dyn(_) => false,
+        Ty::Assoc(assoc) => !assoc.name.contains(crate::ast_types::GAT_PREFIX) && check(assoc.base),
         Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) | Ty::Ptr(_, inner) => check(*inner),
         Ty::Fn(sig) => sig.params.iter().copied().all(check) && check(sig.ret),
         Ty::Struct(id) => p.adt_regions.get(&p.base_of(id)).is_none_or(|r| r.lts.is_empty())
