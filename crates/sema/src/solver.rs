@@ -507,9 +507,9 @@ impl<'p> Solver<'p> {
         }
     }
 
-    /// A trait-object assignment can update the destination through coercion.
-    /// The concrete reference still has the same type at its other uses.
-    pub(crate) fn unify_assigned(&mut self, target: u32, source: u32) {
+    /// Constrain an expression with a known coercion target. The concrete
+    /// reference retains its type at other uses when it unsizes to an object.
+    pub(crate) fn unify_coerced(&mut self, target: u32, source: u32) {
         let destination = self.find(target);
         let value = self.find(source);
         if let (Some(Shape::Ref(_, to)), Some(Shape::Ref(_, from))) =
@@ -2507,7 +2507,7 @@ impl<'p> Solver<'p> {
                 }
                 for (a, p) in args.into_iter().zip(params) {
                     let k = self.known_g(p, &mut pv);
-                    self.unify(a, k);
+                    self.unify_coerced(k, a);
                 }
                 let prog = self.prog;
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
