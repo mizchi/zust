@@ -14476,6 +14476,7 @@ fn part152_missing_generics_in_bounds() {
         ("fn f() -> impl Iterator<Item = u8> // not a Vec, nor an Option)\n{ std::iter::empty() }\n", None, None),
         ("fn f() -> impl Iterator<Item = u8> /* Vec, */ { std::iter::empty() }\n", None, None),
         ("fn f<T>() -> impl Iterator<Item = u8>\nwhere\n    T: Copy, // Vec, Option\n{ std::iter::empty() }\n", None, None),
+        ("struct S<T>(T);\nfn f() -> impl Iterator<Item = u8>\n    /* outer /* inner */ S, */\n{ std::iter::empty::<u8>() }\n", None, None),
     ]);
 }
 
@@ -14496,6 +14497,7 @@ fn part152_defaulted_parameters_in_value_paths() {
         ("struct S<T, U = T>(T, U);\nfn t() { let _ = S::<u8>(1, 2u16); }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
         ("struct S<T, U>(T, U);\nfn t() { let _ = S::<u8>(1, 2); }\n", Some((2, "struct takes 2 generic arguments but 1 generic argument was supplied")), Some((2, "struct takes 2 generic arguments but 1 generic argument was supplied"))),
         ("struct W<T>(T);\nfn t() { let _ = W::<u8, u8>(1); }\n", Some((2, "struct takes 1 generic argument but 2 generic arguments were supplied")), Some((2, "struct takes 1 generic argument but 2 generic arguments were supplied"))),
+        ("struct S<'a, T = u8>(&'a T);\nfn t() { let x = 1u16; let _ = S::<'_>(&x); }\n", None, None),
     ]);
 }
 

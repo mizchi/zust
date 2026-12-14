@@ -18084,8 +18084,52 @@ fn bare_word(text: &str, n: &str, ends: &[char]) -> Option<usize> {
 
 /// Whether offset k of text is in a comment: after a `//` on its line, or after a `/*` that no `*/` closes before it
 fn in_comment(text: &str, k: usize) -> bool {
-    let line = &text[text[..k].rfind('\n').map_or(0, |p| p + 1)..k];
-    line.contains("//") || text[..k].rfind("/*").is_some_and(|open| !text[open + 2..k].contains("*/"))
+    let b = text.as_bytes();
+    let mut j = 0;
+    while j < k {
+        match (b[j], b.get(j + 1)) {
+            (b'/', Some(b'/')) => {
+                let end = text[j..].find('\n').map_or(text.len(), |e| j + e);
+                if k < end {
+                    return true;
+                }
+                j = end;
+            }
+            (b'/', Some(b'*')) => {
+                let end = block_comment_end(text, j);
+                if k < end {
+                    return true;
+                }
+                j = end;
+            }
+            _ => j += 1,
+        }
+    }
+    false
+}
+
+/// The offset past the block comment that opens at k (`/*`), nested ones in it too (`/* a /* b */ c */`), as the
+/// lexer reads it; the text's end when it is not closed
+fn block_comment_end(text: &str, k: usize) -> usize {
+    let b = text.as_bytes();
+    let (mut depth, mut j) = (0usize, k);
+    while j + 1 < b.len() {
+        match (b[j], b[j + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                j += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                j += 2;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    text.len()
 }
 
 /// The first type a bound's arguments name (`AsRef<Path>`'s `Path`, `Into<Vec<Nope>>`'s `Nope`) that nothing declares:
@@ -18183,7 +18227,7 @@ fn bare_generic_type(
             continue;
         }
         if tb[k] == b'/' && tb.get(k + 1) == Some(&b'*') {
-            k = t[k + 2..].find("*/").map_or(tb.len(), |e| k + 2 + e + 2);
+            k = block_comment_end(t, k);
             continue;
         }
         if !(tb[k].is_ascii_uppercase() && !id(tb[k - 1])) {
@@ -18201,6 +18245,8 @@ fn bare_generic_type(
             || sg.generics.iter().any(|(p, _)| p == n)
             || owner.is_some_and(|o| o.impl_generics.iter().chain(&o.trait_generics).any(|(p, _)| p == n))
             || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || prog.user_traits.contains(n) || prog.use_names.contains(n)
+            // (a constant of that name, in a value: `[u8; (N, 0).0]` with `const N: usize` beside `struct N<T>`)
+            || prog.const_index.contains_key(n)
             || imported(n)
         {
             continue;
