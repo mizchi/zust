@@ -8,7 +8,7 @@ Correctness is checked by also building the same program with rustc and comparin
 (`tests/compare.sh` for `examples/*.rs`, `tests/probe.sh` for `tests/probe/*.rs`). For no_std programs, the rustc side is built with libcore only
 (`-C panic=abort`).
 
-**Important premise**: there is no borrow checking, mutability checking, move checking, or match exhaustiveness checking (see "Type inference and checking" below). It is a tool
+**Important premise**: borrows, moves, mutability and match exhaustiveness are checked, but only in part (see "Type inference and checking" below). It is a tool
 for building programs that already pass rustc quickly, not a replacement for rustc in checking correctness.
 
 ## Language
@@ -289,7 +289,7 @@ The prelude attaches only the items reachable from identifiers in the user's cod
 - Type inference is done by per-function unification (`crates/sema/src/ast_infer.rs`).
   - It also unifies the shapes of references, pointers, arrays, slices, and generic ADTs.
   - It also records the types of literals, constructions and calls, and codegen uses them when the expected type is unknown (the `1` in `Pair { a: 1 }.swap()` is decided as `i64` from a later use).
-- There is no borrow checking, mutability checking, move checking, or match exhaustiveness checking.
+- Borrows, moves, mutability and match exhaustiveness are checked (conflicting loans, use after move, assignment to an immutable binding, a `&mut` of a binding without `mut`, a non-exhaustive `match`, a borrow that outlives its value), but not all that rustc checks: the compile-fail tests zustc accepts are in SUPPORT.md. Codegen still takes a program that passes rustc:
   - Structs are always copied, on the premise that the meaning does not change for programs that pass rustc.
   - If no match arm matches, it traps.
   - Overflow is checked the same as a rustc debug build (with `-O` it wraps; see "Overflow checks" above).

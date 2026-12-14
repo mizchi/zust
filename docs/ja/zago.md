@@ -419,5 +419,5 @@ zago test --lib parse -- --include-ignored
   中でだけその名前のライブラリになる: ワークスペースのファイルの `extern=`。rustc の `--extern common=..` と同じ。)
 - **ほかのソース:** git の依存、ほかのレジストリ、ソースの置き換え。
 - **`[patch]`、自前のリゾルバ、ダウンロード、`doc` はない。** パッケージには `Cargo.lock` が要り (`cargo
-  generate-lockfile`)、zago は `[patch]` を読まない。`[patch]` でパスに置き換えたパッケージは、グラフのどこかにその
-  ディレクトリへのパス依存があればそれで見つかり、なければエラーになる ("no directory for the path package")。
+  generate-lockfile`)、zago は `[patch]` を読まない。`[patch]` でパスに置き換えたパッケージは、そのディレクトリへの
+  パス依存を先に読んでいた場合にだけ見つかり、それ以外はエラーになる ("no directory for the path package")。

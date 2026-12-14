@@ -443,6 +443,5 @@ zago test --lib parse -- --include-ignored
   the library under that name in its dependent only: `extern=` in the workspace file, as rustc's `--extern common=..`.)
 - **Other sources:** git dependencies, other registries, source replacement.
 - **No `[patch]`, no resolver of its own, no downloads, no `doc`.** A package needs a `Cargo.lock` (`cargo
-  generate-lockfile`). zago does not read `[patch]`: a package that it replaces with a path is found only through a
-  path dependency on that directory elsewhere in the graph, and is otherwise an error ("no directory for the path
-  package").
+  generate-lockfile`). zago does not read `[patch]`: a package that it replaces with a path is found only when a path
+  dependency on that directory was read first, and is otherwise an error ("no directory for the path package").
