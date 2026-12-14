@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797249454388,
+  "lastUpdate": 1797249462670,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -498755,6 +498755,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/bf1357d30378f049db9274a363553fd5c2a9bb9d"
         },
         "date": 1797246999497,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "69f70e2efb4bcf826ed631b5acdb3867ffef2cc7",
+          "message": "Distinguish written text targets in AsRef implementations (#2036)",
+          "timestamp": "2026-12-14T20:42:33+09:00",
+          "tree_id": "bac7c8f63f4cf71aaa4a79d72da6584d3ae1fb12",
+          "url": "https://github.com/mizchi/zust/commit/69f70e2efb4bcf826ed631b5acdb3867ffef2cc7"
+        },
+        "date": 1797249461764,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
