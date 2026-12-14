@@ -11027,6 +11027,23 @@ impl Cx<'_> {
                 return err(span, format!("method takes 0 generic arguments but {n} generic {a} {was} supplied (E0107)"));
             }
         }
+        // (and through a path: a free fn of the program's with another number of type and const arguments than its
+        // own parameters, not counting an `impl Trait` argument's (`two::<String>(100)` of `fn two<A, B>(_: B)`), and an
+        // associated function or method of the program's with no generic parameters (`S::f::<i64>()`))
+        if let (Some(tf), None, true) = (turbofish, recv, self.user_code) {
+            let ntf = tf.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).count();
+            let free = sig0.impl_of.is_none() && sig0.self_ty.is_none() && sig0.trait_of.is_none();
+            let n = sig0.generics.iter().filter(|g| !hidden_param(&g.0)).count();
+            if ntf > 0 && (free && ntf != n || !free && sig0.generics.is_empty())
+                && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
+            {
+                let w = |k: usize| if k == 1 { "argument" } else { "arguments" };
+                // (rustc's word for one with a `self` parameter, called by its path too: "method")
+                let what = if free { "function" } else if sig0.has_self { "method" } else { "associated function" };
+                let n = if free { n } else { 0 };
+                return err(span, format!("{what} takes {n} generic {} but {ntf} generic {} supplied (E0107)", w(n), if ntf == 1 { "argument was" } else { "arguments were" }));
+            }
+        }
         // (a callee that requires 'static (`fn f<T: 'static>`, `&'static T`): checked from its arguments on
         // (`f(&g())`: the temporary))
         // (or whose bounds are of traits an impl of which has regions to relate: the trait obligations they make)

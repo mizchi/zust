@@ -2063,6 +2063,7 @@ check-pass	const-generics/infer_arr_len_from_pat.rs
 check-pass	const-generics/integer-literal-generic-arg-in-where-clause.rs
 compile-fail	const-generics/invalid-attributes-on-const-params-78957.rs
 compile-fail	const-generics/invalid-const-arg-for-type-param.rs
+compile-fail	const-generics/invalid-constant-in-args.rs
 compile-fail	const-generics/invalid-path-in-const.rs
 compile-fail	const-generics/invalid-rustc_legacy_const_generics-issue-123077.rs
 compile-fail	const-generics/issues/index_array_bad_type.rs
@@ -4224,6 +4225,7 @@ compile-fail	impl-trait/issues/issue-86642.rs
 compile-fail	impl-trait/issues/issue-87295.rs
 compile-fail	impl-trait/issues/issue-88236-2.rs
 compile-fail	impl-trait/issues/issue-88236.rs
+compile-fail	impl-trait/issues/issue-92305.rs
 check-pass	impl-trait/issues/issue-93788.rs
 compile-fail	impl-trait/issues/issue-99073-2.rs
 compile-fail	impl-trait/issues/issue-99073.rs
@@ -5609,6 +5611,7 @@ check-pass	macros/pub-method-inside-macro.rs
 compile-fail	macros/recovery-allowed.rs
 check-pass	macros/recovery-forbidden.rs
 compile-fail	macros/remove-repetition-issue-139480.rs
+compile-fail	macros/repeated-macro-expansion-error.rs
 compile-fail	macros/repetition-matches-empty-token-tree.rs
 check-pass	macros/semi-after-macro-ty.rs
 compile-fail	macros/span-covering-argument-1.rs
@@ -9009,6 +9012,7 @@ compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
 compile-fail	suggestions/missing-lt-for-hrtb.rs
 compile-fail	suggestions/missing-semicolon.rs
 compile-fail	suggestions/missing-trait-item.rs
+compile-fail	suggestions/missing-type-param-used-in-param.rs
 compile-fail	suggestions/move-generic-to-trait-in-method-with-params.rs
 compile-fail	suggestions/multibyte-escapes.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_continuous_arities.rs
@@ -9374,6 +9378,7 @@ check-pass	traits/copy-requires-self-wf.rs
 run-pass	traits/copy-trait-implicit-copy.rs
 run-pass	traits/core-marker-name-shadowing-issue-2284.rs
 compile-fail	traits/cross-fn-cache-hole.rs
+compile-fail	traits/cycle-cache-err-150907.rs
 check-pass	traits/cycle-generic-bound.rs
 compile-fail	traits/cycle-guaranteed-unsized-self-type-116914.rs
 run-pass	traits/cycle-type-trait.rs
@@ -10081,6 +10086,7 @@ compile-fail	typeck/while-loop-block-cond.rs
 compile-fail	typeck/while-type-error.rs
 compile-fail	typeck/wrong-ret-type.rs
 compile-fail	ufcs/ufcs-explicit-self-bad.rs
+compile-fail	ufcs/ufcs-qpath-missing-params.rs
 compile-fail	ufcs/ufcs-qpath-self-mismatch.rs
 run-pass	ufcs/ufcs-trait-object-format.rs
 run-pass	unboxed-closures/issue-18652.rs

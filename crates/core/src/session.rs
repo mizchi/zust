@@ -14292,6 +14292,15 @@ fn name_line(e: &str, src: &str, items: &[SrcItem]) -> String {
         let col = at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
         return format!("{}:{col}: {m}", src[..at].matches('\n').count() + 1);
     }
+    // (a generic type written with no arguments: at the line where the item writes it alone, a field's `x: Arc,`
+    // (traits/cycle-cache-err-150907))
+    if let Some(n) = rest.strip_prefix("missing generics for `").and_then(|r| r.strip_suffix('`'))
+        && let Some(it) = items.iter().find(|it| it.line == line)
+        && let Some(text) = src.get(it.start..it.end.min(src.len()))
+        && let Some(at) = bare_word(text, n, &['>', ',', ')', ';', '}', '=', '{'])
+    {
+        return format!("{}:1: {rest}", it.line + text[..at].matches('\n').count());
+    }
     let name = ["cannot find type `", "cannot find trait `", "cannot find value `", "cannot find struct `", "the name `", "enum discriminant overflowed (E0370): `", "trait objects without an explicit `dyn` are deprecated: `dyn "]
         .iter()
         .find_map(|p| rest.strip_prefix(p))
@@ -17918,6 +17927,10 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             .filter_map(|bound| match bound { Bound::Trait(false, path) => check_path(path), _ => None })
             .find_map(|(off, name, problem)| diagnostic(item, off, &name, problem))
     });
+    let bound_owner = |ii: u32| match items.get(ii as usize).map(|it| it.kind) {
+        Some(crate::lexer::ItemKind::ImplMember(h) | crate::lexer::ItemKind::TraitMember(h)) => sums.get(h as usize),
+        _ => None,
+    };
     for (i, sg) in prog.sigs.iter().enumerate() {
         let Some(ii) = prog.item_of[i].filter(|&ii| (ii as usize) < user) else { continue };
         let item = &items[ii as usize];
@@ -17947,6 +17960,18 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
                     let (line, col) = item_pos(src, src0, marks, item, at);
                     if first_error.as_ref().is_none_or(|first| item.start + at < first.0) {
                         first_error = Some((item.start + at, format!("{line}:{col}: cannot find type `{n}` in this scope (E0412)")));
+                    }
+                }
+                // (a generic type of a binding's value with no arguments, `T: Iterator<Item = Vec>`)
+                if b.len() > name.len()
+                    && let Some((k, kind)) = bare_generic_type(prog, b, sg, bound_owner(ii), user, src0, &imported)
+                    && let n = &b[k..k + b[k..].find(|c: char| !(c == '_' || c.is_alphanumeric())).unwrap_or(b.len() - k)]
+                    && let Some(at) = bare_word(raw, n, &['>', ',', ')'])
+                {
+                    let marks = hoist_marks.get_or_init(|| crate::prep::hoist_marks(src));
+                    let (line, col) = item_pos(src, src0, marks, item, at);
+                    if first_error.as_ref().is_none_or(|first| item.start + at < first.0) {
+                        first_error = Some((item.start + at, format!("{line}:{col}: missing generics for {kind} `{n}` (E0107)")));
                     }
                 }
                 continue;
@@ -17995,11 +18020,116 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
                 first_error = Some(error);
             }
         }
+        // (and an `impl Trait` result's, `-> impl Iterator<Item = Vec>` (impl-trait/issues/issue-92305))
+        if prog.opaque.binary_search(&(i as u32)).is_ok()
+            && let Some((at, end)) = result_impl_at(raw)
+            && let Some((k, kind)) = bare_generic_type(prog, &raw[at..end], sg, bound_owner(ii), user, src0, &imported)
+            && first_error.as_ref().is_none_or(|first| item.start + at + k < first.0)
+        {
+            let n = &raw[at + k..];
+            let n = &n[..n.find(|c: char| !(c == '_' || c.is_alphanumeric())).unwrap_or(n.len())];
+            let marks = hoist_marks.get_or_init(|| crate::prep::hoist_marks(src));
+            let (line, col) = item_pos(src, src0, marks, item, at + k);
+            first_error = Some((item.start + at + k, format!("{line}:{col}: missing generics for {kind} `{n}` (E0107)")));
+        }
         if let Some((off, message)) = first_error {
             return Some(header_error.filter(|(header_off, _)| *header_off < off).map_or(message, |(_, header)| header));
         }
     }
     header_error.map(|(_, message)| message)
+}
+
+/// The offsets in a fn item's text of the `impl` of its result (`-> impl Iterator<..>`, past the first `->` outside
+/// brackets) and of the body's start (or the text's end)
+fn result_impl_at(raw: &str) -> Option<(usize, usize)> {
+    let end = fn_body_start(raw).unwrap_or(raw.len());
+    let b = raw.as_bytes();
+    let mut d = 0i32;
+    let mut i = 0;
+    let arrow = loop {
+        match *b.get(i)? {
+            b'-' if b.get(i + 1) == Some(&b'>') => {
+                if d == 0 {
+                    break i + 2;
+                }
+                i += 1;
+            }
+            b'<' | b'(' | b'[' => d += 1,
+            b'>' | b')' | b']' => d -= 1,
+            _ => {}
+        }
+        i += 1;
+        if i >= end {
+            return None;
+        }
+    };
+    let ret = &raw[arrow..end];
+    let t = ret.trim_start();
+    t.starts_with("impl").then(|| (arrow + (ret.len() - t.len()), end))
+}
+
+/// The offset of the first n in text as a whole word (whole_word) where a type goes alone: before one of ends, not in
+/// a comment (`// a Vec, ..`)
+fn bare_word(text: &str, n: &str, ends: &[char]) -> Option<usize> {
+    let mut from = 0;
+    while let Some(k) = text.get(from..).and_then(|t| whole_word(t, n)) {
+        let at = from + k;
+        if text[at + n.len()..].trim_start().starts_with(ends) && !text[at + n.len()..].trim_start().starts_with("==") && !in_comment(text, at) {
+            return Some(at);
+        }
+        from = at + n.len();
+    }
+    None
+}
+
+/// Whether offset k of text is in a comment: after a `//` on its line, or after a `/*` that no `*/` closes before it
+fn in_comment(text: &str, k: usize) -> bool {
+    let b = text.as_bytes();
+    let mut j = 0;
+    while j < k {
+        match (b[j], b.get(j + 1)) {
+            (b'/', Some(b'/')) => {
+                let end = text[j..].find('\n').map_or(text.len(), |e| j + e);
+                if k < end {
+                    return true;
+                }
+                j = end;
+            }
+            (b'/', Some(b'*')) => {
+                let end = block_comment_end(text, j);
+                if k < end {
+                    return true;
+                }
+                j = end;
+            }
+            _ => j += 1,
+        }
+    }
+    false
+}
+
+/// The offset past the block comment that opens at k (`/*`), nested ones in it too (`/* a /* b */ c */`), as the
+/// lexer reads it; the text's end when it is not closed
+fn block_comment_end(text: &str, k: usize) -> usize {
+    let b = text.as_bytes();
+    let (mut depth, mut j) = (0usize, k);
+    while j + 1 < b.len() {
+        match (b[j], b[j + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                j += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                j += 2;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    text.len()
 }
 
 /// The first type a bound's arguments name (`AsRef<Path>`'s `Path`, `Into<Vec<Nope>>`'s `Nope`) that nothing declares:
@@ -18066,6 +18196,79 @@ fn unknown_bound_argument<'b>(
         if !declared {
             return Some(n);
         }
+    }
+    None
+}
+
+/// E0107, rustc's "missing generics for struct `Vec`": the first name in t's arguments (a bound's, `Iterator<Item = Vec>`,
+/// or an `impl Trait` result's) of a generic struct or enum written with no arguments where a type goes. A capitalized
+/// name alone (not a path's segment, a lifetime, a trait after `dyn` / `impl` / `:` / `+`, a binding's name, a name
+/// with arguments or a path of its own) before `>`, `,` or `)`, of a type of the program's with a parameter without a
+/// default and one declaration in the source as written, or of std's prelude (`Vec`, `Option`, `Result`); not a
+/// parameter of the fn, its impl or its trait, an alias, a trait or a name a `use` writes. Its offset in t and the kind
+#[cold]
+#[inline(never)]
+fn bare_generic_type(
+    prog: &Program, t: &str, sg: &crate::program::FnSig, owner: Option<&Summary>, user_items: usize, src0: &str, imported: &impl Fn(&str) -> bool,
+) -> Option<(usize, &'static str)> {
+    // (past the first `<`, or a `Fn(..)` bound's `(`)
+    let open = t.find(['<', '('])?;
+    let tb = t.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
+    let mut k = open + 1;
+    while k < tb.len() {
+        if tb[k] == b'"' {
+            k = (k + 1..tb.len()).find(|&j| tb[j] == b'"' && tb[j - 1] != b'\\').map_or(tb.len(), |j| j + 1);
+            continue;
+        }
+        // (and a comment's text, `-> impl Iterator<Item = u8> // not a Vec,`)
+        if tb[k] == b'/' && tb.get(k + 1) == Some(&b'/') {
+            k = t[k..].find('\n').map_or(tb.len(), |e| k + e);
+            continue;
+        }
+        if tb[k] == b'/' && tb.get(k + 1) == Some(&b'*') {
+            k = block_comment_end(t, k);
+            continue;
+        }
+        if !(tb[k].is_ascii_uppercase() && !id(tb[k - 1])) {
+            k += 1;
+            continue;
+        }
+        let (at, e) = (k, (k..tb.len()).find(|&j| !id(tb[j])).unwrap_or(tb.len()));
+        k = e;
+        let n = &t[at..e];
+        let before = t[..at].trim_end();
+        let after = t[e..].trim_start();
+        if before.ends_with([':', '+', '\'']) || before.ends_with("dyn") || before.ends_with("impl")
+            || !(after.is_empty() || after.starts_with(['>', ',', ')']))
+            || n == "Self"
+            || sg.generics.iter().any(|(p, _)| p == n)
+            || owner.is_some_and(|o| o.impl_generics.iter().chain(&o.trait_generics).any(|(p, _)| p == n))
+            || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || prog.user_traits.contains(n) || prog.use_names.contains(n)
+            // (a constant of that name, in a value: `[u8; (N, 0).0]` with `const N: usize` beside `struct N<T>`)
+            || prog.const_index.contains_key(n)
+            || imported(n)
+        {
+            continue;
+        }
+        let Some(&sid) = prog.struct_index.get(n) else { continue };
+        let s = &prog.structs[sid as usize];
+        let own = prog.struct_item.get(sid as usize).is_some_and(|&it| (it as usize) < user_items);
+        if s.generics.is_empty() || s.base.is_some() || s.placeholder.is_some()
+            || !own && !matches!(n, "Vec" | "Option" | "Result")
+            || prog.struct_defaults.get(&sid).is_some_and(|ds| ds.iter().all(Option::is_some))
+        {
+            continue;
+        }
+        // (one declaration of the name: not two types of one name in two modules)
+        if own && ["struct ", "enum ", "union "].iter().map(|kw| src0.match_indices(kw).filter(|(i, _)| {
+            let r = &src0[i + kw.len()..];
+            r.starts_with(n) && r[n.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        }).count()).sum::<usize>() != 1
+        {
+            continue;
+        }
+        return Some((at, if s.is_enum { "enum" } else if prog.unions.contains(n) { "union" } else { "struct" }));
     }
     None
 }

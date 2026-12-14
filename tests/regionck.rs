@@ -14415,3 +14415,101 @@ fn part151_associated_types_as_values() {
         ("fn f<T: Default>() { let _ = T::Default; }\n", Some((1, "no associated function or constant named `Default` found for type parameter `T`")), Some((1, "no associated function or constant named `Default` found for type parameter `T`"))),
     ]);
 }
+
+#[test]
+fn part152_generic_argument_counts_of_fns() {
+    // (E0107 at a path call: a free fn of the program's given another number of type and const arguments than its own
+    // parameters, an `impl Trait` argument's not counted (`two::<String>(100)` of `fn two<A, B>(_: B)`,
+    // suggestions/missing-type-param-used-in-param.rs), and an associated fn of the program's with no generic
+    // parameters given some (`S::f::<i64>()`). Not `_`, a const argument, an early-bound lifetime or an impl's)
+    part118_cases(&[
+        ("fn two<A, B>(_: B) {}\nfn t() {\n    two::<String>(100);\n}\n", Some((3, "function takes 2 generic arguments but 1 generic argument was supplied")), Some((3, "function takes 2 generic arguments but 1 generic argument was supplied"))),
+        ("fn one<T>() {}\nfn t() { one::<u8, u8>(); }\n", Some((2, "function takes 1 generic argument but 2 generic arguments were supplied")), Some((2, "function takes 1 generic argument but 2 generic arguments were supplied"))),
+        ("fn h() {}\nfn t() { h::<u8>(); }\n", Some((2, "function takes 0 generic arguments but 1 generic argument was supplied")), Some((2, "function takes 0 generic arguments but 1 generic argument was supplied"))),
+        ("struct S;\nimpl S { fn f() {} }\nfn t() { S::f::<i64>(); }\n", Some((3, "associated function takes 0 generic arguments but 1 generic argument was supplied")), Some((3, "associated function takes 0 generic arguments but 1 generic argument was supplied"))),
+        ("fn f<T, const N: usize>() {}\nfn t() { f::<u8>(); }\n", Some((2, "function takes 2 generic arguments but 1 generic argument was supplied")), Some((2, "function takes 2 generic arguments but 1 generic argument was supplied"))),
+        ("struct S;\nimpl S { fn m(&self) {} }\nfn t() { S::m::<u8>(&S); }\n", Some((3, "method takes 0 generic arguments but 1 generic argument was supplied")), Some((3, "method takes 0 generic arguments but 1 generic argument was supplied"))),
+        ("fn f<'a, T, const N: usize>(_: &'a T) -> usize { N }\nfn g<T>(_: impl Sized) {}\nfn h() {}\nstruct S;\nimpl S { fn a() {} fn b<T>() {} }\nstruct W<T>(T);\nimpl<T> W<T> { fn c<U>() {} fn d() {} }\nfn two<A, B>(_: B) {}\nfn t() {\n    f::<u8, 3>(&1);\n    g::<u8>(1);\n    two::<String, _>(100);\n    S::b::<u8>();\n    W::<u8>::c::<u16>();\n    W::<u8>::d();\n    h::<>();\n    S::a();\n    fn inner<A>() {}\n    inner::<u8>();\n}\n", None, None),
+        ("fn f<'a, T: 'a>(x: &'a T) -> &'a T { x }\nfn t() { let _ = f::<'static, u8>(&1); }\n", None, None),
+        ("struct S;\nimpl S { fn m<T>(&self) {} }\nfn t() { S.m::<u8>(); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part152_type_argument_counts_in_lets() {
+    // (`let _: S<u8, u8>` of a `struct S<T>`, `Vec<u8, u8, u8>`, `let _: Option`: E0107 of the annotation, kept for a
+    // `let _`, and too many arguments are counted before they are read (`Cell<&str, 3>`,
+    // const-generics/invalid-constant-in-args.rs). Not std's iterator adapters' extra parameters or a defaulted one)
+    part118_cases(&[
+        ("struct S<T>(T);\nfn t() { let _: S<u8, u8> = S(1); }\n", Some((2, "takes")), Some((2, "takes"))),
+        ("fn t() { let _: Vec<u8, u8, u8> = Vec::new(); }\n", Some((1, "takes")), Some((1, "takes"))),
+        ("use std::cell::Cell;\nfn t() { let _: Cell<&str, u8> = Cell::new(\"\"); }\n", Some((2, "takes")), Some((2, "takes"))),
+        ("fn t() { let _: Option = None::<u8>; }\n", Some((1, "missing generics for")), Some((1, "missing generics for"))),
+        ("fn t() { let x: Option = None::<u8>; let _ = x; }\n", Some((1, "missing generics for")), Some((1, "missing generics for"))),
+        ("use std::cell::Cell;\nfn t() { let x: Cell<&str, 3> = Cell::new(\"\"); let _ = x; }\n", Some((2, "takes")), Some((2, "takes"))),
+        ("use std::collections::HashMap;\nfn t() { let _: HashMap<u8, u8> = HashMap::new(); let _: Vec<_> = vec![1]; let _: Result<u8, ()> = Ok(1); let _: std::io::Result<()> = Ok(()); let _: Box<dyn Fn()> = Box::new(|| ()); let _: std::borrow::Cow<str> = \"a\".into(); let _: String = String::new(); }\n", None, None),
+        ("struct D<T = u8>(T);\nfn t() { let _: D = D(1); let _: D<u16> = D(1); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part152_missing_generics_in_bounds() {
+    // (a generic struct or enum named with no arguments as a bound's associated type value, `impl Iterator<Item = Vec>`
+    // (impl-trait/issues/issue-92305.rs), in a parameter's bounds, a where clause, an `impl Trait` argument or result,
+    // or a `Fn` bound's arguments: E0107 "missing generics for struct `Vec`". Not a parameter, an alias, a type with
+    // every parameter defaulted, a name a `use` writes, one with arguments or a comment's text)
+    part118_cases(&[
+        ("fn f(_: impl Iterator<Item = Vec>) {}\n", Some((1, "missing generics for struct `Vec`")), Some((1, "missing generics for struct `Vec`"))),
+        ("fn f<T: Iterator<Item = Vec>>() {}\n", Some((1, "missing generics for struct `Vec`")), Some((1, "missing generics for struct `Vec`"))),
+        ("fn f<T>() where T: Iterator<Item = Vec> {}\n", Some((1, "missing generics for struct `Vec`")), Some((1, "missing generics for struct `Vec`"))),
+        ("struct S<T>(T);\nfn f() -> impl Iterator<Item = S> { std::iter::empty() }\n", Some((2, "missing generics for struct `S`")), Some((2, "missing generics for struct `S`"))),
+        ("fn f<T>(data: &[T]) -> impl Iterator<Item = Vec> {\n    let _ = data;\n    std::iter::empty()\n}\n", Some((1, "missing generics for struct `Vec`")), Some((1, "missing generics for struct `Vec`"))),
+        ("trait Tr { fn f(_: impl Iterator<Item = Option>); }\n", Some((1, "missing generics for enum `Option`")), Some((1, "missing generics for enum `Option`"))),
+        ("struct W;\nimpl W { fn g() -> impl Iterator<Item = Result> { std::iter::empty() } }\n", Some((2, "missing generics for enum `Result`")), Some((2, "missing generics for enum `Result`"))),
+        ("enum E<T> { A(T) }\nfn f<T>(_: T) where T: Iterator<Item = E> {}\n", Some((2, "missing generics for enum `E`")), Some((2, "missing generics for enum `E`"))),
+        ("struct P<T, U = u8>(T, U);\nfn f(v: Vec<u8>, _: impl IntoIterator<Item = P>) { let _ = v; }\n", Some((2, "missing generics for struct `P`")), Some((2, "missing generics for struct `P`"))),
+        ("fn f<T: Into<Option>>(_: T) {}\n", Some((1, "missing generics for enum `Option`")), Some((1, "missing generics for enum `Option`"))),
+        ("struct S<const N: usize>;\nfn f() -> impl Iterator<Item = S> { std::iter::empty() }\n", Some((2, "missing generics for struct `S`")), Some((2, "missing generics for struct `S`"))),
+        ("fn f<T: Fn(Vec<u8>) -> u8, U: Iterator<Item = (u8, Vec)>>() {}\n", Some((1, "missing generics for struct `Vec`")), Some((1, "missing generics for struct `Vec`"))),
+        ("fn f(\n    a: u8,\n    b: impl Iterator<Item = Vec>,\n) { let _ = (a, b); }\n", Some((3, "missing generics for struct `Vec`")), Some((3, "missing generics for struct `Vec`"))),
+        ("#![allow(dead_code)]\nuse std::fmt::Result;\nstruct D<T = u8>(T);\nstruct S<T>(T);\ntype A = S<u8>;\nstruct Wrap<'a>(&'a str);\nstruct W<V>(V);\ntrait Tr<V> { fn f(_: impl Iterator<Item = V>); fn g() -> impl Iterator<Item = V>; }\nimpl<V> W<V> {\n    fn f(_: impl Iterator<Item = V>) {}\n    fn g(self) -> impl Iterator<Item = V> { std::iter::once(self.0) }\n    fn h() -> impl Iterator<Item = Self> { std::iter::empty() }\n}\nfn a<T: Iterator<Item = D>>() {}\nfn b(_: impl Iterator<Item = A>) {}\nfn c<V>(_: impl Iterator<Item = V>) {}\nfn d() -> impl Iterator<Item = Vec<u8>> { std::iter::empty() }\nfn e() -> impl Fn(Vec<u8>) -> Option<u8> { |_| None }\nfn f() -> impl Iterator<Item = (S<u8>, Vec<u8>)> { std::iter::empty() }\nfn g<T>() -> impl Into<Vec<T>> { Vec::new() }\nfn h<'a>(x: &'a str) -> impl Iterator<Item = Wrap<'a>> + 'a { std::iter::once(Wrap(x)) }\nfn i() -> impl Fn() -> Result { || Ok(()) }\nfn j() -> impl Iterator<Item = D> { std::iter::empty() }\nfn k<T>() -> impl Iterator<Item = T> where T: Into<Option<u8>> { std::iter::empty() }\nfn l<const N: usize>() -> impl Iterator<Item = [u8; N]> { std::iter::empty() }\nfn m(x: S<u8>) -> impl Iterator<Item = A> { std::iter::once(x) }\nfn n<X: PartialEq<Option<u8>>>(_: X) {}\nfn o() -> impl Iterator<Item = &'static str> { std::iter::empty() }\nmod q { pub struct S<T>(pub T); pub fn r() -> impl Iterator<Item = S<u8>> { std::iter::empty() } }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> // not a Vec, nor an Option)\n{ std::iter::empty() }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> /* Vec, */ { std::iter::empty() }\n", None, None),
+        ("fn f<T>() -> impl Iterator<Item = u8>\nwhere\n    T: Copy, // Vec, Option\n{ std::iter::empty() }\n", None, None),
+        ("struct S<T>(T);\nfn f() -> impl Iterator<Item = u8>\n    /* outer /* inner */ S, */\n{ std::iter::empty::<u8>() }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part152_defaulted_parameters_in_value_paths() {
+    // (`S::<u8>(1, 2)` and `S::<u8> { a: 1, b: 2 }` of a `struct S<T, U = u8>`: the parameters a turbofish leaves out
+    // take their defaults, as in rustc (`2u16` is then a mismatch), in a constructor call, a struct literal, a pattern
+    // and an enum's path. A parameter without a default left out, or one argument too many, is E0107)
+    part118_cases(&[
+        ("struct S<T, U = u8>(T, U);\nfn t() { let _ = S::<u8>(1, 2); }\n", None, None),
+        ("struct S<T, U = u8>(T, U);\nfn t() { let _ = S::<u8>(1, 2u16); }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("struct S<T, U = u8>(T, U);\nfn t() { let _ = S::<_>(1, 2u16); }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("struct S<T, U = u8> { a: T, b: U }\nfn t() { let _ = S::<u8> { a: 1, b: 2 }; }\n", None, None),
+        ("struct S<T, U = u8> { a: T, b: U }\nfn t() { let _ = S::<u8> { a: 1, b: 2u16 }; }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("struct S<T, U = u8>(T, U);\nfn t() -> S<u8> { S::<u8>(1, 2) }\n", None, None),
+        ("struct S<T, U = u8>(T, U);\nfn t() { let S::<u8>(a, b) = S(1, 2); let _ = (a, b); }\n", None, None),
+        ("enum E<T, U = u8> { A(T, U) }\nfn t() { let _ = E::<u8>::A(1, 2); }\n", None, None),
+        ("struct S<T, U = T>(T, U);\nfn t() { let _ = S::<u8>(1, 2u16); }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("struct S<T, U>(T, U);\nfn t() { let _ = S::<u8>(1, 2); }\n", Some((2, "struct takes 2 generic arguments but 1 generic argument was supplied")), Some((2, "struct takes 2 generic arguments but 1 generic argument was supplied"))),
+        ("struct W<T>(T);\nfn t() { let _ = W::<u8, u8>(1); }\n", Some((2, "struct takes 1 generic argument but 2 generic arguments were supplied")), Some((2, "struct takes 1 generic argument but 2 generic arguments were supplied"))),
+        ("struct S<'a, T = u8>(&'a T);\nfn t() { let x = 1u16; let _ = S::<'_>(&x); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part152_missing_generics_lines() {
+    // (a type written with no arguments in a field, a variant, a parameter or a result, "missing generics for `Arc`":
+    // at the line where the item writes it alone, not the item's first (traits/cycle-cache-err-150907.rs))
+    part118_cases(&[
+        ("use std::sync::Arc;\nstruct S {\n    a: Arc<u8>,\n    b: Vec<u8>,\n    c: Arc,\n}\n", Some((5, "missing generics for")), Some((5, "missing generics for"))),
+        ("enum E {\n    A(Vec<u8>),\n    B(Vec),\n}\n", Some((3, "missing generics for")), Some((3, "missing generics for"))),
+        ("fn f(\n    a: Vec<u8>,\n    b: Option,\n) { let _ = (a, b); }\n", Some((3, "missing generics for")), Some((3, "missing generics for"))),
+        ("struct W<T>(T);\nfn f(a: Vec<u8>)\n    -> W\n{\n    let _ = a;\n    loop {}\n}\n", Some((3, "missing generics for")), Some((3, "missing generics for"))),
+        ("struct W<T>(T);\nimpl W<u8> {\n    fn f(&self) -> u8 { 0 }\n    fn g(&self, x: Vec<u8>,\n         y: W) { let _ = (x, y); }\n}\n", Some((5, "missing generics for")), Some((5, "missing generics for"))),
+    ]);
+}

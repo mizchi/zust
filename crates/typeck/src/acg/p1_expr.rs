@@ -494,10 +494,21 @@ impl Cx<'_> {
                 _ => continue,
             });
         }
-        let n = self.prog.structs[self.prog.base_of(sid) as usize].generics.len();
+        let base = self.prog.base_of(sid);
+        let n = self.prog.structs[base as usize].generics.len();
         // `Wrapper::<'a> { item }` specifies a lifetime and leaves the types and consts to inference.
         if ts.is_empty() && args.iter().all(|a| matches!(a, GArg::Lifetime(_))) {
             return Ok(vec![None; n]);
+        }
+        // (`S::<u8>(1, 2)` of a `struct S<T, U = u8>`: the parameters left out take their defaults, as in rustc; after a
+        // `_`, inferred)
+        if ts.len() < n && self.prog.struct_defaults.get(&base).is_some_and(|ds| ds.len() == n && ds[ts.len()..].iter().all(Option::is_some)) {
+            let mut vals: Vec<Ty> = ts.iter().map_while(|t| *t).collect();
+            if vals.len() == ts.len() && self.prog.fill_struct_defaults(base, &mut vals) {
+                return Ok(vals.into_iter().map(Some).collect());
+            }
+            ts.resize(n, None);
+            return Ok(ts);
         }
         if ts.len() != n {
             let (ns, ks) = (if n == 1 { "" } else { "s" }, if ts.len() == 1 { " was" } else { "s were" });
