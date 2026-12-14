@@ -87,11 +87,37 @@ fn decimal_float_literal(source: &[u8], start: usize, end: usize) -> bool {
     }
 }
 
+/// The bytes an identifier starts with (letters, `_`, and every byte from 0x80 on) and goes on with (those and the
+/// digits), a bit for each byte value: one look instead of the range checks, which the tokenizer asks of every byte
+const IDENT_START: [u64; 4] = [0, 0x07ff_fffe_87ff_fffe, u64::MAX, u64::MAX];
+const IDENT_CONT: [u64; 4] = [0x03ff_0000_0000_0000, 0x07ff_fffe_87ff_fffe, u64::MAX, u64::MAX];
+
 fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_' || c >= 0x80
+    (IDENT_START[(c >> 6) as usize] >> (c & 63)) & 1 != 0
 }
 fn is_ident_cont(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+    (IDENT_CONT[(c >> 6) as usize] >> (c & 63)) & 1 != 0
+}
+
+/// The number of `\n` in b: eight bytes at a time
+pub fn count_newlines(b: &[u8]) -> usize {
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    let mut n = 0usize;
+    let mut i = 0;
+    while i + 8 <= b.len() {
+        let w = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) ^ NL;
+        // (a byte's high bit is set where the byte is not zero, that is, not a newline; no carry crosses bytes)
+        let nonzero = ((w & LOW7) + LOW7) | w;
+        n += (!nonzero & HIGH).count_ones() as usize;
+        i += 8;
+    }
+    while i < b.len() {
+        n += (b[i] == b'\n') as usize;
+        i += 1;
+    }
+    n
 }
 
 type Cur = Option<(usize, usize, Vec<(u32, u32)>)>;
@@ -853,6 +879,27 @@ fn string_lit(s: &[u8], mut i: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The byte tables and the word-at-a-time scans answer what the byte-by-byte definitions do
+    #[test]
+    fn byte_scans_match_their_definitions() {
+        for c in 0..=255u8 {
+            assert_eq!(is_ident_start(c), c.is_ascii_alphabetic() || c == b'_' || c >= 0x80, "{c}");
+            assert_eq!(is_ident_cont(c), c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80, "{c}");
+        }
+        let texts: Vec<Vec<u8>> = vec![
+            b"".to_vec(), b"\n".to_vec(), b"abc".to_vec(), b"a\nb\n\nc".to_vec(), vec![b'\n'; 37],
+            (0..300u32).map(|i| if i % 7 == 3 { b'\n' } else { (i % 251) as u8 }).collect(),
+            (0..64u32).map(|i| [0x0a, 0x8a, 0x0b, 0x09, 0xff, 0x00][(i % 6) as usize]).collect(),
+        ];
+        for t in &texts {
+            assert_eq!(count_newlines(t), t.iter().filter(|&&b| b == b'\n').count());
+            for i in 0..=t.len() {
+                let want = t[i..].iter().position(|&b| b == b'\n').map_or(t.len(), |p| i + p);
+                assert_eq!(newline_from(t, i), want);
+            }
+        }
+    }
 
     /// angle_scopes: the forward table answers what the backward scan of in_angle_scope answers, for every token of
     /// the repository's test programs and of brackets that do not match.
@@ -2571,14 +2618,7 @@ fn qualify_crate_std_aliases_with_spans(
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
     for (a, b, p) in reps {
         out.extend_from_slice(&s[last..a]);
-        while scanned < out.len() {
-            if out[scanned] == b'\n' {
-                line += 1;
-                line_start = scanned + 1;
-                cum = 0;
-            }
-            scanned += 1;
-        }
+        advance_lines(&out, &mut scanned, &mut line, &mut line_start, &mut cum);
         out.extend_from_slice(p);
         scanned = out.len();
         cum += p.len() as i32 - (b - a) as i32;
@@ -2940,14 +2980,7 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
     for (p, path) in at {
         out.extend_from_slice(&s[last..p]);
-        while scanned < out.len() {
-            if out[scanned] == b'\n' {
-                line += 1;
-                line_start = scanned + 1;
-                cum = 0;
-            }
-            scanned += 1;
-        }
+        advance_lines(&out, &mut scanned, &mut line, &mut line_start, &mut cum);
         out.extend_from_slice(path);
         scanned = out.len();
         cum += path.len() as i32;
@@ -3057,10 +3090,81 @@ fn join_raw_alias_tokens(s: &[u8], tokens: &mut Vec<(u8, usize, usize)>) -> LSet
     unraw
 }
 
+thread_local! {
+    /// The last large texts tokenized and their tokens (tokenize): the preparation's passes read the same text one
+    /// after another, each tokenizing it again when the one before changed nothing
+    static TOKENIZED: std::cell::RefCell<Vec<(Vec<u8>, Vec<(u8, usize, usize)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The smallest text whose tokens tokenize keeps, and how many it keeps
+const TOKENIZED_MIN: usize = 1 << 16;
+const TOKENIZED_KEEP: usize = 2;
+
+/// The tokens of s: (kind, start, end), kind 0 an identifier, 1 a one-byte symbol, 2 a literal
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
+    if s.len() < TOKENIZED_MIN {
+        return tokenize_text(s);
+    }
+    let hit = TOKENIZED.with(|m| {
+        let mut m = m.borrow_mut();
+        let i = m.iter().position(|e| e.0.as_slice() == s)?;
+        let e = m.remove(i);
+        let toks = e.1.clone();
+        m.push(e);
+        Some(toks)
+    });
+    if let Some(toks) = hit {
+        return toks;
+    }
+    let toks = tokenize_text(s);
+    TOKENIZED.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= TOKENIZED_KEEP {
+            m.remove(0);
+        }
+        m.push((s.to_vec(), toks.clone()));
+    });
+    toks
+}
+
+/// Moves a rewrite's line, line start and column shift over the newlines of out[*scanned..] (each newline: the next
+/// line, which starts after it, with no shift yet), and scanned to out's end: as reading it byte by byte does
+fn advance_lines(out: &[u8], scanned: &mut usize, line: &mut u32, line_start: &mut usize, cum: &mut i32) {
+    let tail = &out[*scanned..];
+    if let Some(last) = tail.iter().rposition(|&b| b == b'\n') {
+        *line += count_newlines(&tail[..=last]) as u32;
+        *line_start = *scanned + last + 1;
+        *cum = 0;
+    }
+    *scanned = out.len();
+}
+
+/// The first `\n` in s from i on, or s.len(): eight bytes at a time (a line comment's end)
+fn newline_from(s: &[u8], mut i: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    let n = s.len();
+    while i + 8 <= n {
+        let w = u64::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7]]) ^ NL;
+        // (a byte of w is zero where s has `\n`: the lowest such byte sets the lowest high bit)
+        let z = w.wrapping_sub(ONES) & !w & HIGH;
+        if z != 0 {
+            return i + (z.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < n && s[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+pub(crate) fn tokenize_text(s: &[u8]) -> Vec<(u8, usize, usize)> {
     let n = s.len();
     // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
-    let mut toks: Vec<(u8, usize, usize)> = vec![];
+    // (about a token for every four bytes of source: growing the vector one doubling at a time copied it again and again)
+    let mut toks: Vec<(u8, usize, usize)> = Vec::with_capacity(n / 4 + 8);
     let mut i = 0;
     while i < n {
         let c = s[i];
@@ -3070,9 +3174,7 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
             continue;
         }
         if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
-            while i < n && s[i] != b'\n' {
-                i += 1;
-            }
+            i = newline_from(s, i);
             continue;
         }
         if c == b'/' && i + 1 < n && s[i + 1] == b'*' {
@@ -9502,14 +9604,7 @@ fn rename_module_collisions_pass(
         if spans.is_some() {
             edits.push((st, en, t.len()));
         }
-        while scanned < out.len() {
-            if out[scanned] == b'\n' {
-                line += 1;
-                line_start = scanned + 1;
-                cum = 0;
-            }
-            scanned += 1;
-        }
+        advance_lines(&out, &mut scanned, &mut line, &mut line_start, &mut cum);
         let d = t.len() as i32 - (en - st) as i32;
         if d != 0 {
             cum += d;
@@ -9674,6 +9769,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         v
     };
     let mut bindings = None;
+    let mut name_paths: Option<LMap<&[u8], Vec<usize>>> = None;
     for &(k, e, sc, ref binds) in &uses {
         let (lo, hi) = sc.map_or((0, toks.len()), |(o, c)| (o + 1, c));
         // (the modules inside it do not see the name)
@@ -9737,7 +9833,22 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             }).get(alias.as_slice());
             // (the `use` is a module's own, not a function body's: `self::imp::..` in that module names it)
             let in_module = sc.is_none_or(|x| ranges.contains(&x));
-            for t in lo..hi {
+            // (only the tokens that are the name followed by `::`, in order: looking at every token of the scope for
+            // each name imported was most of the preparation of a program with many dependencies' modules)
+            let at = name_paths.get_or_insert_with(|| {
+                let mut by_name: LMap<&[u8], Vec<usize>> = LMap::default();
+                for t in 0..toks.len() {
+                    if is_id(t) && is_sym(t + 1, b':') && is_sym(t + 2, b':') {
+                        by_name.entry(tk(t)).or_default().push(t);
+                    }
+                }
+                by_name
+            }).get(alias.as_slice()).map_or(&[][..], |v| v.as_slice());
+            let first = at.partition_point(|&t| t < lo);
+            for &t in &at[first..] {
+                if t >= hi {
+                    break;
+                }
                 if (k..=e).contains(&t) || inner.iter().any(|&(o, c)| o <= t && t <= c) || in_tree[t] {
                     continue;
                 }

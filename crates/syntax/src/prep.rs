@@ -45,13 +45,7 @@ impl Prep {
 }
 
 fn count_nl(b: &[u8]) -> usize {
-    let mut n = 0;
-    for &c in b {
-        if c == b'\n' {
-            n += 1;
-        }
-    }
-    n
+    crate::lexer::count_newlines(b)
 }
 
 fn fnv(h: u64, b: &[u8]) -> u64 {

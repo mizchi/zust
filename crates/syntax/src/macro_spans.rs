@@ -290,9 +290,28 @@ impl MacroSpans {
     /// The text form kept with a crate's cached expansion (`<crate>.prep`), on one line: the next expansion's id, the
     /// root's origin, then each change as its offset and origin. from_text reads it back
     pub fn to_text(&self) -> String {
-        use std::fmt::Write;
+        // (numbers written by hand: a dependency's expansion has hundreds of thousands of changes)
+        let num = |out: &mut String, n: u64| {
+            let mut digits = [0u8; 20];
+            let (mut i, mut n) = (digits.len(), n);
+            loop {
+                i -= 1;
+                digits[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            for &d in &digits[i..] {
+                out.push(d as char);
+            }
+        };
         let context = |out: &mut String, c: Context| {
-            let _ = write!(out, "{}.{}.{}", c.edition, c.expansion, c.external as u8);
+            num(out, c.edition as u64);
+            out.push('.');
+            num(out, c.expansion as u64);
+            out.push('.');
+            out.push(if c.external { '1' } else { '0' });
         };
         let origin = |out: &mut String, o: TokenOrigin| {
             context(out, o.context);
@@ -301,63 +320,117 @@ impl MacroSpans {
                 context(out, m);
             }
         };
-        let mut out = format!("{} ", self.next_expansion);
+        let mut out = String::with_capacity(16 + 16 * (self.changes.len() + self.proc_locations.len() + self.occurrences.len()));
+        num(&mut out, self.next_expansion as u64);
+        out.push(' ');
         origin(&mut out, self.root);
         for &(at, o) in &self.changes {
-            let _ = write!(out, " {at}:");
+            out.push(' ');
+            num(&mut out, at as u64);
+            out.push(':');
             origin(&mut out, o);
         }
-        for &(at, line, col) in &self.proc_locations {
-            let _ = write!(out, " {at}:@{line}.{col}");
-        }
-        for &(at, line, col) in &self.occurrences {
-            let _ = write!(out, " {at}:${line}.{col}");
+        for (mark, locations) in [('@', &self.proc_locations), ('$', &self.occurrences)] {
+            for &(at, line, col) in locations {
+                out.push(' ');
+                num(&mut out, at as u64);
+                out.push(':');
+                out.push(mark);
+                num(&mut out, line as u64);
+                out.push('.');
+                num(&mut out, col as u64);
+            }
         }
         out
     }
 
     /// The spans to_text wrote, or None if the text is not such
     pub fn from_text(s: &str) -> Option<Self> {
-        let context = |t: &str| -> Option<Context> {
-            let mut p = t.split('.');
-            let c = Context { edition: p.next()?.parse().ok()?, expansion: p.next()?.parse().ok()?, external: match p.next()? {
-                "0" => false,
-                "1" => true,
+        // (read byte by byte: a dependency's expansion cache holds hundreds of thousands of changes, read in every
+        // build of its dependents. Each number is ASCII digits; each word ends at a space or the text's end)
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        let num = |i: &mut usize| -> Option<u64> {
+            let start = *i;
+            let mut v: u64 = 0;
+            while *i < b.len() && b[*i].is_ascii_digit() {
+                v = v.checked_mul(10)?.checked_add((b[*i] - b'0') as u64)?;
+                *i += 1;
+            }
+            (*i > start).then_some(v)
+        };
+        let byte = |i: &mut usize, c: u8| -> Option<()> {
+            if b.get(*i) == Some(&c) {
+                *i += 1;
+                Some(())
+            } else {
+                None
+            }
+        };
+        let context = |i: &mut usize| -> Option<Context> {
+            let edition = u16::try_from(num(i)?).ok()?;
+            byte(i, b'.')?;
+            let expansion = u32::try_from(num(i)?).ok()?;
+            byte(i, b'.')?;
+            let external = match b.get(*i) {
+                Some(b'0') => false,
+                Some(b'1') => true,
                 _ => return None,
-            } };
-            p.next().is_none().then_some(c)
+            };
+            *i += 1;
+            Some(Context { edition, expansion, external })
         };
-        let origin = |t: &str| -> Option<TokenOrigin> {
-            Some(match t.split_once('/') {
-                Some((c, m)) => TokenOrigin { context: context(c)?, metavariable: Some(context(m)?) },
-                None => context(t)?.into(),
-            })
+        let origin = |i: &mut usize| -> Option<TokenOrigin> {
+            let c = context(i)?;
+            if b.get(*i) == Some(&b'/') {
+                *i += 1;
+                Some(TokenOrigin { context: c, metavariable: Some(context(i)?) })
+            } else {
+                Some(c.into())
+            }
         };
-        let mut words = s.split(' ');
+        // (the end of a word: a space, which another word follows, or the end)
+        let word_end = |i: &mut usize| -> Option<bool> {
+            match b.get(*i) {
+                None => Some(false),
+                Some(b' ') => {
+                    *i += 1;
+                    Some(true)
+                }
+                _ => None,
+            }
+        };
         // (ids start at 1: append counts the ones already given from it)
-        let next_expansion = words.next()?.parse().ok().filter(|&n: &u32| n > 0)?;
-        let root = origin(words.next()?)?;
-        let mut changes = vec![];
+        let next_expansion = u32::try_from(num(&mut i)?).ok().filter(|&n| n > 0)?;
+        if !word_end(&mut i)? {
+            return None;
+        }
+        let root = origin(&mut i)?;
+        let mut more = word_end(&mut i)?;
+        let mut changes = Vec::with_capacity(b.iter().filter(|&&c| c == b' ').count());
         let mut proc_locations: Locations = vec![];
         let mut occurrences: Locations = vec![];
-        for w in words {
-            let (at, o) = w.split_once(':')?;
-            let at = at.parse().ok()?;
-            let located = match o.as_bytes().first() {
+        while more {
+            let at = usize::try_from(num(&mut i)?).ok()?;
+            byte(&mut i, b':')?;
+            let located = match b.get(i) {
                 Some(b'@') => Some(&mut proc_locations),
                 Some(b'$') => Some(&mut occurrences),
                 _ => None,
             };
             if let Some(locations) = located {
-                let (line, col) = o[1..].split_once('.')?;
-                let line = line.parse().ok().filter(|&line| line > 0)?;
+                i += 1;
+                let line = u32::try_from(num(&mut i)?).ok().filter(|&line| line > 0)?;
+                byte(&mut i, b'.')?;
+                let col = u32::try_from(num(&mut i)?).ok()?;
                 if locations.last().is_some_and(|&(previous, _, _)| previous >= at) {
                     return None;
                 }
-                locations.push((at, line, col.parse().ok()?));
+                locations.push((at, line, col));
             } else {
-                changes.push((at, origin(o)?));
+                changes.push((at, origin(&mut i)?));
             }
+            more = word_end(&mut i)?;
         }
         Some(Self { root, changes, next_expansion, proc_locations, occurrences, track_locations: false, scope_offsets: None })
     }
@@ -572,6 +645,21 @@ impl MacroSpans {
 
     /// Carry provenance through a replacement, retaining the context of all
     /// following text. The replacement's offsets are relative to its first byte.
+    /// The spans after an edit spliced into the expansion they are of (macros::splice_expansion): `old_len` bytes at
+    /// `start` are `new_len` bytes, written as the byte at `like` is, and the locations on the source's lines past
+    /// `line` (1-based) moved by `lines`
+    pub fn splice_edit(&mut self, start: usize, old_len: usize, new_len: usize, like: usize, line: u32, lines: i64) {
+        let origin = self.at(like);
+        self.replace(start, old_len, new_len, [(0, origin)]);
+        if lines != 0 {
+            for location in self.proc_locations.iter_mut().chain(self.occurrences.iter_mut()) {
+                if location.1 > line {
+                    location.1 = (location.1 as i64 + lines) as u32;
+                }
+            }
+        }
+    }
+
     pub(crate) fn replace(
         &mut self,
         start: usize,

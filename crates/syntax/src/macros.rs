@@ -14,7 +14,9 @@ use crate::macro_spans::{Context, MacroSpans, TokenOrigin};
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::str::FromStr;
 
+mod splice;
 mod unused;
+pub use splice::{Splice, splice_expansion};
 
 /// パターン / 本体のトークン (区切りの付いた繰り返しは Rep)
 /// (a group keeps its span, and a variable its `$`'s: where a body's delimiters and `$x` are in its definition)
@@ -4068,8 +4070,21 @@ impl<'a> MacroAliases<'a> {
         let mut module_paths = HashMap::default();
         let mut module_parents = HashMap::default();
         let mut exported_imports = Vec::new();
+        let bytes = text.as_bytes();
         let mut k = start;
         while k < end {
+            // (only an opening bracket or `use` does anything: the others are passed over in a tight loop. The scopes
+            // a token ends are popped at the next one that does something: the same ones, as their ends only grow
+            // toward the top)
+            let (_, a, e) = toks[k];
+            if !match e - a {
+                1 => matches!(bytes[a], b'{' | b'(' | b'['),
+                3 => &bytes[a..e] == b"use",
+                _ => false,
+            } {
+                k += 1;
+                continue;
+            }
             while scopes.last().is_some_and(|s| k >= s.1) {
                 scopes.pop();
             }
@@ -5090,7 +5105,7 @@ fn expand_joined(
         if pm_done && !has_pin_module {
             has_pin_module = may_use_pin_module(&text);
         }
-        let std_aliases = if has_pin_module || track_module_path || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file) {
+        let std_aliases = if has_pin_module || track_module_path || may_have_std_aliases && (origins.track_file || may_import_as_stringify(&text)) {
             standard_aliases_for_definitions(&text, &toks, &close, crate_module)
         } else {
             MacroAliases::default()
@@ -6702,8 +6717,15 @@ fn standard_aliases_for_definitions<'a>(
     let mut aliases = MacroAliases::new(src, toks, close, crate_module, MacroSources::Standard(STD_MACRO_ALIASES));
     if !aliases.names.is_empty() {
         let tk = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+        let bytes = src.as_bytes();
         let mut i = 0;
         while i + 2 < toks.len() {
+            // (both cases below are a name and `!`: the other tokens are passed over in a tight loop)
+            let (_, a, e) = toks[i + 1];
+            if toks[i].0 != 0 || e - a != 1 || bytes[a] != b'!' {
+                i += 1;
+                continue;
+            }
             if toks[i].0 == 0 && tk(i) == "macro_rules" && tk(i + 1) == "!" && toks[i + 2].0 == 0
                 && let Some(end) = close.get(i + 3).copied().filter(|&end| end != usize::MAX)
             {

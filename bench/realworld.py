@@ -143,7 +143,7 @@ def process_kind(command):
         return "zago"
     if "proc-macro-srv" in prog:
         return "proc-macro"
-    if prog in ("cc", "gcc", "clang", "ld", "ld.lld", "ld.bfd", "ld.gold", "mold", "wild", "collect2") or prog.startswith("ld"):
+    if prog in ("cc", "gcc", "clang", "ld", "ld.lld", "ld.bfd", "ld.gold", "mold", "wild", "rust-lld", "collect2") or prog.startswith("ld"):
         return "link"
     if prog in ("rustc", "rustc-real"):
         return "rustc"

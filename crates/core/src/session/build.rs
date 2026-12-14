@@ -1221,6 +1221,43 @@ fn data_key(b: &Blob, k: u32, key: &mut Vec<u8>) {
 }
 
 #[cfg(test)]
+mod interface_hash_tests {
+    use super::*;
+
+    const TEXT: &str = "pub mod c {\nmod a {\n    pub fn f(x: u32) -> u32 {\n        x + 1\n    }\n    pub fn g<T: Copy>(x: T) -> T {\n        x\n    }\n    pub struct S { pub v: u32 }\n    impl S {\n        pub fn get(&self) -> u32 {\n            self.v\n        }\n    }\n    impl<T> Tr for Vec<T> {\n        fn m(&self) -> u32 { 1 }\n    }\n    pub trait Tr {\n        fn m(&self) -> u32 { 0 }\n    }\n    pub(crate) fn h() -> u32 { 2 }\n    pub fn i() -> impl Copy { 3 }\n    #[inline]\n    pub fn j() -> u32 { 4 }\n    /// Doc (x).\n    pub fn d() -> u32 { 6 }\n    m! { fn k() -> u32 { 5 } }\n}\npub fn top() -> Option<u32> {\n    None\n}\n}\n";
+
+    /// An edit the hash does not see is one the flattened items' hash does not see either; the bodies of the fns
+    /// that are not generic, in a module, an impl or at the top, are left out
+    #[test]
+    fn sees_what_the_flattened_items_hash_sees() {
+        let edits: [(&str, &str, bool); 14] = [
+            ("x + 1", "x + 2", true),
+            ("{ 6 }", "{ 60 }", true),
+            ("self.v\n", "self.v + 0\n", true),
+            ("    None\n", "    Some(1)\n", true),
+            ("{ 4 }", "{ 40 }", true),
+            ("        x\n", "        x.clone()\n", false),
+            ("{ 1 }", "{ 2 }", false),
+            ("{ 0 }", "{ 9 }", false),
+            ("pub fn f(x: u32)", "pub fn f(x: u64)", false),
+            ("{ 2 }", "{ 3 }", false),
+            ("{ 3 }", "{ 4 }", false),
+            ("pub v: u32", "pub v: u64", false),
+            ("x + 1\n", "x + 1;\n        x\n", false),
+            ("{ 5 }", "{ 6 }", false),
+        ];
+        let (g0, f0) = (interface_hash(TEXT), interface_hash_flat(TEXT));
+        for (from, to, same) in edits {
+            assert_eq!(TEXT.matches(from).count(), 1, "{from:?}");
+            let t = TEXT.replacen(from, to, 1);
+            let (g, f) = (interface_hash(&t), interface_hash_flat(&t));
+            assert_eq!(g == g0, same, "{from:?} -> {to:?}");
+            assert!(g != g0 || f == f0, "{from:?} -> {to:?}: the flattened items' hash sees it");
+        }
+    }
+}
+
+#[cfg(test)]
 mod data_key_tests {
     use super::*;
 
@@ -1665,7 +1702,146 @@ fn topo(crates: &[CrateSpec]) -> R<Vec<usize>> {
 /// The bodies of non-generic fns are not compiled on the user's side (they are called by symbol), so only their signatures go in.
 /// For generic fns, trait members, members of generic impls, `const fn` and `-> impl Trait`, the bodies too (the user's side instantiates / evaluates them),
 /// and the lines too (panic locations)
+/// The hash of the parts of a library that affect its users: its text, with the body of each fn that is not
+/// generic (interface_hash_flat's `concrete` ones: what the users link to) as its number of lines only. It changes
+/// whenever interface_hash_flat (the items of the flattened modules) does: a body is left out only where the
+/// fn's text from its first token (lexer::split's item: its attributes, not the comments before it) to its `{`
+/// passes interface_hash_flat's tests (no `{`, the first `fn ` its own, the first `(` past it, no `<` between, no
+/// `impl ` or `const fn`; in a module, or an impl whose header has no `<`). One scan of the tokens, not the
+/// flattening
 pub fn interface_hash(text: &str) -> Key {
+    let body = match (text.find('{'), text.rfind('}')) {
+        (Some(a), Some(b)) if a < b => &text[a + 1..b],
+        _ => text,
+    };
+    let s = body.as_bytes();
+    let toks = lexer::tokenize(s);
+    let sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && t.2 == t.1 + 1 && s[t.1] == c);
+    let word = |k: usize, w: &[u8]| toks.get(k).is_some_and(|t| t.0 == 0 && &s[t.1..t.2] == w);
+    // (the token closing the bracket at k)
+    let close = |k: usize| -> Option<usize> {
+        let mut depth = 0i32;
+        for (j, t) in toks.iter().enumerate().skip(k) {
+            if t.0 == 1 {
+                match s[t.1] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(j);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    };
+    // (the bodies left out: the byte ranges of their brackets)
+    let mut out: Vec<(usize, usize)> = vec![];
+    // (the blocks the scan is in, a module's or an impl's (true: its fns' bodies may be left out); where the item
+    // being read starts)
+    let mut blocks: Vec<bool> = vec![true];
+    let mut item = 0usize;
+    let mut k = 0;
+    while k < toks.len() {
+        let t = toks[k];
+        if sym(k, b'}') {
+            blocks.pop();
+            if blocks.is_empty() {
+                // (more closed than opened: the text as it is)
+                out.clear();
+                break;
+            }
+            item = t.2;
+            k += 1;
+            continue;
+        }
+        if sym(k, b';') {
+            item = t.2;
+            k += 1;
+            continue;
+        }
+        if word(k, b"mod") && toks.get(k + 1).is_some_and(|t| t.0 == 0) && sym(k + 2, b'{') {
+            blocks.push(true);
+            item = toks[k + 2].2;
+            k += 3;
+            continue;
+        }
+        // (an impl: its header to its `{` at the same depth)
+        if word(k, b"impl") {
+            let mut j = k + 1;
+            while j < toks.len() && !sym(j, b'{') && !sym(j, b';') {
+                if toks[j].0 == 1 && matches!(s[toks[j].1], b'(' | b'[') {
+                    j = close(j).unwrap_or(toks.len());
+                }
+                j += 1;
+            }
+            if sym(j, b'{') {
+                let plain = !s[item..toks[j].1].contains(&b'<') && *blocks.last().unwrap();
+                blocks.push(plain);
+                item = toks[j].2;
+                k = j + 1;
+                continue;
+            }
+        }
+        if word(k, b"fn") && *blocks.last().unwrap() {
+            // (its body: the first `{` or `;` past it at its depth)
+            let mut j = k + 1;
+            while j < toks.len() && !sym(j, b'{') && !sym(j, b';') {
+                if toks[j].0 == 1 && matches!(s[toks[j].1], b'(' | b'[') {
+                    j = close(j).unwrap_or(toks.len());
+                }
+                j += 1;
+            }
+            if sym(j, b'{') {
+                let Some(end) = close(j) else { break };
+                // (from the item's first token, as lexer::split's item starts: past the comments before it)
+                let from = toks[toks.partition_point(|t| t.1 < item)].1;
+                let sig = &body[from..toks[j].1];
+                let at = t.1 - from;
+                let concrete = !sig.contains('{')
+                    && sig.find("fn ") == Some(at)
+                    && sig.find('(').is_some_and(|b| b > at && !sig[at..b].contains('<'))
+                    && !sig.contains("impl ")
+                    && !sig.contains("const fn");
+                if concrete {
+                    out.push((toks[j].1, toks[end].2));
+                }
+                item = toks[end].2;
+                k = end + 1;
+                continue;
+            }
+            k = j;
+            continue;
+        }
+        // (any other bracket: read as it is, with what is in it)
+        if t.0 == 1 && matches!(s[t.1], b'(' | b'[' | b'{') {
+            let Some(end) = close(k) else { break };
+            k = end + 1;
+            if s[t.1] == b'{' {
+                item = toks[end].2;
+            }
+            continue;
+        }
+        k += 1;
+    }
+    let mut h = KeyHasher::new();
+    let mut last = 0;
+    for &(a, b) in &out {
+        h.add(&body[last..a]);
+        h.add(&(lexer::count_newlines(&s[a..b]) as u64));
+        last = b;
+    }
+    h.add(&body[last..]);
+    h.add(&(out.len() as u64));
+    h.finish()
+}
+
+/// interface_hash as it was: the items of the text with its modules flattened, a fn that is not generic by its
+/// signature only, any other item by its text (and a fn by its line)
+#[cfg(test)]
+fn interface_hash_flat(text: &str) -> Key {
     let mut h = KeyHasher::new();
     // (flatten the inside of `pub mod name {` and the last `}`)
     let body = match (text.find('{'), text.rfind('}')) {
@@ -3100,38 +3276,57 @@ impl Session {
                 };
                 // Cache the expansion, its interface, and any generated macro exports together.
                 let mut kh = KeyHasher::new();
+                let mut rk = KeyHasher::new();
                 kh.add(&self.cid);
+                rk.add(&self.cid);
                 kh.add(&text);
                 kh.add(&dd);
+                rk.add(&dd);
                 if !macro_reexports.is_empty() {
                     kh.add(&macro_reexports);
+                    // (their definitions' places after the text: from its end)
+                    rk.add(&macro_reexports.iter().map(|d| (&d.roots, d.definitions.start - dep_offset, d.definitions.end - dep_offset, &d.aliases))
+                        .collect::<Vec<_>>());
                 }
+                // (for a splice, the files and segments without their lines: an edit in one file moves the lines of
+                // those after it (and of its own part after a module of another file), and a `file!()` stays in its
+                // file. A `line!()` through a re-export, which would move, keeps the edit to its lines)
                 if let Some(files) = &source_files {
                     kh.add(files);
+                    rk.add(&files.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>());
                 }
                 if !builtin_reexports.is_empty() {
                     kh.add(&builtin_reexports);
+                    rk.add(&builtin_reexports);
                     kh.add(&map.segs);
+                    rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
                 }
                 kh.add(&crates[i].deps);
+                rk.add(&crates[i].deps);
                 if !defs[i].is_empty() || !dd.is_empty() || !pms.is_empty() {
                     for &j in &dependencies {
                         kh.add(&ifaces[j]);
+                        rk.add(&ifaces[j]);
                         kh.add(&cfg_keys[j]);
+                        rk.add(&cfg_keys[j]);
                     }
                 }
                 // (the expansion's cfg follows the target: `cfg(target_arch = "wasm32")` in a macro's output)
                 kh.add(&self.opts.backend_id());
+                rk.add(&self.opts.backend_id());
                 add_crate_cfg(&mut kh, &crates[i], &self.opts, paths[i]);
+                add_crate_cfg(&mut rk, &crates[i], &self.opts, paths[i]);
                 // (the proc macros' dylibs: also when one is rebuilt in place)
                 for &j in &dependencies {
                     if crates[j].proc_macro.is_some() {
                         add_crate_cfg(&mut kh, &crates[j], &self.opts, paths[j]);
+                        add_crate_cfg(&mut rk, &crates[j], &self.opts, paths[j]);
                     }
                 }
                 for l in &pms {
                     for (c, a, o) in &l.via {
                         kh.add(&format!("{}:{c}:{a}:{o}", l.name));
+                        rk.add(&format!("{}:{c}:{a}:{o}", l.name));
                     }
                 }
                 let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
@@ -3143,19 +3338,27 @@ impl Session {
                 // (with macro spans, the cache holds them too, and they follow the editions of the macros' definitions)
                 if track_macro_spans {
                     kh.add("macro spans");
+                    rk.add("macro spans");
                     kh.add(&macro_editions);
+                    rk.add(&macro_editions);
                 }
                 if track_proc_locations {
                     kh.add("proc-macro locations");
+                    rk.add("proc-macro locations");
                 }
                 if !prepare_stub {
                     kh.add("own expansion only");
+                    rk.add("own expansion only");
                 }
                 let pkey = key_hex(kh.finish());
+                // (the key of all but the text: a local crate's last text and expansion are for its next edit's (splice_expansion))
+                rk.add("splice");
+                let rkey = key_hex(rk.finish());
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
-                if let Some(old) = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
+                let old_prep = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten();
+                if let Some(old) = old_prep.as_deref() {
                     if let Some((k, rest)) = old.split_once('\n') {
                         if k == pkey {
                             // (with macro spans: the own text's and the interface's, each on a line of its own (empty for
@@ -3204,10 +3407,59 @@ impl Session {
                         }
                     }
                 }
+                // (a local crate's text changed in one place its expansion copies as it is: the last expansion with the edit
+                // made in it (macros::splice_expansion), from the last text, kept beside it under the key of all but the
+                // text. ZUSTC_SPLICE_VERIFY: expanded again too, and compared)
+                let splice_input = out_dir.join(format!("{}.prep-in", crates[i].name).as_str());
+                let can_splice = cache_expansion && !crates[i].shared && !track_proc_locations && pms.is_empty();
+                let keep_lines = builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line);
+                let mut spliced = can_splice.then(|| old_prep.as_deref().and_then(|old| {
+                    let input = std::fs::read_to_string(splice_input.as_path()).ok()?;
+                    let (rk, rest) = input.split_once('\n')?;
+                    let (pk, before) = rest.split_once('\n')?;
+                    let (k, rest) = old.split_once('\n')?;
+                    // (with macro spans: the own text's and the interface's, a line each. The interface is made again)
+                    let (own_spans, rest) = if track_macro_spans {
+                        let (own, rest) = rest.split_once('\n')?;
+                        let (_, rest) = rest.split_once('\n')?;
+                        (if own.is_empty() { None } else { Some(crate::macro_spans::MacroSpans::from_text(own)?) }, rest)
+                    } else {
+                        (None, rest)
+                    };
+                    let (own_len, rest) = rest.split_once('\n')?;
+                    let (exports_len, body) = rest.split_once('\n')?;
+                    let (own_len, exports_len) = (own_len.parse::<usize>().ok()?, exports_len.parse::<usize>().ok()?);
+                    let exports_start = body.len().checked_sub(exports_len)?;
+                    if rk != rkey || pk != k || own_len > exports_start || !body.is_char_boundary(own_len) || !body.is_char_boundary(exports_start) {
+                        if std::env::var_os("ZUSTC_SPLICE_LOG").is_some() {
+                            eprintln!("splice {}: keys (rest {}, last {})", crates[i].name, rk == rkey, pk == k);
+                        }
+                        return None;
+                    }
+                    let edit = crate::macros::splice_expansion(before, &text, &body[..own_len], &dd, keep_lines)?;
+                    let own_spans = own_spans.map(|mut spans| {
+                        for e in &edit.edits {
+                            spans.splice_edit(e.at, e.old_len, e.new_len, e.like, e.line, e.lines);
+                        }
+                        spans
+                    });
+                    Some((edit.text, body[exports_start..].to_string(), own_spans))
+                })).flatten();
+                if std::env::var_os("ZUSTC_SPLICE_LOG").is_some() {
+                    eprintln!("splice {}: can {can_splice} (shared {}, spans {track_macro_spans}, proc {track_proc_locations}, pms {}, reexports {}, files {}), spliced {}",
+                        crates[i].name, crates[i].shared, pms.len(), builtin_reexports.len(), source_files.is_some(), spliced.is_some());
+                }
+                let splice_check = if std::env::var_os("ZUSTC_SPLICE_VERIFY").is_some() { spliced.take() } else { None };
                 let marker = crate::macros::DEP_MACROS_MARKER;
                 let mut spans = (track_macro_spans || track_proc_locations).then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
-                let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
+                let was_spliced = spliced.is_some();
+                let mut spliced_spans = None;
+                let exp = if let Some((own, exports, own_spans)) = spliced {
+                    generated_exports = exports;
+                    spliced_spans = own_spans;
+                    own
+                } else if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
                     && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !text.contains("module_path")
                 {
                     text.clone()
@@ -3273,7 +3525,25 @@ impl Session {
                 }
                 let mut map = map;
                 map.macro_spans = spans.filter(|spans| spans.has_proc_locations() || track_macro_spans && spans.has_macro_context());
-                let exp = crate::macros::lower_std_macro_aliases_with_spans(&exp, crate_module, map.macro_spans.as_mut()).unwrap_or(exp);
+                if was_spliced {
+                    map.macro_spans = spliced_spans;
+                }
+                // (a spliced expansion is the lowered one's)
+                let exp = if was_spliced { exp } else {
+                    crate::macros::lower_std_macro_aliases_with_spans(&exp, crate_module, map.macro_spans.as_mut()).unwrap_or(exp)
+                };
+                let spans_text = |spans: &Option<crate::macro_spans::MacroSpans>| spans.as_ref().map_or(String::new(), crate::macro_spans::MacroSpans::to_text);
+                if let Some((own, exports, own_spans)) = &splice_check
+                    && (*own != exp || *exports != generated_exports || spans_text(own_spans) != spans_text(&map.macro_spans))
+                {
+                    if let Ok(dump) = std::env::var("ZUSTC_SPLICE_VERIFY_DUMP") {
+                        let _ = std::fs::write(format!("{dump}.spliced"), own);
+                        let _ = std::fs::write(format!("{dump}.expanded"), &exp);
+                        let _ = std::fs::write(format!("{dump}.spliced.spans"), spans_text(own_spans));
+                        let _ = std::fs::write(format!("{dump}.expanded.spans"), spans_text(&map.macro_spans));
+                    }
+                    return Err(format!("internal: the spliced expansion of crate `{}` differs from its expansion", crates[i].name));
+                }
                 // A binary with no dependents only needs its own expansion and diagnostic locations.
                 let stub = prepare_stub.then(|| {
                     let mut stub_map = map.clone();
@@ -3292,6 +3562,9 @@ impl Session {
                     };
                     let stub_text = stub.as_ref().map_or("", |(text, _)| text.as_str());
                     let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{spans}{}\n{}\n{exp}{stub_text}{generated_exports}", exp.len(), generated_exports.len()));
+                    if can_splice {
+                        let _ = std::fs::write(splice_input.as_path(), format!("{rkey}\n{pkey}\n{text}"));
+                    }
                 }
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 dep_v[i] = stub;
