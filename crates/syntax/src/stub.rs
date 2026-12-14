@@ -185,6 +185,7 @@ pub fn interface_text_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> S
 }
 
 /// An item in a module (so that users can follow a dependency crate's interface by name)
+#[derive(Debug, PartialEq, Eq)]
 pub struct StubItem {
     /// The names defined (for an impl, all the names in its header: if the type or the trait is reached, the impl is reached too)
     pub names: Vec<String>,
@@ -229,6 +230,60 @@ fn doc_start(src: &[u8], mut at: usize, end: usize) -> usize {
 }
 
 /// The items of src (a crate's text). Inside `mod m { .. }` too (the mod itself is not made an item)
+/// items as text, a line for each (for a cache: decode_items reads it back). None if a name is not one word
+pub fn encode_items(items: &[StubItem]) -> Option<String> {
+    let word = |w: &str| !w.is_empty() && !w.bytes().any(|c| c.is_ascii_whitespace());
+    let mut out = String::with_capacity(items.len() * 64);
+    let list = |out: &mut String, v: &[String]| -> Option<()> {
+        for (k, w) in v.iter().enumerate() {
+            if !word(w) {
+                return None;
+            }
+            if k > 0 {
+                out.push(' ');
+            }
+            out.push_str(w);
+        }
+        Some(())
+    };
+    for it in items {
+        use std::fmt::Write;
+        let _ = write!(out, "{} {} {} {:x}\t", it.start, it.end, u8::from(it.is_use), it.hash);
+        list(&mut out, &it.names)?;
+        out.push('\t');
+        list(&mut out, &it.idents)?;
+        out.push('\t');
+        list(&mut out, &it.methods)?;
+        out.push('\t');
+        if let Some(t) = &it.open_trait {
+            if !word(t) {
+                return None;
+            }
+            out.push_str(t);
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// What encode_items wrote (None if it is not that)
+pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
+    let words = |f: &str| f.split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    text.lines().map(|line| {
+        let mut f = line.split('\t');
+        let mut head = f.next()?.split(' ');
+        let start = head.next()?.parse().ok()?;
+        let end = head.next()?.parse().ok()?;
+        let is_use = head.next()? == "1";
+        let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
+        let names = words(f.next()?);
+        let idents = words(f.next()?);
+        let methods = words(f.next()?);
+        let open_trait = Some(f.next()?).filter(|t| !t.is_empty()).map(str::to_string);
+        f.next().is_none().then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait })
+    }).collect()
+}
+
 pub fn items(src: &str) -> Vec<StubItem> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);

@@ -1909,6 +1909,123 @@ fn store_key(fp: &str) -> String {
     key_hex(h.finish())
 }
 
+impl Session {
+    /// A text made from inputs, kept in out_dir/<name>.<what> by the inputs' hash (for what a build scans of the
+    /// crates that did not change, at each build of those that use them). None when make has none (what it is made
+    /// from has no text: nothing is kept). With ZUSTC_ITEMS_VERIFY, also made again, and a kept one that differs is an
+    /// error
+    fn kept_text(&self, out_dir: &std::path::Path, name: &str, what: &str, inputs: &[&str], make: impl Fn() -> Option<String>) -> Option<String> {
+        if self.opts.no_cache {
+            return make();
+        }
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add(what);
+        for x in inputs {
+            h.add(x);
+        }
+        let key = key_hex(h.finish());
+        let p = out_dir.join(format!("{name}.{what}").as_str());
+        let kept = std::fs::read_to_string(p.as_path()).ok().and_then(|mut old| {
+            old.strip_prefix(key.as_str())?.strip_prefix('\n')?;
+            Some(old.split_off(key.len() + 1))
+        });
+        match kept {
+            Some(text) => {
+                if std::env::var_os("ZUSTC_ITEMS_VERIFY").is_some() && make().as_ref() != Some(&text) {
+                    panic!("internal: the kept {what} of `{name}` differ from its own");
+                }
+                Some(text)
+            }
+            None => {
+                let text = make()?;
+                let _ = std::fs::write(p.as_path(), format!("{key}\n{text}"));
+                Some(text)
+            }
+        }
+    }
+
+    /// stub::items of a dependency crate's interface, kept in out_dir/<name>.items by the text's hash: the interface
+    /// of a crate that did not change is the same at each build of the crates that use it. With
+    /// ZUSTC_ITEMS_VERIFY, also made again, and a kept one that differs is an error
+    fn dep_stub_items(&self, out_dir: &std::path::Path, name: &str, text: &str) -> Vec<crate::stub::StubItem> {
+        if self.opts.no_cache {
+            return crate::stub::items(text);
+        }
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("stub items");
+        h.add(text);
+        let key = key_hex(h.finish());
+        let p = out_dir.join(format!("{name}.items").as_str());
+        let kept = std::fs::read_to_string(p.as_path()).ok().and_then(|old| {
+            let rest = old.strip_prefix(key.as_str())?.strip_prefix('\n')?;
+            crate::stub::decode_items(rest)
+        });
+        match kept {
+            Some(items) => {
+                if std::env::var_os("ZUSTC_ITEMS_VERIFY").is_some() && crate::stub::items(text) != items {
+                    panic!("internal: the kept items of `{name}`'s interface differ from its interface's");
+                }
+                items
+            }
+            None => {
+                let items = crate::stub::items(text);
+                if let Some(enc) = crate::stub::encode_items(&items) {
+                    let _ = std::fs::write(p.as_path(), format!("{key}\n{enc}"));
+                }
+                items
+            }
+        }
+    }
+}
+
+/// (path, name) pairs as lines, `a b c\tname` (decode_paths); None if a path's segment or a name is not one word
+fn encode_paths(pairs: &[(Vec<String>, String)]) -> Option<String> {
+    let word = |w: &str| !w.is_empty() && !w.bytes().any(|c| c.is_ascii_whitespace());
+    let mut out = String::new();
+    for (path, name) in pairs {
+        if !path.iter().all(|w| word(w)) || !word(name) {
+            return None;
+        }
+        out.push_str(&path.join(" "));
+        out.push('\t');
+        out.push_str(name);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn decode_paths(text: &str) -> Vec<(Vec<String>, String)> {
+    text.lines().filter_map(|l| {
+        let (path, name) = l.split_once('\t')?;
+        Some((path.split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect(), name.to_string()))
+    }).collect()
+}
+
+fn builtin_name(m: crate::macros::ReexportedBuiltinMacro) -> &'static str {
+    use crate::macros::ReexportedBuiltinMacro as B;
+    match m {
+        B::File => "file",
+        B::Line => "line",
+        B::ModulePath => "module_path",
+        B::Concat => "concat",
+        B::Stringify => "stringify",
+    }
+}
+
+fn builtin_of(name: &str) -> Option<crate::macros::ReexportedBuiltinMacro> {
+    use crate::macros::ReexportedBuiltinMacro as B;
+    Some(match name {
+        "file" => B::File,
+        "line" => B::Line,
+        "module_path" => B::ModulePath,
+        "concat" => B::Concat,
+        "stringify" => B::Stringify,
+        _ => return None,
+    })
+}
+
 fn key_hex(k: Key) -> String {
     format!("{:016x}{:016x}", (k >> 64) as u64, k as u64)
 }
@@ -3146,7 +3263,8 @@ impl Session {
             let mut defs: Vec<String> = (0..crates.len()).map(|i| {
                 let mut qualified = String::new();
                 if need[i] {
-                    let exported = crate::macros::macro_defs(&loaded[i].as_ref().unwrap().0);
+                    let source = &loaded[i].as_ref().unwrap().0;
+                    let exported = self.kept_text(out_dir, &crates[i].name, "macro-defs", &[source], || Some(crate::macros::macro_defs(source))).unwrap_or_default();
                     crate::macros::append_dependency_macros(&mut qualified, &exported, &crates[i].name);
                 }
                 qualified
@@ -3175,7 +3293,11 @@ impl Session {
                             && let Some((source, _)) = &own_v[j]
                         {
                             let aliases = macro_aliases[j].get_or_insert_with(|| {
-                                crate::macros::exported_macro_aliases(source, &crates[j].name, &defs[j])
+                                let make = || crate::macros::exported_macro_aliases(source, &crates[j].name, &defs[j]);
+                                match self.kept_text(out_dir, &crates[j].name, "macro-aliases", &[source, &defs[j]], || encode_paths(&make())) {
+                                    Some(text) => decode_paths(&text),
+                                    None => make(),
+                                }
                             });
                             if !aliases.is_empty() {
                                 let mut roots: Vec<_> = crates[i].aliases.iter()
@@ -3258,7 +3380,13 @@ impl Session {
                         }
                         let exports = location_exports[j].get_or_insert_with(|| {
                             let (source, _) = loaded[j].as_ref().unwrap();
-                            crate::macros::exported_builtin_macros(unwrap_workspace_lib(source, &crates[j]), &crates[j].name)
+                            let source = unwrap_workspace_lib(source, &crates[j]);
+                            let make = || crate::macros::exported_builtin_macros(source, &crates[j].name);
+                            let encode = || encode_paths(&make().into_iter().map(|(path, m)| (path, builtin_name(m).to_string())).collect::<Vec<_>>());
+                            match self.kept_text(out_dir, &crates[j].name, "builtin-macros", &[source], encode) {
+                                Some(text) => decode_paths(&text).into_iter().filter_map(|(path, m)| Some((path, builtin_of(&m)?))).collect::<Vec<_>>(),
+                                None => make(),
+                            }
                         });
                         for (path, builtin) in exports {
                             builtin_reexports.push((path.clone(), *builtin));
@@ -3591,7 +3719,7 @@ impl Session {
                 let deps = all_deps(i);
                 for &j in &deps {
                     if dep_items[j].is_none() {
-                        dep_items[j] = Some(crate::stub::items(&dep_v[j].as_ref().unwrap().0));
+                        dep_items[j] = Some(self.dep_stub_items(out_dir, &crates[j].name, &dep_v[j].as_ref().unwrap().0));
                     }
                 }
                 let (own, own_map) = own_v[i].as_ref().unwrap();
