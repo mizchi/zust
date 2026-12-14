@@ -271,6 +271,7 @@ compile-fail	associated-types/assoc-type-unsatisfied-bound.rs
 check-pass	associated-types/associate-type-bound-normalization.rs
 run-pass	associated-types/associated-item-long-paths.rs
 compile-fail	associated-types/associated-type-as-value-in-impl-issue-142797.rs
+compile-fail	associated-types/associated-type-as-value.rs
 compile-fail	associated-types/associated-type-call.rs
 check-pass	associated-types/associated-type-const-nomalization.rs
 check-pass	associated-types/associated-type-projection-alias-in-field.rs
@@ -294,6 +295,7 @@ run-pass	associated-types/associated-types-duplicate-binding-in-env-hrtb.rs
 run-pass	associated-types/associated-types-duplicate-binding-in-env.rs
 run-pass	associated-types/associated-types-enum-field-named.rs
 run-pass	associated-types/associated-types-enum-field-numbered.rs
+compile-fail	associated-types/associated-types-eq-1.rs
 compile-fail	associated-types/associated-types-eq-3.rs
 compile-fail	associated-types/associated-types-eq-expr-path.rs
 compile-fail	associated-types/associated-types-eq-hr.rs
@@ -9262,6 +9264,7 @@ check-pass	trait-bounds/anonymous-parameters-13775.rs
 compile-fail	trait-bounds/apit-unsized.rs
 compile-fail	trait-bounds/argument-with-unnecessary-method-call.rs
 compile-fail	trait-bounds/deep-level-send-bound-check-issue-40827.rs
+compile-fail	trait-bounds/duplicate-relaxed-bounds.rs
 compile-fail	trait-bounds/enum-unit-variant-trait-bound.rs
 compile-fail	trait-bounds/false-span-in-trait-bound-label.rs
 compile-fail	trait-bounds/fix-dyn-sized-fn-param-sugg.rs
@@ -9269,6 +9272,7 @@ compile-fail	trait-bounds/for-binder-placement-error-39089.rs
 compile-fail	trait-bounds/ice-unsized-struct-arg-issue-121612.rs
 compile-fail	trait-bounds/ice-unsized-struct-arg-issue2-121424.rs
 compile-fail	trait-bounds/ice-unsized-tuple-const-issue-121443.rs
+compile-fail	trait-bounds/impl-bound-with-references-error.rs
 compile-fail	trait-bounds/impl-missing-where-clause-lifetimes-from-trait.rs
 compile-fail	trait-bounds/issue-119530-sugg-from-fn.rs
 check-pass	trait-bounds/issue-75961.rs
@@ -10395,6 +10399,7 @@ run-pass	where-clauses/where-clause-early-bound-lifetimes.rs
 run-pass	where-clauses/where-clause-method-substituion-rpass.rs
 compile-fail	where-clauses/where-clause-method-substituion.rs
 check-pass	where-clauses/where-clause-on-struct-definitions.rs
+compile-fail	where-clauses/where-clause-on-unit-struct.rs
 check-pass	where-clauses/where-clause-placement-assoc-type-in-impl.rs
 run-pass	where-clauses/where-clause-region-outlives.rs
 run-pass	where-clauses/where-clauses-lifetimes.rs

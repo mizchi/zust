@@ -1338,6 +1338,8 @@ pub struct Parser<'a> {
     /// Reading the bounds of a where clause's predicate that has a binder of its own (`for<'a> &'a T: ..`): a bound
     /// with another is E0316
     pred_binder: bool,
+    /// Whether a relaxed bound (`?Sized`) has been read: relaxed_duplicates reads a generics list only then
+    relaxed_seen: bool,
 }
 
 type R<T> = Result<T, String>;
@@ -1440,7 +1442,7 @@ fn parse_file_recording(
     macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, trait_member: bool,
 ) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize_source(src, fragment)?;
-    let mut p = Parser { parens, closure_ranges: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens, closure_ranges: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1462,7 +1464,7 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     let mut toks = tokenize(src)?;
     Ok(starts.into_iter().map(|start| {
         let i = toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
         let end = if p.stmt().is_ok() && p.i > i {
             Some(p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
         } else {
@@ -1486,7 +1488,7 @@ impl MacroStatements {
 
     pub(crate) fn statement_end(&mut self, start: usize) -> Option<usize> {
         let i = self.toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut self.toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut self.toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
         let end = (p.stmt_mode(true).is_ok() && p.i > i)
             .then(|| p.toks.get(p.i).map_or(self.len, |tok| tok.lo as usize));
         self.toks = p.toks;
@@ -1528,7 +1530,7 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
 /// The first comma following a closure expression in a list of struct fields.
 pub(crate) fn closure_field_separator(src: &str) -> Option<usize> {
     let toks = tokenize_source(src, true).ok()?;
-    let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
     if !matches!(p.expr(true).ok()?, Expr::Closure(..)) {
         return None;
     }
@@ -1559,7 +1561,7 @@ pub(crate) fn parse_expr_with_closure_ranges(src: &str) -> R<(Expr, Vec<ClosureR
 
 fn parse_recording_closures(src: &str, base: Pos, fragment: bool, allow_struct: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, closure_ranges: Option<&mut Vec<ClosureRange>>) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { parens: None, closure_ranges, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, closure_ranges, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
     let e = p.expr(allow_struct)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -1579,7 +1581,7 @@ pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
 
 pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { parens: None, closure_ranges: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, closure_ranges: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
     // The first token must be valid at the start of a `pat` macro fragment.
     if p.is_punct("..=") {
         return None;
@@ -2186,7 +2188,9 @@ impl Parser<'_> {
             v.push(Bound::Lifetime(l));
         } else if self.is_open("(") {
             self.i += 1;
+            let q_at = self.i;
             let q = self.eat_punct("?");
+            self.relaxed_seen |= q;
             let binder = self.bound_binder(q)?;
             let at = self.i;
             if !self.fragment && self.outer_bounds == 1 && self.is_ident("use") && self.punct_at(1, "<") {
@@ -2194,10 +2198,13 @@ impl Parser<'_> {
             }
             let p = self.hr_path(&binder)?;
             self.hr_output_check(&binder, &p, at, None)?;
+            self.relaxed_trait_check(q, &p, q_at);
             v.push(Bound::Trait(q, p));
             self.expect_close(")")?;
         } else {
+            let q_at = self.i;
             let q = self.eat_punct("?");
+            self.relaxed_seen |= q;
             let binder = self.bound_binder(q)?;
             if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) || self.is_punct("::") {
                 let at = self.i;
@@ -2206,10 +2213,62 @@ impl Parser<'_> {
                 }
                 let p = self.hr_path(&binder)?;
                 self.hr_output_check(&binder, &p, at, None)?;
+                self.relaxed_trait_check(q, &p, q_at);
                 v.push(Bound::Trait(q, p));
             }
         }
         Ok(v)
+    }
+
+    /// `?Send`: rustc's "bound modifier `?` can only be applied to `Sized`", at the `?`. Not in a macro's fragment
+    fn relaxed_trait_check(&mut self, relaxed: bool, p: &Path, at: usize) {
+        if relaxed && !self.fragment && p.segs.last().is_some_and(|s| s.name != "Sized") {
+            self.defer(at, "bound modifier `?` can only be applied to `Sized`");
+        }
+    }
+
+    /// The deferred error at a position (a path's), as [`Parser::defer`] at a token
+    fn defer_pos(&mut self, pos: Pos, msg: &str) {
+        if self.deferred.is_none() && pos.line != 0 {
+            self.deferred = Some(format!("{}:{}: {msg}", pos.line, pos.col + 1));
+        }
+    }
+
+    /// E0203: one relaxed bound written twice for a type parameter, in its list (`T: ?Sized + ?Sized`) or with the
+    /// where clause's (`<T: ?Sized>() where T: ?Sized`), at the first, as rustc reports it. Not in a macro's fragment,
+    /// and only once a relaxed bound has been read
+    #[inline]
+    fn relaxed_duplicates(&mut self, g: &Generics) {
+        if self.relaxed_seen {
+            self.relaxed_duplicates_of(g);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn relaxed_duplicates_of(&mut self, g: &Generics) {
+        if self.fragment || self.deferred.is_some() {
+            return;
+        }
+        let relaxed = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(true, _)));
+        if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if relaxed(bs))) && !g.preds.iter().any(|(_, bs)| relaxed(bs)) {
+            return;
+        }
+        for param in &g.params {
+            let GParam::Ty(n, bs, _) = param else { continue };
+            let own = g.preds.iter().filter(|(t, _)| matches!(t, Ty::Path(None, p) if !p.global && p.segs.len() == 1
+                && p.segs[0].name == *n && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none()));
+            let mut seen: Vec<(&str, Pos)> = vec![];
+            for b in bs.iter().chain(own.flat_map(|(_, bs)| bs)) {
+                let Bound::Trait(true, p) = b else { continue };
+                let Some(s) = p.segs.last() else { continue };
+                if let Some(&(_, first)) = seen.iter().find(|(name, _)| *name == s.name) {
+                    let msg = format!("duplicate relaxed `{}` bounds (E0203)", s.name);
+                    return self.defer_pos(first, &msg);
+                }
+                seen.push((&s.name, p.pos));
+            }
+        }
     }
 
     /// A bound's binder (`for<'a>`), after its modifier (`?`) if any: rustc's parser wants the binder first, and a where
@@ -4442,6 +4501,9 @@ impl Parser<'_> {
 
     fn where_clause(&mut self, g: &mut Generics) -> R<()> {
         let r = self.where_clause_inner(g);
+        if r.is_ok() {
+            self.relaxed_duplicates(g);
+        }
         desugar_assoc_type_bounds(g, false, false);
         r
     }
@@ -4512,6 +4574,17 @@ impl Parser<'_> {
                 let bs = self.bounds();
                 self.pred_binder = pb;
                 let mut bs = bs?;
+                // (a relaxed bound is of one of the item's own type parameters, not under a binder: `where Self:
+                // ?Sized`, `where Vec<T>: ?Sized` and an impl's `T` in its method's where clause are rustc's "this
+                // relaxed bound is not permitted here")
+                if !self.fragment && let Some(p) = bs.iter().find_map(|b| if let Bound::Trait(true, p) = b { Some(p) } else { None })
+                    && (!binder.is_empty() || !matches!(&t, Ty::Path(None, sp) if !sp.global && sp.segs.len() == 1
+                        && sp.segs[0].args.is_empty() && sp.segs[0].fn_args.is_none()
+                        && g.params.iter().any(|gp| matches!(gp, GParam::Ty(n, ..) if *n == sp.segs[0].name))))
+                {
+                    let pos = p.pos;
+                    self.defer_pos(pos, "this relaxed bound is not permitted here");
+                }
                 // (E0261: a lifetime of the bounds that only a binder within the type declares (`(dyn for<'a>
                 // Trait1<'a>): Trait1<'a>`): that binder's scope is its type, not the predicate)
                 if !self.fragment && let Some(e) = binder_scope_error(&self.toks[st..at], &self.toks[at..self.i], &binder, g) {
@@ -4807,6 +4880,7 @@ impl Parser<'_> {
             }
         }
         self.where_clause_inner(&mut g)?;
+        self.relaxed_duplicates(&g);
         desugar_assoc_type_bounds(&mut g, true, false);
         // (an `async fn`'s result is a future of what it returns (`__AsyncFut<T>`, its body kept until polled: see
         //  async_body))
@@ -5135,6 +5209,7 @@ impl Parser<'_> {
                     (None, first)
                 };
                 self.where_clause_inner(&mut g)?;
+                self.relaxed_duplicates(&g);
                 desugar_assoc_type_bounds(&mut g, true, true);
                 let items = self.items_in_braces()?;
                 Ok(ItemKind::Impl(g, tr, self_ty, items))
@@ -5153,6 +5228,10 @@ impl Parser<'_> {
                     return Ok(ItemKind::Trait(n, g, Vec::new(), Vec::new()));
                 }
                 let sup = if self.eat_punct(":") { self.bounds()? } else { Vec::new() };
+                if !self.fragment && let Some(p) = sup.iter().find_map(|b| if let Bound::Trait(true, p) = b { Some(p) } else { None }) {
+                    let pos = p.pos;
+                    self.defer_pos(pos, "relaxed bounds are not permitted in supertrait bounds");
+                }
                 self.where_clause(&mut g)?;
                 let items = self.items_in_braces()?;
                 Ok(ItemKind::Trait(n, g, sup, items))
@@ -5285,6 +5364,10 @@ impl Parser<'_> {
                 let n = self.decl_ident()?;
                 let mut g = self.generics()?;
                 let bs = if self.eat_punct(":") { self.bounds()? } else { Vec::new() };
+                // (E0203 of an associated type's bounds, `type Type: ?Sized + ?Sized;`)
+                if !self.fragment && bs.iter().filter(|b| matches!(b, Bound::Trait(true, _))).count() > 1 {
+                    self.relaxed_duplicates(&Generics { params: vec![GParam::Ty(String::new(), bs.clone(), None)], preds: vec![], predicate_subjects: vec![] });
+                }
                 self.where_clause(&mut g)?;
                 let t = if self.eat_punct("=") { Some(self.ty()?) } else { None };
                 // (not the parser's own `type __B = dyn ..;`, which reads a bound's text)

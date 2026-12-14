@@ -14284,3 +14284,122 @@ fn part150_from_impls_std_reflexive_impl_covers() {
         ("trait Allowed<T> {}\nstruct E;\nimpl Allowed<u8> for E {}\nimpl<T> From<T> for E where E: Allowed<T> {\n    fn from(_: T) -> Self { E }\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part151_relaxed_bounds() {
+    // (a relaxed bound `?X`: only `?Sized` ("bound modifier `?` can only be applied to `Sized`"), once per parameter
+    // across its bounds and the where clause (E0203 "duplicate relaxed `Sized` bounds", at the first), in a where
+    // clause only on a parameter of the item's own and not under `for<..>` ("this relaxed bound is not permitted
+    // here"), and not in a supertrait list (trait-bounds/duplicate-relaxed-bounds.rs, maybe-bounds-where.rs))
+    part118_cases(&[
+        ("fn dupes<T: ?Sized + ?Sized>() {}\n", Some((1, "duplicate relaxed `Sized` bounds")), Some((1, "duplicate relaxed `Sized` bounds"))),
+        ("fn d<T: ?Iterator>() {}\n", Some((1, "bound modifier `?` can only be applied to `Sized`")), Some((1, "bound modifier `?` can only be applied to `Sized`"))),
+        ("fn w<T: ?Sized>() where T: ?Sized {}\n", Some((1, "duplicate relaxed `Sized` bounds")), Some((1, "duplicate relaxed `Sized` bounds"))),
+        ("trait Tr { type Type: ?Sized + ?Sized; }\n", Some((1, "duplicate relaxed `Sized` bounds")), Some((1, "duplicate relaxed `Sized` bounds"))),
+        ("struct S;\n\nfn d<T>()\n where T: Copy,\n  T: ?Iterator {}\n", Some((5, "bound modifier `?` can only be applied to `Sized`")), Some((5, "bound modifier `?` can only be applied to `Sized`"))),
+        ("fn f<T>() where u8: ?Sized {}\n", Some((1, "this relaxed bound is not permitted here")), Some((1, "this relaxed bound is not permitted here"))),
+        ("trait Sup: ?Sized {}\n", Some((1, "relaxed bounds are not permitted in supertrait bounds")), Some((1, "relaxed bounds are not permitted in supertrait bounds"))),
+        ("fn f<T>() where for<'a> T: ?Sized {}\n", Some((1, "this relaxed bound is not permitted here")), Some((1, "this relaxed bound is not permitted here"))),
+        ("struct S<T>(T);\nimpl<T> S<T> {\n    fn m<U>() where T: ?Sized {}\n}\n", Some((3, "this relaxed bound is not permitted here")), Some((3, "this relaxed bound is not permitted here"))),
+        ("fn f<T: ?Sized + Copy + ?Sized>() {}\n", Some((1, "duplicate relaxed `Sized` bounds")), Some((1, "duplicate relaxed `Sized` bounds"))),
+        ("struct S<T: ?Sized>(Box<T>);\nimpl<T: ?Sized> S<T> where T: ?Sized {}\n", Some((2, "duplicate relaxed `Sized` bounds")), Some((2, "duplicate relaxed `Sized` bounds"))),
+        ("fn f<T: ?Sized>(t: &T) { let _ = t; }\nfn g<T>(t: &T) where T: ?Sized { let _ = t; }\nstruct W<T: ?Sized>(Box<T>);\ntrait Tr { type X: ?Sized; }\nfn h<T: ?std::marker::Sized>(t: &T) { let _ = t; }\nfn k<T: ?Sized, U: ?Sized>(t: &T, u: &U) { let _ = (t, u); }\n", None, None),
+        ("macro_rules! m { ($t:ty) => { fn f<T: ?Sized>(_: &T) {} } }\nm!(u8);\n", None, None),
+        ("trait Tr0<T> where T: ?Sized {}\nstruct S<T>(Box<T>) where T: ?Sized;\nenum En<T> where T: ?Sized { A(Box<T>) }\ntrait Tr1 { fn m<T>() where T: ?Sized; }\ntrait Tr2 { type X<T> where T: ?Sized; }\ntype A<T: ?Sized> = Box<T>;\n", None, None),
+        ("trait Tr where Self: ?Sized {}\n", Some((1, "this relaxed bound is not permitted here")), Some((1, "this relaxed bound is not permitted here"))),
+        ("trait Tr<T> { fn m() where T: ?Sized; }\n", Some((1, "this relaxed bound is not permitted here")), Some((1, "this relaxed bound is not permitted here"))),
+        ("fn f<T>() where T: ?Sized + ?Sized {}\n", Some((1, "duplicate relaxed `Sized` bounds")), Some((1, "duplicate relaxed `Sized` bounds"))),
+        ("fn f<T>() where T: Iterator, T::Item: ?Sized {}\n", Some((1, "this relaxed bound is not permitted here")), Some((1, "this relaxed bound is not permitted here"))),
+    ]);
+}
+
+#[test]
+fn part151_unknown_types_in_impl_bounds() {
+    // (an impl header's parameter bounds and where clause name a type nothing declares: rustc's "cannot find type
+    // `Cow` in this scope" (trait-bounds/impl-bound-with-references-error.rs). A std type the prelude declares for its
+    // own use (`Cow`, `Path`, `Rc`) counts only where the program imports it; not Vec, Option or a qualified path.
+    // A bound argument's error is at the argument, not in a literal of an earlier line, `extern "C" fn()`)
+    part118_cases(&[
+        ("pub enum LabelText { Plain }\nimpl<T> From<T> for LabelText where T: Into<Cow<'static, str>> {\n    fn from(_: T) -> Self { LabelText::Plain }\n}\n", Some((2, "cannot find type `Cow` in this scope")), Some((2, "cannot find type `Cow` in this scope"))),
+        ("struct S;\nimpl<T: AsRef<Path>> From<T> for S { fn from(_: T) -> S { S } }\n", Some((2, "cannot find type `Path` in this scope")), Some((2, "cannot find type `Path` in this scope"))),
+        ("struct W<T>(T);\nimpl<T> W<T> where T: Into<Rc<str>> {}\n", Some((2, "cannot find type `Rc` in this scope")), Some((2, "cannot find type `Rc` in this scope"))),
+        ("use std::borrow::Cow;\npub enum L { P }\nimpl<T> From<T> for L where T: Into<Cow<'static, str>> { fn from(_: T) -> Self { L::P } }\n", None, None),
+        ("struct W<T>(T);\nimpl<T: Into<Vec<u8>>> W<T> {}\nimpl<T> W<Option<T>> where T: AsRef<str> {}\nimpl<T> W<(T,)> where T: Into<std::rc::Rc<str>> {}\n", None, None),
+        ("use std::rc::*;\nstruct W<T>(T);\nimpl<T> W<T> where T: Into<Rc<str>> {}\n", None, None),
+        ("struct Path;\ntype Name = String;\nstruct W<T>(T);\nimpl<T: AsRef<Path>> W<T> {}\nimpl<T: Into<Name>> W<(T,)> {}\n", None, None),
+        ("fn f<T: Into<extern \"C\" fn()> +\n    Into<C>>() {}\n", Some((2, "cannot find type `C` in this scope")), Some((2, "cannot find type `C` in this scope"))),
+    ]);
+}
+
+#[test]
+fn part151_unknown_let_types_in_uncalled_fns() {
+    // (`let _: A = x.boo()` in a generic fn nothing calls, A an associated type named without `Self::` or nothing at
+    // all: the placeholder instance's "cannot find type" is kept (associated-types/associated-types-eq-1.rs). Not a
+    // parameter, an item of the program's (in a block, a module, a macro's), an alias or a name a `use` brings)
+    part118_cases(&[
+        ("pub trait Foo { type A; fn boo(&self) -> <Self as Foo>::A; }\nfn foo2<I: Foo>(x: I) { let _: A = x.boo(); }\n", Some((2, "cannot find type `A`")), Some((2, "cannot find type `A`"))),
+        ("struct S;\nimpl S {\n    fn g<T: Clone>(t: T) { let _: Nope = t.clone(); }\n}\n", Some((3, "cannot find type `Nope`")), Some((3, "cannot find type `Nope`"))),
+        ("fn f<T: Default>() { let _: T = T::default(); }\nstruct L;\nfn g<T>(_: T) { let _: L = L; type Al = u8; let _: Al = 1; }\nuse std::rc::Rc;\nfn h<T>(t: T) { let _: Rc<T> = Rc::new(t); }\n", None, None),
+        ("use std::cmp::*;\nfn f<T>(_t: T) { let _: Ordering = Ordering::Less; }\n", None, None),
+        ("use std::collections::HashMap as Map;\nfn f<T: std::hash::Hash + Eq>(_t: T) { let _: Map<T, u8> = Map::new(); }\n", None, None),
+        ("mod m { pub struct X; pub fn f<T>(_t: T) { let _: X = X; } }\n", None, None),
+        ("fn f<T: Clone>(t: T) { struct L; let _: L = L; let _ = t.clone(); }\n", None, None),
+        ("fn f<T: Clone>(t: T) { let _: L = L; struct L; let _ = t.clone(); }\n", None, None),
+        ("trait Tr { fn d(&self) -> u8 where Self: Sized { let _: Self; 0 } }\n", None, None),
+        ("macro_rules! mk { () => { struct Made; } }\nmk!();\nfn f<T: Clone>(t: T) { let _: Made = Made; let _ = t.clone(); }\n", None, None),
+        ("fn f<T: Iterator>(t: T) { let _: Option<T::Item> = { let mut t = t; t.next() }; }\n", None, None),
+        ("enum Ev { A }\nfn f<T: Clone>(t: T) { let _: Ev = Ev::A; let _ = t.clone(); }\n", None, None),
+        ("fn f<T: Clone, const N: usize>(t: T) { let _: [T; N] = std::array::from_fn(|_| t.clone()); }\n", None, None),
+        ("type Res<T> = Result<T, ()>;\nfn f<T: Clone>(t: T) -> Res<T> { let r: Res<T> = Ok(t.clone()); r }\n", None, None),
+        ("fn f<T>(_t: T) { let _: Box<dyn Fn()> = Box::new(|| ()); let _: String = String::new(); let _: Option<u8> = None; }\n", None, None),
+        ("fn f<T: Default>() -> T { let x: T = Default::default(); x }\nfn g<T: Iterator>() -> Option<T::Item> { None }\n", None, None),
+        ("use std::rc::Rc;\nuse std::cell::RefCell;\nfn f<T>(t: T) { let _: Rc<RefCell<T>> = Rc::new(RefCell::new(t)); }\n", None, None),
+        ("fn f<T: std::str::FromStr>(s: &str) { let _: Result<T, T::Err> = s.parse(); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part151_unused_parameters_with_where_clauses() {
+    // (E0392: bounds and where clauses are no uses of a parameter (`struct Foo<T> where T: Copy;`,
+    // where-clauses/where-clause-on-unit-struct.rs), nor lifetime bounds; an associated type binding's value is,
+    // once the bound's subject and trait arguments are (`F: Iterator<Item = A>`, `F: FnOnce() -> R`, not
+    // `F: Fn(A) -> R`'s A or R), as rustc's identify_constrained_generic_params. A field's `P::T` uses the trait
+    // arguments of P's bounds (`struct B<'a, P: IntoRef<'a>>(P::T)`, associated-types/issue-21726.rs))
+    part118_cases(&[
+        ("struct Foo<T> where T: Copy;\n", Some((1, "parameter `T` is never used")), Some((1, "parameter `T` is never used"))),
+        ("struct P<A, F: Fn(A)>(F);\n", Some((1, "parameter `A` is never used")), Some((1, "parameter `A` is never used"))),
+        ("struct P<'a, T: 'a>(T);\n", Some((1, "parameter `'a` is never used")), Some((1, "parameter `'a` is never used"))),
+        ("enum E<T> where T: Clone { A }\n", Some((1, "parameter `T` is never used")), Some((1, "parameter `T` is never used"))),
+        ("struct P<A, F: Iterator<Item = A>>(F);\nstruct Q<A, F>(F) where F: Fn() -> A;\nstruct R<'a, T: 'a>(&'a T);\nstruct S<T: Copy>(T);\n", None, None),
+        ("struct S<T, U>(T) where T: AsRef<U>;\n", Some((1, "parameter `U` is never used")), Some((1, "parameter `U` is never used"))),
+        ("struct S<F: Fn(A) -> R, A, R>(F);\n", Some((1, "parameter `A` is never used")), Some((1, "parameter `A` is never used"))),
+        ("struct S<T, U, V>(T) where T: Tr<U, Out = V>;\ntrait Tr<X> { type Out; }\n", Some((1, "parameter `U` is never used")), Some((1, "parameter `U` is never used"))),
+        ("struct S<F, R>(F) where F: FnOnce() -> R;\n", None, None),
+        ("struct S<T: Iterator<Item = U>, U>(T);\n", None, None),
+        ("struct S<'a, T: Iterator<Item = &'a u8>>(T);\n", None, None),
+        ("struct S<T, U>(T) where T: Tr<Out = U>;\ntrait Tr { type Out; }\n", None, None),
+        ("struct S<T, U, V>(T, U) where T: Tr<U, Out = V>;\ntrait Tr<X> { type Out; }\n", None, None),
+        ("struct S<T, U>(T) where T: Tr, T::Out: Iterator<Item = U>;\ntrait Tr { type Out; }\n", None, None),
+        ("struct S<T, U>(T) where T: Tr<Out: Iterator<Item = U>>;\ntrait Tr { type Out; }\n", None, None),
+        ("trait IntoRef<'a> { type T: Clone; }\nstruct B<'a, P: IntoRef<'a>>(P::T);\n", None, None),
+        ("trait Tr<'a> { type D; }\nenum A<'a, R: Tr<'a>> { N(Box<R::D>) }\n", None, None),
+        ("trait AL<T> { type AT; }\nstruct G<T, U: AL<T>> { _d: U::AT }\n", None, None),
+        ("trait St<E> { type RT: ?Sized; }\ntrait En {}\nstruct SS<S, E> where S: St<E>, E: En { _d: Box<S::RT> }\n", None, None),
+        ("trait Tr<X> { type O; }\nstruct Q<T, X, Y>(T, <T as Tr<X>>::O) where T: Tr<X> + Tr<Y>;\n", Some((2, "parameter `Y` is never used")), Some((2, "parameter `Y` is never used"))),
+        ("trait Tr<X> { type O; }\nstruct Q<T, X>(T) where T: Tr<X>;\n", Some((2, "parameter `X` is never used")), Some((2, "parameter `X` is never used"))),
+        ("trait Tr<X> { type O; }\nstruct Q<T: Tr<X>, X>(Vec<T>);\n", Some((2, "parameter `X` is never used")), Some((2, "parameter `X` is never used"))),
+    ]);
+}
+
+#[test]
+fn part151_associated_types_as_values() {
+    // (`T::Item` as a value: no associated function or constant named `Item` for a parameter bounded by std's traits
+    // only, E0599 (associated-types/associated-type-as-value.rs). Not a program trait's constant (`T::Out` of a
+    // `trait Tr { const Out: u8; }`) or fn, nor a CamelCase constant any impl of the program's has)
+    part118_cases(&[
+        ("fn foo<T: Iterator>() { T::Item; }\n", Some((1, "no associated function or constant named `Item` found for type parameter `T`")), Some((1, "no associated function or constant named `Item` found for type parameter `T`"))),
+        ("#[allow(non_upper_case_globals, non_snake_case)]\nmod m {\n    pub trait Tr { const Out: u8; }\n    pub fn foo<T: Tr>() -> u8 { T::Out }\n    pub trait Tr2 { fn New() -> Self; }\n    pub fn bar<T: Tr2>() -> T { T::New() }\n}\nfn f<T: Default>() -> T { T::default() }\n", None, None),
+        ("fn f<T>() { T::Item; }\n", Some((1, "no associated function or constant named `Item` found for type parameter `T`")), Some((1, "no associated function or constant named `Item` found for type parameter `T`"))),
+        ("fn f<T: Default>() { let _ = T::Default; }\n", Some((1, "no associated function or constant named `Default` found for type parameter `T`")), Some((1, "no associated function or constant named `Default` found for type parameter `T`"))),
+    ]);
+}

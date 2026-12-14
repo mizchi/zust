@@ -3583,31 +3583,98 @@ fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields
         let (mut e, mut o) = (false, false);
         lifetimes(t, &mut lts, &mut e, &mut o);
     }
-    for (t, bs) in &g.preds {
-        ty_names(t, &mut names);
+    // (a bound or a where clause is no use of a parameter (`struct Foo<T> where T: Copy;`, `T: 'a` of an `'a`, E0392),
+    // but an associated type's value is, once the bound's subject and trait arguments are used: rustc's parameters
+    // constrained by a projection, `struct P<A, F: Iterator<Item = A>>(F)`, `F: FnOnce() -> [A; 10]`)
+    let mut projections: Vec<(Vec<String>, Vec<String>, Vec<&PTy>)> = vec![];
+    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((Some(n), None, bs)) } else { None })
+        .chain(g.preds.iter().map(|(t, bs)| (None, Some(t), bs)));
+    // (a field's `P::T` is `<P as IntoRef<'a>>::T` of the bound that declares T: that bound's trait arguments are used
+    // (associated-types/issue-21726.rs's `struct B<'a, P: IntoRef<'a>>(P::T)`). Of each bound of P, as which one
+    // declares T is not known here)
+    // (the fields' text, read only for a parameter with a bound that has arguments)
+    let texts: std::cell::OnceCell<Vec<String>> = std::cell::OnceCell::new();
+    let projected = |n: &str| texts.get_or_init(|| tys.iter().map(|t| crate::parse::ty_text(t)).collect()).iter().any(|s| s.match_indices(n).any(|(k, _)| {
+        s[k + n.len()..].starts_with("::") && s[..k].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == ':'))
+    }));
+    let with_args = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, bp) if bp.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_) | crate::parse::GArg::Lifetime(_))))));
+    for (param, subject, bs) in subjects.clone() {
+        if !with_args(bs) {
+            continue;
+        }
+        let own = param.map(String::as_str).or(match subject {
+            Some(PTy::Path(None, p)) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => Some(p.segs[0].name.as_str()),
+            _ => None,
+        });
+        if !own.is_some_and(|n| projected(n)) {
+            continue;
+        }
         for b in bs {
-            if let Bound::Trait(_, bp) = b {
-                let bt = PTy::Path(None, bp.clone());
-                ty_names(&bt, &mut names);
-                let (mut e, mut o) = (false, false);
-                lifetimes(&bt, &mut lts, &mut e, &mut o);
+            let Bound::Trait(_, bp) = b else { continue };
+            for a in bp.segs.iter().flat_map(|s| &s.args) {
+                match a {
+                    crate::parse::GArg::Ty(t) => {
+                        ty_names(t, &mut names);
+                        let (mut e, mut o) = (false, false);
+                        lifetimes(t, &mut lts, &mut e, &mut o);
+                    }
+                    crate::parse::GArg::Lifetime(l) => lts.push(l.clone()),
+                    _ => {}
+                }
             }
         }
     }
-    // (a parameter used in another one's bound counts: `struct P<A, F: FnOnce() -> [A; 10]>(F)`)
-    for p in &g.params {
-        if let GParam::Ty(_, bs, _) = p {
-            for b in bs {
-                match b {
-                    Bound::Trait(_, bp) => {
-                        let bt = PTy::Path(None, bp.clone());
-                        ty_names(&bt, &mut names);
-                        let (mut e, mut o) = (false, false);
-                        lifetimes(&bt, &mut lts, &mut e, &mut o);
+    for (param, subject, bs) in subjects {
+        for b in bs {
+            let Bound::Trait(_, bp) = b else { continue };
+            // (a bound with no associated type's value constrains nothing)
+            if !bp.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..))) || s.fn_args.as_ref().is_some_and(|(_, o)| o.is_some())) {
+                continue;
+            }
+            let (mut inputs, mut outputs): (Vec<&PTy>, Vec<&PTy>) = (subject.into_iter().collect(), vec![]);
+            let mut input_lts = vec![];
+            for seg in &bp.segs {
+                for a in &seg.args {
+                    match a {
+                        crate::parse::GArg::Bind(_, t) => outputs.push(t),
+                        crate::parse::GArg::Ty(t) => inputs.push(t),
+                        crate::parse::GArg::Lifetime(l) => input_lts.push(l.clone()),
+                        crate::parse::GArg::Const(_) => {}
                     }
-                    Bound::Lifetime(l) => lts.push(l.clone()),
+                }
+                if let Some((ins, out)) = &seg.fn_args {
+                    inputs.extend(ins);
+                    outputs.extend(out.as_deref());
                 }
             }
+            if outputs.is_empty() {
+                continue;
+            }
+            let mut input_names: Vec<String> = param.into_iter().cloned().collect();
+            for t in inputs {
+                ty_names(t, &mut input_names);
+                let (mut e, mut o) = (false, false);
+                lifetimes(t, &mut input_lts, &mut e, &mut o);
+            }
+            projections.push((input_names, input_lts, outputs));
+        }
+    }
+    let param_named = |n: &str| g.params.iter().any(|p| matches!(p, GParam::Ty(x, ..) | GParam::Lifetime(x) if x == n));
+    while !projections.is_empty() {
+        let before = projections.len();
+        projections.retain(|(input_names, input_lts, outputs)| {
+            let used = input_names.iter().all(|n| !param_named(n) || names.contains(n)) && input_lts.iter().all(|l| !param_named(l) || lts.contains(l));
+            if used {
+                for t in outputs {
+                    ty_names(t, &mut names);
+                    let (mut e, mut o) = (false, false);
+                    lifetimes(t, &mut lts, &mut e, &mut o);
+                }
+            }
+            !used
+        });
+        if projections.len() == before {
+            break;
         }
     }
     // (`Self` in an invariant place, `PhantomData<*mut Self>`, makes each parameter invariant: rustc's variance of the
