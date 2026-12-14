@@ -5,14 +5,15 @@ name: Pages
 #   /dashboard/  site/dashboard/, the development retrospective; its data comes from scripts/retro/extract.py
 #   /crates/     site/crates/, which crates zustc builds; its data is cratebench/survey/results.json and history.tsv,
 #                which the Crate survey workflow commits
-#   /compare/    site/compare/, zust against cargo (rustc), forge and blaze; its data is committed in site/compare/data/
-#                (bench/realworld.py --json, and numbers copied from the reports)
+#   /compare/    site/compare/, zust against rustc, blaze and forge; its data is committed in site/compare/data/
+#                (bench/realworld.py --json, rustc_ratio.json from the rustc ratio workflow, and numbers copied from the
+#                reports)
 #   /dev/bench/  written by the Benchmark workflow (github-action-benchmark); left as it is here
 # It runs after each benchmark run, since the tests/ui pass rates on the dashboard come from that run's results, and after
-# each crate survey (its commit to main says [skip ci], which a push trigger would not see).
+# each crate survey and each rustc ratio run (their commits to main say [skip ci], which a push trigger would not see).
 on:
   workflow_run:
-    workflows: [Benchmark, Crate survey]
+    workflows: [Benchmark, Crate survey, rustc ratio]
     types: [completed]
     branches: [main]
   push:

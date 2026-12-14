@@ -179,14 +179,18 @@
       <li><b>cargo</b>: rustc's debug profile, incremental. <b>blaze</b>: <code>blaze build</code>, its daemon stopped before
         the cold build and left up for the others, as it is meant to be used. <b>forge</b>: <code>forge build</code> (debug),
         with an empty store of its own before the cold build. The weekly <code>rustc ratio</code> workflow keeps a floor under
-        each ratio against rustc (<code>bench/rustc_ratio.txt</code>).</li>
+        each ratio against rustc (<code>bench/rustc_ratio.txt</code>) and, on main, commits what it measured as
+        <code>site/compare/data/rustc_ratio.json</code>, which this page reads: the cells against rustc follow it week by
+        week, below a floor too.</li>
     </ul>
     <p class="note">To measure the apps again (after <code>cargo build --release -p zustc -p zago</code>; forge from
       <code>$FORGE</code>, the PATH or <code>~/.forge/bin</code>, blaze from <code>$BLAZE</code> or the PATH):</p>
     <pre class="cmd">python3 bench/realworld.py --reps 3 --no-valgrind --tools cargo,forge,blaze --json site/compare/data/realworld.json</pre>
-    <p class="note">The page reads that file as it is, and <code>site/compare/data/compare.json</code> for the rest: one entry
-      in its <code>runs</code> per measurement, copied from the report it names. A new run there takes the place of an older
-      one pattern by pattern.</p>
+    <p class="note">The page reads that file as it is, <code>rustc_ratio.json</code> from the weekly workflow
+      (<code>python3 bench/rustc_ratio.py measure --out out/rustc_ratio.json</code>, then <code>python3 bench/rustc_ratio.py
+      site --head out/rustc_ratio.json --out site/compare/data/rustc_ratio.json</code> by hand), and
+      <code>site/compare/data/compare.json</code> for the rest: one entry in its <code>runs</code> per measurement, copied
+      from the report it names. A newer run takes the place of an older one pattern by pattern.</p>
   </section>
 </main>
 <footer class="wrap foot">From <a href="https://github.com/mizchi/zust">mizchi/zust</a>: <a href="https://github.com/mizchi/zust/tree/main/bench">bench/</a>
@@ -503,12 +507,14 @@
         return [r.key, col.label, c.fail && c.fail.who === 'zust' ? {v: 'fails', cls: 'behind'} : fmtMs(c.z),
           c.fail && c.fail.who !== 'zust' ? 'fails' : c.o != null ? `${fmtMs(c.o)}${c.tool === 'rustc' && M.target.key === 'rustc' ? ' (rustc -C incremental)' : ''}` : '—',
           c.fail ? '—' : {v: fmtX(c.r), cls: c.r > 1 ? 'ahead' : 'behind'},
-          {v: `${c.run.date} · ${c.run.source}`, cls: 'src'}];
+          {v: c.run.url ? el('a', {href: c.run.url}, `${c.run.date} · ${c.run.source}`) : `${c.run.date} · ${c.run.source}`, cls: 'src'}];
       }))), 2);
   }
 
-  function render(RW, C) {
-    const runs = [...C.runs, ...(RW ? [realworldRun(RW)] : [])].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  function render(RW, RR, C) {
+    // (newest first: a pattern's cell is the first run that measured it; on the same date the weekly run comes first)
+    const runs = [...(RR && RR.times ? [RR] : []), ...C.runs, ...(RW ? [realworldRun(RW)] : [])]
+      .sort((a, b) => (a.date.slice(0, 10) < b.date.slice(0, 10) ? 1 : a.date.slice(0, 10) > b.date.slice(0, 10) ? -1 : 0));
     const Ms = Object.fromEntries(C.targets.map((t) => [t.key, matrixOf(C, runs, t)]));
     const [R, B, F] = C.targets.map((t) => Ms[t.key]);
 
@@ -612,12 +618,15 @@
     }
   }
 
-  let RW = null, C = null;
-  const draw = () => { if (C) render(RW, C); };
+  // (realworld.json and rustc_ratio.json are optional: rustc_ratio.json exists once the weekly workflow has run on main)
+  let RW = null, RR = null, C = null;
+  const draw = () => { if (C) render(RW, RR, C); };
+  const optional = (f) => fetch(f).then((r) => (r.ok ? r.json() : null)).catch(() => null);
   Promise.all([
-    fetch('data/realworld.json').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    optional('data/realworld.json'),
+    optional('data/rustc_ratio.json'),
     fetch('data/compare.json').then((r) => { if (!r.ok) throw new Error(`compare.json: ${r.status}`); return r.json(); }),
-  ]).then(([a, b]) => { RW = a; C = b; draw(); document.body.dataset.ready = '1'; })
+  ]).then(([a, w, b]) => { RW = a; RR = w; C = b; draw(); document.body.dataset.ready = '1'; })
     .catch((e) => { document.getElementById('lede').textContent = `The data did not load (${e.message}).`; });
   let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(draw, 150); });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
