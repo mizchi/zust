@@ -17,22 +17,18 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 18:55 UTC on `9fa0632`: 271 of 273 crates build (99.4% of their downloads); 5 errors in 3 packages.
+Survey of 2026-12-14 19:35 UTC on `7187c33`: 272 of 273 crates build (99.6% of their downloads); 1 errors in 1 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.3% | 0 |
-| 2 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.2% | 0 |
-| 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 0 |
-| 4 | moving a captured value out of a closure is not supported | none yet | 0.1% | 0 |
+| 1 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.4% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 1 | mismatched types (to sort by cause) |
 
-No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.3%); the size for values of type `…` cannot be known at compilati… (0.2%); moving a captured value out of a closure is not supported (0.1%).
+No issue yet, the next to file: the size for values of type `…` cannot be known at compilati… (0.4%).
 
 <!-- /crate-priorities -->
 
