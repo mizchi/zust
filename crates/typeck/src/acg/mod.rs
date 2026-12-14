@@ -5076,7 +5076,7 @@ impl Cx<'_> {
                         if let Some(t) = ann_ty {
                             let a = self.parse_ty(t)?;
                             if self.user_code && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                                return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                                return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                             }
                             self.rg_let_uninit(None, t, *let_at);
                         }
@@ -5117,7 +5117,7 @@ impl Cx<'_> {
                     // (a written type that names a struct of the program's whose parameter's bound does not hold, as of a
                     // named binding: `let _: AssertSync<Foo> = ..;` (E0277))
                     if self.user_code && let Some(a) = ann && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                        return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                        return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                     }
                     let ann = ann.map(|a| {
                         if has_hole(self.prog, a) { self.peek(init).map_or(a, |t| fill_let_holes(self.prog, a, t)) } else { a }
@@ -5230,7 +5230,7 @@ impl Cx<'_> {
                             // hold: `let baz: Foo<usize>` with `struct Foo<T: Trait>` (E0277))
                             if self.user_code {
                                 if let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                                    return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                                    return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                                 }
                             }
                             match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {

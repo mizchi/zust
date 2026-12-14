@@ -1624,6 +1624,7 @@ compile-fail	closures/closure-arg-assoc-type-mismatch.rs
 compile-fail	closures/closure-arg-borrow-ice-issue-152331.rs
 compile-fail	closures/closure-arg-type-mismatch-method-receiver.rs
 compile-fail	closures/closure-array-break-length.rs
+compile-fail	closures/closure-bounds-cant-promote-superkind-in-struct.rs
 compile-fail	closures/closure-bounds-static-cant-capture-borrowed.rs
 compile-fail	closures/closure-bounds-subtype.rs
 run-pass	closures/closure-capture-after-clone.rs

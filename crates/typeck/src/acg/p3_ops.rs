@@ -2416,6 +2416,25 @@ impl Cx<'_> {
                 let name = crate::traits::display_ty(self.prog, bad);
                 return err(span, format!("the size for values of type `{name}` cannot be known at compilation time (E0277)"));
             }
+            // (and a bound of its parameters that its arguments do not meet: `W(1u8)`, `W { t }` or `E::A(t)` with
+            // `struct W<T: Wf>`, of a u8 without the impl or an unbounded `t: T` (E0277))
+            // (at the start of the first field's value whose type names the parameter, where rustc points: `&mut n`
+            // of `C { value: &mut n }`. Not a union's, which rustc reports at its path, as struct_lit's check of the
+            // Copy parameters does (`U { a: Rc::new(0u32) }` of a `union U<T: Copy>`))
+            if (self.prog.unions.is_empty() || !self.prog.unions.contains(&self.prog.structs[self.prog.base_of(inst) as usize].name))
+                && let Some((x, tr)) = self.unmet_adt_bound(t, 0)
+            {
+                let message = self.unmet_adt_message(x, &tr);
+                let p = self.prog;
+                let k = p.adt_trait_bounds.get(&p.base_of(inst)).into_iter().flatten()
+                    .find(|(k, b)| b.trim() == tr && p.structs[inst as usize].args.get(*k) == Some(&x))
+                    .map(|(k, _)| *k as u32);
+                let at = k.and_then(|k| args.iter().find(|(fi, _)| gen_fields.get(*fi).is_some_and(|f| names_param(p, f.1, k, 0))));
+                return match at {
+                    Some((_, e)) => Err(self.at(expr_start(e), message)),
+                    None => err(span, message),
+                };
+            }
         }
         let a = match hint {
             Some(d) if t == self.ret => d,
@@ -3411,6 +3430,20 @@ pub(crate) fn copy_mut_ref(p: &Program, t: Ty, depth: u32) -> bool {
         Ty::Array(e, _) => depth < 16 && copy_mut_ref(p, *e, depth + 1),
         Ty::Struct(sid) if p.is_tuple(sid) => depth < 16 && p.structs[sid as usize].fields.iter().any(|f| copy_mut_ref(p, f.1, depth + 1)),
         Ty::Struct(sid) => depth < 16 && copy_needs_args(p, sid) && p.structs[sid as usize].args.iter().any(|&a| copy_mut_ref(p, a, depth + 1)),
+        _ => false,
+    }
+}
+
+/// t names the type parameter k (`Ty::Param(k)`), in it anywhere
+fn names_param(p: &Program, t: Ty, k: u32, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match t {
+        Ty::Param(i) => u32::from(i) == k,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => names_param(p, *i, k, depth + 1),
+        Ty::Struct(s) => p.structs[s as usize].args.iter().any(|&a| names_param(p, a, k, depth + 1)),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| names_param(p, a, k, depth + 1)),
         _ => false,
     }
 }

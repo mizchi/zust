@@ -1302,6 +1302,57 @@ impl TraitDb {
         true
     }
 
+    /// A type parameter's placeholder t surely lacks the program's trait tr (written without arguments): no impl of
+    /// tr is for a type parameter (`impl<T> Tr for T`), and none of t's bounds is tr nor has it among its supertraits
+    /// (its where-Self edges too), all the way up. std's traits (and another crate's) cannot have a trait of the
+    /// program's as a supertrait. Its bounds are its whole environment, so this holds whatever the parameter is
+    #[cold]
+    #[inline(never)]
+    pub fn placeholder_lacks_own(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        let Some(bs) = &p.structs[sid as usize].placeholder else { return false };
+        if tr.contains(['<', '(', '=', '\'', ':', ' ']) || !self.user.contains(tr) {
+            return false;
+        }
+        // (a projection of a trait whose arguments bound it, `<__impl0 as Tr<A : Wf>>::A` of `x: impl Tr<A: Wf>`:
+        // its placeholder may not have that bound)
+        if p.tn(t).replace("::", "").contains(':') {
+            return false;
+        }
+        // (nor one of the program's trait: its where clauses on a generic associated type, `for<'a> Self::Gat<'a>:
+        // OtherTrait`, are not read into its bounds (associated-type-bounds/nested-gat-projection.rs). std's (`<I as
+        // Iterator>::Item`) has the fn's where clauses on it)
+        if p.assoc_placeholder_of(sid).is_some_and(|(_, b, _)| self.user.contains(trait_name(&b))) {
+            return false;
+        }
+        if self.clauses.get(tr).into_iter().flatten().any(|c| c.self_ty.is_none_or(|s| matches!(s, Ty::Param(_)) || p.names_placeholder(s, 0))) {
+            return false;
+        }
+        let mut todo: Vec<&str> = bs.iter().map(|b| b.trim()).collect();
+        let mut seen: Vec<&str> = vec![];
+        while let Some(b) = todo.pop() {
+            if b.starts_with(['\'', '?', '#']) {
+                continue;
+            }
+            // (a bound under a binder, `for<'a> Tr<'a>`, or of a path: its trait's name)
+            let b = b.strip_prefix("for<").and_then(|r| r.split_once('>')).map_or(b, |(_, r)| r.trim());
+            let n = trait_name(b);
+            let n = n.path_tail().unwrap_or(n);
+            if n == tr {
+                return false;
+            }
+            if seen.contains(&n) {
+                continue;
+            }
+            seen.push(n);
+            if self.user.contains(n) {
+                todo.extend(self.assoc_supers.get(n).into_iter().flatten().map(|s| s.trim()));
+                todo.extend(p.trait_supers.get(n).into_iter().flatten().map(|s| s.trim()));
+            }
+        }
+        true
+    }
+
     /// Whether a bound b of a type parameter gives it the auto trait tr: b itself, or a trait of the program's with
     /// tr among its supertraits, all the way up (Some(false): surely not; None: a trait zustc does not know)
     pub fn gives_auto(&self, p: &Program, b: &str, tr: &str) -> Option<bool> {

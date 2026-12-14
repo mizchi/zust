@@ -2440,6 +2440,16 @@ impl Insts {
                 if prog.tdb.placeholder_lacks(prog, t, tr.trim()) {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr.trim()), crate::traits::SOLVED_NO));
                 }
+                // (and the program's trait of one that no impl for a type parameter and none of its bounds (through
+                // their supertraits) gives (`need(t)` of an unbounded `t: T` for `fn need<T: Wf>`), where the solver,
+                // with the placeholder's bounds as its whole environment, agrees: the same, whatever the caller's
+                // parameters are)
+                if own && !tr.contains(['<', '(', '=', '\''])
+                    && prog.tdb.placeholder_lacks_own(prog, t, tr.trim())
+                    && prog.tdb.excludes_rigid(prog, t, tr.trim())
+                {
+                    return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), tr.trim().replace("__u_", ""), crate::traits::SOLVED_NO));
+                }
                 if self.lenient && tr.starts_with("Fn") && !own && prog.is_placeholder_ty(t)
                     && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
                     && prog.tdb.placeholder_callable_lacks(prog, t, tr, &gn, &args)
@@ -16279,7 +16289,8 @@ impl Program {
         let mut stack: Vec<&str> = vec![b];
         let wants_sized = want.contains(&"Sized") && !self.trait_sized_supers.is_empty();
         while let Some(b) = stack.pop() {
-            let tr = b.split('<').next().unwrap_or(b).trim();
+            // (`FnOnce() -> u8`'s trait is `FnOnce`)
+            let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
             let tr = tr.path_tail().unwrap_or(tr);
             if want.contains(&tr) {
                 return true;
@@ -16288,6 +16299,19 @@ impl Program {
                 continue;
             }
             seen.push(tr);
+            // (a lifetime bound, `F: 'static`, implies no trait; std's closure traits only each other: `Fn: FnMut`,
+            // `FnMut: FnOnce`, so `F: FnOnce()` is not `F: Send` (closures/closure-bounds-cant-promote-superkind-in-struct))
+            if tr.starts_with('\'') {
+                continue;
+            }
+            if matches!(tr, "Fn" | "FnMut" | "FnOnce") && !self.user_traits.contains(tr) {
+                stack.extend(match tr {
+                    "Fn" => &["FnMut"][..],
+                    "FnMut" => &["FnOnce"][..],
+                    _ => &[][..],
+                });
+                continue;
+            }
             if matches!(tr, "Sized" | "?Sized" | "Send" | "Sync" | "Unpin" | "Debug" | "Display" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Copy") {
                 // (std's supertraits of these: `Ord: Eq + PartialOrd`, `Eq: PartialEq`, `PartialOrd: PartialEq`,
                 // `Copy: Clone`. `Q: Ord` is `Q: Eq`, as the blanket impl of equivalent's `Comparable` needs)
@@ -16304,6 +16328,10 @@ impl Program {
                 continue;
             }
             if self.trait_marker_supers.get(tr).is_some_and(|ms| ms.iter().any(|m| want.contains(&m.as_str()) || (m == "Copy" && want.contains(&"Clone")))) {
+                return true;
+            }
+            // (the auto traits a trait of the program's declares on Self: `trait Tr: Send`)
+            if self.tdb.auto_supers.get(tr).is_some_and(|ms| ms.iter().any(|m| want.contains(&m.as_str()))) {
                 return true;
             }
             if wants_sized && self.trait_sized_supers.get(tr).is_some_and(|&qualified| qualified || !self.user_traits.contains("Sized")) {
