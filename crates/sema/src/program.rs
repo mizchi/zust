@@ -2619,6 +2619,9 @@ impl Insts {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.path_tail().unwrap_or(n);
                     let inst_tr = || {
+                        if n == "From" && let Some(input) = prog.projection_bound_input(b, tr, &gn, &args) {
+                            return Some(format!("From<{}>", prog.tn(input)));
+                        }
                         // Substitute array lengths as consts before displaying the bound's argument.
                         if n == "From" && tr.contains(';')
                             && let Some((_, inputs)) = crate::ast_summary::bound_args(tr)
@@ -9047,6 +9050,15 @@ impl Program {
             self.fill_trait_type_defaults(tr, object, &mut positional).map_err(|_| ())?;
         }
         Ok(Some((positional, parts)))
+    }
+
+    /// An object binding has one declaring trait, including inherited members.
+    pub(crate) fn object_binding_owner<'a>(&'a self, principal: &'a str, member: &str) -> Option<&'a str> {
+        let declares = |tr: &str| self.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned()));
+        let traits = self.supertrait_repetitions(principal);
+        let mut owners = traits.iter().filter(|(tr, _)| declares(tr));
+        let (&owner, &repeated) = owners.next()?;
+        (!repeated && owners.next().is_none()).then_some(owner)
     }
 
     /// A trait object's bindings against the bounds with bindings its trait declares on them: `dyn Obj<U = i32, V =
@@ -18076,6 +18088,38 @@ impl Program {
         None
     }
 
+    /// Resolve a conversion's associated input using its declaring trait and arguments.
+    fn projection_bound_input(&self, sig: &FnSig, bound: &str, names: &[&str], arguments: &[Ty]) -> Option<Ty> {
+        let (_, inputs) = crate::ast_summary::bound_args(bound)?;
+        let [TySyn::Assoc(subject, member)] = inputs.as_slice() else { return None };
+        let TySyn::Named(parameter) = &**subject else { return None };
+        if member.contains([':', '#']) {
+            return None;
+        }
+        let index = names.iter().position(|&name| name == parameter)?;
+        let (owner, inputs) = if parameter == "Self" {
+            let tr = sig.trait_of.as_deref()?;
+            let count = *self.trait_ngen.get(tr)?;
+            let positional = names.get(1..count)?;
+            let bound = if positional.is_empty() { tr.to_owned() } else { format!("{tr}<{}>", positional.join(", ")) };
+            bound_projection_owner(self, subject, &bound, member)?
+        } else {
+            let mut owners = sig.generics.get(index)?.1.iter()
+                .filter_map(|bound| bound_projection_owner(self, subject, bound, member));
+            let owner = owners.next()?;
+            if owners.any(|other| other != owner) {
+                return None;
+            }
+            owner
+        };
+        let values = inputs.iter().map(|input| {
+            let ty = self.resolve_g(input, names).ok()?;
+            let ty = self.subst(ty, arguments);
+            (!self.has_param(ty) && !self.mentions_assoc(ty)).then_some(ty)
+        }).collect::<Option<Vec<_>>>()?;
+        self.unique_assoc_of_targs(*arguments.get(index)?, &owner, &values, member)
+    }
+
     /// The associated type name of concrete type t (u32 for `impl Iterator for Counter { type Item = u32; }`)
     /// The associated type `name` of the impl of trait tr with arguments args for t: the impls whose self type and
     /// trait arguments match exactly (crate::traits::mtch), one definition or none
@@ -22470,7 +22514,7 @@ fn self_qualified_plain(b: &str) -> String {
     out
 }
 
-fn dyn_marks(s: &str) -> impl Iterator<Item = u8> + '_ {
+pub(crate) fn dyn_marks(s: &str) -> impl Iterator<Item = u8> + '_ {
     s.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter_map(|w| dyn_param_mark(w).map(|x| x.0))
 }
 
