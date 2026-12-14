@@ -12,6 +12,7 @@ concurrency:
 
 permissions:
   contents: write
+  statuses: write
   deployments: write
 
 env:
@@ -46,14 +47,18 @@ jobs:
       - name: Update the numbers in README.md, PERFORMANCE.md and SUPPORT.md
         run: python3 scripts/update_readme.py --ci-dir out/ci --commit "$GITHUB_SHA"
       - name: Commit the measured numbers
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          source scripts/publish-ci-report.sh
           files="README.md PERFORMANCE.md SUPPORT.md"
           if git diff --quiet $files; then echo "$files unchanged"; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -q -m "README: numbers measured on ${GITHUB_SHA::7} [skip ci]" $files
           for i in 1 2 3 4; do
-            if git pull -q --rebase origin main && git push -q origin HEAD:main; then exit 0; fi
+            if git pull -q --rebase origin main && publish_ci_report; then exit 0; fi
             git rebase --abort 2>/dev/null || true
             sleep $((i * 5))
           done
