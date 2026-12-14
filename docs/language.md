@@ -8,7 +8,7 @@ Correctness is checked by also building the same program with rustc and comparin
 (`tests/compare.sh` for `examples/*.rs`, `tests/probe.sh` for `tests/probe/*.rs`). For no_std programs, the rustc side is built with libcore only
 (`-C panic=abort`).
 
-**Important premise**: there is no borrow checking, mutability checking, move checking, or match exhaustiveness checking (see "Type inference and checking" below). It is a tool
+**Important premise**: borrows, moves, mutability and match exhaustiveness are checked, but only in part (see "Type inference and checking" below). It is a tool
 for building programs that already pass rustc quickly, not a replacement for rustc in checking correctness.
 
 ## Language
@@ -289,7 +289,7 @@ The prelude attaches only the items reachable from identifiers in the user's cod
 - Type inference is done by per-function unification (`crates/sema/src/ast_infer.rs`).
   - It also unifies the shapes of references, pointers, arrays, slices, and generic ADTs.
   - It also records the types of literals, constructions and calls, and codegen uses them when the expected type is unknown (the `1` in `Pair { a: 1 }.swap()` is decided as `i64` from a later use).
-- There is no borrow checking, mutability checking, move checking, or match exhaustiveness checking.
+- Borrows, moves, mutability and match exhaustiveness are checked (conflicting loans, use after move, assignment to an immutable binding, a `&mut` of a binding without `mut`, a non-exhaustive `match`, a borrow that outlives its value), but not all that rustc checks: the compile-fail tests zustc accepts are in SUPPORT.md. Codegen still takes a program that passes rustc:
   - Structs are always copied, on the premise that the meaning does not change for programs that pass rustc.
   - If no match arm matches, it traps.
   - Overflow is checked the same as a rustc debug build (with `-O` it wraps; see "Overflow checks" above).
@@ -298,12 +298,12 @@ The prelude attaches only the items reachable from identifiers in the user's cod
 
 - async is a future whose body runs on a stack of its own (a stackful coroutine). An `async fn` / `async {}` / `async |x| ..` gives a future (the prelude's `__AsyncFut<T>`, its body boxed as a closure); nothing runs until it is polled, so a future never polled never runs, and a program's own executor works (`block_on(run())` with `fn block_on<F: Future>(f: F)`, `Box::pin(fut)`, `Future::poll`). The first poll starts the body on its own stack (1 MiB reserved with a guard page, its pages made as it reaches them; a thread keeps up to 16 freed stacks for the next bodies). An `.await` in it polls its future with the poll's `Context` (its waker), and while that future is pending the body switches back to the poll, which returns `Pending`; the next poll switches to it again, so tokio's `sleep`, spawned tasks and `select!` / `join!`-style combinators interleave as in rustc. `.await` of an `async fn`'s future not yet polled runs its body on the stack of the body that awaits it (no stack of its own). Where no such stack can be had (on wasm, which has no `getcontext` / `swapcontext`, or when the memory for one cannot be mapped) the first poll runs the body to its end instead, each `.await` polling its future where it stands with a no-op waker and yielding the thread on each `Pending`
   - A future dropped while its body waits at an `.await` does not drop the body's locals (there is no unwinding to run their drops), and its stack is not freed (what those locals lent, a timer entry linked into a list, may still be reached). rustc drops them
-  - `Pin<Box<dyn Future<Output = T>>>` (and `Box<dyn Future<..>>`) is that same `__AsyncFut<T>`: a `Pin<Box<F>>` where one is wanted becomes one that polls F at its first poll. Other `dyn Future` uses (`NonNull<dyn Future>`, `&mut dyn Future`) and `pin!` are not supported
+  - `Pin<Box<dyn Future<Output = T>>>` (and `Box<dyn Future<..>>`) is that same `__AsyncFut<T>`: a `Pin<Box<F>>` where one is wanted becomes one that polls F at its first poll. Other `dyn Future` uses (`NonNull<dyn Future>`, `&mut dyn Future`) are not supported; `pin!(fut)` works
   - `-> impl Future<Output = T>` is `__AsyncFut<T>` too (so a trait's `async fn` and an impl's `fn .. -> impl Future` agree); a hand-written future returned there is polled at the first poll
-  - A future borrows what it captures, but its type names no lifetime: an `async fn`'s future keeps the loans of its reference parameters (as a fn returning a borrow of them does), but the borrow checker does not see an async block's future that outlives what it borrows. And all futures of one output are one type, so two different async blocks given as one `F` are accepted
+  - A future borrows what it captures, but its type names no lifetime: an `async fn`'s future keeps the loans of its reference parameters (as a fn returning a borrow of them does), and an async block that borrows a local past its scope, or borrows one and is given to `F: 'static`, is an error (E0597, E0373). Two are accepted: a block without `move` that uses a local reference, given to `F: 'static` (`let r = &x;`, then `spawn(async { r.len(); })`), and one that borrows `self` returned as `impl Future + 'static`. And all futures of one output are one type, so two different async blocks given as one `F` are accepted
   - Every future is `Send` / `Sync` whatever it captures (`__AsyncFut` erases its captures), so an async block holding an `Rc` given to `F: Send` is accepted
   - An `async fn`'s parameters, used or not, move into its future and drop after its body, the last first as in rustc; a future dropped before its first poll drops them the last first too, where rustc drops them the first first
-  - The checks inside an `async fn`'s body that look at its signature are not made, since the body is a closure: lifetime elision and `'a` mismatches of what it returns, a closure in it that borrows `self` past the fn, `unreachable_code`
+  - An `async fn`'s body is checked against its signature, as a fn's is: lifetime elision and `'a` mismatches of what it returns, `unreachable_code` (mizchi/zust#1380)
   - A hand-written `impl Future` and its `poll` fn are plain code: `std::task::ready!`, `Poll::map` / `map_ok` / `map_err`, `Poll::from`, and `?` of a `Result` in a fn that returns `Poll<Result<T, E>>` or `Poll<Option<Result<T, E>>>`. `.await` on such a type (or on a `&mut` / `Pin<&mut>` / `Pin<Box<..>>` of one) polls it in place until it is ready, and its value is the impl's `Output`
 - `Box<[T]>`, and Box functions such as `Box::into_raw` (other than `new`)
 - `String + &str` / some `Vec` slice methods (other than those written in the prelude; turning `&v` into `&[T]` gives access to the built-in slice methods)
