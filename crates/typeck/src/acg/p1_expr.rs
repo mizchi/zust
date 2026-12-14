@@ -1034,7 +1034,7 @@ impl Cx<'_> {
     }
 
     /// A field reached through an overloaded dereference of an owned place.
-    fn deref_field_root(&self, e: &Expr) -> Option<u32> {
+    pub(crate) fn deref_field_root(&self, e: &Expr) -> Option<u32> {
         let Expr::Field(base, field, _) = strip_paren(e) else { return None };
         let mut ty = self.peek(base)?;
         while let Ty::Box(inner) = ty {
