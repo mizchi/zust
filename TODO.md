@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 11:19 UTC on `bf1357d`: 261 of 273 crates build (96.2% of their downloads); 24 errors in 11 packages.
+Survey of 2026-12-14 11:57 UTC on `69f70e2`: 262 of 273 crates build (96.5% of their downloads); 23 errors in 10 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -27,12 +27,11 @@ Survey of 2026-12-14 11:19 UTC on `bf1357d`: 261 of 273 crates build (96.2% of t
 | 4 | a loan kept after copying a shared-reference field through Deref | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 0 |
 | 5 | cannot borrow `…` as mutable because it is also borrowed as immutable (at N:N) | none yet | 0.4% | 0 |
 | 6 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 0.3% | 1 |
-| 7 | false E0119: impls read as overlapping | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 |
-| 8 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
-| 9 | expected N arguments, found N | none yet | 0.1% | 0 |
-| 10 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
-| 11 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
-| 12 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
+| 7 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
+| 8 | expected N arguments, found N | none yet | 0.1% | 0 |
+| 9 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
+| 10 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
+| 11 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -41,7 +40,6 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.7% | 1 | mismatched types (to sort by cause) |
 | T2 | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 1 | a loan kept after copying a shared-reference field through Deref |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.3% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 | false E0119: impls read as overlapping |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 
 No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.6%); cannot use `…` because it was mutably borrowed (at N:N) (0.6%); cannot borrow `…` as mutable because it is also borrowed as … (0.4%); expected N arguments, found N (0.1%); cannot borrow `…` as mutable, as `…` is not declared as muta… (0.1%).
