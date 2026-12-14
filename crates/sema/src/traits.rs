@@ -224,12 +224,43 @@ pub fn instantiate_bound(p: &Program, b: &str, gn: &[&str], inst: &[Ty]) -> Opti
     Some(out.trim_end_matches([',', ' ']).to_string())
 }
 
-/// Whether the fn of placeholder sid has a where clause on a projection (`where I::Item: Wf`): one equal to the
-/// placeholder (`I: Iterator<Item = T>`) gives it the clause's bounds, which its own do not show. (Not one on another
-/// type, `Slots<N, S>: Visit<u16>`, which is not the placeholder)
-fn owner_has_projection_preds(p: &Program, sid: u32) -> bool {
-    !p.fn_preds.is_empty()
-        && p.placeholder_owner(sid).and_then(|(f, _)| p.fn_preds.get(&f)).is_some_and(|ps| ps.iter().any(|(t, _, _)| matches!(t, crate::types::TySyn::Assoc(..))))
+/// Whether the fn of placeholder sid (of a projection's placeholder, `I::Item`'s, the fn of its parameter's) has a
+/// where clause that gives it what its own bounds do not show:
+/// - one on a projection or an alias of one (`where I::Item: Wf`, `<Ul as Add<Ur>>::Output: Unsigned`, `Sum<Ul, Ur>:
+///   Unsigned`): one equal to the placeholder (`I: Iterator<Item = T>`) gives it the clause's bounds, and a
+///   projection's placeholder may be the clause's type (typenum's `PInt::new()` in `impl Add<PInt<Ur>> for PInt<Ul>`);
+/// - one on another type that names the parameter (`FixedBitSet: VisitMap<N>`, `Flatten<St, St::Item>: FusedStream`):
+///   the goal that needs the placeholder's bound (`impl<Ix: IndexType> VisitMap<Ix> for FixedBitSet`) is met by the
+///   clause instead (petgraph's `self.is_visited(&n)`, futures-util's `self.inner.is_terminated()`).
+///
+/// Not one on another type without the parameter, `Slots<N, S>: Visit<u16>` of a placeholder of `S`'s
+fn owner_has_env_preds(p: &Program, sid: u32) -> bool {
+    use crate::types::TySyn;
+    if p.fn_preds.is_empty() {
+        return false;
+    }
+    let mut root = sid;
+    for _ in 0..8 {
+        let Some((b, _, _)) = p.assoc_placeholder_of(root) else { break };
+        root = b;
+    }
+    let Some(ps) = p.placeholder_owner(root).and_then(|(f, _)| p.fn_preds.get(&f)) else { return false };
+    let name = p.structs[root as usize].name.trim_end_matches('#');
+    fn names(t: &TySyn, n: &str) -> bool {
+        match t {
+            TySyn::Named(s) => s == n || s.split("::").next() == Some(n),
+            TySyn::App(s, args) => s == n || args.iter().any(|a| names(a, n)),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => names(i, n),
+            TySyn::Tuple(ts) => ts.iter().any(|a| names(a, n)),
+            TySyn::FnPtr(ts, _) => ts.iter().any(|a| names(a, n)),
+            TySyn::Dyn(s) | TySyn::ConstExpr(s) => crate::program::names_word(s, n),
+            TySyn::Prim(_) | TySyn::Str | TySyn::Infer => false,
+        }
+    }
+    let alias = |t: &TySyn| matches!(t, TySyn::Named(n) | TySyn::App(n, _) if p.aliases.contains_key(n));
+    ps.iter().any(|(t, _, bs)| {
+        matches!(t, TySyn::Assoc(..)) || alias(t) || (!name.is_empty() && (names(t, name) || bs.iter().any(|b| crate::program::names_word(b, name))))
+    })
 }
 
 /// A bound's trait, its path's last segment (`a::Foo < 'x >`: `Foo`)
@@ -1308,7 +1339,7 @@ impl TraitDb {
                 return false;
             }
         }
-        !owner_has_projection_preds(p, sid)
+        !owner_has_env_preds(p, sid)
     }
 
     /// A type parameter's placeholder t surely lacks the program's trait tr (written without arguments): no impl of
@@ -1359,7 +1390,7 @@ impl TraitDb {
                 todo.extend(p.trait_supers.get(n).into_iter().flatten().map(|s| s.trim()));
             }
         }
-        !owner_has_projection_preds(p, sid)
+        !owner_has_env_preds(p, sid)
     }
 
     /// Whether a bound b of a type parameter gives it the auto trait tr: b itself, or a trait of the program's with

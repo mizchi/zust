@@ -14638,6 +14638,26 @@ fn part153_bounds_of_the_programs_traits_in_generic_bodies() {
 }
 
 #[test]
+fn part153_where_clauses_that_give_a_placeholder_bounds_and_inherent_fns_before_trait_impls() {
+    // (the crate survey's false E0277s: a where clause on a projection's placeholder, `<Ul as Add<Ur>>::Output:
+    // Unsigned` through an alias too (typenum's `PInt::new()`); one on another type that names the parameter,
+    // `FixedBitSet: VisitMap<N>` (petgraph's `self.is_visited(&n)`), `Inner<St, St::Item>: FusedStream` (futures-util's
+    // Flatten); and `Self::with_capacity(0, 0)` with a trait impl's fn of the name indexed before the inherent one
+    // (petgraph's Graph), which is the inherent fn, whatever the trait impl's bounds)
+    part118_cases(&[
+        ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\nstruct W<T>(T);\nimpl<Ul, Ur> Add<W<Ur>> for W<Ul> where Ul: Add<Ur>, <Ul as Add<Ur>>::Output: Unsigned {\n    type Output = PInt<<Ul as Add<Ur>>::Output>;\n    fn add(self, _: W<Ur>) -> Self::Output { PInt::new() }\n}\n", None, None),
+        ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\nfn f<Ul, Ur>() -> PInt<<Ul as Add<Ur>>::Output> where Ul: Add<Ur>, <Ul as Add<Ur>>::Output: Unsigned { PInt::new() }\n", None, None),
+        ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\ntype Sum<A, B> = <A as Add<B>>::Output;\nfn f<Ul, Ur>() -> PInt<Sum<Ul, Ur>> where Ul: Add<Ur>, Sum<Ul, Ur>: Unsigned { PInt::new() }\n", None, None),
+        ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\nstruct X<A, B>(A, B);\nimpl<Ul: Add<Ur>, Ur> X<Ul, Ur> where <Ul as Add<Ur>>::Output: Unsigned { fn g() -> PInt<<Ul as Add<Ur>>::Output> { PInt::new() } }\n", None, None),
+        ("pub trait IndexType: Copy {}\nimpl IndexType for u32 {}\npub struct FixedBitSet;\npub trait VisitMap<N> { fn is_visited(&self, n: &N) -> bool; }\nimpl<Ix: IndexType> VisitMap<Ix> for FixedBitSet { fn is_visited(&self, _: &Ix) -> bool { true } }\npub trait FilterNode<N> { fn include_node(&self, node: N) -> bool; }\nimpl<N> FilterNode<N> for FixedBitSet where FixedBitSet: VisitMap<N> { fn include_node(&self, n: N) -> bool { self.is_visited(&n) } }\n", None, None),
+        ("pub trait Stream { type Item; }\npub trait FusedStream: Stream { fn is_terminated(&self) -> bool; }\npub struct Inner<St, U> { s: St, u: Option<U> }\nimpl<St: FusedStream, U> Stream for Inner<St, U> { type Item = u8; }\nimpl<St: FusedStream, U> FusedStream for Inner<St, U> { fn is_terminated(&self) -> bool { self.s.is_terminated() } }\npub struct Flatten<St: Stream> { inner: Inner<St, St::Item> }\nimpl<St: Stream> Stream for Flatten<St> { type Item = u8; }\nimpl<St> FusedStream for Flatten<St> where Inner<St, St::Item>: FusedStream, St: Stream { fn is_terminated(&self) -> bool { self.inner.is_terminated() } }\n", None, None),
+        ("trait Wf { fn w(&self) {} }\nstruct V<T>(T);\nimpl<T: Wf> Wf for V<T> {}\nfn f<T>(v: V<T>) where V<T>: Wf { v.w() }\n", None, None),
+        ("pub trait EdgeType {}\npub trait IndexType: Copy {}\npub trait Create: Default { fn with_capacity(n: usize, e: usize) -> Self; }\nimpl<N, E, Ty: EdgeType, Ix: IndexType> Create for Graph<N, E, Ty, Ix> { fn with_capacity(n: usize, e: usize) -> Self { Self::with_capacity(n, e) } }\npub struct Graph<N, E, Ty, Ix> { n: Vec<(N, Ix)>, e: Vec<E>, t: std::marker::PhantomData<Ty> }\nimpl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { pub fn with_capacity(_: usize, _: usize) -> Self { Graph { n: Vec::new(), e: Vec::new(), t: std::marker::PhantomData } } }\nimpl<N, E, Ty, Ix> Default for Graph<N, E, Ty, Ix> { fn default() -> Self { Self::with_capacity(0, 0) } }\n", None, None),
+        ("mod data { use crate::graph::*; pub trait Create: Default { fn with_capacity(n: usize, e: usize) -> Self; }\nimpl<N, E, Ty: EdgeType, Ix: IndexType> Create for Graph<N, E, Ty, Ix> { fn with_capacity(n: usize, e: usize) -> Self { Self::with_capacity(n, e) } } }\nmod graph { pub trait EdgeType {}\npub trait IndexType: Copy {}\npub struct Graph<N, E, Ty, Ix> { n: Vec<(N, Ix)>, e: Vec<E>, t: std::marker::PhantomData<Ty> }\nimpl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { pub fn with_capacity(_: usize, _: usize) -> Self { Graph { n: Vec::new(), e: Vec::new(), t: std::marker::PhantomData } } }\nimpl<N, E, Ty, Ix> Default for Graph<N, E, Ty, Ix> { fn default() -> Self { Self::with_capacity(0, 0) } } }\n", None, None),
+    ]);
+}
+
+#[test]
 fn part153_bounds_of_constructors_and_struct_literals() {
     // (`W(1u8)`, `E::A(t)` and `W { t }` of a `struct W<T: Wf>`, a where clause's bound included, in a generic body
     // or not: E0277 at the argument or the field that holds the parameter (traits/bound/on-structs-and-enums-locals.rs).

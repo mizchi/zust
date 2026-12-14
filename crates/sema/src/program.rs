@@ -20418,6 +20418,23 @@ impl Program {
         group.iter().copied().filter(inherent).find(|&c| fits(c)).or_else(|| group.iter().copied().find(|&c| fits(c))).unwrap_or(id)
     }
 
+    /// fn_of_path_self's inherent fn of trait impl fn id's group: one of an inherent impl (not a trait's) for the same
+    /// self type, taking self as id does, whose generics' bounds and where clauses are the trait impl's or fewer, so
+    /// that it applies wherever id does
+    fn inherent_beside_impl_fn(&self, id: u32, group: &str) -> Option<u32> {
+        let sig = &self.sigs[id as usize];
+        sig.self_ty?;
+        let overloads = self.overloads.get(group)?;
+        let preds = |f: u32| self.fn_preds.get(&f).map_or(&[][..], |v| v.as_slice());
+        overloads.iter().copied().find(|&c| {
+            let cs = &self.sigs[c as usize];
+            c != id && cs.impl_trait.is_none() && cs.trait_of.is_none() && cs.self_ty == sig.self_ty && cs.has_self == sig.has_self
+                && cs.generics.len() == sig.generics.len()
+                && cs.generics.iter().zip(&sig.generics).all(|((_, a), (_, b))| a.iter().all(|x| b.contains(x)))
+                && preds(c).iter().all(|q| preds(id).contains(q))
+        })
+    }
+
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
         if let Some(inherent) = self.prelude_inherent_of_path(id, p, env) {
@@ -20426,12 +20443,21 @@ impl Program {
         if self.disambiguate_numeric_from && let Some(from) = self.std_from_of_number_path(id, p, env) {
             return from;
         }
+        let name = &self.names[id as usize];
+        let group = name.split('#').next().unwrap_or(name);
+        // (a trait impl's fn indexed before an inherent one of the name for the same self type, with no bounds the
+        // trait impl's lack (petgraph's `impl<N, E, Ty: EdgeType, Ix: IndexType> Create for Graph<N, E, Ty, Ix> { fn
+        // with_capacity(..) }` in data.rs, before graph_impl's `impl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { fn
+        // with_capacity(..) }`): `Self::with_capacity(0, 0)` is the inherent one wherever the trait's applies, as
+        // rustc's path lookup takes inherent items first. Before, the trait impl's called itself, and the call in
+        // `impl Default for Graph` asked for its bounds)
+        if self.sigs[id as usize].impl_trait.is_some() && let Some(inherent) = self.inherent_beside_impl_fn(id, group) {
+            return inherent;
+        }
         // (a fn of no group: most, where a prelude type's methods make a group, as Option's `copied` of `&T` and `&mut T`)
         if !self.self_ty_group_fns.contains(&id) {
             return id;
         }
-        let name = &self.names[id as usize];
-        let group = name.split('#').next().unwrap_or(name);
         if !self.self_ty_groups.contains(group) {
             return id;
         }
