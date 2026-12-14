@@ -2017,19 +2017,33 @@ impl<'p> Solver<'p> {
                 for i in 0..n_parent {
                     args.push(self.env.params.get(i)?.1);
                 }
+                let mut fields = cd.owning_fields.iter().peekable();
+                let mut markers = Vec::with_capacity(cd.owning_fields.len());
+                // SAFETY: cexpr points into the body the inference runs over.
+                let closure = unsafe { &*cexpr };
+                let explicit_move = matches!(closure, crate::parse::Expr::Closure(true, ..));
                 for (i, cv) in caps.into_iter().enumerate() {
                     let t = self.resolve(cv)?;
+                    if fields.peek().is_some_and(|(index, _)| *index == i) {
+                        let (_, field) = fields.next().unwrap();
+                        if let Some(projected) = self.prog.owning_capture_field(t, field, explicit_move) {
+                            markers.push(Ty::Bool);
+                            args.push(projected);
+                            continue;
+                        }
+                        markers.push(Ty::Unit);
+                    }
                     // (one the body gives away by its name, moved for its type: held by value, as the lowering
                     // decides it (Program::moved_by_name))
-                    // SAFETY: cexpr points into the body the inference runs over
                     let by_value = moved.get(i).copied().unwrap_or(false)
-                        || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(unsafe { &*cexpr }, n, t));
+                        || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(closure, n, t));
                     args.push(if by_value { t } else { Ty::Ptr(true, intern(t)) });
                 }
                 for i in free {
                     let pv = self.adt_args[st as usize + i];
                     args.push(self.resolve(pv)?);
                 }
+                args.extend(markers);
                 let rv = self.adt_args[(st + n) as usize];
                 args.push(self.resolve(rv)?);
                 self.prog.instantiate(sid, args).ok().map(Ty::Struct)

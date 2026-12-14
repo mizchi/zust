@@ -4830,23 +4830,37 @@ impl Cx<'_> {
         let mut caps = vec![];
         let mut copy_caps = vec![];
         let mut capture_modes = Vec::with_capacity(cd.captures.len());
+        let first_marker = ng - 1 - cd.owning_fields.len();
+        let mut projected = cd.owning_fields.iter().enumerate().peekable();
+        let mut field_captures = Vec::new();
         for (i, n) in cd.captures.iter().enumerate() {
             let Some((loc, t)) = self.lookup(n) else {
                 return err(SP, format!("cannot capture `{n}` here"));
             };
+            let field = if projected.peek().is_some_and(|(_, (index, _))| *index == i) {
+                let (marker, (_, field)) = projected.next().unwrap();
+                let capture = prog.owning_capture_field(t, field, *by_move).map(|ty| (field.as_str(), ty));
+                sol[first_marker + marker] = Some(if capture.is_some() { Ty::Bool } else { Ty::Unit });
+                if capture.is_some() {
+                    field_captures.push((i, field.as_str()));
+                }
+                capture
+            } else {
+                None
+            };
             // (a value the body gives away by its name where only its type tells that it is moved (`*slot = n`,
             // `core.store(n)`, `n.run()` of a `fn run(self)`): the closure holds it by value, as the inference's
             // type of the closure says too)
-            let by_move = cd.moved.get(i).copied().unwrap_or(false) || self.typed_capture_move(c, n, t);
+            let by_move = field.is_some() || cd.moved.get(i).copied().unwrap_or(false) || self.typed_capture_move(c, n, t);
             capture_modes.push(by_move);
-            let ct = if by_move { t } else { Ty::Ptr(true, intern(t)) };
+            let ct = field.map_or_else(|| if by_move { t } else { Ty::Ptr(true, intern(t)) }, |(_, ty)| ty);
             sol[cd.n_parent + i] = Some(ct);
             caps.push((loc, t));
             // (a guard's checks of the arm's bindings (bk_ev) of a closure's captures: only a mutable borrow)
             let gc = std::mem::replace(&mut self.bk.guard_cap, true);
             let consumes_param = cd.consumed_params.contains(&(i as u64));
             let static_cap = self.bk_static_capture(c, n, loc, t, by_move, consumes_param);
-            copy_caps.push(self.bk_capture(c, n, loc, t, by_move, consumes_param, static_cap));
+            copy_caps.push(self.bk_capture(c, n, loc, t, by_move, consumes_param, static_cap, field));
             self.bk.guard_cap = gc;
         }
         // (a capture held by value (a `move` closure's) of a local not declared `mut`, which the body assigns or borrows
@@ -5369,7 +5383,34 @@ impl Cx<'_> {
         self.rg_closure(c, st);
         let a = self.temp(st);
         let fields = prog.structs[sid as usize].fields.clone();
+        let mut field_captures = field_captures.into_iter().peekable();
         for (i, ((loc, t), (_, ft, off))) in caps.into_iter().zip(fields).enumerate() {
+            if field_captures.peek().is_some_and(|(index, _)| *index == i) {
+                let (_, field) = field_captures.next().unwrap();
+                let name = &cd.captures[i];
+                if let Ty::Struct(owner) = t {
+                    self.field_privacy(owner, field, *pos)?;
+                }
+                let path = Expr::Field(Box::new(path_expr(name)), field.to_owned(), Default::default());
+                if !self.bk_ty(ft).0 {
+                    let first = self.scopes.iter().flat_map(|scope| scope.iter())
+                        .find(|binding| binding.0 == *name).map(|binding| binding.1);
+                    if first == Some(loc) && self.caps.iter().any(|cap| cap.0 == *name && cap.2) {
+                        return err(SP, "cannot move out of a field captured by reference (E0507)");
+                    }
+                    self.drop_move_check(&path)?;
+                }
+                // bk_capture has already recorded this access, including its move.
+                self.bk.place_depth += 1;
+                let place = self.place(&path);
+                self.bk.place_depth -= 1;
+                let (value, _) = self.read(place?);
+                self.write(Place::Mem(a, off as i32, ft), value);
+                if !self.bk_ty(ft).0 {
+                    self.mark_moved(&path);
+                }
+                continue;
+            }
             if capture_modes[i] {
                 let p = match loc {
                     Loc::Var(v) => Place::Var(v, t),

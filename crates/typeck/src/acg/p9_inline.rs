@@ -84,6 +84,8 @@ impl<'p> Cx<'p> {
         }
         let flat_adapter = super::flat_adapter_body(self.prog, body_id, sig, f);
         let f = flat_adapter.as_ref().unwrap_or(f);
+        let projected_body = super::projected_capture_body(self.prog, body_id, sig, f);
+        let f = projected_body.as_ref().unwrap_or(f);
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)
         let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
         let (root, base_k) = match self.prog.closures.get(&body_id) {
@@ -91,7 +93,8 @@ impl<'p> Cx<'p> {
                 if let Some(Ty::Ptr(_, Ty::Struct(sid))) = sig.params.first() {
                     let sd = &self.prog.structs[*sid as usize];
                     for (i, (n, (_, ft, off))) in cd.captures.iter().zip(&sd.fields).enumerate() {
-                        match (cd.moved.get(i).copied().unwrap_or(false), ft) {
+                        let moved = cd.moved.get(i).copied().unwrap_or(false) || cd.projected_field(&sd.args, i).is_some();
+                        match (moved, ft) {
                             (false, Ty::Ptr(_, t)) => caps.push((n.clone(), **t, true, *off)),
                             _ => caps.push((n.clone(), *ft, false, *off)),
                         }
@@ -113,7 +116,8 @@ impl<'p> Cx<'p> {
             add_inferred_closure_params(&mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds);
         }
         // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
-        let cached = if flat_adapter.is_none() { self.inl.inferred.lock().unwrap().get(&target).cloned() } else { None };
+        let shared_body = flat_adapter.is_none() && projected_body.is_none();
+        let cached = if shared_body { self.inl.inferred.lock().unwrap().get(&target).cloned() } else { None };
         let (lets, margs, texts) = match cached {
             Some(x) => x,
             None => {
@@ -125,7 +129,7 @@ impl<'p> Cx<'p> {
                     return Ok(None);
                 }
                 let inferred = (lets, std::sync::Arc::new(margs), texts);
-                if flat_adapter.is_some() {
+                if !shared_body {
                     inferred
                 } else {
                     // (the entry already there, if another thread inferred the callee meanwhile: the one the cache keeps)

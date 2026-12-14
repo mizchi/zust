@@ -8702,6 +8702,32 @@ impl Inf<'_> {
             _ => {
                 let d = self.deref_expr(r);
                 let Some(ty) = self.resolve(d) else { return self.var() };
+                // Keep the key and receiver together when choosing Index. A
+                // range passed to the built-in impl returns a borrowed slice.
+                if self.named_trait.is_none() && tf.is_empty() && matches!(n, "index" | "index_mut")
+                    && matches!(ty, Ty::Array(..) | Ty::Slice(_)) && let [key] = avs.as_slice()
+                {
+                    let mutable = n == "index_mut";
+                    let actual = self.resolve(*key);
+                    if let Some((_, _, output)) = actual.and_then(|key| self.prog.index_method(ty, key, n)) {
+                        return self.known(Ty::Ref(mutable, intern(output)));
+                    }
+                    let builtin = self.prog.prim_self_method(ty, n).is_none_or(|id| {
+                        matches!(self.prog.sigs[id as usize].impl_trait.as_deref(), Some("Index" | "IndexMut"))
+                    });
+                    if builtin {
+                        if self.is_range_value(*key) {
+                            let slice = self.with(Shape::Slc(el));
+                            return self.with(Shape::Ref(mutable, slice));
+                        }
+                        let root = self.find(*key) as usize;
+                        if actual == Some(Ty::Usize) || self.shape[root].is_none() && self.int_lit[root] {
+                            let index_type = self.known(Ty::Usize);
+                            self.unify(*key, index_type);
+                            return self.with(Shape::Ref(mutable, el));
+                        }
+                    }
+                }
                 // (a method of an impl for the reference to the slice, `impl Tr for &[u8]`'s `data.m()` with `data:
                 // &[u8]`: Self is the reference, as the lowering's `__slice::__ref_m`)
                 let outer = self.resolve(r);
