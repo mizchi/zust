@@ -249,12 +249,11 @@ fn placeholder_env_preds(p: &Program, sid: u32) -> Option<(&[(crate::types::TySy
 /// An alias of a projection is read as the projection it stands for (`Item<I>` of `type Item<I> = <I as
 /// Iterator>::Item`)
 fn owner_has_env_preds(p: &Program, sid: u32, tr: &str) -> bool {
-    use crate::types::TySyn;
     let Some((ps, name)) = placeholder_env_preds(p, sid) else { return false };
     let proj = p.assoc_placeholder_of(sid);
     ps.iter().any(|(t, qual, bounds)| {
-        bounds.iter().any(|bound| bound_gives(p, bound, tr))
-            && projection_may_be(p, sid, proj.as_ref(), name, t, qual, 0)
+        projection_may_be(p, sid, proj.as_ref(), name, t, qual, 0)
+            && bounds.iter().any(|bound| bound_gives(p, bound, tr))
     })
 }
 
