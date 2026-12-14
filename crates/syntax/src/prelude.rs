@@ -3784,6 +3784,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_iter_from_fn");
         }
     }
+    if need.contains("repeat_n") || need.contains("RepeatN") {
+        need.extend(["Iterator", "next"]);
+        if need.contains("len") {
+            need.insert("ExactSizeIterator");
+        }
+        if need.contains("next_back") || need.contains("rev") {
+            need.insert("DoubleEndedIterator");
+        }
+    }
     // (`future::ready(v)` / `future::Ready<T>`, and `pending`)
     if need.contains("future") || need.contains("r#future") {
         if ["ready", "Ready", "r#ready", "r#Ready"].iter().any(|name| need.contains(name)) {
@@ -4136,6 +4145,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         && (need.contains("default") || need.contains("Default"));
     if weak_default {
         need.extend(["default", "Default", "__weak_default"]);
+    }
+    let repeat_n_default = (need.contains("RepeatN") || need.contains("repeat_n"))
+        && (need.contains("default") || need.contains("Default"));
+    if repeat_n_default {
+        need.extend(["Default", "default", "__repeat_n_default"]);
     }
     let lock_default = (need.contains("Mutex") || need.contains("RwLock"))
         && (need.contains("Default") || need.contains("default"));
@@ -4642,7 +4656,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if !cmp_impl && is_cmp_trait(h as usize)
                     && !(name.as_deref() == Some("eq") && need.contains("PathBuf"))
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
-                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default || need.contains("__range_default")))
+                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default || repeat_n_default || need.contains("__range_default")))
                 {
                     continue;
                 }
