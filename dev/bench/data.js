@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797252022606,
+  "lastUpdate": 1797252030322,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -499126,6 +499126,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/69f70e2efb4bcf826ed631b5acdb3867ffef2cc7"
         },
         "date": 1797249461764,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "efc9f902730ee95b5fd80bc5d09b9ef7a3db22c6",
+          "message": "AdtTable::replace: publish a new allocation instead of writing in place (#2034)\n\nProgram::instantiate pushes a placeholder for a recursive instantiation and\nfills it in later with AdtTable::replace, which wrote the element in place.\nThe placeholder is visible through structs.len() and the lock-free Index, so\nanother thread walking the table could hold a reference to it while replace\nwrote it: a data race (#1992).\n\nreplace now puts the definition in an allocation of its own and publishes it\nin place of the placeholder's; the placeholder is never written, and stays\nalive in `retired` until the table drops. New reads see the filled definition,\na reference taken before reads the placeholder unchanged.\n\nA unit test reads the id on another thread while replace runs. Under Miri\n(cargo +nightly miri test -p zust-sema --lib adt_table_tests) it passes, and\nit reports a data race with the old in-place write.\n\nFixes #1992\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T12:15:06Z",
+          "tree_id": "d99872ee1903c8fb65f65eca123246abc1cc5878",
+          "url": "https://github.com/mizchi/zust/commit/efc9f902730ee95b5fd80bc5d09b9ef7a3db22c6"
+        },
+        "date": 1797252029266,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
