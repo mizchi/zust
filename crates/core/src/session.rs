@@ -8904,7 +8904,14 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
     let uses: Vec<(String, bool)> = items
         .iter()
         .filter_map(|it| {
-            let t: String = src.get(it.start..it.end)?.chars().filter(|c| !c.is_whitespace()).collect();
+            let text = src.get(it.start..it.end)?;
+            // (only an item whose text starts so is one: read past the first 13 characters, `pub(crate)use`'s, of the
+            // others)
+            let head: String = text.chars().filter(|c| !c.is_whitespace()).take(13).collect();
+            if !["pub(crate)use", "pubuse", "use"].iter().any(|p| head.starts_with(p)) {
+                return None;
+            }
+            let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             let t = t.strip_prefix("pub(crate)").or_else(|| t.strip_prefix("pub")).unwrap_or(&t).strip_prefix("use")?.to_string();
             let t = t.strip_prefix("::").unwrap_or(&t).to_string();
             let from_std = ["std::", "core::", "alloc::"].iter().any(|p| t.starts_with(p));
@@ -14649,6 +14656,12 @@ fn future_collision_lints(src: &str, warn_denied: bool) -> Vec<crate::lexer::Use
 }
 
 fn lint_source_scopes(src: &str, name: &str, group: &str) -> Vec<crate::program::LintScope> {
+    // (the split only for a source where one of the names can be in a lint attribute: it reads the whole crate with
+    // its dependencies, and they are mostly in doc comments (`custom warnings`) or a doc attribute's list
+    // (`#![doc(test(attr(deny(warnings))))]`))
+    if lint_names_inert(src, &[name, "warnings", group]) {
+        return vec![];
+    }
     let Ok(items) = crate::lexer::split(src) else { return vec![] };
     let lines: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let position = |offset| {
@@ -14677,6 +14690,32 @@ fn lint_source_scopes(src: &str, name: &str, group: &str) -> Vec<crate::program:
         }
     }
     scopes
+}
+
+/// Whether no lint attribute of src can name one of the names: each place one is written is on a line a line comment
+/// takes from its start, or in a bracket whose text before it does not start with a lint level's list (`allow(`,
+/// `deny(`, ..). A place in a literal or comment inside the attribute (a quote, a slash or a bracket before it) is
+/// read as one in a lint list
+fn lint_names_inert(src: &str, names: &[&str]) -> bool {
+    names.iter().filter(|n| !n.is_empty()).all(|n| {
+        src.match_indices(n).all(|(p, _)| {
+            let line = &src[src[..p].rfind('\n').map_or(0, |i| i + 1)..p];
+            if let Some(rest) = line.trim_start().strip_prefix("//")
+                && !rest.contains('"')
+                && !rest.contains("*/")
+            {
+                return true;
+            }
+            let Some(k) = src[..p].rfind('[') else { return true };
+            let seg = &src[k + 1..p];
+            if seg.contains(['"', '\'', '/', ']']) || src[src[..k].rfind('\n').map_or(0, |i| i + 1)..k].contains('/') {
+                return false;
+            }
+            let t: String = seg.chars().filter(|c| !c.is_whitespace()).collect();
+            let t = t.strip_prefix("r#").unwrap_or(&t);
+            !["allow(", "expect(", "warn(", "deny(", "forbid("].iter().any(|l| t.starts_with(l))
+        })
+    })
 }
 
 /// The end of the statement, arm or field that starts at `i`: its `;` or `,`, the end of the block it ends with
