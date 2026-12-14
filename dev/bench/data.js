@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797246992449,
+  "lastUpdate": 1797247000623,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -498384,6 +498384,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0b5e11de59814219158c5d143f57ce94167d2758"
         },
         "date": 1797244805700,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bf1357d30378f049db9274a363553fd5c2a9bb9d",
+          "message": "Preserve borrowed paths in tempfile comparisons and conversions (#2030)\n\n* Preserve borrowed path types in tempfile operations\n\n* Record runtime output for pathbuf borrowed equality",
+          "timestamp": "2026-12-14T20:00:49+09:00",
+          "tree_id": "8a03311b39d143ee12e46653850f736403e8b7df",
+          "url": "https://github.com/mizchi/zust/commit/bf1357d30378f049db9274a363553fd5c2a9bb9d"
+        },
+        "date": 1797246999497,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
