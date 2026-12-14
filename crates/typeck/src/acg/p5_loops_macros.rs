@@ -4059,8 +4059,12 @@ impl Cx<'_> {
             let (name, args) = crate::ast_summary::bound_args(bound)?;
             let matches_call = |signature: &crate::program::FnSig| {
                 let Some(actual) = call_args else { return true };
-                if signature.params.len() != actual.len() || signature.generics.len() != args.len() + 1 {
+                if signature.params.len() != actual.len() {
                     return false;
+                }
+                if signature.generics.len() != args.len() + 1 {
+                    // A method's own generic arguments are inferred when the qualified call is checked.
+                    return args.is_empty() && signature.generics.len() > 1;
                 }
                 let Some(owner) = self.path_self_ty(p) else { return false };
                 let mut types = vec![owner];

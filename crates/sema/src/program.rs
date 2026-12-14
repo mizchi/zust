@@ -336,6 +336,9 @@ pub struct AdtTable {
     /// of `read` included, goes through these same pointers: no Box is ever mutably borrowed after an address of its
     /// element is published
     v: Mutex<Vec<AdtElem>>,
+    /// Elements `replace` took out of `v`: a reader may still hold a reference to one, so it is freed only with the
+    /// table
+    retired: Mutex<Vec<AdtElem>>,
     /// The elements' addresses, for reads without the lock (an index is the hot path: a lock per read was ~2% of a
     /// check). Written under `v`'s lock as elements are pushed
     read: AdtReadTable,
@@ -425,8 +428,9 @@ const _: () = {
 
 impl Drop for AdtTable {
     fn drop(&mut self) {
-        for e in self.v.get_mut().unwrap().drain(..) {
-            // SAFETY: allocated by Box::into_raw in push or clone, freed only here
+        let retired = std::mem::take(self.retired.get_mut().unwrap());
+        for e in self.v.get_mut().unwrap().drain(..).chain(retired) {
+            // SAFETY: allocated by Box::into_raw in push, clone or replace, freed only here
             drop(unsafe { Box::from_raw(e.0) });
         }
     }
@@ -442,6 +446,7 @@ impl Clone for AdtTable {
         }
         AdtTable {
             v: Mutex::new(v),
+            retired: Mutex::new(vec![]),
             read,
             inst: Mutex::new(self.inst.lock().unwrap().clone()),
             tuples: Mutex::new(self.tuples.lock().unwrap().clone()),
@@ -456,6 +461,7 @@ impl AdtTable {
     fn new() -> Self {
         AdtTable {
             v: Mutex::new(vec![]),
+            retired: Mutex::new(vec![]),
             read: AdtReadTable::new(),
             inst: Mutex::new(HashMap::default()),
             tuples: Mutex::new(HashMap::default()),
@@ -483,12 +489,17 @@ impl AdtTable {
         // SAFETY: a live element (AdtElem); &mut self excludes every other reference into the table
         unsafe { &mut *p }
     }
-    /// Fills in an instance whose id was reserved first (only for ids not yet handed out to anyone)
+    /// Fills in an instance whose id was reserved first (a placeholder of a recursive instantiation). The new
+    /// definition goes into an allocation of its own, published in place of the placeholder's: the placeholder is
+    /// never written, so a reader holding a reference to it (another thread that found the id by walking the table,
+    /// #1992) reads it unchanged, and it lives until the table drops
     fn replace(&self, i: u32, d: StructDef) {
-        let g = self.v.lock().unwrap();
-        // SAFETY: a live element (AdtElem), written under the lock; no reference to it is out yet (the id is not)
-        let p = g[(i & !DST_TAG) as usize].0;
-        unsafe { *p = d };
+        let i = (i & !DST_TAG) as usize;
+        let p = Box::into_raw(Box::new(d));
+        let mut g = self.v.lock().unwrap();
+        let old = std::mem::replace(&mut g[i].0, p);
+        self.read.set(i, p);
+        self.retired.lock().unwrap().push(AdtElem(old));
     }
 }
 
@@ -498,8 +509,8 @@ impl std::ops::Index<usize> for AdtTable {
     fn index(&self, i: usize) -> &StructDef {
         let p = self.read.get(i & !(DST_TAG as usize));
         // SAFETY: p is the element's own pointer from Box::into_raw (AdtElem), which every access goes through, and the
-        // element lives until the table drops. Only get_mut (&mut self, so no reference from here is alive) and replace
-        // (of an id no one has yet) write an element once it is published
+        // element lives until the table drops (one that replace took out too, in `retired`). Only get_mut (&mut self, so
+        // no reference from here is alive) writes an element once it is published: replace publishes a new one
         unsafe { &*p }
     }
 }
@@ -1484,6 +1495,9 @@ pub struct Program {
     pub impl_fn_targs: FxMap<u32, Vec<Ty>>,
     /// Trait argument patterns that mention an impl parameter, indexed by the implementing function.
     pub generic_impl_fn_targs: FxMap<u32, Vec<Ty>>,
+    /// The written targets of AsRef impls whose Path or OsStr argument lowers to str.
+    pub as_ref_text_targets: FxMap<u32, TextTarget>,
+    text_target_aliases_shadowed: (bool, bool),
     /// trait → its type parameters and its supertraits that write type arguments, as written (`trait Bar<X>:
     /// Foo<u8, X>` gives `X` and `Foo<u8, X>`)
     pub trait_super_args: FxMap<String, (Vec<String>, Vec<String>)>,
@@ -1671,6 +1685,13 @@ pub struct Program {
 pub enum OsText {
     Owned,
     Borrowed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextTarget {
+    Str,
+    Path,
+    OsStr,
 }
 
 /// An impl of std's `From<X>` / `TryFrom<X>` for S that std's `impl<T> From<T> for T` (and the `impl<T, U: Into<T>>
@@ -3655,6 +3676,8 @@ impl Program {
             trait_super_binds: FxMap::default(),
             impl_fn_targs: FxMap::default(),
             generic_impl_fn_targs: FxMap::default(),
+            as_ref_text_targets: FxMap::default(),
+            text_target_aliases_shadowed: (false, false),
             trait_self_outlives: FxMap::default(),
             trait_object_defaults: FxMap::default(),
             any_immutable_static: false,
@@ -5745,6 +5768,15 @@ impl Program {
         };
         include_overloads(&mut p.peq);
         include_overloads(&mut p.pord);
+        if erased_text_impls {
+            for (name, _, _) in sums.iter().take(user).flat_map(|summary| &summary.aliases) {
+                match name.as_str() {
+                    "Path" => p.text_target_aliases_shadowed.0 = true,
+                    "OsStr" => p.text_target_aliases_shadowed.1 = true,
+                    _ => {}
+                }
+            }
+        }
         // Keep the trait argument patterns of each implementing function. Concrete trait arguments
         // can select an overload directly, while generic patterns also bind the impl's parameters.
         for i in 0..p.names.len() {
@@ -5752,7 +5784,13 @@ impl Program {
             let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) else { continue };
             let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.is_some() && !hs.impl_trait_args.is_empty()) else { continue };
             let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
-            if let (_, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
+            if let (tr, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
+                if erased_text_impls && tr == "AsRef" && args.as_slice() == [Ty::Str]
+                    && let [written] = hs.impl_trait_args.as_slice()
+                    && let Some(target @ (TextTarget::Path | TextTarget::OsStr)) = p.text_target(written)
+                {
+                    p.as_ref_text_targets.insert(i as u32, target);
+                }
                 if args.iter().any(|&a| p.has_param(a)) {
                     p.generic_impl_fn_targs.insert(i as u32, args);
                 } else {
@@ -7776,6 +7814,31 @@ impl Program {
         matches!(ty, TySyn::Named(name) if name == "std::path::Path"
             || name == "Path" && self.std_text_alias(name)
                 && self.aliases.get(name).is_none_or(|(_, ty)| matches!(ty, TySyn::Str)))
+    }
+
+    /// Recover a direct text type argument after type resolution has lowered it to str.
+    pub fn text_target<'a>(&'a self, mut ty: &'a TySyn) -> Option<TextTarget> {
+        for _ in 0..16 {
+            match ty {
+                TySyn::Str => return Some(TextTarget::Str),
+                TySyn::Named(name) => {
+                    match name.as_str() {
+                        "std::path::Path" => return Some(TextTarget::Path),
+                        "std::ffi::OsStr" => return Some(TextTarget::OsStr),
+                        "Path" if !self.text_target_aliases_shadowed.0 => return Some(TextTarget::Path),
+                        "OsStr" if !self.text_target_aliases_shadowed.1 => return Some(TextTarget::OsStr),
+                        _ => {}
+                    }
+                    let (params, target) = self.aliases.get(name)?;
+                    if !params.is_empty() {
+                        return None;
+                    }
+                    ty = target;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn std_boxed_path_pointee<'a>(&'a self, mut ty: &'a TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> bool {
@@ -21438,6 +21501,9 @@ impl Program {
         if !self.path_returns.is_empty() && self.path_returns.contains(&id) {
             h.add("path_return");
         }
+        if !self.as_ref_text_targets.is_empty() && let Some(target) = self.as_ref_text_targets.get(&id) {
+            h.add(&("as_ref_text_target", target));
+        }
         if let Some(path) = self.path_wrapped_returns.get(&id) {
             h.add(&("wrapped_path_return", path));
         }
@@ -25109,5 +25175,42 @@ impl DTerm {
                 n
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod adt_table_tests {
+    use super::*;
+
+    /// replace publishes a new allocation: a reference to the placeholder taken before it stays valid and unchanged,
+    /// and a reader on another thread that indexes the id while it is filled in never reads a write in progress (#1992;
+    /// under Miri, an in-place write here is a data race)
+    #[test]
+    fn replace_leaves_held_placeholders_intact() {
+        let table = AdtTable::new();
+        let id = table.push(StructDef::blank("Pending".into(), false));
+        let held = &table[id as usize];
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut seen = 0;
+                for _ in 0..200 {
+                    let name = &table[id as usize].name;
+                    assert!(name == "Pending" || name == "Filled");
+                    seen += (name == "Filled") as u32;
+                }
+                seen
+            });
+            let mut filled = StructDef::blank("Filled".into(), false);
+            filled.symbolic = true;
+            table.replace(id, filled);
+            reader.join().unwrap();
+        });
+        assert_eq!(held.name, "Pending");
+        assert!(!held.symbolic);
+        assert_eq!(table[id as usize].name, "Filled");
+        assert!(table[id as usize].symbolic);
+        assert_eq!(table.len(), 1);
+        let copy = table.clone();
+        assert_eq!(copy[id as usize].name, "Filled");
     }
 }

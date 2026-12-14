@@ -8824,6 +8824,20 @@ fn part97_copy_captures_holding_references() {
 }
 
 #[test]
+fn copying_a_shared_receiver_field_does_not_borrow_the_deref_wrapper() {
+    let copied = include_str!("acg/copy_deref_reference_receiver.rs");
+    let diagnostics = check(copied);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let owned = copied.replace("MappedGuard<'a, R: Unlock>", "MappedGuard<R: Unlock>")
+        .replace("raw: &'a R", "raw: R")
+        .replace("MappedGuard<'_, R>", "MappedGuard<R>")
+        .replace("raw: &Lock", "raw: Lock");
+    let diagnostics = check(&owned);
+    assert!(diagnostics.iter().any(|(_, message)| message.contains("also borrowed as immutable")), "{diagnostics:?}");
+}
+
+#[test]
 fn part97_moves_of_values_whose_shared_references_are_borrowed() {
     // (a borrow through a shared reference a value holds is not of the value: the value may be moved while it lives
     // (lock_api's `let raw = &s.mutex.raw; mem::forget(s);`, rustc's ignore_borrow))

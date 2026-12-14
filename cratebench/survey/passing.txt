@@ -8,6 +8,7 @@ anstyle
 anstyle-parse
 anstyle-query
 anyhow
+arrayvec
 atomic-waker
 autocfg
 axum
@@ -120,6 +121,7 @@ libloading
 libm
 linux-raw-sys
 litemap
+lock_api
 log
 lru-slab
 matchers
@@ -142,6 +144,7 @@ num-traits
 object
 once_cell
 openssl-probe
+parking_lot
 parking_lot_core
 percent-encoding
 petgraph

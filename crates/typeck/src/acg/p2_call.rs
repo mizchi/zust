@@ -5113,6 +5113,19 @@ impl Cx<'_> {
             }
             return err(SP, format!("no method named `{name}` found for `{sname}`"));
         };
+        let text_as_ref = if method == "as_ref" && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("AsRef")
+            && let Some(target) = self.texts.as_ref_text_results.get(&(e as *const Expr as usize))
+        {
+            let name = format!("{}::as_ref", self.prog.structs[self.prog.base_of(sid) as usize].name);
+            self.trait_candidate_where(&name, "AsRef", |c| {
+                self.prog.impl_fn_targs.get(&c).is_some_and(|args| args.as_slice() == [Ty::Str])
+                    && self.prog.as_ref_text_targets.get(&c).copied().unwrap_or(crate::program::TextTarget::Str) == *target
+                    && self.self_fits(c, Ty::Struct(sid)) && self.prog.impl_bounds_hold(c, Ty::Struct(sid))
+            })
+        } else {
+            None
+        };
+        let id = text_as_ref.unwrap_or(id);
         let sname = self.prog.structs[sid as usize].name.clone();
         if !self.prog.sigs[id as usize].has_self {
             return err(SP, format!("`{sname}::{name}` is an associated function, not a method"));
@@ -5220,6 +5233,18 @@ impl Cx<'_> {
         };
         // (`Pin::new(&mut s).poll(cx)` with `fn poll(self: Pin<&mut Self>, ..)`: the Pin value, not what it points to)
         let p0t = p0.ty();
+        // A shared-reference field reached through Deref is copied before the arguments.
+        // The reference still holds its referent, while the loan used to read the field ends here.
+        if self.bk_on() && !via_deref && p0t == recv_ty && matches!(recv_ty, Ty::Ref(false, _))
+            && let Some(local) = self.deref_field_root(recv)
+            && let Some(at) = recv_mark.0.checked_sub(1)
+            && let Some(frame) = self.bk.frames.get_mut(at).filter(|frame| frame.len() >= recv_mark.1)
+        {
+            frame.truncate(recv_mark.1);
+            if self.bk.locals[local as usize].refs {
+                frame.push(borrowck::Src::Local(local));
+            }
+        }
         // (`self: Box<Self>`: the Box itself)
         if let Ty::Box(bi) = self.prog.sigs[id as usize].params[0] {
             let bv = match recv_box {
@@ -5707,7 +5732,11 @@ impl Cx<'_> {
             self.bk_frame();
             (receiver, left)
         });
+        let saved_overload = text_as_ref.map(|id| self.keep_overload.replace(Some(id)));
         let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None, None);
+        if let Some(saved) = saved_overload {
+            self.keep_overload.set(saved);
+        }
         if let Some((receiver, left)) = zip_receiver {
             let right = self.bk_frame_end_quiet();
             if let Ok((_, Ty::Struct(s))) = r
